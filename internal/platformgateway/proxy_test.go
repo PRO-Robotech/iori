@@ -76,6 +76,7 @@ func TestGatewayScopesCredentialsByOperation(t *testing.T) {
 		bearer       = "Bearer synthetic-access"
 	)
 	enroll := "/iori/v1/applications/" + routeTestApplication + ":enrollWorkloadIdentity"
+	discard := environments + "/" + routeTestEnvironment + "?applicationId=" + routeTestApplication + "&expectedRevision=0"
 	config := "/iori/v1/configs/" + routeTestConfig
 	var called []Route
 	upstreams := proxyUpstreams(t, func(backend Backend, w http.ResponseWriter, r *http.Request) {
@@ -113,6 +114,10 @@ func TestGatewayScopesCredentialsByOperation(t *testing.T) {
 			if gotRegistration != "" || gotVault != "" || gotKey != "" {
 				t.Error("metadata read received unrelated credentials")
 			}
+		case discard:
+			if r.Method != http.MethodDelete || r.ContentLength != 0 || gotRegistration != "" || gotVault != "" || gotKey != "synthetic-key" {
+				t.Error("environment deletion did not preserve the exact request and original credential")
+			}
 		default:
 			t.Error("request target changed")
 		}
@@ -139,6 +144,7 @@ func TestGatewayScopesCredentialsByOperation(t *testing.T) {
 		{http.MethodPost, enroll, body, "ApplicationService_EnrollWorkloadIdentity"},
 		{http.MethodGet, config + "?includeValues=true", "", "ConfigService_Get"},
 		{http.MethodGet, config, "", "ConfigService_Get"},
+		{http.MethodDelete, discard, "", "EnvironmentService_Delete"},
 	} {
 		r := gatewayTestRequest(test.method, routeTestHosts.Primary, test.target, strings.NewReader(test.body))
 		r.Header.Set("Authorization", bearer)
@@ -162,8 +168,8 @@ func TestGatewayScopesCredentialsByOperation(t *testing.T) {
 			t.Errorf("admitted %q, want %q", got, test.operation)
 		}
 	}
-	if len(called) != 3 {
-		t.Fatalf("authorizer called %d times, want 3", len(called))
+	if len(called) != 4 {
+		t.Fatalf("authorizer called %d times, want 4", len(called))
 	}
 }
 

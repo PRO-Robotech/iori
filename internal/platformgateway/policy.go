@@ -68,6 +68,7 @@ var primaryPermissions = map[string]permission{
 	registrationRecoveryRoute:                    {source: serviceDecision, level: 1},
 	"EnvironmentService_List":                    exactPermission(queryParent, "iori_application", "v_listenvironments", "v_readapplication"),
 	"EnvironmentService_Create":                  exactPermission(bodyParent, "iori_application", "v_reserveenvironment", "v_readapplication"),
+	"EnvironmentService_Delete":                  {source: queryParent, kind: "iori_application", relation: "v_reserveenvironment", visible: "v_readapplication", level: 2},
 	"EnvironmentService_Get":                     {source: serviceDecision, level: 1}, // possible creator-only draft
 	"EnvironmentService_ConfirmRegistration":     {source: serviceDecision, level: 1}, // permission on owning application
 	"EnvironmentService_ValidateSpec":            exactPermission(pathObject, "iori_environment", "v_writespec", "v_readenvironment"),

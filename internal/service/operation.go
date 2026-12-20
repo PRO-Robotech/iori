@@ -174,7 +174,10 @@ func (o *Operations) authorizeReceipt(ctx context.Context, caller attempt, scope
 		if project.AccountID == expected.AccountID {
 			return nil
 		}
-	case store.CreateEnvironmentRPC:
+	case store.CreateEnvironmentRPC, store.DeleteEnvironmentRPC:
+		if scope.RPC == store.DeleteEnvironmentRPC && scope.ClientID != caller.actor.ClientID {
+			return apierror.NotFound()
+		}
 		app, err := s.authorizedEnvironmentReservation(ctx, caller, expected.ApplicationID, "")
 		if err != nil {
 			return err
@@ -295,6 +298,12 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 			env.RecoveryProfile = proto.String(receipt.RecoveryProfile)
 		}
 		result = env
+	case store.DeleteEnvironmentRPC:
+		if receipt.Result != store.ResultDiscarded {
+			return nil, apierror.Dependency()
+		}
+		description = "Delete environment reservation"
+		result = &ioriv1.EnvironmentDeletionReceipt{CommittedAt: at, Environment: environment, Result: receipt.Result}
 	case store.EnrollWorkloadIdentityRPC:
 		if receipt.Result != store.ResultWorkloadEnrolled || address.EnvironmentID != "" {
 			return nil, apierror.Dependency()

@@ -208,6 +208,7 @@ var reasonCodes = map[string]codes.Code{
 	"NAME_CONFLICT":                   codes.AlreadyExists,
 	"IDEMPOTENCY_CONFLICT":            codes.Aborted,
 	"SPEC_CONFLICT":                   codes.Aborted,
+	"ENVIRONMENT_NOT_DRAFT":           codes.Aborted,
 	"ASSIGNMENT_CONFLICT":             codes.Aborted,
 	"OBSERVATION_CONFLICT":            codes.Aborted,
 	"OBSERVATION_OUT_OF_ORDER":        codes.Aborted,

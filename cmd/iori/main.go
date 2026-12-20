@@ -73,6 +73,7 @@ const usage = `Usage:
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
   iori image import --app APP_ID --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST
   iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
+  iori delete env/ENV_ID --app app/APP_ID --if-revision 0 --confirm env/ENV_ID [-o table|name|json]
   iori copy env/SOURCE --revision N --to app/DEST --name NAME [--intent-file PATH] [--reserve-only] [-o table|name|json]
   iori copy app/SOURCE --from-env env/SOURCE_ENV --revision N --to project/DEST --name NAME [--env-name NAME] [--intent-file PATH] [--reserve-only] [-o table|name|json]
   iori copy env/SOURCE --revision N --into env/DEST --out-file PATH [--if-revision N] [--reuse-image] [--copy-command] [--connections FILE] [-o table|name|json]
@@ -249,6 +250,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runImageImport(ctx, cmd, stdout, stderr)
 	case "copy":
 		return runCopy(ctx, cmd, stdout, stderr)
+	case "delete":
+		return runEnvironmentDeletion(ctx, cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "stop", "start", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
@@ -427,7 +430,7 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
 	switch cmd.name {
-	case "top", "copy", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "auth register", "auth verify-email", "auth recover", "project create", "project status":
+	case "top", "copy", "delete", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "auth register", "auth verify-email", "auth recover", "project create", "project status":
 		defaultOutput = "table"
 	case "context use", "context current", "context clear":
 		defaultOutput = "table"
@@ -443,6 +446,8 @@ func parseCommand(args []string) (command, error) {
 		return parseStatus(&cmd, flags, args)
 	case "copy":
 		return parseCopy(&cmd, flags, args)
+	case "delete":
+		return parseEnvironmentDeletion(&cmd, flags, args)
 	case "spec export":
 		return parseSpecExport(&cmd, flags, args)
 	case "stop", "start":

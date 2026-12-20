@@ -399,7 +399,7 @@ func copyIoriHeaders(dst, src http.Header, route Route, query string) {
 	}
 	switch route.Name {
 	case "ApplicationService_Create", "ApplicationService_ConfirmRegistration", "ApplicationService_EnrollWorkloadIdentity",
-		"EnvironmentService_Create", "EnvironmentService_ConfirmRegistration", "EnvironmentService_ReplaceSpec", "EnvironmentService_AssignController",
+		"EnvironmentService_Create", "EnvironmentService_Delete", "EnvironmentService_ConfirmRegistration", "EnvironmentService_ReplaceSpec", "EnvironmentService_AssignController",
 		"SecretService_Create", "SecretService_ConfirmRegistration", "SecretService_Update", "SecretService_Delete",
 		"ConfigService_Create", "ConfigService_ConfirmRegistration", "ConfigService_Update", "ConfigService_Delete":
 		copyHeaders(dst, src, idempotencyHeader)

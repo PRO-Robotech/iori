@@ -41,6 +41,7 @@ Iori регистрирует поставляемый `corelib.operation.Operat
 | `ApplicationService.EnrollWorkloadIdentity` | `POST /applications/{application_id}:enrollWorkloadIdentity` |
 | `EnvironmentService.List` | `GET /environments?applicationId=…` |
 | `EnvironmentService.Create` | `POST /environments` |
+| `EnvironmentService.Delete` | Исходный создатель с тем же OAuth-клиентом, ACR 2 и текущим `reserveEnvironment` на подтверждённом приложении. Явные ID приложения и окружения, `expectedRevision=0`, ключ. | `Operation.response = EnvironmentDeletionReceipt` освобождает имя отдельной неподтверждённой резервации без зависимостей. | Старый ID и квитанции сохраняются. Новая резервация имени получает новый ID. |
 | `EnvironmentService.Get` | `GET /environments/{environment_id}` |
 | `EnvironmentService.ConfirmRegistration` | `POST /environments/{environment_id}:confirmRegistration` |
 | `EnvironmentService.ValidateSpec` | `POST /environments/{environment_id}:validateSpec` |

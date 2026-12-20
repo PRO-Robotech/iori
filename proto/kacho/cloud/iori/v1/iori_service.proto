@@ -120,6 +120,15 @@ service EnvironmentService {
     option (corelib.authz.v1.required_acr_min) = "1";
   }
 
+  // V39 · Освободить имя своей неподтверждённой дополнительной резервации.
+  rpc Delete(DeleteEnvironmentRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {delete: "/iori/v1/environments/{environment_id}"};
+    option (corelib.api.v1.operation) = {response: "EnvironmentDeletionReceipt"};
+    option (corelib.authz.v1.permission) = "iori.environments.delete";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "2";
+  }
+
   // V09 · Прочитать окружение и состояние записи из одного снимка.
   rpc Get(GetEnvironmentRequest) returns (EnvironmentView) {
     option (google.api.http) = {get: "/iori/v1/environments/{environment_id}"};

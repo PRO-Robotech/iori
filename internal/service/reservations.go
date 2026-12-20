@@ -33,6 +33,7 @@ type ReservationRepository interface {
 	GetApplication(context.Context, string) (store.Application, error)
 	ReserveApplication(context.Context, store.ReservationRequest) (*store.Receipt, error)
 	ReserveEnvironment(context.Context, store.ReservationRequest) (*store.Receipt, error)
+	DeleteEnvironmentReservation(context.Context, store.ReservationRequest) (*store.Receipt, error)
 }
 
 // ProjectReference is the canonical address of a Kaname Project.

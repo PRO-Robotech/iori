@@ -107,6 +107,13 @@ message CreateEnvironmentRequest {
   optional string recovery_profile = 3;
 }
 
+message DeleteEnvironmentRequest {
+  string environment_id = 1;
+  string application_id = 2;
+  // Обязательная предпосылка 0 означает отсутствие любой ревизии.
+  optional int64 expected_revision = 3;
+}
+
 // Клиент передаёт либо подписанное свидетельство, либо точную версию своей регистрации в Kaname.
 message ConfirmRegistrationInput {
   string catalog_revision = 1;
@@ -143,6 +150,12 @@ message EnvironmentReservationReceipt {
   google.protobuf.Timestamp committed_at = 1;
   EnvironmentAddress environment = 2;
   optional string recovery_profile = 3;
+}
+
+message EnvironmentDeletionReceipt {
+  google.protobuf.Timestamp committed_at = 1;
+  EnvironmentAddress environment = 2;
+  string result = 3;
 }
 
 // Читает точную исходную резервацию и подтверждённые этапы регистрации.

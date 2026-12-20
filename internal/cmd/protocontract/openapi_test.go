@@ -102,7 +102,7 @@ func TestIoriOpenAPITracksProtoAndAcceptance(t *testing.T) {
 	for name := range methods {
 		t.Errorf("RPC missing from OpenAPI: %s", name)
 	}
-	if public != 31 || len(doc.Private) != 5 || mutations != 17 || len(httpOnly) > 0 {
+	if public != 32 || len(doc.Private) != 5 || mutations != 18 || len(httpOnly) > 0 {
 		t.Errorf("public=%d private=%d mutations=%d missing observability routes=%v", public, len(doc.Private), mutations, httpOnly)
 	}
 }

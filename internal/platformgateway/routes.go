@@ -133,6 +133,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	exact(http.MethodGet, environments, "EnvironmentService_List"),
 	exact(http.MethodPost, environments, "EnvironmentService_Create"),
 	pattern(http.MethodGet, environment, "EnvironmentService_Get"),
+	pattern(http.MethodDelete, environment, "EnvironmentService_Delete"),
 	pattern(http.MethodPost, environment+":confirmRegistration", "EnvironmentService_ConfirmRegistration"),
 	pattern(http.MethodPost, environment+":validateSpec", "EnvironmentService_ValidateSpec"),
 	pattern(http.MethodPost, environment+":replaceSpec", "EnvironmentService_ReplaceSpec"),

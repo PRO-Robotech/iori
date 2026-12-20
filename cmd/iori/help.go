@@ -151,6 +151,9 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "You can paste get -o name references such as account/ID, project/ID, member/ID, app/ID and env/ID. Revoke with grant/ID and repeat the same binding in --confirm.")
 	case "app create", "env create":
 		fmt.Fprintln(stdout, "Use a project/ID for --project or an app/ID for --app, as printed by get -o name. Bare IDs also work.")
+	case "delete":
+		fmt.Fprintln(stdout, "Delete your own unused, unconfirmed environment reservation with auth login --acr 2.")
+		fmt.Fprintln(stdout, "Repeat the exact command after an interruption. Use a new env create intent file to reserve the same name again.")
 	}
 	switch prefix {
 	case "version":

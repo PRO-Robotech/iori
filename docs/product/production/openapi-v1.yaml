@@ -570,6 +570,69 @@ paths:
           $ref: '#/components/responses/Status500'
         '503':
           $ref: '#/components/responses/Status503'
+    delete:
+      operationId: EnvironmentService_Delete
+      summary: Освободить имя собственной незавершённой резервации окружения
+      description: >
+        Требуется ACR 2, текущее право reserveEnvironment на подтверждённом приложении
+        и исходный пользователь с тем же OAuth-клиентом. Удалению подлежит дополнительная
+        неподтверждённая резервация без ревизий, назначений и Vault-объектов.
+        Повтор возвращает её квитанцию после свежей проверки допуска.
+        Действия Kaname относятся к прежнему ID. Повторное выделение имени создаёт новый ID.
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/Delete
+      x-kaname-action: reserveEnvironment
+      x-kaname-resource: iori_application
+      x-kaname-permission: iori.environments.delete
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F05
+      x-acceptance-case: V39
+      x-operation-response: kacho.cloud.iori.v1.EnvironmentDeletionReceipt
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - name: applicationId
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: '^iap-[0-9a-hjkmnp-tv-z]{17}$'
+      - name: expectedRevision
+        in: query
+        required: true
+        description: Предпосылка отсутствия ревизии. Другой номер даёт 409.
+        schema:
+          type: integer
+          format: int64
+          const: 0
+      responses:
+        '200':
+          description: Имя освобождено, операция зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnvironmentDeletionReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments/{environment_id}:confirmRegistration:
     post:
       operationId: EnvironmentService_ConfirmRegistration
@@ -4891,6 +4954,29 @@ components:
                 $ref: '#/components/schemas/EnvironmentAddress'
               recoveryProfile:
                 $ref: '#/components/schemas/RegistrationRecoveryProfile'
+    EnvironmentDeletionReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - committedAt
+            - environment
+            - result
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.EnvironmentDeletionReceipt
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              environment:
+                $ref: '#/components/schemas/EnvironmentAddress'
+              result:
+                const: discarded
     ReplaceSpecReceiptOperation:
       allOf:
       - $ref: '#/components/schemas/TerminalOperation'

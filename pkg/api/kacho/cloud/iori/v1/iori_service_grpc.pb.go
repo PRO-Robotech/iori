@@ -314,6 +314,7 @@ var ApplicationService_ServiceDesc = grpc.ServiceDesc{
 const (
 	EnvironmentService_List_FullMethodName                    = "/kacho.cloud.iori.v1.EnvironmentService/List"
 	EnvironmentService_Create_FullMethodName                  = "/kacho.cloud.iori.v1.EnvironmentService/Create"
+	EnvironmentService_Delete_FullMethodName                  = "/kacho.cloud.iori.v1.EnvironmentService/Delete"
 	EnvironmentService_Get_FullMethodName                     = "/kacho.cloud.iori.v1.EnvironmentService/Get"
 	EnvironmentService_ConfirmRegistration_FullMethodName     = "/kacho.cloud.iori.v1.EnvironmentService/ConfirmRegistration"
 	EnvironmentService_ValidateSpec_FullMethodName            = "/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"
@@ -332,6 +333,7 @@ const (
 type EnvironmentServiceClient interface {
 	List(ctx context.Context, in *ListEnvironmentsRequest, opts ...grpc.CallOption) (*ListEnvironmentsResponse, error)
 	Create(ctx context.Context, in *CreateEnvironmentRequest, opts ...grpc.CallOption) (*operation.Operation, error)
+	Delete(ctx context.Context, in *DeleteEnvironmentRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Get(ctx context.Context, in *GetEnvironmentRequest, opts ...grpc.CallOption) (*EnvironmentView, error)
 	ConfirmRegistration(ctx context.Context, in *ConfirmEnvironmentRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	ValidateSpec(ctx context.Context, in *ValidateSpecRequest, opts ...grpc.CallOption) (*ValidateSpecReply, error)
@@ -366,6 +368,16 @@ func (c *environmentServiceClient) Create(ctx context.Context, in *CreateEnviron
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(operation.Operation)
 	err := c.cc.Invoke(ctx, EnvironmentService_Create_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) Delete(ctx context.Context, in *DeleteEnvironmentRequest, opts ...grpc.CallOption) (*operation.Operation, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(operation.Operation)
+	err := c.cc.Invoke(ctx, EnvironmentService_Delete_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -478,6 +490,7 @@ func (c *environmentServiceClient) AssignController(ctx context.Context, in *Ass
 type EnvironmentServiceServer interface {
 	List(context.Context, *ListEnvironmentsRequest) (*ListEnvironmentsResponse, error)
 	Create(context.Context, *CreateEnvironmentRequest) (*operation.Operation, error)
+	Delete(context.Context, *DeleteEnvironmentRequest) (*operation.Operation, error)
 	Get(context.Context, *GetEnvironmentRequest) (*EnvironmentView, error)
 	ConfirmRegistration(context.Context, *ConfirmEnvironmentRegistrationRequest) (*operation.Operation, error)
 	ValidateSpec(context.Context, *ValidateSpecRequest) (*ValidateSpecReply, error)
@@ -503,6 +516,9 @@ func (UnimplementedEnvironmentServiceServer) List(context.Context, *ListEnvironm
 }
 func (UnimplementedEnvironmentServiceServer) Create(context.Context, *CreateEnvironmentRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method Create not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) Delete(context.Context, *DeleteEnvironmentRequest) (*operation.Operation, error) {
+	return nil, status.Error(codes.Unimplemented, "method Delete not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) Get(context.Context, *GetEnvironmentRequest) (*EnvironmentView, error) {
 	return nil, status.Error(codes.Unimplemented, "method Get not implemented")
@@ -587,6 +603,24 @@ func _EnvironmentService_Create_Handler(srv interface{}, ctx context.Context, de
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(EnvironmentServiceServer).Create(ctx, req.(*CreateEnvironmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_Delete_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteEnvironmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).Delete(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_Delete_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).Delete(ctx, req.(*DeleteEnvironmentRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -785,6 +819,10 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Create",
 			Handler:    _EnvironmentService_Create_Handler,
+		},
+		{
+			MethodName: "Delete",
+			Handler:    _EnvironmentService_Delete_Handler,
 		},
 		{
 			MethodName: "Get",

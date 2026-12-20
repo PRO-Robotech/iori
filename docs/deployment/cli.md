@@ -610,6 +610,21 @@ resume --intent-file second-env.intent.json
 env assign --env SECOND_ENV_ID --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --intent-file second-assignment.intent.json
 ```
 
+### Удаление незавершённой резервации окружения
+
+Создатель может освободить имя дополнительного окружения с действующим правом `reserveEnvironment` на приложении и входом `auth login --acr 2` через исходный профиль. Подходит резервация, которую Iori ещё не подтвердил, без сохранённой ревизии, назначения контроллера и объектов Vault. Для первого окружения приложения и подтверждённых окружений API вернёт `ENVIRONMENT_NOT_DRAFT`.
+
+В пользовательской консоли подставьте ID приложения из `get apps -o name` и ID окружения из квитанции `EnvironmentReservationReceipt`. Её можно перечитать командой `operation get --id RESERVATION_OPERATION_ID -o json`. В локальном терминале добавьте перед каждой командой `iori`.
+
+```text
+delete env/OLD_ENV_ID --app app/APP_ID --if-revision 0 --confirm env/OLD_ENV_ID
+env create --app app/APP_ID --name staging --reserve-only --intent-file staging-new.intent.json
+```
+
+Проверьте новый `.response.environment.environmentId` в выводе `env create` и продолжите обычную регистрацию с `resume --intent-file staging-new.intent.json`. Если ответ на удаление потерян, повторите ту же команду с прежним ID окружения. Успешный повтор вернёт исходную операцию удаления. Для нового резерва используйте новый файл намерения. Старый файл относится к прежнему ID.
+
+Iori хранит квитанции по прежнему ID и закрывает чтение и подтверждение этого окружения. Если в Kaname для прежнего ID уже существовали регистрация или точечный grant, они остаются на прежнем ID. Новое окружение получает свой ID. Привязки, нацеленные на приложение или проект, действуют в соответствии со своей исходной областью.
+
 ### Как продолжить выдачу прав после разрыва консоли
 
 Войдите в Iori тем же пользователем через основной вход и вход для регистрации. Сохраните исходные Project и ID операции резервирования. Для второго окружения также нужен ID его родительского App.
@@ -929,6 +944,7 @@ web check --env ENVIRONMENT_ID
 | `"$IORI_BUNDLE/bin/iori" env list --app ID` | `GET /environments?applicationId=ID`. Возвращает разрешённую страницу `ListEnvironmentsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |
 | `"$IORI_BUNDLE/bin/iori" app create --project ID --name NAME --env-name NAME` | `POST /applications` с `projectId`, `name`, `initialEnvironmentName`. В `ApplicationReservationReceipt` доступны `.application.applicationId` и `.initialEnvironment.environmentId`. С `--reserve-only` CLI возвращает эту квитанцию. При настроенной регистрации обычный вызов продолжает регистрацию приложения и окружения, затем подключает федерацию, если она настроена. |
 | `"$IORI_BUNDLE/bin/iori" env create --app ID --name NAME` | `POST /environments` с `applicationId`, `name`. В `EnvironmentReservationReceipt` находится `.environment.environmentId`. С `--reserve-only` CLI возвращает квитанцию резервирования. При настроенной регистрации обычный вызов продолжает регистрацию и подтверждение окружения. |
+| `"$IORI_BUNDLE/bin/iori" delete env/ENV_ID --app app/APP_ID --if-revision 0 --confirm env/ENV_ID` | `DELETE /environments/{environment_id}?applicationId=APP_ID&expectedRevision=0`. Возвращает `EnvironmentDeletionReceipt` для собственной незавершённой резервации. |
 | `"$IORI_BUNDLE/bin/iori" copy env/SOURCE --revision N --to app/DEST --name NAME` и `copy app/SOURCE --from-env env/SOURCE_ENV --revision N --to project/DEST --name NAME` | Чтение точной ревизии и обычная резервация нового Env или App под выбранным родителем. Первая ревизия записывается отдельно через `deploy`. |
 | `"$IORI_BUNDLE/bin/iori" copy env/SOURCE --revision N --into env/DEST --out-file FILE` | Чтение выбранной ревизии, проверка явно подключённой декларации через `:validateSpec` в новом окружении и сохранение приватного файла. `--if-revision` позволяет закрепить уже подготовленную базовую ревизию назначения. |
 | `"$IORI_BUNDLE/bin/iori" config create --env ID --name NAME --values-file FILE` | `POST /configs` с `environmentId`, `name` и полным объектом `values` из файла. Квитанция возвращает точные ID, версию и регистрационное состояние Config. |

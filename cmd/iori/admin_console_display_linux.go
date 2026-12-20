@@ -12,7 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
-const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth context app env copy spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
+const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth context app env copy delete spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export update delete import grant probe resume --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions events database databases db secret secrets config configs"
 
@@ -149,7 +149,7 @@ func adminConsoleWord(word, choices string, partial bool) bool {
 
 func consoleEnvTarget(verb string) bool {
 	switch verb {
-	case "logs", "top", "status", "apply", "deploy", "start", "stop", "spec export":
+	case "logs", "top", "status", "apply", "deploy", "start", "stop", "delete", "spec export":
 		return true
 	}
 	return false
@@ -183,6 +183,16 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "hidden", true
 		case "reserve-only", "reuse-image", "copy-command":
 			return "", true
+		}
+	}
+	if verb == "delete" {
+		switch {
+		case adminConsoleWord(flag, "--app", partial):
+			return "app-ref", true
+		case adminConsoleWord(flag, "--if-revision", partial):
+			return "number", true
+		case adminConsoleWord(flag, "--confirm", partial):
+			return "env-ref", true
 		}
 	}
 	if verb == "spec export" && adminConsoleWord(flag, "--out-file", partial) {

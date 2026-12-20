@@ -124,6 +124,7 @@ func TestAdminConsoleHelpAliasesAndProjectRecovery(t *testing.T) {
 		{"project create --help", "project status --operation"}, {"help project status", "single read"},
 		{"iori project status --help", "single read"}, {"help app create", "--reservation"},
 		{"env create --help", "--reserve-only"}, {"help resume", "original intent"},
+		{"delete --help", "--if-revision 0"},
 		{"project grant --help", "To give a colleague project visibility, use grant create --help."},
 		{"help project grant", "registration service account and controller"},
 		{"grant create --help", "For the controller and registration service account, use project grant --help."},

@@ -186,12 +186,16 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apierror.Authentication())
 		return
 	}
-	if strings.HasPrefix(actor.SubjectID, "user:") && actor.Level < 1 {
+	minimumACR := "1"
+	if rpc == ioriv1.EnvironmentService_Delete_FullMethodName {
+		minimumACR = "2"
+	}
+	if strings.HasPrefix(actor.SubjectID, "user:") && actor.Level < acrlevel.Rank(minimumACR) {
 		if !e.ceremonyAvailable {
 			writeError(w, apierror.Authentication())
 			return
 		}
-		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="1"`)
+		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="`+minimumACR+`"`)
 		writeError(w, apierror.InsufficientAuthentication())
 		return
 	}
@@ -216,7 +220,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := e.validateQuery(r); err != nil {
+	if err := e.validateQuery(r, rpc); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -279,7 +283,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
 		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) ||
-		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName {
+		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName || rpc == ioriv1.EnvironmentService_Delete_FullMethodName {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -372,6 +376,9 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 		case "assignController":
 			return (*ioriv1.AssignmentInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_AssignController_FullMethodName, e.assignmentsEnabled && method == http.MethodPost
 		default:
+			if e.reservationsEnabled && method == http.MethodDelete {
+				return nil, ioriv1.EnvironmentService_Delete_FullMethodName, true
+			}
 			return nil, ioriv1.EnvironmentService_Get_FullMethodName, method == http.MethodGet
 		}
 	}
@@ -401,7 +408,18 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 	return nil, "", false
 }
 
-func (e *edge) validateQuery(r *http.Request) error {
+func (e *edge) validateQuery(r *http.Request, rpc string) error {
+	if rpc == ioriv1.EnvironmentService_Delete_FullMethodName {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query) != 2 || len(query["applicationId"]) != 1 || len(query["expectedRevision"]) != 1 {
+			return apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "provide one application ID and expected revision", "fix_input", false)
+		}
+		value := query.Get("expectedRevision")
+		if value != "0" && !positiveDecimal(value) {
+			return apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/expectedRevision", "FORMAT", "use a nonnegative decimal revision")
+		}
+		return nil
+	}
 	if e.vaultEnabled && r.Method == http.MethodDelete && vaultItemPath.MatchString(r.URL.Path) {
 		value, found := strings.CutPrefix(r.URL.RawQuery, "expectedVersion=")
 		if !found || !positiveDecimal(value) {
