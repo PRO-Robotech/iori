@@ -39,8 +39,10 @@ type baoDatabaseControllerProfile struct {
 	ProxyUID             string                              `json:"proxyUid"`
 	Kubernetes           *DatabaseV2RuntimeKubernetes        `json:"kubernetes,omitempty"`
 	Directory            baoDatabaseControllerDirectoryTLS   `json:"directory"`
+	EnrollmentOrigin     string                              `json:"enrollmentOrigin,omitempty"`
 	Scopes               []baoDatabaseControllerScopeProfile `json:"scopes,omitempty"`
 	serverPin            [sha256.Size]byte
+	enrollmentPin        [sha256.Size]byte
 }
 
 type baoDatabaseControllerDirectoryTLS struct {
@@ -83,15 +85,19 @@ func LoadBaoDatabasePlatformController() (func(context.Context) error, error) {
 	if err != nil || kind != databaseKindPKIProfile || !databaseOfferMaterialPaths(path) {
 		return nil, errBaoDatabaseControllerProfile
 	}
+	var cursor string
 	return func(ctx context.Context) error {
 		profile, err := readBaoDatabaseControllerProfile(path)
 		if err != nil {
 			return err
 		}
+		if profile.Kubernetes == nil {
+			return errBaoDatabaseControllerProfile
+		}
 		if err := profile.resolveInstalledIdentity(ctx); err != nil {
 			return err
 		}
-		return profile.reconcile(ctx, kind)
+		return profile.reconcile(ctx, kind, &cursor)
 	}, nil
 }
 
@@ -133,6 +139,7 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 	certManager, proxy := p.CertManagerUID, p.ProxyUID
 	if projected {
 		return p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion && p.Scopes == nil &&
+			p.EnrollmentOrigin == DatabaseEnrollmentDirectoryOrigin && directory.Origin != p.EnrollmentOrigin &&
 			directory.PeerSPKISHA256 == "" && certManager == "" && proxy == "" && p.Kubernetes.Valid() &&
 			databaseOfferMaterialPaths(append(paths, p.Kubernetes.CAFile, p.Kubernetes.TokenFile)...)
 	}
@@ -168,6 +175,12 @@ func (p *baoDatabaseControllerProfile) resolveInstalledIdentity(ctx context.Cont
 	}
 	peer, err := p.Kubernetes.IoriPin(ctx, DatabaseV2DirectoryPin)
 	if err != nil || baoDatabaseControllerPin(peer) == p.serverPin {
+		return dborderowner.ErrUnavailable
+	}
+	enrollment, err := p.Kubernetes.IoriPin(ctx, databaseV2EnrollmentAPIPin)
+	p.enrollmentPin = baoDatabaseControllerPin(enrollment)
+	if err != nil || p.enrollmentPin == ([sha256.Size]byte{}) || p.enrollmentPin == p.serverPin ||
+		p.enrollmentPin == baoDatabaseControllerPin(peer) {
 		return dborderowner.ErrUnavailable
 	}
 	certManager, err := p.Kubernetes.certManagerUID(ctx)

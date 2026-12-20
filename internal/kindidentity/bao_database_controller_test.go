@@ -88,7 +88,8 @@ func TestBaoDatabaseControllerUsesOnlyResolvedWork(t *testing.T) {
 
 func TestBaoDatabaseControllerDirectoryWire(t *testing.T) {
 	work := newBaoDatabaseControllerTestWork()
-	request := BaoDatabaseControllerWorkRequest{Version: 1, Nonce: kindPKITestID(10), InstallationID: work.Scope.InstallationID}
+	request := BaoDatabaseControllerWorkRequest{Version: DatabaseEnrollmentDirectoryVersion, Nonce: kindPKITestID(10),
+		Audience: DatabaseEnrollmentDirectoryAudience, InstallationID: work.Scope.InstallationID}
 	response := BaoDatabaseControllerWorkResponse{Request: request, Work: &work}
 	raw, err := json.Marshal(response)
 	if err != nil {
@@ -98,7 +99,7 @@ func TestBaoDatabaseControllerDirectoryWire(t *testing.T) {
 	if !DecodeBaoDatabaseControllerPacket(raw, &decoded) || !decoded.Valid(request) {
 		t.Fatal("exact directory reply did not round trip")
 	}
-	bad := bytes.Replace(raw, []byte(`"version":1`), []byte(`"version":1,"version":1`), 1)
+	bad := bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":2,"version":2`), 1)
 	if DecodeBaoDatabaseControllerPacket(bad, &decoded) {
 		t.Fatal("accepted duplicate request property")
 	}
@@ -108,7 +109,8 @@ func TestBaoDatabaseControllerDirectoryWire(t *testing.T) {
 		t.Fatal("accepted replay of a different request")
 	}
 	started := time.Now()
-	confirmRequest := BaoDatabaseEnrollmentConfirmationRequest{Version: 1, Nonce: request.Nonce, Scope: work.Scope, Generation: work.EnrollmentGeneration}
+	confirmRequest := BaoDatabaseEnrollmentConfirmationRequest{Version: request.Version, Nonce: request.Nonce,
+		Audience: request.Audience, Scope: work.Scope, Generation: work.EnrollmentGeneration}
 	confirmation := DatabaseEnrollmentConfirmation{Scope: work.Scope, EnrollmentGeneration: work.EnrollmentGeneration,
 		AssignmentID: "target", AssignmentGeneration: 1, AssignmentRevision: 2, WALGeneration: 3,
 		ObservedAt: started.Add(time.Millisecond), ValidUntil: started.Add(time.Second)}
@@ -200,6 +202,19 @@ func TestBaoDatabaseControllerProfileRequiresExplicitPinnedScope(t *testing.T) {
 	fact.Scope.InstallationID = "foreign"
 	if _, err := loaded.resolveEnrollment(t.Context(), fact); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("V2 resolved a foreign installation: %v", err)
+	}
+	profile.Kubernetes = &DatabaseV2RuntimeKubernetes{Origin: "https://kubernetes.default.svc",
+		CAFile: filepath.Join(dir, "kube-ca"), TokenFile: filepath.Join(dir, "kube-token")}
+	profile.Directory.PeerSPKISHA256 = ""
+	profile.EnrollmentOrigin = DatabaseEnrollmentDirectoryOrigin
+	write(profile)
+	if _, err := readBaoDatabaseControllerProfile(path); err != nil {
+		t.Fatalf("active profile rejected the central API origin: %v", err)
+	}
+	profile.EnrollmentOrigin = profile.Directory.Origin
+	write(profile)
+	if _, err := readBaoDatabaseControllerProfile(path); !errors.Is(err, errBaoDatabaseControllerProfile) {
+		t.Fatal("active profile allowed a legacy enrollment origin")
 	}
 	t.Setenv(baoDatabaseControllerProfileEnv, "")
 	if err := os.Unsetenv(baoDatabaseControllerProfileEnv); err != nil {

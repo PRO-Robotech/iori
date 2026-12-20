@@ -23,6 +23,11 @@ import (
 )
 
 const (
+	DatabaseEnrollmentDirectoryAudience    = "iori://kind/database-enrollment-directory"
+	DatabaseEnrollmentDirectoryVersion     = 2
+	DatabaseEnrollmentDirectoryOrigin      = "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
+	DatabaseEnrollmentDirectoryServerURI   = "spiffe://iori-kind.local/owners/iori-api"
+	DatabaseEnrollmentDirectoryClientURI   = "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"
 	BaoDatabaseEnrollmentConfirmationPath  = "/internal/iori/v1/database-enrollment-confirm"
 	BaoDatabaseEnrollmentConfirmationLimit = 4096
 	BaoDatabaseControllerWorkPath          = "/internal/iori/v1/database-controller-work"
@@ -33,11 +38,14 @@ const (
 type BaoDatabaseControllerWorkRequest struct {
 	Version        int    `json:"version"`
 	Nonce          string `json:"nonce"`
+	Audience       string `json:"audience"`
 	InstallationID string `json:"installationId"`
+	Cursor         string `json:"cursor,omitempty"`
 }
 
 func (r BaoDatabaseControllerWorkRequest) Valid() bool {
-	return r.Version == 1 && jwsv1.ValidJTI(r.Nonce) && jwsv1.ValidID(r.InstallationID)
+	return r.Version == DatabaseEnrollmentDirectoryVersion && jwsv1.ValidJTI(r.Nonce) &&
+		r.Audience == DatabaseEnrollmentDirectoryAudience && jwsv1.ValidID(r.InstallationID) && validDatabaseWorkCursor(r.Cursor)
 }
 
 // BaoDatabaseControllerWork is a candidate from the installation directory.
@@ -64,23 +72,41 @@ func (w BaoDatabaseControllerWork) Valid(installation string) bool {
 }
 
 type BaoDatabaseControllerWorkResponse struct {
-	Request BaoDatabaseControllerWorkRequest `json:"request"`
-	Work    *BaoDatabaseControllerWork       `json:"work"`
+	Request  BaoDatabaseControllerWorkRequest `json:"request"`
+	Work     *BaoDatabaseControllerWork       `json:"work"`
+	Next     string                           `json:"next,omitempty"`
+	Deferred bool                             `json:"deferred,omitempty"`
 }
 
 func (r BaoDatabaseControllerWorkResponse) Valid(request BaoDatabaseControllerWorkRequest) bool {
-	return r.Request == request && request.Valid() && (r.Work == nil || r.Work.Valid(request.InstallationID))
+	return r.Request == request && request.Valid() && validDatabaseWorkCursor(r.Next) &&
+		(r.Next == "" || r.Next != request.Cursor) &&
+		(r.Work == nil || !r.Deferred && r.Work.Valid(request.InstallationID))
+}
+
+func validDatabaseWorkCursor(cursor string) bool {
+	if len(cursor) > 2048 {
+		return false
+	}
+	for _, ch := range cursor {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 type BaoDatabaseEnrollmentConfirmationRequest struct {
 	Version    int                `json:"version"`
 	Nonce      string             `json:"nonce"`
+	Audience   string             `json:"audience"`
 	Scope      dborderowner.Scope `json:"scope"`
 	Generation string             `json:"generation"`
 }
 
 func (r BaoDatabaseEnrollmentConfirmationRequest) Valid() bool {
-	return r.Version == 1 && jwsv1.ValidJTI(r.Nonce) && dborderbridge.ValidNativePublicationScope(r.Scope) && jwsv1.ValidJTI(r.Generation)
+	return r.Version == DatabaseEnrollmentDirectoryVersion && jwsv1.ValidJTI(r.Nonce) &&
+		r.Audience == DatabaseEnrollmentDirectoryAudience && dborderbridge.ValidNativePublicationScope(r.Scope) && jwsv1.ValidJTI(r.Generation)
 }
 
 type BaoDatabaseEnrollmentConfirmationResponse struct {
@@ -111,11 +137,11 @@ type BaoDatabaseControllerWorkSource func(context.Context) (*BaoDatabaseControll
 
 type BaoDatabaseEnrollmentConfirmationSource func(context.Context, dborderowner.Scope, string) (DatabaseEnrollmentConfirmation, error)
 
-func NewBaoDatabaseControllerWorkClient(installation string, transport ownerhttp.Config) (BaoDatabaseControllerWorkSource, error) {
-	if !jwsv1.ValidID(installation) {
+func NewBaoDatabaseControllerWorkClient(installation string, transport ownerhttp.Config, cursor *string) (BaoDatabaseControllerWorkSource, error) {
+	if !jwsv1.ValidID(installation) || cursor == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	client, timeout, err := newBaoDatabaseControllerDirectoryClient(transport, BaoDatabaseControllerWorkPath, BaoDatabaseControllerWorkLimit)
+	client, timeout, err := newDatabaseEnrollmentDirectoryClient(transport, BaoDatabaseControllerWorkPath, BaoDatabaseControllerWorkLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -129,9 +155,15 @@ func NewBaoDatabaseControllerWorkClient(installation string, transport ownerhttp
 		if err != nil {
 			return nil, dborderowner.ErrUnavailable
 		}
-		request := BaoDatabaseControllerWorkRequest{Version: 1, Nonce: nonce.String(), InstallationID: installation}
+		request := BaoDatabaseControllerWorkRequest{Version: DatabaseEnrollmentDirectoryVersion, Nonce: nonce.String(),
+			Audience: DatabaseEnrollmentDirectoryAudience, InstallationID: installation, Cursor: *cursor}
 		var reply BaoDatabaseControllerWorkResponse
 		if err := postBaoDatabaseControllerPacket(ctx, client, request, &reply); err != nil || !reply.Valid(request) {
+			*cursor = ""
+			return nil, dborderowner.ErrUnavailable
+		}
+		*cursor = reply.Next
+		if reply.Deferred {
 			return nil, dborderowner.ErrUnavailable
 		}
 		return reply.Work, nil
@@ -142,7 +174,7 @@ func NewBaoDatabaseEnrollmentConfirmationClient(installation string, transport o
 	if !jwsv1.ValidID(installation) {
 		return nil, dborderowner.ErrInvalid
 	}
-	client, timeout, err := newBaoDatabaseControllerDirectoryClient(transport, BaoDatabaseEnrollmentConfirmationPath, BaoDatabaseEnrollmentConfirmationLimit)
+	client, timeout, err := newDatabaseEnrollmentDirectoryClient(transport, BaoDatabaseEnrollmentConfirmationPath, BaoDatabaseEnrollmentConfirmationLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +193,8 @@ func NewBaoDatabaseEnrollmentConfirmationClient(installation string, transport o
 		if err != nil {
 			return none, dborderowner.ErrUnavailable
 		}
-		request := BaoDatabaseEnrollmentConfirmationRequest{Version: 1, Nonce: nonce.String(), Scope: scope, Generation: generation}
+		request := BaoDatabaseEnrollmentConfirmationRequest{Version: DatabaseEnrollmentDirectoryVersion, Nonce: nonce.String(),
+			Audience: DatabaseEnrollmentDirectoryAudience, Scope: scope, Generation: generation}
 		if !request.Valid() {
 			return none, dborderowner.ErrInvalid
 		}
@@ -177,6 +210,18 @@ func NewBaoDatabaseEnrollmentConfirmationClient(installation string, transport o
 		}
 		return fact, nil
 	}, nil
+}
+
+func newDatabaseEnrollmentDirectoryClient(transport ownerhttp.Config, path string, limit int) (*ownerhttp.Client, time.Duration, error) {
+	if transport.PeerURI != DatabaseEnrollmentDirectoryServerURI || len(transport.ClientCertificate.Certificate) == 0 {
+		return nil, 0, dborderowner.ErrInvalid
+	}
+	leaf, err := x509.ParseCertificate(transport.ClientCertificate.Certificate[0])
+	if err != nil || !ownerhttp.MatchesPeerURI(leaf, DatabaseEnrollmentDirectoryClientURI) ||
+		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(leaf.UnknownExtKeyUsage) != 0 {
+		return nil, 0, dborderowner.ErrInvalid
+	}
+	return newBaoDatabaseControllerDirectoryClient(transport, path, limit)
 }
 
 func newBaoDatabaseControllerDirectoryClient(transport ownerhttp.Config, path string, limit int) (*ownerhttp.Client, time.Duration, error) {

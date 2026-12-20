@@ -24,6 +24,21 @@ type InstallationWorkloadTarget struct {
 	RequiredPlatforms []string
 }
 
+// EnrollmentOrders checks an authorized target and derives its canonical DB
+// requests after confirming the installed workload and its live federation.
+func (w InstallationWorkloadTarget) EnrollmentOrders(target *ioriv1.ControllerTarget, scope dborderowner.Scope, subject,
+	cluster, audience string,
+) ([]SourceOrder, error) {
+	pin, err := w.pin()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateInstallationWorkloadIdentity(target, cluster, audience); err != nil {
+		return nil, err
+	}
+	return projectTarget(target, scope, subject, pin)
+}
+
 const initialAssignmentGeneration = 1
 
 type installationWorkloadPin struct {

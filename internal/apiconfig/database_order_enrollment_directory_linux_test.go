@@ -22,7 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
-func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
+func TestDatabaseEnrollmentReportDoesNotHostEnrollmentDirectory(t *testing.T) {
 	f := newNativeProviderSourceFixture(t)
 	sessions, err := newActiveDatabaseWriterSessions(f.session.Scope.InstallationID)
 	if err != nil {
@@ -37,7 +37,6 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 	first.Approval.Generation = base.WALGeneration
 	first.Enrollment.Scope = scope
 	generation := uuid.NewString()
-	var reads atomic.Int32
 	var deny, block, removed atomic.Bool
 	begin, release := make(chan struct{}, 1), make(chan struct{})
 	var closeGate atomic.Bool
@@ -56,7 +55,6 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 			return []dborderowner.Key{{Scope: e.Binding.Scope, RequestID: "primary"}}, nil
 		},
 		confirm: func(ctx context.Context, e dborderbridge.ConfirmedScopeEnrollment) (string, error) {
-			reads.Add(1)
 			if block.Load() {
 				begin <- struct{}{}
 				select {
@@ -94,30 +92,27 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 	transport.Origin = assignmentAdmissionProviderTestServe(t, server).URL
 	metadata.Origin = transport.Origin
 	transport.PeerSPKISHA256 = sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	work, err := kindidentity.NewBaoDatabaseControllerWorkClient(scope.InstallationID, transport)
-	if err != nil {
-		t.Fatal(err)
-	}
-	confirm, err := kindidentity.NewBaoDatabaseEnrollmentConfirmationClient(scope.InstallationID, transport)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := work(ctx); err != nil || got != nil {
-		t.Fatalf("idle directory returned work: %v", err)
-	}
 	if err := sessions.enrollments.remember(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	item, err := work(ctx)
-	if err != nil || item == nil || item.EnrollmentGeneration != generation || item.Scope != scope ||
-		len(item.PublicationKeys) != 1 || item.PublicationKeys[0] != base.Publication.Key {
-		t.Fatalf("wrong first work item: %+v, %v", item, err)
+	work := kindidentity.BaoDatabaseControllerWorkRequest{Version: kindidentity.DatabaseEnrollmentDirectoryVersion,
+		Audience: kindidentity.DatabaseEnrollmentDirectoryAudience, InstallationID: scope.InstallationID, Nonce: uuid.NewString()}
+	request := kindidentity.BaoDatabaseEnrollmentConfirmationRequest{Version: work.Version,
+		Audience: work.Audience, Nonce: work.Nonce, Scope: scope, Generation: generation}
+	for path, packet := range map[string]any{
+		kindidentity.BaoDatabaseControllerWorkPath: work, kindidentity.BaoDatabaseEnrollmentConfirmationPath: request,
+	} {
+		if body, status, err := publicationRawClient(t, transport, path).PostStatus(ctx, directoryWireJSON(t, packet)); err != nil ||
+			status != http.StatusForbidden || len(body) > 0 {
+			t.Fatalf("removed path %s returned %d, %v", path, status, err)
+		}
 	}
+	confirm := sessions.enrollments.confirmCurrent
 	fact, err := confirm(ctx, scope, generation)
 	if err != nil || fact.AssignmentID != base.AssignmentID || fact.AssignmentRevision != base.AssignmentRevision ||
 		fact.AssignmentGeneration != base.AssignmentGeneration || fact.WALGeneration != base.WALGeneration ||
 		fact.WorkloadServiceAccountID != base.WorkloadServiceAccountID || fact.WorkloadClientID != base.WorkloadClientID ||
-		fact.WriterSessionID != "" || reads.Load() != 2 {
+		fact.WriterSessionID != "" {
 		t.Fatalf("failed to freshly confirm a pre-writer assignment: %+v, %v", fact, err)
 	}
 	submit, err := kindidentity.NewBaoDatabaseEnrollmentReportClient(scope, transport,
@@ -149,24 +144,7 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 	denied(other.Binding.Scope, generation)
 	deny.Store(true)
 	denied(scope, generation)
-	if item, err := work(ctx); err == nil || item != nil {
-		t.Fatal("failed WAL probe exposed work")
-	}
 	deny.Store(false)
-	wire := kindidentity.BaoDatabaseControllerWorkRequest{Version: 1, InstallationID: scope.InstallationID, Nonce: uuid.NewString()}
-	path := kindidentity.BaoDatabaseControllerWorkPath
-	raw := directoryWireJSON(t, wire)
-	if body, status, err := publicationRawClient(t, metadata, path).PostStatus(ctx, raw); err != nil || status != http.StatusForbidden || len(body) > 0 {
-		t.Fatalf("metadata peer read controller work: %v %d", err, status)
-	}
-	client := publicationRawClient(t, transport, path)
-	if body, status, err := client.PostStatus(ctx, append(raw, ' ')); err != nil || status != http.StatusBadRequest || len(body) > 0 {
-		t.Fatalf("accepted noncanonical work request: %v %d", err, status)
-	}
-	wire.InstallationID = "other-installation"
-	if body, status, err := client.PostStatus(ctx, directoryWireJSON(t, wire)); err != nil || status != http.StatusForbidden || len(body) > 0 {
-		t.Fatalf("work escaped installation: %v %d", err, status)
-	}
 	reportPath := kindidentity.BaoDatabaseEnrollmentReportPath
 	untrusted := databaseEnrollmentReportTestRequest(receipt)
 	untrusted.Assignment = fact
@@ -187,15 +165,6 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 	if observations.Load() != 3 {
 		t.Fatal("an unauthorized request reached the OpenBao reader")
 	}
-	if err := sessions.enrollments.remember(ctx, other); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []dborderowner.Scope{scope, other.Binding.Scope, scope} {
-		if item, err := work(ctx); err != nil || item == nil || item.Scope != want {
-			t.Fatalf("work starved an active assignment: %v", err)
-		}
-	}
-
 	block.Store(true)
 	result := make(chan error, 1)
 	go func() { _, err := confirm(ctx, scope, generation); result <- err }()

@@ -69,15 +69,22 @@ func (r InstallationRegistry) ReadTarget(ctx context.Context, scope dborderowner
 	if _, err := projectTarget(target, scope, "service_account:"+r.ControllerID, t.installation); err != nil {
 		return nil, err
 	}
+	if err := validateInstallationWorkloadIdentity(target, r.ClusterID, r.VaultAudience); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+func validateInstallationWorkloadIdentity(target *ioriv1.ControllerTarget, cluster, audience string) error {
 	identity := target.GetLiveWorkloadIdentity()
 	expiry := identity.GetExpiresAt()
 	if identity == nil || len(identity.ProtoReflect().GetUnknown()) != 0 ||
-		identity.GetClusterId() != r.ClusterID || identity.GetAudience() != r.VaultAudience ||
+		identity.GetClusterId() != cluster || identity.GetAudience() != audience ||
 		!ids.IsValid(identity.GetServiceAccountId(), "sva") || !ids.IsValid(identity.GetClientId(), "soc") ||
 		expiry == nil || len(expiry.ProtoReflect().GetUnknown()) != 0 || expiry.CheckValid() != nil || !time.Now().Before(expiry.AsTime()) {
-		return nil, dborderowner.ErrDenied
+		return dborderowner.ErrDenied
 	}
-	return target, nil
+	return nil
 }
 
 func (r InstallationRegistry) observe(ctx context.Context, scope dborderowner.Scope) (InstallationScopeBinding, error) {

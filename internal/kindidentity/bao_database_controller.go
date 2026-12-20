@@ -17,16 +17,20 @@ import (
 
 type baoDatabaseEnrollmentResolver func(context.Context, DatabaseEnrollmentConfirmation) (DatabaseEnrollmentDesired, error)
 
-func (p baoDatabaseControllerProfile) reconcile(ctx context.Context, kind kindPKIProfile) error {
+func (p baoDatabaseControllerProfile) reconcile(ctx context.Context, kind kindPKIProfile, cursor *string) error {
 	transport, err := p.Directory.transport()
 	if err != nil {
 		return errors.New("OpenBao database controller directory credentials unavailable")
 	}
-	source, err := NewBaoDatabaseControllerWorkClient(p.InstallationID, transport)
+	workTransport := transport
+	workTransport.Origin = p.EnrollmentOrigin
+	workTransport.PeerURI = DatabaseEnrollmentDirectoryServerURI
+	workTransport.PeerSPKISHA256 = p.enrollmentPin
+	source, err := NewBaoDatabaseControllerWorkClient(p.InstallationID, workTransport, cursor)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
-	confirm, err := NewBaoDatabaseEnrollmentConfirmationClient(p.InstallationID, transport)
+	confirm, err := NewBaoDatabaseEnrollmentConfirmationClient(p.InstallationID, workTransport)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}

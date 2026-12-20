@@ -4,9 +4,7 @@
 package apiconfig
 
 import (
-	"container/list"
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -17,9 +15,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
-// The scheduler can pin a SQL enrollment before a tenant has an OpenBao
-// namespace. This directory stores hints only. Each response requires a new
-// live assignment read, a matching native role pair and a WAL confirmation.
+// The local enrollment cache binds a report and writer session to this
+// controller's scheduled work. The central API discovers scopes from PostgreSQL.
 type databaseEnrollmentDirectory struct {
 	targetID string
 	reports  *DatabaseEnrollmentReports
@@ -28,13 +25,11 @@ type databaseEnrollmentDirectory struct {
 
 	mu        sync.Mutex
 	nextSweep time.Time
-	pending   list.List
-	byScope   map[dborderowner.Scope]*list.Element
+	byScope   map[dborderowner.Scope]*databaseEnrollmentEntry
 }
 
 type databaseEnrollmentEntry struct {
 	confirmed dborderbridge.ConfirmedScopeEnrollment
-	keys      []dborderowner.Key
 }
 
 func (w *loadedAssignmentInstallationWorkload) newDatabaseEnrollmentDirectory(registry *dborderbridge.InstallationRegistry) *databaseEnrollmentDirectory {
@@ -83,72 +78,37 @@ func (d *databaseEnrollmentDirectory) remember(ctx context.Context, confirmed db
 	// Bound stale inventory even when the platform controller is offline.
 	// No timer or independent maintenance worker is needed.
 	if !now.Before(d.nextSweep) {
-		for _, item := range d.byScope {
-			if !now.Before(item.Value.(*databaseEnrollmentEntry).confirmed.Binding.ExpiresAt) {
-				d.remove(item)
+		for scope, item := range d.byScope {
+			if !now.Before(item.confirmed.Binding.ExpiresAt) {
+				delete(d.byScope, scope)
 			}
 		}
 		d.nextSweep = now.Add(dborderowner.DatabaseProviderProbeLifetime)
 	}
-	previous := d.byScope[scope]
 	if err != nil || len(keys) == 0 || !now.Before(confirmed.Binding.ExpiresAt) {
-		if previous != nil {
-			d.remove(previous)
-		}
+		delete(d.byScope, scope)
 		if err == nil && !now.Before(confirmed.Binding.ExpiresAt) {
 			return dborderowner.ErrUnavailable
 		}
 		return err
 	}
-	// Refresh the value in place to keep its position. A replacement
-	// invalidates any response still being prepared from an earlier read.
-	entry := &databaseEnrollmentEntry{confirmed: confirmed, keys: slices.Clone(keys)}
-	if previous != nil {
-		previous.Value = entry
-		return nil
-	}
 	if d.byScope == nil {
-		d.byScope = make(map[dborderowner.Scope]*list.Element)
+		d.byScope = make(map[dborderowner.Scope]*databaseEnrollmentEntry)
 	}
-	d.byScope[scope] = d.pending.PushBack(entry)
+	// Replacing the entry invalidates replies prepared from an earlier read.
+	d.byScope[scope] = &databaseEnrollmentEntry{confirmed: confirmed}
 	return nil
 }
 
-func (d *databaseEnrollmentDirectory) remove(item *list.Element) {
-	delete(d.byScope, item.Value.(*databaseEnrollmentEntry).confirmed.Binding.Scope)
-	d.pending.Remove(item)
-}
-
-// Select at most one candidate. Never perform PostgreSQL or Iori I/O under
-// the lock. An unavailable scope must leave the next candidate a turn.
-func (d *databaseEnrollmentDirectory) candidate(scope *dborderowner.Scope, allowed func(dborderowner.Scope) bool) *databaseEnrollmentEntry {
+func (d *databaseEnrollmentDirectory) candidate(scope dborderowner.Scope) *databaseEnrollmentEntry {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	now := time.Now()
-	if scope != nil {
-		if item := d.byScope[*scope]; item != nil && allowed(*scope) {
-			entry := item.Value.(*databaseEnrollmentEntry)
-			if now.Before(entry.confirmed.Binding.ExpiresAt) {
-				return entry
-			}
-			d.remove(item)
-		}
+	entry := d.byScope[scope]
+	if entry != nil && !time.Now().Before(entry.confirmed.Binding.ExpiresAt) {
+		delete(d.byScope, scope)
 		return nil
 	}
-	for item := d.pending.Front(); item != nil; {
-		next := item.Next()
-		entry := item.Value.(*databaseEnrollmentEntry)
-		binding := entry.confirmed.Binding
-		switch {
-		case !now.Before(binding.ExpiresAt):
-			d.remove(item)
-		case allowed(binding.Scope):
-			d.pending.MoveToBack(item)
-			return entry
-		}
-		item = next
-	}
-	return nil
+	return entry
 }
 
 func (d *databaseEnrollmentDirectory) observe(ctx context.Context, entry *databaseEnrollmentEntry) (kindidentity.DatabaseEnrollmentConfirmation, error) {
@@ -190,7 +150,7 @@ func (d *databaseEnrollmentDirectory) confirmCurrent(ctx context.Context, scope 
 		return none, dborderowner.ErrDenied
 	}
 	started := time.Now()
-	entry := d.candidate(&scope, func(s dborderowner.Scope) bool { return s == scope })
+	entry := d.candidate(scope)
 	if entry == nil {
 		return none, dborderowner.ErrUnavailable
 	}
@@ -201,7 +161,7 @@ func (d *databaseEnrollmentDirectory) confirmCurrent(ctx context.Context, scope 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	current := d.byScope[scope]
-	if current == nil || current.Value != entry || ctx.Err() != nil || !observation.ValidEnrollment(scope, generation, started, time.Now()) {
+	if current != entry || ctx.Err() != nil || !observation.ValidEnrollment(scope, generation, started, time.Now()) {
 		return none, dborderowner.ErrUnavailable
 	}
 	return observation, nil

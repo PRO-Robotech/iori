@@ -38,6 +38,21 @@ func NewScopeEnrollmentDirectory(installation string, pool *pgxpool.Pool, wal st
 	return &ScopeEnrollmentDirectory{installation: installation, pool: pool, wal: wal}, nil
 }
 
+// CheckRuntime verifies that the central API sees the installed read-only
+// functions. Each request independently binds its reads to confirmed WAL.
+func (d *ScopeEnrollmentDirectory) CheckRuntime(ctx context.Context) error {
+	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
+		AND pg_catalog.has_function_privilege(
+			pg_catalog.to_regprocedure('iori_db_order.lookup_scope_directory_enrollment(text,text,text,text,text)'), 'EXECUTE')
+		AND pg_catalog.has_function_privilege(
+			pg_catalog.to_regprocedure('iori_db_order.list_scope_directory_enrollment_candidates(text,text,text,text,text,integer)'), 'EXECUTE')`
+	var valid bool
+	if err := d.pool.QueryRow(ctx, query).Scan(&valid); err != nil || !valid {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 // ListCandidates returns at most one bounded page of enrolled scope addresses
 // strictly after the cursor, in PostgreSQL's C collation. The zero cursor
 // starts a fresh sweep. Candidates require Resolve and an exact API target

@@ -43,6 +43,7 @@
 {{- define "iori.databaseOpenBaoNativeAuditPort" -}}22443{{- end -}}
 {{- define "iori.databaseOpenBaoV2BrokerURI" -}}spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy{{- end -}}
 {{- define "iori.databaseOpenBaoV2PublisherURI" -}}spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database{{- end -}}
+{{- define "iori.databaseEnrollmentDirectoryOrigin" -}}https://iori-api-projection.prt-iori.svc.cluster.local:11443{{- end -}}
 {{- define "iori.databaseOpenBaoV2ProxyKeys" -}}
 {{- dict "database-v2/admission-seed/v1" "database-v2-admission.seed" "database-v2/approval-seed/v1" "database-v2-approval.seed" | mustToJson -}}
 {{- end -}}
@@ -166,6 +167,7 @@ true
                            "enrollmentLeaseSeedFile" (printf "%s/enrollment-lease.seed" $platformKeys)
                            "enrollmentLeasePublicFile" .runtime.enrollmentLeasePublicKeyFile "auditDeviceEpoch" .public.auditEpoch)) $base -}}
 {{- $openBaoController := dict "enrollmentVersion" 2 "installationId" .root.Values.installationId
+         "enrollmentOrigin" (include "iori.databaseEnrollmentDirectoryOrigin" .root)
          "vaultPathPrefix" (printf "%s/data/orders" (include "iori.databaseBindingMount" .root))
          "openBaoServerSpkiSha256" .serverPin "directory" (merge $directory (dict "caFile" .platformTLS.caFile
            "clientCertificateFile" .platformTLS.certificateFile "clientKeyFile" .platformTLS.keyFile)) "kubernetes" .platformKube -}}

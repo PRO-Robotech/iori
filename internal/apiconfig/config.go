@@ -37,6 +37,8 @@ type Config struct {
 	VaultDigestKeys          KeyRing                         `json:"vaultDigestKeys"`
 	Runtime                  RuntimeConfig                   `json:"runtime"`
 	Platform                 PlatformConfig                  `json:"platform"`
+
+	DatabaseEnrollmentDirectory *databaseEnrollmentDirectoryProfile `json:"databaseEnrollmentDirectory,omitempty"`
 }
 
 type HTTPSListener struct {

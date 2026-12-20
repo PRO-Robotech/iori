@@ -142,6 +142,8 @@ type Config struct {
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot
 	DatabaseRequests         []DatabaseRequestOffer // Retained to read earlier installation files.
+
+	DatabaseEnrollmentDirectory *DatabaseEnrollmentDirectoryConfig
 }
 
 // CLILoginOpener assembles the optional login bridge with the admitted ordinary
@@ -369,6 +371,11 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		if err != nil {
 			return nil, err
 		}
+		if cfg.DatabaseEnrollmentDirectory != nil {
+			if err := cfg.mountDatabaseEnrollmentDirectory(startup, listener, pools.ordinary, svc, authorities.WAL); err != nil {
+				return nil, fmt.Errorf("configure database enrollment directory: %w", err)
+			}
+		}
 		cfg.Listeners.VaultProjectionAuthority = listener
 	}
 	if pipeline := cfg.ImagePipeline; pipeline != nil {
@@ -496,6 +503,8 @@ func validate(cfg Config, authorities Authorities) error {
 	switch {
 	case cfg.Database == nil:
 		return errors.New("API requires a PostgreSQL runtime configuration")
+	case cfg.DatabaseEnrollmentDirectory != nil && cfg.VaultProjectionAuthority == nil:
+		return errors.New("database enrollment directory requires the native workload projection")
 	case cfg.PublicKaname.Issuer == "" || cfg.PublicKaname.Issuer != cfg.PrivateKaname.Issuer ||
 		cfg.PublicKaname.Audience == "" || cfg.PrivateKaname.Audience == "" ||
 		cfg.PublicKaname.Audience == cfg.PrivateKaname.Audience:

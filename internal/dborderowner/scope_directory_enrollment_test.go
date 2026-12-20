@@ -54,6 +54,11 @@ func TestScopeDirectoryEnrollmentAPIPostgres(t *testing.T) {
 	t.Cleanup(pool.Close)
 	api, err := NewScopeEnrollmentDirectory(scope.InstallationID, pool, wal)
 	providerTestError(t, err, nil)
+	providerTestError(t, api.CheckRuntime(ctx), nil)
+	const listFunction = "iori_db_order.list_scope_directory_enrollment_candidates(text,text,text,text,text,integer)"
+	f.exec(f.dba, "REVOKE EXECUTE ON FUNCTION "+listFunction+" FROM iori_api")
+	providerTestError(t, api.CheckRuntime(ctx), ErrUnavailable)
+	f.exec(f.dba, "GRANT EXECUTE ON FUNCTION "+listFunction+" TO iori_api")
 
 	allocate := func(t *testing.T, scope Scope) ScopeEnrollment {
 		t.Helper()

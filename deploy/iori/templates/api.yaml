@@ -93,6 +93,12 @@
     {{- if include "iori.kindNativeDatabaseOrders" $ }}
       {{- $sources = append $sources (include "iori.cnpgQualificationCapturePeer" $ | mustFromJson) }}
     {{- end }}
+    {{- if include "iori.databaseOpenBaoV2Enabled" $ }}
+      {{- $sources = append $sources (dict
+            "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
+            "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "openbao-platform-controller"
+                                                   "app.kubernetes.io/instance" "openbao-platform-controller"))) }}
+    {{- end }}
   {{- end }}
   {{- if eq .name "image-imports" }}
     {{- $sources = list (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-oci-publish"))

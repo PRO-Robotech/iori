@@ -49,6 +49,9 @@
 {{- if (include "iori.apiEnvironmentWithdrawal" . | mustFromJson) -}}
   {{- $_ := set $files "withdrawal-issuer.crt" "iori-signing" -}}
 {{- end -}}
+{{- if include "iori.databaseOpenBaoV2Enabled" . -}}
+  {{- $_ := set $files "database-enrollment-client-ca.crt" "proxy-client" -}}
+{{- end -}}
 {{- $files | mustToJson -}}
 {{- end -}}
 

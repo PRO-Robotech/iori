@@ -36,6 +36,18 @@
   {{- fail "cliLogin in the API configuration requires the api.cliLogin Helm profile" }}
 {{- end }}
 {{- $nativeWorkloads := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $config }}
+{{- if hasKey $config "databaseEnrollmentDirectory" }}
+  {{- fail "databaseEnrollmentDirectory is owned by the installed database profile" }}
+{{- end }}
+{{- if include "iori.databaseOpenBaoV2Enabled" . }}
+  {{- if not (and $nativeWorkloads .Values.vaultProjection.enabled) }}
+    {{- fail "database enrollment requires the central API workload projection" }}
+  {{- end }}
+  {{- $pins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson }}
+  {{- $_ := set $config "databaseEnrollmentDirectory" (dict
+       "clientCaFile" "/var/run/iori/api/database-enrollment-client-ca.crt"
+       "clientSpkiSha256" (get $pins "openbao-platform-database-client.spki.sha256")) }}
+{{- end }}
 {{- $platform := get $config "platform" | default dict }}
 {{- $evidence := get $platform "evidence" | default dict }}
 {{- if hasKey $evidence "nativeJobOutcome" }}

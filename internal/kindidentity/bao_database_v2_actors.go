@@ -22,8 +22,9 @@ type DatabaseV2RuntimeKubernetes struct {
 }
 
 const (
-	DatabaseV2BrokerClientPin = "iori-controller-to-proxy-client.spki.sha256"
-	DatabaseV2DirectoryPin    = "iori-controller-database-provider-server.spki.sha256"
+	DatabaseV2BrokerClientPin  = "iori-controller-to-proxy-client.spki.sha256"
+	DatabaseV2DirectoryPin     = "iori-controller-database-provider-server.spki.sha256"
+	databaseV2EnrollmentAPIPin = "target-server.spki.sha256"
 )
 
 func (k DatabaseV2RuntimeKubernetes) RoleUID(ctx context.Context, purpose DatabaseCurrentBindingPurpose) (string, error) {
@@ -42,8 +43,8 @@ func (k DatabaseV2RuntimeKubernetes) certManagerUID(ctx context.Context) (string
 	return k.lookup(ctx, FoundationRole{Namespace: databaseCertificateRequesterNamespace, ServiceAccount: databaseCertificateRequesterAccount})
 }
 
-// IoriPin reads one of the two trusted public pins published by the Iori
-// certificate verifier. Both records are immutable before they can be used.
+// IoriPin reads an exact public pin published by the Iori certificate
+// verifier. A record must be immutable before it can be used.
 func (k DatabaseV2RuntimeKubernetes) IoriPin(ctx context.Context, key string) (string, error) {
 	var name string
 	switch key {
@@ -51,6 +52,8 @@ func (k DatabaseV2RuntimeKubernetes) IoriPin(ctx context.Context, key string) (s
 		name = ioriPublicMap
 	case DatabaseV2DirectoryPin:
 		name = d5CertificatePublicMap
+	case databaseV2EnrollmentAPIPin:
+		name = cnpgCaptureClientsMap
 	default:
 		return "", dborderowner.ErrInvalid
 	}
