@@ -388,6 +388,7 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-cnpg-qualification-postgres-client", "prt-cnpg", "iori-postgres", "iori_database_qualification_capture", []string{}, []string{}},
 		{"iori-cnpg-qualification-directory-client", "prt-cnpg", "iori-postgres", "iori_database_qualification_capture_directory", []string{}, []string{}},
 		{"iori-cnpg-audit-cut-signing", "prt-cnpg", "iori-signing", "iori-cnpg-audit-cut-signing", []string{}, []string{}},
+		{"iori-cnpg-guard-lease-signing", "prt-cnpg", "iori-signing", "iori-cnpg-guard-lease-signing", []string{}, []string{}},
 		{"iori-cnpg-qualification-capture-signing", "prt-cnpg", "iori-signing", "iori-cnpg-qualification-capture-signing", []string{}, []string{}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},

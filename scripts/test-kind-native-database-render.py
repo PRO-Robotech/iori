@@ -78,6 +78,7 @@ class KindNativeDatabaseRenderTests(fixture.NamespaceChartTests):
         endpoints = {f"{role}.spki.sha256": pin(role) for role in (
             "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
         )}
+        endpoints["cnpg-operator-fence.ed25519"] = proof_key("operator-fence")
         self.publish("prt-openbao", "openbao", "openbao-database-v2-endpoints", endpoints)
         public = {f"{role}.ed25519": proof_key(role) for role in (
             "issuance", "grant", "enrollment-lease", "permit", "outcome", "resources", "publication", "admission", "approval", "close",

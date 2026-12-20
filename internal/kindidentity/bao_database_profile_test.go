@@ -58,7 +58,7 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 
 var kindCNPGNativeAuditTestRoles = []string{
 	"iori-cnpg-audit-reader-server", "iori-cnpg-audit-lifecycle-server", "iori-cnpg-audit-events-server",
-	"iori-cnpg-audit-lifecycle-client", "iori-cnpg-audit-events-client", "iori-cnpg-audit-cut-signing",
+	"iori-cnpg-audit-lifecycle-client", "iori-cnpg-audit-events-client", "iori-cnpg-audit-cut-signing", "iori-cnpg-guard-lease-signing",
 	"iori-cnpg-qualification-target-client", "iori-cnpg-qualification-wal-client", "iori-cnpg-qualification-postgres-client",
 	"iori-cnpg-qualification-directory-client", "iori-cnpg-qualification-capture-signing",
 }

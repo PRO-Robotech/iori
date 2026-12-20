@@ -27,6 +27,7 @@ var kindCNPGNativeAuditPKIRoles = [...]kindPKIRole{
 	{name: "iori-cnpg-qualification-directory-client", namespace: "prt-cnpg", authority: "iori-postgres",
 		commonName: "iori_database_qualification_capture_directory", databaseUser: true},
 	{name: "iori-cnpg-audit-cut-signing", namespace: "prt-cnpg", authority: "iori-signing", commonName: "iori-cnpg-audit-cut-signing", ed25519: true},
+	{name: "iori-cnpg-guard-lease-signing", namespace: "prt-cnpg", authority: "iori-signing", commonName: "iori-cnpg-guard-lease-signing", ed25519: true},
 	{name: "iori-cnpg-qualification-capture-signing", namespace: "prt-cnpg", authority: "iori-signing",
 		commonName: "iori-cnpg-qualification-capture-signing", ed25519: true},
 }

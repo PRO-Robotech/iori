@@ -77,7 +77,7 @@
 {{- range $ns, $profile := $inventory -}}
   {{- $peers := $profile.peerTrust | default list -}}
   {{- if and (eq $ns "prt-cnpg") (eq $selection "iori-database") -}}
-    {{- $peers = concat $peers (list "backend-servers" "proxy-client") -}}
+    {{- $peers = concat $peers (list "backend-servers" "proxy-client" "native-admission-server") -}}
   {{- end -}}
   {{- if has $ns (list "prt-iori" "prt-kyverno") -}}
     {{- $peers = append $peers "zot-server" -}}

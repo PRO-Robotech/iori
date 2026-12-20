@@ -46,7 +46,7 @@ func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
 	case platformLoginMap, databaseV2PublicMap, databaseV2EndpointMap, databaseAuditClientMap:
 		return openBaoNamespace, "openbao", openBaoConfigMaps + name
-	case cnpgCaptureClientsMap:
+	case cnpgCaptureClientsMap, CNPGKindAuditEpochMap, CNPGKindPublicMap:
 		return "prt-cnpg", "cnpg", "/api/v1/namespaces/prt-cnpg/configmaps/" + name
 	case trustManagerPublicMap:
 		return trustManagerNamespace, "trust-manager", "/api/v1/namespaces/" + trustManagerNamespace + "/configmaps/" + name

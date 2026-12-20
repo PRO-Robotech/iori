@@ -128,7 +128,7 @@ def trust_bundle_plan(inventory, *, cnpg_audit=False):
                 raise AssertionError(f"multiple CA sources for {name}")
             consumers.update((namespace, "prt-openbao"))
     if cnpg_audit:
-        for name in ("trust-backend-servers", "trust-proxy-client", "trust-iori-postgres-anchor"):
+        for name in ("trust-backend-servers", "trust-proxy-client", "trust-iori-postgres-anchor", "trust-native-admission-server"):
             anchors[name][1].add("prt-cnpg")
     return {
         name: (key, sorted(namespace for namespace in consumers
@@ -1303,6 +1303,7 @@ class NamespaceChartTests(unittest.TestCase):
         pins = {role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in (
             "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
         )}
+        pins["cnpg-operator-fence.ed25519"] = base64.urlsafe_b64encode(sha256(b"operator-fence").digest()).decode().rstrip("=")
         key_names = ("issuance", "grant", "enrollment-lease", "permit", "outcome", "resources", "publication", "admission", "approval", "close")
         public = {name + ".ed25519": base64.urlsafe_b64encode(sha256(name.encode()).digest()).decode().rstrip("=") for name in key_names}
         public |= {"auditEpoch": "2b304cd8-53f6-46c2-97c5-d03e711151b7", "auditEpochHmac": "hmac-sha256:" + sha256(b"epoch").hexdigest()}

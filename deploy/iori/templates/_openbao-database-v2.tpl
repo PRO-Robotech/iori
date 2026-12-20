@@ -69,7 +69,8 @@
 {{- end -}}
 {{- $platformPins := include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-endpoints" "fields"
       (dict "openbao-server.spki.sha256" $hex "openbao-platform-database-server.spki.sha256" $hex
-            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex)) | mustFromJson -}}
+            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex
+            "cnpg-operator-fence.ed25519" "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")) | mustFromJson -}}
 {{- $agentKeys := dict "database-v2/fingerprint/v1" "database-v2-fingerprint.key" -}}
 {{- range $purpose := list "issuance" "permit" "outcome" "resources" "publication" -}}
   {{- $_ := set $agentKeys (printf "database-v2/%s-seed/v1" $purpose) (printf "database-v2-%s.seed" $purpose) -}}
