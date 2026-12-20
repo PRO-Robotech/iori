@@ -143,12 +143,14 @@
                  "tokenFile" (printf "%s/kube-token" $mount) "approvalFile" (printf "%s/approval.ed25519" $public)
                  "approvedDirectory" "/var/lib/iori-controller/journal") -}}
 {{- $host := printf "%s-rw.%s.svc" $root.Values.postgresql.name $root.Release.Namespace -}}
-{{- $files := dict "cnpg.json" $cnpg "capture.ed25519" (get $enrollment.verification "capture.ed25519")
+{{- $files := dict "cnpg.json" $cnpg
       "qualification.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_qualification" "host" $host "identity" (printf "%s/qualification" $mount)))
       "qualification-directory.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_scope_directory" "host" $host "identity" (printf "%s/qualification-directory" $mount))) -}}
 {{- $leaves := dict "qualification" "iori-postgres-db-order-proxy-qualification"
                     "qualification-directory" "iori-postgres-db-order-proxy-qualification-directory" -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" $leaves) | fromJsonArray -}}
 {{- $sources = append $sources (include "iori.postgresCASource" (dict "projected" true "cluster" $root.Values.postgresql.name "path" "postgres-ca.crt") | mustFromJson) -}}
+{{- $sources = append $sources (dict "configMap" (dict "name" "iori-controller-qualification-postgres"
+      "items" (list (dict "key" "capture.ed25519" "path" "capture.ed25519")))) -}}
 {{- dict "config" (dict "orderAdmission" $admission "qualificationIssuer" $issuer) "files" $files "sources" $sources | mustToJson -}}
 {{- end -}}
