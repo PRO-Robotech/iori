@@ -248,6 +248,32 @@ new file mode 120000
         self.assertEqual(config["config"]["Labels"][PATCH_LABEL], BUILD.PATCH_DIGEST)
 
 
+    def test_native_runtime_manifest_is_pinned_in_config_and_manifest(self):
+        _raw, patches = BUILD.native_runtime_patches()
+        self.assertEqual([name for name, _, _ in patches],
+                         ["native-wrapping-key-files.patch", "native-model-publication.patch"])
+        base, app = self.root / "base", self.root / "app"
+        base.write_bytes(b"base")
+        app.write_bytes(b"app")
+        layout = self.root / "native"
+        manifest_digest = BUILD.assemble(layout, base, app, 0, native_publication=True)
+        blobs = layout / "blobs/sha256"
+        manifest = json.loads((blobs / manifest_digest.removeprefix("sha256:")).read_bytes())
+        config = json.loads((blobs / manifest["config"]["digest"].removeprefix("sha256:")).read_bytes())
+        expected = "sha256:" + digest(BUILD.NATIVE_RUNTIME)
+        self.assertEqual(manifest["annotations"][BUILD.NATIVE_LABEL], expected)
+        self.assertEqual(config["config"]["Labels"][BUILD.NATIVE_LABEL], expected)
+
+    def test_native_patch_fails_if_it_changes_an_unapproved_file(self):
+        source = self.scratch / "native-scope"
+        (source / "internal").mkdir(parents=True)
+        original = source / "internal/sample.go"
+        original.write_text(ORIGINAL)
+        with self.assertRaisesRegex(ValueError, "exact regular-file scope"):
+            BUILD.apply_source_patch(source, MODIFICATION, expected_paths={b"cmd/migrator/model.go"})
+        self.assertEqual(original.read_text(), ORIGINAL)
+
+
 class KanameImageTest(unittest.TestCase):
     def setUp(self):
         self.blobs = self.layout / "blobs/sha256"

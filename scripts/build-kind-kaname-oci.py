@@ -30,6 +30,28 @@ PATCH = Path(__file__).resolve().parent.parent / (
 )
 PATCH_DIGEST = "sha256:50024ebab7b39bc8727b1cbdbc2d03601565ab6927086f7847b7fcfdf8556e85"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
+NATIVE_RUNTIME = PATCH.parent.parent / "native-runtime.json"
+NATIVE_LABEL = "io.iori.kaname.native-runtime.digest"
+NATIVE_MODEL_MIGRATION = b"internal/migrations/20261220130000_model_installation_receipt.sql"
+NATIVE_PATCH_PATHS = {
+    "native-wrapping-key-files.patch": {
+        *(f"cmd/kaname/{name}.go".encode() for name in (
+            "loginlane", "sa_key_issuance_warning_reach_test", "signing", "signing_key_command",
+            "signing_wrapping_key_refusal_test",
+        )),
+        *(f"internal/apps/kaname/config/{name}.go".encode() for name in (
+            "authn", "config", "defaults", "load", "validate", "wrapping_key_files",
+            "wrapping_key_file_linux", "wrapping_key_file_linux_test", "wrapping_key_file_other",
+        )),
+    },
+    "native-model-publication.patch": {
+        *(f"cmd/migrator/{name}.go".encode() for name in (
+            "main", "model", "model_database", "model_input", "model_install", "model_startup",
+            "model_test", "module_roles_gen1", "module_seed_approval",
+        )),
+        NATIVE_MODEL_MIGRATION,
+    },
+}
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
 MAIL_MIGRATION = b"internal/migrations/20261217120000_mail_code_references.sql"
 OPERATION_MIGRATION = b"internal/migrations/20261217130000_operation_key_delivery.sql"
@@ -200,7 +222,7 @@ def export_source(repository, scratch):
     return source, epoch
 
 
-def apply_source_patch(source, patch):
+def apply_source_patch(source, patch, *, expected_paths=None, migrations=PATCH_MIGRATIONS):
     # An explicit absent Git directory prevents discovery of a parent checkout.
     git_env = {**git_environment(source.parent), "GIT_DIR": str(source.parent / "absent.git")}
     git = ["git", "apply", "-p1", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn"]
@@ -208,10 +230,13 @@ def apply_source_patch(source, patch):
                                     cwd=source, env=git_env, input=patch)
     records, separator, summary = stats.rpartition(b"\0")
     paths = [record.split(b"\t", 2)[-1] for record in records.split(b"\0")]
-    if not separator or any(path not in PATCH_MIGRATIONS and path not in (PROJECT_MIGRATION, DEPLOY_ROSTER)
-                            and path not in CHILD_REGISTRATION_CONTRACT and not PATCH_TARGET.fullmatch(path) for path in paths):
+    if expected_paths is not None:
+        if not separator or len(paths) != len(expected_paths) or set(paths) != expected_paths:
+            raise ValueError("The native Kaname patch does not match its exact regular-file scope")
+    elif not separator or any(path not in PATCH_MIGRATIONS and path not in (PROJECT_MIGRATION, DEPLOY_ROSTER)
+                              and path not in CHILD_REGISTRATION_CONTRACT and not PATCH_TARGET.fullmatch(path) for path in paths):
         raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or change pinned migrations, the Iori grant contract and the exact test roster")
-    for migration in PATCH_MIGRATIONS:
+    for migration in migrations:
         if migration in paths and (paths.count(migration) != 1 or
                                     b" create mode 100644 " + migration not in summary.splitlines()):
             raise ValueError("Each pinned Kaname migration may only be added once")
@@ -269,18 +294,44 @@ def apply_source_patch(source, patch):
         raise ValueError("unexpected result for the pinned historical migration")
 
 
-def prepare_source(repository, scratch):
+def native_runtime_patches():
+    raw = NATIVE_RUNTIME.read_bytes()
+    pins = json.loads(raw)
+    model_head = int(NATIVE_MODEL_MIGRATION.split(b"/")[-1].split(b"_", 1)[0])
+    if (pins["upstream"] != REVISION or pins["migrationHead"] != model_head
+            or not re.fullmatch(r"[0-9a-f]{40}", pins["nativeSource"])
+            or [entry["file"] for entry in pins["patches"]] != list(NATIVE_PATCH_PATHS)):
+        raise ValueError("The native Kaname runtime lock differs from the approved patch sequence")
+    patches = []
+    for entry in pins["patches"]:
+        name = entry["file"]
+        path = PATCH.with_name(name)
+        if path.is_symlink():
+            raise ValueError(f"Unexpected symbolic link for {name}")
+        patch = path.read_bytes()
+        if sha256(io.BytesIO(patch)) != "sha256:" + entry["sha256"]:
+            raise ValueError(f"Unexpected digest for {name}")
+        patches.append((name, patch, entry["sha256"]))
+    return raw, patches
+
+
+def prepare_source(repository, scratch, *, native_publication=False):
     patch = PATCH.read_bytes()
     actual = sha256(io.BytesIO(patch))
     if actual != PATCH_DIGEST:
         raise ValueError(f"Unexpected digest for {PATCH.name}: expected {PATCH_DIGEST}, got {actual}")
     source, epoch = export_source(repository, scratch)
     apply_source_patch(source, patch)
+    if native_publication:
+        _, patches = native_runtime_patches()
+        for name, contents, _ in patches:
+            apply_source_patch(source, contents, expected_paths=NATIVE_PATCH_PATHS[name],
+                               migrations=(NATIVE_MODEL_MIGRATION,))
     return source, epoch
 
 
-def build_binaries(repository, go, scratch):
-    source, epoch = prepare_source(repository, scratch)
+def build_binaries(repository, go, scratch, *, native_publication=False):
+    source, epoch = prepare_source(repository, scratch, native_publication=native_publication)
 
     # Keep the caller's local cache locations available for the offline build.
     go_env = {
@@ -367,7 +418,7 @@ def put_json_blob(layout, blobs, media_type, value):
     return put_blob(blobs, temporary, media_type)
 
 
-def assemble(layout, base, app, epoch):
+def assemble(layout, base, app, epoch, *, native_publication=False):
     blobs = layout / "blobs/sha256"
     blobs.mkdir(parents=True)
     layers = [put_blob(blobs, layer, LAYER_TYPE) for layer in (base, app)]
@@ -379,6 +430,9 @@ def assemble(layout, base, app, epoch):
         "org.opencontainers.image.version": REVISION[:8],
         PATCH_LABEL: PATCH_DIGEST,
     }
+    if native_publication:
+        raw, _ = native_runtime_patches()
+        labels[NATIVE_LABEL] = sha256(io.BytesIO(raw))
     created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     config = put_json_blob(layout, blobs, CONFIG_TYPE, {
         **PLATFORM,
@@ -411,18 +465,21 @@ def assemble(layout, base, app, epoch):
     return manifest["digest"]
 
 
-def build(repository, docker_archive, go, output):
+def build(repository, docker_archive, go, output, *, native_publication=False):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"OCI output already exists: {output}")
     with tempfile.TemporaryDirectory(prefix="kaname-oci-", dir=output.parent) as directory:
         scratch = Path(directory)
         base = scratch / "alpine.tar"
         extract_alpine_layer(docker_archive, base)
-        epoch = build_binaries(repository, go, scratch)
+        if native_publication:
+            epoch = build_binaries(repository, go, scratch, native_publication=True)
+        else:
+            epoch = build_binaries(repository, go, scratch)
         app = scratch / "kaname.tar"
         kaname_layer(app, scratch, epoch)
         layout = scratch / "oci"
-        digest = assemble(layout, base, app, epoch)
+        digest = assemble(layout, base, app, epoch, native_publication=native_publication)
         layout.rename(output)
     return digest
 
@@ -433,10 +490,12 @@ def main():
     parser.add_argument("output_directory", type=Path, help="new path for the kaname OCI layout")
     parser.add_argument("--alpine-archive", required=True, type=Path, help="OCI-format docker image save archive")
     parser.add_argument("--go", required=True, type=Path, help="path to the local Go 1.26.12 executable")
+    parser.add_argument("--native-publication", action="store_true", help="apply the pinned native identity startup patches")
     args = parser.parse_args()
     output = args.output_directory.parent.resolve() / args.output_directory.name
     try:
-        digest = build(args.kaname_repository.resolve(), args.alpine_archive.resolve(), args.go.resolve(), output)
+        digest = build(args.kaname_repository.resolve(), args.alpine_archive.resolve(), args.go.resolve(), output,
+                       native_publication=args.native_publication)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(f"{digest}  {output}")

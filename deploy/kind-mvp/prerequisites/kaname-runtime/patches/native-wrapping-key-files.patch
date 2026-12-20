@@ -1,0 +1,789 @@
+diff --git a/cmd/kaname/loginlane.go b/cmd/kaname/loginlane.go
+index d7645be16bf717da6548490daeb56cd6bb75780e..2bf310f037d2922627b271329166e093891fe0a1 100644
+--- a/cmd/kaname/loginlane.go
++++ b/cmd/kaname/loginlane.go
+@@ -529,10 +529,11 @@ func buildLoginLane(ctx context.Context, cfg config.Config, mailCodes domain.Mai
+ 	if err != nil {
+ 		return nil, fmt.Errorf("sign-in lane: second factor wrapper: %w", err)
+ 	}
++	setting, env := cfg.AuthN.SecondFactorEncryptionKeySource()
+ 	logger.Info("second-factor wrapping keys declared",
+ 		slog.Int("keys", sfWrapper.KeyCount()),
+-		slog.String("knob", "authn.second-factor-encryption-key-hex"),
+-		slog.String("env", cfg.AuthN.SecondFactorEncryptionKeyEnvName()))
++		slog.String("knob", setting),
++		slog.String("env", env))
+ 	totp := baokeys.NewTOTP(sfWrapper)
+ 	// Моменты, сравниваемые с отсечкой (сессия, отсечка), — общим источником на
+ 	// все реплики (kaname#589); часы процесса остаются полосе для окон частоты
+diff --git a/cmd/kaname/sa_key_issuance_warning_reach_test.go b/cmd/kaname/sa_key_issuance_warning_reach_test.go
+index f530fd47824c1bcd14cc6e3e25c48b9018515d94..a0f8c0b91bafb68a73d74c3bbce5884373821abc 100644
+--- a/cmd/kaname/sa_key_issuance_warning_reach_test.go
++++ b/cmd/kaname/sa_key_issuance_warning_reach_test.go
+@@ -164,10 +164,9 @@ func saKeysWarnings(t *testing.T, cfg config.Config) []map[string]any {
+ // differingFacts — пути полей настройки, в которых два входа расходятся.
+ // Структуры обходятся вглубь, прочее сравнивается целиком.
+ //
+-// Предпосылка разбора — все поля настройки экспортируемы (сегодня так: полей
+-// 127, неэкспортируемых 0). Неэкспортируемое поле сравнить нечем, и молчать о
+-// нём нельзя: оно называется расхождением ВСЕГДА, и проба близнеца краснеет с
+-// его путём, пока разбор его не узнает.
++// Неэкспортируемые сравнимые поля судятся напрямую, без Interface.
++// Неэкспортируемое несравнимое поле считается расхождением, пока проверка
++// не сможет его сравнить.
+ func differingFacts(a, b reflect.Value, path string) []string {
+ 	if a.Kind() != reflect.Struct {
+ 		if reflect.DeepEqual(a.Interface(), b.Interface()) {
+@@ -182,15 +181,32 @@ func differingFacts(a, b reflect.Value, path string) []string {
+ 		if path != "" {
+ 			name = path + "." + f.Name
+ 		}
++		left, right := a.Field(i), b.Field(i)
+ 		if !f.IsExported() {
+-			out = append(out, name+" (неэкспортируемое, не сравнимо)")
++			if !left.Comparable() || !right.Comparable() {
++				out = append(out, name+" (неэкспортируемое, не сравнимо)")
++			} else if !left.Equal(right) {
++				out = append(out, name)
++			}
+ 			continue
+ 		}
+-		out = append(out, differingFacts(a.Field(i), b.Field(i), name)...)
++		out = append(out, differingFacts(left, right, name)...)
+ 	}
+ 	return out
+ }
+ 
++func TestDifferingFactsChecksPrivateComparableFields(t *testing.T) {
++	type fixture struct{ snapshot *int }
++	before := fixture{}
++	after := fixture{snapshot: new(int)}
++	if same := differingFacts(reflect.ValueOf(before), reflect.ValueOf(before), ""); len(same) != 0 {
++		t.Fatalf("identical private field reported as changed: %v", same)
++	}
++	if changed := differingFacts(reflect.ValueOf(before), reflect.ValueOf(after), ""); len(changed) != 1 || changed[0] != "snapshot" {
++		t.Fatalf("private field change was not detected: %v", changed)
++	}
++}
++
+ // requireOneFactTwin — близнец отличается от входа случая ровно фактом fact
+ // (путь поля настройки, например `AuthN.Mode`) и ничем больше.
+ func requireOneFactTwin(t *testing.T, caseIn, twin config.Config, fact string) {
+diff --git a/cmd/kaname/signing.go b/cmd/kaname/signing.go
+index 9d5da8150879acbd7955b8e4642a030c60d7dcb1..01a1d5563669efcd362fd5bef12f399cbe414ff8 100644
+--- a/cmd/kaname/signing.go
++++ b/cmd/kaname/signing.go
+@@ -140,10 +140,11 @@ func buildKeystoreAt(
+ 	// невидимо ниоткуда — то есть работу по выводу прежних некому начать. Оно
+ 	// же и первое, что нужно оператору, если старт откажет на нечитаемом
+ 	// наборе: перечень мог приехать без прежнего ключа.
++	setting, env := cfg.AuthN.JWKSEncryptionKeySource()
+ 	logger.Info("private-half wrapping keys declared",
+ 		slog.Int("keys", wrapper.KeyCount()),
+-		slog.String("knob", "authn.jwks-encryption-key-hex"),
+-		slog.String("env", cfg.AuthN.JWKSEncryptionKeyEnvName()))
++		slog.String("knob", setting),
++		slog.String("env", env))
+ 
+ 	alg, err := domain.ParseSigningAlgorithm(ts.Algorithm)
+ 	if err != nil {
+@@ -284,6 +285,14 @@ const signingKeyHandoverLimit = max(signingKeyPassTimeout, signingKeyCommandTime
+ // прерванным проходом, выводит СЛЕДУЮЩИЙ проход.
+ const signingKeyStrandedAfter = 2 * signingKeyHandoverLimit
+ 
++func signingWrappingKeySetting(authn config.AuthNConfig) string {
++	setting, env := authn.JWKSEncryptionKeySource()
++	if env == "" {
++		return setting
++	}
++	return fmt.Sprintf("%s (ENV %s)", setting, env)
++}
++
+ // signingKeyStartupRefusal облекает отказ обеспечения подписывающего ключа в
+ // текст, который видит ОПЕРАТОР, поднимающий стенд.
+ //
+@@ -301,11 +310,11 @@ const signingKeyStrandedAfter = 2 * signingKeyHandoverLimit
+ func signingKeyStartupRefusal(authn config.AuthNConfig, err error) error {
+ 	if errors.Is(err, signingkeys.ErrWrappingKeyMismatch) {
+ 		return fmt.Errorf(
+-			"подписывающий ключ: ручка authn.jwks-encryption-key-hex (ENV %s) не открывает уже записанные "+
++			"подписывающий ключ: ручка %s не открывает уже записанные "+
+ 				"подписные ключи. Служба ОТКАЗЫВАЕТСЯ стартовать: завести новый ключ поверх нечитаемых значило "+
+ 				"бы молча обесценить все ранее выданные токены — «пересоздали стенд» и «потеряли все подписи» "+
+ 				"стали бы неотличимы. Верните прежнее значение ручки: %w",
+-			authn.JWKSEncryptionKeyEnvName(), err)
++			signingWrappingKeySetting(authn), err)
+ 	}
+ 	return fmt.Errorf("подписывающий ключ: %w", err)
+ }
+diff --git a/cmd/kaname/signing_key_command.go b/cmd/kaname/signing_key_command.go
+index c1ff30e16bc97066b8d512c8db2bdc972aef2610..4500de8ffb0cb37350446c75b80898aa16ce582a 100644
+--- a/cmd/kaname/signing_key_command.go
++++ b/cmd/kaname/signing_key_command.go
+@@ -233,10 +233,10 @@ func underCommandLimit(ctx context.Context, err error) error {
+ // переменной берётся из той же настройки: чинить оператору то же самое.
+ func signingKeyCommandKeystoreRefusal(authn config.AuthNConfig, err error) string {
+ 	if errors.Is(err, signingkeys.ErrWrappingKeyMismatch) {
+-		return fmt.Sprintf("ключница: ручка authn.jwks-encryption-key-hex (ENV %s) не открывает уже записанные "+
++		return fmt.Sprintf("ключница: ручка %s не открывает уже записанные "+
+ 			"подписные ключи — команда не исполнялась: замена, порождённая этим ключом обёртки, была бы "+
+ 			"нечитаема каждой репликой службы. Команде нужна та же настройка, что у службы: %v",
+-			authn.JWKSEncryptionKeyEnvName(), err)
++			signingWrappingKeySetting(authn), err)
+ 	}
+ 	return fmt.Sprintf("ключница: %v", err)
+ }
+diff --git a/cmd/kaname/signing_wrapping_key_refusal_test.go b/cmd/kaname/signing_wrapping_key_refusal_test.go
+index 80b4e56160b5de0f8b7a5e99830d927e30e0c91c..6faf27db754a6888352b408894f88a0cc85e3dc5 100644
+--- a/cmd/kaname/signing_wrapping_key_refusal_test.go
++++ b/cmd/kaname/signing_wrapping_key_refusal_test.go
+@@ -43,6 +43,19 @@ func TestSigningKeyStartupRefusalNamesTheKnob(t *testing.T) {
+ 		t.Fatalf("отказ называет умолчание вместо заданного имени: %s", renamed.Error())
+ 	}
+ 
++	file := config.AuthNConfig{JWKSEncryptionKeyHexFile: "/private-path-marker"}
++	for _, msg := range []string{
++		signingKeyStartupRefusal(file, inner).Error(),
++		signingKeyCommandKeystoreRefusal(file, inner),
++	} {
++		if !strings.Contains(msg, "authn.jwks-encryption-key-hex-file") {
++			t.Fatalf("отказ не называет настройку файла: %s", msg)
++		}
++		if strings.Contains(msg, "KANAME_JWKS_ENC_KEY") || strings.Contains(msg, "private-path-marker") {
++			t.Fatalf("отказ называет другой источник или путь файла: %s", msg)
++		}
++	}
++
+ 	// ПОЛОЖИТЕЛЬНЫЙ КОНТРОЛЬ В ДРУГУЮ СТОРОНУ: недоступное хранилище НЕ
+ 	// выдаётся за смену ключа обёртки. Иначе отказ был бы формой без
+ 	// содержания — он назывался бы одинаково при любой беде на старте.
+diff --git a/internal/apps/kaname/config/authn.go b/internal/apps/kaname/config/authn.go
+index dbd6d9a516d39a6b5bb5c156e39c1ce98aafa73b..cb3e91f05bda7a296d40574b144d35ee07902761 100644
+--- a/internal/apps/kaname/config/authn.go
++++ b/internal/apps/kaname/config/authn.go
+@@ -14,13 +14,14 @@
+ // ResolveAudience() — derived from Domain. Умолчания у Domain нет: см.
+ // ResolveDomain.
+ //
+-// All methods are pure (no side-effects; only os.Getenv reads).
++// A pair of files can supply the wrapping keys instead of those legacy inputs.
+ package config
+ 
+ import (
+ 	"encoding/hex"
+ 	"fmt"
+ 	"os"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/PRO-Robotech/kaname/internal/keywrap"
+@@ -36,7 +37,15 @@ func (c AuthNConfig) JWKSEncryptionKeyEnvName() string {
+ 	if n := strings.TrimSpace(c.JWKSEncryptionKeyHexEnv); n != "" {
+ 		return n
+ 	}
+-	return "KANAME_JWKS_ENC_KEY"
++	return defaultJWKSEncryptionKeyEnv
++}
++
++// JWKSEncryptionKeySource names the settings to show in operator diagnostics.
++func (c AuthNConfig) JWKSEncryptionKeySource() (setting, env string) {
++	if c.JWKSEncryptionKeyHexFile != "" {
++		return jwksWrappingKeyFileSetting, ""
++	}
++	return jwksWrappingKeySetting, c.JWKSEncryptionKeyEnvName()
+ }
+ 
+ // ResolveJWKSEncryptionKeys возвращает ПЕРЕЧЕНЬ ключей ОБЁРТКИ приватной
+@@ -46,7 +55,8 @@ func (c AuthNConfig) JWKSEncryptionKeyEnvName() string {
+ // Источник: authn.jwks-encryption-key-hex напрямую либо переменная окружения,
+ // названная authn.jwks-encryption-key-hex-env (по умолчанию
+ // KANAME_JWKS_ENC_KEY). Каждая запись обязана быть ровно ключом объявленного
+-// размера.
++// размера. Для файловой пары authn.jwks-encryption-key-hex-file задаёт один
++// ключ, без перечня.
+ //
+ // # Почему перечень, а не вторая ручка (задача kacho#1065)
+ //
+@@ -55,11 +65,6 @@ func (c AuthNConfig) JWKSEncryptionKeyEnvName() string {
+ // смену без простоя и без переписывания хранилища — новый ключ встаёт первым,
+ // прежний остаётся для чтения.
+ //
+-// Второй ручки не заводится по той же причине, по какой её не завели прежде:
+-// одна из двух неизбежно оказалась бы необязательной, и профиль развёртывания,
+-// задавший «не ту», выглядел бы настроенным. Перечень из одного — сегодняшнее
+-// значение всякого профиля, и ни один из них не меняется.
+-//
+ // # Разделитель и вырожденное значение
+ //
+ // Читается общим предикатом перечней настройки (ParseCommaList): считаются
+@@ -81,16 +86,18 @@ func (c AuthNConfig) JWKSEncryptionKeyEnvName() string {
+ // открытым текстом нельзя, значит ключ обёртки нужен по существу — вопрос был
+ // лишь в том, сколько ручек об одном предмете окажется в конфигурации.
+ //
+-// Второй ручки не заводится намеренно: две ручки об одном предмете дают ту, что
+-// неизбежно окажется необязательной, и профиль развёртывания, задавший «не ту»,
+-// выглядел бы настроенным. Форма совпадает — страж уже требовал ровно 32 байта,
+-// то есть размер ключа симметричного шифра, которым обёртка и делается.
+-//
+ // Имя ручки НЕ переименовано осознанно: переименование стоило бы правки каждого
+ // профиля развёртывания и дало бы окно, в котором старое имя молча
+ // игнорируется. Сменился смысл, и он записан здесь.
+ func (c AuthNConfig) ResolveJWKSEncryptionKeys() ([][]byte, error) {
+-	return resolveWrappingKeyRing("authn.jwks-encryption-key-hex", c.JWKSEncryptionKeyHex, c.JWKSEncryptionKeyEnvName())
++	files, err := c.resolveWrappingKeyFiles()
++	if err != nil {
++		return nil, err
++	}
++	if files != nil {
++		return [][]byte{slices.Clone(files.jwks[:])}, nil
++	}
++	return resolveWrappingKeyRing(jwksWrappingKeySetting, c.JWKSEncryptionKeyHex, c.JWKSEncryptionKeyEnvName())
+ }
+ 
+ // SecondFactorEncryptionKeyEnvName — имя переменной окружения, из которой
+@@ -101,7 +108,15 @@ func (c AuthNConfig) SecondFactorEncryptionKeyEnvName() string {
+ 	if n := strings.TrimSpace(c.SecondFactorEncryptionKeyHexEnv); n != "" {
+ 		return n
+ 	}
+-	return "KANAME_SECOND_FACTOR_ENC_KEY"
++	return defaultSecondFactorEncryptionKeyEnv
++}
++
++// SecondFactorEncryptionKeySource names the settings to show in operator diagnostics.
++func (c AuthNConfig) SecondFactorEncryptionKeySource() (setting, env string) {
++	if c.SecondFactorEncryptionKeyHexFile != "" {
++		return secondFactorWrappingKeyFileSetting, ""
++	}
++	return secondFactorWrappingKeySetting, c.SecondFactorEncryptionKeyEnvName()
+ }
+ 
+ // ResolveSecondFactorEncryptionKeys — перечень ключей ОБЁРТКИ секретов второго
+@@ -114,9 +129,17 @@ func (c AuthNConfig) SecondFactorEncryptionKeyEnvName() string {
+ // секретов второго фактора много, по одному на человека, их срок жизни — срок
+ // фактора, радиус компрометации — вход людей, а не подпись службы; смена одного
+ // перечня не обязана останавливать другой. Ручка подписного ключа перечень
+-// второго фактора НЕ подменяет.
++// второго фактора НЕ подменяет. Для файловой пары свой единственный ключ
++// задаёт authn.second-factor-encryption-key-hex-file.
+ func (c AuthNConfig) ResolveSecondFactorEncryptionKeys() ([][]byte, error) {
+-	return resolveWrappingKeyRing("authn.second-factor-encryption-key-hex", c.SecondFactorEncryptionKeyHex, c.SecondFactorEncryptionKeyEnvName())
++	files, err := c.resolveWrappingKeyFiles()
++	if err != nil {
++		return nil, err
++	}
++	if files != nil {
++		return [][]byte{slices.Clone(files.secondFactor[:])}, nil
++	}
++	return resolveWrappingKeyRing(secondFactorWrappingKeySetting, c.SecondFactorEncryptionKeyHex, c.SecondFactorEncryptionKeyEnvName())
+ }
+ 
+ // resolveWrappingKeyRing — ОДИН разбор перечня ключей обёртки на обе ручки:
+@@ -136,7 +159,7 @@ func resolveWrappingKeyRing(knob, raw, envName string) ([][]byte, error) {
+ 	for i, entry := range entries {
+ 		key, err := hex.DecodeString(entry)
+ 		if err != nil {
+-			return nil, fmt.Errorf("%s: entry #%d of %d: invalid hex: %w", knob, i+1, len(entries), err)
++			return nil, fmt.Errorf("%s: entry #%d of %d: invalid hex", knob, i+1, len(entries))
+ 		}
+ 		if len(key) != keywrap.KeySize {
+ 			return nil, fmt.Errorf("%s: entry #%d of %d must decode to %d bytes (got %d)",
+diff --git a/internal/apps/kaname/config/config.go b/internal/apps/kaname/config/config.go
+index ac836b0866f119db2c5f1b5e5540b26306e7287d..16c42b4bb9434b4c6a29050bb0b87a9bb4a5087f 100644
+--- a/internal/apps/kaname/config/config.go
++++ b/internal/apps/kaname/config/config.go
+@@ -338,18 +338,22 @@ type PostgresConfig struct {
+ //
+ // Переопределение KANAME_SAKEY_ACCESS_TOKEN_TTL.
+ type AuthNConfig struct {
+-	Mode                    Mode   `mapstructure:"mode"`
+-	Domain                  string `mapstructure:"domain"`
+-	JWKSEncryptionKeyHex    string `mapstructure:"jwks-encryption-key-hex"`
+-	JWKSEncryptionKeyHexEnv string `mapstructure:"jwks-encryption-key-hex-env"`
++	Mode                     Mode   `mapstructure:"mode"`
++	Domain                   string `mapstructure:"domain"`
++	JWKSEncryptionKeyHex     string `mapstructure:"jwks-encryption-key-hex"`
++	JWKSEncryptionKeyHexEnv  string `mapstructure:"jwks-encryption-key-hex-env"`
++	JWKSEncryptionKeyHexFile string `mapstructure:"jwks-encryption-key-hex-file"`
+ 	// SecondFactorEncryptionKeyHex — перечень ключей ОБЁРТКИ секретов второго
+ 	// фактора (Ф12 Р2, kacho#1281): первый оборачивает, все открывают. СВОЯ
+ 	// ручка, а не ручка подписного ключа: предмет другой (секретов много, по
+ 	// одному на человека; радиус компрометации — вход людей), и смена одного
+ 	// ключа не обязана останавливать другой. Обе половины повторяют форму
+-	// соседней: значением либо именем переменной окружения.
+-	SecondFactorEncryptionKeyHex    string `mapstructure:"second-factor-encryption-key-hex"`
+-	SecondFactorEncryptionKeyHexEnv string `mapstructure:"second-factor-encryption-key-hex-env"`
++	// соседней: значением, именем переменной окружения либо путём к файлу.
++	SecondFactorEncryptionKeyHex     string `mapstructure:"second-factor-encryption-key-hex"`
++	SecondFactorEncryptionKeyHexEnv  string `mapstructure:"second-factor-encryption-key-hex-env"`
++	SecondFactorEncryptionKeyHexFile string `mapstructure:"second-factor-encryption-key-hex-file"`
++
++	fileWrappingKeys *wrappingKeyFiles
+ 	// SelfServiceFreshness — окно свежести правки своих данных (Ф1 §4.1 «15
+ 	// мин», Ф11 Р6 — от момента последнего предъявления; Ф12 Р8): заведение и
+ 	// подтверждение второго фактора, заведение первого пароля, запрос смены
+diff --git a/internal/apps/kaname/config/defaults.go b/internal/apps/kaname/config/defaults.go
+index 8640278523b93b72ffc19cbe6ecf455b192b0a58..d46de2c3666c441abf386f82f16492f59c053c80 100644
+--- a/internal/apps/kaname/config/defaults.go
++++ b/internal/apps/kaname/config/defaults.go
+@@ -225,12 +225,12 @@ func RegisterDefaults(v *viper.Viper) {
+ 	// Ключ привязан к окружению явно (load.go) — без этого `AutomaticEnv` не
+ 	// разрешил бы переменную вовсе.
+ 	v.SetDefault("authn.jwks-encryption-key-hex", "")
+-	v.SetDefault("authn.jwks-encryption-key-hex-env", "KANAME_JWKS_ENC_KEY")
++	v.SetDefault("authn.jwks-encryption-key-hex-env", defaultJWKSEncryptionKeyEnv)
+ 	// Второй фактор (Ф12, kacho#1281): свой перечень ключей обёртки — те же
+ 	// две половины, что у соседней ручки; окно свежести правки своих данных —
+ 	// без умолчания (нулевая длительность доезжает до стража незаданной).
+ 	v.SetDefault("authn.second-factor-encryption-key-hex", "")
+-	v.SetDefault("authn.second-factor-encryption-key-hex-env", "KANAME_SECOND_FACTOR_ENC_KEY")
++	v.SetDefault("authn.second-factor-encryption-key-hex-env", defaultSecondFactorEncryptionKeyEnv)
+ 	v.SetDefault("authn.self-service-freshness", time.Duration(0))
+ 	// Своя чеканка токенов (задача kacho#897). Умолчание задано ТОЛЬКО у величины,
+ 	// у которой оно осмысленно: путь нашей записи набора. У издателя и
+diff --git a/internal/apps/kaname/config/load.go b/internal/apps/kaname/config/load.go
+index 23700ca345c50a259b1e33f28acd614e05af2106..b7b549e7293faf015e6b7699a46c79c2ab571ce5 100644
+--- a/internal/apps/kaname/config/load.go
++++ b/internal/apps/kaname/config/load.go
+@@ -28,26 +28,29 @@ const (
+ // ENV-overrides.
+ //
+ // Behaviour:
+-//  1. Defaults are registered (RegisterDefaults).
+-//  2. ENV-binding: prefix `KANAME`, key separator `__` →
+-//     `KANAME_REPOSITORY__POSTGRES__URL` is mapped to
+-//     `repository.postgres.url`. Dashes in keys (`max-conns`) become
+-//     underscores (`MAX_CONNS`) via viper's SetEnvKeyReplacer.
+-//  3. If path != "" — YAML is read and overlays the defaults.
+-//  4. ENV overrides YAML + defaults.
+-//  5. Legacy ENV aliases (KANAME_DB_HOST/PORT/USER/NAME/PASSWORD/…) are
+-//     translated to the new keys by applyLegacyEnv — backward-compat for the
+-//     already-deployed Helm chart and dev scripts.
+-//  6. Unmarshal into Config with a custom DecodeHook (Mode-ENUM from string).
+ //
+-// Returns Config + error. Validate() is invoked separately by the caller
+-// (in main).
++//  1. Register defaults and environment bindings.
++//  2. Read YAML, then apply environment overrides including legacy aliases.
++//  3. Decode the settings and read any configured wrapping key files once.
++//
++// The caller invokes Validate separately.
+ func Load(path string) (Config, error) {
+ 	cfg, _, err := load(path)
+-	return cfg, err
++	if err != nil {
++		return Config{}, err
++	}
++
++	// Keep one snapshot for startup validation and wrapper construction. The
++	// database migrator uses LoadWithAddressSources and needs no wrapping keys.
++	cfg.AuthN.fileWrappingKeys, err = cfg.AuthN.resolveWrappingKeyFiles()
++	if err != nil {
++		return Config{}, err
++	}
++	return cfg, nil
+ }
+ 
+-// LoadWithAddressSources — то же, что [Load], и сверх того ИМЕНА источников,
++// LoadWithAddressSources разбирает конфигурацию без чтения файлов ключей
++// обёртки и возвращает ИМЕНА источников,
+ // которыми адрес базы объявлен в конфигурации службы: ключ
+ // `repository.postgres.url` в файле, переменная полного адреса, заданные ручки по
+ // полям. Умолчание источником не считается — пустой перечень значит «адрес не
+@@ -145,6 +148,9 @@ func load(path string) (Config, *viper.Viper, error) {
+ 		"authn.client-issuers":         "KANAME_AUTHN__CLIENT_ISSUERS",
+ 		"authn.trust-any-forwarder":    "KANAME_AUTHN__TRUST_ANY_FORWARDER",
+ 		registryServiceSetting:         registryServiceEnv,
++
++		jwksWrappingKeyFileSetting:         "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_FILE",
++		secondFactorWrappingKeyFileSetting: "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_FILE",
+ 	} {
+ 		if err := v.BindEnv(key, env); err != nil {
+ 			return Config{}, nil, fmt.Errorf("bind %s env: %w", key, err)
+diff --git a/internal/apps/kaname/config/validate.go b/internal/apps/kaname/config/validate.go
+index 54da221d4a557febd4092dc9461e2c66e5bb39f8..56dcbd9894db485922e92db941abe15b0048ff4e 100644
+--- a/internal/apps/kaname/config/validate.go
++++ b/internal/apps/kaname/config/validate.go
+@@ -463,9 +463,8 @@ func (c Config) validateMode() error {
+ // вместе с поставщиком (kaname#363): секрет не читает никто, и требовать его
+ // значило бы требовать величину без читателя.
+ //
+-// The secret resolves from the YAML field OR the ENV indirection
+-// (jwks-encryption-key-hex-env). Only os.Getenv is read (no other
+-// side-effects), consistent with the Resolve* methods.
++// The secret resolves from a configured file pair or from the legacy inline
++// value or environment variable.
+ //
+ // Errors name WHICH setting is missing — never the secret value.
+ func (c Config) validateProductionAuthNSecrets() error {
+diff --git a/internal/apps/kaname/config/wrapping_key_file_linux.go b/internal/apps/kaname/config/wrapping_key_file_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc76634290fe62a5793f27b59551a47182599410
+--- /dev/null
++++ b/internal/apps/kaname/config/wrapping_key_file_linux.go
+@@ -0,0 +1,60 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package config
++
++import (
++	"bytes"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++
++	"github.com/PRO-Robotech/kaname/internal/keywrap"
++	"golang.org/x/sys/unix"
++)
++
++func readWrappingKeyFile(setting, path string, key []byte) error {
++	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
++		return fmt.Errorf("%s requires an absolute, clean file path", setting)
++	}
++
++	dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
++	if err != nil {
++		return fmt.Errorf("%s: cannot open the key directory", setting)
++	}
++	defer unix.Close(dir)
++
++	fd, err := unix.Openat(dir, filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
++	if err != nil {
++		return fmt.Errorf("%s: cannot open the key file", setting)
++	}
++	file := os.NewFile(uintptr(fd), setting)
++	defer file.Close()
++
++	var stat unix.Stat_t
++	if err := unix.Fstat(fd, &stat); err != nil {
++		return fmt.Errorf("%s: cannot inspect the key file", setting)
++	}
++	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 ||
++		(stat.Mode&07777 != 0400 && stat.Mode&07777 != 0600) {
++		return fmt.Errorf("%s requires a regular file owned by the service UID with one link and mode 0400 or 0600", setting)
++	}
++
++	// The extra byte detects oversized files without reading arbitrary data.
++	const hexSize = 2 * keywrap.KeySize
++	var raw [hexSize + 1]byte
++	defer clear(raw[:])
++	n, err := io.ReadFull(file, raw[:])
++	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
++		return fmt.Errorf("%s: cannot read the key file", setting)
++	}
++	if n == hexSize && !bytes.ContainsAny(raw[:n], "ABCDEF") {
++		if _, err := hex.Decode(key, raw[:n]); err == nil {
++			return nil
++		}
++		clear(key)
++	}
++	return fmt.Errorf("%s requires exactly %d lowercase hexadecimal characters", setting, hexSize)
++}
+diff --git a/internal/apps/kaname/config/wrapping_key_file_linux_test.go b/internal/apps/kaname/config/wrapping_key_file_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcd3882147aa09b22eb63eb1cfe28bcbabb700c0
+--- /dev/null
++++ b/internal/apps/kaname/config/wrapping_key_file_linux_test.go
+@@ -0,0 +1,203 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package config
++
++import (
++	"encoding/hex"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/unix"
++)
++
++const (
++	testJWKSWrappingHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
++	testMFAWrappingHex  = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
++)
++
++func unsetWrappingEnv(t *testing.T) {
++	t.Helper()
++	for _, name := range []string{
++		"KANAME_JWKS_ENC_KEY", "KANAME_SECOND_FACTOR_ENC_KEY",
++		"KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX", "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX",
++		"KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_ENV", "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_ENV",
++		"KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_FILE", "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_FILE",
++	} {
++		t.Setenv(name, "")
++		require.NoError(t, os.Unsetenv(name))
++	}
++}
++
++func writeWrappingKeyFiles(t *testing.T) (string, string) {
++	t.Helper()
++	unsetWrappingEnv(t)
++	dir := t.TempDir()
++	jwks := filepath.Join(dir, "jwks.key")
++	mfa := filepath.Join(dir, "mfa.key")
++	require.NoError(t, os.WriteFile(jwks, []byte(testJWKSWrappingHex), 0400))
++	require.NoError(t, os.WriteFile(mfa, []byte(testMFAWrappingHex), 0600))
++	return jwks, mfa
++}
++
++func writeWrappingConfig(t *testing.T, jwks, mfa, additional string) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "kaname.yaml")
++	content := fmt.Sprintf("authn:\n  jwks-encryption-key-hex-file: %q\n  second-factor-encryption-key-hex-file: %q\n%s", jwks, mfa, additional)
++	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
++	return path
++}
++
++func TestLoadWrappingKeyFiles(t *testing.T) {
++	jwks, mfa := writeWrappingKeyFiles(t)
++	cfg, err := Load(writeWrappingConfig(t, jwks, mfa, ""))
++	require.NoError(t, err)
++	require.Equal(t, jwks, cfg.AuthN.JWKSEncryptionKeyHexFile)
++	require.Equal(t, mfa, cfg.AuthN.SecondFactorEncryptionKeyHexFile)
++
++	// Validation and both consumers use the same startup snapshot.
++	require.NoError(t, os.Remove(jwks))
++	require.NoError(t, os.Remove(mfa))
++	jwksKeys, err := cfg.AuthN.ResolveJWKSEncryptionKeys()
++	require.NoError(t, err)
++	mfaKeys, err := cfg.AuthN.ResolveSecondFactorEncryptionKeys()
++	require.NoError(t, err)
++	require.Len(t, jwksKeys, 1)
++	require.Len(t, mfaKeys, 1)
++	require.Equal(t, testJWKSWrappingHex, hex.EncodeToString(jwksKeys[0]))
++	require.Equal(t, testMFAWrappingHex, hex.EncodeToString(mfaKeys[0]))
++	clear(jwksKeys[0])
++	jwksKeys, err = cfg.AuthN.ResolveJWKSEncryptionKeys()
++	require.NoError(t, err)
++	require.Equal(t, testJWKSWrappingHex, hex.EncodeToString(jwksKeys[0]))
++}
++
++func TestLoadWrappingKeyFilePathEnvironment(t *testing.T) {
++	jwks, mfa := writeWrappingKeyFiles(t)
++	t.Setenv("KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_FILE", jwks)
++	t.Setenv("KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_FILE", mfa)
++	cfg, err := Load("")
++	require.NoError(t, err)
++	require.Equal(t, jwks, cfg.AuthN.JWKSEncryptionKeyHexFile)
++	require.Equal(t, mfa, cfg.AuthN.SecondFactorEncryptionKeyHexFile)
++	_, err = cfg.AuthN.ResolveSecondFactorEncryptionKeys()
++	require.NoError(t, err)
++}
++
++func TestLoadWrappingKeyFileSourceConflict(t *testing.T) {
++	jwks, mfa := writeWrappingKeyFiles(t)
++	const marker = "private-source-marker"
++	for _, test := range []struct {
++		name  string
++		yaml  string
++		env   string
++		value string
++		want  string
++	}{
++		{name: "inline", yaml: "  jwks-encryption-key-hex: " + marker + "\n", want: "wrapping key values"},
++		{name: "custom environment selector", yaml: "  second-factor-encryption-key-hex-env: FILE_TEST_LEGACY_ENV\n", want: "custom environment selectors"},
++		{name: "default environment value", env: "KANAME_JWKS_ENC_KEY", value: marker, want: "KANAME_JWKS_ENC_KEY"},
++		{name: "empty default environment value", env: "KANAME_SECOND_FACTOR_ENC_KEY", want: "KANAME_SECOND_FACTOR_ENC_KEY"},
++		{name: "direct environment value", env: "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX", value: marker, want: "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			if test.env != "" {
++				t.Setenv(test.env, test.value)
++			}
++			_, err := Load(writeWrappingConfig(t, jwks, mfa, test.yaml))
++			require.ErrorContains(t, err, test.want)
++			require.NotContains(t, err.Error(), marker)
++		})
++	}
++}
++
++func TestLoadWrappingKeyFilePairRejected(t *testing.T) {
++	jwks, mfa := writeWrappingKeyFiles(t)
++
++	_, err := Load(writeWrappingConfig(t, jwks, "", ""))
++	require.ErrorContains(t, err, "must be set together")
++
++	require.NoError(t, os.WriteFile(mfa, []byte(testJWKSWrappingHex), 0600))
++	_, err = Load(writeWrappingConfig(t, jwks, mfa, ""))
++	require.ErrorContains(t, err, "distinct keys")
++	require.NotContains(t, err.Error(), testJWKSWrappingHex)
++}
++
++func TestLoadWrappingKeyRejectsUnsafeFiles(t *testing.T) {
++	_, mfa := writeWrappingKeyFiles(t)
++	dir := t.TempDir()
++	regular := filepath.Join(dir, "key")
++	require.NoError(t, os.WriteFile(regular, []byte(testJWKSWrappingHex), 0600))
++	symlink := filepath.Join(dir, "symlink")
++	require.NoError(t, os.Symlink(regular, symlink))
++	dirSymlink := filepath.Join(t.TempDir(), "symlink")
++	require.NoError(t, os.Symlink(dir, dirSymlink))
++	multipleLinks := filepath.Join(dir, "linked")
++	require.NoError(t, os.Link(regular, multipleLinks))
++	fifo := filepath.Join(dir, "pipe")
++	require.NoError(t, unix.Mkfifo(fifo, 0600))
++	permissive := filepath.Join(dir, "permissive")
++	require.NoError(t, os.WriteFile(permissive, []byte(testJWKSWrappingHex), 0640))
++	require.NoError(t, os.Chmod(permissive, 0640))
++	for _, path := range []string{
++		"relative.key", filepath.Join(dir, "missing"), symlink, filepath.Join(dirSymlink, "key"),
++		multipleLinks, fifo, permissive, dir,
++	} {
++		t.Run(path, func(t *testing.T) {
++			_, err := Load(writeWrappingConfig(t, path, mfa, ""))
++			require.ErrorContains(t, err, "authn.jwks-encryption-key-hex-file")
++			require.NotContains(t, err.Error(), testJWKSWrappingHex)
++		})
++	}
++}
++
++func TestLoadWrappingKeyRejectsUnexpectedEncoding(t *testing.T) {
++	jwks, mfa := writeWrappingKeyFiles(t)
++	const marker = "not-a-key"
++	for name, contents := range map[string]string{
++		"uppercase": strings.ToUpper(testMFAWrappingHex),
++		"newline":   testMFAWrappingHex + "\n",
++		"short":     testMFAWrappingHex[:62],
++		"invalid":   marker + testMFAWrappingHex[len(marker):],
++	} {
++		t.Run(name, func(t *testing.T) {
++			require.NoError(t, os.WriteFile(mfa, []byte(contents), 0600))
++			_, err := Load(writeWrappingConfig(t, jwks, mfa, ""))
++			require.ErrorContains(t, err, "authn.second-factor-encryption-key-hex-file requires exactly 64 lowercase hexadecimal characters")
++			require.NotContains(t, err.Error(), contents)
++			require.NotContains(t, err.Error(), marker)
++		})
++	}
++}
++
++func TestLoadWithAddressSourcesLeavesWrappingKeyFilesToKaname(t *testing.T) {
++	unsetWrappingEnv(t)
++	dir := t.TempDir()
++	path := writeWrappingConfig(t, filepath.Join(dir, "missing-jwks"), filepath.Join(dir, "missing-mfa"), "")
++	_, err := Load(path)
++	require.ErrorContains(t, err, "cannot open the key file")
++	cfg, _, err := LoadWithAddressSources(path)
++	require.NoError(t, err)
++	require.Equal(t, filepath.Join(dir, "missing-jwks"), cfg.AuthN.JWKSEncryptionKeyHexFile)
++}
++
++func TestLoadWithoutWrappingKeyFilesPreservesLegacyRing(t *testing.T) {
++	unsetWrappingEnv(t)
++	t.Setenv("KANAME_JWKS_ENC_KEY", testMFAWrappingHex+","+testJWKSWrappingHex)
++	t.Setenv("KANAME_SECOND_FACTOR_ENC_KEY", testMFAWrappingHex)
++	cfg, err := Load("")
++	require.NoError(t, err)
++	keys, err := cfg.AuthN.ResolveJWKSEncryptionKeys()
++	require.NoError(t, err)
++	require.Len(t, keys, 2)
++	require.Equal(t, testMFAWrappingHex, hex.EncodeToString(keys[0]))
++	require.Equal(t, testJWKSWrappingHex, hex.EncodeToString(keys[1]))
++	keys, err = cfg.AuthN.ResolveSecondFactorEncryptionKeys()
++	require.NoError(t, err)
++	require.Len(t, keys, 1)
++	require.Equal(t, testMFAWrappingHex, hex.EncodeToString(keys[0]))
++}
+diff --git a/internal/apps/kaname/config/wrapping_key_file_other.go b/internal/apps/kaname/config/wrapping_key_file_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d694e012f3351295a3e9854d28df14a1aee4240
+--- /dev/null
++++ b/internal/apps/kaname/config/wrapping_key_file_other.go
+@@ -0,0 +1,12 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build !linux
++
++package config
++
++import "fmt"
++
++func readWrappingKeyFile(setting, _ string, _ []byte) error {
++	return fmt.Errorf("%s is supported only on Linux", setting)
++}
+diff --git a/internal/apps/kaname/config/wrapping_key_files.go b/internal/apps/kaname/config/wrapping_key_files.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..30ba840fe00c30af7627aaf7db375ade62583def
+--- /dev/null
++++ b/internal/apps/kaname/config/wrapping_key_files.go
+@@ -0,0 +1,73 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package config
++
++import (
++	"crypto/subtle"
++	"errors"
++	"fmt"
++	"os"
++
++	"github.com/PRO-Robotech/kaname/internal/keywrap"
++)
++
++const (
++	jwksWrappingKeySetting         = "authn.jwks-encryption-key-hex"
++	secondFactorWrappingKeySetting = "authn.second-factor-encryption-key-hex"
++
++	jwksWrappingKeyFileSetting         = "authn.jwks-encryption-key-hex-file"
++	secondFactorWrappingKeyFileSetting = "authn.second-factor-encryption-key-hex-file"
++
++	defaultJWKSEncryptionKeyEnv         = "KANAME_JWKS_ENC_KEY"
++	defaultSecondFactorEncryptionKeyEnv = "KANAME_SECOND_FACTOR_ENC_KEY"
++)
++
++type wrappingKeyFiles struct {
++	jwks         [keywrap.KeySize]byte
++	secondFactor [keywrap.KeySize]byte
++}
++
++func (c AuthNConfig) resolveWrappingKeyFiles() (*wrappingKeyFiles, error) {
++	if c.fileWrappingKeys != nil {
++		return c.fileWrappingKeys, nil
++	}
++	if c.JWKSEncryptionKeyHexFile == "" && c.SecondFactorEncryptionKeyHexFile == "" {
++		return nil, nil
++	}
++	if c.JWKSEncryptionKeyHexFile == "" || c.SecondFactorEncryptionKeyHexFile == "" {
++		return nil, fmt.Errorf("%s and %s must be set together",
++			jwksWrappingKeyFileSetting, secondFactorWrappingKeyFileSetting)
++	}
++	// A present legacy variable is a conflicting source, even if empty. Viper
++	// treats an empty direct override as unset, so check those names here too.
++	for _, env := range [...]string{
++		defaultJWKSEncryptionKeyEnv, defaultSecondFactorEncryptionKeyEnv,
++		"KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX", "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX",
++	} {
++		if _, ok := os.LookupEnv(env); ok {
++			return nil, fmt.Errorf("wrapping key files cannot be combined with %s", env)
++		}
++	}
++	if c.JWKSEncryptionKeyHex != "" || c.SecondFactorEncryptionKeyHex != "" ||
++		c.JWKSEncryptionKeyEnvName() != defaultJWKSEncryptionKeyEnv ||
++		c.SecondFactorEncryptionKeyEnvName() != defaultSecondFactorEncryptionKeyEnv {
++		return nil, errors.New("wrapping key files require the authn wrapping key values and custom environment selectors to be unset")
++	}
++
++	keys := new(wrappingKeyFiles)
++	if err := readWrappingKeyFile(jwksWrappingKeyFileSetting, c.JWKSEncryptionKeyHexFile, keys.jwks[:]); err != nil {
++		return nil, err
++	}
++	if err := readWrappingKeyFile(secondFactorWrappingKeyFileSetting, c.SecondFactorEncryptionKeyHexFile, keys.secondFactor[:]); err != nil {
++		clear(keys.jwks[:])
++		return nil, err
++	}
++	if subtle.ConstantTimeCompare(keys.jwks[:], keys.secondFactor[:]) == 1 {
++		clear(keys.jwks[:])
++		clear(keys.secondFactor[:])
++		return nil, fmt.Errorf("%s and %s must contain distinct keys",
++			jwksWrappingKeyFileSetting, secondFactorWrappingKeyFileSetting)
++	}
++	return keys, nil
++}

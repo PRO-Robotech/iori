@@ -1,0 +1,68 @@
+diff --git a/templates/deployment.yaml b/templates/deployment.yaml
+--- a/templates/deployment.yaml
++++ b/templates/deployment.yaml
+@@ -315,21 +315,10 @@
+         {{- if .Installation.kindIdentity }}
+         {{- include "kaname-installation.kindBaoInitContainers" .Installation | nindent 8 }}
+         {{- end }}
+-        # A new migration container must succeed before it can announce startup.
+         - name: migrate
+           image: "{{ .Values.image }}"
+           imagePullPolicy: {{ .Values.imagePullPolicy }}
+-          restartPolicy: Always
+-          command: [/var/run/iori/hook/iori-adapter]
+-          args: [kaname-migrate]
+-          startupProbe:
+-            httpGet: {path: /readyz, port: 18081}
+-            periodSeconds: 2
+-            failureThreshold: 300
+-          readinessProbe:
+-            httpGet: {path: /readyz, port: 18081}
+-            periodSeconds: 5
+-            failureThreshold: 1
++          command: ["/usr/local/bin/kaname-migrator", "up"]
+           securityContext:
+             allowPrivilegeEscalation: false
+             readOnlyRootFilesystem: true
+@@ -338,7 +327,6 @@
+           {{- $mountMigrationConfig := not (or .Values.db.clientCertificateAuth .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey) }}
+           {{- if or $mountMigrationConfig .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+           volumeMounts:
+-            - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
+             {{- if $mountMigrationConfig }}
+             - name: config
+               mountPath: /etc/kaname
+@@ -414,12 +402,7 @@
+         - name: {{ .Values.name }}
+           image: "{{ .Values.image }}"
+           imagePullPolicy: {{ .Values.imagePullPolicy }}
+-          {{- if .Installation.kindIdentity }}
+-          command: [/var/run/iori/hook/iori-adapter]
+-          args: [kaname-serve, serve]
+-          {{- else }}
+           command: ["/usr/local/bin/kaname", "serve"]
+-          {{- end }}
+           # ПРЕДЕЛЫ РЕСУРСОВ КОНТЕЙНЕРА СЛУЖБЫ — ОБЪЯВЛЯЕТ ПРОФИЛЬ, И ЭТО
+           # УСЛОВИЕ СТАРТА, А НЕ ЭКСПЛУАТАЦИОННОЕ УКРАШЕНИЕ.
+           #
+@@ -499,7 +482,6 @@
+             {{- if .Installation.environmentWithdrawal }}
+             - {name: iori-environment-withdrawal, mountPath: /var/run/kaname/iori-environment-withdrawal, readOnly: true}
+             {{- end }}
+-            - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
+             {{- include "kaname-installation.kindPostgresClientMount" "runtime" | nindent 12 }}
+             - name: tls-login-edge-ca
+               mountPath: /etc/kaname/tls/login-edge
+@@ -527,6 +509,12 @@
+               readOnly: true
+             {{- end }}
+           env:
++            {{- if .Installation.kindIdentity }}
++            - name: KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_FILE
++              value: /var/run/kaname/bao-keys/jwks-encryption.key
++            - name: KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_FILE
++              value: /var/run/kaname/bao-keys/second-factor-encryption.key
++            {{- end }}
+             - name: KANAME_CONFIG_PATH
+               value: /etc/kaname/config.yaml
+             {{- if and .Installation.kindIdentity .Installation.environmentWithdrawal }}

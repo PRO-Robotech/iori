@@ -1,0 +1,15 @@
+{
+  "upstream": "f564026b1a9776b19a08a781a6ddbbd8fe239764",
+  "nativeSource": "060c892b8bb2eaacdc5176b396a08fa2ff276274",
+  "migrationHead": 20261220130000,
+  "patches": [
+    {
+      "file": "native-wrapping-key-files.patch",
+      "sha256": "8ebc578e191dcd2c44e6f69354c06bd6ba0d911c0e06f826641e84e337ccf642"
+    },
+    {
+      "file": "native-model-publication.patch",
+      "sha256": "7490cfe9850881b9f62d3ac3b028f411a5f531581e25b31ab313a9da7b69bf2b"
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import gzip
 import hashlib
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -50,7 +51,7 @@ def normalize_package(package, destination):
                         target.addfile(header, contents)
 
 
-def assemble(repository, output):
+def assemble(repository, output, *, native_publication=False):
     chart = yaml.safe_load((HERE / "Chart.yaml").read_text())
     if chart["appVersion"] != REVISION:
         raise ValueError("Chart appVersion differs from the pinned Kaname revision")
@@ -75,9 +76,14 @@ def assemble(repository, output):
         installation.mkdir()
         for item in ("Chart.yaml", "values.yaml"):
             shutil.copy2(HERE / item, installation / item)
+        if native_publication:
+            chart["version"] = "0.1.24"
+            chart["description"] = "Pinned Kaname dependency for native publication"
+            (installation / "Chart.yaml").write_text(yaml.safe_dump(chart, sort_keys=False))
         # Keep the standalone chart reproducible as the parent installation guide evolves.
         shutil.copy2(HERE / "README.md.in", installation / "README.md")
-        shutil.copytree(HERE / "templates", installation / "templates")
+        if not native_publication:
+            shutil.copytree(HERE / "templates", installation / "templates")
         (installation / "files").mkdir()
         dependency = installation / "upstream/kaname"
         (installation / "upstream").mkdir()
@@ -85,12 +91,17 @@ def assemble(repository, output):
         shutil.copy2(upstream / "LICENSE", dependency / "LICENSE")
 
         patch_hashes = []
-        for subject, filename in (("PostgreSQL CA", "postgres-ca.patch"),
-                                  ("Migration sidecar", "migration-sidecar.patch"),
-                                  ("Publication lifecycle", "publication-lifecycle.patch"),
-                                  ("Kind PostgreSQL mTLS", "postgres-mtls.patch"),
-                                  ("Native migration readiness", "native-migration.patch"),
-                                  ("Kind signing Agent socket", "private-agent-socket.patch")):
+        chart_patches = [
+            ("PostgreSQL CA", "postgres-ca.patch"),
+            ("Migration sidecar", "migration-sidecar.patch"),
+            ("Publication lifecycle", "publication-lifecycle.patch"),
+            ("Kind PostgreSQL mTLS", "postgres-mtls.patch"),
+            ("Native migration readiness", "native-migration.patch"),
+            ("Kind signing Agent socket", "private-agent-socket.patch"),
+        ]
+        if native_publication:
+            chart_patches.append(("Native publication and finite Goose", "native-publication.patch"))
+        for subject, filename in chart_patches:
             patch = HERE / "patches" / filename
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)
@@ -118,6 +129,18 @@ def assemble(repository, output):
                 raise ValueError("Kaname runtime patch and expected migrations disagree")
             version = current
         patch_hashes.append(f"Kaname runtime patch SHA-256 {RUNTIME_DIGEST}\n")
+        if native_publication:
+            builder = runpy.run_path(str(HERE.parents[3] / "scripts/build-kind-kaname-oci.py"))
+            native_lock, native_patches = builder["native_runtime_patches"]()
+            model_migration = builder["NATIVE_MODEL_MIGRATION"]
+            model_version = int(Path(model_migration.decode()).name.split("_", 1)[0])
+            if model_version <= version or sum(contents.splitlines().count(b"+++ b/" + model_migration)
+                                               for _, contents, _ in native_patches) != 1:
+                raise ValueError("Kaname native runtime patch and expected migration disagree")
+            version = model_version
+            for name, _, digest in native_patches:
+                patch_hashes.append(f"Kaname {name} SHA-256 {digest}\n")
+            patch_hashes.append(f"Kaname native runtime lock SHA-256 {hashlib.sha256(native_lock).hexdigest()}\n")
         (documents / "migration-version").write_text(f"{version}\n")
         (installation / "PROVENANCE").write_text(
             f"Kaname revision {REVISION}\nDeployment tree {CHART_TREE}\n"
@@ -142,5 +165,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kaname_repository", type=Path)
     parser.add_argument("output_directory", type=Path)
+    parser.add_argument("--native-publication", action="store_true", help="package the pinned native Kaname dependency")
     args = parser.parse_args()
-    assemble(args.kaname_repository.resolve(), args.output_directory.resolve())
+    assemble(args.kaname_repository.resolve(), args.output_directory.resolve(),
+             native_publication=args.native_publication)

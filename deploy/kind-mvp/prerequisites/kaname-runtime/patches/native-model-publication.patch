@@ -1,0 +1,1401 @@
+diff --git a/cmd/migrator/main.go b/cmd/migrator/main.go
+index 036a1bc71627e2b0889e4ad170238ccf48d17b6c..925e6d2a771e4d3e1a89111bebdd09bd06143022 100644
+--- a/cmd/migrator/main.go
++++ b/cmd/migrator/main.go
+@@ -178,6 +178,7 @@ func newRootCmd(migrationsFS fs.FS) *cobra.Command {
+ 		newDownCmd(opts, migrationsFS),
+ 		newStatusCmd(opts, migrationsFS),
+ 		newAuthorityBundleCmd(opts),
++		newModelCmd(opts, migrationsFS),
+ 	)
+ 	// Дополнения оболочки cobra доводит сама; у прямой формы такой команды нет и
+ 	// не будет. Перечень команд читает оператор — значит он тоже поверхность.
+diff --git a/cmd/migrator/model.go b/cmd/migrator/model.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce00664605ceeb24ff58ea85db73d6bb32045432
+--- /dev/null
++++ b/cmd/migrator/model.go
+@@ -0,0 +1,143 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"time"
++
++	"github.com/PRO-Robotech/corelib/migratorcli"
++	"github.com/PRO-Robotech/corelib/migratorcli/cobraargs"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/spf13/cobra"
++)
++
++const (
++	modelInstallationProfile = "kaname-model-installation/v1"
++	modelOwnerRole           = "kaname_migrator"
++	modelRuntimeRole         = "kaname_runtime"
++	modelExecutorRole        = "kaname_role_writer"
++	modelExecutorDSNEnv      = "KANAME_EXECUTOR_DSN"
++)
++
++type modelOptions struct {
++	databasePinFile, manifestDir, manifestSHA256      string
++	bootstrapSHA256, federationFile, federationSHA256 string
++	installationStateFile                             string
++}
++
++func newModelCmd(opts *rootOptions, migrationsFS fs.FS) *cobra.Command {
++	root := &cobra.Command{
++		Use: "model", Short: "Install and verify the initial PostgreSQL authority publication",
++		Long: "Read a pinned manifest projection and an independently approved database identity. " +
++			"The commands use a dedicated PostgreSQL owner certificate and emit one public JSON receipt after verification.",
++		Args: cobraargs.OnlyKnownCommands,
++		RunE: func(*cobra.Command, []string) error { return migratorcli.ErrNoCommand },
++	}
++	for _, mode := range []string{"startup", "apply", "verify"} {
++		var selected modelOptions
++		command := &cobra.Command{
++			Use: mode, Args: cobraargs.NoExtraArguments,
++			RunE: func(cmd *cobra.Command, _ []string) error {
++				return runModel(cmd, opts, migrationsFS, selected, mode)
++			},
++		}
++		if mode == "apply" {
++			command.Short = "Install once or confirm the sealed publication on the pinned database"
++			command.Long = "Set KANAME_EXECUTOR_DSN for a fresh or unfinished installation. " +
++				"Sealed installations are verified using only the owner connection."
++		} else if mode == "verify" {
++			command.Short = "Read the sealed installation and verify the current active publication"
++		} else {
++			command.Short = "Install or verify according to the independent installation state"
++			command.Flags().StringVar(&selected.installationStateFile, "installation-state-file", "", "Absolute path to projected state.json beside receipt.json")
++		}
++		flags := command.Flags()
++		flags.StringVar(&selected.databasePinFile, "database-pin-file", "", "Absolute path to the independently pinned database.json")
++		flags.StringVar(&selected.manifestDir, "manifest-dir", "", "Absolute path to the projected .iam.yaml files")
++		flags.StringVar(&selected.manifestSHA256, "manifest-sha256", "", "SHA-256 of the JSON map from file names to exact YAML strings")
++		flags.StringVar(&selected.bootstrapSHA256, "bootstrap-pem-sha256", "", "SHA-256 of the owner-approved bootstrap public PEM")
++		flags.StringVar(&selected.federationFile, "initial-federation-file", "", "Absolute path to the optional owner-approved federation JSON")
++		flags.StringVar(&selected.federationSHA256, "initial-federation-sha256", "", "SHA-256 of the exact owner-approved federation JSON")
++		root.AddCommand(command)
++	}
++	return root
++}
++
++func runModel(cmd *cobra.Command, opts *rootOptions, migrationsFS fs.FS, selected modelOptions, mode string) error {
++	input, err := selected.readInput()
++	if err != nil {
++		return err
++	}
++	apply := mode == "apply"
++	var external *modelReceipt
++	if mode == "startup" {
++		apply, external, err = readModelStartupState(selected.installationStateFile, input)
++		if err != nil {
++			return err
++		}
++	}
++	versions, err := modelMigrationVersions(migrationsFS)
++	if err != nil {
++		return err
++	}
++	dsn, err := moduleSeedOwnerDSN(opts)
++	if err != nil {
++		return err
++	}
++	ctx, cancel := context.WithTimeout(cmd.Context(), 9*time.Minute)
++	defer cancel()
++	owner, err := openModelPool(ctx, dsn, modelOwnerRole, input.pin)
++	if err != nil {
++		return err
++	}
++	defer owner.Close()
++	if err := awaitModelSchema(ctx, owner, versions); err != nil {
++		return err
++	}
++
++	if apply {
++		if err := applyModelInstallation(ctx, owner, input); err != nil {
++			return err
++		}
++		if mode == "startup" {
++			external, err = awaitExternalModelReceipt(ctx, selected.installationStateFile, input)
++			if err != nil {
++				return fmt.Errorf("wait for the externally sealed model receipt: %w", err)
++			}
++		}
++	}
++	receipt, err := verifyModelInstallation(ctx, owner, input, versions[len(versions)-1])
++	if err != nil {
++		return err
++	}
++	if external != nil {
++		if err := confirmExternalModelReceipt(*external, receipt); err != nil {
++			return err
++		}
++	}
++	return json.NewEncoder(cmd.OutOrStdout()).Encode(receipt)
++}
++
++func modelExecutorDSN() string {
++	return os.Getenv(modelExecutorDSNEnv)
++}
++
++// PostgreSQL connect and statement errors can contain DSN or SQL input.
++// Preserve only the failed phase and the SQLSTATE in operator diagnostics.
++func modelDatabaseError(phase string, cause error) error {
++	var sqlErr *pgconn.PgError
++	if errors.As(cause, &sqlErr) {
++		return fmt.Errorf("%s (SQLSTATE %s)", phase, sqlErr.Code)
++	}
++	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
++		return fmt.Errorf("%s: %w", phase, cause)
++	}
++	return errors.New(phase)
++}
+diff --git a/cmd/migrator/model_database.go b/cmd/migrator/model_database.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..12bba39530a9e32087fa09ecb18a509f6370233a
+--- /dev/null
++++ b/cmd/migrator/model_database.go
+@@ -0,0 +1,338 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/PRO-Robotech/corelib/dbready"
++	"github.com/PRO-Robotech/kaname/internal/granteffect"
++	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/jackc/pgx/v5/pgxpool"
++)
++
++var errModelDatabasePin = errors.New("PostgreSQL primary identity does not match the independent model database pin")
++var errModelClaim = errors.New("model delivery differs from the PostgreSQL installation claim")
++
++func openModelPool(ctx context.Context, dsn, role string, pin modelDatabasePin) (*pgxpool.Pool, error) {
++	for _, entry := range os.Environ() {
++		key, value, _ := strings.Cut(entry, "=")
++		if strings.HasPrefix(key, "PG") && value != "" {
++			return nil, errors.New("model does not accept PostgreSQL environment overrides")
++		}
++	}
++	cfg, err := pgxpool.ParseConfig(dsn)
++	if err != nil {
++		return nil, fmt.Errorf("invalid PostgreSQL DSN for %s", role)
++	}
++	conn := cfg.ConnConfig
++	profile := conn.TLSConfig
++	if conn.User != role || conn.Database != "kaname" || conn.Password != "" || len(conn.Fallbacks) != 0 ||
++		profile == nil || profile.InsecureSkipVerify || profile.ServerName != conn.Host ||
++		profile.RootCAs == nil || len(profile.Certificates) != 1 {
++		return nil, fmt.Errorf("model requires one explicit verify-full PostgreSQL endpoint and client certificate for %s", role)
++	}
++	for key := range conn.RuntimeParams {
++		if key != "application_name" {
++			return nil, errors.New("model DSN does not accept session setting overrides")
++		}
++	}
++	profile.MinVersion = tls.VersionTLS12
++	if conn.ConnectTimeout == 0 || conn.ConnectTimeout > 5*time.Second {
++		conn.ConnectTimeout = 5 * time.Second
++	}
++	if conn.RuntimeParams == nil {
++		conn.RuntimeParams = make(map[string]string)
++	}
++	conn.RuntimeParams["search_path"] = "pg_catalog, kaname, public, pg_temp"
++	cfg.MinConns = 0
++	cfg.MaxConns = 4
++	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
++		return checkModelDatabasePin(ctx, conn, role, pin)
++	}
++	return pgxpool.NewWithConfig(ctx, cfg)
++}
++
++func checkModelDatabasePin(ctx context.Context, conn *pgx.Conn, role string, pin modelDatabasePin) error {
++	// The writer-enrollment functions separately prove that executor and owner
++	// use the same primary with an advisory lock observed through both LOGINs.
++	// pg_control_system may be restricted to the provisioned database owner.
++	const endpoint = `
++SELECT db.oid::text, NOT pg_is_in_recovery()
++       AND session_user::text=$1 AND current_user=session_user AND current_setting('role')='none'
++       AND pg_get_userbyid(db.datdba)=$2
++       AND EXISTS (SELECT FROM pg_catalog.pg_stat_ssl
++                   WHERE pid=pg_backend_pid() AND ssl AND client_dn IS NOT NULL)
++FROM pg_catalog.pg_database db WHERE db.datname=current_database()`
++	var oid string
++	var valid bool
++	if err := conn.QueryRow(ctx, endpoint, role, modelOwnerRole).Scan(&oid, &valid); err != nil {
++		return err
++	}
++	if !valid || oid != pin.DatabaseOID {
++		return errModelDatabasePin
++	}
++	if role == modelOwnerRole {
++		var system string
++		if err := conn.QueryRow(ctx, `SELECT system_identifier::text FROM pg_catalog.pg_control_system()`).Scan(&system); err != nil {
++			return err
++		}
++		if system != pin.SystemIdentifier {
++			return errModelDatabasePin
++		}
++	}
++	return nil
++}
++
++func modelMigrationVersions(source fs.FS) ([]int64, error) {
++	files, err := fs.ReadDir(source, ".")
++	if err != nil {
++		return nil, err
++	}
++	var versions []int64
++	for _, file := range files {
++		if file.IsDir() || !strings.HasSuffix(file.Name(), ".sql") {
++			continue
++		}
++		first, _, _ := strings.Cut(file.Name(), "_")
++		version, err := strconv.ParseInt(first, 10, 64)
++		if err != nil || version <= 0 {
++			return nil, errors.New("invalid embedded model migration version")
++		}
++		versions = append(versions, version)
++	}
++	slices.Sort(versions)
++	if len(versions) == 0 || len(slices.Compact(slices.Clone(versions))) != len(versions) {
++		return nil, errors.New("model requires a nonempty unique embedded migration chain")
++	}
++	return versions, nil
++}
++
++func awaitModelSchema(ctx context.Context, owner *pgxpool.Pool, versions []int64) error {
++	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
++	defer cancel()
++	const query = `
++WITH applied AS (
++    SELECT DISTINCT ON (version_id) version_id, is_applied
++    FROM goose_db_version ORDER BY version_id, id DESC
++)
++SELECT coalesce((SELECT array_agg(version_id ORDER BY version_id)
++                 FROM applied WHERE is_applied AND version_id > 0), '{}'::bigint[]),
++       pg_catalog.to_regclass('kaname.model_installation_claim') IS NOT NULL
++       AND pg_catalog.to_regclass('kaname.model_installation_origin') IS NOT NULL
++       AND (SELECT count(*) FROM pg_catalog.pg_roles r
++            WHERE r.rolname IN ('kaname_runtime','kaname_role_writer') AND r.rolcanlogin
++              AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls OR r.rolinherit)
++              AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid))=2`
++	for {
++		var applied []int64
++		var ready bool
++		err := owner.QueryRow(ctx, query).Scan(&applied, &ready)
++		if err == nil {
++			if ready && slices.Equal(applied, versions) {
++				return nil
++			}
++			if len(applied) > len(versions) || !slices.Equal(applied, versions[:len(applied)]) {
++				return errors.New("PostgreSQL Goose ledger differs from the embedded model migration chain")
++			}
++		} else {
++			var state *pgconn.PgError
++			missingSchema := errors.As(err, &state) && state.Code == "42P01"
++			if !missingSchema && !dbready.IsNotReady(err) {
++				if errors.Is(err, errModelDatabasePin) {
++					return errModelDatabasePin
++				}
++				return modelDatabaseError("could not verify PostgreSQL for model installation", err)
++			}
++		}
++		timer := time.NewTimer(2 * time.Second)
++		select {
++		case <-timer.C:
++		case <-ctx.Done():
++			timer.Stop()
++			return modelDatabaseError("PostgreSQL Goose schema or model LOGINs are not ready", ctx.Err())
++		}
++	}
++}
++
++// modelClaim reads the durable binding. The caller decides whether a missing
++// claim is permissible before making any installation changes.
++func modelClaim(ctx context.Context, q interface {
++	QueryRow(context.Context, string, ...any) pgx.Row
++}, input modelInput) (sealed bool, err error) {
++	var bound modelDatabasePin
++	var digest string
++	var delivery modelDelivery
++	err = q.QueryRow(ctx, `
++SELECT c.cluster_uid::text,c.system_identifier::text,c.database_oid::text,c.delivery_digest,c.delivery,
++       EXISTS (SELECT FROM kaname.model_installation_origin WHERE singleton)
++FROM kaname.model_installation_claim c WHERE c.singleton`).Scan(
++		&bound.ClusterUID, &bound.SystemIdentifier, &bound.DatabaseOID, &digest, &delivery, &sealed)
++	if err != nil {
++		return false, err
++	}
++	if bound != input.pin || digest != input.digest || delivery != input.delivery {
++		return false, errModelClaim
++	}
++	return sealed, nil
++}
++
++func claimModelInstallation(ctx context.Context, owner *pgxpool.Pool, input modelInput) (bool, error) {
++	var sealed bool
++	err := pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
++		var err error
++		sealed, err = modelClaim(ctx, tx, input)
++		if !errors.Is(err, pgx.ErrNoRows) {
++			return err
++		}
++		if _, err := tx.Exec(ctx, `SELECT kaname.authority_protocol_drain()`); err != nil {
++			return err
++		}
++		delivery, err := json.Marshal(input.delivery)
++		if err != nil {
++			return err
++		}
++		tag, err := tx.Exec(ctx, `
++INSERT INTO kaname.model_installation_claim(cluster_uid,system_identifier,database_oid,delivery_digest,delivery)
++SELECT $1::text::uuid,$2::text::bigint,$3::text::oid,$4,$5::jsonb
++FROM kaname.authority_semantic_identity
++WHERE singleton AND phase='uninitialized'
++  AND NOT EXISTS (SELECT FROM kaname.publication_model_revision)
++  AND NOT EXISTS (SELECT FROM kaname.module_part_revision)`,
++			input.pin.ClusterUID, input.pin.SystemIdentifier, input.pin.DatabaseOID, input.digest, delivery)
++		if err != nil {
++			return err
++		}
++		if tag.RowsAffected() != 1 {
++			return errors.New("model installation without a claim requires a fresh authority database")
++		}
++		return nil
++	})
++	return sealed, err
++}
++
++type modelPublicRevision struct {
++	Revision         int64  `json:"revision"`
++	Digest           string `json:"digest"`
++	CatalogID        string `json:"catalogId"`
++	ProjectorVersion string `json:"projectorVersion,omitempty"`
++}
++
++type modelReceipt struct {
++	Profile        string              `json:"profile"`
++	Database       modelDatabasePin    `json:"database"`
++	MigrationHead  int64               `json:"migrationHead"`
++	Delivery       modelDelivery       `json:"delivery"`
++	DeliveryDigest string              `json:"deliveryDigest"`
++	Origin         modelPublicRevision `json:"origin"`
++	Active         modelPublicRevision `json:"active"`
++}
++
++func verifyModelInstallation(ctx context.Context, owner *pgxpool.Pool, input modelInput, head int64) (modelReceipt, error) {
++	sealed, err := modelClaim(ctx, owner, input)
++	if errors.Is(err, pgx.ErrNoRows) || err == nil && !sealed {
++		return modelReceipt{}, errors.New("model installation does not have sealed PostgreSQL evidence")
++	}
++	if errors.Is(err, errModelClaim) {
++		return modelReceipt{}, err
++	}
++	if err != nil {
++		return modelReceipt{}, modelDatabaseError("read PostgreSQL model installation evidence", err)
++	}
++	receipt := modelReceipt{
++		Profile: modelInstallationProfile, Database: input.pin, MigrationHead: head,
++		Delivery: input.delivery, DeliveryDigest: input.digest,
++	}
++	err = owner.QueryRow(ctx, `
++SELECT p.revision, p.digest, p.catalog_id
++FROM kaname.model_installation_origin o
++JOIN kaname.publication_model_revision p ON o.revision=p.revision
++WHERE o.singleton AND p.revision=1`).Scan(&receipt.Origin.Revision, &receipt.Origin.Digest, &receipt.Origin.CatalogID)
++	if err != nil {
++		return modelReceipt{}, modelDatabaseError("read sealed PostgreSQL model origin", err)
++	}
++	pub, err := activeModelPublication(ctx, owner)
++	if err != nil {
++		return modelReceipt{}, err
++	}
++	receipt.Active = modelPublicRevision{pub.Revision, pub.Digest, pub.CatalogID, granteffect.ProjectorVersion}
++	if pub.Revision == 1 &&
++		(pub.Digest != receipt.Origin.Digest || pub.CatalogID != receipt.Origin.CatalogID) {
++		return modelReceipt{}, errors.New("active model publication differs from its sealed origin")
++	}
++	return receipt, nil
++}
++
++func activeModelPublication(ctx context.Context, owner *pgxpool.Pool) (kanamepg.PublicationAuthorityBundle, error) {
++	repo, reader := kanamepg.New(owner, nil), kanamepg.NewCatalogRepo(owner)
++	publication, err := repo.LoadPublicationAuthorityBundle(ctx)
++	if err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("load PostgreSQL model publication", err)
++	}
++	active, err := reader.LoadActivePublication(ctx)
++	if err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("confirm active PostgreSQL FULL publication", err)
++	}
++	if active.Revision != publication.Revision || active.Digest != publication.Digest || active.CatalogID != publication.CatalogID {
++		return kanamepg.PublicationAuthorityBundle{}, errors.New("active PostgreSQL publication changed during model verification")
++	}
++	if _, err := reader.ConfirmActivePublication(ctx, &active); err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("recheck active PostgreSQL FULL publication", err)
++	}
++	return publication, nil
++}
++
++// Once the drain is held, other authority owners cannot change the bound
++// publication between this check and the transaction's model installation write.
++func lockInitialModelPublication(ctx context.Context, tx pgx.Tx, publication kanamepg.PublicationAuthorityBundle) error {
++	if _, err := tx.Exec(ctx, `SELECT kaname.authority_protocol_drain()`); err != nil {
++		return err
++	}
++	return checkInitialModelPublication(ctx, tx, publication)
++}
++
++func checkInitialModelPublication(ctx context.Context, tx pgx.Tx, publication kanamepg.PublicationAuthorityBundle) error {
++	id := publication.Bundle.Identity()
++	var valid bool
++	err := tx.QueryRow(ctx, `
++SELECT EXISTS (
++    SELECT FROM (SELECT revision,digest,catalog_id FROM kaname.publication_model_revision ORDER BY revision DESC LIMIT 1) p
++    JOIN kaname.authority_publication_activation a ON a.singleton AND a.revision=p.revision
++    WHERE p.revision=1 AND p.digest=$1 AND p.catalog_id=$2
++      AND kaname.authority_full_contract_validate_v3($3,$2,$4)
++)`, publication.Digest, id.CatalogID, id.ModelID, id.ProjectorVersion).Scan(&valid)
++	if err != nil {
++		return err
++	}
++	if !valid {
++		return errors.New("the active initial model publication changed")
++	}
++	return nil
++}
++
++func sealModelInstallation(ctx context.Context, owner *pgxpool.Pool, publication kanamepg.PublicationAuthorityBundle) error {
++	err := pgx.BeginTxFunc(ctx, owner, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
++		if err := lockInitialModelPublication(ctx, tx, publication); err != nil {
++			return err
++		}
++		_, err := tx.Exec(ctx, `INSERT INTO kaname.model_installation_origin(revision) VALUES (1)`)
++		return err
++	})
++	if err != nil {
++		return modelDatabaseError("could not seal the unchanged initial FULL publication", err)
++	}
++	return nil
++}
+diff --git a/cmd/migrator/model_input.go b/cmd/migrator/model_input.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9a9d1342453be1787799a50143eb8a59b65ecf9
+--- /dev/null
++++ b/cmd/migrator/model_input.go
+@@ -0,0 +1,195 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/PRO-Robotech/kaname/internal/apps/kaname/moduleseed"
++	"github.com/PRO-Robotech/kaname/internal/manifest"
++)
++
++var modelClusterUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
++
++type modelDatabasePin struct {
++	ClusterUID       string `json:"clusterUID"`
++	SystemIdentifier string `json:"systemIdentifier"`
++	DatabaseOID      string `json:"databaseOID"`
++}
++
++type modelDelivery struct {
++	Profile          string `json:"profile"`
++	ManifestSHA256   string `json:"manifestSha256"`
++	BootstrapSHA256  string `json:"bootstrapPemSha256"`
++	FederationSHA256 string `json:"initialFederationSha256,omitempty"`
++}
++
++type modelInput struct {
++	pin       modelDatabasePin
++	delivery  modelDelivery
++	digest    string
++	documents moduleSeedDocuments
++	intent    *moduleseed.InitialFederationIntent
++}
++
++func (opts modelOptions) readInput() (modelInput, error) {
++	if !enrollmentSHA256.MatchString(opts.manifestSHA256) || !enrollmentSHA256.MatchString(opts.bootstrapSHA256) {
++		return modelInput{}, errors.New("model requires lowercase SHA-256 pins for the manifest delivery and bootstrap public PEM")
++	}
++	if (opts.federationFile == "") != (opts.federationSHA256 == "") ||
++		opts.federationSHA256 != "" && !enrollmentSHA256.MatchString(opts.federationSHA256) {
++		return modelInput{}, errors.New("model requires both the initial federation file and its lowercase SHA-256, or neither")
++	}
++	raw, err := readModelFile(opts.databasePinFile, 1024)
++	if err != nil {
++		return modelInput{}, errors.New("could not read --database-pin-file")
++	}
++	pin, err := parseModelPin(raw)
++	if err != nil {
++		return modelInput{}, err
++	}
++
++	if !filepath.IsAbs(opts.manifestDir) || filepath.Clean(opts.manifestDir) != opts.manifestDir {
++		return modelInput{}, errors.New("--manifest-dir requires an absolute, clean directory path")
++	}
++	docs, err := manifest.LoadDeliveredDocuments(opts.manifestDir)
++	if err != nil {
++		return modelInput{}, fmt.Errorf("read model manifest delivery: %w", err)
++	}
++	hash, err := modelManifestHash(docs)
++	if err != nil {
++		return modelInput{}, err
++	}
++	if hash != opts.manifestSHA256 {
++		return modelInput{}, errors.New("projected model manifests do not match --manifest-sha256")
++	}
++	documents, err := modelSeedDocuments(docs)
++	if err != nil {
++		return modelInput{}, err
++	}
++
++	delivery := modelDelivery{modelInstallationProfile, hash, opts.bootstrapSHA256, opts.federationSHA256}
++	encoded, err := json.Marshal(delivery)
++	if err != nil {
++		return modelInput{}, err
++	}
++	input := modelInput{pin: pin, documents: documents, delivery: delivery,
++		digest: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded))}
++	if opts.federationFile == "" {
++		return input, nil
++	}
++	raw, err = readModelFile(opts.federationFile, moduleseed.MaxInitialFederationIntentBytes)
++	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != opts.federationSHA256 {
++		return modelInput{}, errors.New("initial federation file does not match its SHA-256 pin")
++	}
++	intent, err := moduleseed.ParseInitialFederationIntent(raw)
++	if err != nil {
++		return modelInput{}, errors.New("invalid owner-approved initial federation intent")
++	}
++	for _, doc := range docs {
++		if doc.Manifest.Module == intent.Module {
++			if err := intent.ValidateDelivery(doc.Manifest); err != nil {
++				return modelInput{}, err
++			}
++			input.intent = &intent
++			return input, nil
++		}
++	}
++	return modelInput{}, errors.New("initial federation requires its own delivered module manifest")
++}
++
++func modelManifestHash(docs []manifest.DeliveredDocument) (string, error) {
++	files := make(map[string]string, len(docs))
++	for _, doc := range docs {
++		if filepath.Base(doc.Path) != doc.Path || !strings.HasSuffix(doc.Path, ".iam.yaml") || !utf8.Valid(doc.Bytes) {
++			return "", errors.New("model delivery requires flat UTF-8 .iam.yaml files")
++		}
++		if _, exists := files[doc.Path]; exists {
++			return "", errors.New("model delivery contains duplicate file names")
++		}
++		files[doc.Path] = string(doc.Bytes)
++	}
++	raw, err := json.Marshal(files)
++	if err != nil {
++		return "", err
++	}
++	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
++}
++
++func parseModelPin(raw []byte) (modelDatabasePin, error) {
++	invalid := errors.New("database pin requires exactly one clusterUID, systemIdentifier and databaseOID")
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	start, err := decoder.Token()
++	if err != nil || start != json.Delim('{') {
++		return modelDatabasePin{}, invalid
++	}
++	fields := map[string]string{}
++	for decoder.More() {
++		key, err := decoder.Token()
++		if err != nil {
++			return modelDatabasePin{}, invalid
++		}
++		name, ok := key.(string)
++		if _, exists := fields[name]; !ok || exists {
++			return modelDatabasePin{}, invalid
++		}
++		var value string
++		if err := decoder.Decode(&value); err != nil || value == "" {
++			return modelDatabasePin{}, invalid
++		}
++		fields[name] = value
++	}
++	end, err := decoder.Token()
++	if err != nil || end != json.Delim('}') || len(fields) != 3 {
++		return modelDatabasePin{}, invalid
++	}
++	if _, err := decoder.Token(); err != io.EOF {
++		return modelDatabasePin{}, invalid
++	}
++	pin := modelDatabasePin{fields["clusterUID"], fields["systemIdentifier"], fields["databaseOID"]}
++	id, sysErr := strconv.ParseInt(pin.SystemIdentifier, 10, 64)
++	oid, oidErr := strconv.ParseUint(pin.DatabaseOID, 10, 32)
++	if !modelClusterUID.MatchString(pin.ClusterUID) || pin.ClusterUID == "00000000-0000-0000-0000-000000000000" ||
++		sysErr != nil || id == 0 || strconv.FormatInt(id, 10) != pin.SystemIdentifier ||
++		oidErr != nil || oid == 0 || strconv.FormatUint(oid, 10) != pin.DatabaseOID {
++		return modelDatabasePin{}, invalid
++	}
++	return pin, nil
++}
++
++func readModelFile(path string, limit int64) ([]byte, error) {
++	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
++		return nil, errors.New("expected an absolute, clean projected file path")
++	}
++	root, err := os.OpenRoot(filepath.Dir(path))
++	if err != nil {
++		return nil, err
++	}
++	defer root.Close()
++	file, err := root.Open(filepath.Base(path))
++	if err != nil {
++		return nil, err
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
++		return nil, errors.New("expected a bounded regular projection file")
++	}
++	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
++	if err != nil || int64(len(raw)) > limit {
++		return nil, errors.New("could not read the bounded projection file")
++	}
++	return raw, nil
++}
+diff --git a/cmd/migrator/model_install.go b/cmd/migrator/model_install.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d59b588f3823d5617f9c85c5c1e1543e5cae6f0e
+--- /dev/null
++++ b/cmd/migrator/model_install.go
+@@ -0,0 +1,238 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"time"
++
++	"github.com/PRO-Robotech/kaname/internal/apps/kaname/modulecatalog"
++	"github.com/PRO-Robotech/kaname/internal/authzmodel"
++	"github.com/PRO-Robotech/kaname/internal/modelcompose"
++	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++)
++
++// The installation spans existing independently committed owner operations.
++// This key serializes invocations on the pinned database without holding the
++// authority drain or any transaction across those operations.
++const modelInstallLock int64 = 0x4b616e616d65494d
++
++func applyModelInstallation(ctx context.Context, owner *pgxpool.Pool, input modelInput) error {
++	pooled, err := owner.Acquire(ctx)
++	if err != nil {
++		return modelDatabaseError("connect to PostgreSQL for model installation", err)
++	}
++	lock := pooled.Hijack()
++	defer func() {
++		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
++		defer cancel()
++		_ = lock.Close(cleanup)
++	}()
++	if _, err := lock.Exec(ctx, `SELECT pg_catalog.pg_advisory_lock($1::bigint)`, modelInstallLock); err != nil {
++		return modelDatabaseError("acquire the PostgreSQL model installation lock", err)
++	}
++
++	sealed, err := modelClaim(ctx, owner, input)
++	if sealed || err != nil && !errors.Is(err, pgx.ErrNoRows) {
++		return err
++	}
++	executor, err := openModelPool(ctx, modelExecutorDSN(), modelExecutorRole, input.pin)
++	if err != nil {
++		return err
++	}
++	defer executor.Close()
++	if err := executor.Ping(ctx); err != nil {
++		return modelDatabaseError("connect to the model writer LOGIN", err)
++	}
++	sealed, err = claimModelInstallation(ctx, owner, input)
++	if sealed || err != nil {
++		return err
++	}
++
++	repo := kanamepg.New(owner, nil)
++	publication, err := prepareModelPublication(ctx, owner, repo, input.documents)
++	if err != nil {
++		return err
++	}
++	if err := lock.Ping(ctx); err != nil {
++		return modelDatabaseError("model installation lock was lost before writer enrollment", err)
++	}
++	if err := completeModelPublication(ctx, owner, repo, kanamepg.New(executor, nil), publication, input); err != nil {
++		return err
++	}
++	if err := lock.Ping(ctx); err != nil {
++		return modelDatabaseError("model installation lock was lost before sealing", err)
++	}
++	active, err := activeModelPublication(ctx, owner)
++	if err != nil {
++		return err
++	}
++	if active.Revision != 1 || active.Digest != publication.Digest || active.CatalogID != publication.CatalogID {
++		return errors.New("initial model publication changed before it could be sealed")
++	}
++	return sealModelInstallation(ctx, owner, publication)
++}
++
++func prepareModelPublication(ctx context.Context, owner *pgxpool.Pool, repo *kanamepg.Repository, docs moduleSeedDocuments) (kanamepg.PublicationAuthorityBundle, error) {
++	var head int64
++	if err := owner.QueryRow(ctx, `SELECT coalesce(max(revision),0) FROM kaname.publication_model_revision`).Scan(&head); err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("read PostgreSQL model publication head", err)
++	}
++	if head > 1 {
++		return kanamepg.PublicationAuthorityBundle{}, errors.New("unsealed model installation cannot adopt a later publication")
++	}
++	source, report, err := modelcompose.Compose(authzmodel.DSL, docs.manifests)
++	if err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, err
++	}
++	parts := make([]modulecatalog.PublishedPart, 0, len(docs.delivery))
++	for _, doc := range docs.delivery {
++		part, err := modulecatalog.NewBaselinePublishedPart(doc.Manifest.Module, doc.Bytes)
++		if err != nil {
++			return kanamepg.PublicationAuthorityBundle{}, err
++		}
++		parts = append(parts, part)
++	}
++	if head == 0 {
++		if err := prepareModelCatalog(ctx, owner, repo, docs); err != nil {
++			return kanamepg.PublicationAuthorityBundle{}, err
++		}
++	}
++	rows, err := kanamepg.NewCatalogRepo(owner).ReadCatalogHalves(ctx)
++	if err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("read initial model catalog", err)
++	}
++	bundle, editions, err := authorityDeliveredBundle(ctx, source, report.KeyTerms, docs.manifests, rows)
++	if err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, err
++	}
++	if head == 0 {
++		if _, err := repo.BootstrapMetadataAuthority(ctx, bundle, modelRuntimeRole, editions...); err != nil {
++			return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("prepare Gen1 authority for the model", err)
++		}
++		if err := repo.ActivateAuthorityBundle(ctx, bundle, editions...); err != nil {
++			// A previous attempt may have committed activation before losing its reply.
++			installed, readErr := repo.LoadAuthorityBundle(ctx, source, report.KeyTerms...)
++			if readErr != nil || installed.Identity() != bundle.Identity() {
++				return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("activate exact Gen1 model authority", err)
++			}
++		}
++		if err := applyModuleRolesGen1(ctx, owner, docs, io.Discard); err != nil {
++			return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("apply initial module roles", err)
++		}
++	}
++	publication, err := repo.BootstrapCatalogPublication(ctx, bundle, parts)
++	if err != nil {
++		return kanamepg.PublicationAuthorityBundle{}, modelDatabaseError("publish or verify the exact first model revision", err)
++	}
++	return publication, nil
++}
++
++func prepareModelCatalog(ctx context.Context, owner *pgxpool.Pool, repo *kanamepg.Repository, docs moduleSeedDocuments) error {
++	err := pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
++		if _, err := tx.Exec(ctx, `SELECT kaname.authority_protocol_grant_runtime('kaname_runtime'::regrole)`); err != nil {
++			return err
++		}
++		_, err := tx.Exec(ctx, `GRANT SELECT (version_id,is_applied) ON TABLE goose_db_version TO kaname_runtime`)
++		return err
++	})
++	if err != nil {
++		return modelDatabaseError("prepare the existing model runtime LOGIN", err)
++	}
++	if err := repo.ValidateMetadataBootstrapRuntime(ctx, modelRuntimeRole); err != nil {
++		return modelDatabaseError("validate the model runtime LOGIN", err)
++	}
++	uninitialized, err := repo.MetadataAuthorityUninitialized(ctx)
++	if err != nil {
++		return modelDatabaseError("verify metadata authority phase", err)
++	}
++	if !uninitialized {
++		return nil
++	}
++	applier := modulecatalog.NewApplier(kanamepg.NewMetadataBootstrapCatalogRepo(owner))
++	census, err := applier.ApplyAll(ctx, docs.manifests)
++	if err != nil {
++		return modelDatabaseError("apply owner-approved model manifests", err)
++	}
++	if len(census.SkippedStale) != 0 || len(census.RefusedConflict) != 0 {
++		return errors.New("model manifest revision is stale or conflicts with the stored catalog")
++	}
++	return nil
++}
++
++func completeModelPublication(ctx context.Context, owner *pgxpool.Pool, repo, writer *kanamepg.Repository,
++	pub kanamepg.PublicationAuthorityBundle, input modelInput) error {
++	target := kanamepg.WriterEnrollment{
++		Full: true, RuntimeRole: modelRuntimeRole, ExecutorRole: modelExecutorRole,
++		Bundle: pub.Bundle, Revision: pub.Revision, Digest: pub.Digest,
++	}
++	if err := repo.EnrollCredentialWriters(ctx, writer, target); err != nil {
++		return modelDatabaseError("enroll model credential writers", err)
++	}
++	if err := repo.EnrollFullUserUnblock(ctx, writer, target); err != nil {
++		return modelDatabaseError("enroll model user-unblock writer", err)
++	}
++
++	if err := installModelSeats(ctx, owner, pub); err != nil {
++		return err
++	}
++	if err := repo.EnrollServiceAccountWriters(ctx, writer, target, input.delivery.BootstrapSHA256); err != nil {
++		return modelDatabaseError("enroll model service-account writers", err)
++	}
++	if err := repo.EnrollModuleSeedExecutor(ctx, writer, target); err != nil {
++		return modelDatabaseError("enroll model module-seed writer", err)
++	}
++
++	approval := kanamepg.ModuleSeedApprovalTarget{
++		Identity: pub.Bundle.Identity(), WriterContract: 2,
++		PublicationRevision: pub.Revision, PublicationDigest: pub.Digest,
++	}
++	encoder := json.NewEncoder(io.Discard)
++	if err := stageModuleSeedDocument(ctx, repo, encoder, input.documents.own, kanamepg.ModuleSeedImageOwn, approval, nil); err != nil {
++		return modelDatabaseError("stage seed approval for Kaname's embedded manifest", err)
++	}
++	for _, doc := range input.documents.delivery {
++		if err := stageModuleSeedDocument(ctx, repo, encoder, doc, kanamepg.ModuleSeedDelivered, approval, input.intent); err != nil {
++			return modelDatabaseError("stage seed approval for the delivered manifest", err)
++		}
++	}
++	return nil
++}
++
++func installModelSeats(ctx context.Context, owner *pgxpool.Pool, publication kanamepg.PublicationAuthorityBundle) error {
++	err := pgx.BeginTxFunc(ctx, owner, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
++		if err := lockInitialModelPublication(ctx, tx, publication); err != nil {
++			return err
++		}
++		for _, statement := range []string{
++			`SELECT kaname.authority_group_create_install_v1('kaname_runtime'::regrole,'kaname_role_writer'::regrole)`,
++			`SELECT kaname.authority_account_create_install_v1('kaname_runtime'::regrole,'kaname_role_writer'::regrole)`,
++		} {
++			if _, err := tx.Exec(ctx, statement); err != nil {
++				return err
++			}
++		}
++		return nil
++	})
++	if err != nil {
++		return modelDatabaseError("install group and account writer seats", err)
++	}
++	// The metadata owner function acquires the drain on a fresh transaction.
++	// Check the publication while that drain is still held, before committing.
++	err = pgx.BeginTxFunc(ctx, owner, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
++		if _, err := tx.Exec(ctx, `SELECT kaname.authority_metadata_user_install_v1('kaname_runtime'::regrole,'kaname_role_writer'::regrole,true)`); err != nil {
++			return err
++		}
++		return checkInitialModelPublication(ctx, tx, publication)
++	})
++	if err != nil {
++		return modelDatabaseError("install user metadata writer seat", err)
++	}
++	return nil
++}
+diff --git a/cmd/migrator/model_startup.go b/cmd/migrator/model_startup.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f8f9233fe60ba47a5924e33622a58277615ea5a
+--- /dev/null
++++ b/cmd/migrator/model_startup.go
+@@ -0,0 +1,146 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"io/fs"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++var errInitialModelHasReceipt = errors.New("initial model state requires an absent receipt.json")
++
++func awaitExternalModelReceipt(ctx context.Context, stateFile string, input modelInput) (*modelReceipt, error) {
++	ticker := time.NewTicker(time.Second)
++	defer ticker.Stop()
++	for {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		_, receipt, err := readModelStartupState(stateFile, input)
++		// Projection can change generations between the two reads.
++		if err != nil && !errors.Is(err, errInitialModelHasReceipt) {
++			return nil, err
++		}
++		if receipt != nil {
++			return receipt, nil
++		}
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-ticker.C:
++		}
++	}
++}
++
++func readModelStartupState(stateFile string, input modelInput) (bool, *modelReceipt, error) {
++	raw, err := readModelFile(stateFile, 1024)
++	if err != nil {
++		return false, nil, errors.New("model startup requires a readable --installation-state-file")
++	}
++	var state struct {
++		Phase    string          `json:"phase"`
++		Database json.RawMessage `json:"database"`
++	}
++	if err := decodeModelObject(raw, &state); err != nil {
++		return false, nil, errors.New("invalid projected model installation state")
++	}
++	var fields map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 2 || fields["phase"] == nil || fields["database"] == nil {
++		return false, nil, errors.New("projected model installation state requires exactly phase and database")
++	}
++	pin, err := parseModelPin(state.Database)
++	if err != nil || pin != input.pin {
++		return false, nil, errors.New("projected model installation state binds a different database")
++	}
++	receiptFile := filepath.Join(filepath.Dir(stateFile), "receipt.json")
++	switch state.Phase {
++	case "initial":
++		if _, err := readModelFile(receiptFile, 4096); !errors.Is(err, fs.ErrNotExist) {
++			return false, nil, errInitialModelHasReceipt
++		}
++		return true, nil, nil
++	case "sealed":
++		raw, err := readModelFile(receiptFile, 4096)
++		if err != nil {
++			return false, nil, errors.New("sealed model state requires a readable receipt.json")
++		}
++		var receipt modelReceipt
++		if err := decodeModelObject(raw, &receipt); err != nil ||
++			receipt.Profile != modelInstallationProfile || receipt.Database != pin ||
++			receipt.Delivery != input.delivery || receipt.DeliveryDigest != input.digest ||
++			receipt.MigrationHead <= 0 || receipt.Origin.Revision != 1 || !validModelRevision(receipt.Origin) ||
++			receipt.Active.Revision < 1 || !validModelRevision(receipt.Active) || receipt.Active.ProjectorVersion == "" {
++			return false, nil, errors.New("projected model receipt does not match the pinned installation")
++		}
++		return false, &receipt, nil
++	default:
++		return false, nil, errors.New("projected model installation phase must be initial or sealed")
++	}
++}
++
++func validModelRevision(revision modelPublicRevision) bool {
++	return credentialPublicationDigest.MatchString(revision.Digest) && enrollmentSHA256.MatchString(revision.CatalogID)
++}
++
++func confirmExternalModelReceipt(expected, actual modelReceipt) error {
++	if expected.Origin != actual.Origin || expected.DeliveryDigest != actual.DeliveryDigest ||
++		expected.Active.Revision > actual.Active.Revision ||
++		expected.Active.Revision == actual.Active.Revision && expected.Active != actual.Active {
++		return errors.New("active PostgreSQL model proof disagrees with the sealed external receipt")
++	}
++	return nil
++}
++
++// The two projected objects and their members are scalar values or objects.
++// Reject duplicate names before decoding their exact field types.
++func decodeModelObject(raw []byte, out any) error {
++	probe := json.NewDecoder(bytes.NewReader(raw))
++	if err := readUniqueModelObject(probe); err != nil {
++		return err
++	}
++	if _, err := probe.Token(); err != io.EOF {
++		return errors.New("unexpected input after projected model object")
++	}
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	decoder.DisallowUnknownFields()
++	return decoder.Decode(out)
++}
++
++func readUniqueModelObject(decoder *json.Decoder) error {
++	tok, err := decoder.Token()
++	if err != nil || tok != json.Delim('{') {
++		return errors.New("expected a projected model object")
++	}
++	seen := map[string]bool{}
++	for decoder.More() {
++		key, err := decoder.Token()
++		name, ok := key.(string)
++		folded := strings.ToLower(name)
++		if err != nil || !ok || seen[folded] {
++			return errors.New("invalid or duplicate projected model field")
++		}
++		seen[folded] = true
++		var value json.RawMessage
++		if err := decoder.Decode(&value); err != nil {
++			return err
++		}
++		if len(value) != 0 && value[0] == '{' {
++			if err := readUniqueModelObject(json.NewDecoder(bytes.NewReader(value))); err != nil {
++				return err
++			}
++		}
++	}
++	end, err := decoder.Token()
++	if err != nil || end != json.Delim('}') {
++		return errors.New("expected the end of the projected model object")
++	}
++	return nil
++}
+diff --git a/cmd/migrator/model_test.go b/cmd/migrator/model_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f318924d7fa2bf1906d13537c75c3aa2802d013e
+--- /dev/null
++++ b/cmd/migrator/model_test.go
+@@ -0,0 +1,118 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"testing/fstest"
++
++	"github.com/PRO-Robotech/kaname/internal/manifest"
++	"github.com/stretchr/testify/require"
++)
++
++func TestModelDatabasePinRequiresIndependentExactIdentity(t *testing.T) {
++	const uid = "aabadde1-abcd-4000-8000-aaaaaaaaaaaa"
++	raw := `{"clusterUID":"` + uid + `","systemIdentifier":"-987654321","databaseOID":"12345"}`
++	pin, err := parseModelPin([]byte(raw))
++	require.NoError(t, err)
++	require.Equal(t, modelDatabasePin{uid, "-987654321", "12345"}, pin)
++	for _, invalid := range []string{
++		raw + "{}",
++		`{"clusterUID":"` + uid + `","systemIdentifier":"123","databaseOID":"12345","databaseOID":"12345"}`,
++		`{"clusterUID":"` + uid + `","systemIdentifier":"123","databaseOID":"012345"}`,
++		`{"clusterUID":"` + uid + `","systemIdentifier":"0","databaseOID":"12345"}`,
++		`{"clusterUID":"` + uid + `","systemIdentifier":"123","databaseOID":12345}`,
++		`{"clusterUID":"` + uid + `","systemIdentifier":"123","schemaVersion":"12345"}`,
++	} {
++		_, err := parseModelPin([]byte(invalid))
++		require.ErrorContains(t, err, "database pin")
++	}
++}
++
++func TestModelManifestHashBindsNamesAndExactBytes(t *testing.T) {
++	docs := []manifest.DeliveredDocument{
++		{Path: "a.iam.yaml", Bytes: []byte("resource: <a>\n")},
++		{Path: "b.iam.yaml", Bytes: []byte("resource: b\n")},
++	}
++	ordered, err := modelManifestHash(docs)
++	require.NoError(t, err)
++	reversed, err := modelManifestHash([]manifest.DeliveredDocument{docs[1], docs[0]})
++	require.NoError(t, err)
++	require.Equal(t, ordered, reversed)
++	docs[1].Bytes = []byte("resource: b")
++	changed, err := modelManifestHash(docs)
++	require.NoError(t, err)
++	require.NotEqual(t, ordered, changed)
++
++	docs[1].Path = docs[0].Path
++	_, err = modelManifestHash(docs)
++	require.ErrorContains(t, err, "duplicate")
++	docs[1].Path = "b.yaml"
++	_, err = modelManifestHash(docs)
++	require.ErrorContains(t, err, ".iam.yaml")
++}
++
++func TestModelMigrationVersionsRejectsAmbiguousEmbeddedHistory(t *testing.T) {
++	versions, err := modelMigrationVersions(fstest.MapFS{
++		"1_init.sql": {}, "9_model.sql": {}, "3_middle.sql": {},
++		"archived/2_old.sql": {},
++	})
++	require.NoError(t, err)
++	require.Equal(t, []int64{1, 3, 9}, versions)
++	_, err = modelMigrationVersions(fstest.MapFS{"1_one.sql": {}, "001_again.sql": {}})
++	require.ErrorContains(t, err, "unique")
++}
++
++func TestModelStartupRequiresIndependentStateAndChecksSealedOrigin(t *testing.T) {
++	dir := t.TempDir()
++	stateFile := filepath.Join(dir, "state.json")
++	receiptFile := filepath.Join(dir, "receipt.json")
++	input := modelInput{
++		pin:      modelDatabasePin{"aabadde1-abcd-4000-8000-aaaaaaaaaaaa", "123", "42"},
++		delivery: modelDelivery{Profile: modelInstallationProfile, ManifestSHA256: strings.Repeat("a", 64)},
++		digest:   "sha256:" + strings.Repeat("b", 64),
++	}
++	pinJSON, err := json.Marshal(input.pin)
++	require.NoError(t, err)
++	_, _, err = readModelStartupState(stateFile, input)
++	require.ErrorContains(t, err, "requires a readable")
++
++	writeState := func(phase string) {
++		require.NoError(t, os.WriteFile(stateFile, []byte(`{"phase":"`+phase+`","database":`+string(pinJSON)+`}`), 0440))
++	}
++	writeState("initial")
++	apply, receipt, err := readModelStartupState(stateFile, input)
++	require.NoError(t, err)
++	require.True(t, apply)
++	require.Nil(t, receipt)
++
++	want := modelReceipt{
++		Profile: modelInstallationProfile, Database: input.pin, Delivery: input.delivery,
++		DeliveryDigest: input.digest, MigrationHead: 20261220130000,
++		Origin: modelPublicRevision{1, "sha256:" + strings.Repeat("c", 64), strings.Repeat("d", 64), ""},
++		Active: modelPublicRevision{1, "sha256:" + strings.Repeat("c", 64), strings.Repeat("d", 64), "granteffect/v1"},
++	}
++	raw, err := json.Marshal(want)
++	require.NoError(t, err)
++	require.NoError(t, os.WriteFile(receiptFile, raw, 0440))
++	_, _, err = readModelStartupState(stateFile, input)
++	require.ErrorContains(t, err, "absent receipt.json")
++
++	require.NoError(t, os.Remove(stateFile))
++	writeState("sealed")
++	apply, receipt, err = readModelStartupState(stateFile, input)
++	require.NoError(t, err)
++	require.False(t, apply)
++	require.Equal(t, want, *receipt)
++	advanced := want
++	advanced.Active.Revision = 2
++	require.NoError(t, confirmExternalModelReceipt(want, advanced))
++	require.ErrorContains(t, confirmExternalModelReceipt(advanced, want), "disagrees")
++	advanced.Origin.CatalogID = strings.Repeat("e", 64)
++	require.ErrorContains(t, confirmExternalModelReceipt(want, advanced), "disagrees")
++}
+diff --git a/cmd/migrator/module_roles_gen1.go b/cmd/migrator/module_roles_gen1.go
+index 56cfb5aa1c66e75821c6edf4f6b3e2231b37bc54..efd0296255b0f2c864b0007e2ab364da6ce4cca0 100644
+--- a/cmd/migrator/module_roles_gen1.go
++++ b/cmd/migrator/module_roles_gen1.go
+@@ -8,6 +8,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"log/slog"
+ 	"time"
+ 
+@@ -62,11 +63,15 @@ func (selected moduleSeedApprovalOptions) applyModuleRoles(cmd *cobra.Command, o
+ 		return errors.New("не удалось разобрать DSN владельца миграций")
+ 	}
+ 	defer pool.Close()
++	return applyModuleRolesGen1(ctx, pool, documents, cmd.OutOrStdout())
++}
++
++func applyModuleRolesGen1(ctx context.Context, pool *pgxpool.Pool, documents moduleSeedDocuments, out io.Writer) error {
+ 	repo := kanamepg.New(pool, nil)
+ 	if err := repo.ValidateModuleRolesGen1Owner(ctx); err != nil {
+ 		return err
+ 	}
+-	bundle, liveCatalog, err := selected.staticBundle(ctx, repo, kanamepg.NewCatalogRepo(pool), documents.manifests)
++	bundle, liveCatalog, err := (moduleSeedApprovalOptions{}).staticBundle(ctx, repo, kanamepg.NewCatalogRepo(pool), documents.manifests)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -79,7 +84,7 @@ func (selected moduleSeedApprovalOptions) applyModuleRoles(cmd *cobra.Command, o
+ 		return err
+ 	}
+ 
+-	encoder := json.NewEncoder(cmd.OutOrStdout())
++	encoder := json.NewEncoder(out)
+ 	apply := func(m *manifest.Manifest, selection kanamepg.ModuleSeedSelection) error {
+ 		report, err := repo.ApplyModuleRolesGen1(ctx, bundle, m, selection, rights)
+ 		if err != nil {
+diff --git a/cmd/migrator/module_seed_approval.go b/cmd/migrator/module_seed_approval.go
+index 63cd1538d49acb55c2c36fbbfdcdda692804daca..d076f3609562711bc64cdcf9e8cb29c375f336c6 100644
+--- a/cmd/migrator/module_seed_approval.go
++++ b/cmd/migrator/module_seed_approval.go
+@@ -128,17 +128,22 @@ func moduleSeedOwnerDSN(opts *rootOptions) (string, error) {
+ }
+ 
+ func (selected moduleSeedApprovalOptions) loadDocuments() (moduleSeedDocuments, error) {
+-	own, err := servicemanifest.Load()
+-	if err != nil {
+-		return moduleSeedDocuments{}, err
+-	}
+ 	var documents []manifest.DeliveredDocument
+ 	if selected.manifestDir != "" {
++		var err error
+ 		documents, err = manifest.LoadDeliveredDocuments(selected.manifestDir)
+ 		if err != nil {
+ 			return moduleSeedDocuments{}, err
+ 		}
+ 	}
++	return modelSeedDocuments(documents)
++}
++
++func modelSeedDocuments(documents []manifest.DeliveredDocument) (moduleSeedDocuments, error) {
++	own, err := servicemanifest.Load()
++	if err != nil {
++		return moduleSeedDocuments{}, err
++	}
+ 	delivered := make([]*manifest.Manifest, 0, len(documents))
+ 	for _, doc := range documents {
+ 		delivered = append(delivered, doc.Manifest)
+diff --git a/internal/migrations/20261220130000_model_installation_receipt.sql b/internal/migrations/20261220130000_model_installation_receipt.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb7091263a
+--- /dev/null
++++ b/internal/migrations/20261220130000_model_installation_receipt.sql
+@@ -0,0 +1,100 @@
++-- Copyright (c) PRO-Robotech
++-- SPDX-License-Identifier: AGPL-3.0-or-later
++
++-- +goose Up
++CREATE TABLE kaname.model_installation_claim (
++    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
++    cluster_uid uuid NOT NULL CHECK (cluster_uid <> '00000000-0000-0000-0000-000000000000'),
++    system_identifier bigint NOT NULL CHECK (system_identifier <> 0),
++    database_oid oid NOT NULL CHECK (database_oid <> 0),
++    delivery jsonb NOT NULL CHECK (jsonb_typeof(delivery)='object'),
++    delivery_digest text NOT NULL CHECK (delivery_digest ~ '^sha256:[0-9a-f]{64}$')
++);
++
++CREATE TABLE kaname.model_installation_origin (
++    singleton boolean PRIMARY KEY DEFAULT true REFERENCES kaname.model_installation_claim CHECK (singleton),
++    revision bigint NOT NULL REFERENCES kaname.publication_model_revision CHECK (revision = 1)
++);
++
++REVOKE ALL ON kaname.model_installation_claim, kaname.model_installation_origin FROM PUBLIC;
++
++-- +goose StatementBegin
++CREATE FUNCTION kaname.model_installation_refuses_mutation() RETURNS trigger
++LANGUAGE plpgsql SET search_path = pg_catalog AS $$
++BEGIN
++    RAISE EXCEPTION 'model installation evidence is immutable'
++        USING ERRCODE = 'restrict_violation', TABLE = TG_TABLE_NAME, SCHEMA = 'kaname';
++END;
++$$;
++-- +goose StatementEnd
++
++CREATE TRIGGER model_installation_claim_is_immutable
++    BEFORE UPDATE OR DELETE OR TRUNCATE ON kaname.model_installation_claim
++    FOR EACH STATEMENT EXECUTE FUNCTION kaname.model_installation_refuses_mutation();
++CREATE TRIGGER model_installation_origin_is_immutable
++    BEFORE UPDATE OR DELETE OR TRUNCATE ON kaname.model_installation_origin
++    FOR EACH STATEMENT EXECUTE FUNCTION kaname.model_installation_refuses_mutation();
++
++-- The reader has only EXECUTE on the public projection functions. Keeping
++-- this function here avoids granting USAGE on the application schema.
++-- +goose StatementBegin
++CREATE FUNCTION public.kaname_model_installation_public_receipt() RETURNS jsonb
++LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
++BEGIN
++    IF session_user<>'kaname_publication_reader'
++       OR to_regprocedure('public.kaname_installation_database_identity()') IS NULL THEN
++        RETURN NULL;
++    END IF;
++    RETURN (SELECT jsonb_build_object(
++        'profile', 'kaname-model-installation/v1',
++        'database', jsonb_build_object('clusterUID', c.cluster_uid::text,
++                                     'systemIdentifier', c.system_identifier::text,
++                                     'databaseOID', c.database_oid::text),
++        'migrationHead', (SELECT max(version_id) FROM public.goose_db_version WHERE is_applied),
++        'delivery', c.delivery,
++        'deliveryDigest', c.delivery_digest,
++        'origin', jsonb_build_object('revision', p.revision, 'digest', p.digest, 'catalogId', p.catalog_id),
++        'active', jsonb_build_object('revision', h.revision, 'digest', h.digest, 'catalogId', h.catalog_id,
++                                     'projectorVersion', identity.projector_version)
++    )
++    FROM kaname.model_installation_claim c
++    JOIN kaname.model_installation_origin o USING (singleton)
++    JOIN kaname.publication_model_revision p ON p.revision=o.revision
++    CROSS JOIN (SELECT revision,digest,catalog_id FROM kaname.publication_model_revision ORDER BY revision DESC LIMIT 1) h
++    JOIN kaname.authority_publication_activation a ON a.singleton AND a.revision=h.revision
++    JOIN kaname.authority_semantic_identity identity ON identity.singleton
++    CROSS JOIN public.kaname_installation_database_identity() db
++    WHERE c.singleton AND NOT pg_is_in_recovery()
++      AND c.system_identifier::text=db.system_identifier AND c.database_oid::text=db.database_oid
++      AND p.revision=1 AND h.digest='sha256:'||identity.model_id AND h.catalog_id=identity.catalog_id
++      AND kaname.authority_full_contract_validate_v3(identity.model_id, identity.catalog_id, identity.projector_version));
++END;
++$$;
++-- +goose StatementEnd
++
++REVOKE ALL ON FUNCTION public.kaname_model_installation_public_receipt() FROM PUBLIC;
++-- +goose StatementBegin
++DO $$
++BEGIN
++    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='kaname_publication_reader') THEN
++        GRANT EXECUTE ON FUNCTION public.kaname_model_installation_public_receipt() TO kaname_publication_reader;
++    END IF;
++END;
++$$;
++-- +goose StatementEnd
++
++-- +goose Down
++LOCK TABLE kaname.model_installation_claim, kaname.model_installation_origin IN ACCESS EXCLUSIVE MODE;
++-- +goose StatementBegin
++DO $$
++BEGIN
++    IF EXISTS (SELECT 1 FROM kaname.model_installation_claim) THEN
++        RAISE EXCEPTION 'cannot downgrade while model installation evidence exists'
++            USING ERRCODE = 'restrict_violation';
++    END IF;
++END;
++$$;
++-- +goose StatementEnd
++DROP FUNCTION public.kaname_model_installation_public_receipt();
++DROP TABLE kaname.model_installation_origin, kaname.model_installation_claim;
++DROP FUNCTION kaname.model_installation_refuses_mutation();
