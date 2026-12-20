@@ -1,0 +1,245 @@
+diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
+index 826d5347e7684c8166073e28ec19126dfae6a1d7..9e4a8e3b6fd4e548cf57ef19f63260907a4ce8e2 100644
+--- a/deploy/iori/templates/assignment-controller.yaml
++++ b/deploy/iori/templates/assignment-controller.yaml
+@@ -197,11 +197,18 @@
+ {{- $directory := get $config "databaseOrderDirectory" | default dict -}}
+ {{- $report := hasKey $directory "enrollmentReport" -}}
++{{- $kubernetesReport := false -}}
+ {{- if $report -}}
+   {{- $expected := dict "openBaoProfileFile" (printf "%s/openbao-profile.json" $kubeMount) -}}
++  {{- $kubernetesReport = and (kindIs "map" $directory.publicationPeer)
++           (eq (toJson $directory.publicationPeer.useActiveAssignment) "true")
++           (not (hasKey $directory.publicationPeer "address"))
++           (eq (toJson $directory.enrollmentReport) (toJson (merge (dict "enrollmentVersion" 2) $expected))) -}}
++  {{- $certificateReport := or (deepEqual $directory.enrollmentReport $expected)
++           (eq (toJson $directory.enrollmentReport) (toJson (merge (dict "enrollmentVersion" 1) $expected))) -}}
+   {{- if not (and $databaseOfferReader $strictKind (include "iori.kindUnifiedWALInstallation" .)
+                 .Values.vaultProjection.enabled .Values.api.baoCertificates.enabled
+                 (dig "cliLogin" "enabled" false .Values.api)
+                 (kindIs "map" $directory.publicationPeer) (not (empty $directory.publicationPeer))
+-                (deepEqual $directory.enrollmentReport $expected)) -}}
++                (or $kubernetesReport $certificateReport)) -}}
+     {{- fail "database enrollment requires the installed registry, publication peer and projected OpenBao authorization profile" -}}
+   {{- end -}}
+@@ -790,6 +797,8 @@ spec:
+                   optional: true
+                   items: [{key: profile.json, path: openbao-profile.json}]
++              {{- if not $kubernetesReport }}
+               {{- include "iori.caBundleSources" (dict "d5-binding-client.ca.crt" "d5-binding-client.ca.crt") | fromJsonArray | toYaml | nindent 14 }}
+               {{- end }}
++              {{- end }}
+               {{- if $installationKubeAudience }}
+               {{- range $path := list "identity-token" "deployment-token" "effect-token" }}
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index 1fb89e532c39781d450b4c1b04d30e13daf56cfa..0b3bc33acd876aa6f9fd3a236daa09c42a9fbac5 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -1599,5 +1599,5 @@ def managed_access_binding(kind, metadata, route, address, namespace_uid, deploy
+     # Recompute from the expected installation and the original field manager.
+     # A port update has its own manager and cannot establish another lifetime.
+-    parts = ["iori.gateway.access.v1", "iori-mvp", "iori-kind", *managed_https_address(address),
++    parts = ["iori.gateway.access.v2", "iori-mvp", "iori-kind", *managed_https_address(address),
+              "app", namespace_uid, route]
+     if kind == "HTTPRoute":
+@@ -4144,7 +4144,7 @@ class Acceptance:
+                     require(response.status == 200 and response.read(len(WEB_OBSERVATION_BODY) + 1) == WEB_OBSERVATION_BODY,
+                             "HTTPS observation probe did not return its expected response")
+-                # The collector preserves the CRI log time. Allow the next
+-                # second for Envoy to finish writing after the response.
+-                probes.append((sent, time.time_ns() + NANOSECONDS_PER_SECOND))
++                # Compare the Envoy request start with the actual round trip.
++                # A later stdout/CRI batch flush cannot widen this window.
++                probes.append((sent, time.time_ns() + 1))
+
+             # Vector batches for 1s, the collector exports every 5s and the
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index d975b52608c28610cda5a9640bb842c99f5b2c11..52a4b577d90de6928fc519cd9ea5fbe74a0aec76 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -2424,5 +2424,5 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
+                 "f:gateway.envoyproxy.io/iori-observability-binding": {}}}},
+         }, {"manager": "iori-managed-https-update", "fieldsV1": {"f:spec": {}}}]
+-        base = ["iori.gateway.access.v1", "iori-mvp", "iori-kind", *self.scope.split("/"), "app",
++        base = ["iori.gateway.access.v2", "iori-mvp", "iori-kind", *self.scope.split("/"), "app",
+                 namespace["metadata"]["uid"], self.route]
+         for obj, suffix in ((self.http_route, ["HTTPRoute", deployment["metadata"]["uid"], create_id]),
+@@ -2856,4 +2856,6 @@ class WebObservationTest(unittest.TestCase):
+             elapsed += seconds
+
++        # Model a 4 ms round trip around an Envoy start at .123456789.
++        offsets = iter([120_000_000, 124_000_000] * acceptance.WEB_OBSERVATION_ATTEMPTS)
+         body = acceptance.WEB_OBSERVATION_BODY if probe_body is None else probe_body
+         response = Mock(status=200, read=Mock(return_value=body))
+@@ -2861,5 +2863,5 @@ class WebObservationTest(unittest.TestCase):
+               patch.object(acceptance.time, "monotonic", side_effect=lambda: elapsed),
+               patch.object(acceptance.time, "time", side_effect=lambda: self.start + elapsed),
+-              patch.object(acceptance.time, "time_ns", side_effect=lambda: (self.start + elapsed) * 1_000_000_000),
++              patch.object(acceptance.time, "time_ns", side_effect=lambda: (self.start + elapsed) * 1_000_000_000 + next(offsets)),
+               patch.object(acceptance.time, "sleep", side_effect=sleep), redirect_stdout(io.StringIO()) as log):
+             if expected_error:
+@@ -2892,4 +2894,15 @@ class WebObservationTest(unittest.TestCase):
+         self.assertEqual(commands, expected)
+
++    def test_ingress_rejects_cri_flush_outside_completed_requests(self):
++        frames = []
++        for i in range(acceptance.WEB_OBSERVATION_ATTEMPTS):
++            end = self.start + (i + 1) * acceptance.WEB_OBSERVATION_STEP
++            late = self.ingress_event(i * acceptance.WEB_OBSERVATION_STEP,
++                                      timestamp=acceptance.datetime.fromtimestamp(end - 15, acceptance.timezone.utc)
++                                      .strftime("%Y-%m-%dT%H:%M:%S.500000000Z"))
++            frames.extend([self.ingress_page(end, late),
++                           self.metrics(end, [(15, 0.2)], [(15, 0)])])
++        self.verify_probe(frames, expected_error="did not contain the HTTPS observation probe")
++
+     def test_only_short_web_reads_observations_inside_the_verified_envoy_forward(self):
+         route = "iori-web-" + "1" * 32
+diff --git a/deploy/platform/observability/templates/managed-vector-config.yaml b/deploy/platform/observability/templates/managed-vector-config.yaml
+index 8afb68addcd57bae72f4a757e20ce24011c7afe9..0da579ff78eab2aed0ac5d549d3d3a2f84d2c231 100644
+--- a/deploy/platform/observability/templates/managed-vector-config.yaml
++++ b/deploy/platform/observability/templates/managed-vector-config.yaml
+@@ -50,12 +50,13 @@ data:
+             abort
+           }
+-          # The Envoy record is a flat object with eleven scalar properties.
++          # The Envoy record is a flat object with twelve scalar properties.
+           # Check its raw shape before parse_json can collapse duplicate keys.
+-          if !match(raw, r'^\s*\{\s*(?:"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*,\s*){10}"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*\}\s*$') {
++          if !match(raw, r'^\s*\{\s*(?:"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*,\s*){11}"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*\}\s*$') {
+             abort
+           }
+           record = object!(parse_json!(raw))
+-          if keys(record) != ["bytes_received", "bytes_sent", "duration_ms", "method", "route_binding", "route_kind", "route_name", "route_namespace", "route_resource_count", "schema", "status"] ||
+-            record.schema != "iori.gateway.access.v1" || record.route_kind != "HTTPRoute" ||
++          if keys(record) != ["bytes_received", "bytes_sent", "duration_ms", "method", "request_start", "route_binding", "route_kind", "route_name", "route_namespace", "route_resource_count", "schema", "status"] ||
++            !match(string!(record.request_start), r'^[1-9][0-9]{9}\.[0-9]{9}$') ||
++            record.schema != "iori.gateway.access.v2" || record.route_kind != "HTTPRoute" ||
+             (record.route_resource_count != 1 && record.route_resource_count != "1") {
+             abort
+diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
+index 8bb6577a465e1ed1c7e0be91fe0a50fb067229cc..6a679634e25d973a627f963a5961aae45472f01c 100644
+--- a/docs/deployment/cli.md
++++ b/docs/deployment/cli.md
+@@ -9,5 +9,5 @@
+ ```
+
+-До входа откройте справку по командам установленной консоли через `iori project grant --help`, `iori workload grant --help`, `iori workload revoke --help` или `iori web check --help`. Справка доступна без профиля и подключения к кластеру. Для выполнения этих команд откройте `iori admin attach --port PORT console` и войдите под своей учётной записью. В приглашении консоли вводите команды без префикса `admin`.
++До входа откройте справку по командам установленной консоли через `iori project grant --help`, `iori workload get --help`, `iori workload grant --help`, `iori workload revoke --help` или `iori web check --help`. Справка доступна без профиля и подключения к кластеру. Для выполнения этих команд откройте `iori admin attach --port PORT console` и войдите под своей учётной записью. В приглашении консоли вводите команды без префикса `admin`.
+
+ Команда `version` работает без профиля и подключения к сети. Сверьте `clientVersion.gitCommit` с `sourceRevision` из `release.json` проверенного пакета. В приглашении `iori>` выполните `version` ещё раз. В консоли вывод относится к бинарнику в Pod `admin`. Если идентификаторы различаются, для подключения возьмите клиент из пакета установленной ревизии. У локальной сборки без метки выпуска вместо идентификатора отображается `development`.
+@@ -56,5 +56,5 @@ export IORI_TOKEN_FILE=/path/to/kaname-access-token
+ ```
+
+-Используйте подтверждённое окружение и разрешённую неизменяемую ссылку на OCI-образ в `spec.json`. `deploy` выводит квитанцию записи Iori и сообщает путь журнала в stderr. Если ответ потерялся, передайте этот путь в `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH`. Для раннего локального среза ожидание готовности проверяется с тестовым источником статуса. [Проверка локального API](platform.md#локальная-проверка-dl01)
++Используйте подтверждённое окружение и разрешённую неизменяемую ссылку на OCI-образ в `spec.json`. `deploy` выводит квитанцию записи Iori и сообщает путь журнала в stderr. В интерактивном режиме сохраните предложенную перед запросом команду `operation get --id IOR_ID`, чтобы прочитать квитанцию после потери ответа, даже если файл намерения недоступен. Для раннего локального среза ожидание готовности проверяется с тестовым источником статуса. [Проверка локального API](platform.md#локальная-проверка-dl01)
+
+ Команда `"$IORI_BUNDLE/bin/iori" app create --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует приложение и его первое окружение. Команда `"$IORI_BUNDLE/bin/iori" env create --app "$APPLICATION_ID" --name production` добавляет окружение у подтверждённого приложения. Если опустить имя, Iori предложит имя на основе ID.
+@@ -642,5 +642,5 @@ describe env ENVIRONMENT_ID
+ ```
+
+-Перед `deploy` проверьте `valid: true`. При `--wait` интерактивная консоль сразу после принятия записи показывает ID операции, номер ревизии и команды проверки. Сохраните их до завершения ожидания. Если связь прервётся, войдите снова под тем же пользователем, выполните `operation get --id IOR_ID` и `status --env ENVIRONMENT_ID --revision N`. В `describe` ожидаются та же ревизия, состояние `ready` и компонент `app` вида `worker`. Публичный адрес фоновому процессу не нужен. Для сверки состояния конкретной ревизии подставьте её номер вместо `N`.
++Перед `deploy` проверьте `valid: true`. Интерактивная консоль показывает команду чтения операции до запроса записи. После квитанции она показывает подтверждённые ID операции и номер ревизии, в том числе при запуске без `--wait`. Если связь прервётся, войдите снова под тем же пользователем, выполните `operation get --id IOR_ID` и возьмите `N` из подтверждённой квитанции для `status --env ENVIRONMENT_ID --revision N`. В `describe` ожидаются та же ревизия, состояние `ready` и компонент `app` вида `worker`. Публичный адрес фоновому процессу не нужен. Для сверки состояния конкретной ревизии подставьте её номер вместо `N`.
+
+ ```text
+@@ -673,5 +673,17 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID
+ После того как Kaname примет запрос, интерактивная консоль покажет команду `workload grant --app … --env … --binding …` с выбранным объектом. Сохраните её сразу, пока консоль ждёт подтверждения. При обрыве войдите тем же пользователем и выполните сохранённую команду целиком. Параметр `--binding` позволяет проверить конкретную привязку без новой выдачи.
+
+-Чтобы перепроверить существующую выдачу, передайте известный ID. Для отзыва укажите тот же объект и ID привязки. Выполняйте отзыв, пока исходная регистрация действует. Для проверки после нового входа нужны ID объекта и привязки. После истечения или замены удостоверения потребуется проверка и отзыв через Kaname.
++Если соединение прервалось до получения `bindingId`, войдите тем же пользователем в обе сессии с ACR 2. В консоли `admin` выполните команду для нужного объекта. Она запрашивает только уже существующее право.
++
++```text
++workload get --app app/APP_ID --env env/ENV_ID --secret secret/SECRET_ID
++workload get --app app/APP_ID --env env/ENV_ID --config config/CONFIG_ID
++workload get --app app/APP_ID --env env/ENV_ID --database REQUEST_ID
++```
++
++Iori определяет текущий федеративный ServiceAccount приложения и проверяет, что объект относится к указанному окружению. Для PostgreSQL возьмите `REQUEST ID` из `get databases --env env/ENV_ID`. Шлюз ищет среди видимых прав Kaname только выдачу этого пользователя, сервисного аккаунта и объекта в выбранном проекте. После полного просмотра страниц консоль повторно запрашивает конкретное право по ID и ждёт его применения. При успехе JSON содержит `bindingId`, `serviceAccountId`, `target` и `status` со значением `ACTIVE`. Для базы дополнительно проверяется версия регистрации. Успешная выдача права сама по себе не подтверждает доступность PostgreSQL.
++
++Код выхода 5 означает, что подходящего активного или ожидающего права не видно. Если ответ на создание потерян, повторите чтение после завершения операции. При коде 6 найдено несколько совпадений. Передайте `--binding grant/BINDING_ID` из исходной квитанции. Команда не создаёт новое право и не отзывает существующее.
++
++Чтобы перепроверить существующую выдачу, передайте известный ID. Для отзыва укажите тот же объект и ID привязки. Выполняйте отзыв, пока исходная регистрация действует. После нового входа ID активной привязки можно восстановить через `workload get`. После истечения или замены удостоверения потребуется проверка и отзыв через Kaname.
+
+ ```text
+@@ -721,5 +733,5 @@ status --env ENVIRONMENT_ID --revision REVISION
+ ```
+
+-Используйте разрешённый неизменяемый digest образа и правильный целевой Env. `deploy` возвращает `.operation.id` и `revision`, а `--wait` проверяет `result=ready` именно для этой ревизии. При потере ответа используйте `resume --intent-file first-deploy.intent.json --wait`. Для отката выберите нужную запись `spec history` и проверьте её через `spec show`. Откат сохраняет новую ревизию по истории. Для продвижения исходная ревизия должна иметь `ready`, а целевой Env должен быть зарегистрирован, назначен и доступен этому пользователю. Подготовьте его полную декларацию с согласованными компонентами и неизменяемыми digest.
++Используйте разрешённый неизменяемый digest образа и правильный целевой Env. `deploy` возвращает `.operation.id` и `revision`, а `--wait` проверяет `result=ready` именно для этой ревизии. При потере ответа в новом сеансе используйте показанную перед отправкой команду `operation get --id IOR_ID`. Если Iori ещё не показывает операцию, её исход остаётся неизвестным. Повторите запрос чтения, если первая запись ещё может выполняться. Для отката выберите нужную запись `spec history` и проверьте её через `spec show`. Откат сохраняет новую ревизию по истории. Для продвижения исходная ревизия должна иметь `ready`, а целевой Env должен быть зарегистрирован, назначен и доступен этому пользователю. Подготовьте его полную декларацию с согласованными компонентами и неизменяемыми digest.
+
+ ```text
+@@ -748,11 +760,11 @@ web check --env ENVIRONMENT_ID
+ ```
+
+-Для этого профиля нужен один компонент `app` с типом `web` без явного `route`. Порт пробы должен совпадать с портом компонента. В случае успеха `web check` печатает JSON с URL HTTPS-пробы в поле `url`, номером текущей ревизии в `revision` и кодом HTTP в `httpStatus`. Домен в зоне `prt-envoy.svc.cluster.local` доступен из кластера. Для доступа извне требуется отдельный внешний домен и опубликованный вход.
++Порт HTTP-пробы должен совпадать с портом компонента `web`. Если компонентов `web` несколько, посмотрите их ID в `describe env ENVIRONMENT_ID` и укажите `web check --env ENVIRONMENT_ID --component COMPONENT_ID`. Штатный профиль Kind назначает адрес единственному компоненту `app` с типом `web` и без `route`. Для явного `route` площадка должна настроить владельца маршрута, который публикует подтверждённый адрес в статусе актуальной ревизии. Консоль использует точные ID и версию маршрута из декларации. Адрес должен находиться в зоне `prt-envoy.svc.cluster.local` и использовать порт HTTPS 443 и доверенную цепочку площадки.
+
+-Консоль читает окружение с правами пользователя и вычисляет адрес по идентификаторам установки, кластера, аккаунта, проекта, приложения, окружения и компонента. Она проверяет цепочку до корня OpenBao и точное DNS-имя сертификата. Проба выполняет один GET без учётных данных и переходов по перенаправлениям. Допускается ответ 2xx объёмом до 64 КиБ. Консоль скрывает тело и заголовки ответа. После запроса она заново проверяет права и готовность той же ревизии через API. Проба отражает доступность адреса в момент запроса. Она не подтверждает состав всех бэкендов и не присваивает статус `VerifiedEndpoint`.
++Проверка выполняет GET по пути readiness-пробы из декларации и возвращает JSON с `url`, `revision` и `httpStatus`. Консоль подтверждает доступ и готовность ревизии до и после запроса, проверяет цепочку до корня OpenBao и точное DNS-имя сертификата. Запрос идёт напрямую, без учётных данных и переходов по перенаправлениям. Допускается ответ 2xx объёмом до 64 КиБ. Тело и заголовки ответа не выводятся.
+
+-При смене порта укажите новый `containerPort` и тот же порт в readiness-пробе. После выкладки выполните `status --env ENVIRONMENT_ID --revision N`, затем `web check --env ENVIRONMENT_ID`. Адрес сохраняется. Готовность процесса может опережать обновление HTTPRoute и Service. При откате сверяйте номер новой ревизии и ожидаемый ответ приложения на прежнем порту.
++Для [примера с PostgreSQL](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori) `--notes-token-file NAME` включает запись и чтение одной демонстрационной заметки после успешного `/readyz`. Токен передаётся через приватный `put NAME` и используется только для `POST /notes` на выбранном HTTPS-адресе. Результат дополнительно содержит `noteId`.
+
+-При ошибке DNS или TLS после первой выкладки дождитесь выпуска сертификата и повторите `web check`. При ошибке HTTP проверьте порт и путь readiness-пробы в декларации, затем посмотрите статус и журналы компонента. Если во время запроса изменилась ревизия, сначала дождитесь готовности новой ревизии.
++При смене порта укажите новый `containerPort` и тот же порт в readiness-пробе. После выкладки посмотрите `status --env ENVIRONMENT_ID --revision N` и повторите `web check`. При ошибке DNS или TLS дождитесь выдачи сертификата. При ошибке HTTP проверьте путь и порт пробы, затем статус и журналы компонента.
+
+ ## Команды и запросы
+@@ -794,7 +806,13 @@ web check --env ENVIRONMENT_ID
+ Правило автоматического `rollback` версии `1` берёт все `web` и `worker` из выбранной исторической декларации и все Job из закреплённой текущей декларации. Полученный список сортируется по `componentId`. CLI прекращает сборку до создания записи намерения и отправки `ReplaceSpec`, если ID долгоживущего компонента совпал с ID текущего Job, итоговый список пуст либо превышает 32 компонента. Локальный отказ даёт код `2` и конкретный ID конфликта или размер набора. Для такого случая владелец готовит явную полную декларацию, сохраняет допустимые текущие Job и запускает обычный `deploy` со свежей предпосылкой. Исторические Job, автоматическое переименование и удаление текущего Job при сборке отсутствуют. При `resume` используется сохранённая версия правила и обе закреплённые ревизии.
+
++### Чтение квитанции после потери ответа
++
++Перед запросом `deploy`, `promote` или `rollback` интерактивный CLI показывает предполагаемый ID операции и команду `operation get --id IOR_ID`. Сохраните команду, чтобы она осталась доступна при обрыве связи. После достоверной квитанции CLI показывает её ID и точную ревизию независимо от `--wait`.
++
++Если соединение оборвалось и локальный файл намерения недоступен, войдите в той же установке под исходным пользователем и с тем же эффективным Account. Выполните сохранённую команду. Iori проверит текущий доступ к окружению и вернёт исходную квитанцию, если запись зафиксирована. Поля `.operation.response.result` и `.operation.response.revision` показывают результат (`saved` или `already_current`) и номер ревизии. Команда выполняет только чтение. Пока запрос записи может выполняться, `404` оставляет исход неизвестным. Повторите тот же запрос чтения. Готовность подтверждённой ревизии проверяется отдельной командой `status --env ENVIRONMENT_ID --revision N`.
++
+ ### Предпосылка для CI с одним `writeSpec`
+
+-`--write-precondition-file PATH` задаёт разрешённый снимок, переданный доверенным читателем. CLI использует его для `:replaceSpec` без собственного чтения `GetEnvironment`. Снимок содержит точный HTTPS origin Iori, `environmentId` и выданное сервером непрозрачное `writePrecondition`. Читатель получает адрес и предпосылку одной операцией чтения и передаёт их по доверенному каналу. Цель, origin и наличие токена проверяются локально перед записью. Iori сам проверяет субъект CI, точное `writeSpec`, область токена и CAS. Для `--wait` CI требуется отдельное `readRevisionStatus` на окружении.
++`--write-precondition-file PATH` задаёт разрешённый снимок, переданный доверенным читателем. CLI использует его для `:replaceSpec` без собственного чтения `GetEnvironment`. Снимок содержит точный HTTPS origin Iori, `environmentId`, `accountId` из `.environment.accountId` и выданное сервером непрозрачное `writePrecondition`. Читатель получает поля адреса и предпосылку из одного ответа и передаёт их по доверенному каналу. `accountId` позволяет вывести предполагаемый ID операции до записи, когда в удостоверении нет активного Account. Старые файлы без `accountId` подходят для записи. В этом случае подсказка до отправки появляется только при наличии активного Account в удостоверении. Цель, origin и наличие токена проверяются локально перед записью. Iori сам проверяет субъект CI, точное `writeSpec`, область токена и CAS. Для `--wait` CI требуется отдельное `readRevisionStatus` на окружении.
+
+ ```json
+@@ -802,4 +820,5 @@ web check --env ENVIRONMENT_ID
+   "apiOrigin": "https://iori.example.org",
+   "environmentId": "ien-0123456789abcdefg",
++  "accountId": "acc00000000000000001",
+   "writePrecondition": "opaque_from_authorized_reader"
+ }
+@@ -856,4 +875,6 @@ top env/ENV_ID --since 5m --step 15s -o wide
+ По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
+
++Для маршрута, который выдаёт Iori в Kind, `logs --source ingress` показывает время начала запроса в Envoy в UTC. Записи поступают пачками. Если запрос вернул ответ только что, повторите чтение того же интервала через 15 секунд. Чтобы сопоставить запрос со статистикой, выберите окно, которое захватывает и начало запроса, и следующую точку `top`. Путь, параметры и заголовки запроса в журнал не попадают.
++
+ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingress` поля события `timestamp`, `method`, `status`, `durationMs`, `bytesReceived` и `bytesSent`. У `build`, `app` и `db` поля `timestamp`, `podName`, `container`, `stream` и `message`. Пустая страница содержит `"events":[]`.
+
+@@ -901,4 +922,6 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
+ Запись сохраняет версию формата и кодирования запроса, origin API, канонические ID исходного субъекта и клиента Kaname, точный метод и адрес, ключ, предусловие, хеш стабильного тела и источник для его воспроизведения. Источник для `deploy` — путь к исходному `--spec`. Для `rollback` — закреплённые номера исторической и базовой ревизий и версия клиентского правила сборки. Для `promote` сохраняются подтверждённый снимок источника и ссылка на исходный целевой файл. При известном результате записываются `operation.id`, ревизия при её наличии и допустимая корреляция попытки. Сырой bearer, Vault-значения, полные HTTP-тела и ответы с чувствительными данными в запись не входят. Для сверки тела с `--values-file` применяется локальный HMAC с ключом в отдельном защищённом состоянии клиента, который исключается из артефактов CI.
+
++Для чтения квитанции `deploy`, `promote` или `rollback` по ID, показанному перед записью, используйте [чтение через `operation get`](#чтение-квитанции-после-потери-ответа).
++
+ | Наблюдение | Поведение `resume` |
+ |---|---|
+diff --git a/examples/config-secret-postgres/README.md b/examples/config-secret-postgres/README.md
+index 952ddfca506063ac6b4feb4d3984cdae4bf6335a..72ea8831be01b68b4626a3eb8e71b52434442786 100644
+--- a/examples/config-secret-postgres/README.md
++++ b/examples/config-secret-postgres/README.md
+@@ -57,2 +57,20 @@ curl -fsS "$origin/notes/$id"
+
+ [Файл `iori.yaml`](iori.yaml) задаёт образ, HTTPS-маршрут, проверку готовности, заявку на PostgreSQL и точные ссылки на Config, Secret и подключение к базе. Для заказа, установки CloudNativePG, публикации ссылки и проверки сохранения заметки пройдите [инструкцию по развёртыванию](../../docs/deployment/project-file.md).
++
++## Проверка из консоли Iori
++
++Для штатного профиля Kind в копии `iori.yaml` задайте `componentId: app` и удалите блок `route`. Контроллер назначит внутренний HTTPS-адрес. Если оператор установил явный HTTPS-маршрут из `iori.yaml`, сохраните `componentId: web` и ссылку на этот маршрут. Дождитесь готовности ревизии. Для явного маршрута в `describe env` должен появиться подтверждённый адрес внутри Kind.
++
++В подключённой консоли выполните команду со своим ID окружения и именем компонента.
++
++```text
++web check --env ENVIRONMENT_ID --component app
++```
++
++Для явного маршрута укажите `--component web`. Команда проверяет `/readyz`, где приложение проверяет доступ к PostgreSQL и права на таблицу. Для проверки записи и чтения введите `put notes-token`, затем в скрытом режиме введите только значение `APP_WRITE_TOKEN` и завершите ввод точкой на отдельной строке. В той же сессии выполните команду с выбранным компонентом.
++
++```text
++web check --env ENVIRONMENT_ID --component app --notes-token-file notes-token
++```
++
++Команда создаёт одну новую заметку со случайным текстом, читает её по выданному ID и сравнивает ID и текст. Заметка остаётся в таблице. Поле `noteId` в выводе можно использовать для повторного чтения после перезапуска приложения. Если ответ потерян после записи, перед повтором посмотрите последние записи через `GET /notes`, поскольку повтор создаст новую заметку.
