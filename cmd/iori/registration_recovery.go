@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/registrationrecovery"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -54,19 +54,18 @@ func (d *nativeRegistrationDriver) registrationPin(application bool) cliintent.N
 	return pin
 }
 
-func (d *nativeRegistrationDriver) recoveryDigest(application bool) string {
+func (d *nativeRegistrationDriver) registrationRecoveryPin(application bool) registrationrecovery.Profile {
 	p := d.recoveryProfile
 	pin := d.registrationPin(application)
-	hash := sha256.New()
-	for _, value := range []string{
-		"iori-registration-recovery/v1", p.api, p.portal, p.audience, p.primaryClient,
-		p.kaname, p.registrationPortal, p.registrationClient, pin.WorkloadClusterID, pin.WorkloadTrustDigest,
-	} {
-		// NUL is outside the configured origin, OAuth ID and trust digest alphabets.
-		_, _ = io.WriteString(hash, value)
-		_, _ = hash.Write([]byte{0})
+	return registrationrecovery.Profile{
+		APIOrigin: p.api, PrimaryPortalOrigin: p.portal, PrimaryAudience: p.audience, PrimaryClientID: p.primaryClient,
+		RegistrationAudience: p.kaname, RegistrationPortalOrigin: p.registrationPortal, RegistrationClientID: p.registrationClient,
+		ClusterID: pin.WorkloadClusterID, WorkloadTrustDigest: pin.WorkloadTrustDigest,
 	}
-	return fmt.Sprintf("v1-%x", hash.Sum(nil))
+}
+
+func (d *nativeRegistrationDriver) recoveryDigest(application bool) string {
+	return d.registrationRecoveryPin(application).Digest()
 }
 
 func resumeRegistrationOperation(ctx context.Context, session profileSession, id string, stderr io.Writer) (mutationResult, error) {
@@ -142,7 +141,11 @@ func registrationWorkloadClaim(ctx context.Context, session profileSession, reco
 	}
 	address := record.Receipt.ReservationTarget.Address()
 	workload := session.nativeRegistration.workloadIdentity
-	claim := &ioriclient.RegistrationWorkloadClaim{Key: record.IdempotencyKey, ClusterID: workload.clusterID, Audience: workload.trust.VaultAudience}
+	claim := &ioriclient.RegistrationWorkloadClaim{
+		Key: record.IdempotencyKey, Audience: workload.trust.VaultAudience,
+		Profile:     session.nativeRegistration.registrationRecoveryPin(true),
+		Credentials: session.nativeRegistration.registrationCredentials,
+	}
 	state, meta, err := session.client.RecoverRegistration(ctx, record.Receipt.OperationID, session.actor.SubjectID,
 		record.Reservation.RecoveryProfile, address, true, claim)
 	if err != nil {

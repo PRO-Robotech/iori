@@ -112,7 +112,8 @@ func (s *Service) ownedWorkloadEnrollment(ctx context.Context, caller attempt, a
 
 type workloadEnrollmentCredentialKey struct{}
 
-// WithWorkloadEnrollmentCredential is used only by the enrollment HTTP route.
+// WithWorkloadEnrollmentCredential binds a credential to an enrollment or
+// first-workload claim request.
 // The original human credential stays in this request and outside its wire body.
 func WithWorkloadEnrollmentCredential(ctx context.Context, bearer string) context.Context {
 	return context.WithValue(ctx, workloadEnrollmentCredentialKey{}, bearer)

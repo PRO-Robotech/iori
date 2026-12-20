@@ -241,11 +241,26 @@ func (c *Client) do(
 func (c *Client) doVault(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string,
 ) ([]byte, ResponseMeta, error) {
-	return c.doRequest(ctx, method, path, query, input, key, c.vaultCredentials, "")
+	var supplemental *requestCredential
+	if c.vaultCredentials != nil {
+		supplemental = &requestCredential{
+			provider: c.vaultCredentials, header: vaultAuthorizationHeader,
+			verificationError: "Iori Vault credential verification failed",
+		}
+	}
+	return c.doRequest(ctx, method, path, query, input, key, supplemental, "")
+}
+
+type requestCredential struct {
+	provider          CredentialProvider
+	header            string
+	verificationError string
+	clientID          string
+	primaryClientID   string
 }
 
 func (c *Client) doRequest(
-	ctx context.Context, method, path string, query url.Values, input []byte, key string, vaultCredentials CredentialProvider, expectedSubjectID string,
+	ctx context.Context, method, path string, query url.Values, input []byte, key string, supplemental *requestCredential, expectedSubjectID string,
 ) ([]byte, ResponseMeta, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -261,18 +276,19 @@ func (c *Client) doRequest(
 		len(credential.Bearer) > 16<<10 || !bearerToken.MatchString(credential.Bearer) {
 		return nil, ResponseMeta{}, &requestError{message: "Iori credential verification failed", code: 3}
 	}
-	var vaultBearer string
-	if vaultCredentials != nil {
-		vault, err := vaultCredentials(ctx)
+	var supplementalBearer string
+	if supplemental != nil {
+		other, err := supplemental.provider(ctx)
 		if ctx.Err() != nil {
 			return nil, ResponseMeta{}, transportError(ctx.Err(), false)
 		}
-		if err != nil || vault.SubjectID != credential.SubjectID || vault.ClientID == "" ||
-			vault.Bearer == credential.Bearer || len(vault.Bearer) > MaxOriginalBearerBytes ||
-			!compactJWT.MatchString(vault.Bearer) {
-			return nil, ResponseMeta{}, &requestError{message: "Iori Vault credential verification failed", code: 3}
+		if err != nil || other.SubjectID != credential.SubjectID || other.ClientID == "" ||
+			(supplemental.clientID != "" && supplemental.clientID != other.ClientID) ||
+			(supplemental.primaryClientID != "" && supplemental.primaryClientID != credential.ClientID) ||
+			other.Bearer == credential.Bearer || len(other.Bearer) > MaxOriginalBearerBytes || !compactJWT.MatchString(other.Bearer) {
+			return nil, ResponseMeta{}, &requestError{message: supplemental.verificationError, code: 3}
 		}
-		vaultBearer = vault.Bearer
+		supplementalBearer = other.Bearer
 	}
 	endpoint := c.origin
 	endpoint.Path = path
@@ -287,8 +303,8 @@ func (c *Client) doRequest(
 	}
 	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+credential.Bearer)
-	if vaultBearer != "" {
-		req.Header.Set(vaultAuthorizationHeader, "Bearer "+vaultBearer)
+	if supplementalBearer != "" {
+		req.Header.Set(supplemental.header, "Bearer "+supplementalBearer)
 	}
 	req.Header.Set("Accept", "application/json")
 	if input != nil {

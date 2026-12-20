@@ -14,6 +14,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/registrationrecovery"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -37,11 +38,13 @@ func PrepareReservationRecovery(op *operation.Operation, subject, profile string
 }
 
 type RegistrationWorkloadClaim struct {
-	Key, ClusterID, Audience string
+	Key, Audience string
+	Profile       registrationrecovery.Profile
+	Credentials   CredentialProvider
 }
 
 // RecoverRegistration reads confirmed stages scoped to the original receipt. An
-// optional journal key claims first workload creation from that journal only.
+// optional claim binds the original registration credential to its journal.
 func (c *Client) RecoverRegistration(ctx context.Context, reservationID, subject, profile string,
 	address *ioriv1.EnvironmentAddress, application bool, claim *RegistrationWorkloadClaim,
 ) (*ioriv1.RegistrationRecovery, ResponseMeta, error) {
@@ -49,21 +52,32 @@ func (c *Client) RecoverRegistration(ctx context.Context, reservationID, subject
 		return nil, ResponseMeta{}, inputError("invalid Iori registration recovery coordinates")
 	}
 	var claimKey string
+	var registration *requestCredential
 	input := &ioriv1.RecoverRegistrationInput{RecoveryProfile: profile}
 	if claim != nil {
-		if !application || !idempotency.MatchString(claim.Key) || !kanameID.MatchString(claim.ClusterID) ||
-			!validWorkloadFederationAudience(claim.Audience) {
+		pin := claim.Profile
+		if !application || !idempotency.MatchString(claim.Key) || !validWorkloadFederationAudience(claim.Audience) ||
+			claim.Credentials == nil || !pin.ValidWorkloadClaim() || pin.Digest() != profile || pin.APIOrigin != c.Origin() {
 			return nil, ResponseMeta{}, inputError("invalid Iori workload recovery coordinates")
 		}
 		claimKey = claim.Key
-		input.ClaimWorkload, input.ClusterId, input.WorkloadAudience = true, proto.String(claim.ClusterID), proto.String(claim.Audience)
+		input.ClaimWorkload, input.ClusterId, input.WorkloadAudience = true, proto.String(pin.ClusterID), proto.String(claim.Audience)
+		input.ClaimProfile = &ioriv1.RegistrationRecoveryClaimProfile{
+			ApiOrigin: pin.APIOrigin, PrimaryPortalOrigin: pin.PrimaryPortalOrigin,
+			RegistrationPortalOrigin: pin.RegistrationPortalOrigin, WorkloadTrustDigest: pin.WorkloadTrustDigest,
+		}
+		registration = &requestCredential{
+			provider: claim.Credentials, header: wirejson.RegistrationAuthorizationHeader,
+			verificationError: "Iori registration credential verification failed",
+			clientID:          pin.RegistrationClientID, primaryClientID: pin.PrimaryClientID,
+		}
 	}
 	body, err := protojson.Marshal(input)
 	if err != nil {
 		return nil, ResponseMeta{}, inputError("cannot encode the Iori registration recovery")
 	}
 	path := "/iori/v1/reservations/" + reservationID + ":recoverRegistration"
-	raw, meta, err := c.doRequest(ctx, http.MethodPost, path, nil, body, claimKey, nil, subject)
+	raw, meta, err := c.doRequest(ctx, http.MethodPost, path, nil, body, claimKey, registration, subject)
 	if err != nil {
 		return nil, meta, err
 	}
@@ -74,7 +88,7 @@ func (c *Client) RecoverRegistration(ctx context.Context, reservationID, subject
 		!validRegistrationRecoveryStage(result.GetEnvironment(), reservationID) ||
 		(result.Application != nil && result.Application.GetOperationId() == result.GetEnvironment().GetOperationId()) ||
 		(claimKey != "" && (result.Application == nil || result.Environment == nil)) ||
-		(claimKey == "" && result.GetWorkloadClaimed()) {
+		(claimKey == "" && result.WorkloadClaimed != nil) {
 		if claimKey != "" {
 			return nil, meta, ambiguousMutation()
 		}

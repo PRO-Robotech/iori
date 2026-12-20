@@ -538,6 +538,8 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 			{"confirmed_registration", "project", "admin"},
 			{"confirmed_application", "iori_application", "confirmApplicationRegistration"},
 			{"confirmed_environment", "iori_application", "confirmEnvironmentRegistration"},
+			{"claim_application", "iori_application", "readApplication"},
+			{"claim_environment", "iori_environment", "readEnvironment"},
 		},
 		"EnvironmentService/List": {
 			{"item", "iori_environment", "readEnvironment"},

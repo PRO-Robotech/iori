@@ -22,6 +22,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/registrationrecovery"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -37,18 +38,21 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	}
 	const database, role = "iori_workload_api", "iori_workload_api_runtime"
 	const cluster, audience = "workload-cluster", "https://openbao.example/workload"
+	const primaryAudience, registrationAudience = "iori-api", "https://kaname.invalid"
+	const registrationBearer = "original-registration"
 	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, "CREATE ROLE "+role+" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION")
 	mustExec(t, admin, "GRANT iori_runtime TO "+role)
 	base := new(testAuthorities)
 	actor := access.Actor{SubjectID: "user:" + ids.NewID("usr"), AccountID: ids.NewID("acc"), ClientID: "primary",
-		Level: 1, ExpiresAt: time.Now().Add(time.Hour)}
+		Level: 1, DirectAudience: primaryAudience, ExpiresAt: time.Now().Add(time.Hour)}
 	auth := &workloadEnrollmentAuthority{confirmationAuthority: &confirmationAuthority{testAuthorities: base}, actor: actor,
-		project: ids.NewID("prj"), version: time.Now().UTC().Truncate(time.Microsecond)}
-	repo, err := store.New(testPoolInDB(t, socket, role, database), base)
+		account: actor.AccountID, project: ids.NewID("prj"), version: time.Now().UTC().Truncate(time.Microsecond)}
+	db, err := store.New(testPoolInDB(t, socket, role, database), base)
 	if err != nil {
 		t.Fatal(err)
 	}
+	repo := &workloadRecoveryRepository{Store: db}
 	keys, err := service.NewPreconditionKeys("enrollment", map[string][]byte{"enrollment": bytes.Repeat([]byte{1}, 32)})
 	if err != nil {
 		t.Fatal(err)
@@ -86,19 +90,39 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	workload := store.WorkloadEnrollment{ClusterID: cluster, Audience: audience, NativeSourceVersion: auth.version, ServiceAccountOperationID: ids.NewID("iop"),
 		ExpiresAt: auth.version.Add(time.Hour), ServiceAccountID: ids.NewID("sva"), ClientID: ids.NewID("soc"), KanameOperationID: ids.NewID("iop")}
 	verifications := 0
+	registrationRevoked := false
 	svc, err = svc.WithWorkloadEnrollment(service.WorkloadEnrollmentConfig{ClusterID: cluster, Audience: audience,
 		Authenticate: func(_ context.Context, raw string) (access.Actor, error) {
 			registration := actor
-			registration.ClientID, registration.Level = "registration", 2
-			if raw == "foreign-registration" {
+			registration.ClientID, registration.DirectAudience, registration.Level = "registration", registrationAudience, 2
+			switch raw {
+			case registrationBearer:
+				if registrationRevoked {
+					return access.Actor{}, access.ErrUnauthenticated
+				}
+			case "account-inferred-registration":
+				registration.AccountID = ""
+			case "foreign-registration":
 				registration.SubjectID = "user:" + ids.NewID("usr")
-			} else if raw != "original-registration" {
+			case "different-registration-client":
+				registration.ClientID = "another-registration"
+			case "different-registration-account":
+				registration.AccountID = ids.NewID("acc")
+			case "different-registration-audience":
+				registration.DirectAudience = "https://other-kaname.invalid"
+			case "delegated-registration":
+				registration.DirectAudience = ""
+			case "acr1-registration":
+				registration.Level = 1
+			case "expired-registration":
+				registration.ExpiresAt = time.Now().Add(-time.Minute)
+			default:
 				return access.Actor{}, access.ErrUnauthenticated
 			}
 			return registration, nil
 		}, Verify: func(_ context.Context, got store.WorkloadEnrollment, candidate access.Actor, raw string) error {
 			verifications++
-			if candidate.SubjectID != actor.SubjectID || raw != "original-registration" || got != workload {
+			if candidate.SubjectID != actor.SubjectID || raw != registrationBearer || got != workload {
 				return service.ErrWorkloadIssuanceRejected
 			}
 			return nil
@@ -110,20 +134,31 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := func(method, path, body, key, credential string) httpResult {
+	call := func(method, path, body, key, credential string, modify ...func(*http.Request)) httpResult {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer primary-token")
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", key)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
 		if credential != "" {
 			r.Header.Set(wirejson.RegistrationAuthorizationHeader, "Bearer "+credential)
+		}
+		for _, change := range modify {
+			change(r)
 		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return httpResult{status: w.Code, header: w.Header(), body: w.Body.Bytes()}
 	}
 	op := new(operation.Operation)
-	profile := "v1-" + strings.Repeat("1", 64)
+	pin := registrationrecovery.Profile{
+		APIOrigin: "https://iori.invalid", PrimaryPortalOrigin: "https://console.invalid",
+		PrimaryAudience: primaryAudience, PrimaryClientID: actor.ClientID,
+		RegistrationAudience: registrationAudience, RegistrationPortalOrigin: "https://register.invalid",
+		RegistrationClientID: "registration", ClusterID: cluster, WorkloadTrustDigest: "sha256:" + strings.Repeat("1", 64),
+	}
+	profile := pin.Digest()
 	reserveBody := fmt.Sprintf(`{"projectId":%q,"recoveryProfile":%q}`, auth.project, profile)
 	reserveKey := ids.NewID("ior")
 	call(http.MethodPost, "/iori/v1/applications", reserveBody, reserveKey, "").decode(t, op)
@@ -142,13 +177,19 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	call(http.MethodPost, "/iori/v1/applications", changedReserve, reserveKey, "").fail(t, 409, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 	recoveryPath := "/iori/v1/reservations/" + op.GetId() + ":recoverRegistration"
 	readRecovery := fmt.Sprintf(`{"recoveryProfile":%q}`, profile)
-	claimRecovery := fmt.Sprintf(`{"recoveryProfile":%q,"claimWorkload":true,"clusterId":%q,"workloadAudience":%q}`, profile, cluster, audience)
+	claimRecovery := fmt.Sprintf(`{"recoveryProfile":%q,"claimWorkload":true,"clusterId":%q,"workloadAudience":%q,`+
+		`"claimProfile":{"apiOrigin":%q,"primaryPortalOrigin":%q,"registrationPortalOrigin":%q,"workloadTrustDigest":%q}}`,
+		profile, cluster, audience, pin.APIOrigin, pin.PrimaryPortalOrigin, pin.RegistrationPortalOrigin, pin.WorkloadTrustDigest)
 	var draft ioriv1.RegistrationRecovery
 	call(http.MethodPost, recoveryPath, readRecovery, "", "").decode(t, &draft)
-	if !proto.Equal(draft.GetAddress(), app.GetInitialEnvironment()) || draft.GetApplication() != nil || draft.GetEnvironment() != nil {
-		t.Fatal("the unconfirmed recovery selected another address or returned a confirmation")
+	if !proto.Equal(draft.GetAddress(), app.GetInitialEnvironment()) || draft.GetApplication() != nil ||
+		draft.GetEnvironment() != nil || draft.WorkloadClaimed != nil {
+		t.Fatal("unconfirmed recovery returned an unexpected address, stage or claim")
 	}
-	call(http.MethodPost, recoveryPath, claimRecovery, ids.NewID("ior"), "").fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+	auth.actor.Level = 2
+	call(http.MethodPost, recoveryPath, claimRecovery, ids.NewID("ior"), registrationBearer).
+		fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+	auth.actor.Level = 1
 	auth.actor.ClientID = "other-primary-client"
 	call(http.MethodGet, "/operations/"+op.GetId(), "", "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	call(http.MethodPost, recoveryPath, readRecovery, "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
@@ -167,8 +208,8 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	auth.environment = app.GetInitialEnvironment().GetEnvironmentId()
 	call(http.MethodPost, "/iori/v1/environments/"+auth.environment+":confirmRegistration", confBody,
 		ids.NewID("ior"), "").decode(t, envConfirmation)
-	wrongCluster := strings.Replace(claimRecovery, cluster, "other-cluster", 1)
-	call(http.MethodPost, recoveryPath, wrongCluster, ids.NewID("ior"), "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	testClaimProtection(t, call, auth, repo, recoveryPath, readRecovery, claimRecovery, registrationBearer, pin, audience, &registrationRevoked)
+	auth.actor.Level, auth.actor.AccountID = 2, ""
 	firstClaim, secondClaim := ids.NewID("ior"), ids.NewID("ior")
 	type claimReply struct {
 		key    string
@@ -177,7 +218,7 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	replies := make(chan claimReply, 2)
 	for _, key := range []string{firstClaim, secondClaim} {
 		go func() {
-			replies <- claimReply{key: key, result: call(http.MethodPost, recoveryPath, claimRecovery, key, "")}
+			replies <- claimReply{key: key, result: call(http.MethodPost, recoveryPath, claimRecovery, key, "account-inferred-registration")}
 		}()
 	}
 	var winner string
@@ -187,8 +228,8 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 		reply.result.decode(t, &state)
 		if state.GetApplication().GetOperationId() != appConfirmation.GetId() ||
 			state.GetEnvironment().GetOperationId() != envConfirmation.GetId() ||
-			!proto.Equal(state.GetAddress(), app.GetInitialEnvironment()) {
-			t.Fatal("recovered registration state differs")
+			!proto.Equal(state.GetAddress(), app.GetInitialEnvironment()) || state.WorkloadClaimed == nil {
+			t.Fatal("recovered registration state or explicit claim decision differs")
 		}
 		if state.GetWorkloadClaimed() {
 			if winner != "" {
@@ -201,10 +242,11 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 		t.Fatal("neither journal claimed initial workload creation")
 	}
 	var replayedClaim ioriv1.RegistrationRecovery
-	call(http.MethodPost, recoveryPath, claimRecovery, winner, "").decode(t, &replayedClaim)
+	call(http.MethodPost, recoveryPath, claimRecovery, winner, "account-inferred-registration").decode(t, &replayedClaim)
 	if !replayedClaim.GetWorkloadClaimed() {
 		t.Fatal("the original journal cannot repeat its claim")
 	}
+	auth.actor.Level, auth.actor.AccountID = 1, actor.AccountID
 	input := fmt.Sprintf(`{"clusterId":%q,"serviceAccountId":%q,"clientId":%q,"kanameOperationId":%q,"serviceAccountOperationId":%q,"expiresAt":%q}`,
 		cluster, workload.ServiceAccountID, workload.ClientID, workload.KanameOperationID, workload.ServiceAccountOperationID, workload.ExpiresAt.Format(time.RFC3339Nano))
 	path += ":enrollWorkloadIdentity"
@@ -284,14 +326,140 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	call(http.MethodGet, "/operations/"+first.GetId(), "", "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 }
 
+func testClaimProtection(t *testing.T,
+	call func(string, string, string, string, string, ...func(*http.Request)) httpResult,
+	auth *workloadEnrollmentAuthority, repo *workloadRecoveryRepository, path, read, claim, credential string,
+	pin registrationrecovery.Profile, audience string, registrationRevoked *bool,
+) {
+	t.Helper()
+	request := func(body, bearer string) httpResult {
+		return call(http.MethodPost, path, body, ids.NewID("ior"), bearer)
+	}
+
+	// A read uses only the original main session. Even an explicit false
+	// marker cannot turn claim headers or coordinates into a read.
+	var stages ioriv1.RegistrationRecovery
+	call(http.MethodPost, path, read, "", "").decode(t, &stages)
+	if stages.GetApplication() == nil || stages.GetEnvironment() == nil || stages.WorkloadClaimed != nil {
+		t.Fatal("ACR1 read did not return only the confirmed stages")
+	}
+	for _, body := range []string{read, strings.TrimSuffix(read, "}") + `,"claimWorkload":false}`} {
+		call(http.MethodPost, path, body, "", credential).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+		call(http.MethodPost, path, body, ids.NewID("ior"), "").fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+	}
+	call(http.MethodPost, path, strings.Replace(claim, `"claimWorkload":true`, `"claimWorkload":false`, 1), "", "").
+		fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+
+	response := request(claim, credential)
+	if response.status != http.StatusUnauthorized ||
+		response.header.Get("WWW-Authenticate") != `Bearer error="insufficient_user_authentication", acr_values="2"` {
+		t.Fatalf("primary ACR1 did not receive the ACR2 challenge: %d %s", response.status, response.body)
+	}
+	auth.actor.Level = 2
+	for _, bearer := range []string{"", "unrecognized", "primary-token", "foreign-registration", "delegated-registration", "acr1-registration", "expired-registration"} {
+		request(claim, bearer).fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	}
+	call(http.MethodPost, path, claim, ids.NewID("ior"), credential, func(r *http.Request) {
+		r.Header.Add(wirejson.RegistrationAuthorizationHeader, "Bearer "+credential)
+	}).fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	for _, bearer := range []string{"different-registration-client", "different-registration-account", "different-registration-audience"} {
+		request(claim, bearer).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	}
+	for _, original := range []string{pin.APIOrigin, pin.PrimaryPortalOrigin, pin.RegistrationPortalOrigin, pin.ClusterID, audience, pin.WorkloadTrustDigest} {
+		changed := strings.Replace(claim, original, "https://different.invalid", 1)
+		request(changed, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	}
+
+	auth.actor.DirectAudience = "different-primary-audience"
+	request(claim, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.actor.DirectAudience = ""
+	request(claim, credential).fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	auth.actor.DirectAudience = pin.PrimaryAudience
+	auth.actor.ClientID = "different-primary-client"
+	request(claim, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.actor.ClientID = pin.PrimaryClientID
+	auth.actor.AccountID = ids.NewID("acc")
+	request(claim, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.actor.AccountID = auth.account
+
+	auth.denied = true
+	repo.onReceipt = func() { t.Error("lost parent access before loading the full receipt") }
+	call(http.MethodPost, path, read, "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	request(claim, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	repo.onReceipt = nil
+	auth.denied = false
+
+	auth.onRegistryCheck = func(query service.RegistrationQuery) {
+		if query.Object == "iori_environment:"+auth.environment {
+			auth.denied = true
+		}
+	}
+	call(http.MethodPost, path, read, "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.onRegistryCheck = nil
+	auth.denied = false
+	repo.afterWAL = func() { auth.denied = true }
+	call(http.MethodPost, path, read, "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.denied = false
+	request(claim, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	repo.afterWAL = nil
+	auth.denied = false
+
+	// The second Application registry read belongs to the final enrollment
+	// authorization, after both confirmation stages have been read back.
+	onEnrollmentRead := func(onCheck func()) {
+		appChecks := 0
+		auth.onRegistryCheck = func(query service.RegistrationQuery) {
+			if query.Object == "iori_application:"+auth.application {
+				appChecks++
+				if appChecks == 2 {
+					onCheck()
+				}
+			}
+		}
+	}
+	for _, relation := range []string{"v_confirmapplicationregistration", "v_readapplication", "v_readenvironment"} {
+		onEnrollmentRead(func() { auth.deniedRelation = relation })
+		request(claim, credential).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		auth.deniedRelation = ""
+	}
+	onEnrollmentRead(func() { *registrationRevoked = true })
+	request(claim, credential).fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	auth.onRegistryCheck = nil
+	*registrationRevoked = false
+}
+
+type workloadRecoveryRepository struct {
+	*store.Store
+	onReceipt func()
+	afterWAL  func()
+}
+
+func (r *workloadRecoveryRepository) GetReceipt(ctx context.Context, id string) (*store.Receipt, error) {
+	if r.onReceipt != nil {
+		r.onReceipt()
+	}
+	return r.Store.GetReceipt(ctx, id)
+}
+
+func (r *workloadRecoveryRepository) ReadNativeRegistrationConfirmation(ctx context.Context, rpc, owner string, row store.Registration) (*store.Receipt, error) {
+	receipt, err := r.Store.ReadNativeRegistrationConfirmation(ctx, rpc, owner, row)
+	if r.afterWAL != nil {
+		r.afterWAL()
+	}
+	return receipt, err
+}
+
 type workloadEnrollmentAuthority struct {
 	*confirmationAuthority
-	actor       access.Actor
-	project     string
-	application string
-	environment string
-	version     time.Time
-	denied      bool
+	actor           access.Actor
+	account         string
+	project         string
+	application     string
+	environment     string
+	version         time.Time
+	denied          bool
+	deniedRelation  string
+	onRegistryCheck func(service.RegistrationQuery)
 }
 
 func (a *workloadEnrollmentAuthority) Authenticate(_ context.Context, token string) (access.Actor, error) {
@@ -302,23 +470,27 @@ func (a *workloadEnrollmentAuthority) Authenticate(_ context.Context, token stri
 }
 
 func (a *workloadEnrollmentAuthority) ResolveProject(_ context.Context, id string) (service.ProjectReference, bool, error) {
-	return service.ProjectReference{AccountID: a.actor.AccountID, ProjectID: a.project}, id == a.project, nil
+	return service.ProjectReference{AccountID: a.account, ProjectID: a.project}, id == a.project, nil
 }
 
 func (a *workloadEnrollmentAuthority) ApplicationConfirmed(_ context.Context, address store.Address) (bool, error) {
-	return address == (store.Address{AccountID: a.actor.AccountID, ProjectID: a.project, ApplicationID: a.application}), nil
+	return address == (store.Address{AccountID: a.account, ProjectID: a.project, ApplicationID: a.application}), nil
 }
 
 func (a *workloadEnrollmentAuthority) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
 	allowed := object == "project:"+a.project && (relation == "viewer" || relation == "editor" || relation == "admin") ||
-		object == "iori_application:"+a.application && (relation == "v_confirmapplicationregistration" || relation == "v_confirmenvironmentregistration" || relation == "v_readapplication")
-	return !a.denied && actor.SubjectID == a.actor.SubjectID && allowed, nil
+		object == "iori_application:"+a.application && (relation == "v_confirmapplicationregistration" || relation == "v_confirmenvironmentregistration" || relation == "v_readapplication") ||
+		object == "iori_environment:"+a.environment && relation == "v_readenvironment"
+	return !a.denied && relation != a.deniedRelation && actor.SubjectID == a.actor.SubjectID && allowed, nil
 }
 
 func (a *workloadEnrollmentAuthority) CheckRegistration(_ context.Context, query service.RegistrationQuery) (service.RegistrationSnapshot, error) {
 	if (query.Object != "iori_application:"+a.application && query.Object != "iori_environment:"+a.environment) || query.SourceVersion != a.version.Format(time.RFC3339Nano) ||
 		query.ExpectedNativeCreator != a.actor.SubjectID {
 		return service.RegistrationSnapshot{Outcome: service.RegistrationMismatch}, nil
+	}
+	if a.onRegistryCheck != nil {
+		a.onRegistryCheck(query)
 	}
 	return service.RegistrationSnapshot{RegistrationQuery: query, Outcome: service.RegistrationConfirmed,
 		ObservedAt: time.Now().UTC(), NativeCreatorMatched: true}, nil

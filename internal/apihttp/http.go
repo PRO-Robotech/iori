@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/acrlevel"
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/google/uuid"
@@ -244,11 +245,39 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var key string
-	if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
+	if rpc == ioriv1.ApplicationService_RecoverRegistration_FullMethodName {
+		claim, err := wirejson.RegistrationRecoveryClaim(raw)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		keys := r.Header.Values("Idempotency-Key")
+		registrationBearer, err := wirejson.RegistrationRecoveryCredential(claim, r.Header.Values(wirejson.RegistrationAuthorizationHeader), keys)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if claim {
+			if registrationBearer == bearer || actor.DirectAudience == "" {
+				writeError(w, apierror.Authentication())
+				return
+			}
+			if actor.Level < acrlevel.Rank("2") {
+				if !e.ceremonyAvailable {
+					writeError(w, apierror.Authentication())
+					return
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="2"`)
+				writeError(w, apierror.InsufficientAuthentication())
+				return
+			}
+			key = keys[0]
+			authorized = service.WithWorkloadEnrollmentCredential(authorized, registrationBearer)
+		}
+	} else if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
 		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) ||
-		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName ||
-		rpc == ioriv1.ApplicationService_RecoverRegistration_FullMethodName {
+		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]

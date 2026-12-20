@@ -8,5 +8,5 @@ package wirejson
 const VaultAuthorizationHeader = "X-Iori-Vault-Authorization"
 
 // RegistrationAuthorizationHeader carries the original Kaname human credential
-// only for verification of native workload enrollment.
+// for native workload enrollment and its first-workload claim.
 const RegistrationAuthorizationHeader = "X-Iori-Registration-Authorization"

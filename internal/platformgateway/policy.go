@@ -64,7 +64,7 @@ var primaryPermissions = map[string]permission{
 	"ApplicationService_Get":                     {source: serviceDecision, level: 1}, // registered or creator's own reservation
 	"ApplicationService_ConfirmRegistration":     exactPermission(pathObject, "iori_application", "v_confirmapplicationregistration", ""),
 	"ApplicationService_EnrollWorkloadIdentity":  exactPermission(pathObject, "iori_application", "v_confirmapplicationregistration", ""),
-	"ApplicationService_RecoverRegistration":     {source: serviceDecision, level: 1},
+	registrationRecoveryRoute:                    {source: serviceDecision, level: 1},
 	"EnvironmentService_List":                    exactPermission(queryParent, "iori_application", "v_listenvironments", "v_readapplication"),
 	"EnvironmentService_Create":                  exactPermission(bodyParent, "iori_application", "v_reserveenvironment", "v_readapplication"),
 	"EnvironmentService_Get":                     {source: serviceDecision, level: 1}, // possible creator-only draft
@@ -135,6 +135,9 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 	switch route.Backend {
 	case Iori:
 		authority, rule = p.primary, primaryPermissions[route.Name]
+		if route.registrationClaim {
+			rule.level = 2
+		}
 		if route.Name == "ConfigService_Get" && r.URL.RawQuery == "includeValues=true" {
 			rule = exactPermission(pathObject, "iori_config", "v_readconfigvalues", "v_readconfig")
 		}
@@ -165,8 +168,16 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 	if !ok || user == "" || actor.ClientID == "" || !time.Now().Before(actor.ExpiresAt) || actor.InstallationController {
 		return ErrUnauthorized
 	}
+	if route.registrationClaim && actor.DirectAudience == "" {
+		return ErrUnauthorized
+	}
 	if actor.Level < rule.level {
 		return ErrStepUp
+	}
+	if route.registrationClaim {
+		if err := p.authorizeRegistrationClaim(ctx, r, actor); err != nil {
+			return err
+		}
 	}
 	if ctx.Err() != nil {
 		return ErrUnavailable

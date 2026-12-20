@@ -23,6 +23,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -51,13 +52,16 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 		appConfirmed, envConfirmed, claimTaken bool
 		changedClient, changedOrigin           bool
 		environmentOnly, enrollmentFound       bool
+		claimFalse, unexpectedReadClaim        bool
 		wantWrites                             int32
 	}{
 		{name: "after reservation", wantWrites: 2},
 		{name: "additional Environment reservation", environmentOnly: true, wantWrites: 1},
 		{name: "after App confirmation", appConfirmed: true, wantWrites: 1},
 		{name: "after Env confirmation", appConfirmed: true, envConfirmed: true},
-		{name: "ambiguous workload", appConfirmed: true, envConfirmed: true, claimTaken: true},
+		{name: "omitted workload claim result", appConfirmed: true, envConfirmed: true, claimTaken: true},
+		{name: "explicit workload claim denial", appConfirmed: true, envConfirmed: true, claimTaken: true, claimFalse: true},
+		{name: "read unexpectedly includes a claim decision", appConfirmed: true, envConfirmed: true, unexpectedReadClaim: true},
 		{name: "enrollment already committed", appConfirmed: true, envConfirmed: true, claimTaken: true, enrollmentFound: true},
 		{name: "other registration OAuth client", changedClient: true},
 		{name: "other portal origin", changedOrigin: true},
@@ -73,6 +77,7 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 			address := fmt.Sprintf(`{"accountId":%q,"projectId":%q,"applicationId":%q,"environmentId":%q}`, account, project, reservationApp, reservationEnv)
 			const stamp = "2026-11-28T00:00:10.123456Z"
 			const cluster, audience = "test-cluster", "urn:test:workload"
+			const registrationBearer = "registration.fixture.jwt"
 			var confirmations, reads, enrollmentReads atomic.Int32
 			enrolled := &ioriv1.WorkloadEnrollment{
 				ClusterId: cluster, Audience: audience, OperationId: enrollmentID, ServiceAccountId: ids.NewID("sva"),
@@ -101,15 +106,22 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 					t.Error("request changed the primary credential")
 				}
 				w.Header().Set("Content-Type", "application/json")
-				switch r.Method + " " + r.URL.RequestURI() {
+				uri := r.Method + " " + r.URL.RequestURI()
+				registrationHeader := r.Header.Get(wirejson.RegistrationAuthorizationHeader)
+				recoveryURI := "POST /iori/v1/reservations/" + reservationID + ":recoverRegistration"
+				if uri != recoveryURI && registrationHeader != "" {
+					t.Error("registration credential reached an unrelated path")
+				}
+				switch uri {
 				case "GET /operations/" + reservationID:
 					wire := strings.Replace(reservationOperation(kind, reservationID, reservationProject, reservationApp, "fixture-user"),
 						`"response":{`, `"response":{"recoveryProfile":"`+recoveryProfile+`",`, 1)
 					fmt.Fprint(w, coordinates.Replace(wire))
-				case "POST /iori/v1/reservations/" + reservationID + ":recoverRegistration":
+				case recoveryURI:
 					var body struct {
-						RecoveryProfile string `json:"recoveryProfile"`
-						ClaimWorkload   bool   `json:"claimWorkload"`
+						RecoveryProfile string            `json:"recoveryProfile"`
+						ClaimWorkload   bool              `json:"claimWorkload"`
+						Profile         map[string]string `json:"claimProfile"`
 					}
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RecoveryProfile != recoveryProfile {
 						t.Errorf("unexpected recovery body: %+v, %v", body, err)
@@ -123,10 +135,18 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 						fmt.Fprintf(w, `,"environment":{"operationId":%q,"kanameSourceVersion":%q}`, envID, stamp)
 					}
 					if body.ClaimWorkload {
-						if r.Header.Get("Idempotency-Key") == "" || !tc.claimTaken {
-							t.Error("unexpected workload claim")
+						if r.Header.Get("Idempotency-Key") == "" || !tc.claimTaken || registrationHeader != "Bearer "+registrationBearer ||
+							len(body.Profile) != 4 || body.Profile["apiOrigin"] != "https://"+r.Host ||
+							body.Profile["primaryPortalOrigin"] != "https://console.invalid" || body.Profile["registrationPortalOrigin"] != "https://register.invalid" ||
+							body.Profile["workloadTrustDigest"] != "sha256:"+strings.Repeat("0", 64) {
+							t.Error("workload claim was sent without its original profile or credential")
 						}
 						knownClaim.Store(true)
+					} else if registrationHeader != "" || r.Header.Get("Idempotency-Key") != "" || body.Profile != nil {
+						t.Error("read sent claim-only credentials or profile")
+					}
+					if (body.ClaimWorkload && tc.claimFalse) || (!body.ClaimWorkload && tc.unexpectedReadClaim) {
+						fmt.Fprint(w, `,"workloadClaimed":false`)
 					}
 					fmt.Fprint(w, "}")
 				case "GET /iori/v1/applications/" + reservationApp + "?currentWorkloadEnrollment=true",
@@ -187,7 +207,7 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 					if tc.changedClient {
 						client = "other-registration-client"
 					}
-					return ioriclient.Credential{SubjectID: subject, ClientID: client}, nil
+					return ioriclient.Credential{Bearer: registrationBearer, SubjectID: subject, ClientID: client}, nil
 				},
 				registerChild: func(_ context.Context, _ ioriclient.NativeRegistrationWrite, subject string) (time.Time, ioriclient.ResponseMeta, error) {
 					if subject != session.actor.SubjectID {
@@ -222,7 +242,7 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 
 			ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, dir)
 			result, err := resumeRegistrationOperation(ctx, session, reservationID, io.Discard)
-			refused := tc.changedClient || tc.changedOrigin || (tc.claimTaken && !tc.enrollmentFound)
+			refused := tc.changedClient || tc.changedOrigin || tc.unexpectedReadClaim || (tc.claimTaken && !tc.enrollmentFound)
 			if refused != (err != nil) || (!refused && result.operation.GetId() != envID) ||
 				(refused && result.operation != nil) || registrations != tc.wantWrites || confirmations.Load() != tc.wantWrites {
 				t.Fatalf("result=%v error=%v, %d registration and %d confirmation writes", result.operation, err, registrations, confirmations.Load())

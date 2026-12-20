@@ -27,6 +27,8 @@ type Route struct {
 	Backend   Backend
 	Protected bool
 	Name      string
+
+	registrationClaim bool
 }
 
 // Match selects an allowlisted route by its public authority, method and path.
@@ -120,7 +122,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodGet, application, "ApplicationService_Get"),
 	pattern(http.MethodPost, application+":confirmRegistration", "ApplicationService_ConfirmRegistration"),
 	pattern(http.MethodPost, application+":enrollWorkloadIdentity", "ApplicationService_EnrollWorkloadIdentity"),
-	pattern(http.MethodPost, "/iori/v1/reservations/ior"+resourceIDSuffix+":recoverRegistration", "ApplicationService_RecoverRegistration"),
+	pattern(http.MethodPost, "/iori/v1/reservations/ior"+resourceIDSuffix+":recoverRegistration", registrationRecoveryRoute),
 
 	exact(http.MethodGet, environments, "EnvironmentService_List"),
 	exact(http.MethodPost, environments, "EnvironmentService_Create"),

@@ -20,6 +20,10 @@ type Actor struct {
 	Level     int
 	ExpiresAt time.Time
 
+	// DirectAudience is set only for a verified token with one audience and
+	// no delegated actor. A route can require this narrower OAuth profile.
+	DirectAudience string
+
 	// InstallationController is set by private mTLS admission from the enrolled
 	// profile. It is independent of the verified Kaname identity and its Account.
 	InstallationController bool

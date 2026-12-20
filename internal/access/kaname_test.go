@@ -823,10 +823,17 @@ func TestKanameDirectAudienceProfile(t *testing.T) {
 					config.RequireDirectAudience = mode.exact
 					authority := openTestAuthority(t, config)
 					calls := fixture.introspections.Load()
-					_, err := authority.Authenticate(t.Context(), fixture.bearer)
+					actor, err := authority.Authenticate(t.Context(), fixture.bearer)
 					if mode.admit {
 						if err != nil || fixture.introspections.Load() != calls+1 {
 							t.Fatalf("permitted audience did not reach introspection: %v", err)
+						}
+						want := ""
+						if test.direct {
+							want = testAudience
+						}
+						if actor.DirectAudience != want {
+							t.Fatalf("verified direct audience = %q, want %q", actor.DirectAudience, want)
 						}
 					} else if !errors.Is(err, ErrUnauthenticated) || fixture.introspections.Load() != calls {
 						t.Fatalf("invalid profile was not rejected locally: %v", err)

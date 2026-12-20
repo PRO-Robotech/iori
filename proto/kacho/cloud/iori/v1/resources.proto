@@ -152,6 +152,16 @@ message RecoverRegistrationInput {
   bool claim_workload = 2;
   optional string cluster_id = 3;
   optional string workload_audience = 4;
+  RegistrationRecoveryClaimProfile claim_profile = 5;
+}
+
+// Публичные поля исходного профиля. Iori добавляет обе проверенные OAuth
+// идентичности и аудитории токенов перед сверкой отпечатка с квитанцией.
+message RegistrationRecoveryClaimProfile {
+  string api_origin = 1;
+  string primary_portal_origin = 2;
+  string registration_portal_origin = 3;
+  string workload_trust_digest = 4;
 }
 
 message RegistrationRecoveryStage {
@@ -163,7 +173,7 @@ message RegistrationRecovery {
   EnvironmentAddress address = 1;
   RegistrationRecoveryStage application = 2;
   RegistrationRecoveryStage environment = 3;
-  bool workload_claimed = 4;
+  optional bool workload_claimed = 4;
 }
 
 message RegistrationReceipt {

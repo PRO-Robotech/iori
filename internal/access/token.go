@@ -43,7 +43,8 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 		(k.excludedAudience != "" && claims.hasAudience(k.excludedAudience, false)) {
 		return Actor{}, "", ErrUnauthenticated
 	}
-	if _, delegated := claims["act"]; k.requireDirectAudience && delegated {
+	_, delegated := claims["act"]
+	if k.requireDirectAudience && delegated {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	if _, senderConstrained := claims["cnf"]; senderConstrained {
@@ -60,6 +61,9 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	actor := Actor{SubjectID: principalType + ":" + subjectID, ExpiresAt: expiresAt}
+	if !delegated && claims.hasAudience(k.audience, true) {
+		actor.DirectAudience = k.audience
+	}
 	if _, hasAccount := claims["kaname_active_account"]; hasAccount {
 		actor.AccountID = claims.string("kaname_active_account")
 		if !canonicalID.MatchString(actor.AccountID) {

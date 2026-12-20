@@ -317,7 +317,7 @@ paths:
       x-kaname-resource: project
       x-user-journey: [F05]
       x-acceptance-case: V38
-      description: Доступно исходному пользователю с тем же клиентом OAuth и отпечатком профиля. Подтверждённые этапы сверяются с действующей записью Kaname. Для первого создания workload после подтверждения Application и первого Environment один журнал атомарно получает право начать запись.
+      description: Доступно исходному пользователю с тем же клиентом OAuth и отпечатком профиля. Подтверждённые этапы сверяются с действующей записью Kaname. Для первого создания workload после подтверждения Application и первого Environment один журнал атомарно получает право начать запись. Для выдачи права требуются два токена исходного пользователя с ACR2, каждый для своего исходного клиента и аудитории.
       parameters:
       - in: path
         name: operation_id
@@ -330,7 +330,12 @@ paths:
         schema:
           type: string
           pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{15,127}$
-        description: Обязателен при claimWorkload=true. Повтор использует тот же ключ исходного журнала.
+        description: Обязателен при claimWorkload=true. Повтор использует тот же ключ исходного журнала. При чтении заголовок отсутствует.
+      - in: header
+        name: X-Iori-Registration-Authorization
+        required: false
+        schema: {type: string}
+        description: Bearer Kaname того же пользователя для аудитории Kaname через исходный клиент регистрации с ACR2. Обязателен при claimWorkload=true. При чтении заголовок отсутствует.
       requestBody:
         required: true
         content:
@@ -2627,12 +2632,13 @@ components:
           claimWorkload:
             const: true
       then:
-        required: [clusterId, workloadAudience]
+        required: [clusterId, workloadAudience, claimProfile]
       else:
         not:
           anyOf:
           - required: [clusterId]
           - required: [workloadAudience]
+          - required: [claimProfile]
       properties:
         recoveryProfile:
           $ref: '#/components/schemas/RegistrationRecoveryProfile'
@@ -2645,6 +2651,26 @@ components:
           type: string
           minLength: 1
           maxLength: 512
+        claimProfile:
+          $ref: '#/components/schemas/RegistrationRecoveryClaimProfile'
+    RegistrationRecoveryClaimProfile:
+      type: object
+      additionalProperties: false
+      required: [apiOrigin, primaryPortalOrigin, registrationPortalOrigin, workloadTrustDigest]
+      description: Координаты исходного профиля для сверки отпечатка резерва вместе с проверенными клиентами и аудиториями.
+      properties:
+        apiOrigin:
+          type: string
+          maxLength: 512
+        primaryPortalOrigin:
+          type: string
+          maxLength: 512
+        registrationPortalOrigin:
+          type: string
+          maxLength: 512
+        workloadTrustDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
     RegistrationRecovery:
       type: object
       additionalProperties: false
@@ -2658,7 +2684,7 @@ components:
           $ref: '#/components/schemas/RegistrationRecoveryStage'
         workloadClaimed:
           type: boolean
-          description: Этот журнал получил право начать создание workload. Поле доступно при claimWorkload=true.
+          description: true разрешает журналу начать создание workload, false означает отказ. Присутствует при claimWorkload=true и отсутствует при чтении.
     RegistrationRecoveryStage:
       type: object
       additionalProperties: false

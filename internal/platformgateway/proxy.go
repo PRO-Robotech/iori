@@ -229,6 +229,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if route.Name == registrationRecoveryRoute {
+		var err error
+		route.registrationClaim, err = readRegistrationRecoveryClaim(w, r)
+		if err != nil {
+			writeGatewayFailure(w, route, err)
+			return
+		}
+	}
+
 	headers, err := gatewayHeaders(route, r)
 	if err != nil {
 		writeGatewayFailure(w, route, err)
@@ -294,6 +303,12 @@ func gatewayHeaders(route Route, r *http.Request) (http.Header, error) {
 		return nil, ErrInvalidRequest
 	}
 
+	if route.Name == registrationRecoveryRoute {
+		if _, err := registrationRecoveryBearer(route.registrationClaim, input); err != nil {
+			return nil, err
+		}
+	}
+
 	out := make(http.Header)
 	copyHeaders(out, input, "Accept", "Accept-Encoding", "Accept-Language", "Cache-Control", "Content-Type",
 		"Content-Encoding", "Origin", "Pragma", "Referer", "User-Agent")
@@ -345,9 +360,11 @@ func copyHeaders(dst, src http.Header, names ...string) {
 }
 
 func copyIoriHeaders(dst, src http.Header, route Route, query string) {
-	switch route.Name {
-	case "ApplicationService_EnrollWorkloadIdentity":
+	if route.Name == "ApplicationService_EnrollWorkloadIdentity" || route.registrationClaim {
 		copyHeaders(dst, src, wirejson.RegistrationAuthorizationHeader)
+	}
+	if route.registrationClaim {
+		copyHeaders(dst, src, idempotencyHeader)
 	}
 	switch route.Name {
 	case "EnvironmentService_ValidateSpec", "EnvironmentService_ReplaceSpec",
@@ -361,7 +378,6 @@ func copyIoriHeaders(dst, src http.Header, route Route, query string) {
 	}
 	switch route.Name {
 	case "ApplicationService_Create", "ApplicationService_ConfirmRegistration", "ApplicationService_EnrollWorkloadIdentity",
-		"ApplicationService_RecoverRegistration",
 		"EnvironmentService_Create", "EnvironmentService_ConfirmRegistration", "EnvironmentService_ReplaceSpec", "EnvironmentService_AssignController",
 		"SecretService_Create", "SecretService_ConfirmRegistration", "SecretService_Update", "SecretService_Delete",
 		"ConfigService_Create", "ConfigService_ConfirmRegistration", "ConfigService_Update", "ConfigService_Delete":
@@ -412,6 +428,7 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Request-Id", uuid.NewString())
 	var classified error
+	var httpCode int
 	switch {
 	case errors.Is(err, ErrRateLimited):
 		classified = apierror.RateLimited(0)
@@ -425,10 +442,16 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	case errors.Is(err, ErrStepUp):
 		classified = apierror.InsufficientAuthentication()
 		acr := "1"
-		if route.Backend == Catalog && catalogPermissions[route.Name].level == 2 {
+		if route.registrationClaim || (route.Backend == Catalog && catalogPermissions[route.Name].level == 2) {
 			acr = "2"
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="`+acr+`"`)
+	case errors.Is(err, errRecoveryBodyTooLarge):
+		httpCode = http.StatusRequestEntityTooLarge
+		classified = apierror.Detail(codes.InvalidArgument, "PAYLOAD_TOO_LARGE", "request body exceeds 256 KiB", "fix_input", false)
+	case errors.Is(err, errRecoveryContentEncoding):
+		httpCode = http.StatusUnsupportedMediaType
+		classified = apierror.Detail(codes.InvalidArgument, "UNSUPPORTED_MEDIA_TYPE", "compressed bodies are not supported", "fix_input", false)
 	case errors.Is(err, ErrInvalidRequest):
 		classified = apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "ambiguous request address", "fix_input", false)
 	default:
@@ -442,6 +465,9 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(runtime.HTTPStatusFromCode(st.Code()))
+	if httpCode == 0 {
+		httpCode = runtime.HTTPStatusFromCode(st.Code())
+	}
+	w.WriteHeader(httpCode)
 	_, _ = w.Write(append(raw, '\n'))
 }
