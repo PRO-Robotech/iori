@@ -1,0 +1,317 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+type migrationFixtureWAL struct {
+	confirms atomic.Uint64
+	reject   atomic.Bool
+}
+
+func (*migrationFixtureWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
+		return store.WALApproval{}, errors.New("expected isolated PostgreSQL primary")
+	}
+	return store.WALApproval{Generation: 1, Primary: primary, Standby: "migration-fixture-standby"}, nil
+}
+
+func (a *migrationFixtureWAL) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	a.confirms.Add(1)
+	if a.reject.Load() || approval.Primary != boundary.Primary || boundary.InsertLSN == "" {
+		return errors.New("fixture WAL confirmation unavailable")
+	}
+	return nil
+}
+
+func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pgxpool.Config) {
+	t.Helper()
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL 18 fixture")
+	}
+	ctx := t.Context()
+	config := func(user, db string) *pgxpool.Config {
+		t.Helper()
+		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, user, db))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.MaxConns = 1
+		return cfg
+	}
+	connect := func(db string) *pgxpool.Pool {
+		t.Helper()
+		pool, err := pgxpool.NewWithConfig(ctx, config("iori_dl01_admin", db))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	cluster := connect("postgres")
+	var isolated bool
+	if err := cluster.QueryRow(ctx, `SELECT current_setting('cluster_name')='iori-dl01'
+        AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+        AND inet_server_addr() IS NULL AND current_user='iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated fixture required: %v", err)
+	}
+	if _, err := cluster.Exec(ctx, "CREATE DATABASE iori"); err != nil {
+		t.Fatal(err)
+	}
+	admin := connect("iori")
+	sql, err := os.ReadFile("../../deploy/postgresql/20261220070000_job_migration_leases.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = admin.Exec(ctx, `
+        REVOKE ALL ON DATABASE iori FROM public;
+        CREATE ROLE iori_job_migration_owner NOLOGIN;
+        CREATE ROLE iori_job_migration_runtime NOLOGIN;
+        CREATE ROLE iori_job_migration_read NOLOGIN;
+        CREATE ROLE iori_job_migration LOGIN IN ROLE iori_job_migration_runtime;
+        CREATE ROLE iori_job_migration_reader LOGIN IN ROLE iori_job_migration_read;
+        GRANT CONNECT ON DATABASE iori TO iori_job_migration_runtime,iori_job_migration_read;
+        GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_migration_runtime,iori_job_migration_read;
+        GRANT CREATE ON DATABASE iori TO iori_job_migration_owner;
+        SET ROLE iori_job_migration_owner;
+    `+string(sql)+`
+        RESET ROLE;
+        REVOKE CREATE ON DATABASE iori FROM iori_job_migration_owner;
+    `, pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return admin, config("iori_job_migration", "iori"), config("iori_job_migration_reader", "iori")
+}
+
+func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
+	admin, writeCfg, readCfg := migrationJournalDatabase(t)
+	ctx := t.Context()
+	wal := &migrationFixtureWAL{}
+	if bad, err := OpenCNPGMigrationLeasePostgres(ctx, readCfg, wal); bad != nil || !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("writer accepted reader login: %v", err)
+	}
+	if bad, err := OpenCNPGMigrationLeaseReaderPostgres(ctx, writeCfg, wal); bad != nil || !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("reader accepted writer login: %v", err)
+	}
+	w, err := OpenCNPGMigrationLeasePostgres(ctx, writeCfg, wal)
+	if err != nil {
+		t.Fatal("open writer", err)
+	}
+	t.Cleanup(w.Close)
+	r, err := OpenCNPGMigrationLeaseReaderPostgres(ctx, readCfg, wal)
+	if err != nil {
+		t.Fatal("open reader", err)
+	}
+	t.Cleanup(r.Close)
+	target := newCNPGMigrationFixture(t).approval.Target
+	request := func(n int) CNPGMigrationLeaseRequest {
+		t.Helper()
+		job := target.Job.Key
+		job.RunKey = fmt.Sprintf("migration.%d", n)
+		q := CNPGMigrationLeaseRequest{
+			Key: CNPGMigrationLeaseKey{Database: target.Database, DecisionID: uid(n), ApprovalDigest: domainDigest("approval", []byte(job.RunKey)), LeaseDigest: domainDigest("lease", []byte(job.RunKey)), JobUID: uid(n + 1000), PodUID: uid(n + 2000), Login: cnpgMigrationLogin(job, target.Database.Resources)},
+			Job: job, ExpiresAt: time.Now().UTC().Add(2 * time.Minute).Truncate(time.Microsecond)}
+		if !q.Valid() {
+			t.Fatal("invalid test request")
+		}
+		return q
+	}
+	check := func(got, want error) {
+		t.Helper()
+		if !errors.Is(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	denied, unavailable := dborderowner.ErrDenied, dborderowner.ErrUnavailable
+	q := request(300)
+	if _, err := r.ReadLease(ctx, q); !errors.Is(err, denied) {
+		t.Fatal("unreserved lease", err)
+	}
+	wal.reject.Store(true)
+	if got, err := w.Reserve(ctx, q); got.Valid() || !errors.Is(err, unavailable) {
+		t.Fatal("lost WAL", err)
+	}
+	wal.reject.Store(false)
+	reserved, err := w.Reserve(ctx, q)
+	check(err, nil)
+	if reserved.Phase != CNPGMigrationReserved || reserved.Version != 1 || reserved.LoginOID != 0 || wal.confirms.Load() != 2 {
+		t.Fatal("unconfirmed reserve replay")
+	}
+	if got, err := r.ReadLease(ctx, q); err != nil || got != reserved {
+		t.Fatal("read reservation", err)
+	}
+	wal.reject.Store(true)
+	if got, err := r.ReadLease(ctx, q); got.Valid() || !errors.Is(err, unavailable) {
+		t.Fatal("reader published unconfirmed state", err)
+	}
+	wal.reject.Store(false)
+	changed, otherID, otherLogin := q, q, request(301)
+	changed.ExpiresAt = changed.ExpiresAt.Add(time.Second)
+	otherID.Key.DecisionID = uid(302)
+	otherLogin.Key.DecisionID = q.Key.DecisionID
+	for _, bad := range []CNPGMigrationLeaseRequest{changed, otherID, otherLogin} {
+		if !bad.Valid() {
+			t.Fatal("expected valid alternate coordinates")
+		}
+		_, err = w.Reserve(ctx, bad)
+		check(err, denied)
+		_, err = w.BeginRevoke(ctx, bad)
+		check(err, denied)
+		_, err = r.ReadLease(ctx, bad)
+		check(err, denied)
+	}
+	stale := reserved
+	stale.Version++
+	_, err = w.ConfirmIssued(ctx, stale, 71)
+	check(err, denied)
+	issued, err := w.ConfirmIssued(ctx, reserved, 71)
+	check(err, nil)
+	if issued.Phase != CNPGMigrationIssued || issued.Version != 2 || issued.LoginOID != 71 {
+		t.Fatal("issue state")
+	}
+	if got, err := w.ConfirmIssued(ctx, reserved, 71); err != nil || got != issued {
+		t.Fatal("issue replay", err)
+	}
+	if got, err := w.ConfirmIssued(ctx, issued, 71); err != nil || got != issued {
+		t.Fatal("issue confirmation", err)
+	}
+	_, err = w.ConfirmIssued(ctx, reserved, 72)
+	check(err, denied)
+	if got, err := r.ReadLease(ctx, q); err != nil || got != issued {
+		t.Fatal("read issued", err)
+	}
+	closing, err := w.BeginRevoke(ctx, q)
+	check(err, nil)
+	if closing.Phase != CNPGMigrationClosing || closing.Version != 3 || closing.LoginOID != 71 {
+		t.Fatal("close state")
+	}
+	_, err = w.Reserve(ctx, q)
+	check(err, denied)
+	_, err = w.ConfirmIssued(ctx, issued, 71)
+	check(err, denied)
+	if rows, err := w.FindRevocable(ctx, 1); err != nil || len(rows) != 1 || rows[0] != q {
+		t.Fatal("closing scan", err)
+	}
+	stale = closing
+	stale.LoginOID++
+	check(w.FinishRevoke(ctx, stale), denied)
+	check(w.FinishRevoke(ctx, closing), nil)
+	check(w.FinishRevoke(ctx, closing), nil)
+	if got, err := r.ReadLease(ctx, q); err != nil || got.Phase != CNPGMigrationRetired || got.Version != 4 || got.LoginOID != 71 {
+		t.Fatal("retired read", err)
+	}
+	_, err = w.Reserve(ctx, q)
+	check(err, denied)
+	early := request(303)
+	fence, err := w.BeginRevoke(ctx, early)
+	check(err, nil)
+	if fence.LoginOID != 0 || fence.Phase != CNPGMigrationClosing || fence.Version != 1 {
+		t.Fatal("initial fence")
+	}
+	_, err = w.Reserve(ctx, early)
+	check(err, denied)
+	check(w.FinishRevoke(ctx, fence), nil)
+	if rows, err := w.FindRevocable(ctx, 32); err != nil || len(rows) != 0 {
+		t.Fatal("retired scan", err)
+	}
+	for _, limit := range []int{0, 33} {
+		_, err = w.FindRevocable(ctx, limit)
+		check(err, denied)
+	}
+	for _, span := range []time.Duration{-time.Minute, 6 * time.Minute} {
+		expired := request(304)
+		expired.ExpiresAt = time.Now().UTC().Add(span).Truncate(time.Microsecond)
+		_, err = w.Reserve(ctx, expired)
+		check(err, denied)
+	}
+
+	t.Run("row lock cannot extend expiry", func(t *testing.T) {
+		q := request(305)
+		q.ExpiresAt = time.Now().UTC().Add(time.Second).Truncate(time.Microsecond)
+		initial, err := w.Reserve(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := admin.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err = tx.Exec(ctx, `SELECT 1 FROM iori_job_migration.leases WHERE decision_id=$1 FOR UPDATE`, q.Key.DecisionID); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() { _, err := w.ConfirmIssued(ctx, initial, 72); result <- err }()
+		var waiting bool
+		for time.Now().Before(q.ExpiresAt) && !waiting {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_stat_activity s ON l.pid=s.pid WHERE NOT l.granted AND s.usename='iori_job_migration')`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if !waiting {
+				time.Sleep(time.Millisecond * 10)
+			}
+		}
+		time.Sleep(time.Until(q.ExpiresAt) + time.Millisecond)
+		if err = tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-result; !waiting || !errors.Is(err, denied) {
+			t.Fatalf("waiting %v, result %v", waiting, err)
+		}
+		if got, err := r.ReadLease(ctx, q); err != nil || got != initial {
+			t.Fatal("expired issue modified state", err)
+		}
+		if rows, err := w.FindRevocable(ctx, 1); err != nil || len(rows) != 1 || rows[0] != q {
+			t.Fatal("expired scan", err)
+		}
+		closing, err := w.BeginRevoke(ctx, q)
+		if err != nil || w.FinishRevoke(ctx, closing) != nil {
+			t.Fatal("expiry cleanup", err)
+		}
+	})
+	for i := 400; i < 433; i++ {
+		_, err = w.BeginRevoke(ctx, request(i))
+		check(err, nil)
+	}
+	if rows, err := w.FindRevocable(ctx, 32); err != nil || len(rows) != 32 {
+		t.Fatal("batch bound", err)
+	}
+	for _, query := range []string{`SELECT * FROM iori_job_migration.leases`, `SELECT * FROM iori_job_migration.revocable(1)`, `SELECT * FROM iori_job_migration.transition('close','{}',0,0,0)`} {
+		if _, err := r.journal.pool.Exec(ctx, query); err == nil {
+			t.Fatal("reader acquired excess privileges")
+		}
+	}
+	if _, err := w.pool.Exec(ctx, `SELECT * FROM iori_job_migration.read_lease('{}')`); err == nil {
+		t.Fatal("writer used readback")
+	}
+	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_migration.leases TO iori_job_migration_reader`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.ReadLease(ctx, q)
+	check(err, unavailable)
+	if _, err := admin.Exec(ctx, `REVOKE SELECT ON iori_job_migration.leases FROM iori_job_migration_reader; ALTER FUNCTION iori_job_migration.revocable(integer) RESET search_path`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.FindRevocable(ctx, 1)
+	check(err, unavailable)
+	if drifted, err := OpenCNPGMigrationLeasePostgres(ctx, writeCfg, wal); drifted != nil || !errors.Is(err, unavailable) {
+		t.Fatal("accepted drift on startup", err)
+	}
+}
