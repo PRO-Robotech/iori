@@ -141,6 +141,7 @@ IMAGES = {
     72: (*V32_IMAGES, "iori-admin"),
     73: (*V32_IMAGES, "iori-admin"),
     74: (*V32_IMAGES, "iori-admin"),
+    75: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -199,6 +200,7 @@ NATIVE_COMPONENTS = {
     72: ("iori", "iori-launch", "iori-runtime-guard"),
     73: ("iori", "iori-launch", "iori-runtime-guard"),
     74: ("iori", "iori-launch", "iori-runtime-guard"),
+    75: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -469,8 +471,8 @@ def verify_site_assets(root, assets, checksums, version):
         helm_directories = (*helm_directories, HELM_INVENTORY["V60_PLATFORM"])
         for path, digest in HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][version].items():
             require(checksums.get(path) == digest, f"unexpected namespace chart digest: {path}")
-        installations_pin = "V73_INSTALLATIONS_SHA256" if version >= 73 else "V60_INSTALLATIONS_SHA256"
-        require(checksums.get("deploy/platform/installations.json") == HELM_INVENTORY[installations_pin],
+        installations = HELM_INVENTORY["PLATFORM_INSTALLATIONS"]
+        require(checksums.get(installations) == HELM_INVENTORY["PLATFORM_INSTALLATIONS_SHA256"][version],
                 "unexpected namespace installation plan")
         require(checksums.get("deploy/platform/kyverno/registry-helper.yaml") == HELM_INVENTORY["V60_HELPER_SHA256"],
                 "unexpected Kyverno registry helper values")

@@ -16,7 +16,7 @@ import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
 PLATFORM_CHARTS = runpy.run_path(str(Path(__file__).resolve().with_name("release_namespace_charts.py")))
-RELEASE_VERSION = 74
+RELEASE_VERSION = 75
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -250,6 +250,9 @@ def main():
     charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][RELEASE_VERSION]
     site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS
             if name != kubelet_config and name not in charts}
+    installations = HELM_INVENTORY["PLATFORM_INSTALLATIONS"]
+    if site[installations]["sha256"] != HELM_INVENTORY["PLATFORM_INSTALLATIONS_SHA256"][RELEASE_VERSION]:
+        raise ValueError("unexpected namespace installation plan")
     for item in PLATFORM_CHARTS["installations"](source):
         name = f"deploy/platform/helm/{item.archive}"
         path = bundle / name
