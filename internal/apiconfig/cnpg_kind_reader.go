@@ -106,10 +106,14 @@ func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if req.URL.Path == AssignmentDatabaseQualificationCapturePath || req.URL.Path == AssignmentCNPGServerMetadataPath {
+	if req.URL.Path == AssignmentDatabaseQualificationCapturePath || req.URL.Path == AssignmentCNPGServerMetadataPath ||
+		req.URL.Path == assignmentCNPGMaterialPath {
 		verifier := databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS)
 		reader := databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS)
-		if !verifier && !(reader && req.URL.Path == AssignmentCNPGServerMetadataPath) {
+		allowed := req.URL.Path == AssignmentDatabaseQualificationCapturePath && verifier ||
+			req.URL.Path == AssignmentCNPGServerMetadataPath && (verifier || reader) ||
+			req.URL.Path == assignmentCNPGMaterialPath && reader
+		if !allowed {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -175,8 +179,16 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 		}
 		return nil
 	})
+	materialReader := AssignmentDatabaseQualificationPeer{URI: cnpgKindReaderURI, SPKISHA256: cnpgAuditSHA256(pins[kindQualificationReadCallerPin])}
+	material, err := p.protectedMaterialHandler(r.audit, caller, materialReader, r.audit.confirmRuntimePasswordWriter,
+		(*AssignmentDatabaseCNPG).confirmTenantTLSGuards)
+	if err != nil {
+		return nil, err
+	}
 	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
+		case assignmentCNPGMaterialPath:
+			material.ServeHTTP(w, req)
 		case AssignmentCNPGServerMetadataPath:
 			metadata.ServeHTTP(w, req)
 		case AssignmentDatabaseQualificationCapturePath:

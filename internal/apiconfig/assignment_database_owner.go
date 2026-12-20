@@ -280,6 +280,9 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 				return empty, dborderowner.ErrDenied
 			}
 		}
+		if err := w.databaseNative.material.bind(owner, w.databaseNative.cnpg, session.ValidUntil); err != nil {
+			return empty, err
+		}
 	}
 	if w.databaseOpenBaoAudit != nil {
 		if err := w.databaseOpenBaoAudit.bind(ctx, owner); err != nil {

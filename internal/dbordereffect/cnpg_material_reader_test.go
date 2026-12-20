@@ -68,6 +68,39 @@ func TestCNPGMaterialReaderReadsNativeMaterial(t *testing.T) {
 	}
 }
 
+func TestCNPGMaterialReaderUsesOnlyVerifiedPublicTLS(t *testing.T) {
+	cfg, f, _ := newMaterialReaderFixture(t, true, func(object map[string]any) {
+		if object["type"] == "kubernetes.io/tls" {
+			t.Error("the material reader retrieved the private TLS Secret")
+		}
+	})
+	revision := f.material.Query.TLSSecret
+	cfg.PublicServerCertificate = func(_ context.Context, item CNPGMaterialItem) (CNPGMaterialRevision, []byte, error) {
+		if item != revision.Item {
+			t.Fatal("public TLS reader received a foreign Secret identity")
+		}
+		return revision, f.material.PublicTLSCertificate, nil
+	}
+	reader, err := NewCNPGMaterialReader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := reader.ReadCurrent(t.Context(), cfg.Target)
+	if err != nil || current.TLSSecret.Revision != revision {
+		t.Fatalf("could not read the current TLS metadata: %v", err)
+	}
+	values, err := reader.ReadSecrets(t.Context(), f.material.Query)
+	defer clear(values.Password)
+	if err != nil || !bytes.Equal(values.PublicTLSCertificate, f.material.PublicTLSCertificate) {
+		t.Fatalf("verified public leaf was unavailable: %v", err)
+	}
+	revision.ResourceVersion += "9"
+	values, err = reader.ReadSecrets(t.Context(), f.material.Query)
+	if err == nil || len(values.Password) != 0 || len(values.PublicTLSCertificate) != 0 {
+		t.Fatal("the reader released values for a rotated TLS Secret")
+	}
+}
+
 func TestCNPGMaterialReaderRejectsUnqualifiedOrAmbiguousCurrent(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

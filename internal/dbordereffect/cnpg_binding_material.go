@@ -70,6 +70,7 @@ type CNPGMaterialObject struct {
 	Namespace  string
 	Generation int64
 	Deleting   bool
+	SpecDigest string `json:",omitempty"`
 }
 
 type CNPGMaterialCluster struct {
@@ -186,6 +187,24 @@ type CNPGAccountPKIWriterAttestation struct {
 	CASecretWriter, TLSSecretWriter WriterIdentity
 }
 
+// CNPGMaterialWriterApproval bounds use of values read by the independent
+// authority after it authenticated the writers and exact native revisions.
+type CNPGMaterialWriterApproval struct {
+	ValidUntil time.Time
+	AccountPKI CNPGAccountPKIWriterAttestation
+}
+
+// CNPGMaterialReadSession contains one short-lived reader for a single
+// WAL-confirmed order. Keep all reads of its revisions on the same identity.
+type CNPGMaterialReadSession struct {
+	Reader              WriterIdentity
+	ValidUntil          time.Time
+	ReadCurrent         func(context.Context, CNPGMaterialQuery) (CNPGMaterialCurrent, error)
+	ReadVerifiedSecrets func(context.Context, CNPGMaterialSourceProof) (CNPGMaterialSecrets, CNPGMaterialWriterApproval, error)
+}
+
+type OpenCNPGMaterialReadSession func(context.Context, dborderowner.EffectOrder, CNPGMaterialQuery) (CNPGMaterialReadSession, error)
+
 // CNPGMaterialConfig enrolls authority ports. ReadCurrent and ReadSecrets
 // originate on the authenticated installed API server and return fresh,
 // uncached reads. They decode native kind, namespace, deletion, status and
@@ -204,6 +223,7 @@ type CNPGMaterialConfig struct {
 	Namespace               NamespaceTarget
 	Reader                  WriterIdentity
 	VerifyNamespace         VerifyNamespace
+	OpenRead                OpenCNPGMaterialReadSession
 	ReadOrder               func(context.Context, dborderowner.EffectOrder) (CNPGMaterialOrder, error)
 	ReadCurrent             func(context.Context, CNPGMaterialQuery) (CNPGMaterialCurrent, error)
 	ReadSecrets             func(context.Context, CNPGMaterialSecretQuery) (CNPGMaterialSecrets, error)
@@ -215,12 +235,82 @@ type CNPGMaterialConfig struct {
 type CNPGMaterialAuthority struct{ cfg CNPGMaterialConfig }
 
 func NewCNPGMaterialAuthority(cfg CNPGMaterialConfig) (*CNPGMaterialAuthority, error) {
-	if !observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Reader.Username) || !jwsv1.ValidJTI(cfg.Reader.UID) ||
-		cfg.VerifyNamespace == nil || cfg.ReadOrder == nil || cfg.ReadCurrent == nil || cfg.ReadSecrets == nil ||
-		cfg.VerifyWriters == nil || cfg.VerifyPostgres == nil {
+	if !observedNamespaceValid(cfg.Namespace) || cfg.VerifyNamespace == nil || cfg.ReadOrder == nil || cfg.VerifyPostgres == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	if cfg.OpenRead == nil {
+		if !validMaterialReader(cfg.Reader) || cfg.ReadCurrent == nil || cfg.ReadSecrets == nil || cfg.VerifyWriters == nil {
+			return nil, dborderowner.ErrInvalid
+		}
+	} else if cfg.Reader != (WriterIdentity{}) || cfg.ReadCurrent != nil || cfg.ReadSecrets != nil ||
+		cfg.VerifyWriters != nil || cfg.VerifyAccountPKIWriters != nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	return &CNPGMaterialAuthority{cfg}, nil
+}
+
+func validMaterialReader(reader WriterIdentity) bool {
+	return principal.MatchString(reader.Username) && jwsv1.ValidJTI(reader.UID)
+}
+
+func (a *CNPGMaterialAuthority) readSession(ctx context.Context, order dborderowner.EffectOrder,
+	query CNPGMaterialQuery,
+) (CNPGMaterialReadSession, error) {
+	cfg := a.cfg
+	if cfg.OpenRead == nil {
+		return CNPGMaterialReadSession{Reader: cfg.Reader, ReadCurrent: cfg.ReadCurrent, ReadVerifiedSecrets: a.readLocallyVerifiedSecrets}, nil
+	}
+	reads, err := cfg.OpenRead(ctx, order, query)
+	if err != nil || ctx.Err() != nil || !validMaterialReader(reads.Reader) || reads.ReadCurrent == nil || reads.ReadVerifiedSecrets == nil ||
+		!time.Now().Before(reads.ValidUntil) {
+		return CNPGMaterialReadSession{}, ErrUnresolvedCNPGMaterial
+	}
+	return reads, nil
+}
+
+func (a *CNPGMaterialAuthority) readLocallyVerifiedSecrets(ctx context.Context, proof CNPGMaterialSourceProof) (
+	CNPGMaterialSecrets, CNPGMaterialWriterApproval, error,
+) {
+	var none CNPGMaterialSecrets
+	var approval CNPGMaterialWriterApproval
+	cfg := a.cfg
+	protected, err := cfg.VerifyWriters(ctx, proof)
+	if err != nil || !protected || ctx.Err() != nil {
+		return none, approval, ErrUnresolvedCNPGMaterial
+	}
+	if proof.Target.ServerTrust != (CNPGAccountServerTrust{}) {
+		approval.AccountPKI, err = cfg.VerifyAccountPKIWriters(ctx, proof)
+		if err != nil || approval.AccountPKI != proof.AccountPKIWriters() || ctx.Err() != nil {
+			return none, CNPGMaterialWriterApproval{}, ErrUnresolvedCNPGMaterial
+		}
+	}
+	material, err := cfg.ReadSecrets(ctx, proof.SecretQuery())
+	return material, approval, err
+}
+
+func (p CNPGMaterialSourceProof) AccountPKIWriters() CNPGAccountPKIWriterAttestation {
+	if p.Target.ServerTrust == (CNPGAccountServerTrust{}) {
+		return CNPGAccountPKIWriterAttestation{}
+	}
+	return CNPGAccountPKIWriterAttestation{CASecret: p.CASecret, TLSSecret: p.TLSSecret,
+		CASecretWriter: p.Target.ServerTrust.CASecretWriter, TLSSecretWriter: p.Target.ServerTrust.TLSSecretWriter}
+}
+
+func (p CNPGMaterialSourceProof) SecretQuery() CNPGMaterialSecretQuery {
+	return CNPGMaterialSecretQuery{Namespace: p.Namespace, PasswordSecret: p.PasswordSecret, CASecret: p.CASecret, TLSSecret: p.TLSSecret}
+}
+
+// SourceProof binds the current snapshot to the admitted order without
+// transferring any credential values.
+func (c CNPGMaterialCurrent) SourceProof(order dborderowner.EffectOrder, planDigest string, target CNPGMaterialTarget,
+	query CNPGMaterialQuery,
+) (CNPGMaterialSourceProof, error) {
+	if !workloaddelivery.ValidMaterialDigest(planDigest) || c.MeasuredAt.IsZero() || !c.matches(query, target, c.Reader, time.Now()) {
+		return CNPGMaterialSourceProof{}, ErrUnresolvedCNPGMaterial
+	}
+	return CNPGMaterialSourceProof{Order: order, ProviderPlanDigest: planDigest, Namespace: c.Namespace, Target: target, Reader: c.Reader,
+		Cluster: c.Cluster.Revision, Database: c.Database.Revision, RuntimeRole: c.RuntimeRole.Revision,
+		PasswordSecret: c.PasswordSecret.Revision, CASecret: c.CASecret.Revision, TLSSecret: c.TLSSecret.Revision, ObservedAt: c.MeasuredAt}, nil
 }
 
 // VerifyClaim checks the signer's exact binding claim without exposing the
@@ -272,50 +362,52 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	}
 	trust := enrolled.Target.ServerTrust
 	accountPKI := trust != (CNPGAccountServerTrust{})
-	if accountPKI && cfg.VerifyAccountPKIWriters == nil {
+	if accountPKI && cfg.OpenRead == nil && cfg.VerifyAccountPKIWriters == nil {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
 	if err := cfg.VerifyNamespace(ctx, cfg.Namespace); err != nil || ctx.Err() != nil {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
 
+	reads, err := a.readSession(ctx, order, query)
+	if err != nil {
+		return noValues, noProof, err
+	}
+	if !reads.ValidUntil.IsZero() {
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, reads.ValidUntil)
+		defer stop()
+	}
 	started := time.Now()
-	current, err := cfg.ReadCurrent(ctx, query)
+	current, err := reads.ReadCurrent(ctx, query)
 	now := time.Now()
 	if err != nil || ctx.Err() != nil || !freshMaterialRead(current.MeasuredAt, started, now) ||
-		!current.matches(query, enrolled.Target, cfg.Reader, now) {
+		!current.matches(query, enrolled.Target, reads.Reader, now) {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
 	proof := CNPGMaterialSourceProof{
-		Order: order, ProviderPlanDigest: planDigest, Namespace: query.Namespace, Target: enrolled.Target, Reader: cfg.Reader,
+		Order: order, ProviderPlanDigest: planDigest, Namespace: query.Namespace, Target: enrolled.Target, Reader: reads.Reader,
 		Cluster: current.Cluster.Revision, Database: current.Database.Revision, RuntimeRole: current.RuntimeRole.Revision,
 		PasswordSecret: current.PasswordSecret.Revision, CASecret: current.CASecret.Revision, TLSSecret: current.TLSSecret.Revision,
 		ObservedAt: current.MeasuredAt,
 	}
-	protected, err := cfg.VerifyWriters(ctx, proof)
-	if err != nil || !protected || ctx.Err() != nil {
-		return noValues, noProof, ErrUnresolvedCNPGMaterial
-	}
-	if accountPKI {
-		expected := CNPGAccountPKIWriterAttestation{
-			CASecret: proof.CASecret, TLSSecret: proof.TLSSecret,
-			CASecretWriter: trust.CASecretWriter, TLSSecretWriter: trust.TLSSecretWriter,
-		}
-		attested, err := cfg.VerifyAccountPKIWriters(ctx, proof)
-		if err != nil || attested != expected || ctx.Err() != nil {
-			return noValues, noProof, ErrUnresolvedCNPGMaterial
-		}
-	}
-
-	secretQuery := CNPGMaterialSecretQuery{Namespace: query.Namespace,
-		PasswordSecret: proof.PasswordSecret, CASecret: proof.CASecret, TLSSecret: proof.TLSSecret}
 	started = time.Now()
-	material, err := cfg.ReadSecrets(ctx, secretQuery)
+	material, approval, err := reads.ReadVerifiedSecrets(ctx, proof)
 	defer clear(material.Password)
-	if err != nil || ctx.Err() != nil || material.Query != secretQuery || material.Reader != cfg.Reader ||
+	if err != nil || ctx.Err() != nil || approval.AccountPKI != proof.AccountPKIWriters() ||
+		material.Query != proof.SecretQuery() || material.Reader != reads.Reader ||
 		!freshMaterialRead(material.MeasuredAt, started, time.Now()) ||
 		!bytes.Equal(material.Username, []byte(enrolled.Target.RuntimeRole)) || !validCNPGPassword(material.Password) {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
+	}
+	writerUntil := approval.ValidUntil
+	if cfg.OpenRead != nil {
+		if !time.Now().Before(writerUntil) {
+			return noValues, noProof, ErrUnresolvedCNPGMaterial
+		}
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, writerUntil)
+		defer stop()
 	}
 	checkedAt := time.Now()
 	publicCA, cert, ok := publicCNPGCA(material.PublicCA, checkedAt)
@@ -358,7 +450,7 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	// Reconfirm all source revisions around the SQL probe. A rotation,
 	// namespace replacement or reconciliation change warrants a fresh attempt.
 	started = time.Now()
-	final, err := cfg.ReadCurrent(ctx, query)
+	final, err := reads.ReadCurrent(ctx, query)
 	finalAt := time.Now()
 	if err != nil || ctx.Err() != nil || !freshMaterialRead(final.MeasuredAt, started, finalAt) {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
@@ -372,7 +464,7 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	}
 	proof.ObservedAt = finalAt
 	proof.ValidUntil = finalAt.Add(maxOpenBaoBindingTTL)
-	for _, expiry := range []time.Time{current.RuntimeRole.PasswordExpiry, cert.NotAfter, leafExpiry, identity.ServerTLSValidUntil} {
+	for _, expiry := range []time.Time{current.RuntimeRole.PasswordExpiry, cert.NotAfter, leafExpiry, identity.ServerTLSValidUntil, reads.ValidUntil, writerUntil} {
 		if !expiry.IsZero() && expiry.Before(proof.ValidUntil) {
 			proof.ValidUntil = expiry
 		}

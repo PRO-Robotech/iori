@@ -31,6 +31,10 @@ type CNPGMaterialReaderConfig struct {
 	Credentials func(context.Context, NamespaceTarget, WriterIdentity) (string, error)
 	Profile     CNPGOrderPlanProfile
 	ReadProfile func(context.Context) (CNPGOrderPlanProfile, error)
+	// PublicServerCertificate supplies a freshly verified public certificate
+	// and exact metadata revision. When configured the reader never fetches
+	// the full TLS Secret.
+	PublicServerCertificate func(context.Context, CNPGMaterialItem) (CNPGMaterialRevision, []byte, error)
 }
 
 type CNPGMaterialReader struct {
@@ -43,7 +47,8 @@ func NewCNPGMaterialReader(cfg CNPGMaterialReaderConfig) (*CNPGMaterialReader, e
 	if profileErr != nil || cfg.Profile.Namespace != cfg.Target.Namespace || !validCNPGMaterialTarget(cfg.Target, cfg.Profile.AccountCA) ||
 		!cfg.APIServer.valid() || cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange ||
 		!principal.MatchString(cfg.Reader.Username) || !jwsv1.ValidJTI(cfg.Reader.UID) || cfg.Credentials == nil || cfg.ReadProfile == nil ||
-		cfg.Profile.Writer.Username == cfg.Reader.Username || cfg.Profile.Writer.UID == cfg.Reader.UID {
+		cfg.Profile.Writer.Username == cfg.Reader.Username || cfg.Profile.Writer.UID == cfg.Reader.UID ||
+		cfg.PublicServerCertificate != nil && cfg.Profile.AccountCA == (CNPGAccountCAEnrollment{}) {
 		return nil, dborderowner.ErrInvalid
 	}
 	for _, writer := range []WriterIdentity{cfg.Profile.AccountCA.CASecretWriter, cfg.Profile.AccountCA.TLSSecretWriter} {
@@ -129,7 +134,7 @@ func (r *CNPGMaterialReader) ReadCurrent(ctx context.Context, q CNPGMaterialQuer
 	uids := []string{q.Namespace.NamespaceUID, q.Cluster.UID, q.Database.UID, q.RuntimeRole.UID,
 		password.Revision.Item.UID, ca.Revision.Item.UID}
 	if q.TLSSecret != (CNPGMaterialItem{}) {
-		tls, _, err = r.readSecret(ctx, token, cnpgMaterialTLS, CNPGMaterialRevision{Item: q.TLSSecret})
+		tls, _, err = r.readTLS(ctx, token, CNPGMaterialRevision{Item: q.TLSSecret})
 		if err != nil {
 			return empty, err
 		}
@@ -191,11 +196,10 @@ func (r *CNPGMaterialReader) ReadSecrets(ctx context.Context, q CNPGMaterialSecr
 		return empty, ErrUnresolvedCNPGMaterial
 	}
 	if q.TLSSecret != (CNPGMaterialRevision{}) {
-		_, data, err = r.readSecret(ctx, token, cnpgMaterialTLS, q.TLSSecret)
+		_, result.PublicTLSCertificate, err = r.readTLS(ctx, token, q.TLSSecret)
 		if err != nil {
 			return empty, err
 		}
-		result.PublicTLSCertificate = decodeCNPGSecretValue(data, "tls.crt", 64<<10)
 		host := r.cfg.Target.Cluster.Name + "-rw." + q.Namespace.Namespace + ".svc"
 		roots := x509.NewCertPool()
 		roots.AddCert(root)
@@ -209,6 +213,22 @@ func (r *CNPGMaterialReader) ReadSecrets(ctx context.Context, q CNPGMaterialSecr
 	result.Query, result.Reader, result.MeasuredAt = q, r.cfg.Reader, time.Now()
 	delivered = true
 	return result, nil
+}
+
+func (r *CNPGMaterialReader) readTLS(ctx context.Context, token string, expected CNPGMaterialRevision) (CNPGMaterialSecret, []byte, error) {
+	if r.cfg.PublicServerCertificate == nil {
+		secret, data, err := r.readSecret(ctx, token, cnpgMaterialTLS, expected)
+		if err != nil {
+			return CNPGMaterialSecret{}, nil, err
+		}
+		return secret, decodeCNPGSecretValue(data, "tls.crt", 64<<10), nil
+	}
+	revision, chain, err := r.cfg.PublicServerCertificate(ctx, expected.Item)
+	if err != nil || revision.Item != expected.Item || !validMaterialRV(revision.ResourceVersion) ||
+		expected.ResourceVersion != "" && expected.ResourceVersion != revision.ResourceVersion || len(chain) == 0 || len(chain) > 64<<10 {
+		return CNPGMaterialSecret{}, nil, ErrUnresolvedCNPGMaterial
+	}
+	return CNPGMaterialSecret{Revision: revision, Namespace: r.cfg.Target.Namespace.Namespace, Type: "kubernetes.io/tls"}, chain, nil
 }
 
 func (r *CNPGMaterialReader) matchesSecretQuery(q CNPGMaterialSecretQuery) bool {
@@ -255,6 +275,9 @@ func (r *CNPGMaterialReader) readObject(ctx context.Context, token, kind string,
 	snapshot, ok := decodeCNPGMaterialObject(object, cnpgMaterialAPIVersion, kind, namespace, item)
 	if !ok || snapshot.Generation <= 0 {
 		return CNPGMaterialObject{}, nil, ErrUnresolvedCNPGMaterial
+	}
+	if specification, ok := object["spec"].(map[string]any); ok && len(specification) != 0 {
+		snapshot.SpecDigest = objectSpecDigest(specification)
 	}
 	return snapshot, object, nil
 }

@@ -49,6 +49,7 @@ type loadedAssignmentDatabaseNative struct {
 	cnpg      *AssignmentDatabaseCNPG
 	admission *loadedAssignmentDatabaseAdmission
 	ports     *AssignmentDatabaseOpenBaoV2Ports
+	material  *assignmentCNPGMaterialClient
 	reserved  []string
 }
 
@@ -115,17 +116,26 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil || cnpg.serverPin != api || cnpg.file.WebhookName != dir.CNPGWebhookName {
 		return nil, dborderowner.ErrDenied
 	}
-	if cnpg.file.Kubernetes.ServerCA != nil {
-		audit := cfg.DatabaseOrderAudit
-		endpoint := AssignmentDatabaseQualificationEndpoint{Owner: audit.Owner, PeerSPKISHA256: audit.KindPeerSPKISHA256}
-		transport, err := endpoint.load(cfg.Timeout.Value())
-		if err != nil {
-			return nil, err
-		}
-		cnpg.serverCertificate, err = newAssignmentCNPGServerMetadataClient(transport)
-		if err != nil {
-			return nil, err
-		}
+	if cnpg.file.Kubernetes.ServerCA == nil {
+		return nil, errors.New("installed database order runtime requires the account server CA and material reader")
+	}
+	audit := cfg.DatabaseOrderAudit
+	endpoint := AssignmentDatabaseQualificationEndpoint{Owner: audit.Owner, PeerSPKISHA256: audit.KindPeerSPKISHA256}
+	transport, err := endpoint.load(p.ReconcileTimeout.Value())
+	if err != nil {
+		return nil, err
+	}
+	cnpg.serverCertificate, err = newAssignmentCNPGServerMetadataClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	auditKey, err := decodeProofKey(audit.CutPublicKey)
+	if err != nil {
+		return nil, err
+	}
+	material, err := newAssignmentCNPGMaterialClient(transport, auditKey)
+	if err != nil {
+		return nil, err
 	}
 	if !distinctAssignmentDatabaseFiles(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile) || p.Admission.ServingPinFile == "" {
 		return nil, dborderowner.ErrInvalid
@@ -144,7 +154,7 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
-	return &loadedAssignmentDatabaseNative{profile: p, cnpg: cnpg, admission: admission, ports: ports, reserved: files}, nil
+	return &loadedAssignmentDatabaseNative{profile: p, cnpg: cnpg, admission: admission, ports: ports, material: material, reserved: files}, nil
 }
 
 // The directory is initialized after the workload factory. Resolve its live

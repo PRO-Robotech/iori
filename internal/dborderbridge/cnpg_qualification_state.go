@@ -61,6 +61,9 @@ func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, w
 
 func (r *CNPGQualificationStateReader) Close() { r.registry.Close() }
 
+// ValidUntil reports the limit of the enrolled assignment binding.
+func (r *CNPGQualificationStateReader) ValidUntil() time.Time { return r.config.ValidUntil }
+
 func (cfg CNPGQualificationStateConfig) bindTarget() (orderTarget, error) {
 	if cfg.ReadProfile == nil || !validQualificationNamespace(cfg.Namespace) ||
 		(cfg.ConfirmAssignment == nil) != cfg.ValidUntil.IsZero() {
