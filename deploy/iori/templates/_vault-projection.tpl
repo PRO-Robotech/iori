@@ -276,6 +276,9 @@ true
   {{- end -}}
   {{- $_ := set . "clusterId" $fenceProfile.clusterId -}}
   {{- $_ := set . "targetId" $fenceProfile.targetId -}}
+  {{- if include "iori.nativeJobsEnabled" $ -}}
+    {{- $_ := set . "job" (include "iori.nativeJobRuntimeCoordinates" $ | mustFromJson) -}}
+  {{- end -}}
   {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" $) -}}
   {{- $_ := set . "fence" $fence -}}
 {{- end -}}
@@ -321,6 +324,10 @@ true
 {{- $_ := set $vault "caFile" (printf "%s/openbao-ca.crt" $mount) -}}
 {{- $_ := set $config "database" (dict "dsnFile" (printf "%s/projection.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- if eq $mode "proof" -}}
+  {{- if include "iori.nativeJobsEnabled" $ -}}
+    {{- $_ := set $config.proof "nativeJobs" (include "iori.nativeJobPlanOwner" (dict "root" $ "mount" $mount "config" $config) | mustFromJson) -}}
+    {{- $sources = concat $sources (include "iori.nativeJobPlanPublicSources" $ | fromJsonArray) -}}
+  {{- end -}}
   {{- $_ := set $config.proof "listen" (dict "address" (printf ":%s" (include "iori.vaultProjectionProofPort" $)) "certificateFile" (printf "%s/tls.crt" $mount)
                 "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
 {{- else -}}

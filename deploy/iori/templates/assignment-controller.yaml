@@ -250,6 +250,18 @@
 {{- end -}}
 {{- $controllerKeys := dict -}}
 {{- $nativeJobSigning := and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
+{{- if $nativeJobSigning -}}
+  {{- if not (and $nativeCreate $prepareDeliveryMaterial $workloadJournal) -}}
+    {{- fail "nativeJobs requires the controller's native webhook and local protected plan" -}}
+  {{- end -}}
+  {{- $prepare := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan.preparation -}}
+  {{- $nativeJob := dict "database" (dict "dsnFile" "/var/run/iori/job-ledger/ledger.dsn" "caFile" "/var/run/iori/job-ledger/ca.crt")
+      "planOwner" (deepCopy $prepare.policyOwner) "planOwnerCertificateFile" (printf "%s/job-proxy.crt" $mount)
+      "podCreatorUid" (include "iori.nativeJobCreatorUID" .) -}}
+  {{- $_ := set $config.accountTemplate.installationWorkload "job" (dict "targetId" "native-jobs" "native" $nativeJob) -}}
+  {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "secret" (dict "name" "tls-iori-proxy-server"
+      "items" (list (dict "key" "tls.crt" "path" "job-proxy.crt"))))) -}}
+{{- end -}}
 {{- if $databaseV2 -}}
   {{- $controllerKeys = $databaseV2.agent -}}
 {{- else if $nativeJobSigning -}}
@@ -730,6 +742,9 @@ webhooks:
     rules:
       - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
       - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}
+{{- if $nativeJobSigning }}
+  {{- include "iori.nativeJobValidatingHooks" (dict "service" $webhook "namespace" .Release.Namespace) | nindent 2 }}
+{{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
@@ -757,6 +772,9 @@ webhooks:
         expression: {{ printf $deploymentPod "object" | quote }}
     rules:
       - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
+  {{- if $nativeJobSigning }}
+    {{- include "iori.nativeJobMutatingHook" (dict "service" $webhook "namespace" .Release.Namespace) | nindent 2 }}
+  {{- end }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -772,6 +790,10 @@ rules:
   {{- if $prepareDeliveryMaterial }}
   - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
   - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
+  {{- end }}
+  {{- if $nativeJobSigning }}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], resourceNames: [iori-native-job-writer], verbs: [get, patch, create]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterroles], resourceNames: [iori-native-job-writer], verbs: [bind]}
   {{- end }}
   {{- if $managedHTTPS }}
   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
@@ -801,6 +823,10 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ .Release.Namespace | quote }}
+{{- if $nativeJobSigning }}
+---
+{{ include "iori.nativeJobWriterResources" . }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1

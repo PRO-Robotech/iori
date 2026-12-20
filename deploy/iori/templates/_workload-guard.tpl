@@ -59,7 +59,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- end -}}
   {{- $_ := set $peer "origin" $transportOrigin -}}
 {{- end -}}
-{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" -}}
+{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" "job" -}}
   {{- if hasKey $native $key -}}
     {{- fail (printf "Helm supplies nativeObservation.%s for the Kind workload guard" $key) -}}
   {{- end -}}
@@ -77,6 +77,10 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- fail "nativeObservation requires the installed Vault projection profile digest" -}}
 {{- end -}}
 {{- $_ := set $native "vaultProfileDigest" $digest -}}
+{{- if include "iori.nativeJobsEnabled" $root -}}
+  {{- $_ := set $native "job" (dict "podDatabase" (include "iori.nativeJobDatabase" "pod-reader" | mustFromJson)
+      "podCreatorUid" (include "iori.nativeJobCreatorUID" $root) "proxyCertificateFile" (printf "%s/tls.crt" $mount)) -}}
+{{- end -}}
 {{- $native | toJson -}}
 {{- end -}}
 
@@ -255,6 +259,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- $materialConfig := deepCopy $cfg -}}
 {{- $_ := unset $materialConfig.nativeObservation.registry "bearerTokenFile" -}}
+{{- with $materialConfig.nativeObservation.job -}}{{- $_ := unset . "podDatabase" -}}{{- end -}}
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
     "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
 {{- if not $bao -}}

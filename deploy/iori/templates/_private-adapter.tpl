@@ -854,6 +854,12 @@ rules:
   - apiGroups: [apps]
     resources: {{ ternary "[deployments, replicasets]" "[deployments]" (not (empty $guard)) }}
     verbs: [get]
+  {{- if include "iori.nativeJobsEnabled" . }}
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations, mutatingwebhookconfigurations]
+    resourceNames: [iori-controller-native-create]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

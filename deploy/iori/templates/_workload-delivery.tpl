@@ -76,6 +76,10 @@
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $cfg "mount" $mount "paths" $material.paths) -}}
 {{- $_ := unset $material "paths" -}}
 {{- $_ := set $cfg "nativeObservation" $guard.nativeObservation -}}
+{{- if include "iori.nativeJobsEnabled" $root -}}
+  {{- $_ := set $cfg "jobIssuance" (dict "database" (include "iori.nativeJobDatabase" "issuance" | mustFromJson)
+      "wal" $guard.nativeObservation.wal) -}}
+{{- end -}}
 {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname"))
                  "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
 {{- $egress := list (dict "to" (list $peer) "ports" (list (dict "protocol" "TCP" "port" 9096))) -}}
