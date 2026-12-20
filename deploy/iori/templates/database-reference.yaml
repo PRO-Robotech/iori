@@ -178,19 +178,12 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 
 {{- define "iori.databaseReferenceAdapter" -}}
 {{- $owner := .owner -}}
-{{- $orderInstaller := .databaseOrderInstall | default dict -}}
 {{- $keyAgent := .d5KeyAgent | default dict -}}
 {{- $databaseV2 := and .databaseV2 (eq .mode "openbao-binding-lease") (not .job) -}}
 {{- $databaseV2Port := include "iori.databaseOpenBaoV2Port" .root -}}
 {{- $pullSecrets := $owner.imagePullSecrets | default list -}}
-{{- if $orderInstaller -}}
-  {{- if or .job (ne .mode "openbao-binding-lease") -}}
-    {{- fail "database order installation is confined to the serving lease signer" -}}
-  {{- end -}}
-  {{- $pullSecrets = uniq (concat $pullSecrets $orderInstaller.imagePullSecrets) -}}
-{{- end -}}
 {{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
-{{- $unifiedLease := and .unifiedLease (eq .mode "openbao-binding-lease") (not .job) (not $orderInstaller) -}}
+{{- $unifiedLease := and .unifiedLease (eq .mode "openbao-binding-lease") (not .job) -}}
 {{- if not (and (eq .namespace "prt-iori") (eq .walProfile "kind-single-node")
                  (or $unifiedLease (and (not .postgresEnabled) (not .walAdmissionEnabled)))
                  (regexMatch $dns .clusterName) (le (len .clusterName) 60)) -}}
@@ -242,7 +235,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $dbSelector := dict "cnpg.io/cluster" .clusterName -}}
 {{- $dbHost := printf "%s-rw.%s.svc" .clusterName .namespace -}}
 {{- $dbName := "iori" -}}
-{{- if not (or $orderInstaller $unifiedLease) -}}
+{{- if not $unifiedLease -}}
   {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .namespace .clusterName -}}
   {{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" .namespace "name" .clusterName "cluster" $cluster) -}}
 {{- end -}}
@@ -264,6 +257,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $public -}}
 {{- $material := printf "%s-config-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 10) -}}
 {{- $databaseCA := include "iori.postgresCASource" (dict "projected" $unifiedLease "cluster" .clusterName "path" "postgres-ca.crt") | mustFromJson -}}
+{{- $databaseRole := printf "iori-postgres-%s" (.dbUser | trimPrefix "iori_" | replace "_" "-") -}}
 {{- $publicItems := list -}}
 {{- range $key := keys $payload | sortAlpha -}}
   {{- $publicItems = append $publicItems (dict "key" $key "path" $key) -}}
@@ -271,7 +265,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $sources := concat (list
     (dict "configMap" (dict "name" $material "items" $publicItems))
     $databaseCA
-    (dict "secret" (dict "name" (include "iori.databaseOrderCertificateSecret" .dbUser) "items" (list
+    (dict "secret" (dict "name" (include "iori.baoCertificateSecret" $databaseRole) "items" (list
       (dict "key" "tls.crt" "path" "postgres-client.crt") (dict "key" "tls.key" "path" "postgres-client.key"))))) $tlsSources (.projectedSources | default list) -}}
 {{- include "iori.baoAdapterProjection" (dict "profile" . "sources" $sources) -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
@@ -429,14 +423,9 @@ spec:
       {{- with $pullSecrets }}
       imagePullSecrets: {{ . | toYaml | nindent 8 }}
       {{- end }}
-      {{- if or $orderInstaller $keyAgent }}
+      {{- if $keyAgent }}
       initContainers:
-        {{- with $orderInstaller }}
-        {{- include "iori.databaseOrderInitContainer" . | nindent 8 }}
-        {{- end }}
-        {{- with $keyAgent }}
-        {{- include "iori.d5LeaseKeyAgentContainer" . | nindent 8 }}
-        {{- end }}
+        {{- include "iori.d5LeaseKeyAgentContainer" $keyAgent | nindent 8 }}
       {{- end }}
       containers:
         - name: {{ .name }}
@@ -479,9 +468,6 @@ spec:
       volumes:
         {{- if $databaseV2 }}
         {{- include "iori.databaseOpenBaoV2Volume" (dict "root" .root "purpose" "metadata") | nindent 8 }}
-        {{- end }}
-        {{- with $orderInstaller }}
-        {{- include "iori.databaseOrderInitVolumes" . | nindent 8 }}
         {{- end }}
         - name: material
           projected:

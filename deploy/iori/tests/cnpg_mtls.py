@@ -325,7 +325,18 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                 self.render(changed, release=name,
                             expected="WAL pin or SPIFFE URI differs from the installed D5 client for leaseManager")
 
-    def test_database_order_roles_installer_and_adapters_use_separate_certificates(self):
+    def test_separate_database_order_installation_is_retired(self):
+        common = {"postgresql": {"enabled": False}, "walAdmission": {**WAL, "enabled": False}}
+        reason = "the separate database order installation is retired; use databaseOrder.nativeRuntime"
+        self.render({**common, "databaseOrder": {"enabled": True}}, release="iori-db-order", expected=reason)
+        for field in ("scope", "schemaSQL", "effectsSQL", "qualificationSQL", "leaseSQL", "leaseManagerEnabled"):
+            with self.subTest(field=field):
+                self.render({**common, "databaseOrder": {field: "legacy-config"}}, release="iori-db-order",
+                            expected=f"databaseOrder.{field} belongs to the retired separate installation")
+        self.render({**common, "openBaoBindingLease": {"enabled": True, "databaseOrderReleaseName": "iori-db-order"}},
+                    release="iori-api", expected="the standalone OpenBao lease signer is retired; use the unified Kind")
+
+    def test_database_reference_and_binding_manager_use_separate_certificates(self):
         resources = self.install_kind_database()
         cluster = resources["Cluster", RELEASE]
         admission_path = f"/apis/iori.pro-robotech.io/v1alpha1/namespaces/{fixture.NAMESPACE}/waladmissions/iori-mvp"
@@ -339,30 +350,6 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
             "accountId": "account-fixture", "projectId": "project-fixture",
             "applicationId": "iap-0123456789abcdefg", "environmentId": "ien-0123456789abcdefg",
         }
-        order_sql = SQL.parent.parent / "internal/dborderowner"
-        order = self.render({**common, "databaseOrder": {
-            "enabled": True, "scope": scope, "leaseManagerEnabled": True, "signerReleaseName": "iori-api",
-            "schemaSQL": (order_sql / "schema.sql").read_text(),
-            "effectsSQL": (order_sql / "effects.sql").read_text(),
-            "qualificationSQL": (order_sql / "qualification.sql").read_text(),
-            "leaseSQL": (SQL / "openbao-binding-leases.sql").read_text(),
-        }}, release="iori-db-order")
-        self.assertFalse([name for kind, name in order if kind == "Secret"])
-        roles = [resource["spec"] for (kind, _), resource in order.items()
-                 if kind == "DatabaseRole" and resource["spec"]["login"]]
-        self.assertEqual({role["name"] for role in roles}, ORDER_LOGINS)
-        for role in roles:
-            self.assertEqual(role["password"], {"mode": "setNull"})
-        order_config = order["ConfigMap", "iori-db-order-install"]
-        script = order_config["data"]["install.sh"]
-        self.assertIn("PGUSER=iori_db_order_installer", script)
-        self.assertIn("PGSSLKEY=/var/run/iori/db-order/installer/tls.key", script)
-        self.assertIn("PGUSER=iori_db_order_reader", script)
-        self.assertIn("PGSSLKEY=/var/run/iori/db-order/reader/tls.key", script)
-        self.assertNotIn("PGPASSFILE", script)
-        order_config["metadata"]["uid"] = "30000000-1234-4234-8234-000000000000"
-        self.add_installed_resource("ConfigMap", order_config, "iori-db-order")
-
         self.server.documents = RequestLog(self.server.documents)
         roles, pins = self.install_d5_certificate_profile("notes-db")
         common_adapter = {"enabled": True, "image": fixture.IMAGE, "sourceRevision": fixture.REVISION}
@@ -372,37 +359,6 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                         release="iori-api", expected=f"{profile}.materialFiles rejects inline material")
         self.render({**common, "openBaoBindingLease": {**signer_values, "signingSeedBase64": "obsolete"}},
                     release="iori-api", expected="signingSeedBase64 is retired")
-        signer = self.render({**common, "openBaoBindingLease": signer_values}, release="iori-api")
-        signer_pod = self.assert_adapter_certificate(signer, "Deployment", "iori-openbao-binding-lease", "lease")
-        self.assertEqual([container["name"] for container in signer_pod["initContainers"]],
-                         ["install-database-order", "openbao-d5-key-agent"])
-        init_projected = next(volume for volume in signer_pod["volumes"] if volume["name"] == "database-order-material")
-        self.assertEqual([source["secret"]["name"] for source in init_projected["projected"]["sources"]],
-                         ["iori-postgres-ca", "tls-iori-database-installer-to-postgres-client", "tls-iori-database-reader-to-postgres-client"])
-        self.assertEqual([mount["name"] for mount in signer_pod["containers"][0]["volumeMounts"]],
-                         ["material", "d5-agent-output", "d5-key-receipt"])
-        signer_cfg, signer_files = self.adapter_material(signer, signer_pod)
-        self.assertEqual(signer_cfg["caller"], {
-            "uri": "spiffe://iori-kind.local/database-reference/lease",
-            "spkiSha256": pins["d5-lease-client.spki.sha256"],
-        })
-        self.assertEqual(signer_files["tls.key"], "tls-iori-database-lease-server")
-        self.assertEqual(signer_files["wal.key"], "tls-iori-database-lease-to-proxy-client")
-        signer_agent = next(volume for volume in signer_pod["volumes"] if volume["name"] == "d5-agent-config")["configMap"]
-        hcl = signer["ConfigMap", signer_agent["name"]]["data"]["agent.hcl"]
-        self.assertIn("d5-lease-signing-seed/v1", hcl)
-        self.assertNotIn("d5-lease-signing-public/v1", hcl)
-        receipt = signer["ConfigMap", "iori-d5-lease-key"]
-        self.assertNotIn("data", receipt)
-        self.assertFalse(any(name.startswith("iori-d5-lease-key-initializer") for _, name in signer))
-        self.assertEqual(signer["Role", "openbao-platform-d5-lease-key"]["rules"], [{
-            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-d5-lease-key"], "verbs": ["get", "patch"],
-        }, {
-            "apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["iori-openbao-binding-lease"], "verbs": ["get"],
-        }])
-        self.assertEqual(signer["RoleBinding", "openbao-platform-d5-lease-key"]["subjects"], [
-            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"},
-        ])
         reader_values = {**common_adapter, "address": scope, "clusterId": "fixture", "namespaceUid": fixture.UID,
             "openBao": {
                 "kvMount": "iori-d5-kv", "dataPathPrefix": "iori-d5-kv/data/notes", "authMount": "d5-certs",
