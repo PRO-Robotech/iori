@@ -99,7 +99,7 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 		Kubernetes: kubeobserve.RouteReferenceReaderConfig{Origin: "https://kubernetes.default.svc", RootCAs: pool, Timeout: time.Second,
 			Credentials: func(context.Context) (string, error) { return credential, nil }},
 		VaultOrigin: fixtureRouteOrigin, ClusterID: profile.ClusterID, Journal: journal,
-		VaultReaderSocket: filepath.Join(directory, "reader.sock"), VaultWriterSocket: filepath.Join(directory, "writer.sock"),
+		VaultReaderTokenFile: filepath.Join(directory, "reader.jwt"), VaultWriterTokenFile: filepath.Join(directory, "writer.jwt"),
 		VaultCA: []byte(kindPKIPublicPEM(root)), SigningRoot: []byte(kindPKIPublicPEM(root)),
 	})
 	if err != nil {
@@ -123,8 +123,11 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 		f.bao[managedHTTPSPolicyPrefix+key] = map[string]any{"policy": policy}
 	}
 	owner.kubernetes.client.Transport = issuerTestTransport(func(w http.ResponseWriter, r *http.Request) { f.kubernetes(t, w, r) })
-	owner.reader.Transport = issuerTestTransport(func(w http.ResponseWriter, r *http.Request) { f.openBao(t, false, w, r) })
-	owner.writer.Transport = issuerTestTransport(func(w http.ResponseWriter, r *http.Request) { f.openBao(t, true, w, r) })
+	owner.reader.login = func(context.Context) (string, time.Time, error) { return "hvb.read", time.Now().Add(time.Minute), nil }
+	owner.writer.login = func(context.Context) (string, time.Time, error) { return "hvb.write", time.Now().Add(time.Minute), nil }
+	owner.reader.bao.http.Transport = issuerTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		f.openBao(t, r.Header.Get("X-Vault-Token") == "hvb.write", w, r)
+	})
 	return f
 }
 
@@ -192,9 +195,9 @@ func (f *routeIssuerFixture) kubernetes(t *testing.T, w http.ResponseWriter, r *
 
 func (f *routeIssuerFixture) openBao(t *testing.T, write bool, w http.ResponseWriter, r *http.Request) {
 	t.Helper()
-	if r.Header.Get("X-Vault-Namespace") != kubeobserve.ManagedHTTPSVaultNamespace || r.Header.Get("X-Vault-Token") != "" ||
-		r.Header.Get("Authorization") != "" || r.URL.Host != "localhost" || (r.Method != http.MethodGet) != write {
-		t.Error("wrong OpenBao owner Agent lane or credential")
+	if r.Header.Get("X-Vault-Namespace") != kubeobserve.ManagedHTTPSVaultNamespace || (!write && r.Header.Get("X-Vault-Token") != "hvb.read") ||
+		r.Header.Get("Authorization") != "" || r.URL.Scheme+"://"+r.URL.Host != fixtureRouteOrigin || (r.Method != http.MethodGet) != write {
+		t.Error("wrong OpenBao endpoint, role or credential")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -533,4 +536,73 @@ func routeIssuerTestCAs(t *testing.T, dnsConstraint string) (*x509.Certificate, 
 		t.Fatal(err)
 	}
 	return root, child, childKey
+}
+
+func TestManagedHTTPSIssuerWritesOnlyForConfirmedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		stale      bool
+		wantChecks int
+		wantWrites int
+	}{
+		{"denied read", http.StatusForbidden, false, 0, 0},
+		{"unavailable read", http.StatusServiceUnavailable, false, 0, 0},
+		{"different role", http.StatusOK, false, 0, 0},
+		{"withdrawn before write", http.StatusNotFound, true, 1, 0},
+		{"lost create response", http.StatusNotFound, false, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRouteIssuerFixture(t)
+			roles, err := routeIssuerOpenBaoRoles(f.route.IssuerPlan(), routeIssuerAuthority{Accessor: fixtureRouteAccessor, IssuerID: kindPKITestID(7)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			role := roles[0]
+			checks, logins := 0, 0
+			f.owner.writer.login = func(context.Context) (string, time.Time, error) {
+				logins++
+				return "hvb.write", time.Now().Add(time.Minute), nil
+			}
+			f.owner.reader.bao.http.Transport = issuerTestTransport(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/"+role.path {
+					t.Fatal("unexpected OpenBao endpoint")
+				}
+				if r.Method == http.MethodGet && f.baoWrites == 0 {
+					if tc.status == http.StatusOK {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"allow_any_name": true}})
+					} else {
+						w.WriteHeader(tc.status)
+					}
+					return
+				}
+				if r.Method == http.MethodPost {
+					f.openBao(t, true, httptest.NewRecorder(), r)
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				f.openBao(t, false, w, r)
+			})
+			check := func(context.Context) error {
+				checks++
+				if tc.stale {
+					return workloadfence.ErrStale
+				}
+				return nil
+			}
+			err = f.owner.ensureRouteIssuerRole(t.Context(), role, check)
+			if (err == nil) != (tc.wantWrites == 1) || (tc.stale && !errors.Is(err, workloadfence.ErrStale)) {
+				t.Fatalf("unexpected result %v", err)
+			}
+			if err == nil {
+				if err := f.owner.ensureRouteIssuerRole(t.Context(), role, check); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if checks != tc.wantChecks || logins != tc.wantWrites || f.baoWrites != tc.wantWrites {
+				t.Fatalf("checks=%d writer logins=%d writes=%d", checks, logins, f.baoWrites)
+			}
+		})
+	}
 }

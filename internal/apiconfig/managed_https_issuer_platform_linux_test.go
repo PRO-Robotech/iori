@@ -177,16 +177,16 @@ func TestManagedIssuerPlatformConcurrentDifferentUIDsHaveOneWinner(t *testing.T)
 	}
 }
 
-const managedIssuerV3Fixture = `{
-		"version":3,"timeout":"45s","stateVolume":"/var/lib/iori-managed-https-issuer/state",
+const managedIssuerV4Fixture = `{
+		"version":4,"timeout":"45s","stateVolume":"/var/lib/iori-managed-https-issuer/state",
 		"assignmentApi":{
 			"caFile":"/etc/iori/openbao-pki/backend-servers-ca.crt",
 			"certificateFile":"/etc/iori/managed-https-tls/tls.crt",
 			"keyFile":"/etc/iori/managed-https-tls/tls.key"
 		},
 		"kubernetes":{"origin":"https://192.0.2.10:6443","caFile":"/var/run/iori/kubernetes/ca.crt","tokenFile":"/var/run/iori/kubernetes/token"},
-		"vaultReaderSocket":"/var/run/iori/bao-reader/agent.sock",
-		"vaultWriterSocket":"/var/run/iori/bao-writer/agent.sock",
+		"vaultReaderTokenFile":"/var/run/iori/kubernetes/reader.jwt",
+		"vaultWriterTokenFile":"/var/run/iori/kubernetes/writer.jwt",
 		"vaultCaFile":"/etc/iori/openbao/ca.crt","signingRootFile":"/etc/iori/openbao-pki/root.crt",
 		"profile":{
 			"installationId":"iori-mvp","clusterId":"iori-kind","gatewayClass":{"name":"envoy"},
@@ -197,7 +197,7 @@ const managedIssuerV3Fixture = `{
 	}`
 
 func TestManagedIssuerRuntimeProfileIsClientOnlyAndDefersGatewayEnrollment(t *testing.T) {
-	cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV3Fixture))
+	cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV4Fixture))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,11 +206,12 @@ func TestManagedIssuerRuntimeProfileIsClientOnlyAndDefersGatewayEnrollment(t *te
 		t.Fatal("startup did not defer GatewayClass enrollment or use the projected client credential")
 	}
 	for name, value := range map[string]any{
-		"version": 2, "listen": map[string]string{"address": ":8443"}, "controllerUri": managedControllerURI, "assignmentApi": nil,
+		"version": 3, "vaultReaderSocket": "/tmp/obsolete.sock", "vaultWriterTokenFile": "/var/run/iori/kubernetes/reader.jwt",
+		"vaultReaderTokenFile": "/var/run/iori/kubernetes/token", "listen": map[string]string{"address": ":8443"}, "controllerUri": managedControllerURI, "assignmentApi": nil,
 		"stateDirectory": "/var/lib/iori-managed-https-issuer/other", "stateVolume": "relative/path",
 	} {
 		var input map[string]any
-		if err := json.Unmarshal([]byte(managedIssuerV3Fixture), &input); err != nil {
+		if err := json.Unmarshal([]byte(managedIssuerV4Fixture), &input); err != nil {
 			t.Fatal(err)
 		}
 		input[name] = value
@@ -258,7 +259,7 @@ func (a managedIssuerAssignmentFixture) Report(context.Context, issuercontrol.As
 	return errors.New("managed HTTPS owner cannot report an uninstalled Issuer")
 }
 
-func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
+func TestManagedIssuerV4StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		pullErr   error
@@ -272,7 +273,7 @@ func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 		{name: "journal is a symlink", badVolume: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV3Fixture))
+			cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV4Fixture))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -292,7 +293,7 @@ func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 			}
 			cfg.AssignmentAPI = managedIssuerFixtureIdentity(t, dir)
 			cfg.SigningRootFile, cfg.VaultCAFile = cfg.AssignmentAPI.CAFile, cfg.AssignmentAPI.CAFile
-			cfg.VaultReaderSocket, cfg.VaultWriterSocket = filepath.Join(dir, "reader.sock"), filepath.Join(dir, "writer.sock")
+			cfg.VaultReaderTokenFile, cfg.VaultWriterTokenFile = filepath.Join(dir, "reader.jwt"), filepath.Join(dir, "writer.jwt")
 			getClass := make(chan struct{}, 1)
 			kube := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !tc.wantGET || r.Method != http.MethodGet || r.URL.Path != "/apis/gateway.networking.k8s.io/v1/gatewayclasses/envoy" {

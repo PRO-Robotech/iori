@@ -5,10 +5,8 @@ package kindidentity
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,8 +14,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
 const (
@@ -189,11 +185,11 @@ func (cfg DatabaseOfferReadConfig) projectedReaderFor(ctx context.Context, audie
 			return "", "", time.Time{}, errDatabaseKubernetesToken
 		}
 	}
-	_, base, err := cfg.readTokenFor(cfg.KubernetesTokenFile, kubernetesIssuer, identity)
+	_, base, err := readPodCredential(cfg.KubernetesTokenFile, kubernetesIssuer, identity, cfg.PodName, cfg.PodUID)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
-	credential, projected, err := cfg.readTokenFor(cfg.OfferTokenFile, audience, identity)
+	credential, projected, err := readPodCredential(cfg.OfferTokenFile, audience, identity, cfg.PodName, cfg.PodUID)
 	if err != nil || projected.accountUID != base.accountUID || projected.expiresAt-projected.issuedAt > databaseKubernetesTokenLifetime {
 		return "", "", time.Time{}, errDatabaseKubernetesToken
 	}
@@ -202,37 +198,6 @@ func (cfg DatabaseOfferReadConfig) projectedReaderFor(ctx context.Context, audie
 		until = earlierDatabaseEnrollmentDeadline(until, time.Unix(expiry, 0))
 	}
 	return credential, projected.accountUID, until, nil
-}
-
-func (cfg DatabaseOfferReadConfig) readTokenFor(path, audience string, identity FoundationRole) (string, databaseTokenClaims, error) {
-	var none databaseTokenClaims
-	raw, err := readProjected(path)
-	defer clear(raw)
-	if err != nil {
-		return "", none, errDatabaseKubernetesToken
-	}
-	credential := strings.TrimSpace(string(raw))
-	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(credential)
-	if err != nil || actor.Namespace != identity.Namespace || actor.ServiceAccount != identity.ServiceAccount ||
-		actor.PodName != cfg.PodName || actor.PodUID != cfg.PodUID || !jwsv1.ValidJTI(actor.UID) {
-		return "", none, errDatabaseKubernetesToken
-	}
-	_, encoded, _ := strings.Cut(credential, ".")
-	encoded, _, _ = strings.Cut(encoded, ".")
-	payload, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
-	defer clear(payload)
-	if err != nil {
-		return "", none, errDatabaseKubernetesToken
-	}
-	claims, err := nativecreate.DecodeObject(payload)
-	iat, nbf, exp := databaseTokenInteger(claims["iat"]), databaseTokenInteger(claims["nbf"]), databaseTokenInteger(claims["exp"])
-	now := time.Now()
-	latest := now.Add(databaseKubernetesClockSkew).Unix()
-	if err != nil || claims["iss"] != kubernetesIssuer || !databaseTokenAudience(claims["aud"], audience) ||
-		iat <= 0 || iat > latest || nbf < iat || nbf > latest || exp <= now.Unix() || exp <= nbf || exp > jwsv1.MaxSafeEpoch {
-		return "", none, errDatabaseKubernetesToken
-	}
-	return credential, databaseTokenClaims{issuedAt: iat, expiresAt: exp, accountUID: actor.UID}, nil
 }
 
 func (b baoClient) loginDatabaseOfferReader(ctx context.Context, credential, accountUID string) (string, time.Time, error) {
@@ -247,62 +212,10 @@ func (b baoClient) loginDatabaseControllerBatch(ctx context.Context, path, crede
 	return b.loginKubernetesBatch(ctx, path, credential, accountUID, identity, databaseOfferReaderTTL)
 }
 
-func (b baoClient) loginKubernetesBatch(ctx context.Context, path, credential, accountUID string, identity FoundationRole,
-	maxTTL time.Duration,
-) (string, time.Time, error) {
-	if err := databaseEnrollmentContextErr(ctx); err != nil {
-		return "", time.Time{}, err
-	}
-	body, err := json.Marshal(map[string]string{"role": identity.Name, "jwt": credential})
-	if err != nil {
-		return "", time.Time{}, errors.New("could not encode OpenBao Kubernetes login")
-	}
-	defer clear(body)
-	var raw json.RawMessage
-	defer func() { clear(raw) }()
-	started := time.Now()
-	if err := b.call(ctx, http.MethodPost, path, "", body, &raw); err != nil {
-		return "", time.Time{}, err
-	}
-	token, ttl, ok := decodeKubernetesBatchLogin(raw, accountUID, identity, maxTTL)
-	if !ok {
-		return "", time.Time{}, errors.New("OpenBao Kubernetes login returned unexpected authority")
-	}
-	expiry := started.Add(ttl)
-	if err := checkDatabaseEnrollmentDeadline(ctx, expiry); err != nil {
-		return "", time.Time{}, err
-	}
-	return token, expiry, nil
-}
-
 func decodeDatabaseOfferReaderLogin(raw []byte, accountUID string) (string, time.Duration, bool) {
 	return decodeDatabaseControllerLogin(raw, accountUID, databaseOfferReaderIdentity())
 }
 
 func decodeDatabaseControllerLogin(raw []byte, accountUID string, identity FoundationRole) (string, time.Duration, bool) {
 	return decodeKubernetesBatchLogin(raw, accountUID, identity, databaseOfferReaderTTL)
-}
-
-func decodeKubernetesBatchLogin(raw []byte, accountUID string, identity FoundationRole, maxTTL time.Duration) (string, time.Duration, bool) {
-	response, err := nativecreate.DecodeObject(raw)
-	auth, _ := response["auth"].(map[string]any)
-	metadata, _ := auth["metadata"].(map[string]any)
-	token, _ := auth["client_token"].(string)
-	entity, _ := auth["entity_id"].(string)
-	seconds := databaseTokenInteger(auth["lease_duration"])
-	external, hasExternal := auth["external_namespace_policies"].(map[string]any)
-	if err != nil || response["wrap_info"] != nil || response["errors"] != nil || response["data"] != nil ||
-		(response["mount_type"] != nil && response["mount_type"] != "kubernetes") || !databaseDataEmptyArray(response["warnings"]) ||
-		len(token) > 16<<10 || !databaseDataProbeToken.MatchString(token) ||
-		(!strings.HasPrefix(token, "hvb.") && !strings.HasPrefix(token, "b.")) || !jwsv1.ValidID(entity) ||
-		auth["accessor"] != "" || auth["token_type"] != FoundationTokenType || auth["renewable"] != false || auth["orphan"] != true ||
-		auth["num_uses"] != json.Number("0") || (auth["external_namespace_policies"] != nil && (!hasExternal || len(external) != 0)) ||
-		seconds <= 0 || seconds > int64(maxTTL/time.Second) || auth["mfa_requirement"] != nil ||
-		!baoAuditSingleton(auth["policies"], identity.Name) || !baoAuditSingleton(auth["token_policies"], identity.Name) ||
-		!databaseDataEmptyArray(auth["identity_policies"]) || metadata["role"] != identity.Name ||
-		metadata["service_account_name"] != identity.ServiceAccount || metadata["service_account_namespace"] != identity.Namespace ||
-		metadata["service_account_uid"] != accountUID {
-		return "", 0, false
-	}
-	return token, time.Duration(seconds) * time.Second, true
 }

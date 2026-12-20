@@ -6,7 +6,6 @@ package kindidentity
 import (
 	"context"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,7 +18,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
@@ -304,30 +302,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) checkToken(token, audience string, no
 }
 
 func checkPlatformPodToken(token, audience, issuer, podName, podUID string, now time.Time) (databaseTokenClaims, error) {
-	var none databaseTokenClaims
-	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
-	controller := FoundationAuditor()
-	if err != nil || actor.Namespace != controller.Namespace || actor.ServiceAccount != controller.ServiceAccount ||
-		actor.PodName != podName || actor.PodUID != podUID || !jwsv1.ValidJTI(actor.UID) {
-		return none, errDatabaseKubernetesToken
-	}
-	_, encoded, _ := strings.Cut(token, ".")
-	encoded, _, _ = strings.Cut(encoded, ".")
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
-	defer clear(raw)
-	if err != nil {
-		return none, errDatabaseKubernetesToken
-	}
-	claims, err := nativecreate.DecodeObject(raw)
-	iat := databaseTokenInteger(claims["iat"])
-	nbf := databaseTokenInteger(claims["nbf"])
-	exp := databaseTokenInteger(claims["exp"])
-	latest := now.Add(databaseKubernetesClockSkew).Unix()
-	if err != nil || claims["iss"] != issuer || !databaseTokenAudience(claims["aud"], audience) || iat <= 0 || iat > latest ||
-		nbf < iat || nbf > latest || exp <= now.Unix() || exp <= nbf {
-		return none, errDatabaseKubernetesToken
-	}
-	return databaseTokenClaims{issuedAt: iat, expiresAt: exp, accountUID: actor.UID, hasCredentialID: actor.CredentialID != ""}, nil
+	return checkPodCredential(token, audience, issuer, podName, podUID, FoundationAuditor(), now)
 }
 
 func databaseTokenAudience(claim any, audience string) bool {

@@ -1,38 +1,3 @@
-{{- define "iori.platform.openbao.managedHTTPS.agent" -}}
-log_level = "warn"
-
-vault {
-  address = {{ .vault | quote }}
-  ca_cert = "/etc/iori/openbao/ca.crt"
-  retry {
-    num_retries = -1
-  }
-}
-
-auto_auth {
-  method "kubernetes" {
-    namespace = "iori-managed-https"
-    mount_path = "auth/k8s-managed-https"
-    config = {
-      role = {{ .role | quote }}
-      token_path = "/var/run/iori/agent-auth/token"
-    }
-  }
-}
-
-api_proxy {
-  use_auto_auth_token = "force"
-}
-
-listener "unix" {
-  address = {{ .socket | quote }}
-  socket_mode = "0600"
-  socket_user = {{ .uid | quote }}
-  socket_group = {{ .uid | quote }}
-  tls_disable = true
-  require_request_header = true
-}
-{{- end -}}
 {{- $runtime := .Values.runtime -}}
 {{- $name := "iori-managed-https-issuer-owner" -}}
 {{- $namespace := "prt-openbao" -}}
@@ -45,9 +10,6 @@ listener "unix" {
   {{- fail "managed-https-issuer requires namespace prt-openbao" -}}
 {{- end -}}
 {{- $adapter := include "iori.platform.openbao.adapterImage" . -}}
-{{- if not (and (kindIs "string" $runtime.agentImage) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $runtime.agentImage)) -}}
-  {{- fail "runtime.agentImage must pin an image by sha256 digest" -}}
-{{- end -}}
 {{- $idPattern := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
 {{- $installation := get $runtime "installationId" -}}
 {{- $cluster := get $runtime "clusterId" -}}
@@ -86,15 +48,7 @@ listener "unix" {
 {{- $tlsDir := "/etc/iori/managed-https-tls" -}}
 {{- $stateVolume := "/var/lib/iori-managed-https-issuer/state" -}}
 {{- $pvc := printf "%s-state" $name -}}
-{{- $agents := list
-  (dict "name" "openbao-reader" "role" "iori-managed-https-issuer-reader" "socketDir" "/var/run/iori/bao-reader")
-  (dict "name" "openbao-writer" "role" $name "socketDir" "/var/run/iori/bao-writer") -}}
 {{- $data := dict -}}
-{{- range $agent := $agents -}}
-  {{- $_ := set $agent "socket" (printf "%s/agent.sock" $agent.socketDir) -}}
-  {{- $_ := set $agent "file" (printf "%s.hcl" $agent.name) -}}
-  {{- $_ := set $data $agent.file (include "iori.platform.openbao.managedHTTPS.agent" (merge (dict "uid" (toString $uid) "vault" $vault) $agent)) -}}
-{{- end -}}
 {{- $profile := dict "installationId" $installation "clusterId" $cluster "controllerName" $controllerName
   "gatewayClass" (dict "name" $className)
   "certificateRequester" (dict "namespace" $saNamespace "name" $saName "uid" $saMeta.uid)
@@ -103,11 +57,11 @@ listener "unix" {
 {{- with $external -}}
   {{- $_ := set $profile "externalDomain" . -}}
 {{- end -}}
-{{- $config := dict "version" 3 "timeout" "45s" "profile" $profile "stateVolume" $stateVolume
+{{- $config := dict "version" 4 "timeout" "45s" "profile" $profile "stateVolume" $stateVolume
   "assignmentApi" (dict "certificateFile" (printf "%s/tls.crt" $tlsDir) "keyFile" (printf "%s/tls.key" $tlsDir)
     "caFile" (printf "%s/backend-servers-ca.crt" $pkiDir))
   "kubernetes" (dict "origin" $apiBackend.origin "caFile" (printf "%s/ca.crt" $kubeDir) "tokenFile" (printf "%s/token" $kubeDir))
-  "vaultReaderSocket" (index $agents 0).socket "vaultWriterSocket" (index $agents 1).socket
+  "vaultReaderTokenFile" (printf "%s/reader.jwt" $kubeDir) "vaultWriterTokenFile" (printf "%s/writer.jwt" $kubeDir)
   "vaultCaFile" (printf "%s/ca.crt" $vaultTrust) "signingRootFile" (printf "%s/root.crt" $pkiDir) -}}
 {{- $_ := set $data "config.json" ($config | mustToJson) -}}
 apiVersion: v1
@@ -161,24 +115,6 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        {{- range $agent := $agents }}
-        - name: {{ $agent.name }}
-          image: {{ $runtime.agentImage | quote }}
-          imagePullPolicy: IfNotPresent
-          command: [/usr/bin/bao]
-          args: [agent, {{ printf "-config=%s/%s" $configDir $agent.file | quote }}]
-          restartPolicy: Always
-          securityContext: {{ $security | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 25m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 128Mi}
-          volumeMounts:
-            - {name: {{ $agent.name }}-config, mountPath: {{ $configDir }}, readOnly: true}
-            - {name: openbao-trust, mountPath: {{ $vaultTrust }}, readOnly: true}
-            - {name: {{ $agent.name }}-auth, mountPath: /var/run/iori/agent-auth, readOnly: true}
-            - {name: {{ $agent.name }}-socket, mountPath: {{ $agent.socketDir }}}
-        {{- end }}
       containers:
         - name: issuer
           image: {{ $adapter | quote }}
@@ -201,9 +137,6 @@ spec:
             - {name: openbao-trust, mountPath: {{ $vaultTrust }}, readOnly: true}
             - {name: openbao-pki, mountPath: {{ $pkiDir }}, readOnly: true}
             - {name: state, mountPath: {{ $stateVolume }}}
-            {{- range $agent := $agents }}
-            - {name: {{ $agent.name }}-socket, mountPath: {{ $agent.socketDir }}, readOnly: true}
-            {{- end }}
       volumes:
         - name: issuer-config
           configMap:
@@ -219,6 +152,8 @@ spec:
             defaultMode: 0440
             sources:
               - serviceAccountToken: {expirationSeconds: 600, path: token}
+              - serviceAccountToken: {audience: "iori://kind/iori-managed-https-issuer-reader", expirationSeconds: 600, path: reader.jwt}
+              - serviceAccountToken: {audience: {{ printf "iori://kind/%s" $name | quote }}, expirationSeconds: 600, path: writer.jwt}
               - configMap:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
@@ -238,19 +173,6 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ $pvc }}
-        {{- range $agent := $agents }}
-        - name: {{ $agent.name }}-config
-          configMap:
-            name: {{ $name }}
-            items: [{key: {{ $agent.file }}, path: {{ $agent.file }}}]
-        - name: {{ $agent.name }}-auth
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken: {audience: {{ printf "iori://kind/%s" $agent.role | quote }}, expirationSeconds: 600, path: token}
-        - name: {{ $agent.name }}-socket
-          emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

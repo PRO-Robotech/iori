@@ -28,23 +28,23 @@ import (
 )
 
 // ManagedHTTPSIssuerOwnerConfig is installed only in the isolated route PKI
-// owner. The two Unix sockets belong to Agents with distinct projected
-// identities. VaultCA authenticates the TLS listener used by cert-manager.
+// owner. Kubernetes projects role-specific audiences for this ServiceAccount.
+// VaultCA authenticates the OpenBao listener for the controller and cert-manager.
 // SigningRoot is the public platform root of the namespaced issuing CA.
 // The caller keeps Journal open until the owner has stopped.
 type ManagedHTTPSIssuerOwnerConfig struct {
-	Kubernetes                           kubeobserve.RouteReferenceReaderConfig
-	ClusterID                            string
-	VaultOrigin                          string
-	Journal                              *ManagedHTTPSIssuerJournal
-	VaultReaderSocket, VaultWriterSocket string
-	VaultCA, SigningRoot                 []byte
+	Kubernetes                                 kubeobserve.RouteReferenceReaderConfig
+	ClusterID                                  string
+	VaultOrigin                                string
+	Journal                                    *ManagedHTTPSIssuerJournal
+	VaultReaderTokenFile, VaultWriterTokenFile string
+	VaultCA, SigningRoot                       []byte
 }
 
 type ManagedHTTPSIssuerOwner struct {
 	kubernetes             kubernetesAPI
 	credential             kubeobserve.CredentialProvider
-	reader, writer         *http.Client
+	reader, writer         *routeIssuerSession
 	clusterID, vaultOrigin string
 	journal                *ManagedHTTPSIssuerJournal
 	vaultCA                []byte
@@ -56,8 +56,8 @@ func NewManagedHTTPSIssuerOwner(cfg ManagedHTTPSIssuerOwnerConfig) (*ManagedHTTP
 	vaultOrigin, vaultErr := ioriclient.NormalizeOrigin(cfg.VaultOrigin)
 	if err != nil || kubeOrigin != cfg.Kubernetes.Origin || cfg.Kubernetes.RootCAs == nil || cfg.Kubernetes.RootCAs.Equal(x509.NewCertPool()) ||
 		!jwsv1.ValidID(cfg.ClusterID) || cfg.Kubernetes.Credentials == nil || cfg.Kubernetes.Timeout <= 0 || cfg.Kubernetes.Timeout > 30*time.Second ||
-		vaultErr != nil || vaultOrigin != cfg.VaultOrigin || !routeIssuerAbsolutePath(cfg.VaultReaderSocket) ||
-		!routeIssuerAbsolutePath(cfg.VaultWriterSocket) || cfg.VaultReaderSocket == cfg.VaultWriterSocket {
+		vaultErr != nil || vaultOrigin != cfg.VaultOrigin || !routeIssuerAbsolutePath(cfg.VaultReaderTokenFile) ||
+		!routeIssuerAbsolutePath(cfg.VaultWriterTokenFile) || cfg.VaultReaderTokenFile == cfg.VaultWriterTokenFile {
 		return nil, errors.New("invalid managed HTTPS issuer owner configuration")
 	}
 	endpoint, err := url.Parse(kubeOrigin)
@@ -69,17 +69,25 @@ func NewManagedHTTPSIssuerOwner(cfg ManagedHTTPSIssuerOwnerConfig) (*ManagedHTTP
 	if err != nil {
 		return nil, err
 	}
-	if _, err := openBaoCARoots(cfg.VaultCA, now); err != nil {
+	vaultRoots, err := openBaoCARoots(cfg.VaultCA, now)
+	if err != nil {
 		return nil, err
 	}
 	if cfg.Journal == nil || trustedfile.CheckPrivateDirectory(cfg.Journal.directory) != nil {
 		return nil, errRouteIssuerState
 	}
+	vaultEndpoint, err := url.Parse(vaultOrigin)
+	if err != nil || vaultEndpoint.Scheme != "https" || vaultOrigin == kubeOrigin {
+		return nil, errors.New("invalid managed HTTPS OpenBao listener")
+	}
+	bao := baoClient{origin: vaultOrigin, http: newAPIClient(vaultRoots, vaultEndpoint.Hostname())}
+	bao.http.Timeout = cfg.Kubernetes.Timeout
 	client := newAPIClient(cfg.Kubernetes.RootCAs.Clone(), endpoint.Hostname())
 	client.Timeout = cfg.Kubernetes.Timeout
 	return &ManagedHTTPSIssuerOwner{
 		kubernetes: kubernetesAPI{client: client, origin: *endpoint}, credential: cfg.Kubernetes.Credentials,
-		reader: newAuditAgentClient(cfg.VaultReaderSocket), writer: newAuditAgentClient(cfg.VaultWriterSocket),
+		reader:    newRouteIssuerSession(bao, cfg.Kubernetes.Credentials, ManagedHTTPSIssuerReaderRole, cfg.VaultReaderTokenFile),
+		writer:    newRouteIssuerSession(bao, cfg.Kubernetes.Credentials, ManagedHTTPSIssuerOwnerRole, cfg.VaultWriterTokenFile),
 		clusterID: cfg.ClusterID, vaultOrigin: vaultOrigin, journal: cfg.Journal, vaultCA: bytes.Clone(cfg.VaultCA), signingRoot: root,
 	}, nil
 }
@@ -91,8 +99,9 @@ func routeIssuerAbsolutePath(path string) bool {
 func (o *ManagedHTTPSIssuerOwner) Close() {
 	if o != nil {
 		o.kubernetes.client.CloseIdleConnections()
-		o.reader.CloseIdleConnections()
-		o.writer.CloseIdleConnections()
+		o.reader.forget("")
+		o.writer.forget("")
+		o.reader.bao.http.CloseIdleConnections()
 	}
 }
 
@@ -232,7 +241,7 @@ func (o *ManagedHTTPSIssuerOwner) routeIssuerKubernetes(ctx context.Context) (ku
 
 var errManagedHTTPSBaoMissing = errors.New("OpenBao managed HTTPS record is missing")
 
-func routeIssuerBaoRequest(ctx context.Context, client *http.Client, method, path string, input any) (map[string]any, error) {
+func routeIssuerBaoRequest(ctx context.Context, session *routeIssuerSession, method, path string, input any) (map[string]any, error) {
 	var body []byte
 	if input != nil {
 		var err error
@@ -241,20 +250,29 @@ func routeIssuerBaoRequest(ctx context.Context, client *http.Client, method, pat
 			return nil, errors.New("encode OpenBao managed HTTPS role")
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://localhost/v1/"+path, bytes.NewReader(body))
+	token, until, err := session.authorize(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, session.bao.origin+"/v1/"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("invalid OpenBao managed HTTPS request")
 	}
 	req.Header.Set("Cache-Control", "no-store")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Vault-Request", "true")
+	req.Header.Set("X-Vault-Token", token)
 	req.Header.Set("X-Vault-Namespace", kubeobserve.ManagedHTTPSVaultNamespace)
-	response, err := client.Do(req)
+	response, err := session.bao.http.Do(req)
 	if err != nil {
-		return nil, errors.Join(errors.New("OpenBao managed HTTPS Agent unavailable"), ctx.Err())
+		return nil, errors.Join(errors.New("OpenBao managed HTTPS API unavailable"), ctx.Err())
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		session.forget(token)
+	}
 	if response.StatusCode == http.StatusNotFound && method == http.MethodGet {
 		return nil, errManagedHTTPSBaoMissing
 	}

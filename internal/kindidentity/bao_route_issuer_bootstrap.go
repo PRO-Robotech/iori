@@ -128,7 +128,7 @@ func (b baoClient) prepareKindManagedHTTPSAuth(ctx context.Context, token, kuber
 		role := managedHTTPSIssuerIdentity(name)
 		payload, err := json.Marshal(foundationAuthRoleWrite(role).data)
 		if err != nil {
-			return errors.New("encode namespaced managed HTTPS Agent role")
+			return errors.New("encode namespaced managed HTTPS controller role")
 		}
 		if err := b.call(ctx, http.MethodPost, base+managedHTTPSAuthRolePrefix+name, token, payload, nil); err != nil {
 			return err

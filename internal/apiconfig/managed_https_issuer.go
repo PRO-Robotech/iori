@@ -27,13 +27,13 @@ type managedIssuerConfiguration struct {
 		CAFile    string `json:"caFile"`
 		TokenFile string `json:"tokenFile"`
 	} `json:"kubernetes"`
-	StateDirectory    string               `json:"stateDirectory,omitempty"`
-	StateVolume       string               `json:"stateVolume,omitempty"`
-	VaultReaderSocket string               `json:"vaultReaderSocket"`
-	VaultWriterSocket string               `json:"vaultWriterSocket"`
-	VaultCAFile       string               `json:"vaultCaFile"`
-	SigningRootFile   string               `json:"signingRootFile"`
-	Profile           managedIssuerProfile `json:"profile"`
+	StateDirectory       string               `json:"stateDirectory,omitempty"`
+	StateVolume          string               `json:"stateVolume,omitempty"`
+	VaultReaderTokenFile string               `json:"vaultReaderTokenFile"`
+	VaultWriterTokenFile string               `json:"vaultWriterTokenFile"`
+	VaultCAFile          string               `json:"vaultCaFile"`
+	SigningRootFile      string               `json:"signingRootFile"`
+	Profile              managedIssuerProfile `json:"profile"`
 }
 
 type managedIssuerProfile struct {
@@ -77,7 +77,7 @@ func parseManagedHTTPSIssuer(raw []byte) (managedIssuerConfiguration, kubeobserv
 	timeout := cfg.Timeout.Value()
 	statePathValid := (cfg.StateVolume == "" && validMaterialPath(cfg.StateDirectory)) ||
 		(cfg.StateDirectory == "" && validMaterialPath(cfg.StateVolume))
-	if err != nil || cfg.Version != 3 || timeout <= 0 || timeout > issuercontrol.MaxAssignmentAttempt ||
+	if err != nil || cfg.Version != 4 || timeout <= 0 || timeout > issuercontrol.MaxAssignmentAttempt ||
 		!statePathValid ||
 		profile.CertificateRequester.Namespace != "prt-cert-manager" || profile.CertificateRequester.Name != "cert-manager" ||
 		profile.VaultOrigin != "https://openbao.prt-openbao.svc.cluster.local:8200" ||
@@ -85,6 +85,9 @@ func parseManagedHTTPSIssuer(raw []byte) (managedIssuerConfiguration, kubeobserv
 		profile.EnvoyNamespace != "prt-envoy" || profile.ClusterDomain != "cluster.local" ||
 		!validMaterialPath(cfg.AssignmentAPI.CAFile) || !validMaterialPath(cfg.AssignmentAPI.CertificateFile) ||
 		!validMaterialPath(cfg.AssignmentAPI.KeyFile) || !validMaterialPath(cfg.Kubernetes.TokenFile) ||
+		!validMaterialPath(cfg.VaultReaderTokenFile) || !validMaterialPath(cfg.VaultWriterTokenFile) ||
+		cfg.VaultReaderTokenFile == cfg.VaultWriterTokenFile || cfg.VaultReaderTokenFile == cfg.Kubernetes.TokenFile ||
+		cfg.VaultWriterTokenFile == cfg.Kubernetes.TokenFile ||
 		cfg.Kubernetes.Origin == profile.VaultOrigin || cfg.Kubernetes.Origin == issuercontrol.AssignmentAPIOrigin {
 		return managedIssuerConfiguration{}, kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS issuer installation")
 	}
@@ -92,8 +95,8 @@ func parseManagedHTTPSIssuer(raw []byte) (managedIssuerConfiguration, kubeobserv
 }
 
 // RunManagedHTTPSIssuer uses only the central Iori assignment API for its
-// desired state and authorization. Its Kubernetes and Agent credentials
-// remain local to this process.
+// desired state and authorization. It authenticates to OpenBao directly with
+// the projected Kubernetes credentials of the controller ServiceAccount.
 func RunManagedHTTPSIssuer(ctx context.Context, path string) error {
 	cfg, profile, err := loadManagedHTTPSIssuer(path)
 	if err != nil {
@@ -154,7 +157,7 @@ func runManagedHTTPSIssuer(ctx context.Context, cfg managedIssuerConfiguration, 
 	defer journal.Close()
 	owner, err := kindidentity.NewManagedHTTPSIssuerOwner(kindidentity.ManagedHTTPSIssuerOwnerConfig{
 		Kubernetes: reader, ClusterID: profile.ClusterID, VaultOrigin: profile.VaultOrigin, Journal: journal,
-		VaultReaderSocket: cfg.VaultReaderSocket, VaultWriterSocket: cfg.VaultWriterSocket, VaultCA: vaultCA, SigningRoot: root,
+		VaultReaderTokenFile: cfg.VaultReaderTokenFile, VaultWriterTokenFile: cfg.VaultWriterTokenFile, VaultCA: vaultCA, SigningRoot: root,
 	})
 	if err != nil {
 		return err
