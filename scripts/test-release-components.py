@@ -293,6 +293,11 @@ def v74_inputs():
     return previous
 
 
+def v74_source_bytes(path):
+    inputs = v74_inputs()
+    return inputs[path] if path in inputs else (SCRIPTS.parent / path).read_bytes()
+
+
 class HelmAssetInventoryTest(unittest.TestCase):
     def test_v59_helm_install_pin_allows_normalizing_the_release_revision_and_image_table(self):
         instructions = (SCRIPTS / "testdata/kind-v59-inputs.md").read_text(encoding="utf-8")
@@ -2295,7 +2300,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
                     original = V72_OPENBAO_FIXTURES[name].read_bytes()
                     self.assertEqual(hashlib.sha256(original).hexdigest(), HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][72][name])
                 else:
-                    original = (SCRIPTS.parent / source_name).read_bytes()
+                    original = v74_source_bytes(source_name)
                     if name == "deploy/kind-mvp/prerequisites/artifacts.tsv":
                         original = self.historical_provider_inventory(original)
                 artifact = self.bundle / name
@@ -3584,13 +3589,12 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         for name in names:
             with self.subTest(asset=name):
                 artifact = self.bundle / name
-                source = SCRIPTS.parent / name
                 if self.metadata["version"] <= 59 and name == "deploy/kind-mvp/prerequisites/kind-openbao.yaml":
-                    source = SCRIPTS / "testdata/kind-v59-openbao.yaml"
-                    self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
+                    original = (SCRIPTS / "testdata/kind-v59-openbao.yaml").read_bytes()
+                    self.assertEqual(hashlib.sha256(original).hexdigest(),
                                      HELM_INVENTORY["V59_BUILD_REGISTRY_SHA256"][name])
-                previous = v74_inputs()
-                original = previous[name] if name in previous else source.read_bytes()
+                else:
+                    original = v74_source_bytes(name)
                 if self.metadata["version"] <= 72 and name in V72_KANAME_ASSET_SHA256:
                     original = restore_v72_kaname_image(original)
                     self.assertEqual(hashlib.sha256(original).hexdigest(), V72_KANAME_ASSET_SHA256[name])
