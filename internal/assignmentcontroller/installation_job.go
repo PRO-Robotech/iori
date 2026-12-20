@@ -26,11 +26,21 @@ type InstallationJobOwner struct {
 	Transport                    OwnerTransport
 	StatusReporter               StatusReporter
 	Prepare                      func(context.Context, ownercontrol.Scope, *ioriv1.ControllerTarget) error
+	Open                         func(context.Context, ownercontrol.Scope, *ioriv1.ControllerTarget) (InstallationJobSession, error)
+}
+
+// InstallationJobSession owns the exact dynamic Job scope until reconciliation
+// finishes or the deployment controller receives a superseding assignment.
+type InstallationJobSession struct {
+	Transport OwnerTransport
+	Binding   string
+	Prepare   func(context.Context, *ioriv1.ControllerTarget) error
+	Release   func()
 }
 
 func (j InstallationJobOwner) valid() bool {
 	return jwsv1.ValidID(j.TargetID) && jwsv1.ValidID(j.ClusterID) && digestPattern.MatchString(j.Binding) &&
-		j.Transport != nil && j.StatusReporter != nil
+		j.StatusReporter != nil && ((j.Transport != nil && j.Open == nil) || (j.Transport == nil && j.Open != nil && j.Prepare == nil))
 }
 
 func (c *Controller) readInstallationJobCandidate(enrollment Enrollment, listed *ioriv1.ControllerTargetSummary,
@@ -44,6 +54,9 @@ func (c *Controller) readInstallationJobCandidate(enrollment Enrollment, listed 
 	owner.OrdinaryWorkloadComponentID = ""
 	owner.PrepareOrdinaryWorkloadPlan = nil
 	owner.Transport = job.Transport
+	if job.Open != nil {
+		owner.Transport = unboundInstallationWorkload{}
+	}
 	owner.JobComponentID = initialJobComponent(target)
 	if job.Prepare != nil {
 		scope := owner.Scope
@@ -66,6 +79,39 @@ func (c *Controller) readInstallationJobCandidate(enrollment Enrollment, listed 
 	}
 	enrollment.installationPair = live.pair
 	return enrollment, live, true, nil
+}
+
+func (c *Controller) bindInstallationJob(ctx context.Context, enrollment Enrollment, live snapshot) (Enrollment, error) {
+	if err := c.recheck(ctx, enrollment, live); err != nil {
+		return Enrollment{}, err
+	}
+	job := c.account.workloadFactory.Job
+	if job.Open == nil {
+		return enrollment, nil
+	}
+	owner := &enrollment.Owners[0]
+	session, err := job.Open(ctx, owner.Scope, proto.CloneOf(live.target))
+	kept := false
+	defer func() {
+		if !kept && session.Release != nil {
+			session.Release()
+		}
+	}()
+	if err != nil {
+		return Enrollment{}, err
+	}
+	if session.Transport == nil || session.Prepare == nil || session.Release == nil || !digestPattern.MatchString(session.Binding) {
+		return Enrollment{}, errInstallationJobEnrollment
+	}
+	if err := c.recheck(ctx, enrollment, live); err != nil {
+		return Enrollment{}, err
+	}
+	material := "iori/installation-job-runtime/v1\x00" + enrollment.Binding + "\x00" + session.Binding
+	enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material)))
+	owner.Transport, owner.PrepareJobPlan = session.Transport, session.Prepare
+	enrollment.releaseInstallationOwner = session.Release
+	kept = true
+	return enrollment, nil
 }
 
 func (c *Controller) acceptsInstallationJobTarget(enrollment Enrollment, target *ioriv1.ControllerTarget) bool {

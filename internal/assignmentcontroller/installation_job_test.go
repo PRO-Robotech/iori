@@ -107,3 +107,71 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 		t.Fatalf("expired federation dispatched another Job: %v", err)
 	}
 }
+
+func TestInstallationJobBindsAnOwnerOnlyWhileItsExactTargetIsCurrent(t *testing.T) {
+	f := newFixture(t)
+	job := attachOpenJobs(t, f)
+	job.owner.targetCount = 1
+	workload := f.enrollment.Owners[2]
+	workload.OrdinaryWorkloadComponentID = "app"
+	home := fenceproof.Address{AccountID: "installation-account"}
+	workload.Address = home
+	template := Enrollment{Address: home, Owners: []Owner{workload}, Binding: f.enrollment.Binding}
+	f.enrollment.Owners = f.enrollment.Owners[:1]
+	f.setTarget(pendingMode, 1, 2)
+	run := &ioriv1.ComponentSpec{ComponentId: "migrate", Kind: "job", RunKey: proto.String("Run.v1"),
+		Image: "registry.example/job@" + testWorkloadDigest("a")}
+	normalized, err := spec.NormalizeV1(&ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{run}}, spec.Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.live.Current = &ioriv1.SpecSnapshot{Revision: 2, NormalizationVersion: spec.Version3, Spec: normalized.Spec, SpecDigest: normalized.Digest,
+		ComponentFingerprints: []*ioriv1.ComponentFingerprint{{ComponentId: run.ComponentId, Fingerprint: normalized.ComponentFingerprints[run.ComponentId]}}}
+	reader := &installationDiscoveryFixture{controller: workload.ControllerID, account: home.AccountID}
+	reader.get = f.GetTarget
+	var opens, releases int
+	var withdrawDuringOpen bool
+	controller, err := NewForInstallation(reader, f, f.journal, f.verifier, template, InstallationWorkloadFactory{
+		ProvisionIdentity: func(context.Context, kubeobserve.WorkloadIdentityQuery, func(context.Context) error) (kubeobserve.ProfileIdentityQuery, error) {
+			t.Fatal("Job invoked Deployment identity provisioning")
+			return kubeobserve.ProfileIdentityQuery{}, nil
+		},
+		Build: func(context.Context, ownercontrol.Scope, string, kubeobserve.ProfileIdentityQuery) (InstallationWorkloadEnrollment, error) {
+			t.Fatal("Job used the Deployment owner")
+			return InstallationWorkloadEnrollment{}, nil
+		},
+		Job: &InstallationJobOwner{TargetID: job.owner.target.TargetID, ClusterID: "job-cluster", Binding: testWorkloadDigest("b"),
+			StatusReporter: statusReportFunc(func(context.Context, *ioriv1.ReportStatusRequest, string) (*operation.Operation, error) {
+				return nil, nil
+			}),
+			Open: func(_ context.Context, scope ownercontrol.Scope, target *ioriv1.ControllerTarget) (InstallationJobSession, error) {
+				opens++
+				if scope != job.owner.scope || !proto.Equal(target, f.live) || target == f.live {
+					t.Fatal("dynamic Job owner received an unconfirmed or mutable target")
+				}
+				if withdrawDuringOpen {
+					f.live.Target.Mode = "idle"
+				}
+				return InstallationJobSession{Transport: job, Binding: testWorkloadDigest("c"),
+					Prepare: func(context.Context, *ioriv1.ControllerTarget) error { return nil }, Release: func() { releases++ }}, nil
+			}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := proto.CloneOf(f.live.Target)
+	wrong := proto.CloneOf(summary)
+	wrong.Revision = proto.Int64(summary.GetRevision() + 1)
+	if _, ready, err := controller.discoverInstallationTarget(t.Context(), f.enrollment.Address, wrong); err == nil || ready || opens != 0 {
+		t.Fatal("stale listing opened a dynamic Job owner")
+	}
+	enrolled, ready, err := controller.discoverInstallationTarget(t.Context(), f.enrollment.Address, summary)
+	if err != nil || !ready || opens != 1 || releases != 0 || enrolled.Owners[0].Transport != job || enrolled.Owners[0].PrepareJobPlan == nil {
+		t.Fatalf("current Job could not bind the exact session: %v", err)
+	}
+	enrolled.releaseInstallationOwner()
+	withdrawDuringOpen = true
+	if _, ready, err := controller.discoverInstallationTarget(t.Context(), f.enrollment.Address, summary); err == nil || ready || opens != 2 || releases != 2 {
+		t.Fatalf("withdrawn Job retained a dynamic owner: %v", err)
+	}
+}

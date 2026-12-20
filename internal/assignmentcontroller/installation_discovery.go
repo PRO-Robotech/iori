@@ -145,10 +145,8 @@ func (c *Controller) discoverInstallationTarget(ctx context.Context, address fen
 		return Enrollment{}, false, err
 	}
 	if enrollment.installationJobCluster != "" {
-		if err := c.recheck(ctx, enrollment, live); err != nil {
-			return Enrollment{}, false, err
-		}
-		return enrollment, true, nil
+		bound, err := c.bindInstallationJob(ctx, enrollment, live)
+		return bound, err == nil, err
 	}
 	owner := enrollment.Owners[0]
 	if c.account.workloadFactory != nil {
