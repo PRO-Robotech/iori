@@ -391,6 +391,11 @@ data:
     GRANT SELECT ON iori_job_ledger.pod_attempts, iori_job_plan.approved_plans TO iori_job_issuance_owner;
     GRANT SELECT, UPDATE (installation_id) ON iori_job_ledger.gates, iori_job_ledger.runs,
         iori_job_ledger.pod_admission_lifetimes, iori_job_ledger.pod_admission_activations TO iori_job_issuance_owner;
+    {{- else if eq $name "job-pod-reader" }}
+    GRANT USAGE ON SCHEMA iori_job_ledger, iori_job_plan TO iori_job_pod_reader_owner;
+    GRANT SELECT ON iori_job_ledger.gates, iori_job_ledger.runs, iori_job_ledger.pod_attempts,
+        iori_job_ledger.pod_admission_lifetimes, iori_job_ledger.pod_admission_activations,
+        iori_job_plan.approved_plans TO iori_job_pod_reader_owner;
     {{- end }}
     SET LOCAL ROLE {{ $role }}_owner;
     {{- $body | trim | nindent 4 }}

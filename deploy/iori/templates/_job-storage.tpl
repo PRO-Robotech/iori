@@ -13,7 +13,7 @@
 {{- define "iori.kindJobStorage" -}}
 {{- $stores := dict -}}
 {{- if include "iori.nativeJobsEnabled" . -}}
-  {{- range $name := list "job-ledger" "job-plan" "job-issuance" "job-migration" -}}
+  {{- range $name := list "job-ledger" "job-plan" "job-issuance" "job-migration" "job-pod-reader" -}}
     {{- $path := printf "files/kind/sql/%s.sql" $name -}}
     {{- $_ := set $stores $name (required (printf "missing CNPG Job contract %s" $path) ($.Files.Get $path)) -}}
   {{- end -}}

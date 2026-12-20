@@ -1555,6 +1555,7 @@ class NamespaceChartTests(unittest.TestCase):
             "issuance": ["20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
                          "20261220090000_kind_job_native_issuance_readback.sql"],
             "migration": ["20261220070000_job_migration_leases.sql"],
+            "pod-reader": ["20261220120000_kind_job_admitted_pod_readback.sql"],
         }
         with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
             members = [m for m in archive.getmembers() if m.name.startswith(prefix)]
@@ -1586,10 +1587,11 @@ class NamespaceChartTests(unittest.TestCase):
         managed = {role["name"]: role for role in cluster["managed"]["roles"] if role["name"].startswith("iori_job_")}
         self.assertEqual(set(managed), {"iori_job_ledger", "iori_job_plan", "iori_job_issuance", "iori_job_activation",
                                         "iori_job_migration", "iori_job_migration_reader", "iori_job_issuance_reader",
-                                        "iori_job_outcome_reader"})
+                                        "iori_job_outcome_reader", "iori_job_pod_reader"})
         ordered = [ref["name"] for ref in refs]
         for required in ("iori-job-ledger-init", "iori-job-plan-init"):
             self.assertLess(ordered.index(required), ordered.index("iori-job-issuance-init"))
+            self.assertLess(ordered.index(required), ordered.index("iori-job-pod-reader-init"))
         self.assertEqual(managed["iori_job_migration_reader"], {
             "name": "iori_job_migration_reader", "login": True, "inherit": True, "disablePassword": True,
             "inRoles": ["iori_job_migration_read"],
@@ -1623,7 +1625,7 @@ class NamespaceChartTests(unittest.TestCase):
                          [("material", "job-outcome.dsn")])
         for store, component in (("ledger", "iori-controller"), ("plan", "iori-proxy"),
                                  ("issuance", "iori-proxy"), ("issuance-reader", "iori-proxy"),
-                                 ("activation", "iori-proxy"), ("migration", "iori-proxy")):
+                                 ("activation", "iori-proxy"), ("migration", "iori-proxy"), ("pod-reader", "iori-proxy")):
             with self.subTest(job_store=store):
                 login = "iori_job_" + store.replace("-", "_")
                 group = {"issuance": "iori_job_issuance_native_runtime",
@@ -1674,6 +1676,22 @@ class NamespaceChartTests(unittest.TestCase):
                 """), "t\nt")
         if query is not None:
             self.assert_job_pod_activation(query)
+            self.assertEqual(query("""
+                SELECT count(*) = 1 AND bool_and(p.proname = 'read_admitted_pod' AND p.prosecdef
+                    AND p.provolatile = 's' AND pg_get_userbyid(p.proowner) = 'iori_job_pod_reader_owner'
+                    AND has_function_privilege('iori_job_pod_reader', p.oid, 'EXECUTE')
+                    AND NOT has_function_privilege('iori_job_plan', p.oid, 'EXECUTE')
+                    AND NOT has_function_privilege('iori_job_issuance_reader', p.oid, 'EXECUTE'))
+                FROM pg_proc p WHERE p.pronamespace = 'iori_job_pod_native'::regnamespace;
+            """), "t")
+            self.assertEqual(query("""
+                SELECT count(*) = 6 AND NOT bool_or(has_table_privilege('iori_job_pod_reader', name, 'SELECT,INSERT,UPDATE,DELETE'))
+                    AND bool_and(has_table_privilege('iori_job_pod_reader_owner', name, 'SELECT'))
+                    AND NOT bool_or(has_table_privilege('iori_job_pod_reader_owner', name, 'INSERT,UPDATE,DELETE'))
+                FROM (VALUES ('iori_job_ledger.runs'), ('iori_job_ledger.gates'), ('iori_job_ledger.pod_attempts'),
+                    ('iori_job_ledger.pod_admission_lifetimes'), ('iori_job_ledger.pod_admission_activations'),
+                    ('iori_job_plan.approved_plans')) AS roles(name);
+            """), "t")
             self.assertEqual(query("""
                 SELECT count(*)=4 AND bool_and(
                     has_function_privilege(r.oid, p.oid, 'EXECUTE') =
