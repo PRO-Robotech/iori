@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/corelib/acrlevel"
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ioricred"
 )
@@ -26,6 +27,7 @@ type authSessionStatus struct {
 	SubjectID string     `json:"subjectId,omitempty"`
 	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
 	ACR       string     `json:"acr,omitempty"`
+	AccountID string     `json:"accountId,omitempty"`
 
 	account string
 }
@@ -221,8 +223,13 @@ func authStatusBrowserSession(ctx context.Context, configured profile, path stri
 
 func summarizeAuthCredential(source string, verified ioricred.Verified) authSessionStatus {
 	expiry := verified.ExpiresAt.UTC()
+	// Keep legacy claims for session comparison. Only display a canonical Kaname ID.
+	var accountID string
+	if ids.IsValid(verified.ActiveAccount, "acc") {
+		accountID = verified.ActiveAccount
+	}
 	return authSessionStatus{Source: source, State: authStatusVerified,
-		SubjectID: verified.Credential.SubjectID, ExpiresAt: &expiry, ACR: verified.ACR, account: verified.ActiveAccount}
+		SubjectID: verified.Credential.SubjectID, ExpiresAt: &expiry, ACR: verified.ACR, AccountID: accountID, account: verified.ActiveAccount}
 }
 
 func (status authSessionStatus) bindTo(primary authSessionStatus) authSessionStatus {
@@ -239,7 +246,7 @@ func (status authSessionStatus) bindTo(primary authSessionStatus) authSessionSta
 		if status.account == "" || primary.account == "" {
 			return authSessionStatus{Source: status.Source, State: "account-unverified"}
 		}
-		return authSessionStatus{Source: status.Source, State: "account-mismatch"}
+		return authSessionStatus{Source: status.Source, State: "account-mismatch", AccountID: status.AccountID}
 	}
 	return status
 }
@@ -248,7 +255,7 @@ func (result authStatusResult) write(stdout io.Writer, format string) error {
 	if format == "json" {
 		return json.NewEncoder(stdout).Encode(result)
 	}
-	table := resourceTable{header: []string{"PROFILE", "SESSION", "SOURCE", "LOCAL STATUS", "SUBJECT", "EXPIRES AT (UTC)", "ACR"}}
+	table := resourceTable{header: []string{"PROFILE", "SESSION", "SOURCE", "LOCAL STATUS", "SUBJECT", "ACCOUNT", "EXPIRES AT (UTC)", "ACR"}}
 	for _, item := range []struct {
 		name   string
 		status authSessionStatus
@@ -257,7 +264,7 @@ func (result authStatusResult) write(stdout io.Writer, format string) error {
 		if item.status.ExpiresAt != nil {
 			expiry = item.status.ExpiresAt.Format(time.RFC3339)
 		}
-		table.add(result.Profile, item.name, item.status.Source, item.status.State, item.status.SubjectID, expiry, item.status.ACR)
+		table.add(result.Profile, item.name, item.status.Source, item.status.State, item.status.SubjectID, item.status.AccountID, expiry, item.status.ACR)
 	}
 	return table.write(stdout, format)
 }

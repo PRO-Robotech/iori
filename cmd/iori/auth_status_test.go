@@ -343,3 +343,39 @@ func (f authStatusFixture) token(t *testing.T, p profile, subject, account, acr 
 	input := parts[0] + "." + base64.RawURLEncoding.EncodeToString(claims)
 	return input + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(f.private, []byte(input)))
 }
+
+func TestAuthStatusShowsVerifiedAccountsForTheSameSubject(t *testing.T) {
+	fixture := configureAuthStatus(t)
+	primary, err := credentialPath(authStatusFixtureProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration, err := fixture.profile.registrationLoginProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := registrationCredentialPath(authStatusFixtureProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const first, second = "acc00000000000000001", "acc00000000000000002"
+	fixture.save(t, primary, fixture.profile, "same-user", first, "2", fixture.profile.Audience, fixture.expires)
+	fixture.save(t, path, registration, "same-user", second, "2", registration.Audience, fixture.expires)
+	raw, _, exit := executeAuthStatus(t, "json")
+	result := decodeAuthStatus(t, raw)
+	if exit != 0 || result.Iori.AccountID != first || result.Registration.State != "account-mismatch" ||
+		result.Registration.AccountID != second || result.Registration.SubjectID != "" || !strings.Contains(raw, `"accountId"`) {
+		t.Fatal("status should identify the two verified accounts without reporting a matching session")
+	}
+	table, _, exit := executeAuthStatus(t, "table")
+	if exit != 0 || !strings.Contains(table, "ACCOUNT") || !strings.Contains(table, first) || !strings.Contains(table, second) {
+		t.Fatal("the account mismatch cannot be diagnosed in the table")
+	}
+	fixture.save(t, path, registration, "other-user", second, "2", registration.Audience, fixture.expires)
+	for _, format := range []string{"json", "table"} {
+		out, diag, exit := executeAuthStatus(t, format)
+		if exit != 0 || !strings.Contains(out, "subject-mismatch") || strings.Contains(out+diag, second) {
+			t.Fatal("status disclosed another user's account")
+		}
+	}
+}

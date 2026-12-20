@@ -135,6 +135,12 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) >= 2 && (args[len(args)-1] == "--help" || args[len(args)-1] == "-h") {
+		if topic := consoleTopic(args[:len(args)-1]); topic != "" {
+			showConsoleTopic(topic, stdout)
+			return 0
+		}
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "version", "--version":

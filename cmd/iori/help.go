@@ -29,10 +29,47 @@ func showParsedHelp(args []string, cmd command, mode helpMode, stdout, stderr io
 	return showHelp(args, mode, stdout, stderr)
 }
 
+// Local help can describe console commands without opening a session or
+// accepting any of their credentials or resource identifiers.
+func consoleTopic(args []string) string {
+	if len(args) > 0 && args[0] == "admin" {
+		args = args[1:]
+	}
+	if len(args) < 1 || len(args) > 2 {
+		return ""
+	}
+	switch args[0] {
+	case "project":
+		if len(args) == 2 && args[1] == "grant" {
+			return adminProjectUsage
+		}
+	case "workload":
+		if len(args) == 1 || args[1] == "grant" || args[1] == "revoke" {
+			return adminWorkloadUsage
+		}
+	case "web":
+		if len(args) == 1 || args[1] == "check" {
+			return adminWebUsage
+		}
+	}
+	return ""
+}
+
+func showConsoleTopic(usage string, stdout io.Writer) {
+	fmt.Fprintln(stdout, "Open the installed console with iori admin attach --port PORT console. Run the command at its prompt.")
+	fmt.Fprintln(stdout, usage)
+}
+
 // Resolve help from the same usage lines that document the runnable
 // commands. Only known command names may be printed, never flag values.
 func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	inside := mode != localHelp
+	if !inside {
+		if topic := consoleTopic(args); topic != "" {
+			showConsoleTopic(topic, stdout)
+			return 0
+		}
+	}
 	if len(args) > 0 && args[0] == "get" {
 		topic := ""
 		if len(args) > 1 && !strings.HasPrefix(args[1], "-") {

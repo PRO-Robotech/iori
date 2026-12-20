@@ -33,7 +33,8 @@ type adminWebResult struct {
 }
 
 func runAdminWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) ||
+		(len(args) == 2 && args[0] == "check" && (args[1] == "--help" || args[1] == "-h")) {
 		fmt.Fprintln(stdout, adminWebUsage)
 		return 0
 	}

@@ -37,6 +37,7 @@ const (
     --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --credentials-stdin
   iori admin database-qualification install --config PATH --evidence PATH
 
+Console commands: iori project grant --help, iori workload --help, iori web check --help.
 Reasons: initiator_unavailable, outcome_unverifiable, incident_stop.`
 
 	closePath       = "/v1/vault-intents:close"
@@ -164,7 +165,7 @@ func parseVaultIntentCloseOptions(args []string) (vaultIntentCloseOptions, error
 		return opts, flag.ErrHelp
 	}
 	if len(args) < 2 || args[0] != "vault-intent" || args[1] != "close" {
-		return opts, errors.New("expected iori admin vault-intent close")
+		return opts, errors.New("unknown admin command. Use iori admin --help")
 	}
 	flags := newCommandFlags("admin vault-intent close")
 	flags.StringVar(&opts.input.EnvironmentID, "env", "", "exact Environment ID")
