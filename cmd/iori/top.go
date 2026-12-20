@@ -23,7 +23,8 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 	singleStringFlag(flags, "step", &step)
 	singleStringFlag(flags, "start", &start)
 	singleStringFlag(flags, "end", &end)
-	bad := errors.New("use iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]")
+	flags.BoolVar(&cmd.resources, "resources", false, "show current verified CPU and memory usage")
+	bad := errors.New("specify an environment ID. Use iori top --help")
 	names, err := flags.parseArgs(args, true)
 	if err != nil {
 		return *cmd, err
@@ -34,6 +35,12 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 	cmd.envID = positionalEnvironmentID(names)
 	if !jwsv1.ValidEnvironmentID(cmd.envID) || !profileName.MatchString(cmd.profile) {
 		return *cmd, bad
+	}
+	if cmd.resources {
+		if since != "" || step != "" || start != "" || end != "" {
+			return *cmd, flags.argumentError("--resources reads a current snapshot. Use time window flags for HTTP metrics")
+		}
+		return *cmd, nil
 	}
 	now := time.Now()
 	q := contract.Query{Metric: contract.RequestRate, End: now.Unix(), Step: 60}
@@ -75,6 +82,21 @@ type environmentMetrics struct {
 }
 
 func runTop(ctx context.Context, c *ioriclient.Client, cmd command, stdout, stderr io.Writer) int {
+	if cmd.resources {
+		snapshot, meta, err := c.ReadWorkloadUsage(ctx, cmd.envID)
+		if err != nil {
+			writeRequestError(stderr, meta, err)
+			if ioriclient.ExitCode(err) == 5 {
+				fmt.Fprintln(stderr, "Check iori describe env/ENV_ID and confirm that the installation supports workload usage.")
+			}
+			return ioriclient.ExitCode(err)
+		}
+		if err := writeWorkloadUsage(stdout, cmd.output, snapshot); err != nil {
+			fmt.Fprintln(stderr, "Could not write Iori workload usage.")
+			return 1
+		}
+		return 0
+	}
 	result := environmentMetrics{EnvironmentID: cmd.envID}
 	for _, metric := range []string{contract.RequestRate, contract.HTTP5xxRate} {
 		q := cmd.metrics

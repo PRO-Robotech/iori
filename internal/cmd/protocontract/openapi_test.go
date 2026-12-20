@@ -78,7 +78,7 @@ func TestIoriOpenAPITracksProtoAndAcceptance(t *testing.T) {
 		}
 	}
 	httpOnly := map[string]string{
-		"ApplicationMetrics_Read": "metrics", "IngressLogs_Read": "ingressLogs", "BuildLogs_Read": "buildLogs",
+		"ApplicationMetrics_Read": "metrics", "WorkloadUsage_Read": "resources", "IngressLogs_Read": "ingressLogs", "BuildLogs_Read": "buildLogs",
 		"ApplicationLogs_Read": "applicationLogs", "DatabaseLogs_Read": "databaseLogs",
 		"DatabaseOrderStatus_Read": "databaseRequests/{request_id}/status",
 	}

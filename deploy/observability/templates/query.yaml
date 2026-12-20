@@ -36,6 +36,9 @@ spec:
         - name: query
           image: {{ required "managed observations require the adapter image" .Values.adapterImage | quote }}
           args: ["observation-query"]
+          env:
+            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
+              value: {{ required "managed observations require clusterId" .Values.clusterId | quote }}
         {{- else }}
         - name: envoy
           {{- if .Values.kindBuildRegistry }}

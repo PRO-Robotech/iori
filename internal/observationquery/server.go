@@ -45,7 +45,9 @@ func Run(ctx context.Context, read func() (*observationregistry.Registry, error)
 func NewServer(read func() (*observationregistry.Registry, error), transport http.RoundTripper,
 	certFile, keyFile, caFile string,
 ) *http.Server {
-	return newQueryServer(newQueryHandler(read, transport), readerTLS(certFile, keyFile, caFile))
+	handler := newQueryHandler(read, transport)
+	handler.workloadCluster = os.Getenv("IORI_WORKLOAD_USAGE_CLUSTER_ID")
+	return newQueryServer(handler, readerTLS(certFile, keyFile, caFile))
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener) error {

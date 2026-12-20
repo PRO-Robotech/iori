@@ -268,6 +268,9 @@ func (s *Service) prepareStatus(ctx context.Context, request *store.StatusReques
 		return apierror.Internal()
 	}
 	request.Complete, request.Terminal, request.Routes = planState == "usable" && result.Complete, result.Terminal, result.Routes
+	if s.workloadUsage != nil && planState == "usable" {
+		request.UsageCohorts = result.UsageCohorts
+	}
 	request.WorkloadRetirements, request.ProtectedTargetsDigest = result.WorkloadRetirements, record.TargetsDigest
 	return nil
 }

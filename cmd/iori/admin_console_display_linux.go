@@ -213,6 +213,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if (verb == "logs" || verb == "top") && adminConsoleWord(flag, "--since --step", partial) {
 		return "duration", true
 	}
+	if (verb == "top" || verb == "describe") && adminConsoleWord(flag, "--resources", partial) {
+		return "", true
+	}
 	if verb == "env" && subcommand == "assign" {
 		switch {
 		case adminConsoleWord(flag, "--controller", partial):

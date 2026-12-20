@@ -118,6 +118,13 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertTrue(collector["securityContext"]["runAsNonRoot"])
         self.assertEqual(collector["volumeMounts"], [
             {"name": "registry", "mountPath": "/etc/iori/observations", "readOnly": True},
+            {"name": "cgroups", "mountPath": "/var/run/iori/cgroups", "readOnly": True,
+             "recursiveReadOnly": "IfPossible"},
+        ])
+        self.assertEqual(volumes["cgroups"]["hostPath"], {"path": "/sys/fs/cgroup", "type": "Directory"})
+        self.assertEqual(collector["env"], [
+            {"name": "IORI_WORKLOAD_USAGE_CLUSTER_ID", "value": "iori-kind"},
+            {"name": "IORI_OBSERVATION_COLLECTOR_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
         ])
         self.assertEqual(volumes["registry"]["configMap"], {
             "name": "iori-observation-registry", "defaultMode": 0o444,

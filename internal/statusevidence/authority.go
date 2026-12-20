@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -94,6 +95,7 @@ type Result struct {
 	Diagnostics         []*ioriv1.Diagnostic
 	Routes              []store.StatusRouteEvidence
 	WorkloadRetirements []store.StatusWorkloadRetirementEvidence
+	UsageCohorts        []contract.Cohort
 	Complete            bool
 	Terminal            bool
 }

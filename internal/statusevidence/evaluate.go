@@ -143,6 +143,9 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 			if err != nil || ctx.Err() != nil {
 				return Result{}, apierror.Dependency()
 			}
+			if cohort, ok := e.usageCohort(item); ok {
+				result.UsageCohorts = append(result.UsageCohorts, cohort)
+			}
 		}
 		result.Observation.Components = append(result.Observation.Components, status)
 		if ready {

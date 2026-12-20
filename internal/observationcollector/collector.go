@@ -97,16 +97,14 @@ func Run(ctx context.Context, read func() (*observationregistry.Registry, error)
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	defer server.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.runMetrics(ctx)
-	}()
+	var background sync.WaitGroup
+	background.Go(func() { c.runMetrics(ctx) })
+	background.Go(func() { c.runWorkloadUsage(ctx) })
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 	defer stop()
 	err = server.Serve(netutil.LimitListener(listener, 16))
 	cancel()
-	<-done
+	background.Wait()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

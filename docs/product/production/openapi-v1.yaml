@@ -1015,6 +1015,50 @@ paths:
           $ref: '#/components/responses/Status429'
         '503':
           $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/resources:
+    get:
+      operationId: WorkloadUsage_Read
+      summary: Прочитать потребление CPU и памяти компонентов текущей ревизии
+      description: >
+        Сопоставляет исходные замеры cgroup v2 с одинаковыми наборами Pod UID
+        из двух последовательных подтверждённых отчётов текущего назначения.
+        Пустые или несогласованные замеры отражаются в usageStatus.
+        Идентификаторы Pod и источников в ответ не передаются.
+      x-iori-http-only: true
+      x-kaname-action: readRevisionStatus
+      x-kaname-permission: iori.environments.getRevisionStatus
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      responses:
+        '200':
+          description: Состояние компонентов и выборка потребления для текущей ревизии.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadUsageSnapshot'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments/{environment_id}/ingressLogs:
     get:
       operationId: IngressLogs_Read
@@ -2486,6 +2530,50 @@ components:
           $ref: '#/components/schemas/KanameId'
         applicationId:
           $ref: '#/components/schemas/ApplicationId'
+    WorkloadUsageSnapshot:
+      type: object
+      additionalProperties: false
+      required: [address, revision, evaluatedAt, components]
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        revision:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,18})$'
+        evaluatedAt: {type: string, format: date-time}
+        components:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            additionalProperties: false
+            required: [componentId, kind, state, usageStatus]
+            properties:
+              componentId: {type: string}
+              kind: {type: string, enum: [worker, web, job]}
+              state: {type: string, enum: [unknown, pending, ready, retrying, failed, running, succeeded, suspended]}
+              observedAt: {type: string, format: date-time}
+              usageStatus:
+                type: string
+                enum: [available, unassigned, awaiting_ownership, ownership_changed, samples_missing, source_unavailable, source_not_configured, suspended, unsupported_kind]
+              usage:
+                type: object
+                additionalProperties: false
+                required: [cpuMillicores, memoryWorkingSetBytes, podCount, sampledFrom, sampledThrough]
+                properties:
+                  cpuMillicores: {type: number, minimum: 0}
+                  memoryWorkingSetBytes: {type: integer, minimum: 0}
+                  podCount: {type: integer, minimum: 1, maximum: 50}
+                  sampledFrom: {type: string, format: date-time}
+                  sampledThrough: {type: string, format: date-time}
+            if:
+              properties:
+                usageStatus: {const: available}
+            then:
+              required: [observedAt, usage]
+            else:
+              not:
+                required: [usage]
     EnvironmentAddress:
       type: object
       additionalProperties: false

@@ -100,6 +100,13 @@ spec:
         - name: observation-collector
           image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
           args: [observation-collector]
+          env:
+            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
+              value: {{ required "managedObservations requires clusterId" .Values.clusterId | quote }}
+            - name: IORI_OBSERVATION_COLLECTOR_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -118,6 +125,10 @@ spec:
             - name: registry
               mountPath: /etc/iori/observations
               readOnly: true
+            - name: cgroups
+              mountPath: /var/run/iori/cgroups
+              readOnly: true
+              recursiveReadOnly: IfPossible
       volumes:
         - name: vector-config
           configMap:
@@ -154,4 +165,8 @@ spec:
             items:
               - key: registry.json
                 path: registry.json
+        - name: cgroups
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
 {{- end }}

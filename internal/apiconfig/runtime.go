@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	"github.com/PRO-Robotech/iori/internal/workloadusage"
 )
 
 type RuntimeConfig struct {
@@ -42,6 +43,7 @@ type RuntimeConfig struct {
 	DatabaseRequests          []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
 	DatabaseOrderStatus       *databaseOrderStatusConfig        `json:"databaseOrderStatus,omitempty"`
 	ApplicationMetrics        *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
+	WorkloadUsage             *workloadUsageConfig              `json:"workloadUsage,omitempty"`
 	IngressLogs               *ingressLogsConfig                `json:"ingressLogs,omitempty"`
 	WorkloadLogs              *ingressLogsConfig                `json:"workloadLogs,omitempty"`
 }
@@ -49,6 +51,12 @@ type RuntimeConfig struct {
 type applicationMetricsConfig struct {
 	QueryRangeURL string `json:"queryRangeUrl"`
 	TLS           MTLS   `json:"tls"`
+}
+
+type workloadUsageConfig struct {
+	QueryURL  string `json:"queryUrl"`
+	ClusterID string `json:"clusterId"`
+	TLS       MTLS   `json:"tls"`
 }
 
 func (c applicationMetricsConfig) load() (*appmetrics.Client, error) {
@@ -226,6 +234,13 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if runtime.ApplicationMetrics != nil {
 		if result.ApplicationMetrics, err = runtime.ApplicationMetrics.load(); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics: %w", err)
+		}
+	}
+	if runtime.WorkloadUsage != nil {
+		cfg := runtime.WorkloadUsage
+		result.WorkloadUsageCluster = cfg.ClusterID
+		if result.WorkloadUsage, err = workloadusage.New(cfg.QueryURL, cfg.TLS.Load); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.workloadUsage: %w", err)
 		}
 	}
 	if runtime.IngressLogs != nil {

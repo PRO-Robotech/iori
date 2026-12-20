@@ -86,10 +86,12 @@ const usage = `Usage:
   iori operation get --id ID [-o table|wide|json]
   iori describe app APP_ID [-o table|json]
   iori describe env ENV_ID [-o table|json]
+  iori describe env/ENV_ID --resources [-o table|json]
   iori describe database REQUEST_ID --env ENV_ID [-o table|json]
   iori describe database/SOURCE_ID --env ENV_ID [-o table|json]
   iori wait --for=condition=Ready database/SOURCE_ID --env ENV_ID [--timeout 10m] [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
+  iori top env/ENV_ID --resources [-o table|wide|json]
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
@@ -136,6 +138,7 @@ type command struct {
 	rollbackTo, sourceRevision, baseRevision, vaultVersion                   int64
 	pageSize                                                                 int
 	watch, wait, includeValues                                               bool
+	resources                                                                bool
 	reserveOnly, ifEmpty                                                     bool
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions

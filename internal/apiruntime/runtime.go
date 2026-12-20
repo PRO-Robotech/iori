@@ -38,6 +38,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloadusage"
 )
 
 type RegistrationPolicy struct {
@@ -123,6 +124,8 @@ type Config struct {
 	Maintenance              *MaintenanceConfig
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig
 	ApplicationMetrics       *appmetrics.Client
+	WorkloadUsage            *workloadusage.Client
+	WorkloadUsageCluster     string
 	IngressLogs              *ingresslogs.Client
 	WorkloadLogs             *ingresslogs.Client
 	DatabaseOrderStatus      service.DatabaseOrderStatusReader

@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	usagecontract "github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -47,16 +48,17 @@ type describedDiagnostic struct {
 }
 
 type environmentDescription struct {
-	Environment     describedEnvironment `json:"environment"`
-	SpecState       string               `json:"specState,omitempty"`
-	Revision        int64                `json:"revision,string,omitempty"`
-	DesiredRevision int64                `json:"desiredRevision,string,omitempty"`
-	State           string               `json:"state,omitempty"`
-	Result          string               `json:"result,omitempty"`
-	NextAction      string               `json:"nextAction"`
-	Hint            string               `json:"hint,omitempty"`
-	ObservedAt      string               `json:"observedAt,omitempty"`
-	Components      []describedComponent `json:"components,omitempty"`
+	Environment     describedEnvironment    `json:"environment"`
+	SpecState       string                  `json:"specState,omitempty"`
+	Revision        int64                   `json:"revision,string,omitempty"`
+	DesiredRevision int64                   `json:"desiredRevision,string,omitempty"`
+	State           string                  `json:"state,omitempty"`
+	Result          string                  `json:"result,omitempty"`
+	NextAction      string                  `json:"nextAction"`
+	Hint            string                  `json:"hint,omitempty"`
+	ObservedAt      string                  `json:"observedAt,omitempty"`
+	Components      []describedComponent    `json:"components,omitempty"`
+	ResourceUsage   *usagecontract.Snapshot `json:"resourceUsage,omitempty"`
 
 	diagnostics []describedDiagnostic
 }
@@ -119,11 +121,33 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 	}
 
 	description.Hint = description.nextActionHint()
+	if cmd.resources && description.SpecState != "" {
+		view, meta, err := session.client.ReadWorkloadUsage(ctx, env.GetId())
+		if err != nil {
+			writeRequestError(stderr, meta, err)
+			code = ioriclient.ExitCode(err)
+		} else if view.Address.AccountID != env.GetAccountId() || view.Address.ProjectID != env.GetProjectId() ||
+			view.Address.ApplicationID != env.GetApplicationId() || view.Revision != description.Revision {
+			fmt.Fprintln(stderr, "The resource snapshot belongs to a different scope or revision. Repeat the describe command.")
+			code = 1
+		} else {
+			description.ResourceUsage = &view
+		}
+	}
 	if err := description.write(stdout, cmd.output, cmd.profile); err != nil {
 		fmt.Fprintln(stderr, "cannot write the Iori response")
 		return 1
 	}
-	return 0
+	if description.ResourceUsage != nil && cmd.output != "json" {
+		if _, err := fmt.Fprint(stdout, "\nResource usage\n"); err != nil {
+			return 1
+		}
+		if err := writeWorkloadUsage(stdout, "table", *description.ResourceUsage); err != nil {
+			fmt.Fprintln(stderr, "Could not write Iori workload usage.")
+			return 1
+		}
+	}
+	return code
 }
 
 func (description *environmentDescription) setStatus(status *ioriv1.RevisionStatus, revision int64) error {

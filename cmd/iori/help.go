@@ -252,11 +252,13 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
 		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
+		fmt.Fprintln(stdout, "Use --resources for observed CPU and working-set memory of web and worker Pods. The current revision needs two ownership reports for the same Pods. The table includes the last sample time or the reason data is missing.")
 	case "describe app":
 		fmt.Fprintln(stdout, "Show the application and its visible environments. Pass app/APP_ID or app APP_ID from get apps --project PROJECT_ID.")
 		fmt.Fprintln(stdout, "Use describe env/ENV_ID for component status and diagnostics.")
 	case "describe", "describe env":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
+		fmt.Fprintln(stdout, "Add --resources to show verified CPU and memory for that revision.")
 		showEnvReferenceHelp(stdout, inside)
 		showEnvDiagnosticsHelp(stdout, inside)
 		if prefix == "describe" {

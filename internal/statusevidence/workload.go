@@ -12,6 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -117,6 +119,28 @@ func matchesInstance(claim *ioriv1.InstanceEvidence, instance Instance) bool {
 	return claim.GetInstanceId() == instance.InstanceID && claim.GetRevision() == instance.Revision &&
 		claim.GetImageDigest() == instance.ImageDigest && claim.GetRuntimeImageDigest() == instance.RuntimeImageDigest &&
 		claim.GetAppliedFingerprint() == instance.AppliedFingerprint
+}
+
+// usageCohort runs after a successful independent check of the live workload.
+// Only a complete current-generation population can represent a component.
+func (e *evaluator) usageCohort(item work) (contract.Cohort, bool) {
+	instances := e.rows[item.instances].Instances
+	cohort := contract.Cohort{ComponentID: item.input.GetComponentId()}
+	if len(instances) != int(item.spec.spec.GetReplicas()) {
+		return contract.Cohort{}, false
+	}
+	for _, instance := range instances {
+		backend := instance.Backend
+		if instance.Generation != e.request.Scope.AssignmentGeneration || instance.Revision != e.request.Scope.SpecRevision ||
+			!jwsv1.ValidID(backend.ClusterID) || !contract.ValidPodUID(backend.PodUID) ||
+			(cohort.ClusterID != "" && cohort.ClusterID != backend.ClusterID) {
+			return contract.Cohort{}, false
+		}
+		cohort.ClusterID = backend.ClusterID
+		cohort.PodUIDs = append(cohort.PodUIDs, backend.PodUID)
+	}
+	slices.Sort(cohort.PodUIDs)
+	return cohort, cohort.Valid()
 }
 
 func (e *evaluator) verifyInstance(ctx context.Context, componentID, field string, instance Instance, verifyBindings bool) error {

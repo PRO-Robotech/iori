@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadusage"
 )
 
 const (
@@ -45,9 +46,10 @@ func backendTransport() *http.Transport {
 }
 
 type queryHandler struct {
-	read     func() (*observationregistry.Registry, error)
-	upstream http.Client
-	slots    chan struct{}
+	read            func() (*observationregistry.Registry, error)
+	upstream        http.Client
+	slots           chan struct{}
+	workloadCluster string
 }
 
 func newQueryHandler(read func() (*observationregistry.Registry, error), transport http.RoundTripper) *queryHandler {
@@ -67,6 +69,7 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var backend endpoint
+	requestLimit := int64(maxForm)
 	switch r.RequestURI {
 	case logsPath:
 		backend = endpoint{"http://vlsingle-iori-observability.prt-observability.svc:9428" + logsPath,
@@ -74,6 +77,14 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case metricsPath:
 		backend = endpoint{"http://vmsingle-iori-observability.prt-observability.svc:8428" + metricsPath,
 			"application/json", appmetrics.ValidateQueryForm}
+	case workloadusage.QueryPath:
+		if !jwsv1.ValidID(h.workloadCluster) {
+			http.NotFound(w, r)
+			return
+		}
+		backend = endpoint{url: "http://vmsingle-iori-observability.prt-observability.svc:8428" + workloadusage.PromExport,
+			reply: workloadusage.StreamType}
+		requestLimit = workloadusage.MaxQueryBytes
 	default:
 		http.NotFound(w, r)
 		return
@@ -83,7 +94,7 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnsupportedMediaType)
 		return
 	}
-	if r.ContentLength > maxForm {
+	if r.ContentLength > requestLimit {
 		fail(w, http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -95,7 +106,7 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxForm))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, requestLimit))
 	var overLimit *http.MaxBytesError
 	if errors.As(err, &overLimit) {
 		fail(w, http.StatusRequestEntityTooLarge)
@@ -104,6 +115,10 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	form, parseErr := url.ParseQuery(string(body))
 	if err != nil || parseErr != nil {
 		fail(w, http.StatusBadRequest)
+		return
+	}
+	if r.RequestURI == workloadusage.QueryPath {
+		h.serveWorkloadUsage(w, r, backend, form)
 		return
 	}
 	address, maxReply := backend.validate(form, time.Now())
@@ -153,6 +168,22 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		request.Header.Set("ProjectID", strconv.FormatUint(uint64(tenant.ProjectID), 10))
 	}
 	h.reply(w, request, backend.reply, maxReply)
+}
+
+func (h *queryHandler) serveWorkloadUsage(w http.ResponseWriter, r *http.Request, backend endpoint, form url.Values) {
+	export, ok := workloadusage.VictoriaForm(form, h.workloadCluster, time.Now())
+	if !ok {
+		fail(w, http.StatusBadRequest)
+		return
+	}
+	request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, backend.url, strings.NewReader(export.Encode()))
+	if err != nil {
+		fail(w, http.StatusBadGateway)
+		return
+	}
+	request.Header.Set("Content-Type", formType)
+	request.Header.Set("Accept", backend.reply)
+	h.reply(w, request, backend.reply, workloadusage.MaxReplyBytes)
 }
 
 func (h *queryHandler) reply(w http.ResponseWriter, request *http.Request, replyType string, maxReply int64) {

@@ -93,6 +93,9 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
 	flags.StringVar(&cmd.output, "o", "table", "table, wide, name or json")
+	if commandName == "describe" {
+		flags.BoolVar(&cmd.resources, "resources", false, "add current verified CPU and memory usage")
+	}
 	flags.Func("account", "parent account ID", func(value string) error {
 		account = value
 		accountFlags++
@@ -165,6 +168,9 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
 	kind := getResourceKind(argsOnly[0])
+	if cmd.resources && kind != "env" {
+		return cmd, flags.argumentError("use --resources with iori describe env/ENV_ID")
+	}
 	if eventTarget != "" && (commandName != "get" || kind != "events") {
 		return cmd, flags.argumentError("use --for only with iori get events")
 	}

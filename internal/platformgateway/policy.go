@@ -77,6 +77,7 @@ var primaryPermissions = map[string]permission{
 	"EnvironmentService_GetSpecRevision":         envPermission("v_readspechistory"),
 	"EnvironmentService_GetRevisionStatus":       envPermission("v_readrevisionstatus"),
 	"ApplicationMetrics_Read":                    envPermission("v_readrevisionstatus"),
+	"WorkloadUsage_Read":                         envPermission("v_readrevisionstatus"),
 	"IngressLogs_Read":                           envPermission("v_readingresslogs"),
 	"BuildLogs_Read":                             envPermission("v_readbuildlogs"),
 	"ApplicationLogs_Read":                       envPermission("v_readapplicationlogs"),

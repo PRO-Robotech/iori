@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 )
 
 const (
@@ -39,6 +41,7 @@ type StatusRequest struct {
 	Routes                         []StatusRouteEvidence
 	WorkloadRetirements            []StatusWorkloadRetirementEvidence
 	ProtectedTargetsDigest         string
+	UsageCohorts                   []contract.Cohort
 }
 
 type StatusWorkloadRetirementEvidence struct {
@@ -82,13 +85,14 @@ type RevisionStatusState struct {
 	Target                            *Snapshot
 	Last, LastVerified, Contradiction *StatusObservation
 	Routes                            []StatusServingObservation
+	Usage                             *WorkloadUsageHistory
 }
 
 // FindStatusReceipt recovers exact and semantic repeats before effect-owner
 // verification. A new matching key is bound to the original receipt.
 func (s *Store) FindStatusReceipt(ctx context.Context, request StatusRequest) (*Receipt, error) {
 	const replay = `SELECT iori.replay_status($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
-	return s.applyStatus(ctx, request.Receipt.Address, replay, statusReplayArgs(request))
+	return s.applyStatus(ctx, request.Receipt.Address, replay, statusReplayArgs(request), nil)
 }
 
 // AcceptStatus rechecks the replay and persists a new observation, any proven
@@ -109,9 +113,9 @@ func (s *Store) AcceptStatus(ctx context.Context, request StatusRequest) (*Recei
 		view, request.Complete, request.Terminal, routes, request.Receipt.ID, request.Receipt.ClientID, request.RequestID)
 	if len(request.WorkloadRetirements) != 0 {
 		return s.applyStatus(ctx, request.Receipt.Address, appendWithRetirements,
-			append(args, request.ProtectedTargetsDigest, request.WorkloadRetirements))
+			append(args, request.ProtectedTargetsDigest, request.WorkloadRetirements), &request)
 	}
-	return s.applyStatus(ctx, request.Receipt.Address, appendStatus, args)
+	return s.applyStatus(ctx, request.Receipt.Address, appendStatus, args, &request)
 }
 
 func statusReplayArgs(request StatusRequest) []any {
@@ -121,7 +125,7 @@ func statusReplayArgs(request StatusRequest) []any {
 		intent.SubjectID, receiptOwnerAccount(address, intent.OwnerAccountID), intent.Key, intent.RequestHash, intent.RuleVersion)
 }
 
-func (s *Store) applyStatus(ctx context.Context, address Address, statement string, args []any) (*Receipt, error) {
+func (s *Store) applyStatus(ctx context.Context, address Address, statement string, args []any, accepted *StatusRequest) (*Receipt, error) {
 	var receipt *Receipt
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		var operationID *string
@@ -135,6 +139,9 @@ func (s *Store) applyStatus(ctx context.Context, address Address, statement stri
 		receipt, err = readStatusReceipt(ctx, tx, "", append(address.args(), *operationID, ReportStatusRPC)...)
 		if err == nil && receipt == nil {
 			err = errors.New("accepted status operation has no receipt")
+		}
+		if err == nil && accepted != nil && receipt.ID == accepted.Receipt.ID && len(accepted.UsageCohorts) != 0 {
+			err = writeWorkloadUsage(ctx, tx, accepted)
 		}
 		return receipt != nil, err
 	})
@@ -201,6 +208,10 @@ func statusStoreError(err error) error {
 // ReadRevisionStatus returns the declaration, assignments, and observation
 // history in one scoped snapshot. Revision zero selects the current head.
 func (s *Store) ReadRevisionStatus(ctx context.Context, address Address, revision int64, evaluatedAt time.Time) (RevisionStatusState, error) {
+	return s.readRevisionStatus(ctx, address, revision, evaluatedAt, false)
+}
+
+func (s *Store) readRevisionStatus(ctx context.Context, address Address, revision int64, evaluatedAt time.Time, usage bool) (RevisionStatusState, error) {
 	var state RevisionStatusState
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
@@ -245,6 +256,9 @@ func (s *Store) ReadRevisionStatus(ctx context.Context, address Address, revisio
 			}
 		}
 		state.Routes, err = readStatusRoutes(ctx, tx, address, active.Generation, current.Spec)
+		if err == nil && usage && state.Last != nil && state.Last.Generation == active.Generation {
+			state.Usage, err = readWorkloadUsageHistory(ctx, tx, address, state.Last)
+		}
 		return true, err
 	})
 	if err != nil {

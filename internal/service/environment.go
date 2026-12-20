@@ -115,6 +115,7 @@ type Service struct {
 	statusReads        RevisionStatusRepository
 
 	applicationMetrics  ApplicationMetricsReader
+	workloadUsage       *workloadUsage
 	ingressLogs         IngressLogsReader
 	workloadLogs        WorkloadLogsReader
 	databaseOrderStatus *databaseOrderStatusReader

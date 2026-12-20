@@ -141,6 +141,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodGet, environment+"/specRevisions/"+positiveRevision, "EnvironmentService_GetSpecRevision"),
 	pattern(http.MethodGet, environment+"/status", "EnvironmentService_GetRevisionStatus"),
 	pattern(http.MethodGet, environment+"/metrics", "ApplicationMetrics_Read"),
+	pattern(http.MethodGet, environment+"/resources", "WorkloadUsage_Read"),
 	pattern(http.MethodGet, environment+"/ingressLogs", "IngressLogs_Read"),
 	pattern(http.MethodGet, environment+"/buildLogs", "BuildLogs_Read"),
 	pattern(http.MethodGet, environment+"/applicationLogs", "ApplicationLogs_Read"),

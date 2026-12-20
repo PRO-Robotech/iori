@@ -194,6 +194,13 @@ runtime:
       caFile: /var/run/iori/api/backend-servers-ca.crt
       certificateFile: /var/run/iori/api/api-to-route.crt
       keyFile: /var/run/iori/api/api-to-route.key
+  workloadUsage:
+    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/iori-observations/workload-usage
+    clusterId: iori-kind
+    tls:
+      caFile: /var/run/iori/api/backend-servers-ca.crt
+      certificateFile: /var/run/iori/api/api-to-route.crt
+      keyFile: /var/run/iori/api/api-to-route.key
   ingressLogs:
     queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
     tls:
