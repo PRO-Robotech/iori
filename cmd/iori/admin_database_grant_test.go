@@ -49,6 +49,8 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 		expectedReads                int32
 	}{
 		{name: "fresh console before the first controller assignment", expectedReads: 7},
+		{name: "lost binding after reconnect", change: "lookup", expectedReads: 8},
+		{name: "candidate changed after lookup", change: "lookup drift", expectedReads: 2, wantError: true, wantDiagnostic: "does not match this user's exact workload grant"},
 		{name: "receipt agrees with Kaname", change: "saved", expectedReads: 7},
 		{name: "unchanged active controller assignment", change: "stable assignment", expectedReads: 7},
 		{name: "assignment API absent", change: "assignment absent", expectedReads: 6},
@@ -71,7 +73,12 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 			address := &ioriv1.EnvironmentAddress{
 				AccountId: account, ProjectId: project, ApplicationId: getTestApp, EnvironmentId: dbCatalogEnv,
 			}
-			options, err := parseAdminWorkload(strings.Fields("grant --app " + getTestApp + " --env " + dbCatalogEnv + " --database primary --binding " + bindingID))
+			command := "grant --app " + getTestApp + " --env " + dbCatalogEnv + " --database primary --binding " + bindingID
+			discover := strings.HasPrefix(tc.change, "lookup")
+			if discover {
+				command = "get --app app/" + getTestApp + " --env env/" + dbCatalogEnv + " --database primary"
+			}
+			options, err := parseAdminWorkload(strings.Fields(command))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +124,7 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 				view.Environment.AccountId = "acc00000000000000002"
 			case "enrollment drift":
 				app.WorkloadEnrollment.ClientId = "soc00000000000000002"
-			case "foreign binding":
+			case "foreign binding", "lookup drift":
 				binding.GrantedByUserId = "usr00000000000000002"
 			case "foreign assignment":
 				assignment.Address.AccountId = "acc00000000000000002"
@@ -158,6 +165,19 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if discover {
+					if n == 1 {
+						q := r.URL.Query()
+						if r.URL.Path != "/iam/v1/projects/"+project+"/ioriGrants" || r.Header.Get("Authorization") != "Bearer "+native ||
+							r.Header.Get("Origin") != "https://"+r.Host || len(q) != 4 || q.Get("grantedByUserId") != user ||
+							q.Get("serviceAccountId") != service || q.Get("targetType") != "iori.database" || q.Get("targetId") != dbCatalogSource {
+							t.Error("lookup did not use the exact authorized application account, source and grant author")
+						}
+						fmt.Fprintf(w, `{"bindingId":%q}`, bindingID)
+						return
+					}
+					n--
+				}
 				switch r.URL.Path {
 				case "/iam/v1/accessBindings/" + bindingID:
 					if n != 1 || r.Header.Get("Authorization") != "Bearer "+native {

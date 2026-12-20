@@ -145,6 +145,9 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 		}
 	case Catalog:
 		authority, rule = p.catalog, catalogPermissions[route.Name]
+		if route.Name == projectGrantsRoute && route.workloadGrant != nil {
+			rule.level = 2
+		}
 	}
 	if rule.level == 0 {
 		return ErrForbidden
@@ -173,7 +176,10 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 	if route.registrationClaim && actor.DirectAudience == "" {
 		return ErrUnauthorized
 	}
-	if route.Name == databaseRegistrationRoute && (actor.DirectAudience != "https://"+r.Host || !ids.IsValid(user, "usr")) {
+	if route.workloadGrant != nil && actor.SubjectID != route.workloadGrant.Subject {
+		return ErrForbidden
+	}
+	if (route.Name == databaseRegistrationRoute || route.workloadGrant != nil) && (actor.DirectAudience != "https://"+r.Host || !ids.IsValid(user, "usr")) {
 		return ErrUnauthorized
 	}
 	if actor.Level < rule.level {

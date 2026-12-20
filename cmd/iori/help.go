@@ -44,7 +44,7 @@ func consoleTopic(args []string) string {
 			return adminProjectUsage
 		}
 	case "workload":
-		if len(args) == 1 || args[1] == "grant" || args[1] == "revoke" {
+		if len(args) == 1 || args[1] == "get" || args[1] == "grant" || args[1] == "revoke" {
 			return adminWorkloadUsage
 		}
 	case "web":

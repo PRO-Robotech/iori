@@ -41,7 +41,7 @@ const (
 
 func validProjectGrantsRequest(r *http.Request, headers http.Header) bool {
 	origin := headers.Values("Origin")
-	if r.URL.RawQuery != "" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 ||
+	if len(headers.Values("Content-Encoding")) != 0 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 ||
 		len(origin) != 1 || origin[0] != "https://"+r.Host {
 		return false
 	}
@@ -54,10 +54,37 @@ func validProjectGrantsRequest(r *http.Request, headers http.Header) bool {
 	return err == io.EOF
 }
 
+var errMultipleWorkloadGrants = errors.New("multiple matching workload grants")
+
+func projectGrantsID(r *http.Request) string {
+	return strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, projectGrantsPrefix), projectGrantsSuffix)
+}
+
 func (p *upstreamProxy) serveProjectGrants(w http.ResponseWriter, r *http.Request, route Route) {
 	ctx, cancel := context.WithTimeout(r.Context(), projectGrantsDeadline)
 	defer cancel()
-	projectID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, projectGrantsPrefix), projectGrantsSuffix)
+	projectID := projectGrantsID(r)
+	if lookup := route.workloadGrant; lookup != nil {
+		// Always exhaust the authorized pages, including the terminal page.
+		// A single match on a partial listing cannot identify the binding.
+		matches, err := scanProjectGrants(ctx, p.transport.reads, p.target, r, projectID,
+			func(b *iamv1.AccessBinding) (ioriclient.KanameProjectGrantDetails, bool) {
+				return ioriclient.KanameProjectGrantDetails{BindingID: b.GetId()}, lookup.LiveBinding(b)
+			})
+		switch {
+		case err != nil:
+			writeGatewayFailure(w, route, err)
+		case len(matches) == 0:
+			writeGatewayFailure(w, route, ErrNotFound)
+		case len(matches) > 1:
+			writeGatewayFailure(w, route, errMultipleWorkloadGrants)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(ioriclient.WorkloadGrantMatch{BindingID: matches[0].BindingID})
+		}
+		return
+	}
 	grants, err := listProjectGrants(ctx, p.transport.reads, p.target, r, projectID, p.grantAccounts)
 	if err != nil {
 		writeGatewayFailure(w, route, err)
@@ -70,6 +97,15 @@ func (p *upstreamProxy) serveProjectGrants(w http.ResponseWriter, r *http.Reques
 
 func listProjectGrants(ctx context.Context, transport http.RoundTripper, target *url.URL, caller *http.Request,
 	projectID string, accounts ioriclient.ProjectGrantAccounts,
+) ([]ioriclient.KanameProjectGrantDetails, error) {
+	return scanProjectGrants(ctx, transport, target, caller, projectID, func(b *iamv1.AccessBinding) (ioriclient.KanameProjectGrantDetails, bool) {
+		grant, err := ioriclient.ProjectGrantDetails(b, projectID, b.GetId())
+		return grant, err == nil && accounts.Allows(grant)
+	})
+}
+
+func scanProjectGrants(ctx context.Context, transport http.RoundTripper, target *url.URL, caller *http.Request,
+	projectID string, project func(*iamv1.AccessBinding) (ioriclient.KanameProjectGrantDetails, bool),
 ) ([]ioriclient.KanameProjectGrantDetails, error) {
 	// Kaname checks project viewer using the legacy pair and resolves the list
 	// scope using the dotted pair. Both are derived from the same path segment.
@@ -141,7 +177,7 @@ func listProjectGrants(ctx context.Context, transport http.RoundTripper, target 
 				return nil, ErrUnavailable
 			}
 			seenBindings[id] = true
-			if grant, err := ioriclient.ProjectGrantDetails(binding, projectID, id); err == nil && accounts.Allows(grant) {
+			if grant, ok := project(binding); ok {
 				grants = append(grants, grant)
 			}
 		}

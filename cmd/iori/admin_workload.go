@@ -30,12 +30,14 @@ import (
 )
 
 const adminWorkloadUsage = `Usage in iori admin attach console:
+  workload get (--app APP_ID | --app-intent FILE) --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) [--binding BINDING_ID]
   workload grant (--app APP_ID | --app-intent FILE) --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) [--binding BINDING_ID]
   workload revoke (--app APP_ID | --app-intent FILE) --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) --binding BINDING_ID
 Use --app to recover the current identity as the original creator after reconnecting.
 Use --app-intent to pin the original enrollment in the current session.
 In an interactive session, save the check command printed before confirmation.
-Use --binding with grant to check that exact binding after reconnecting.
+Use workload get to find your existing grant after a lost reply. It sends only read requests.
+Use --binding with get or grant to check that exact binding after reconnecting.
 A PostgreSQL binding check reads the exact databaseVersion from Kaname after reconnecting.
 If Kaname cannot confirm the version, the check can report ACTIVE with databaseVersionStatus=unavailable.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
@@ -51,7 +53,7 @@ var (
 )
 
 type adminWorkloadOptions struct {
-	revoke                                                bool
+	revoke, lookup                                        bool
 	intentFile, appID, envID, itemKind, itemID, bindingID string
 }
 
@@ -79,10 +81,11 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		return options, flag.ErrHelp
 	}
-	if args[0] != "grant" && args[0] != "revoke" {
-		return options, errors.New("use workload grant or workload revoke")
+	if args[0] != "get" && args[0] != "grant" && args[0] != "revoke" {
+		return options, errors.New("use workload get, workload grant or workload revoke")
 	}
 	options.revoke = args[0] == "revoke"
+	options.lookup = args[0] == "get"
 	flags := newCommandFlags("workload " + args[0])
 	flags.help = "workload " + args[0] + " --help in the admin console"
 	seen := make(map[string]bool)
@@ -271,7 +274,7 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 }
 
 func (options adminWorkloadOptions) checksDatabaseBinding() bool {
-	return !options.revoke && options.bindingID != "" && options.itemKind == "database"
+	return !options.revoke && (options.lookup || options.bindingID != "") && options.itemKind == "database"
 }
 
 func completeAdminWorkload(ctx context.Context, iori *ioriclient.Client, kaname *ioriclient.ChildRegistrationClient,
@@ -307,6 +310,13 @@ func completeAdminWorkload(ctx context.Context, iori *ioriclient.Client, kaname 
 		result.Status = "REVOKED"
 	case options.bindingID != "":
 		ticket.BindingID = options.bindingID
+	case options.lookup:
+		// Discovery cannot submit or revoke a binding, even if the original
+		// intent was lost. Confirm the selected ID using the exact GET below.
+		ticket.BindingID, err = kaname.FindWorkloadGrant(ctx, subject, grant)
+		if err != nil {
+			return err
+		}
 	default:
 		var registerDatabase func(context.Context) (*adminDatabaseGrantRegistration, error)
 		if options.itemKind == "database" {
@@ -353,7 +363,15 @@ func completeAdminWorkload(ctx context.Context, iori *ioriclient.Client, kaname 
 
 func reportWorkloadGrantRecovery(ctx context.Context, out io.Writer, options adminWorkloadOptions, appID, bindingID string) {
 	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
-	if !interactive || !jwsv1.ValidApplicationID(appID) || !ids.IsValid(bindingID, "acb") {
+	if !interactive || !jwsv1.ValidApplicationID(appID) {
+		return
+	}
+	if bindingID == "" {
+		fmt.Fprintln(out, "Look up the original grant before submitting another request.")
+		fmt.Fprintf(out, "  workload get --app %s --env %s --%s %s\n", appID, options.envID, options.itemKind, options.itemID)
+		return
+	}
+	if !ids.IsValid(bindingID, "acb") {
 		return
 	}
 	fmt.Fprintln(out, "Save this command to check the exact workload binding after an interruption.")

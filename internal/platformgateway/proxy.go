@@ -251,9 +251,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayFailure(w, route, ErrInvalidRequest)
 		return
 	}
-	if route.Name == projectGrantsRoute && !validProjectGrantsRequest(r, headers) {
-		writeGatewayFailure(w, route, ErrInvalidRequest)
-		return
+	if route.Name == projectGrantsRoute {
+		if !validProjectGrantsRequest(r, headers) {
+			writeGatewayFailure(w, route, ErrInvalidRequest)
+			return
+		}
+		if r.URL.RawQuery != "" {
+			lookup, ok := ioriclient.ParseWorkloadGrantLookup(projectGrantsID(r), r.URL.RawQuery)
+			if !ok {
+				writeGatewayFailure(w, route, ErrInvalidRequest)
+				return
+			}
+			route.workloadGrant = &lookup
+		}
 	}
 	if route.Name == databaseRegistrationRoute {
 		if !validDatabaseRegistrationRequest(r, query, headers) {
@@ -453,10 +463,13 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	case errors.Is(err, ErrStepUp):
 		classified = apierror.InsufficientAuthentication()
 		acr := "1"
-		if route.registrationClaim || (route.Backend == Catalog && catalogPermissions[route.Name].level == 2) {
+		if route.registrationClaim || route.workloadGrant != nil || (route.Backend == Catalog && catalogPermissions[route.Name].level == 2) {
 			acr = "2"
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="`+acr+`"`)
+	case errors.Is(err, errMultipleWorkloadGrants):
+		httpCode = http.StatusConflict
+		classified = apierror.Detail(codes.FailedPrecondition, "AMBIGUOUS_WORKLOAD_GRANT", "multiple matching workload grants require an explicit binding ID", "fix_input", false)
 	case errors.Is(err, errRecoveryBodyTooLarge):
 		httpCode = http.StatusRequestEntityTooLarge
 		classified = apierror.Detail(codes.InvalidArgument, "PAYLOAD_TOO_LARGE", "request body exceeds 256 KiB", "fix_input", false)

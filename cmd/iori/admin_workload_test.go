@@ -123,9 +123,15 @@ func TestWorkloadGrantRecoveryCommandUsesOnlyTheExactBindingAndPublicIDs(t *test
 			t.Fatal("changed the scripted console reply")
 		}
 		reportWorkloadGrantRecovery(ctx, &diagnostics, options, app, "")
-		if diagnostics.Len() != 0 {
-			t.Fatal("disclosed a recovery command without a confirmed binding ID")
+		wantLookup := "  workload get --app " + app + " --env " + env + " " + target + "\n"
+		if !strings.HasSuffix(diagnostics.String(), wantLookup) || strings.Contains(diagnostics.String(), intentFile) {
+			t.Fatal("expected a read-only lookup without leaking session details or guessing a binding")
 		}
+		lookup, err := parseAdminWorkload(strings.Fields(wantLookup)[1:])
+		if err != nil || !lookup.lookup || lookup.revoke || lookup.bindingID != "" || lookup.checksDatabaseBinding() != (options.itemKind == "database") {
+			t.Fatal("lookup command can perform a mutation or misses database recovery")
+		}
+		diagnostics.Reset()
 		reportWorkloadGrantRecovery(ctx, &diagnostics, options, app, binding)
 		lines := strings.Split(diagnostics.String(), "\n")
 		if len(lines) < 3 || strings.Contains(diagnostics.String(), intentFile) {

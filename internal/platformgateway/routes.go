@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
 // Hosts contains the public HTTP authorities, including port 9096 for Kaname.
@@ -29,6 +31,7 @@ type Route struct {
 	Name      string
 
 	registrationClaim bool
+	workloadGrant     *ioriclient.WorkloadGrantLookup
 }
 
 // Match selects an allowlisted route by its public authority, method and path.
