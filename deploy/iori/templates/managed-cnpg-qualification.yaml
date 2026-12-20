@@ -18,7 +18,7 @@
           (dict "meta.helm.sh/release-name" "iori" "meta.helm.sh/release-namespace" "prt-iori") -}}
 {{- $readers := list (dict "kind" "ServiceAccount" "name" "iori-controller" "namespace" "prt-iori")
                      (dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori")
-                     (dict "kind" "ServiceAccount" "name" "iori-cnpg-qualification-profile-reader" "namespace" $ns) }}
+                     (dict "kind" "ServiceAccount" "name" (ternary $actor "iori-cnpg-qualification-profile-reader" (not (empty (include "iori.kindNativeDatabaseOrders" $)))) "namespace" $ns) }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

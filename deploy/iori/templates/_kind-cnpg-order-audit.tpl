@@ -44,3 +44,27 @@
 {{- dict "owner" $owner "kindConfigurationSha256" $a.configurationSha256
          "kindPeerSpkiSha256" $server "cutPublicKey" $cut "itemReader" $readerIdentity | mustToJson -}}
 {{- end -}}
+
+{{- define "iori.kindCNPGWriterGuard" -}}
+{{- $kubernetes := .root.Values.databaseOrder.nativeEnrollment.kubernetes -}}
+{{- $epoch := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
+{{- $a := get $epoch.data "authority.json" | mustFromJson -}}
+{{- $pub := include "iori.kindNativeDatabasePublic" "iori-cnpg-qualification-public" | mustFromJson -}}
+{{- $profile := include "iori.kindNativeDatabasePublic" $kubernetes.profileConfigMap | mustFromJson -}}
+{{- if not (and (eq $profile.metadata.uid $kubernetes.profileConfigMapUid) (eq $a.apiServer.spkiSha256 $kubernetes.serverSpkiSha256)
+          (eq .audit.kindPeerSpkiSha256 (get $pub.data "reader-server.spki.sha256")) (eq $a.namespace.uid $kubernetes.namespaceUid)) -}}
+  {{- fail "CNPG writer guard must match installed profile, reader and API server" -}}
+{{- end -}}
+{{- $kind := dict "reader" (dict "owner" .audit.owner "peerSpkiSha256" .audit.kindPeerSpkiSha256)
+             "profile" (get $profile.data "installation-profile.json" | mustFromJson) -}}
+{{- $cfg := dict "version" 2 "apiServerUid" $a.apiServer.uid "validatingWebhookConfiguration" $kubernetes.liveWebhookConfig
+     "timeout" "25s" "endpoint" (dict "serviceNamespace" "prt-iori" "serviceName" "iori-controller-native-create" "servicePort" 443)
+     "qualifier" (dict "username" $kubernetes.qualifierUsername "uid" $kubernetes.qualifierUid)
+     "vwcReadTokenFile" "/var/run/iori/cnpg-native/webhook-inventory.token" "leasePublicKey" (get $pub.data "lease.ed25519") "kind" $kind -}}
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: iori-cnpg-writer-guard, namespace: prt-iori}
+immutable: true
+data:
+  guard.json: {{ $cfg | mustToJson | quote }}
+{{- end -}}

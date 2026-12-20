@@ -357,6 +357,10 @@
   {{- fail "a node-bound item reader is confined to the native Kind database installation" -}}
 {{- end -}}
 {{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer "itemNode" $itemNode) }}
+{{- if $itemNode }}
+---
+{{ include "iori.kindCNPGWriterGuard" (dict "root" . "audit" $config.databaseOrderAudit) }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap

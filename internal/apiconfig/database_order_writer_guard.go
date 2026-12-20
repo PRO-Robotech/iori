@@ -23,8 +23,14 @@ type nativeCNPGWriterGuardFile struct {
 	Endpoint       nativeCNPGGuardEndpoint  `json:"endpoint"`
 	Qualifier      nativeCNPGGuardQualifier `json:"qualifier"`
 	ReadTokenFile  string                   `json:"vwcReadTokenFile"`
-	LeaseFile      string                   `json:"leaseFile"`
+	LeaseFile      string                   `json:"leaseFile,omitempty"`
+	Kind           *cnpgKindGuardEnrollment `json:"kind,omitempty"`
 	LeasePublicKey string                   `json:"leasePublicKey"`
+}
+
+type cnpgKindGuardEnrollment struct {
+	Reader  AssignmentDatabaseQualificationEndpoint `json:"reader"`
+	Profile dbordereffect.CNPGOrderPlanProfile      `json:"profile"`
 }
 
 type nativeCNPGGuardEndpoint struct {
@@ -50,22 +56,48 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 	if err := decodeStrictJSON(raw, &cfg, "database order writer guard configuration"); err != nil {
 		return nil, err
 	}
-	if cfg.Version != 1 || !validMaterialPath(cfg.ReadTokenFile) || !validMaterialPath(cfg.LeaseFile) ||
-		cfg.ReadTokenFile == cfg.LeaseFile || path == cfg.LeaseFile || path == cfg.ReadTokenFile {
+	if !validMaterialPath(cfg.ReadTokenFile) || path == cfg.ReadTokenFile {
 		return nil, dborderowner.ErrInvalid
 	}
 	public, err := decodeProofKey(cfg.LeasePublicKey)
 	if err != nil || public.Equal(cnpg.Plan.ApprovalKey) {
 		return nil, dborderowner.ErrInvalid
 	}
-	lease, err := dbordereffect.NewCNPGWriterGuardLeaseFile(cfg.LeaseFile)
-	if err != nil {
-		return nil, err
-	}
+	var lease dbordereffect.ReadCNPGWriterGuardLease
 	var caPin [sha256.Size]byte
-	if decoded, err := hex.Decode(caPin[:], []byte(cfg.Endpoint.CABundleSHA256)); err != nil ||
-		cfg.Endpoint.ServicePort < 0 || cfg.Endpoint.ServicePort > math.MaxUint16 ||
-		decoded != len(caPin) || hex.EncodeToString(caPin[:]) != cfg.Endpoint.CABundleSHA256 {
+	switch cfg.Version {
+	case 1:
+		if cfg.Kind != nil || !validMaterialPath(cfg.LeaseFile) || cfg.ReadTokenFile == cfg.LeaseFile || path == cfg.LeaseFile {
+			return nil, dborderowner.ErrInvalid
+		}
+		if decoded, err := hex.Decode(caPin[:], []byte(cfg.Endpoint.CABundleSHA256)); err != nil ||
+			cfg.Endpoint.ServicePort < 0 || cfg.Endpoint.ServicePort > math.MaxUint16 ||
+			decoded != len(caPin) || hex.EncodeToString(caPin[:]) != cfg.Endpoint.CABundleSHA256 {
+			return nil, dborderowner.ErrInvalid
+		}
+		lease, err = dbordereffect.NewCNPGWriterGuardLeaseFile(cfg.LeaseFile)
+		if err != nil {
+			return nil, err
+		}
+	case 2:
+		if cfg.Kind == nil || cfg.LeaseFile != "" || cfg.ReadTokenFile != "/var/run/iori/cnpg-native/webhook-inventory.token" ||
+			cfg.Endpoint != (nativeCNPGGuardEndpoint{ServiceNamespace: "prt-iori", ServiceName: "iori-controller-native-create", ServicePort: 443}) ||
+			cfg.VWCName != "iori-controller-cnpg-create" || cnpg.Observer.WebhookName != "cnpg-create.iori.pro-robotech.io" ||
+			cnpg.Writer.Namespace.Namespace != "prt-cnpg" || cnpg.Writer.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" ||
+			cfg.Qualifier.Username != "system:serviceaccount:prt-cnpg:iori-cnpg-qualification-capture" ||
+			!dbordereffect.ValidCNPGInstallationPlanSettings(cfg.Kind.Profile) {
+			return nil, dborderowner.ErrInvalid
+		}
+		const dir = "/var/run/iori/database-qualification/"
+		ca, err := readMaterial(dir+"activation-ca.crt", maxCertificateSize, false)
+		if err != nil {
+			return nil, dborderowner.ErrUnavailable
+		}
+		if err := verifyQualificationServingCertificate(dir+"activation.crt", "iori-controller-native-create.prt-iori.svc", ca); err != nil {
+			return nil, err
+		}
+		caPin = sha256.Sum256(ca)
+	default:
 		return nil, dborderowner.ErrInvalid
 	}
 	// Take the route, serving key, scope and writer from the native provider.
@@ -90,14 +122,21 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 	if err != nil {
 		return nil, err
 	}
-	return dbordereffect.NewCNPGWriterGuard(dbordereffect.CNPGWriterGuardConfig{
+	guard := dbordereffect.CNPGWriterGuardConfig{
 		Namespace: dbordereffect.CNPGWriterGuardTarget(writer.Namespace, writer.Writer), Writer: writer.Writer,
 		APIServer: server, VWCName: cfg.VWCName, WebhookName: webhook,
 		Endpoint: dbordereffect.CNPGWriterGuardWebhookEndpoint{URL: cfg.Endpoint.URL, ServiceNamespace: cfg.Endpoint.ServiceNamespace,
 			ServiceName: cfg.Endpoint.ServiceName, ServicePort: uint16(cfg.Endpoint.ServicePort), CABundleSHA256: caPin},
 		Qualifier:      dbordereffect.WriterIdentity{Username: cfg.Qualifier.Username, UID: cfg.Qualifier.UID},
 		LeasePublicKey: public, Timeout: cfg.Timeout.Value(), ReadVWC: readVWC, ReadLease: lease,
-	})
+	}
+	if cfg.Kind != nil {
+		guard.ReadLease, err = cfg.Kind.leaseReader(guard, writer.CAFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return dbordereffect.NewCNPGWriterGuard(guard)
 }
 
 type cnpgWriterGuardAuditFile struct {

@@ -61,6 +61,7 @@ type cnpgAuditBarrierRequest struct {
 type cnpgAuditCutAuthority struct {
 	coverage    *dbordereffect.CNPGNativeAuditCoverage
 	kind        *dbordereffect.CNPGKindAuditWindow
+	guard       *cnpgKindGuardService
 	epoch       dbordereffect.CNPGNativeAuditCoverageEpoch
 	webhookName string
 	signingKey  ed25519.PrivateKey
@@ -83,6 +84,8 @@ type cnpgAuditCutExchange struct {
 
 func (a *cnpgAuditCutAuthority) serveReader(w http.ResponseWriter, r *http.Request) {
 	switch {
+	case a.kind != nil && a.guard != nil && cnpgAuditExactPath(r, cnpgKindGuardPath):
+		a.guard.serve(w, r)
 	case cnpgAuditExactPath(r, assignmentDatabaseAuditPath):
 		a.serveCut(w, r)
 	case cnpgAuditExactPath(r, cnpgAuditArmedPath):
