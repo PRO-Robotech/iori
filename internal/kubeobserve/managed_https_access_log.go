@@ -91,12 +91,15 @@ func (o *ManagedHTTPSObserver) VerifyAccessLogBinding(ctx context.Context, plan 
 // Envoy Gateway 1.10 copies only the gateway.envoyproxy.io/ annotations to
 // route metadata and removes the prefix. Limit emission to the exact route
 // and its digest-shaped binding, even if another route attaches to the listener.
+// A counted hex repetition exceeds the Envoy CEL regex program budget and
+// rejects the entire listener. Check the length separately from the alphabet.
 func (p *ManagedHTTPSRoute) accessLog() map[string]any {
 	match := "size(" + managedHTTPSAccessLogResources + ") == 1 && " +
 		managedHTTPSAccessLogRoute + "['kind'] == 'HTTPRoute' && " +
 		managedHTTPSAccessLogRoute + "['namespace'] == '" + p.target.Address.AccountID + "' && " +
 		managedHTTPSAccessLogRoute + "['name'] == '" + p.name + "' && " +
-		managedHTTPSAccessLogDigest + ".matches('^[0-9a-f]{64}$')"
+		"size(" + managedHTTPSAccessLogDigest + ") == 64 && " +
+		managedHTTPSAccessLogDigest + ".matches('^[0-9a-f]+$')"
 	return map[string]any{"settings": []any{map[string]any{
 		"type":    "Route",
 		"matches": []string{match},

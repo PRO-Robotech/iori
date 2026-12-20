@@ -25,7 +25,7 @@ func TestManagedHTTPSAccessLogEnvelopeIsExactAcrossWorkloadChanges(t *testing.T)
 		"type": "Route",
 		"matches": []any{"size(" + resource + ") == 1 && " + row + "['kind'] == 'HTTPRoute' && " +
 			row + "['namespace'] == '" + target.Address.AccountID + "' && " + row + "['name'] == '" + plan.name + "' && " +
-			binding + ".matches('^[0-9a-f]{64}$')"},
+			"size(" + binding + ") == 64 && " + binding + ".matches('^[0-9a-f]+$')"},
 		"format": map[string]any{"type": "JSON", "json": map[string]any{
 			"schema":               "iori.gateway.access.v1",
 			"route_resource_count": "%CEL(size(" + resource + "))%",
