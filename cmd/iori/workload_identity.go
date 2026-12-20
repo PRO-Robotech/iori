@@ -33,13 +33,25 @@ type workloadIdentityClient interface {
 }
 
 type workloadIdentityRegistration struct {
-	client      workloadIdentityClient
+	client workloadIdentityClient
+	workloadIdentityTrust
+}
+
+type workloadIdentityTrust struct {
 	trustDigest string
 	clusterID   string
 	trust       ioriclient.WorkloadFederationInput
 }
 
 func newWorkloadIdentityRegistration(p profile, client workloadIdentityClient) (*workloadIdentityRegistration, error) {
+	w, err := loadWorkloadIdentityTrust(p)
+	if err != nil || w == nil {
+		return nil, err
+	}
+	return &workloadIdentityRegistration{client: client, workloadIdentityTrust: *w}, nil
+}
+
+func loadWorkloadIdentityTrust(p profile) (*workloadIdentityTrust, error) {
 	configured := p.Registration.WorkloadFederation
 	if configured == nil {
 		return nil, nil
@@ -64,7 +76,7 @@ func newWorkloadIdentityRegistration(p profile, client workloadIdentityClient) (
 	if err != nil {
 		return nil, errors.New("cannot bind the platform workload identity profile")
 	}
-	return &workloadIdentityRegistration{client: client, trustDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(pin)),
+	return &workloadIdentityTrust{trustDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(pin)),
 		clusterID: configured.ClusterID, trust: trust}, nil
 }
 

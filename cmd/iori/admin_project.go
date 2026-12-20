@@ -190,6 +190,11 @@ func adminProjectReservationGrants(ctx context.Context, primary profile, credent
 	if application != "" {
 		input = ioriclient.ReservationInput{ApplicationID: application}
 	}
+	expected, err := primary.grantRecoveryDigest(application == "")
+	if err != nil {
+		return nil, err
+	}
+	input.RecoveryProfile = expected
 	write, err := ioriclient.PrepareReservation(input)
 	if err != nil {
 		return nil, err
@@ -205,7 +210,7 @@ func adminProjectReservationGrants(ctx context.Context, primary profile, credent
 	}
 	address, err := write.DecodeReceipt(operation, "user:"+userID)
 	if err != nil || address.GetAccountId() != project.AccountID || address.GetProjectId() != project.ID {
-		return nil, errors.New("the Iori reservation is not for this user and selected Project")
+		return nil, errors.New("the Iori reservation does not match this user, Project, parent or registration profile. Check the reservation ID and auth status, then use the original profile")
 	}
 	env := &iamv1.ResourceRef{Type: "iori.environment", Id: address.GetEnvironmentId()}
 	user := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: userID}

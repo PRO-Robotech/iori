@@ -56,13 +56,40 @@ func (d *nativeRegistrationDriver) registrationPin(application bool) cliintent.N
 }
 
 func (d *nativeRegistrationDriver) registrationRecoveryPin(application bool) registrationrecovery.Profile {
-	p := d.recoveryProfile
-	pin := d.registrationPin(application)
+	return d.recoveryProfile.bind(d.registrationPin(application))
+}
+
+func (p *registrationRecoveryProfile) bind(pin cliintent.NativeRegistrationPin) registrationrecovery.Profile {
 	return registrationrecovery.Profile{
 		APIOrigin: p.api, PrimaryPortalOrigin: p.portal, PrimaryAudience: p.audience, PrimaryClientID: p.primaryClient,
 		RegistrationAudience: p.kaname, RegistrationPortalOrigin: p.registrationPortal, RegistrationClientID: p.registrationClient,
 		ClusterID: pin.WorkloadClusterID, WorkloadTrustDigest: pin.WorkloadTrustDigest,
 	}
+}
+
+// The grant command has a catalog session, not a reservation journal. Derive
+// the expected fingerprint from the local login profile, never from the ID
+// or the server receipt. Environment reservations do not enroll a new identity.
+func (p profile) grantRecoveryDigest(application bool) (string, error) {
+	registered, err := p.registrationLoginProfile()
+	if err != nil {
+		return "", err
+	}
+	recovery := newRegistrationRecoveryProfile(p, registered)
+	if recovery == nil {
+		return "", cliintent.ErrIdentityMismatch
+	}
+	var pin cliintent.NativeRegistrationPin
+	if application {
+		trust, err := loadWorkloadIdentityTrust(p)
+		if err != nil {
+			return "", err
+		}
+		if trust != nil {
+			pin.WorkloadClusterID, pin.WorkloadTrustDigest = trust.clusterID, trust.trustDigest
+		}
+	}
+	return recovery.bind(pin).Digest(), nil
 }
 
 func (d *nativeRegistrationDriver) recoveryDigest(application bool) string {

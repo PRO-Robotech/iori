@@ -847,6 +847,9 @@ class AdminStream:
         # All three grant commands in this acceptance create fresh grants.
         # Bind each recovery instruction to its own confirmed step and receipt.
         lines = self.reply_body(timeout).split(b"\n")
+        if lines == [b"the Iori reservation does not match this user, Project, parent or registration profile. "
+                     b"Check the reservation ID and auth status, then use the original profile", b""]:
+            raise AcceptanceFailure("project grant rejected the reservation scope or registration profile")
         require(len(lines) in (8, 14) and lines[-1] == b"" and lines[-2].startswith(b"{"),
                 "expected fresh project grant steps and a final receipt")
         receipt = console_json_object(lines[-2])
@@ -2815,18 +2818,21 @@ class Acceptance:
         subject = primary.get("subjectId") if isinstance(primary, dict) else None
         require(catalog_id(subject, r"user:usr[0-9a-hjkmnp-tv-z]{17}"),
                 "auth status did not identify a Kaname user")
+        account, default_id, account_name = default.get("accountId"), default.get("projectId"), default.get("accountName")
+        require(catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}")
+                and catalog_id(default_id, r"prj[0-9a-hjkmnp-tv-z]{17}")
+                and isinstance(account_name, str) and account_name, "invalid personal default project")
+        # A verified personal session may carry an active Account. The CLI
+        # reports all three sessions as verified only when their scopes agree.
+        active = {"accountId": account} if "accountId" in primary else {}
         for portal, field in (("primary", "iori"), ("registration", "registration"), ("vault", "vault")):
             session = status[field]
             expiry = datetime.fromtimestamp(self.login_expiries[portal], timezone.utc)
             require(isinstance(session, dict) and session.get("acr") in ("2", "3") and session == {
                 "source": "browser", "state": "verified", "subjectId": subject,
-                "expiresAt": expiry.strftime("%Y-%m-%dT%H:%M:%SZ"), "acr": session["acr"],
+                "expiresAt": expiry.strftime("%Y-%m-%dT%H:%M:%SZ"), "acr": session["acr"], **active,
             }, "auth status did not verify the same user and current MFA browser sessions")
 
-        account, default_id, account_name = default.get("accountId"), default.get("projectId"), default.get("accountName")
-        require(catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}")
-                and catalog_id(default_id, r"prj[0-9a-hjkmnp-tv-z]{17}")
-                and isinstance(account_name, str) and account_name, "invalid personal default project")
         accounts = self.command(console, "discover the personal account", "get", "accounts", "-o", "json", notices=None)
         require(accounts == {"accounts": [{"accountId": account, "name": account_name}]},
                 "account catalog did not identify the personal account for the default project")
@@ -4074,7 +4080,11 @@ class Acceptance:
                 and registered.get("kind") == kind, "unexpected registration receipt")
         if catalog_address is not None:
             require(registered.get("address") == catalog_address, "catalog registration changed scope")
-        target = ("--app-intent", "first.intent.json", "--env", env, "--" + kind, item_id)
+        # The catalog user has already closed the original reservation
+        # workspace. Verify the current enrollment by immutable App ID.
+        selector = (("--app", catalog_address["applicationId"]) if catalog_address is not None
+                    else ("--app-intent", "first.intent.json"))
+        target = (*selector, "--env", env, "--" + kind, item_id)
         grant = self.command(console, "grant the " + kind + " to the enrolled workload", "workload", "grant", *target)
         if catalog_address is not None:
             check_catalog_grant(grant, catalog_address, kind, item_id, "ACTIVE")

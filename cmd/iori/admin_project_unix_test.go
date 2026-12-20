@@ -8,6 +8,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -268,6 +271,11 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 		want                                                                []ioriclient.KanameProjectGrant
 	}{
 		{"exact-app", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, appGrants},
+		{"other-application-profile", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, nil},
+		{"other-environment-profile", "env", reservationApp, reservation, project.ID, project.AccountID, adminProjectUserID, nil},
+		{"missing-recovery-profile", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, nil},
+		{"other-workload-cluster", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, nil},
+		{"missing-workload-key", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, nil},
 		{"exact-second-env", "env", reservationApp, reservation, project.ID, project.AccountID, adminProjectUserID, envGrants},
 		{"foreign-app-user", "app", "", reservation, project.ID, project.AccountID, "usr00000000000000002", nil},
 		{"foreign-app-project", "app", "", reservation, "prj00000000000000002", project.AccountID, adminProjectUserID, nil},
@@ -286,13 +294,14 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 			if tc.kind == "env" {
 				receipt = strings.Replace(receipt, reservationEnv, secondEnv, 1)
 			}
+			var response atomic.Value
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.URL.Path != "/operations/"+reservation ||
 					r.Header.Get("Authorization") != "Bearer "+adminProjectToken {
 					t.Error("Iori did not receive the exact read with the current caller's credential")
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, receipt)
+				_, _ = io.WriteString(w, response.Load().(string))
 			}))
 			t.Cleanup(server.Close)
 			ca := filepath.Join(protectedTestDirectory(t), "ca.pem")
@@ -302,7 +311,49 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 			credential := func(context.Context) (ioriclient.Credential, error) {
 				return ioriclient.Credential{SubjectID: adminProjectSubject, ClientID: "fixture-client", Bearer: adminProjectToken}, nil
 			}
-			grants, err := adminProjectReservationGrants(t.Context(), profile{APIURL: server.URL, CAFile: ca},
+			// Build the receipt as app create / env create would. Only the
+			// application reservation binds Kubernetes federation material.
+			key := filepath.Join(filepath.Dir(ca), "issuer.pem")
+			public, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			der, err := x509.MarshalPKIXPublicKey(public)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			primary := profile{APIURL: server.URL, CAFile: ca, PortalURL: "https://iori-portal.example", Audience: "iori",
+				Issuer: "https://kaname.example", PortalClientID: "fixture-client",
+				Registration: &registrationProfile{PortalURL: "https://registration-portal.example", PortalClientID: "registration-client",
+					WorkloadFederation: &workloadFederationProfile{ClusterID: "original", OIDCIssuer: "https://cluster.example",
+						PublicKeyFile: key, VaultAudience: "urn:iori:test:workload", TTLSeconds: 3600}}}
+			registration, err := primary.registrationLoginProfile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			workload, err := newWorkloadIdentityRegistration(primary, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			driver := nativeRegistrationDriver{recoveryProfile: newRegistrationRecoveryProfile(primary, registration), workloadIdentity: workload}
+			if tc.name != "missing-recovery-profile" {
+				receipt = strings.Replace(receipt, `"committedAt":`, `"recoveryProfile":"`+driver.recoveryDigest(tc.kind == "app")+`","committedAt":`, 1)
+			}
+			switch tc.name {
+			case "other-application-profile":
+				primary.Registration.PortalClientID = "changed-client"
+			case "other-environment-profile":
+				primary.PortalClientID = "changed-primary"
+			case "other-workload-cluster":
+				primary.Registration.WorkloadFederation.ClusterID = "changed"
+			case "missing-workload-key", "exact-second-env":
+				primary.Registration.WorkloadFederation.PublicKeyFile = filepath.Join(filepath.Dir(ca), "absent")
+			}
+			response.Store(receipt)
+			grants, err := adminProjectReservationGrants(t.Context(), primary,
 				credential, adminProjectUserID, project, reservation, tc.parentApp, adminProjectControl)
 			if tc.want == nil {
 				if err == nil || len(grants) != 0 {

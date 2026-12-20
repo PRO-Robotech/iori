@@ -1289,6 +1289,13 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertNotIn("/work/", str(error.exception))
                 self.assertNotIn(self.request_id.decode().split()[-1], str(error.exception))
 
+    def test_project_grant_distinguishes_a_rejected_reservation_from_invalid_output(self):
+        stream, writer = self.stream()
+        writer.write(b"the Iori reservation does not match this user, Project, parent or registration profile. "
+                     b"Check the reservation ID and auth status, then use the original profile\niori> ")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "reservation scope or registration profile"):
+            stream.project_grant_reply("prj00000000000000001")
+
     def test_project_grant_guidance_is_bound_to_each_confirmed_step(self):
         project = "prj00000000000000001"
         grants, lines = [], []
@@ -4049,6 +4056,10 @@ class VaultCatalogTest(unittest.TestCase):
             ("workload", "grant"), ("config", "update"), ("config", "list"), ("config", "get"),
             ("config", "get"), ("workload", "revoke"), ("config", "delete"), ("config", "list"), ("audit", "list"),
         ])
+        selectors = [command[2:6] for command in commands if command[0] == "workload"]
+        self.assertEqual(selectors, [("--app", self.address["applicationId"],
+                                      "--env", self.address["environmentId"])] * 6)
+        self.assertFalse(any("first.intent.json" in command for command in commands))
         self.assertEqual(commands[7][4:], ("--version", "1", "--out-file", "secret-private.json"))
         self.assertEqual(commands[18][4:], ("--include-values", "--out-file", "config-private.json"))
         for index in (5, 6, 10, 16, 17, 21):
@@ -4209,6 +4220,30 @@ class WorkerExperienceTest(unittest.TestCase):
             self.create_frame(self.ticket),
             self.frame({"projects": [self.project, self.default]}),
         ]
+
+    def test_worker_accepts_only_a_consistent_personal_account_in_verified_browser_sessions(self):
+        for scenario in ("verified", "different-account", "missing", "all-foreign", "null", "unexpected-field"):
+            with self.subTest(scenario=scenario):
+                frames = self.project_frames()[1:]
+                status = json.loads(frames[0])
+                for name in ("iori", "registration", "vault"):
+                    status[name]["accountId"] = "acc" + "2" * 17 if scenario == "all-foreign" else self.account
+                if scenario == "different-account":
+                    status["registration"]["accountId"] = "acc" + "2" * 17
+                if scenario == "missing":
+                    del status["vault"]["accountId"]
+                if scenario == "null":
+                    status["iori"]["accountId"] = None
+                if scenario == "unexpected-field":
+                    status["iori"]["extra"] = "untrusted"
+                frames[0] = self.frame(status)
+                self.console.reply_body.side_effect = frames
+                with redirect_stdout(io.StringIO()):
+                    if scenario == "verified":
+                        self.assertEqual(self.runner.create_worker_project(self.console, self.default), self.project)
+                    else:
+                        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "auth status"):
+                            self.runner.create_worker_project(self.console, self.default)
 
     def test_fresh_worker_deploys_in_the_project_returned_by_create_status_replay_and_catalog(self):
         self.console.reply_body.side_effect = self.project_frames()

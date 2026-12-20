@@ -220,10 +220,10 @@ func TestRegistrationResumesInNewConsoleFromOriginalReceipt(t *testing.T) {
 			}
 			if tc.claimTaken {
 				// A wrong fall-through into federation would panic on its missing client.
-				session.nativeRegistration.workloadIdentity = &workloadIdentityRegistration{
+				session.nativeRegistration.workloadIdentity = &workloadIdentityRegistration{workloadIdentityTrust: workloadIdentityTrust{
 					clusterID: cluster, trustDigest: "sha256:" + strings.Repeat("0", 64),
 					trust: ioriclient.WorkloadFederationInput{VaultAudience: audience},
-				}
+				}}
 				session.nativeRegistration.verifyWorkloadIdentity = func(_ context.Context, verified ioriclient.NativeWorkloadEnrollment, accountOp string) error {
 					if !tc.enrollmentFound || verified.AccountID != account || verified.ApplicationID != reservationApp ||
 						verified.SubjectID != session.actor.SubjectID || verified.ServiceAccountID != enrolled.ServiceAccountId ||
