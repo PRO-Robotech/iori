@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -403,6 +404,225 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(volumes["issuer-tls"]["secret"]["secretName"], "tls-iori-managed-https-issuer-client")
         self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "managed-https-issuer-status.iori.pro-robotech.io"]["spec"],
                          {"policyName": "managed-https-issuer-status.iori.pro-robotech.io", "validationActions": ["Deny"]})
+
+    def test_managed_https_runtime_confines_local_state_and_credentials(self):
+        adapter = "registry.example/iori/adapter@sha256:" + "a" * 64
+        controller = "registry.example/iori/controller@sha256:" + "b" * 64
+        docs = self.render("--set-string", f"runtime.image={adapter}",
+                           "--set-string", f"runtime.controllerImage={controller}")
+        name = "iori-managed-https-issuer-owner"
+        cfg_dir = "/etc/iori/managed-https"
+        data = docs["ConfigMap", name]["data"]
+        config = json.loads(data["config.json"])
+        self.assertEqual(config["timeout"], "45s")
+        self.assertEqual(config["profile"], {
+            "installationId": "iori-mvp", "clusterId": "iori-kind", "clusterDomain": "cluster.local",
+            "envoyNamespace": "prt-envoy", "controllerName": "gateway.envoyproxy.io/prt-envoy",
+            "certificateRequester": {"name": "cert-manager", "namespace": "prt-cert-manager", "uid": fixture.UID},
+            "gatewayClass": {"name": "envoy"},
+            "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8200",
+            "vaultPkiMount": "pki-managed-https", "vaultAuthMount": "/v1/auth/k8s-managed-https",
+        })
+        self.assertEqual(config["signingRootFile"], "/etc/iori/openbao-pki/root.crt")
+        self.assertEqual(config["vaultCaFile"], "/etc/iori/openbao/ca.crt")
+        self.assertEqual(config["kubernetes"], {
+            "origin": "https://172.18.0.2:6443",
+            "caFile": "/var/run/iori/kubernetes/ca.crt",
+            "tokenFile": "/var/run/iori/kubernetes/token",
+        })
+        self.assertEqual(docs["PersistentVolumeClaim", name + "-state"]["metadata"]["annotations"],
+                         {"helm.sh/resource-policy": "keep"})
+
+        deployment = docs["Deployment", name]["spec"]
+        template = deployment["template"]
+        self.assertEqual(deployment["strategy"], {"type": "Recreate"})
+        self.assertEqual(deployment["replicas"], 1)
+        config_bytes = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(template["metadata"]["annotations"]["checksum/config"], sha256(config_bytes).hexdigest())
+        pod = template["spec"]
+        self.assertEqual(pod["serviceAccountName"], name)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(pod["securityContext"], {
+            "runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+            "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"},
+        })
+        owner, = pod["containers"]
+        prepare, reader, writer = pod["initContainers"]
+        self.assertEqual([c["name"] for c in (owner, prepare, reader, writer)],
+                         ["issuer", "prepare-state", "openbao-reader", "openbao-writer"])
+        for container in (owner, prepare, reader, writer):
+            with self.subTest(container=container["name"]):
+                self.assertRegex(container["image"], r"@sha256:[a-f0-9]{64}$")
+                self.assertEqual(container["securityContext"], {
+                    "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+                })
+        self.assertEqual(prepare["image"], controller)
+        self.assertEqual(prepare["command"], ["/iori-controller"])
+        self.assertEqual(prepare["args"], ["prepare-state", "--volume", "/var/lib/iori-controller-bootstrap"])
+        self.assertEqual(prepare["volumeMounts"], [{"name": "state", "mountPath": "/var/lib/iori-controller-bootstrap"}])
+        self.assertEqual(owner["image"], adapter)
+        self.assertEqual(owner["command"], ["/iori-adapter"])
+        self.assertEqual(owner["args"], ["managed-https-issuer", "--config", cfg_dir + "/config.json"])
+        self.assertCountEqual([m["name"] for m in owner["volumeMounts"]], [
+            "issuer-config", "issuer-tls", "kubernetes-api", "openbao-trust", "openbao-pki",
+            "state", "openbao-reader-socket", "openbao-writer-socket",
+        ])
+        self.assertIn({"name": "state", "mountPath": config["stateDirectory"], "subPath": "journal"},
+                      owner["volumeMounts"])
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["issuer-tls"]["secret"], {
+            "secretName": "tls-iori-managed-https-issuer-client", "defaultMode": 0o440,
+            "items": [{"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"}],
+        })
+        self.assertEqual(volumes["openbao-pki"]["projected"]["sources"], [
+            {"configMap": {"name": "trust-openbao-root", "items": [{"key": "ca.crt", "path": "root.crt"}]}},
+            {"configMap": {"name": "trust-backend-servers",
+                           "items": [{"key": "ca.crt", "path": "backend-servers-ca.crt"}]}},
+        ])
+        self.assertEqual(volumes["kubernetes-api"]["projected"], {
+            "defaultMode": 0o440,
+            "sources": [
+                {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
+                {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+            ],
+        })
+        self.assertCountEqual(data, ["config.json", "openbao-reader.hcl", "openbao-writer.hcl"])
+        for agent, role, socket in (
+                (reader, "iori-managed-https-issuer-reader", config["vaultReaderSocket"]),
+                (writer, name, config["vaultWriterSocket"])):
+            agent_name = agent["name"]
+            with self.subTest(agent=agent_name):
+                self.assertEqual(agent["restartPolicy"], "Always")
+                self.assertEqual(agent["command"], ["/usr/bin/bao"])
+                self.assertEqual(agent["args"], ["agent", f"-config={cfg_dir}/{agent_name}.hcl"])
+                mounts = {m["name"]: m for m in agent["volumeMounts"]}
+                self.assertCountEqual(mounts, [f"{agent_name}-config", f"{agent_name}-auth",
+                                               f"{agent_name}-socket", "openbao-trust"])
+                self.assertEqual(socket, mounts[f"{agent_name}-socket"]["mountPath"] + "/agent.sock")
+                self.assertEqual(volumes[f"{agent_name}-socket"]["emptyDir"], {"medium": "Memory", "sizeLimit": "1Mi"})
+                self.assertEqual(volumes[f"{agent_name}-auth"]["projected"], {
+                    "defaultMode": 0o440,
+                    "sources": [{"serviceAccountToken": {
+                        "audience": f"iori://kind/{role}", "expirationSeconds": 600, "path": "token",
+                    }}],
+                })
+                hcl = data[f"{agent_name}.hcl"]
+                lines = {line.strip() for line in hcl.splitlines()}
+                self.assertTrue({
+                    'method "kubernetes" {', 'namespace = "iori-managed-https"',
+                    'mount_path = "auth/k8s-managed-https"', f'role = "{role}"',
+                    'token_path = "/var/run/iori/agent-auth/token"',
+                    f'address = "{config["profile"]["vaultOrigin"]}"', 'ca_cert = "/etc/iori/openbao/ca.crt"',
+                    'use_auto_auth_token = "force"', 'listener "unix" {', f'address = "{socket}"',
+                    'socket_mode = "0600"', 'socket_user = "65532"', 'socket_group = "65532"',
+                    'require_request_header = true',
+                }.issubset(lines), hcl)
+                self.assertEqual(hcl.count("listener "), 1)
+                self.assertNotRegex(hcl, r"\b(sink|cache|tls_skip_verify)\b")
+
+    def test_managed_https_owner_rbac_and_outbound_routes_are_closed(self):
+        docs = self.render()
+        owner = "iori-managed-https-issuer-owner"
+        labels = {"app.kubernetes.io/name": owner, "app.kubernetes.io/instance": owner}
+        self.assertIs(docs["ServiceAccount", owner]["automountServiceAccountToken"], False)
+        group = "rbac.authorization.k8s.io"
+        self.assertEqual(docs["ClusterRole", owner]["rules"], [
+            {"apiGroups": ["gateway.networking.k8s.io"], "resources": ["gatewayclasses"],
+             "resourceNames": ["envoy"], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"]},
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get", "create", "delete"]},
+            {"apiGroups": [group], "resources": ["roles"], "verbs": ["get", "create", "delete", "bind", "escalate"]},
+            {"apiGroups": [group], "resources": ["rolebindings"], "verbs": ["get", "create", "delete"]},
+            {"apiGroups": ["cert-manager.io"], "resources": ["issuers"], "verbs": ["get", "create", "delete"]},
+        ])
+        subject = {"kind": "ServiceAccount", "name": owner, "namespace": NAMESPACE}
+        bound = [(kind, name) for (kind, name), doc in docs.items()
+                 if kind in ("RoleBinding", "ClusterRoleBinding") and subject in doc.get("subjects", [])]
+        self.assertEqual(bound, [("ClusterRoleBinding", owner)])
+        binding = docs["ClusterRoleBinding", owner]
+        self.assertEqual(binding["roleRef"], {"apiGroup": group, "kind": "ClusterRole", "name": owner})
+        self.assertEqual(binding["subjects"], [subject])
+
+        def labels_in(namespace, selected):
+            return {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
+                    "podSelector": {"matchLabels": selected}}
+
+        api = {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}
+        bao = {"app.kubernetes.io/name": "openbao", "app.kubernetes.io/instance": "openbao", "component": "server"}
+        self.assertEqual(docs["NetworkPolicy", owner]["spec"], {
+            "podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress", "Egress"], "ingress": [],
+            "egress": [
+                {"to": [labels_in("prt-iori", api)], "ports": [{"port": 18443, "protocol": "TCP"}]},
+                {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"port": 6443, "protocol": "TCP"}]},
+                {"to": [{"podSelector": {"matchLabels": bao}}], "ports": [{"port": 8200, "protocol": "TCP"}]},
+                {"to": [labels_in("kube-system", {"k8s-app": "kube-dns"})],
+                 "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]},
+            ],
+        })
+        self.assertEqual(docs["NetworkPolicy", owner + "-to-openbao"]["spec"], {
+            "podSelector": {"matchLabels": bao}, "policyTypes": ["Ingress"],
+            "ingress": [{"from": [{"podSelector": {"matchLabels": labels}}],
+                         "ports": [{"port": 8200, "protocol": "TCP"}]}],
+        })
+
+    def test_managed_https_requires_a_live_requester_and_one_control_plane_backend(self):
+        sa = "/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"
+        account = self.server.documents[sa]
+        for key, value in (("deletionTimestamp", "2026-12-18T00:00:00Z"), ("uid", "unknown")):
+            with self.subTest(requester=key):
+                self.server.documents[sa] = deepcopy(account)
+                self.server.documents[sa]["metadata"][key] = value
+                self.render(error="requires the installed prt-cert-manager/cert-manager ServiceAccount")
+        del self.server.documents[sa]
+        self.render(error="requires the installed prt-cert-manager/cert-manager ServiceAccount")
+        self.server.documents[sa] = account
+        endpoint = self.server.documents[ENDPOINT_PATH]
+        for addresses in ([], ["172.18.0.2", "172.18.0.3"], ["127.0.0.1"], ["10.96.0.1"], ["307.18.0.2"]):
+            with self.subTest(addresses=addresses):
+                self.server.documents[ENDPOINT_PATH] = deepcopy(endpoint)
+                self.server.documents[ENDPOINT_PATH]["endpoints"][0]["addresses"] = addresses
+                self.render(error="requires exactly one Ready IPv4 backend")
+
+    def test_managed_https_requires_pinned_runtime_images(self):
+        for field, value in (("image", ""), ("agentImage", "openbao:latest"),
+                             ("controllerImage", "iori-controller:latest")):
+            with self.subTest(image=field):
+                self.render("--set-string", f"runtime.{field}={value}",
+                            error=f"runtime.{field} must pin an image by sha256 digest")
+
+    def test_managed_https_admission_uses_pinned_api_server_cel(self):
+        docs = self.render()
+        prefix = "managed-https-issuer-"
+        policies = {name: obj["spec"] for (kind, name), obj in docs.items()
+                    if kind == "ValidatingAdmissionPolicy" and name.startswith(prefix)}
+        bindings = {name: obj["spec"] for (kind, name), obj in docs.items()
+                    if kind == "ValidatingAdmissionPolicyBinding" and name.startswith(prefix)}
+        self.assertEqual(set(bindings), set(policies))
+        for name in policies:
+            self.assertEqual(policies[name]["failurePolicy"], "Fail")
+            self.assertEqual(bindings[name], {"policyName": name, "validationActions": ["Deny"]})
+        acceptance = runpy.run_path(str(DEPLOY / "iori/tests/accept_openbao_kind.py"))
+        self.assertEqual({name: acceptance["managed_https_issuer_admission_digest"](spec)
+                          for name, spec in policies.items()}, acceptance["MANAGED_HTTPS_ISSUER_POLICY_DIGESTS"])
+
+        fixture_path = Path(__file__).with_name("managed_https_admission_fixture.py")
+        cases = list(runpy.run_path(str(fixture_path))["fixtures"]())
+        self.assertTrue(cases)
+        self.assertEqual(len({case["description"] for case in cases}), len(cases))
+        with TemporaryDirectory(prefix="iori-managed-https-cel.") as directory:
+            payload = Path(directory) / "admission.json"
+            payload.write_text(json.dumps({"policies": policies, "cases": cases}), encoding="utf-8")
+            result = subprocess.run(
+                ["go", "test", "-mod=readonly", "-p", "1", "-count=1", "-run", "^TestManagedHTTPSIssuerAdmission$", "-v", "."],
+                cwd=Path(__file__).with_name("admission"),
+                env={**os.environ, "IORI_TEST_MANAGED_HTTPS_FIXTURE": str(payload)},
+                capture_output=True, text=True, timeout=180, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        decisions = len(cases) + sum(case["request"]["subResource"] == "token" for case in cases)
+        self.assertIn(f"evaluated {len(policies)} policies and {decisions} decisions", result.stdout)
 
     def test_shamir_create_is_guarded_and_has_exact_policy_readback_rights(self):
         docs = self.render()

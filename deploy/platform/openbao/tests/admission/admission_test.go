@@ -164,6 +164,14 @@ func compilePolicy(t *testing.T, env *environment.EnvSet, spec admissionregistra
 		t.Fatalf("unsupported fixture resource %q", resource)
 	}
 
+	match, validate := compilePolicyConditions(t, env, spec)
+	return compiledPolicy{match: match, validate: validate, rule: rule, resource: resourceVersion.WithResource(resource), kind: objectVersion.WithKind(kind)}
+}
+
+func compilePolicyConditions(t *testing.T, env *environment.EnvSet, spec admissionregistration.ValidatingAdmissionPolicySpec) (
+	admissioncel.ConditionEvaluator, admissioncel.ConditionEvaluator,
+) {
+	t.Helper()
 	compiler, err := admissioncel.NewCompositedCompiler(env)
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +200,7 @@ func compilePolicy(t *testing.T, env *environment.EnvSet, spec admissionregistra
 	if errs := validate.CompilationErrors(); len(errs) > 0 {
 		t.Fatalf("compile validations: %v", errs)
 	}
-	return compiledPolicy{match: match, validate: validate, rule: rule, resource: resourceVersion.WithResource(resource), kind: objectVersion.WithKind(kind)}
+	return match, validate
 }
 
 func (p compiledPolicy) evaluate(t *testing.T, test scenario) string {
