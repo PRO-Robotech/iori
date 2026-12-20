@@ -321,8 +321,14 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 65)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 35)
+        self.assertEqual(len(leaves), 64)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 34)
+        publisher, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-application-publisher-client"]
+        self.assertEqual(publisher["metadata"]["namespace"], "prt-oci-publish")
+        self.assertEqual(publisher["spec"]["usages"], ["digital signature", "client auth"])
+        self.assertEqual(publisher["spec"]["uris"], ["spiffe://iori-kind.local/owners/application-publication-client"])
+        self.assertFalse(any(obj["metadata"]["name"] in {"tls-application-publisher-server",
+                                                        "tls-iori-api-to-application-publisher-client"} for obj in leaves))
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 10)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 7)
         reader, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-openbao-platform-to-kaname-postgres-client"]

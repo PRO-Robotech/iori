@@ -205,7 +205,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
-            "prt-iori": 49, "prt-kaname": 10, "prt-openbao": 11, "prt-cnpg": 9,
+            "prt-iori": 48, "prt-kaname": 10, "prt-openbao": 11, "prt-cnpg": 9,
             "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 3, "prt-zot": 1,
         })
         # Compare the actual rendered names to the independent live X.509
@@ -223,7 +223,9 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         issued = {x["spec"]["vault"]["path"].split("/", 1)[0] for x in system
                   if x["kind"] == "Issuer" and "vault" in x["spec"] and
                   (x["metadata"]["namespace"], x["metadata"]["name"]) in referenced}
-        self.assertEqual(len(issued), 25)
+        self.assertNotIn("pki-application-publisher-server", issued)
+        self.assertIn("pki-application-publisher-client", issued)
+        self.assertEqual(len(issued), 24)
         for ns, signer in (("prt-iori", "iori-environment-withdrawal-permit"),
                            ("prt-kaname", "kaname-environment-withdrawal-receipt")):
             leaf, = [x for x in system if x["kind"] == "Certificate" and x["spec"].get("commonName") == signer]

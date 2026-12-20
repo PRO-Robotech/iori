@@ -59,9 +59,9 @@ NAMESPACE_AUTHORITIES = {
     "prt-kyverno": "zot-server",
     "prt-observability": "proxy-client",
     "prt-zot": "zot-server",
-    "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
+    "prt-oci-publish": "application-publisher-client backend-servers image-signing zot-server",
     "prt-iori": (
-        "application-publisher-client application-publisher-server backend-servers candidate-client "
+        "application-publisher-client backend-servers candidate-client "
         "controller-client d5-binding-client d5-lease-client iori-postgres iori-signing "
         "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
         "projection-client proxy-client public-gateway zot-server"
@@ -79,6 +79,7 @@ OPENBAO_CONTROLLER = "openbao-platform-controller"
 IORI_LISTENERS = (
     ("iori-api", 2, (
         ("iori-api.prt-iori.svc.cluster.local", 8443),
+        ("iori-api.prt-iori.svc.cluster.local", 18443),
         ("iori-api-private.prt-iori.svc.cluster.local", 9443),
         ("iori-api-projection.prt-iori.svc.cluster.local", 11443),
         ("internal-gw.prt-envoy.svc.cluster.local", 10443),
@@ -98,7 +99,7 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 50, "server": 24, "peer": 3, "signer": 13, "ca": 1}
+DATABASE_CERTIFICATE_ROLES = {"client": 50, "server": 23, "peer": 3, "signer": 13, "ca": 1}
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
@@ -411,7 +412,7 @@ def verify(objects, requests, public, managed=None):
         print(ns, name, role, spec["secretName"])
     current_ca(leaves[BOOTSTRAP], leaves[BOOTSTRAP], now)
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
-    require(len(authorities) == len(set(authorities.values())) == 25 and
+    require(len(authorities) == len(set(authorities.values())) == 24 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
     require(count == DATABASE_CERTIFICATE_ROLES, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "

@@ -61,7 +61,8 @@
 {{- end -}}
 
 {{- define "iori.cnpgMigrationStageEnabled" -}}
-{{- if and (include "iori.nativeJobsEnabled" .) (eq .Values.certificateProfile "iori-database") -}}
+{{- if and (include "iori.nativeJobsEnabled" .) (eq .Values.certificateProfile "iori-database")
+          (include "iori.kindCNPGMigrationProfile" . | mustFromJson) -}}
 true
 {{- end -}}
 {{- end -}}

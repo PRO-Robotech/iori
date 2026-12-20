@@ -32,6 +32,7 @@ KUBE = ("kubectl", "--context", "kind-example")
 NAMESPACE = "prt-iori"
 API = (
     ("iori-api.prt-iori.svc.cluster.local", 8443),
+    ("iori-api.prt-iori.svc.cluster.local", 18443),
     ("iori-api-private.prt-iori.svc.cluster.local", 9443),
     ("iori-api-projection.prt-iori.svc.cluster.local", 11443),
     ("internal-gw.prt-envoy.svc.cluster.local", 10443),
@@ -128,19 +129,19 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual(self.context.minimum_version, ssl.TLSVersion.TLSv1_3)
         self.assertEqual(self.context.maximum_version, ssl.TLSVersion.TLSv1_3)
         self.assertIs(self.context.hostname_checks_common_name, False)
-        self.assertIn("PASS 19 Iori pod TLS listeners", self.log.getvalue())
+        self.assertIn("PASS 21 Iori pod TLS listeners", self.log.getvalue())
 
     def test_rejects_different_leaf_on_second_api_pod(self):
         self.wrong_leaf_at = ("api-b", 9443)
         with self.assertRaisesRegex(FAILURE, r"api-b iori-api-private.*:9443: expected the issued tls-iori-api-server"):
             self.run_probe()
-        self.assertNotIn("PASS 19", self.log.getvalue())
+        self.assertNotIn("PASS 21", self.log.getvalue())
 
     def test_rejects_different_leaf_on_second_gateway_pod(self):
         self.wrong_leaf_at = ("gateway-b", 8443)
         with self.assertRaisesRegex(FAILURE, r"gateway-b iori-gateway.*:8443: expected the issued tls-iori-gateway-server"):
             self.run_probe()
-        self.assertNotIn("PASS 19", self.log.getvalue())
+        self.assertNotIn("PASS 21", self.log.getvalue())
 
     def test_rejects_extra_api_pod_even_if_it_is_unready(self):
         self.api_pods.append(pod("api-c", ready=False))
@@ -168,9 +169,9 @@ class ListenerTest(unittest.TestCase):
         self.connect.side_effect = connect
         with self.assertRaisesRegex(FAILURE, r"proxy-a iori-workload-readback.*:18443: TLS connection failed"):
             self.run_probe()
-        self.assertEqual(self.connect.call_count, 17)
-        self.assertEqual(self.context.wrap_socket.call_count, 16)
-        self.assertNotIn("PASS 19", self.log.getvalue())
+        self.assertEqual(self.connect.call_count, 19)
+        self.assertEqual(self.context.wrap_socket.call_count, 18)
+        self.assertNotIn("PASS 21", self.log.getvalue())
 
 
 class PortForwardTest(unittest.TestCase):
@@ -378,7 +379,7 @@ class TrustDistributionTest(unittest.TestCase):
         inventory = yaml.safe_load(path.read_text())
         base = yaml.safe_load(path.with_name("iori-base.yaml").read_text())
         self.assertEqual(len(base), len(set(base)))
-        self.assertEqual(len(base), 37)
+        self.assertEqual(len(base), 36)
         authorities = {inventory["prt-iori"]["certificates"]["d5-lease-client"]["authority"]}
         for namespace, profile in inventory.items():
             certificates = profile["certificates"]
@@ -414,7 +415,7 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("30 Bundles and 73 exact ConfigMaps", log.getvalue())
+        self.assertIn("29 Bundles and 71 exact ConfigMaps", log.getvalue())
 
     def test_rejects_the_base_profile_with_database_trust(self):
         documents = deepcopy(self.documents)

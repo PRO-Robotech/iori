@@ -379,7 +379,7 @@ data:
         self.assertTrue(audit_roles <= inventory.keys())
         omitted.update(audit_roles)
         roles = sorted(inventory.keys() - omitted)
-        self.assertEqual(len(roles), 37)
+        self.assertEqual(len(roles), 36)
         for name in audit_roles:
             self.assertNotIn(("Certificate", inventory[name]["certificateName"]), docs)
             self.assertNotIn(("Issuer", f"bao-{name}"), docs)
@@ -521,15 +521,15 @@ data:
                                                         "serviceAccountRef": {"name": "bao-launch-publisher"}})
         self.assertEqual(docs["ConfigMap", "bao-certificates-trust"]["data"]["image-signing.ca.crt"], public_pem("image-signing.ca.crt"))
 
-    def test_application_publisher_signer_and_server_have_separate_profiles(self):
+    def test_application_publisher_signer_and_client_have_separate_profiles(self):
         namespace = "prt-oci-publish"
         docs = self.render(namespace)
-        roles = ("application-publisher", "application-publisher-server")
-        names = ("tls-iori-application-publisher-signer", "tls-application-publisher-server")
+        roles = ("application-publisher", "application-publisher-client")
+        names = ("tls-iori-application-publisher-signer", "tls-application-publisher-client")
         self.assertEqual({name for kind, name in docs if kind == "Certificate"},
                          {*names, "tls-iori-launch-publisher-signer"})
         for role, name, authority, usage, rotation in zip(roles, names,
-                ("image-signing", "application-publisher-server"), ("code signing", "server auth"), ("Never", "Always")):
+                ("image-signing", "application-publisher-client"), ("code signing", "client auth"), ("Never", "Always")):
             certificate = docs["Certificate", name]
             self.assertEqual(certificate["metadata"]["namespace"], namespace)
             issuer_name = f"bao-{role}"
@@ -545,12 +545,12 @@ data:
             self.assertEqual(vault["auth"]["kubernetes"], {"mountPath": "/v1/auth/k8s-kind", "role": issuer_name,
                                                            "serviceAccountRef": {"name": issuer_name}})
         signer = docs["Certificate", "tls-iori-application-publisher-signer"]["spec"]
-        server = docs["Certificate", "tls-application-publisher-server"]["spec"]
+        client = docs["Certificate", "tls-application-publisher-client"]["spec"]
         self.assertEqual(signer["commonName"], "iori-application-publisher-signer")
         self.assertTrue({"uris", "dnsNames"}.isdisjoint(signer))
-        self.assertNotIn("commonName", server)
-        self.assertEqual(server["dnsNames"], ["application-publisher.prt-oci-publish.svc.cluster.local"])
-        self.assertEqual(server["uris"], ["spiffe://iori-kind.local/owners/application-publisher"])
+        self.assertNotIn("commonName", client)
+        self.assertNotIn("dnsNames", client)
+        self.assertEqual(client["uris"], ["spiffe://iori-kind.local/owners/application-publication-client"])
         self.assertEqual(docs["Role", "bao-certificates-tokenrequest"]["rules"], [
             {"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
              "resourceNames": [f"bao-{role}" for role in (*roles, "launch-publisher")]},
@@ -558,8 +558,8 @@ data:
         trust = docs["ConfigMap", "bao-certificates-trust"]
         self.assertIs(trust["immutable"], True)
         self.assertEqual(trust["data"], {key: public_pem(key) for key in (
-            "root.crt", "zot-server.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt",
-            "application-publisher-client.ca.crt",
+            "root.crt", "zot-server.ca.crt", "image-signing.ca.crt", "application-publisher-client.ca.crt",
+            "backend-servers.ca.crt",
         )})
 
     def test_application_publisher_publication_is_reserved_for_the_certificate_verifier(self):
@@ -585,22 +585,22 @@ data:
             "name": "bao-certificates-trust", "items": [
                 {"key": "root.crt", "path": "root.crt"},
                 {"key": "image-signing.ca.crt", "path": "application-publisher.issuer.crt"},
-                {"key": "application-publisher-server.ca.crt", "path": "application-publisher-server.issuer.crt"},
+                {"key": "application-publisher-client.ca.crt", "path": "application-publisher-client.issuer.crt"},
                 {"key": "image-signing.ca.crt", "path": "launch-publisher.issuer.crt"},
             ],
         }})
         self.assertEqual(volumes["certificates"][1:], [{"secret": {
             "name": f"tls-{role}", "items": [{"key": "tls.crt", "path": f"{role}.crt"}],
-        }} for role in ("application-publisher", "application-publisher-server", "launch-publisher")])
+        }} for role in ("application-publisher", "application-publisher-client", "launch-publisher")])
         self.assertEqual(volumes["publisher-api"][0],
                          {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}})
         self.assertNotIn(("ConfigMap", pin), self.render("prt-zot"))
 
     def test_application_publisher_client_uses_its_dedicated_mtls_issuer(self):
-        docs = self.render(IORI_NAMESPACE)
-        entry = self.inventory[IORI_NAMESPACE]["certificates"]["application-publisher-client"]
+        docs = self.render("prt-oci-publish")
+        entry = self.inventory["prt-oci-publish"]["certificates"]["application-publisher-client"]
         client = docs["Certificate", entry["certificateName"]]
-        self.assertEqual(client["metadata"]["namespace"], IORI_NAMESPACE)
+        self.assertEqual(client["metadata"]["namespace"], "prt-oci-publish")
         spec = client["spec"]
         self.assertEqual(spec["secretName"], entry["certificateName"])
         self.assertEqual(spec["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
@@ -611,7 +611,8 @@ data:
         self.assertEqual(docs["Issuer", "bao-application-publisher-client"]["spec"]["vault"]["path"],
                          "pki-application-publisher-client/sign/application-publisher-client")
         trust = docs["ConfigMap", "bao-certificates-trust"]["data"]
-        self.assertEqual(trust["application-publisher-server.ca.crt"], public_pem("application-publisher-server.ca.crt"))
+        self.assertEqual(trust["backend-servers.ca.crt"], public_pem("backend-servers.ca.crt"))
+        self.assertNotIn("application-publisher-server.ca.crt", trust)
         self.assertEqual(trust["application-publisher-client.ca.crt"], public_pem("application-publisher-client.ca.crt"))
 
 

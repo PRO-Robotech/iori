@@ -60,6 +60,20 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
         self.assertEqual(len(cnpg_config), 3)
         self.assertTrue(all(p["migration"] == expected for p in cnpg_config))
         self.assert_migration_proof(old, active)
+        peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-openbao"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "openbao-platform-controller",
+                                                 "app.kubernetes.io/instance": "openbao-platform-controller"}}}
+        for objects, enabled in ((old, False), (active, True)):
+            policy = objects["NetworkPolicy", "iori-proxy"]["spec"]
+            stage = [rule for rule in policy["egress"] if any(port["port"] == 21444 for port in rule["ports"])]
+            self.assertEqual(stage, [{"to": [peer], "ports": [{"protocol": "TCP", "port": 21444}]}] if enabled else [])
+            wal, = [rule for rule in policy["ingress"] if rule["ports"] == [{"protocol": "TCP", "port": "postgres-wal"}]]
+            self.assertEqual(peer in wal["from"], enabled)
+            callers = [row for (kind, _), doc in objects.items() if kind == "ConfigMap"
+                       for config in (json.loads(doc.get("data", {}).get("config.json", "{}")),)
+                       for row in [config.get("allowedCallers", {}).get("migrationStageIssuer")] if row]
+            self.assertEqual(callers, [{"uri": "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database",
+                                        "spkiSha256": database.pin("openbao-platform-database-client")}] if enabled else [])
         grant_role = ("Role", "iori-cnpg-material-grants")
         slots = [f"iori-cnpg-material-slot-{i:x}" for i in range(16)]
         expected_rules = [

@@ -1417,10 +1417,10 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "1266f6878679aae560c509dccbca87870098b01e0e4db924d67042e227e55429"
+CERTIFICATE_BINDINGS_SHA256 = "7ddd52425f5533008fee36f4976a67f0838d83d02f3f8a91fec04c1856cababe"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "6018d87b048ea46f2e817aceaf75585eb81571921aaaa2fc97b4364cfeadda1a"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "077483035b5808c6b2b3352695d8cdb3148ea86037584587a26862a4506d39c4"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 
@@ -2571,10 +2571,10 @@ def verify_trust_manager_identity(pair):
 
 
 def verify_installed_certificates(items, managed=None, *, database=False):
-    counts = {"prt-iori": 35, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
+    counts = {"prt-iori": 34, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 2, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 49, "prt-cnpg": 9, "prt-openbao": 11})
+        counts.update({"prt-iori": 48, "prt-cnpg": 9, "prt-openbao": 11})
     total = sum(counts.values())
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256

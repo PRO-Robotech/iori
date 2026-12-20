@@ -2563,25 +2563,19 @@ class NamespaceChartTests(unittest.TestCase):
                                             "cnpg.io/instanceRole": "primary"}},
         }], "ports": [{"protocol": "TCP", "port": 5432}]}, policy["egress"])
 
-    def test_iori_migration_stage_uses_only_the_installed_wal_peer(self):
-        platform = "openbao-platform-controller"
+    def test_iori_without_enrolled_migration_issuers_has_no_stage_or_wal_access(self):
         values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
         self.publish_native_job_key()
-        self.render_database_qualification(values, error="requires the sealed OpenBao ConfigMap")
-        pins = self.publish_database_endpoints()
+        self.publish_database_endpoints()
         iori = self.render_database_qualification(values)
-        platform_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-openbao"}},
-                         "podSelector": {"matchLabels": {"app.kubernetes.io/name": platform,
-                                                          "app.kubernetes.io/instance": platform}}}
         policy = iori["NetworkPolicy", "iori-proxy"]["spec"]
-        self.assertIn({"to": [platform_peer], "ports": [{"protocol": "TCP", "port": 21444}]}, policy["egress"])
-        wal = next(rule for rule in policy["ingress"] if rule["ports"] == [{"protocol": "TCP", "port": "postgres-wal"}])
-        self.assertIn(platform_peer, wal["from"])
-        caller, = [row for (kind, _), doc in iori.items() if kind == "ConfigMap"
-                   for config in (json.loads(doc.get("data", {}).get("config.json", "{}")),)
-                   for row in [config.get("allowedCallers", {}).get("migrationStageIssuer")] if row]
-        self.assertEqual(caller, {"uri": "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database",
-                                  "spkiSha256": pins["openbao-platform-database-client.spki.sha256"]})
+        self.assertFalse(any(port["port"] == 21444 for rule in policy["egress"] for port in rule["ports"]))
+        wal, = [rule for rule in policy["ingress"] if rule["ports"] == [{"protocol": "TCP", "port": "postgres-wal"}]]
+        self.assertNotIn("openbao-platform-controller", json.dumps(wal))
+        for (kind, _), doc in iori.items():
+            if kind == "ConfigMap":
+                config = json.loads(doc.get("data", {}).get("config.json", "{}"))
+                self.assertNotIn("migrationStageIssuer", config.get("allowedCallers", {}))
 
     def test_openbao_cnpg_writer_fence_reuses_the_platform_pod(self):
         docs = self.render_openbao("iori-database", cnpgWriterFence={
