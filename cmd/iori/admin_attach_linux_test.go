@@ -348,6 +348,7 @@ func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {
 		{"env assign --reserve-only", "env assign "},
 		{"web check --env ien-0123456789abcdefg --component web", "web check --env ien-0123456789abcdefg --component web"},
 		{"web check --component web --notes-token-file private-value", "web check --component web --notes-token-file "},
+		{"web check --component web --note-ref private-value", "web check --component web --note-ref "},
 	} {
 		visible := adminConsoleVisiblePrefix([]byte(tc.line))
 		if got := tc.line[:visible]; got != tc.want {

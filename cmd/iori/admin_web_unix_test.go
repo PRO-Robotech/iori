@@ -335,7 +335,7 @@ func TestAdminWebExampleNotes(t *testing.T) {
 			switch test {
 			case "legacy-notes", "explicit-notes":
 				wantWrites, wantReads, wantStatus = 1, 1, 3
-				if result.NoteID != noteID {
+				if result.NoteID != noteID || result.NoteRef != written.Load().(adminWebNote).reference() {
 					t.Fatalf("note ID missing %+v %v", result, err)
 				}
 			case "bad-write-reply", "redirect-write":
@@ -358,6 +358,82 @@ func TestAdminWebExampleNotes(t *testing.T) {
 				t.Fatalf("readiness=%d creates=%d reads=%d", readiness.Load(), writes.Load(), reads.Load())
 			}
 		})
+	}
+}
+
+func TestAdminWebReadSavedNote(t *testing.T) {
+	saved := adminWebNote{ID: "ABCDEFGHIJKLMNO234567PQRST", Text: "Iori web check private-response"}
+	for _, test := range []string{"ok", "changed-id", "changed-content", "missing", "redirect", "assignment-change"} {
+		t.Run(test, func(t *testing.T) {
+			f := webFixture()
+			f.view.Current.Spec.Components[0].ReadinessProbe.Path = "/readyz"
+			if test == "assignment-change" {
+				f.readStatus = func(read int, status *ioriv1.RevisionStatus) {
+					if read == 3 {
+						status.CurrentAssignmentGeneration = proto.Int64(status.GetCurrentAssignmentGeneration() + 1)
+					}
+				}
+			}
+			options, ok := parseAdminWeb([]string{"check", "--env", "env/" + f.view.Environment.Id, "--component", "app", "--note-ref", saved.reference()})
+			if !ok || options.envID != f.view.Environment.Id {
+				t.Fatal("typed environment or note reference rejected")
+			}
+			var reads atomic.Int32
+			tr := adminWebTestTransport(t, adminWebHost, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+					t.Error("unexpected write or credential")
+					w.WriteHeader(400)
+					return
+				}
+				if r.RequestURI == "/readyz" {
+					w.WriteHeader(200)
+					return
+				}
+				if r.RequestURI != "/notes/"+saved.ID {
+					t.Error("unexpected path")
+					w.WriteHeader(400)
+					return
+				}
+				reads.Add(1)
+				note := saved
+				switch test {
+				case "changed-id":
+					note.ID = "ABCDEFGHIJKLMNOPQRSTUVWXY2"
+				case "changed-content":
+					note.Text += " changed"
+				case "missing":
+					w.WriteHeader(404)
+					return
+				case "redirect":
+					http.Redirect(w, r, "https://external.invalid/", 307)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]adminWebNote{"note": note})
+			}, false)
+			result, err := checkAdminWeb(t.Context(), f, tr, options)
+			if reads.Load() != 1 {
+				t.Fatal("saved note must be fetched exactly once")
+			}
+			if test == "ok" {
+				if err != nil || result.NoteID != saved.ID || result.NoteRef != saved.reference() || f.reads != 3 {
+					t.Fatalf("unexpected result %+v %v", result, err)
+				}
+			} else if err == nil || result != (adminWebResult{}) || strings.Contains(err.Error(), "private-response") {
+				t.Fatalf("expected a safe refusal, got %+v %v", result, err)
+			}
+		})
+	}
+	for _, tail := range [][]string{
+		{"--note-ref", saved.reference()},
+		{"--component", "app", "--note-ref", saved.reference(), "--notes-token-file", "name"},
+		{"--component", "app", "--note-ref", saved.reference(), "--note-ref", saved.reference()},
+		{"--component", "app", "--note-ref", saved.ID},
+		{"--component", "app", "--note-ref", "../../" + saved.reference()},
+		{"--component", "app", "--note-ref", saved.reference() + "?x"},
+	} {
+		if _, ok := parseAdminWeb(append([]string{"check", "--env", "env/ien-0123456789abcdefg"}, tail...)); ok {
+			t.Fatalf("accepted invalid options %v", tail)
+		}
 	}
 }
 

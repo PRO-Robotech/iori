@@ -26,7 +26,9 @@ import (
 const adminWebUsage = `web check --env ENV_ID [--component COMPONENT_ID]
     Check the current web component through its in-cluster HTTPS address.
 web check --env ENV_ID --component COMPONENT_ID --notes-token-file NAME
-    Also create and read one example note using an app token from a private console file.`
+    Also create and read one example note using an app token from a private console file.
+web check --env env/ENV_ID --component COMPONENT_ID --note-ref NOTE_REF
+    Read a previous example note and verify its ID and content without writing or sending a token.`
 
 const adminWebHostSuffix = ".prt-envoy.svc.cluster.local"
 
@@ -40,7 +42,7 @@ type adminWebReader interface {
 }
 
 type adminWebOptions struct {
-	envID, componentID, notesTokenFile string
+	envID, componentID, notesTokenFile, noteRef string
 }
 
 type adminWebResult struct {
@@ -48,6 +50,7 @@ type adminWebResult struct {
 	Revision   int64  `json:"revision,string"`
 	HTTPStatus int    `json:"httpStatus"`
 	NoteID     string `json:"noteId,omitempty"`
+	NoteRef    string `json:"noteRef,omitempty"`
 }
 
 func runAdminWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -98,6 +101,7 @@ func parseAdminWeb(args []string) (adminWebOptions, bool) {
 		value := args[i+1]
 		switch args[i] {
 		case "--env":
+			value = resourceArgument("env", value)
 			if options.envID != "" || !validPromotionEnvironmentID(value) {
 				return options, false
 			}
@@ -107,6 +111,11 @@ func parseAdminWeb(args []string) (adminWebOptions, bool) {
 				return options, false
 			}
 			options.componentID = value
+		case "--note-ref":
+			if options.noteRef != "" || !adminWebNoteReference.MatchString(value) {
+				return options, false
+			}
+			options.noteRef = value
 		case "--notes-token-file":
 			if options.notesTokenFile != "" || value == "iori" || !profileName.MatchString(value) {
 				return options, false
@@ -116,7 +125,8 @@ func parseAdminWeb(args []string) (adminWebOptions, bool) {
 			return options, false
 		}
 	}
-	return options, options.envID != "" && (options.notesTokenFile == "" || options.componentID != "")
+	return options, options.envID != "" && (options.notesTokenFile == "" || options.noteRef == "") &&
+		(options.notesTokenFile == "" && options.noteRef == "" || options.componentID != "")
 }
 
 func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.Transport, options adminWebOptions) (adminWebResult, error) {
@@ -143,7 +153,7 @@ func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.T
 	if app.GetRoute() == nil && (app.GetComponentId() != "app" || len(components) != 1) {
 		return zero, errors.New("Kind assigns an implicit HTTPS route only to a single web component named app. Inspect the selected component in describe env ENV_ID.")
 	}
-	if options.notesTokenFile != "" && path != "/readyz" {
+	if (options.notesTokenFile != "" || options.noteRef != "") && path != "/readyz" {
 		return zero, errors.New("The notes check requires the PostgreSQL example with readiness path /readyz.")
 	}
 
@@ -187,14 +197,18 @@ func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.T
 		return zero, err
 	}
 	result := adminWebResult{URL: endpoint.String(), Revision: revision, HTTPStatus: status}
-	if options.notesTokenFile != "" {
-		result.NoteID, err = checkAdminWebNotes(ctx, appTransport, endpoint, options.notesTokenFile)
+	if options.notesTokenFile != "" || options.noteRef != "" {
+		note, err := checkAdminWebNotes(ctx, appTransport, endpoint, options.notesTokenFile, options.noteRef)
 		if err != nil {
 			return zero, err
 		}
 		if err := confirm(); err != nil {
+			if options.noteRef != "" {
+				return zero, err
+			}
 			return zero, fmt.Errorf("A note was created before the final status check failed: %w", err)
 		}
+		result.NoteID, result.NoteRef = note.ID, note.reference()
 	}
 	return result, nil
 }
