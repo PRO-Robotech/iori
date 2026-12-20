@@ -1545,7 +1545,7 @@ class NamespaceChartTests(unittest.TestCase):
         stores = {
             "ledger": ["20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
                        "20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql",
-                       "20261220060000_kind_job_activation.sql"],
+                       "20261220060000_kind_job_activation.sql", "20261220100000_kind_job_outcome_readback.sql"],
             "plan": ["20261207020000_job_plans.sql"],
             "issuance": ["20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
                          "20261220090000_kind_job_native_issuance_readback.sql"],
@@ -1580,7 +1580,8 @@ class NamespaceChartTests(unittest.TestCase):
         refs = cluster["bootstrap"]["initdb"]["postInitApplicationSQLRefs"]["configMapRefs"]
         managed = {role["name"]: role for role in cluster["managed"]["roles"] if role["name"].startswith("iori_job_")}
         self.assertEqual(set(managed), {"iori_job_ledger", "iori_job_plan", "iori_job_issuance", "iori_job_activation",
-                                        "iori_job_migration", "iori_job_migration_reader", "iori_job_issuance_reader"})
+                                        "iori_job_migration", "iori_job_migration_reader", "iori_job_issuance_reader",
+                                        "iori_job_outcome_reader"})
         ordered = [ref["name"] for ref in refs]
         for required in ("iori-job-ledger-init", "iori-job-plan-init"):
             self.assertLess(ordered.index(required), ordered.index("iori-job-issuance-init"))
@@ -1593,6 +1594,28 @@ class NamespaceChartTests(unittest.TestCase):
             "hostssl iori iori_job_migration_reader 10.244.0.0/16 cert map=iori_migration_issuer"])
         self.assertEqual([r for r in postgres["pg_ident"] if "iori_job_migration_reader" in r], [
             "iori_migration_issuer openbao_platform_controller iori_job_migration_reader"])
+        self.assertEqual(managed["iori_job_outcome_reader"], {
+            "name": "iori_job_outcome_reader", "login": True, "inherit": True, "disablePassword": True,
+            "inRoles": ["iori_job_outcome_read_runtime"],
+            **{field: False for field in ("superuser", "createdb", "createrole", "replication", "bypassrls")},
+        })
+        self.assertEqual([r for r in postgres["pg_hba"] if "iori_job_outcome_reader" in r], [
+            "hostssl iori iori_job_outcome_reader ${podselector:iori-api} cert map=iori_api"])
+        self.assertEqual([r for r in postgres["pg_ident"] if "iori_job_outcome_reader" in r], [
+            "iori_api iori_api iori_job_outcome_reader"])
+        connections = docs["ConfigMap", "iori-api-postgres-connections"]["data"]
+        self.assertIn("postgresql://iori_api@", connections["runtime.dsn"])
+        self.assertEqual(connections["job-outcome.dsn"], connections["runtime.dsn"].replace(
+            "postgresql://iori_api@", "postgresql://iori_job_outcome_reader@"))
+        config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertEqual(config["platform"]["evidence"]["nativeJobOutcome"], {
+            "dsnFile": "/var/run/iori/api/job-outcome.dsn", "caFile": "/var/run/iori/api/pg-ca.crt",
+        })
+        volumes = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]["volumes"]
+        self.assertEqual([(v["name"], item["path"]) for v in volumes
+                          for src in v.get("projected", {}).get("sources", [])
+                          for item in src.get("configMap", {}).get("items", []) if item["key"] == "job-outcome.dsn"],
+                         [("material", "job-outcome.dsn")])
         for store, component in (("ledger", "iori-controller"), ("plan", "iori-proxy"),
                                  ("issuance", "iori-proxy"), ("issuance-reader", "iori-proxy"),
                                  ("activation", "iori-proxy"), ("migration", "iori-proxy")):
@@ -1665,6 +1688,22 @@ class NamespaceChartTests(unittest.TestCase):
                    AND NOT has_table_privilege('iori_job_issuance','iori_job_ledger.runs','SELECT,UPDATE')
                    AND NOT has_function_privilege('iori_job_plan',
                      'iori_job_issuance_native.record_native_receipt(bytea)','EXECUTE');
+            """), "t")
+            query("CREATE ROLE iori_job_outcome_reader LOGIN INHERIT PASSWORD NULL IN ROLE iori_job_outcome_read_runtime")
+            self.assertEqual(query("""
+                SELECT count(*) = 1 AND bool_and(p.proname = 'read_outcome' AND p.prosecdef
+                    AND has_function_privilege('iori_job_outcome_reader', p.oid, 'EXECUTE')
+                    AND NOT has_function_privilege('iori_job_ledger', p.oid, 'EXECUTE')
+                    AND NOT has_function_privilege('iori_job_issuance_reader', p.oid, 'EXECUTE'))
+                FROM pg_proc p WHERE p.pronamespace = 'iori_job_outcome_native'::regnamespace;
+            """), "t")
+            self.assertEqual(query("""
+                SELECT has_schema_privilege('iori_job_outcome_reader', 'iori_job_outcome_native', 'USAGE')
+                   AND NOT has_schema_privilege('iori_job_outcome_reader', 'iori_job_outcome_native', 'CREATE')
+                   AND has_function_privilege('iori_job_outcome_reader', 'pg_catalog.pg_control_system()', 'EXECUTE')
+                   AND NOT has_table_privilege('iori_job_outcome_reader', 'iori_job_ledger.outcomes', 'SELECT,INSERT,UPDATE,DELETE')
+                   AND NOT has_table_privilege('iori_job_outcome_reader', 'iori_job_ledger.runs', 'SELECT,INSERT,UPDATE,DELETE')
+                   AND NOT has_table_privilege('iori_job_outcome_reader', 'iori_job_ledger.gates', 'SELECT,INSERT,UPDATE,DELETE');
             """), "t")
             query("CREATE ROLE iori_job_migration_reader LOGIN INHERIT PASSWORD NULL IN ROLE iori_job_migration_read")
             self.assertEqual(query("""

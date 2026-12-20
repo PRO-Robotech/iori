@@ -17,7 +17,7 @@ def prepare_order_role_tls(openssl, data, postgresql):
     issue("req", "-x509", "-newkey", "ed25519", "-noenc", "-days", "1", "-subj", "/CN=iori-order-test-ca",
           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
           "-keyout", "ca.key", "-out", "ca.crt")
-    clients = ("iori_controller", "iori_proxy", "iori_database_qualification", "iori_database_qualification_directory",
+    clients = ("iori_api", "iori_controller", "iori_proxy", "iori_database_qualification", "iori_database_qualification_directory",
                "openbao_platform_controller")
     for name, purpose in (("localhost", "serverAuth"), *((client, "clientAuth") for client in clients)):
         extensions = ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature",
@@ -144,6 +144,7 @@ def assert_order_role_tls(test, admin, psql, port, tls, env, switch_to_qualifica
                               ("iori_job_plan", "iori_proxy", "iori_controller"),
                               ("iori_job_migration", "iori_proxy", "openbao_platform_controller"),
                               ("iori_job_migration_reader", "openbao_platform_controller", "iori_proxy"),
+                              ("iori_job_outcome_reader", "iori_api", "iori_proxy"),
                               ("iori_job_issuance_reader", "iori_proxy", "iori_controller"),
                               ("iori_job_issuance", "iori_proxy", "iori_controller")):
         with test.subTest(job_role=role, certificate=peer):

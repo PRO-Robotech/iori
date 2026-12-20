@@ -58,6 +58,9 @@ metadata:
 immutable: true
 data:
   {{- $host := printf "%s-rw.%s.svc" .Values.postgresql.name .Release.Namespace }}
+  {{- if include "iori.nativeJobsEnabled" . }}
+  job-outcome.dsn: {{ include "iori.apiPostgresDSN" (dict "host" $host "user" "iori_job_outcome_reader" "mount" "/var/run/iori/api") | quote }}
+  {{- end }}
   runtime.dsn: {{ include "iori.apiPostgresDSN" (dict "host" $host "user" "iori_api" "mount" "/var/run/iori/api") | quote }}
   dsn: {{ include "iori.apiPostgresDSN" (dict "host" $host "user" "iori_migrate" "mount" "/var/run/iori/migrate") | quote }}
 {{- end -}}
@@ -79,6 +82,9 @@ data:
     name: iori-api-postgres-connections
     items:
       - {key: {{ .dsn }}, path: {{ .dsn }}}
+      {{- if and (eq .dsn "runtime.dsn") (include "iori.nativeJobsEnabled" .root) }}
+      - {key: job-outcome.dsn, path: job-outcome.dsn}
+      {{- end }}
 {{- include "iori.postgresCASource" (dict "projected" (include "iori.useProjectedPins" .root) "cluster" "iori-postgres" "path" .ca)
       | mustFromJson | list | toYaml | nindent 0 }}
 - secret:
@@ -90,6 +96,7 @@ data:
 
 {{- define "iori.postgresComponentClients" -}}
 {{- dict
+    "iori-api" (dict "certificate" "iori-postgres-api" "commonName" "iori_api" "users" (list "iori_job_outcome_reader"))
     "iori-controller" (dict "certificate" "iori-controller-to-postgres-client" "commonName" "iori_controller"
                             "users" (list "iori_workload_fence" "iori_workload_plan" "iori_job_ledger" "iori_db_order_scope_registrar"))
     "iori-proxy" (dict "certificate" "iori-proxy-to-postgres-client" "commonName" "iori_proxy"

@@ -32,6 +32,15 @@
 {{- $nativeWorkloads := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $config }}
 {{- $platform := get $config "platform" | default dict }}
 {{- $evidence := get $platform "evidence" | default dict }}
+{{- if hasKey $evidence "nativeJobOutcome" }}
+  {{- fail "nativeJobOutcome is derived from the installed Job readback profile" }}
+{{- end }}
+{{- if include "iori.nativeJobsEnabled" . }}
+  {{- if not (and (hasKey $evidence "initialWorkloadReadback") .Values.postgresql.certificateAuthentication) }}
+    {{- fail "nativeJobs requires the API workload readback and CNPG certificate authentication" }}
+  {{- end }}
+  {{- $_ := set $evidence "nativeJobOutcome" (dict "dsnFile" "/var/run/iori/api/job-outcome.dsn" "caFile" "/var/run/iori/api/pg-ca.crt") }}
+{{- end }}
 {{- if hasKey $evidence "initialWorkloadReadback" }}
   {{- $profile := get $evidence "initialWorkloadReadback" }}
   {{- $placement := get (get $platform "placement" | default dict) "initialWorkload" | default dict }}

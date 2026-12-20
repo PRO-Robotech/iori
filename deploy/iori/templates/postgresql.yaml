@@ -80,6 +80,9 @@
   {{- $roles = append $roles (dict "name" "iori_vault_projection_proof" "inherit" true "inRoles" (list "iori_vault_projection_reader")) }}
   {{- $roles = append $roles (dict "name" "iori_vault_projection_reconcile" "inherit" true "inRoles" (list "iori_vault_projection_runtime")) }}
 {{- end }}
+{{- if hasKey $journals "job-ledger" }}
+  {{- $roles = append $roles (merge (dict "name" "iori_job_outcome_reader" "inherit" true "inRoles" (list "iori_job_outcome_read_runtime")) $restrictedRole) }}
+{{- end }}
 {{- if hasKey $journals "job-issuance" }}
   {{- $roles = append $roles (merge (dict "name" "iori_job_issuance_reader" "inherit" true "inRoles" (list "iori_job_issuance_native_reader")) $restrictedRole) }}
 {{- end }}
@@ -247,6 +250,10 @@ spec:
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
         {{- end }}
+        {{- if hasKey $journals "job-ledger" }}
+        - CREATE ROLE iori_job_outcome_read_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_job_outcome_read_runtime
+        {{- end }}
         {{- if hasKey $journals "job-issuance" }}
         - CREATE ROLE iori_job_issuance_native_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - CREATE ROLE iori_job_issuance_native_reader NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
@@ -398,7 +405,7 @@ data:
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_migration_read;
     {{- end }}
     {{- if eq $name "job-ledger" }}
-    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_activation_runtime;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_activation_runtime, iori_job_outcome_read_runtime;
     {{- end }}
     {{- if eq $name "workload-fence" }}
     GRANT USAGE ON SCHEMA iori_workload_fence TO iori_workload_fence_reader;
