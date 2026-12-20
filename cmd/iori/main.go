@@ -394,7 +394,7 @@ func parseCommand(args []string) (command, error) {
 			return cmd, flags.argumentError("invalid Iori profile name")
 		}
 		if cmd.expectedAccount != "" {
-			cmd.expectedAccount = strings.TrimPrefix(cmd.expectedAccount, "account/")
+			cmd.expectedAccount = resourceArgument("account", cmd.expectedAccount)
 			if !ids.IsValid(cmd.expectedAccount, "acc") {
 				return cmd, flags.argumentError("expected a Kaname account ID or account/ID")
 			}
@@ -475,6 +475,15 @@ func parseCommand(args []string) (command, error) {
 	if err := flags.validateOutput(cmd.output, formats...); err != nil {
 		return cmd, err
 	}
+	cmd.envID = resourceArgument("env", cmd.envID)
+	cmd.fromEnv = resourceArgument("env", cmd.fromEnv)
+	cmd.revision = resourceArgument("revision", cmd.revision)
+	switch cmd.name {
+	case "app list":
+		cmd.parentID = resourceArgument("project", cmd.parentID)
+	case "env list":
+		cmd.parentID = resourceArgument("app", cmd.parentID)
+	}
 	var required string
 	switch {
 	case cmd.name == "app list" && cmd.parentID == "":
@@ -509,8 +518,14 @@ func parseCommand(args []string) (command, error) {
 		(cmd.intentFile != "" || cmd.wait || !ids.IsValid(cmd.operationID, "ior")) {
 		return cmd, flags.argumentError("resume --operation requires a reservation ID and cannot use --intent-file or --wait")
 	}
-	if cmd.name == "audit list" && !validPromotionEnvironmentID(cmd.envID) {
+	if requiresEnv && cmd.name != "promote" && !jwsv1.ValidEnvironmentID(cmd.envID) {
 		return cmd, errors.New("invalid Iori environment ID")
+	}
+	if cmd.name == "app list" && !jwsv1.ValidID(cmd.parentID) {
+		return cmd, errors.New("invalid Iori project ID")
+	}
+	if cmd.name == "env list" && !jwsv1.ValidApplicationID(cmd.parentID) {
+		return cmd, errors.New("invalid Iori application ID")
 	}
 	var emptyPathFlag, invalidRecoveryFlag bool
 	flags.Visit(func(f *flag.Flag) {
@@ -529,7 +544,7 @@ func parseCommand(args []string) (command, error) {
 		return cmd, flags.argumentError("resume --operation requires a reservation ID and cannot use --wait or --timeout")
 	}
 	if cmd.name == "rollback" {
-		number := parseRevisionNumber(rollbackTo)
+		number := parseRevisionNumber(resourceArgument("revision", rollbackTo))
 		if number == 0 {
 			return cmd, errors.New("invalid Iori rollback revision")
 		}
@@ -552,7 +567,7 @@ func parseStatus(cmd *command, flags *commandFlags, args []string) (command, err
 	var suppliedEnv bool
 	flags.Func("env", "environment ID or env/ENV_ID", func(value string) error {
 		suppliedEnv = true
-		cmd.envID = strings.TrimPrefix(value, "env/")
+		cmd.envID = resourceArgument("env", value)
 		return nil
 	})
 	flags.StringVar(&cmd.revision, "revision", "", "revision number")
@@ -580,6 +595,7 @@ func parseStatus(cmd *command, flags *commandFlags, args []string) (command, err
 	if !jwsv1.ValidEnvironmentID(cmd.envID) {
 		return *cmd, flags.argumentError("specify one environment as env/ENV_ID, env ENV_ID or --env ENV_ID")
 	}
+	cmd.revision = resourceArgument("revision", cmd.revision)
 	return *cmd, nil
 }
 

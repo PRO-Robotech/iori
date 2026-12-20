@@ -96,6 +96,8 @@ func parseVaultCommand(cmd *command, flags *commandFlags, args []string, kind, a
 		}
 		return *cmd, nil
 	}
+	cmd.envID = resourceArgument("env", cmd.envID)
+	cmd.vaultID = resourceArgument(kind, cmd.vaultID)
 	if (action == "list" || action == "create") && !validPromotionEnvironmentID(cmd.envID) {
 		return *cmd, errors.New("invalid Iori environment ID")
 	}

@@ -142,7 +142,7 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 		t.Fatalf("operation get failed with code %d, diagnostics %s", code, diagnostics.String())
 	}
 	out.Reset()
-	if code := run(t.Context(), []string{"spec", "validate", "--env", environmentID, "--spec", specPath}, &out, &diagnostics); code != 0 ||
+	if code := run(t.Context(), []string{"spec", "validate", "--env", "env/" + environmentID, "--spec", specPath}, &out, &diagnostics); code != 0 ||
 		!strings.Contains(out.String(), `"normalizationVersion":"1"`) || calls.Load() != 2 {
 		t.Fatalf("spec validate failed with code %d, diagnostics %s", code, diagnostics.String())
 	}
@@ -177,7 +177,7 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 			Environments  []struct{ ID, Registration string }
 			NextPageToken string
 		}
-		if code := run(t.Context(), []string{"env", "list", "--app", applicationID, "--page-size", "0", "--output", "json"}, &output, &diagnostics); code != 0 ||
+		if code := run(t.Context(), []string{"env", "list", "--app", "app/" + applicationID, "--page-size", "0", "--output", "json"}, &output, &diagnostics); code != 0 ||
 			json.Unmarshal(output.Bytes(), &envPage) != nil || len(envPage.Environments) != 1 ||
 			envPage.Environments[0].ID != environmentID || envPage.Environments[0].Registration != "pending" || envPage.NextPageToken != cursor || diagnostics.Len() != 0 {
 			t.Fatalf("env list exited %d, output %s, diagnostics %s", code, &output, &diagnostics)
@@ -196,6 +196,7 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 		want, hint string
 	}{
 		{[]string{"get", "apps", "--project", "prj00000000000000001"}, "REGISTRATION", ""},
+		{[]string{"app", "list", "--project", "project/prj00000000000000001"}, applicationID, ""},
 		{[]string{"get", "app", applicationID, "-o", "name"}, "app/" + applicationID, ""},
 		{[]string{"get", "envs", "--app", applicationID, "--page-size", "0"}, "pending", "nextPageToken"},
 		{[]string{"get", "env", environmentID, "-o", "wide"}, "absent", ""},

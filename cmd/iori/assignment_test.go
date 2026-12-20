@@ -67,7 +67,7 @@ func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
 		fmt.Fprint(w, assignmentOperation(operationID, "fixture-user"))
 	})
 
-	args := []string{"env", "assign", "--env", reservationEnv, "--controller", controller, "--intent-file", intentPath}
+	args := []string{"env", "assign", "--env", "env/" + reservationEnv, "--controller", controller, "--intent-file", intentPath}
 	resumeArgs := []string{"resume", "--intent-file", intentPath}
 	var out, diagnostic bytes.Buffer
 	if code := run(t.Context(), args, &out, &diagnostic); code != 2 || posts.Load() != 0 {

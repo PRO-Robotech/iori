@@ -154,7 +154,7 @@ components:
 
 	var out bytes.Buffer
 	diagnostics := &intentLog{path: intentPath, seen: &seenPath}
-	if code := run(t.Context(), []string{"deploy", "--env", environmentID, "--spec", specPath,
+	if code := run(t.Context(), []string{"deploy", "--env", "env/" + environmentID, "--spec", specPath,
 		"--intent-file", intentPath, "--write-precondition-file", preconditionPath}, &out, diagnostics); code != 10 || out.Len() != 0 || calls.Load() != 1 {
 		t.Fatalf("lost response did not leave a recoverable intent, code %d, diagnostics %s", code, diagnostics.String())
 	}

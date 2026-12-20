@@ -44,6 +44,7 @@ func parseAssignmentCommand(cmd *command, flags *commandFlags, args []string) (c
 	if err != nil || strconv.FormatInt(expected, 10) != generation {
 		return *cmd, errors.New("provide the expected Iori assignment generation")
 	}
+	input.EnvironmentID = resourceArgument("env", input.EnvironmentID)
 	input.ExpectedGeneration = expected
 	cmd.assignment, err = ioriclient.PrepareAssignment(input)
 	return *cmd, err

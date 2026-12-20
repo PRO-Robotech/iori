@@ -59,6 +59,7 @@ func TestStatusOutputFormats(t *testing.T) {
 	}
 	for _, tc := range []struct{ args, want string }{
 		{exact + " -o json", plain},
+		{"status env/" + getTestEnv + " --revision revision/" + describeTestRevision, plain},
 		{exact + " -o table", statusOutputTable},
 		{exact + " --output=wide", statusOutputWide},
 		{"status --env " + getTestEnv + " -o table",

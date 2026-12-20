@@ -144,6 +144,11 @@ func TestGetRevisionsProjectsOnlyMetadata(t *testing.T) {
 	if code := run(t.Context(), args, &out, &diag); code != 0 || out.String() != jsonEntry(latest)+"\n" || diag.Len() != 0 {
 		t.Fatalf("name round trip exited %d, stdout %q, stderr %q", code, &out, &diag)
 	}
+	out.Reset()
+	args = strings.Fields("spec show --env env/" + getTestEnv + " --revision " + firstName)
+	if code := run(t.Context(), args, &out, &diag); code != 0 || !strings.Contains(out.String(), `"revision":"9223372036854775807"`) || diag.Len() != 0 {
+		t.Fatalf("spec show with the same name exited %d, stdout %q, stderr %q", code, &out, &diag)
+	}
 }
 
 func TestGetRevisionsEmptyHistory(t *testing.T) {

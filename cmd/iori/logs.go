@@ -75,6 +75,9 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if err := flags.validateOutput(cmd.output, formats...); err != nil {
 		return cmd, err
 	}
+	if !shortForm {
+		cmd.envID = resourceArgument("env", cmd.envID)
+	}
 	if cmd.envID == "" {
 		return cmd, flags.argumentError("missing required flag --env")
 	}

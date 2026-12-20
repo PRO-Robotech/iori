@@ -5,6 +5,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +82,49 @@ func TestStatusSelectorsKeepExactRevisionAndWatchOptions(t *testing.T) {
 			!cmd.watch || cmd.timeout != 90*time.Second || cmd.output != "wide" {
 			t.Fatalf("%q parsed as %+v, error = %v", args, cmd, err)
 		}
+	}
+}
+
+func TestResourceFlagsRejectInvalidReferences(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", directory)
+	intent := filepath.Join(directory, "intent.json")
+	const env = "env/" + logEnvironment
+	const secret = "secret/" + vaultReadTestSecret
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"wrong kind", []string{"audit", "list", "--env", "app/" + logEnvironment}, "invalid Iori environment ID"},
+		{"nested environment", []string{"deploy", "--env", "env/" + env, "--spec", "missing", "--intent-file", intent}, "invalid Iori environment ID"},
+		{"empty environment", []string{"logs", "db", "--env", "env/", "--database", "orders-db"}, "invalid Iori environment ID"},
+		{"wrong project kind", []string{"app", "list", "--project", "account/" + reservationProject}, "invalid Iori project ID"},
+		{"nested app", []string{"env", "list", "--app", "app/app/" + reservationApp}, "invalid Iori application ID"},
+		{"empty revision", []string{"status", "--env", env, "--revision", "revision/"}, "invalid Iori revision"},
+		{"nested revision", []string{"spec", "show", "--env", env, "--revision", "revision/revision/2"}, "invalid Iori revision"},
+		{"wrong revision kind", []string{"rollback", "--env", env, "--to", "env/2", "--intent-file", intent}, "invalid Iori rollback revision"},
+		{"matching promotion environments", []string{"promote", "--from-env", env, "--env", logEnvironment, "--revision", "revision/2",
+			"--spec", "missing", "--intent-file", intent}, "requires two different environment IDs"},
+		{"two status target forms", []string{"status", env, "--env", env}, "use either a positional environment reference or --env"},
+		{"wrong Vault kind", []string{"secret", "delete", "--secret", "config/" + vaultReadTestSecret,
+			"--expected-version", "1", "--intent-file", intent}, "invalid Iori Vault item ID"},
+		{"nested Vault reference", []string{"secret", "delete", "--secret", "secret/" + secret,
+			"--expected-version", "1", "--intent-file", intent}, "invalid Iori Vault item ID"},
+		{"empty Vault reference", []string{"secret", "delete", "--secret", "secret/",
+			"--expected-version", "1", "--intent-file", intent}, "invalid Iori Vault item ID"},
+		{"protected write version", []string{"secret", "delete", "--secret", secret,
+			"--expected-version", "revision/1", "--intent-file", intent}, "invalid Iori Vault item version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			if code := run(t.Context(), tc.args, &out, &diagnostics); code != 2 || out.Len() != 0 || !strings.Contains(diagnostics.String(), tc.want) {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, &out, &diagnostics)
+			}
+			if _, err := os.Lstat(intent); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("invalid command created an intent: %v", err)
+			}
+		})
 	}
 }
 

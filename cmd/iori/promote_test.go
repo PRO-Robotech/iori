@@ -159,7 +159,7 @@ func TestPromoteFreezesConfirmedSourceAndReplaysWithoutSourceReads(t *testing.T)
 	writeFixture(t, specPath, fmt.Appendf(nil, `{"schemaVersion":"1","components":[{"componentId":"api","kind":"worker",`+
 		`"replicas":4,"image":"registry.example/team/target@%s"}]}`, digest))
 
-	args := []string{"promote", "--from-env", sourceID, "--revision", "3", "--env", targetID, "--spec", specPath, "--intent-file", intentPath}
+	args := []string{"promote", "--from-env", "env/" + sourceID, "--revision", "revision/3", "--env", "env/" + targetID, "--spec", specPath, "--intent-file", intentPath}
 	var out, diagnostics bytes.Buffer
 	for _, failure := range []struct {
 		name, message, timeout string

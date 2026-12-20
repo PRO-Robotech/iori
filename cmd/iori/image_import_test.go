@@ -35,7 +35,7 @@ const (
 )
 
 func TestImageImportCommandValidatesCoordinates(t *testing.T) {
-	args := []string{"image", "import", "--app", reservationApp, "--source", fixtureImportSource}
+	args := []string{"image", "import", "--app", "app/" + reservationApp, "--source", fixtureImportSource}
 	cmd, err := parseCommand(append(args, "--profile", "selected", "--output", "json"))
 	if err != nil || cmd.profile != "selected" || cmd.imageImport.applicationID != reservationApp || cmd.imageImport.digest != fixtureImportDigest {
 		t.Fatalf("unexpected image import arguments: %v", err)

@@ -40,7 +40,7 @@ func TestAuditListUsesPrimaryProfileAndPaginates(t *testing.T) {
 		}
 	}))
 	var output, diagnostics bytes.Buffer
-	args := []string{"audit", "list", "--env", auditTestEnv, "--page-size", "1", "--profile", "fixture"}
+	args := []string{"audit", "list", "--env", "env/" + auditTestEnv, "--page-size", "1", "--profile", "fixture"}
 	if code := run(t.Context(), args, &output, &diagnostics); code != 0 || diagnostics.Len() != 0 {
 		t.Fatalf("audit list exited %d, diagnostics %s", code, &diagnostics)
 	}

@@ -165,14 +165,14 @@ func testRollbackResume(t *testing.T, phase string) {
 	writeFixture(t, filepath.Join(profileDir, "fixture.json"), profileJSON)
 
 	var out, diagnostics bytes.Buffer
-	if code := run(t.Context(), []string{"rollback", "--env", envID, "--to", "02", "--intent-file", intentPath}, &out, &diagnostics); code != 2 || out.Len() != 0 {
+	if code := run(t.Context(), []string{"rollback", "--env", "env/" + envID, "--to", "revision/02", "--intent-file", intentPath}, &out, &diagnostics); code != 2 || out.Len() != 0 {
 		t.Fatalf("noncanonical revision returned code %d, diagnostics %s", code, diagnostics.String())
 	}
 	if _, err := os.Stat(intentPath); !os.IsNotExist(err) {
 		t.Fatalf("invalid rollback created an intent: %v", err)
 	}
 	diagnostics.Reset()
-	if code := run(t.Context(), []string{"rollback", "--env", envID, "--to", "2", "--intent-file", intentPath}, &out, &diagnostics); code != 10 ||
+	if code := run(t.Context(), []string{"rollback", "--env", "env/" + envID, "--to", "revision/2", "--intent-file", intentPath}, &out, &diagnostics); code != 10 ||
 		out.Len() != 0 || !strings.Contains(diagnostics.String(), intentPath) {
 		t.Fatalf("rollback did not leave a recoverable intent on response loss, code %d, diagnostics %s", code, diagnostics.String())
 	}

@@ -43,7 +43,7 @@ func TestVaultReadCommands(t *testing.T) {
 	}{
 		{"secret list", "GET", "/iori/v1/secrets?environmentId=" + vaultReadTestEnvironment + "&pageSize=1", "",
 			`{"secrets":[],"nextPageToken":"` + cursor + `"}`, `"secrets":[]`,
-			[]string{"secret", "list", "--env", vaultReadTestEnvironment, "--page-size", "1"}, false},
+			[]string{"secret", "list", "--env", "env/" + vaultReadTestEnvironment, "--page-size", "1"}, false},
 		{"config list", "GET", "/iori/v1/configs?environmentId=" + vaultReadTestEnvironment, "",
 			`{"configs":[` + config + `]}`, `"configs":[`,
 			[]string{"config", "list", "--env", vaultReadTestEnvironment}, false},
@@ -54,10 +54,10 @@ func TestVaultReadCommands(t *testing.T) {
 			[]string{"config", "get", "--config", vaultReadTestConfig}, false},
 		{"config values", "GET", "/iori/v1/configs/" + vaultReadTestConfig + "?includeValues=true", "",
 			`{"config":` + config + `,"values":` + vaultReadTestValues + `}`, `"config":{`,
-			[]string{"config", "get", "--config", vaultReadTestConfig, "--include-values"}, true},
+			[]string{"config", "get", "--config", "config/" + vaultReadTestConfig, "--include-values"}, true},
 		{"secret version", "POST", "/iori/v1/secrets/" + vaultReadTestSecret + ":readValue", `{"version":"` + vaultReadTestVersion + `"}`,
 			`{"secret":` + secret + `,"values":` + vaultReadTestValues + `}`, `"secret":{`,
-			[]string{"secret", "read", "--secret", vaultReadTestSecret, "--version", vaultReadTestVersion}, true},
+			[]string{"secret", "read", "--secret", "secret/" + vaultReadTestSecret, "--version", vaultReadTestVersion}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			directory := protectedFixtureDir(t)
@@ -206,7 +206,7 @@ func TestVaultReadRefusesExistingOutputsBeforeRequest(t *testing.T) {
 	}
 	for _, target := range []string{existing, symlink, directory, filepath.Join(parentLink, "new")} {
 		var stdout, stderr bytes.Buffer
-		args := []string{"secret", "read", "--secret", vaultReadTestSecret, "--version", "1", "--out-file", target}
+		args := []string{"secret", "read", "--secret", "secret/" + vaultReadTestSecret, "--version", "1", "--out-file", target}
 		if code := run(t.Context(), args, &stdout, &stderr); code != 2 || stdout.Len() != 0 || calls.Load() != 0 {
 			t.Fatalf("unsafe destination exited %d after %d requests", code, calls.Load())
 		}

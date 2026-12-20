@@ -84,11 +84,11 @@ func TestVaultCLIWriteRoutes(t *testing.T) {
 				var args []string
 				switch tc.action {
 				case "create":
-					args = []string{"--env", writeVaultEnv, "--name", "example", "--values-file", valuesPath}
+					args = []string{"--env", "env/" + writeVaultEnv, "--name", "example", "--values-file", valuesPath}
 				case "update":
-					args = []string{"--" + kind, item, "--expected-version", "1", "--values-file", valuesPath}
+					args = []string{"--" + kind, kind + "/" + item, "--expected-version", "1", "--values-file", valuesPath}
 				case "delete":
-					args = []string{"--" + kind, item, "--expected-version", "1"}
+					args = []string{"--" + kind, kind + "/" + item, "--expected-version", "1"}
 				}
 				args = append([]string{kind, tc.action}, args...)
 				args = append(args, "--intent-file", intentPath)

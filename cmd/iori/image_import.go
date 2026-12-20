@@ -69,6 +69,7 @@ func parseImageImportCommand(cmd *command, flags *commandFlags, args []string) (
 	if err := flags.validateOutput(cmd.output, "json"); err != nil {
 		return *cmd, err
 	}
+	options.applicationID = resourceArgument("app", options.applicationID)
 	if !jwsv1.ValidApplicationID(options.applicationID) {
 		return *cmd, errors.New("image import requires --app APP_ID and --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST")
 	}

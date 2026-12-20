@@ -70,7 +70,11 @@ func TestLogsCommandsUseProfileAndScopedRoutes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("IORI_PROFILE", "missing-default-profile")
-			args := []string{"logs", tc.name, "--env", logEnvironment, "--start", "1700000000",
+			environment := logEnvironment
+			if tc.database != "" {
+				environment = "env/" + environment
+			}
+			args := []string{"logs", tc.name, "--env", environment, "--start", "1700000000",
 				"--end", "1700000120", "--limit", "2", "--profile", "fixture", "--output", "json"}
 			want := url.Values{"start": {"1700000000"}, "end": {"1700000120"}, "limit": {"2"}}
 			if tc.database != "" {
@@ -158,6 +162,7 @@ func TestLogsRejectInvalidArgumentsBeforeNetwork(t *testing.T) {
 		{"invalid env", []string{"build", "--env", "private-path/query"}},
 		{"missing database", []string{"db", "--env", logEnvironment}},
 		{"invalid database", []string{"db", "--env", logEnvironment, "--database", "orders&limit=1"}},
+		{"database source reference", []string{"db", "--env", "env/" + logEnvironment, "--database", "database/" + dbCatalogSource}},
 		{"database on ingress", []string{"ingress", "--env", logEnvironment, "--database", "orders"}},
 		{"database on build", []string{"build", "--env", logEnvironment, "--database", "orders"}},
 		{"database on app", []string{"app", "--env", logEnvironment, "--database", "orders"}},
