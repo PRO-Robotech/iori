@@ -296,17 +296,17 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 				olderTarget := proto.CloneOf(f.live)
 				olderTarget.LiveWorkloadIdentity = proto.CloneOf(newTarget.LiveWorkloadIdentity)
 				var projectTokens, targetTokens []string
-				var walks, initialReads int
+				var normalWalks, replacementWalks, initialReads int
 				if tc.slotAdvance {
 					f.editEnrollment = func(prepared *InstallationWorkloadEnrollment) {
-						if walks > 1 && !tc.slotAgain {
+						if replacementWalks > 0 && !tc.slotAgain {
 							return
 						}
 						owner := prepared.Owner
 						key := workloadfence.Key{InstallationID: owner.InstallationID, OwnerID: "owner", TargetID: owner.Target.TargetID, Address: store.Address(owner.Address)}
 						config := workloadeffectapi.Config{ControllerID: owner.ControllerID, ComponentID: owner.OrdinaryWorkloadComponentID}
 						local, err := workloadeffectapi.NewLocal(config, key, func(callCtx context.Context, got workloadfence.Pair) (workloadeffectapi.Owner, workloadeffectapi.Previewer, func(), error) {
-							if walks > 1 {
+							if replacementWalks > 0 {
 								return nil, nil, nil, workloadfence.ErrStale
 							}
 							want := workloadfence.Pair{Generation: 1, Revision: 1, TargetsDigest: f.live.GetProtectedTargetsDigest()}
@@ -323,13 +323,18 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 						prepared.Owner.Transport = local
 					}
 				}
-				f.reader.listProjects = func(_ context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+				f.reader.listProjects = func(listCtx context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
 					token := request.GetPageToken()
 					projectTokens = append(projectTokens, token)
 					switch token {
 					case "":
-						walks++
-						if walks == 2 && tc.swapReceipt {
+						_, replay := listCtx.Deadline()
+						if replay {
+							replacementWalks++
+						} else {
+							normalWalks++
+						}
+						if replay && tc.swapReceipt {
 							owner := f.enrollment.Owners[0]
 							path := initialSlotReceiptPath(f.directory, owner.Scope)
 							var receipt InitialSlotReceipt
@@ -357,14 +362,14 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 						return nil, errAssignedProjects
 					}
 				}
-				f.reader.list = func(_ context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+				f.reader.list = func(listCtx context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
 					token := request.GetPageToken()
 					targetTokens = append(targetTokens, token)
 					if token == "" {
 						return &ioriv1.ListTargetsResponse{NextPageToken: proto.String("target-page")}, nil
 					}
 					row := proto.CloneOf(f.live.GetTarget())
-					if walks > 1 {
+					if _, replay := listCtx.Deadline(); replay {
 						row = proto.CloneOf(newTarget.GetTarget())
 						if tc.replacement != 0 {
 							row.Revision = proto.Int64(tc.replacement)
@@ -379,7 +384,8 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 					return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{row}}, nil
 				}
 				f.reader.get = func(readCtx context.Context, _ string) (*ioriv1.ControllerTarget, error) {
-					if walks == 1 {
+					_, replay := readCtx.Deadline()
+					if !replay {
 						initialReads++
 						if tc.opening != nil {
 							if tc.deadline {
@@ -394,11 +400,11 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 							return nil, tc.recheckErr
 						}
 					}
-					if walks > 1 && tc.deadline {
+					if replay && tc.deadline {
 						<-readCtx.Done()
 						return nil, readCtx.Err()
 					}
-					if walks > 1 && tc.nextGet != nil {
+					if replay && tc.nextGet != nil {
 						return nil, tc.nextGet
 					}
 					return proto.CloneOf(newTarget), nil
@@ -410,6 +416,9 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 				}()
 				initial := <-output
 				result := <-output
+				for !result.validation && !result.restarting {
+					result = <-output
+				}
 				restarted := result.restarting
 				if restarted {
 					result = <-output
@@ -419,12 +428,17 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 				if initial.err != nil || initial.validation || len(initial.targets) != 1 || initial.targets[0].version().Revision != 1 {
 					t.Fatalf("fixture did not list revision 1: %+v", initial)
 				}
-				wantProjectTokens, wantTargetTokens := []string{"", "project-page"}, []string{"", "target-page"}
-				if tc.restart {
-					wantProjectTokens = append(wantProjectTokens, wantProjectTokens...)
-					wantTargetTokens = append(wantTargetTokens, wantTargetTokens...)
+				wantNormalWalks, wantReplacementWalks := 1, 0
+				if tc.deadline {
+					wantNormalWalks += int((installationDiscoveryRefresh / 2) / pollTestInterval)
 				}
-				if !slices.Equal(projectTokens, wantProjectTokens) || !slices.Equal(targetTokens, wantTargetTokens) ||
+				if tc.restart {
+					wantReplacementWalks = 1
+				}
+				wantProjectTokens := slices.Repeat([]string{"", "project-page"}, wantNormalWalks+wantReplacementWalks)
+				wantTargetTokens := slices.Repeat([]string{"", "target-page"}, wantNormalWalks+wantReplacementWalks)
+				if normalWalks != wantNormalWalks || replacementWalks != wantReplacementWalks ||
+					!slices.Equal(projectTokens, wantProjectTokens) || !slices.Equal(targetTokens, wantTargetTokens) ||
 					!result.validation || restarted != tc.restart || result.replaced != tc.restart {
 					t.Fatalf("project cursors %v, target cursors %v, result %+v", projectTokens, targetTokens, result)
 				}

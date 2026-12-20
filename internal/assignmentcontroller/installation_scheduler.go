@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,6 +48,13 @@ type installationListing struct {
 	advance    *nativeDiscoveryAdvance
 	listTime   time.Duration
 	checkTime  time.Duration
+}
+
+type installationValidation struct {
+	basis      installationListing
+	listedAt   time.Time
+	startedAt  time.Time
+	superseded bool
 }
 
 type queuedInstallationTarget struct {
@@ -247,7 +255,13 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 // checks its own current enrollment before attempting any effect.
 func (c *Controller) listNativeInstallation(ctx context.Context, interval time.Duration, output chan<- installationListing) {
 	ctx = controllertarget.WithInstallationDiscoveryReadRetries(ctx)
+	var validator sync.WaitGroup
+	defer validator.Wait()
+	checked := make(chan installationListing, 1)
+	var pending *installationValidation
 	var refreshAt time.Time
+	poll := time.NewTimer(0)
+	defer poll.Stop()
 	send := func(result installationListing) bool {
 		select {
 		case output <- result:
@@ -257,40 +271,61 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 		}
 	}
 	for ctx.Err() == nil {
-		started := time.Now()
-		listing := c.collectNativeListing(ctx, interval, false)
-		listing.listTime = time.Since(started)
-		if ctx.Err() != nil || !send(listing) {
+		select {
+		case <-ctx.Done():
 			return
-		}
-		if listing.err != nil {
-			refreshAt = time.Time{}
-		} else if !time.Now().Before(refreshAt) {
-			checking := time.Now()
-			validation := c.validateNativeListing(ctx, listing.targets, nil)
+		case <-poll.C:
+			started := time.Now()
+			listing := c.collectNativeListing(ctx, interval, false)
+			listing.listTime = time.Since(started)
+			if ctx.Err() != nil || !send(listing) {
+				return
+			}
+			poll.Reset(interval)
+			if listing.err != nil {
+				refreshAt = time.Time{}
+			}
+			if pending != nil {
+				// Only a successful validation of the inventory still visible
+				// to discovery can renew readiness.
+				pending.superseded = pending.superseded || listing.err != nil ||
+					!slices.EqualFunc(pending.basis.targets, listing.targets, func(a, b targetCandidate) bool {
+						return a.foreign == b.foreign && proto.Equal(a.summary, b.summary)
+					})
+			} else if listing.err == nil && !time.Now().Before(refreshAt) {
+				// The normal LIST cadence can continue while a single read-only
+				// validation waits on a protected owner or target read.
+				pending = &installationValidation{basis: listing, listedAt: started, startedAt: time.Now()}
+				validator.Go(func() { checked <- c.validateNativeListing(ctx, listing.targets, nil) })
+			}
+		case validation := <-checked:
 			if ctx.Err() != nil {
 				return
 			}
 			if validation.advance != nil {
 				// The restart uses the remainder of this discovery refresh window.
-				deadline := started.Add(installationDiscoveryRefresh)
+				deadline := pending.listedAt.Add(installationDiscoveryRefresh)
 				if time.Now().Before(deadline) {
 					if !send(installationListing{restarting: true, advance: validation.advance}) {
 						return
 					}
-					validation = c.restartNativeListing(ctx, interval, deadline, listing.targets, validation.advance)
+					// Keep the replacement walk exclusive on the LIST path. Its
+					// successful validation can replace a superseded result.
+					validation = c.restartNativeListing(ctx, interval, deadline, pending.basis.targets, validation.advance)
+					poll.Reset(interval)
 				}
 			}
-			validation.listTime, validation.checkTime = listing.listTime, time.Since(checking)
+			if pending.superseded && validation.err == nil && !validation.replaced {
+				validation.err = errTargetChanged
+			}
+			validation.listTime, validation.checkTime = pending.basis.listTime, time.Since(pending.startedAt)
+			pending = nil
 			if !send(validation) {
 				return
 			}
 			if validation.err == nil {
 				refreshAt = time.Now().Add(installationDiscoveryRefresh)
 			}
-		}
-		if !waitForPoll(ctx, interval) {
-			return
 		}
 	}
 }

@@ -364,6 +364,112 @@ func TestNativeInstallationListingFailureClearsPreviouslyValidatedReadiness(t *t
 	})
 }
 
+func TestNativeInstallationListsIndependentApplicationDuringValidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := time.Now()
+		first, second := pollTestRow(1, 1), pollTestRow(2, 2)
+		validationStarted := make(chan struct{}, 1)
+		newAttempt := make(chan time.Duration, 1)
+		var discovery context.Context
+		controller := pollTestController(func(ctx context.Context) (*ioriv1.ListTargetsResponse, error) {
+			if discovery == nil {
+				discovery = ctx
+			}
+			rows := []*ioriv1.ControllerTargetSummary{first}
+			if time.Since(started) >= pollTestInterval {
+				rows = append(rows, second)
+			}
+			return &ioriv1.ListTargetsResponse{Targets: rows}, nil
+		}, func(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
+			if ctx == discovery && environment == first.Address.EnvironmentId {
+				validationStarted <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return nil, errPollTestAttempt
+		})
+		controller.account.workloadFactory = &InstallationWorkloadFactory{}
+		controller.account.template.Owners = []Owner{{}}
+		done := make(chan error, 1)
+		go func() {
+			done <- controller.RunInstallation(ctx, pollTestInterval, func(event Event) {
+				if event.Address.EnvironmentID == second.Address.EnvironmentId {
+					newAttempt <- time.Since(started)
+					cancel()
+				}
+			}, func(err error) {
+				t.Errorf("incomplete validation published readiness: %v", err)
+			})
+		}()
+		<-validationStarted
+		time.Sleep(2 * pollTestInterval)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case elapsed := <-newAttempt:
+			if elapsed != pollTestInterval {
+				t.Fatalf("independent application dispatched at %s, wanted %s", elapsed, pollTestInterval)
+			}
+		default:
+			t.Fatal("independent application waited for unrelated discovery validation")
+		}
+	})
+}
+
+func TestNativeInstallationOnlyConfirmsValidationForCurrentInventory(t *testing.T) {
+	f := newFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		const slowRead = 5 * pollTestInterval / 2
+		ctx, cancel := context.WithTimeout(t.Context(), 6*pollTestInterval)
+		defer cancel()
+		started := time.Now()
+		first, second := pollTestRow(1, 2), pollTestRow(2, 2)
+		first.Mode, second.Mode = f.live.Target.Mode, f.live.Target.Mode
+		controller := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) {
+			rows := []*ioriv1.ControllerTargetSummary{first}
+			if time.Since(started) >= pollTestInterval {
+				rows = append(rows, second)
+			}
+			return &ioriv1.ListTargetsResponse{Targets: rows}, nil
+		}, func(_ context.Context, environment string) (*ioriv1.ControllerTarget, error) {
+			if time.Now().Equal(started) {
+				time.Sleep(slowRead)
+			}
+			target := proto.CloneOf(f.live)
+			if environment == first.Address.EnvironmentId {
+				target.Target = first
+			} else {
+				target.Target = second
+			}
+			return target, nil
+		})
+		controller.account.template.Owners = f.enrollment.Owners
+		output := make(chan installationListing)
+		go func() {
+			defer close(output)
+			controller.listNativeInstallation(ctx, pollTestInterval, output)
+		}()
+		var results []error
+		var confirmedAt time.Duration
+		for listing := range output {
+			if listing.validation {
+				results = append(results, listing.err)
+				if listing.err == nil {
+					confirmedAt = time.Since(started)
+					cancel()
+				}
+			}
+		}
+		if !slices.Equal(results, []error{errTargetChanged, nil}) || confirmedAt != 3*pollTestInterval {
+			t.Fatalf("validation of the current inventory completed at %s, results %v", confirmedAt, results)
+		}
+	})
+}
+
 func TestNativeInstallationRolloverDiscardsAllTargetsFromExpiredCursor(t *testing.T) {
 	for _, empty := range []bool{false, true} {
 		name := "replacement"
