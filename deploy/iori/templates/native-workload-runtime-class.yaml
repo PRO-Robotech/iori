@@ -27,6 +27,9 @@
     {{- fail (printf "%s render.runtimeClassName must match nativeWorkloadRuntimeClass.name" .profile) -}}
   {{- end -}}
   {{- $_ := set $render "runtimeClassName" $class.name -}}
+  {{- if include "iori.kindNativeDatabaseOrders" .root -}}
+    {{- $_ := set $render "databaseNetworkAccess" true -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}
 

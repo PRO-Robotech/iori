@@ -375,7 +375,8 @@ func (cfg nativeWorkloadSamplerConfig) renderer(key workloadfence.Key, images de
 		CarrierImage: render.CarrierImage, VaultAgentImage: render.VaultAgentImage, VaultAddress: render.VaultAddress,
 		VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
 		RuntimeClassName: render.RuntimeClassName, ReadOnlyRootFilesystem: render.ReadOnlyRootFilesystem,
-		Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
+		DatabaseNetworkAccess: render.DatabaseNetworkAccess,
+		Labels:                slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
 		ImageSource: images, ManagedRoute: cfg.routeScope(key),
 	})
 }

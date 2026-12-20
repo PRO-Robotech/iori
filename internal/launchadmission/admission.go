@@ -23,6 +23,7 @@ import (
 	"github.com/distribution/reference"
 
 	"github.com/PRO-Robotech/iori/internal/podshape"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const (
@@ -303,6 +304,13 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 	}
 	if !valid {
 		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "invalid Pod in admission review"}
+		return out
+	}
+	network, networkLabeled := p.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel]
+	previousNetwork, previousLabeled := old.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel]
+	if (networkLabeled || previousLabeled) && (!p.requestsDirect() || h.deployments == nil ||
+		req.Operation == "UPDATE" && (network != previousNetwork || networkLabeled != previousLabeled)) {
+		out.Status = denied("database network access requires the approved and immutable Deployment label")
 		return out
 	}
 	if req.Operation == "UPDATE" && (p.requestsDirect() || old.requestsDirect()) && !p.sameDirectProfile(old) {

@@ -32,6 +32,7 @@ type ApprovedLaunch struct {
 	namespace, carrier, agent     string
 	deploymentName, deploymentUID string
 	deploymentTemplate            json.RawMessage
+	selectorLabels                map[string]string
 	repository, manifest, config  string
 }
 
@@ -79,7 +80,8 @@ func (a *ApprovedLaunch) DirectDeploymentApproval() (*launchadmission.DirectAppr
 func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effectreadback.WorkloadPlan, image registry.LaunchImage) (*ApprovedLaunch, error) {
 	repository, _, _ := strings.Cut(image.Reference, "@")
 	launch := &ApprovedLaunch{namespace: cfg.namespace, carrier: cfg.carrierImage, agent: cfg.vaultAgentImage,
-		repository: repository, manifest: image.ManifestDigest, config: image.ConfigDigest}
+		selectorLabels: maps.Clone(cfg.labels),
+		repository:     repository, manifest: image.ManifestDigest, config: image.ConfigDigest}
 	if err := json.Unmarshal(template, &launch.expected); err != nil {
 		return nil, err
 	}
@@ -97,6 +99,7 @@ func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effec
 			FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: plan.VaultAudience,
 			ApplicationImage: app.Image, ApplicationArgs: app.Args,
 			RuntimeClassName: cfg.runtimeClass, RunAsUser: cfg.runAsUser, RunAsGroup: cfg.runAsGroup,
+			DatabaseNetworkLabel: launch.expected.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel],
 		}
 	}
 	return launch, nil
@@ -146,7 +149,7 @@ func (a *ApprovedLaunch) SelectorLabels() map[string]string {
 	if a == nil {
 		return nil
 	}
-	return maps.Clone(a.expected.Metadata.Labels)
+	return maps.Clone(a.selectorLabels)
 }
 
 // VerifyPod is called on the persisted Pod from the trusted Kubernetes API,

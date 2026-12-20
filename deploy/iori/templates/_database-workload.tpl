@@ -152,5 +152,5 @@
 {{- $sources = append $sources (include "iori.postgresCASource" (dict "projected" true "cluster" $root.Values.postgresql.name "path" "postgres-ca.crt") | mustFromJson) -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-controller-qualification-postgres"
       "items" (list (dict "key" "capture.ed25519" "path" "capture.ed25519")))) -}}
-{{- dict "config" (dict "orderAdmission" $admission "qualificationIssuer" $issuer) "files" $files "sources" $sources | mustToJson -}}
+{{- dict "config" (dict "orderAdmission" $admission "qualificationIssuer" $issuer "networkAccess" true) "files" $files "sources" $sources | mustToJson -}}
 {{- end -}}

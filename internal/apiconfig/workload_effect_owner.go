@@ -119,6 +119,7 @@ type effectRendering struct {
 	VaultTLSCAFile         string `json:"vaultTlsCaFile,omitempty"`
 	RuntimeClassName       string `json:"runtimeClassName,omitempty"`
 	ReadOnlyRootFilesystem bool   `json:"readOnlyRootFilesystem,omitempty"`
+	DatabaseNetworkAccess  bool   `json:"databaseNetworkAccess,omitempty"`
 	RunAsUser              int    `json:"runAsUser"`
 	RunAsGroup             int    `json:"runAsGroup"`
 }
@@ -503,7 +504,8 @@ func (cfg workloadEffectConfiguration) rendererConfig(key workloadfence.Key, obj
 		ServiceAccountUID: slot.ServiceAccountUID, CarrierImage: render.CarrierImage, VaultAgentImage: render.VaultAgentImage,
 		VaultAddress: render.VaultAddress, VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
 		RuntimeClassName: render.RuntimeClassName, ReadOnlyRootFilesystem: render.ReadOnlyRootFilesystem,
-		Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
+		DatabaseNetworkAccess: render.DatabaseNetworkAccess,
+		Labels:                slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
 		ImageSource: images, ManagedRoute: route}
 }
 

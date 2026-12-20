@@ -58,6 +58,7 @@ type Config struct {
 	VaultTLSCAFile         string // Base filename within the Injector's /vault/tls volume.
 	RuntimeClassName       string
 	ReadOnlyRootFilesystem bool
+	DatabaseNetworkAccess  bool
 	Labels                 map[string]string // Exact matchLabels of the installed Deployment selector.
 	RunAsUser              int64
 	RunAsGroup             int64
@@ -134,7 +135,11 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	if launch.digest != plan.LaunchPlanDigest {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
 	}
-	body, err := json.Marshal(r.podTemplateConfig().template(component, plan, launch.image, launch.entries, launch.argv))
+	template, err := r.databaseNetworkTemplate(plan, launch.entries)
+	if err != nil {
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, err
+	}
+	body, err := json.Marshal(template.template(component, plan, launch.image, launch.entries, launch.argv))
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("cannot encode the approved Pod template")
 	}

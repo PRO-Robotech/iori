@@ -48,6 +48,7 @@ type databaseWorkloadConfiguration struct {
 
 	QualificationIssuer *databaseQualificationIssuerEnrollment `json:"qualificationIssuer,omitempty"`
 	OrderAdmission      *databaseAdmissionProfile              `json:"orderAdmission,omitempty"`
+	NetworkAccess       bool                                   `json:"networkAccess,omitempty"`
 }
 
 type databaseWorkloadCaller struct {
@@ -92,6 +93,7 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 	var none DatabaseWorkloadRuntime
 	if c.InstallationID == "" || c.InstallationID != guard.InstallationID || guard.NativeObservation == nil ||
 		len(guard.NativeObservation.DatabaseMounts) != 1 || guard.Listen.Address == c.MetadataListen.Address ||
+		c.NetworkAccess != guard.NativeObservation.Render.DatabaseNetworkAccess ||
 		c.Kaname.VaultExchange != (KanameScopedPeer{}) || c.Kaname.VaultIssuerMethod != "" ||
 		c.ModelRevision == "" || c.ModelDigest == "" {
 		return none, errors.New("database workload requires one native database mount and read-only Kaname registration")
@@ -140,6 +142,7 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 			Model: kanameregistry.ModelPin{Revision: c.ModelRevision, Digest: c.ModelDigest}},
 		Provider: provider, DataProfile: openData,
 		qualificationIssuer: c.QualificationIssuer,
+		networkAccess:       c.NetworkAccess,
 		orderAdmission:      c.OrderAdmission, leasePublicKeyFile: c.Data.Lease.LeasePublicKeyFile,
 	}, nil
 }

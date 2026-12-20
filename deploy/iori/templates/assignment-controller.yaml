@@ -662,6 +662,7 @@ webhooks:
   {{- end }}
   {{- if $prepareDeliveryMaterial }}
   {{- $deploymentPod := "has(%[1]s.spec.serviceAccountName) && %[1]s.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$') && has(%[1]s.metadata.ownerReferences) && %[1]s.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')" }}
+  {{- $databasePod := "has(%[1]s.metadata.labels) && 'iori.pro-robotech.io/database-network' in %[1]s.metadata.labels" }}
   - name: native-material-create.iori.pro-robotech.io
     admissionReviewVersions: [v1]
     sideEffects: None
@@ -699,8 +700,8 @@ webhooks:
         expression: "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"
       - name: application-deployment
         expression: >-
-          ({{ printf $deploymentPod "object" }}) ||
-          (request.operation == 'UPDATE' && {{ printf $deploymentPod "oldObject" }})
+          ({{ printf $deploymentPod "object" }}) || ({{ printf $databasePod "object" }}) ||
+          (request.operation == 'UPDATE' && (({{ printf $deploymentPod "oldObject" }}) || ({{ printf $databasePod "oldObject" }})))
     rules:
       - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
       - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}

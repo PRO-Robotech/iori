@@ -146,6 +146,20 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         proxy, = [doc["data"] for (kind, name), doc in active.items()
                   if kind == "ConfigMap" and name.startswith("iori-database-workload-material-")]
         controller_config, proxy_config = json.loads(controller), json.loads(proxy["config.json"])
+        ingress = "iori-cnpg-workload-ingress"
+        self.assertFalse(any(name == ingress for _, name in inactive))
+        self.assertIs(proxy_config["networkAccess"], True)
+        self.assertIs(controller_config["accountTemplate"]["owners"][0]["embeddedWorkload"]["render"]["databaseNetworkAccess"], True)
+        self.assertEqual(active["Role", ingress]["rules"], [
+            {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
+             "verbs": ["get", "list", "create", "update", "delete"]},
+        ])
+        self.assertEqual(active["RoleBinding", ingress]["subjects"], [
+            {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": "prt-iori"},
+        ])
+        self.assertEqual(active["ValidatingAdmissionPolicyBinding", ingress]["spec"],
+                         {"policyName": ingress, "validationActions": ["Deny"]})
+        self.assertIn(fixture.CNPG_NAMESPACE_UID, active["ValidatingAdmissionPolicy", ingress]["spec"]["validations"][0]["expression"])
         native = controller_config["databaseOrderRuntime"]
         qualification = proxy_config["qualificationIssuer"]
         controller_material = active["ConfigMap", "iori-controller-qualification-postgres"]["data"]

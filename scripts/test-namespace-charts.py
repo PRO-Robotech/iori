@@ -279,8 +279,11 @@ class NamespaceChartTests(unittest.TestCase):
                 ("RoleBinding", "iori-cnpg-writer-fence"),
             }:
                 pass
-            elif native and key in {("ConfigMap", "iori-cnpg-qualification-runtime"), ("Role", "iori-cnpg-material-grants"),
-                                      ("RoleBinding", "iori-cnpg-material-grants")}:
+            elif native and key in {
+                ("ConfigMap", "iori-cnpg-qualification-runtime"),
+                ("Role", "iori-cnpg-material-grants"), ("RoleBinding", "iori-cnpg-material-grants"),
+                ("Role", "iori-cnpg-workload-ingress"), ("RoleBinding", "iori-cnpg-workload-ingress"),
+            }:
                 self.assertEqual(meta.get("namespace"), "prt-cnpg")
             elif managed and meta.get("namespace") == "prt-cnpg":
                 self.assertIn(doc["kind"], {"Role", "RoleBinding"})

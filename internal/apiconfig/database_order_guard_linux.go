@@ -30,6 +30,7 @@ type databaseGuard struct {
 	plan    func(context.Context, workloadgrant.Approval) (*effectreadback.WorkloadPlan, error)
 	observe func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
 	read    func(context.Context, dborderowner.OpenBaoDatabaseDataRead) (string, error)
+	network *cnpgWorkloadNetwork
 }
 
 func (o *nativeWorkloadObservation) databaseApprovedPlan(ctx context.Context, approval workloadgrant.Approval) (*effectreadback.WorkloadPlan, error) {
@@ -174,10 +175,26 @@ func (g databaseGuard) authorize(ctx context.Context, approval workloadgrant.App
 			}
 			values[j] = value
 		}
+		var ingress cnpgNetworkIntent
+		if dsn, selected := byKey["dsn"]; g.network != nil && selected {
+			value := values[slices.Index(expectedKeys, "dsn")]
+			prepared, err := g.network.prepare(ctx, approval, slots, facts[dsn], value)
+			if err != nil {
+				clear(values)
+				return nil, vaultkv.ErrUnavailable
+			}
+			ingress = prepared
+		}
 		latest, latestUntil, err := g.validate(ctx, approval, slots)
 		if err != nil || ctx.Err() != nil || !slices.Equal(latest, facts) || !time.Now().Before(latestUntil) || !time.Now().Before(until) {
 			clear(values)
 			return nil, vaultkv.ErrUnavailable
+		}
+		if ingress.ClusterUID != "" {
+			if err := g.network.enable(ctx, ingress, latestUntil); err != nil {
+				clear(values)
+				return nil, vaultkv.ErrUnavailable
+			}
 		}
 		return values, nil
 	}}, nil

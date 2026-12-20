@@ -54,6 +54,7 @@ type DirectApproval struct {
 	RuntimeClassName        string   `json:"runtimeClassName"`
 	RunAsUser               int64    `json:"runAsUser"`
 	RunAsGroup              int64    `json:"runAsGroup"`
+	DatabaseNetworkLabel    string   `json:"databaseNetworkLabel,omitempty"`
 
 	Job *DirectJobApproval `json:"job,omitempty"`
 }
@@ -86,6 +87,8 @@ func (a DirectApproval) valid() bool {
 		positiveDecimal(a.Revision) && workloaddelivery.ValidConfigMapName(a.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(a.MaterialDigest) &&
 		a.validAudiences() &&
+		(a.DatabaseNetworkLabel == "" || a.Job == nil && a.FederationTokenAudience != "" &&
+			workloaddelivery.ValidDatabaseNetworkLabelValue(a.DatabaseNetworkLabel)) &&
 		(a.Job == nil || (a.FederationTokenAudience != "" && a.Job.valid())) &&
 		pinnedImage(a.ApplicationImage) && validDirectArgs(a.ApplicationArgs) &&
 		workloaddelivery.ValidConfigMapName(a.RuntimeClassName) &&
@@ -204,7 +207,9 @@ func (h *handler) checkPod(ctx context.Context, p, old pod, req request, mutate 
 func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bool) ([]patchOperation, error) {
 	a := p.Metadata.Annotations
 	federationAudience, federationAnnotated := a[workloaddelivery.FederationAudienceAnnotation]
+	networkLabel, networkLabeled := p.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel]
 	if p.profileKey() != approval.profileKey() || p.planKey() != approval.planKey() ||
+		networkLabel != approval.DatabaseNetworkLabel || networkLabeled != (approval.DatabaseNetworkLabel != "") ||
 		a[workloaddelivery.ModeAnnotation] != workloaddelivery.ModeKanameJWT ||
 		a[workloaddelivery.ConfigMapAnnotation] != approval.ConfigMap ||
 		a[workloaddelivery.MaterialDigestAnnotation] != approval.MaterialDigest ||

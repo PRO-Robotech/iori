@@ -10,10 +10,55 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
+
+func TestDirectDeploymentDatabaseNetworkLabel(t *testing.T) {
+	approval := testDirectApproval()
+	approval.Namespace = "acc0123456789abcdefg"
+	approval.FederationTokenAudience, approval.VaultAudience = "https://kaname.test", "https://vault.test"
+	approval.DatabaseNetworkLabel = strings.Repeat("a", 48)
+	p := directPodFixture(approval)
+	p.Metadata.Namespace, p.Metadata.Name = approval.Namespace, "worker-5ff5d-cf5b9"
+	p.Metadata.Labels = map[string]string{deploymentEnvironmentLabel: "ien-0123456789abcdefg",
+		workloaddelivery.DatabaseNetworkLabel: approval.DatabaseNetworkLabel}
+	p.Metadata.Owners = []podOwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+		Name: "worker-5ff5d", UID: "ab0d28de-91a7-4ed6-8bf8-132ff9dc772a", Controller: true}}
+	p.Metadata.Annotations[workloaddelivery.FederationAudienceAnnotation] = approval.FederationTokenAudience
+	p.Spec.RestartPolicy = "Always"
+	h, err := New(Config{Namespaces: []string{approval.Namespace}, CarrierImage: testCarrier,
+		ResolveDirectDeployment: func(context.Context, DirectDeploymentApprovalQuery) (*DirectApproval, error) { return &approval, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestFor := func(pod pod) request {
+		req := testRequest(pod)
+		req.Namespace, req.Name = pod.Metadata.Namespace, pod.Metadata.Name
+		return req
+	}
+	change := call(t, h, "/mutate", requestFor(p))
+	if !change.Allowed {
+		t.Fatalf("approved application revision denied: %+v", change.Status)
+	}
+	final := applyDirectPatch(t, p, change.Patch)
+	old := requestFor(final)
+	for _, name := range []string{"worker-5ff5d-cf5b9", "worker-5ff5d-mk3d7"} {
+		final.Metadata.Name = name
+		if result := call(t, h, "/validate", requestFor(final)); !result.Allowed {
+			t.Fatal("another replica of the same revision was denied the common label")
+		}
+	}
+	final.Metadata.Name = p.Metadata.Name
+	final.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel] = strings.Repeat("b", 48)
+	assertDeniedDirect(t, h, "/validate", requestFor(final))
+	assertDeniedDirect(t, h, "/validate", directUpdate(requestFor(final), old))
+	final.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel] = approval.DatabaseNetworkLabel
+	final.Metadata.Annotations = nil
+	assertDeniedDirect(t, h, "/validate", requestFor(final))
+}
 
 func TestResolveDirectDeploymentApproval(t *testing.T) {
 	approval := testDirectApproval()

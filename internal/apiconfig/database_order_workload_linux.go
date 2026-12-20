@@ -34,6 +34,7 @@ type DatabaseWorkloadRuntime struct {
 	qualificationIssuer *databaseQualificationIssuerEnrollment
 	orderAdmission      *databaseAdmissionProfile
 	leasePublicKeyFile  string
+	networkAccess       bool
 }
 
 type databaseWorkloadOpen struct {
@@ -127,7 +128,18 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	if err != nil {
 		return nil, err
 	}
-	gate := databaseGuard{primary: o.endpoint, mount: db.KVMount, plan: o.databaseApprovedPlan, observe: metadata.ReadWorkloadBindingsWithExpiry, read: data.Read}
+	network, err := openCNPGWorkloadNetwork(ctx, runtime, directory, metadata)
+	if err != nil {
+		return nil, err
+	}
+	var keepNetwork bool
+	defer func() {
+		if !keepNetwork && network != nil {
+			network.stop()
+		}
+	}()
+	gate := databaseGuard{primary: o.endpoint, mount: db.KVMount, plan: o.databaseApprovedPlan,
+		observe: metadata.ReadWorkloadBindingsWithExpiry, read: data.Read, network: network}
 	// The logical routes share the sender identity and mTLS listener. There
 	// is no application JWT login on the database branch.
 	proof, err := cfg.workloadVerifier(db)
@@ -165,6 +177,14 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 			p.release = nil
 			return nil, err
 		}
+	}
+	if network != nil {
+		release := p.release
+		p.release = sync.OnceFunc(func() {
+			network.stop()
+			release()
+		})
+		keepNetwork = true
 	}
 	return workloadMountHandler{primary: base, database: guard, prefix: "/v1/" + db.KVMount + "/data/"}, nil
 }
