@@ -58,6 +58,7 @@ type handler struct {
 	deploymentActor func(ctx context.Context, username, uid string) error
 	deploymentPods  func(context.Context, DeploymentPodCandidate) error
 	jobPods         JobPodRegistrar
+	nativeJobs      *nativeJobPods
 }
 
 var namespaceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -234,8 +235,12 @@ type patchOperation struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	mutate := r.URL.EscapedPath() == MutatePath
-	if !mutate && r.URL.EscapedPath() != ValidatePath {
+	mutatePath, validatePath := MutatePath, ValidatePath
+	if h.nativeJobs != nil {
+		mutatePath, validatePath = NativeJobMutatePath, NativeJobValidatePath
+	}
+	mutate := r.URL.EscapedPath() == mutatePath
+	if !mutate && r.URL.EscapedPath() != validatePath {
 		http.NotFound(w, r)
 		return
 	}
@@ -321,7 +326,14 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 		out.Status = denied("direct workload Pod must be unbound at creation")
 		return out
 	}
-	patch, err := h.checkPod(ctx, p, old, req, mutate)
+	var patch []patchOperation
+	var approval *DirectApproval
+	var err error
+	if h.nativeJobs != nil {
+		patch, approval, err = h.checkNativeJobPod(ctx, req, p, old, mutate)
+	} else {
+		patch, err = h.checkPod(ctx, p, old, req, mutate)
+	}
 	if err != nil {
 		out.Status = denied(err.Error())
 		return out
@@ -347,7 +359,7 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 				out.Status = rejected
 				return out
 			}
-			if rejected := h.registerJobPod(ctx, req, p, digest); rejected != nil {
+			if rejected := h.registerJobPod(ctx, req, p, digest, approval); rejected != nil {
 				out.Status = rejected
 				return out
 			}

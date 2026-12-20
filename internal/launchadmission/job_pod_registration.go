@@ -52,11 +52,14 @@ type JobPodRegistrar interface {
 	RegisterJobPod(context.Context, JobPodRegistration) error
 }
 
-func (h *handler) registerJobPod(ctx context.Context, req request, p pod, shape string) *status {
+func (h *handler) registerJobPod(ctx context.Context, req request, p pod, shape string, approved *DirectApproval) *status {
 	if h.jobPods == nil {
 		return nil
 	}
 	approval := h.directApprovals[p.profileKey()][p.planKey()]
+	if approved != nil {
+		approval = *approved
+	}
 	if approval.Job == nil {
 		return nil
 	}
