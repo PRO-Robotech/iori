@@ -15,32 +15,47 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/observationregistry"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-const queryTimeout = 1500 * time.Millisecond
+const (
+	queryTimeout = 1500 * time.Millisecond
+
+	VictoriaLogsURL   = "https://vlsingle-iori-observability.prt-observability.svc:9428/select/logsql/query"
+	VictoriaStatsURL  = "https://vlsingle-iori-observability.prt-observability.svc:9428/select/logsql/stats_query_range"
+	VictoriaExportURL = "https://vmsingle-iori-observability.prt-observability.svc:8428/api/v1/export"
+)
 
 var ErrUnavailable = errors.New("observability backend unavailable")
 
-var errInvalidConfig = errors.New("observability requires a fixed HTTPS query endpoint and dedicated mTLS credentials")
+var errInvalidConfig = errors.New("observability requires an installed HTTPS query endpoint and verified TLS credentials")
 
 type Config struct {
 	URL        string
 	PathSuffix string
 	TLS        *tls.Config
-	// LoadTLS is an alternative to TLS. It loads the installed mTLS pair and roots
+	// LoadTLS is an alternative to TLS. It loads the installed trust and any client pair
 	// at startup and again before every new request connection.
 	LoadTLS       func() (*tls.Config, error)
 	ReplyType     string
 	MaxReplyBytes int64
 }
 
-// ApplicationTenant names a proxy lookup key from an authorized Iori address.
+// TenantResolver reads a reserved tenant for the authorized address. An
+// unreserved application has no observations. It must never use tenant 0:0.
+type TenantResolver func(context.Context, store.Address) (observationregistry.Tenant, bool, error)
+
+// ApplicationTenant carries either a local reservation for direct VictoriaLogs
+// reads or the lookup identity required by a legacy resolver.
 type ApplicationTenant struct {
 	AccountID, ApplicationID string
+	Victoria                 observationregistry.Tenant
 }
 
 type Client struct {
@@ -69,7 +84,10 @@ func New(cfg Config) (*Client, error) {
 			return nil, err
 		}
 	}
-	verified, err := verifiedClientTLS(credentials)
+	// Never send an API client key to a Victoria endpoint. Require an
+	// explicit CA and only permit server-only TLS on the installed routes.
+	direct := cfg.URL == VictoriaLogsURL || cfg.URL == VictoriaStatsURL || cfg.URL == VictoriaExportURL
+	verified, err := verifiedClientTLS(credentials, direct)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +106,7 @@ func New(cfg Config) (*Client, error) {
 		// A previously authenticated connection would hide a broken or revoked
 		// projection. Each private read opens a connection using the current files.
 		transport.DisableKeepAlives = true
-		transport.DialTLSContext = reloadTLS(cfg.LoadTLS, dialer)
+		transport.DialTLSContext = reloadTLS(cfg.LoadTLS, dialer, direct)
 	}
 	return &Client{
 		endpoint: origin + parsed.EscapedPath(), replyType: cfg.ReplyType, maxReplyBytes: cfg.MaxReplyBytes,
@@ -99,18 +117,21 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
-func verifiedClientTLS(creds *tls.Config) (*tls.Config, error) {
-	if creds == nil || creds.InsecureSkipVerify || creds.RootCAs == nil ||
-		creds.RootCAs.Equal(x509.NewCertPool()) || len(creds.Certificates) != 1 ||
-		len(creds.Certificates[0].Certificate) == 0 || creds.Certificates[0].PrivateKey == nil {
+func verifiedClientTLS(creds *tls.Config, direct bool) (*tls.Config, error) {
+	if creds == nil || creds.InsecureSkipVerify || creds.RootCAs == nil || creds.RootCAs.Equal(x509.NewCertPool()) {
 		return nil, errInvalidConfig
 	}
-	return &tls.Config{
-		RootCAs: creds.RootCAs.Clone(), Certificates: creds.Certificates, MinVersion: tls.VersionTLS12,
-	}, nil
+	out := &tls.Config{RootCAs: creds.RootCAs.Clone(), MinVersion: tls.VersionTLS12}
+	if !direct {
+		if len(creds.Certificates) != 1 || len(creds.Certificates[0].Certificate) == 0 || creds.Certificates[0].PrivateKey == nil {
+			return nil, errInvalidConfig
+		}
+		out.Certificates = creds.Certificates
+	}
+	return out, nil
 }
 
-func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer, direct bool) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		// A custom TLS dial must enforce its own handshake deadline.
 		ctx, cancel := context.WithTimeout(ctx, queryTimeout)
@@ -119,7 +140,7 @@ func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer) func(contex
 		if err != nil {
 			return nil, err
 		}
-		config, err := verifiedClientTLS(credentials)
+		config, err := verifiedClientTLS(credentials, direct)
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +151,7 @@ func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer) func(contex
 	}
 }
 
-// PostForm sends an installed query and optionally asks the private proxy to resolve its application tenant.
+// PostForm sends an installed query with server-derived tenant headers.
 func (c *Client) PostForm(ctx context.Context, form url.Values, tenant *ApplicationTenant) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -138,7 +159,16 @@ func (c *Client) PostForm(ctx context.Context, form url.Values, tenant *Applicat
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", c.replyType)
-	if tenant != nil {
+	if tenant != nil && tenant.AccountID == "" && tenant.ApplicationID == "" {
+		if tenant.Victoria.AccountID == 0 || tenant.Victoria.ProjectID == 0 {
+			return nil, ErrUnavailable
+		}
+		request.Header.Set("AccountID", strconv.FormatUint(uint64(tenant.Victoria.AccountID), 10))
+		request.Header.Set("ProjectID", strconv.FormatUint(uint64(tenant.Victoria.ProjectID), 10))
+	} else if tenant != nil {
+		if tenant.AccountID == "" || tenant.ApplicationID == "" || tenant.Victoria != (observationregistry.Tenant{}) {
+			return nil, ErrUnavailable
+		}
 		request.Header.Set("X-Iori-Account-Id", tenant.AccountID)
 		request.Header.Set("X-Iori-Application-Id", tenant.ApplicationID)
 	}
@@ -148,7 +178,8 @@ func (c *Client) PostForm(ctx context.Context, form url.Values, tenant *Applicat
 	}
 	defer response.Body.Close()
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if response.StatusCode != http.StatusOK || err != nil || mediaType != c.replyType || response.ContentLength > c.maxReplyBytes {
+	if response.StatusCode != http.StatusOK || len(response.Header.Values("Content-Type")) != 1 ||
+		len(response.Header.Values("Content-Encoding")) != 0 || err != nil || mediaType != c.replyType || response.ContentLength > c.maxReplyBytes {
 		return nil, ErrUnavailable
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, c.maxReplyBytes+1))
