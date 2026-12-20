@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -94,7 +95,7 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnsupportedMediaType)
 		return
 	}
-	if r.ContentLength > requestLimit {
+	if httpbody.Cap(w, r, requestLimit) {
 		fail(w, http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -106,7 +107,7 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, requestLimit))
+	body, err := io.ReadAll(r.Body)
 	var overLimit *http.MaxBytesError
 	if errors.As(err, &overLimit) {
 		fail(w, http.StatusRequestEntityTooLarge)

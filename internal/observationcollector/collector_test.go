@@ -180,6 +180,7 @@ func TestFramingAndPressureRejectBeforeReadingRegistry(t *testing.T) {
 	}
 	c.ingest <- struct{}{}
 	requireStatus(t, c, "{}", http.StatusServiceUnavailable)
+	requireStatus(t, c, strings.Repeat("a", maxBatchBytes+1), http.StatusRequestEntityTooLarge)
 }
 
 func TestDownstreamPartialFailureDoesNotReplayAcceptedBatch(t *testing.T) {

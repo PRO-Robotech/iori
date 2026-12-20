@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/net/netutil"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
 )
 
@@ -133,7 +134,7 @@ func (c *collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return
 	}
-	if r.ContentLength > maxBatchBytes {
+	if httpbody.Cap(w, r, maxBatchBytes) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -146,7 +147,7 @@ func (c *collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBatchBytes))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {

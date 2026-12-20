@@ -17,12 +17,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadusage"
 )
 
 var address = store.Address{
@@ -208,6 +210,47 @@ func TestQueryProxyWithIoriClients(t *testing.T) {
 	}
 	if metrics.Load() != 2 || logs.Load() != 5 {
 		t.Fatal("upstream did not receive one request per Iori client read")
+	}
+}
+
+func TestQueryBodyLimitPrecedesAdmission(t *testing.T) {
+	for _, endpoint := range []struct {
+		path, replyType string
+		limit           int64
+	}{
+		{logsPath, "application/stream+json", maxForm},
+		{workloadusage.QueryPath, workloadusage.StreamType, workloadusage.MaxQueryBytes},
+	} {
+		t.Run(endpoint.path, func(t *testing.T) {
+			h := newQueryHandler(func() (*observationregistry.Registry, error) {
+				t.Fatal("oversize query reached the registry")
+				return nil, nil
+			}, nil)
+			h.workloadCluster = "iori-kind"
+			streamed := httptest.NewRequest(http.MethodPost, endpoint.path,
+				strings.NewReader(strings.Repeat("a", int(endpoint.limit)+1)))
+			streamed.ContentLength = -1
+			streamed.Header.Set("Content-Type", formType)
+			streamed.Header.Set("Accept", endpoint.replyType)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, streamed)
+			if w.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("streamed body status = %d, want 413", w.Code)
+			}
+
+			for range cap(h.slots) {
+				h.slots <- struct{}{}
+			}
+			declared := httptest.NewRequest(http.MethodPost, endpoint.path,
+				iotest.ErrReader(errors.New("oversize body read")))
+			declared.ContentLength = endpoint.limit + 1
+			declared.Header = streamed.Header.Clone()
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, declared)
+			if w.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("declared body under load status = %d, want 413", w.Code)
+			}
+		})
 	}
 }
 
