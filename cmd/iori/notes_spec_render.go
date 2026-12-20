@@ -167,7 +167,7 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	current, meta, err := session.client.GetEnvironment(ctx, id)
 	if err == nil && (!notesEnvironmentMatches(current, target) || current.GetSpecState() != view.GetSpecState() ||
 		!proto.Equal(current.GetCurrent(), view.GetCurrent()) ||
-		(source != "" && databaseSourceForRequest(current, notesDatabaseRequest) != source)) {
+		!notesOrderMatches(current, source)) {
 		err = fmt.Errorf("%w. The environment or its declaration changed during rendering", errFirstApplyConflict)
 	}
 	if err != nil {
@@ -198,6 +198,19 @@ func notesOrderSpec(image string) *ioriv1.ApplicationSpec {
 		SchemaVersion: "2", DatabaseRequests: []*ioriv1.DatabaseRequest{{Id: notesDatabaseRequest, Class: spec.DatabaseClassPostgresSmall}},
 		Components: []*ioriv1.ComponentSpec{{ComponentId: "app", Kind: "worker", Image: image, Replicas: proto.Int32(1), Suspended: true}},
 	}
+}
+
+// Validate the entire target list on the second read. Matching the first
+// request alone would accept a duplicate or an unexpected extra database.
+func notesOrderMatches(view *ioriv1.EnvironmentView, source string) bool {
+	orders, err := databaseOrderCatalog(view)
+	if err != nil {
+		return false
+	}
+	if source == "" {
+		return len(orders) == 0
+	}
+	return len(orders) == 1 && orders[0].RequestID == notesDatabaseRequest && orders[0].SourceID == source
 }
 
 func notesOrderSource(view *ioriv1.EnvironmentView, image string) (string, error) {

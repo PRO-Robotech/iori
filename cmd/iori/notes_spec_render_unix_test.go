@@ -133,6 +133,16 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 			f.mu.Lock()
 			f.revokeOnValidate = false
 			f.revoked = false
+			f.duplicateOnValidate = true
+			f.mu.Unlock()
+			return final
+		},
+		func() string {
+			assertOutput("", "rechecking the selected environment")
+			assertAbsent("notes.yaml")
+			f.mu.Lock()
+			f.duplicateOnValidate = false
+			f.duplicateTarget = false
 			f.mu.Unlock()
 			return final + final
 		},
@@ -170,7 +180,7 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 		},
 	}}
 	if code := adminSession(ctx, root, configured, &script, &out, &diag); code != 0 || f.count["order saved"] != 1 ||
-		f.count["application validated"] != 4 {
+		f.count["application validated"] != 5 {
 		t.Fatalf("Notes render journey ended with exit %d and unexpected validation or write counts", code)
 	}
 }
@@ -181,6 +191,7 @@ type notesRenderFixture struct {
 	order                                           spec.Normalized
 	notesBindings                                   map[string]*iamv1.AccessBinding
 	ready, foreignConfig, revokeOnValidate, revoked bool
+	duplicateOnValidate, duplicateTarget            bool
 }
 
 func newNotesRenderFixture(t *testing.T) *notesRenderFixture {
@@ -314,6 +325,9 @@ func (f *notesRenderFixture) serveNotesIori(w http.ResponseWriter, r *http.Reque
 		view.Current = &ioriv1.SpecSnapshot{Revision: 1, SpecDigest: f.order.Digest, NormalizationVersion: spec.Version4,
 			Spec: f.order.Spec, CreatedAt: timestamppb.New(f.created)}
 		view.DatabaseOrderTargets = []*ioriv1.DatabaseOrderTarget{{RequestId: notesDatabaseRequest, SourceId: f.source}}
+		if f.duplicateTarget {
+			view.DatabaseOrderTargets = append(view.DatabaseOrderTargets, view.DatabaseOrderTargets[0])
+		}
 	}
 	usesVault := r.Method == http.MethodPost && r.URL.Path == firstApplyTestPath+":validateSpec" && view.Current != nil
 	vault := r.Header.Get(wirejson.VaultAuthorizationHeader)
@@ -384,6 +398,7 @@ func (f *notesRenderFixture) serveNotesIori(w http.ResponseWriter, r *http.Reque
 				}
 			}
 			f.revoked = f.revokeOnValidate
+			f.duplicateTarget = f.duplicateOnValidate
 		}
 		normalized, err := spec.NormalizeV1(&input, spec.Version4)
 		if err != nil {
