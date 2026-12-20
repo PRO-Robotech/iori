@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
+
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -250,7 +252,7 @@ func qualificationOwnerHandler(path string, limit int, budget time.Duration, cal
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if r.ContentLength > int64(limit) {
+		if httpbody.Cap(w, r, int64(limit)) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -264,7 +266,7 @@ func qualificationOwnerHandler(path string, limit int, budget time.Duration, cal
 		controller := http.NewResponseController(w)
 		_ = controller.SetReadDeadline(deadline)
 		_ = controller.SetWriteDeadline(deadline)
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(limit)))
+		raw, err := io.ReadAll(r.Body)
 		defer clear(raw)
 		if err != nil || int64(len(raw)) != r.ContentLength {
 			w.WriteHeader(http.StatusBadRequest)

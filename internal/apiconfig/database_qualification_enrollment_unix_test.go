@@ -88,15 +88,18 @@ func TestQualificationRouteKeepsExistingListenerPrivilegesScoped(t *testing.T) {
 	for _, tc := range []struct {
 		pair tls.Certificate
 		path string
+		body string
 		want int
 	}{
-		{pair, "/existing", http.StatusNoContent},
-		{qualifier, "/existing", http.StatusForbidden},
-		{pair, AssignmentDatabaseQualificationCapturePath, http.StatusForbidden},
-		{qualifier, AssignmentDatabaseQualificationCapturePath, http.StatusOK},
+		{pair, "/existing", "{}", http.StatusNoContent},
+		{qualifier, "/existing", "{}", http.StatusForbidden},
+		{pair, AssignmentDatabaseQualificationCapturePath, "{}", http.StatusForbidden},
+		{qualifier, AssignmentDatabaseQualificationCapturePath, "{}", http.StatusOK},
+		{qualifier, AssignmentDatabaseQualificationCapturePath, `{"oversized":12345}`, http.StatusRequestEntityTooLarge},
+		{pair, AssignmentDatabaseQualificationCapturePath, `{"oversized":12345}`, http.StatusForbidden},
 	} {
 		client := cnpgAuditTestClient(t, roots, tls.VersionTLS13, tc.pair)
-		status, _, err := cnpgAuditTestPost(t.Context(), client, base+tc.path, []byte(`{}`))
+		status, _, err := cnpgAuditTestPost(t.Context(), client, base+tc.path, []byte(tc.body))
 		if status != tc.want || err != nil {
 			t.Fatalf("route %s returned %d instead of %d: %v", tc.path, status, tc.want, err)
 		}
