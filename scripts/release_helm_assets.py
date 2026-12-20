@@ -262,6 +262,7 @@ V78_BUILD_REGISTRY_SHA256 = {
     "deploy/postgresql/20261220080000_kind_job_native_issuance.sql": "71372d7cc2a3ecd3ef17713cbe6a8f74c4e03ce73bb34b94939b75c047bf8a2f",
     "deploy/postgresql/20261220090000_kind_job_native_issuance_readback.sql": "c4308cbf5b028b0e9d9b4db1c405b03750888ff8a79be9507d743d9dc2e3edda",
     "deploy/postgresql/20261220070000_job_migration_leases.sql": "2fdecb8867c1cd43812360f50004811011ece3c813b54e51922201532a0afa7b",
+    "deploy/postgresql/20261220191000_job_migration_network.sql": "1881a08af5f817058a0eb7578c971bee0f8fa4e18d4d5c9adf90bef24a87e69c",
     "deploy/postgresql/20261220120000_kind_job_admitted_pod_readback.sql": "1fc6d080271fa752948925115417872d2e53492a0337d76d823157590fbdfdba",
     "examples/config-secret-postgres/go.mod": "dec7dc61a7316483d5a6f59d3581cdfca7bb889cc86cad47971a809f797222fb",
     "examples/config-secret-postgres/go.sum": "10f85f016b4bb4919ddc6453cc8c09962bc186a29d39ed064332a23ed5a58115",
@@ -527,7 +528,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "6e969f1e8e06c76ac8ffbbfc44fef5913049793122bef61a8cae6b2beff55b02",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "67ccbd3888b3c30cb679e84debe3e75f7029da7cbc1c7e655563ed4707d2cec3",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "9e185047dff73c09e6b535b17e7ae0d39ee303f7e21d7411549f0b6aa92c1eb7",
-    "deploy/platform/helm/iori-0.2.0.tgz": "7d36eeea1164d00e2cc315a92aef44c2de09979a81a4e4e50ec7b1e8819cc0e1",
+    "deploy/platform/helm/iori-0.2.0.tgz": "615d429026b3424210588dbeb50e48ef660d88d8d3e210c3bef7e10bc44335be",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1563,6 +1564,7 @@ V78_HELM_ADDITIONS = (
     "deploy/postgresql/20261220120000_kind_job_admitted_pod_readback.sql",
     "deploy/postgresql/20261220180000_job_migration_approvals.sql",
     "deploy/postgresql/20261220190000_kind_job_activation_expiry.sql",
+    "deploy/postgresql/20261220191000_job_migration_network.sql",
     "examples/config-secret-postgres/README.md",
     "examples/config-secret-postgres/config.go",
     "examples/config-secret-postgres/go.mod",

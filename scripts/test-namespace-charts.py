@@ -1720,7 +1720,7 @@ class NamespaceChartTests(unittest.TestCase):
             "plan": ["20261207020000_job_plans.sql", "20261220180000_job_migration_approvals.sql"],
             "issuance": ["20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
                          "20261220090000_kind_job_native_issuance_readback.sql"],
-            "migration": ["20261220070000_job_migration_leases.sql"],
+            "migration": ["20261220070000_job_migration_leases.sql", "20261220191000_job_migration_network.sql"],
             "pod-reader": ["20261220120000_kind_job_admitted_pod_readback.sql"],
         }
         with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
@@ -1912,8 +1912,9 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(query("""
                 SELECT bool_and(has_function_privilege(r.oid, p.oid, 'EXECUTE') =
                                 ((p.proname = 'read_lease') = (r.rolname = 'iori_job_migration_reader')))
-                    AND count(*) = 6
+                    AND count(*) = 10 AND count(*) FILTER (WHERE p.proname IN ('remember_network', 'network_intents')) = 4
                     AND NOT bool_or(has_table_privilege(r.oid, 'iori_job_migration.leases', 'SELECT,INSERT,UPDATE,DELETE'))
+                    AND NOT bool_or(has_column_privilege(r.oid, 'iori_job_migration.leases', 'network_intent', 'SELECT,INSERT,UPDATE'))
                 FROM pg_roles r CROSS JOIN pg_proc p
                 WHERE r.rolname IN ('iori_job_migration_reader','iori_job_migration')
                   AND p.pronamespace = 'iori_job_migration'::regnamespace;

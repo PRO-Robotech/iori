@@ -6640,7 +6640,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         for path, data in ((PLATFORM_IORI_CHART, v77_charts()[PLATFORM_IORI_CHART]),
                            (helper, v77_inputs()[helper]),
                            ("deploy/postgresql/20261220100000_kind_job_outcome_readback.sql", b"SELECT 1;\n"),
-                           ("deploy/postgresql/20261220190000_kind_job_activation_expiry.sql", b"SELECT 1;\n")):
+                           ("deploy/postgresql/20261220190000_kind_job_activation_expiry.sql", b"SELECT 1;\n"),
+                           ("deploy/postgresql/20261220191000_job_migration_network.sql", b"SELECT 1;\n")):
             with self.subTest(path=path):
                 previous = (self.bundle / path).read_bytes()
                 self.replace_site_asset(path, data)
