@@ -216,7 +216,10 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 	d5Pins := make(map[string]string)
 	seen := make(map[string]bool)
 	for _, role := range roles {
-		if !(role.ed25519 || role.d5Pin || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
+		// The proxy also serves database admission and qualification when the
+		// database profile is installed. Its existing leaf is the common pin.
+		databasePin := role.d5Pin || (role.name == "iori-proxy-server" && profile != ioriBaseCertificateProfile)
+		if !(role.ed25519 || databasePin || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
 			continue
 		}
 		cert := leaves[role.name]
@@ -231,7 +234,7 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 			out[kanamePublicMap] = map[string]string{kanamePublicDigest: digest(pub)}
 		case role.name == "kaname-server":
 			out[kanameServerMap] = map[string]string{kanameServerDigest: hash}
-		case role.d5Pin:
+		case databasePin:
 			d5Pins[role.name+".spki.sha256"] = hash
 		case role.authority == "projection-client":
 			identities[role.name+".spki.sha256"] = hash
@@ -304,7 +307,7 @@ func validD5CertificatePins(data map[string]string, profile string) bool {
 	}
 	seen := make(map[string]bool)
 	for _, role := range selected.roles() {
-		if role.namespace != "prt-iori" || !role.d5Pin {
+		if role.namespace != "prt-iori" || (!role.d5Pin && role.name != "iori-proxy-server") {
 			continue
 		}
 		hash := data[role.name+".spki.sha256"]

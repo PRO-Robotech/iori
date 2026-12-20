@@ -228,8 +228,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal("expected four component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
-			if len(d5Pins) != 10 || !validD5CertificatePins(d5Pins, "") {
-				t.Fatal("expected ten D5 transport pins")
+			if len(d5Pins) != 11 || d5Pins["iori-proxy-server.spki.sha256"] == "" || !validD5CertificatePins(d5Pins, "") {
+				t.Fatal("expected eleven D5 transport pins including the shared proxy")
 			}
 			t.Run("Iori base verifies every installed role before publishing pins", func(t *testing.T) {
 				checksum := digest([]byte(strings.Join(ioriBaseCertificateRoles[:], "\n")))
@@ -396,7 +396,7 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	databasePins, fullPins := database[d5CertificatePublicMap], full[d5CertificatePublicMap]
 	want := make(map[string]string)
 	for _, role := range []string{"d5-lease-client", "d5-lease-server", "d5-signer-wal", "iori-controller-database-provider-server",
-		"iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client", "iori-proxy-to-database-metadata-client"} {
+		"iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client", "iori-proxy-to-database-metadata-client", "iori-proxy-server"} {
 		key := role + ".spki.sha256"
 		if fullPins[key] == "" {
 			t.Fatalf("test projection lacks %s", key)

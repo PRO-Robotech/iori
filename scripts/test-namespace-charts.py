@@ -631,6 +631,8 @@ class NamespaceChartTests(unittest.TestCase):
         service_key = ("Service", "iori-vault-workload-route")
         guard_port = {"name": "https", "port": 443, "targetPort": "workload-guard", "protocol": "TCP"}
         self.assertEqual(baseline[service_key]["spec"]["ports"], [guard_port])
+        proxy = ("Certificate", "tls-iori-proxy-server")
+        self.assertEqual(baseline[proxy]["spec"]["privateKey"]["rotationPolicy"], "Always")
         signer = "iori-openbao-binding-lease"
         self.assertNotIn(("Deployment", signer), baseline)
         self.assertFalse(any(role["name"] == "iori_db_order_lease"
@@ -650,6 +652,7 @@ class NamespaceChartTests(unittest.TestCase):
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
         self.assertEqual(len(database_certificates), 48)
+        self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
                                           sha256("\n".join(sorted(database_certificates)).encode()).hexdigest()])
