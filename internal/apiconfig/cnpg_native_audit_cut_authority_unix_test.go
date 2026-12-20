@@ -78,6 +78,47 @@ func TestCNPGNativeAuditAuthorityServesVerifiedCutToAssignmentReader(t *testing.
 	f.expect(t, f.lifecycleClient, f.lifecycleURL+cnpgAuditBarrierPath, barrier, http.StatusConflict)
 }
 
+func TestCNPGNativeAuditAuthoritySuppliesQualificationThroughItsVerifiedBarrier(t *testing.T) {
+	f := newCNPGNativeAuditAuthorityFixture(t, 3*time.Second)
+	armed := time.Now().UTC().Add(-8 * time.Second)
+	started := armed.Add(4 * time.Second).Truncate(time.Microsecond)
+	create := f.query.Create
+	baseURI := "/apis/postgresql.cnpg.io/v1/namespaces/" + create.Target.Namespace + "/clusters?"
+	query := dbordereffect.CNPGQualificationAuditQuery{Target: create.Target,
+		RequestURI: baseURI + "dryRun=All&fieldManager=iori-db-qualify-v1-" + create.CNPGAttemptID + "&fieldValidation=Strict",
+		AuditID:    "00000000-0000-4000-8000-000000000021", StartedAt: started, FinishedAt: started.Add(time.Millisecond)}
+	prefix, event := assignmentDatabaseAuditEvents(create, started)
+	createURI := baseURI + "fieldManager=iori-db-create-v1-" + create.CNPGAttemptID + "&fieldValidation=Strict"
+	prefix = bytes.ReplaceAll(prefix, []byte(createURI), []byte(query.RequestURI))
+	event = bytes.ReplaceAll(event, []byte(createURI), []byte(query.RequestURI))
+	f.armAndDeliverPrefix(t, armed, prefix)
+	cut := dbordereffect.CNPGNativeAuditCutQuery{APIServer: f.config.epoch().APIServer, Challenge: f.query.Challenge, Qualification: query}
+	f.expect(t, f.readerClient, f.readerURL+assignmentDatabaseAuditPath, assignmentDatabaseAuditRequest{Version: 1, Query: cut}, http.StatusBadRequest)
+	foreign := cut
+	foreign.Qualification.Target.NamespaceUID = "00000000-0000-4000-8000-000000000091"
+	if _, _, err := f.authority.readQualificationCut(t.Context(), foreign); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("foreign qualification scope entered the audit fence: %v", err)
+	}
+	type result struct {
+		batch dbordereffect.CNPGQualificationAuditBatch
+		err   error
+	}
+	results := make(chan result, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	go func() {
+		batch, err := f.authority.qualificationAudit(f.config.AuditFile, f.signingPublic)(ctx, query)
+		results <- result{batch: batch, err: err}
+	}()
+	barrier := f.barrier(f.awaitChallenge(t))
+	f.expect(t, f.lifecycleClient, f.lifecycleURL+cnpgAuditBarrierPath, barrier, http.StatusNoContent)
+	got := <-results
+	if got.err != nil || got.batch.Namespace != query.Target.NamespaceTarget || len(got.batch.Events) != 1 ||
+		!bytes.Equal(got.batch.Events[0], event) {
+		t.Fatalf("the capture did not read the exact verified audit prefix: %v", got.err)
+	}
+}
+
 func TestCNPGNativeAuditAuthorityRejectsUnverifiedBarrier(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -274,6 +315,7 @@ func TestCNPGNativeAuditPacketRejectsExcessBytes(t *testing.T) {
 
 type cnpgNativeAuditAuthorityFixture struct {
 	config                                            cnpgAuditAuthorityConfig
+	authority                                         *cnpgAuditCutAuthority
 	query                                             dbordereffect.CNPGNativeAuditCutQuery
 	reader                                            *assignmentDatabaseOrderAuditReader
 	signingPublic                                     ed25519.PublicKey
@@ -341,11 +383,12 @@ func newCNPGNativeAuditAuthorityFixture(t *testing.T, timeout time.Duration) cnp
 	}
 	f.unpinnedClient = cnpgAuditTestClient(t, roots, tls.VersionTLS13, foreignCertificate)
 	f.noCertificateClient = cnpgAuditTestClient(t, roots, tls.VersionTLS13)
-	servers, coverage, err := f.config.open()
+	servers, authority, err := f.config.open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = coverage.Close() })
+	f.authority = authority
+	t.Cleanup(func() { _ = authority.coverage.Close() })
 	for i, server := range servers {
 		effectTestServe(t, server, listeners[i])
 	}
@@ -370,9 +413,15 @@ func (f cnpgNativeAuditAuthorityFixture) startRead(ctx context.Context) <-chan e
 func (f cnpgNativeAuditAuthorityFixture) armAndDeliver(t *testing.T) ([]byte, []byte) {
 	t.Helper()
 	started := time.Now().UTC().Add(-2 * time.Second)
+	prefix, event := assignmentDatabaseAuditEvents(f.query.Create, started.Add(time.Second))
+	f.armAndDeliverPrefix(t, started, prefix)
+	return prefix, event
+}
+
+func (f cnpgNativeAuditAuthorityFixture) armAndDeliverPrefix(t *testing.T, started time.Time, prefix []byte) {
+	t.Helper()
 	f.expect(t, f.lifecycleClient, f.lifecycleURL+cnpgAuditArmPath, cnpgAuditArmRequest{Version: 1,
 		Checkpoint: dbordereffect.CNPGNativeAuditCheckpoint{Epoch: f.config.epoch(), DrainedAt: started, Metrics: &dbordereffect.CNPGNativeAuditMetrics{}}}, http.StatusNoContent)
-	prefix, event := assignmentDatabaseAuditEvents(f.query.Create, started.Add(time.Second))
 	if err := os.WriteFile(f.config.AuditFile, prefix, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +432,6 @@ func (f cnpgNativeAuditAuthorityFixture) armAndDeliver(t *testing.T) ([]byte, []
 			t.Fatalf("webhook delivery: %d, %v", status, err)
 		}
 	}
-	return prefix, event
 }
 
 func (f cnpgNativeAuditAuthorityFixture) awaitChallenge(t *testing.T) cnpgAuditChallengeResponse {

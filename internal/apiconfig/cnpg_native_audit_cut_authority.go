@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
@@ -62,11 +63,11 @@ type cnpgAuditCutAuthority struct {
 }
 
 type cnpgAuditCutExchange struct {
-	id     string
-	query  dbordereffect.CNPGNativeAuditCutQuery
-	ctx    context.Context
-	reader *tls.ConnectionState
-	result chan []byte
+	id          string
+	query       dbordereffect.CNPGNativeAuditCutQuery
+	ctx         context.Context
+	readerValid func(time.Time) bool
+	result      chan []byte
 
 	// Both fields are protected by the authority's mutex.
 	offeredAt time.Time
@@ -92,18 +93,30 @@ func (a *cnpgAuditCutAuthority) serveCut(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	ctx := r.Context()
-	id, err := uuid.NewRandom()
-	if err != nil || ctx.Err() != nil {
+	body, err := a.requestCut(r.Context(), request.Query, func(now time.Time) bool { return ownerhttp.PeerValidAt(*r.TLS, now) })
+	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	exchange := &cnpgAuditCutExchange{id: id.String(), query: request.Query, ctx: ctx, reader: r.TLS, result: make(chan []byte, 1)}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+func (a *cnpgAuditCutAuthority) requestCut(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery,
+	readerValid func(time.Time) bool,
+) ([]byte, error) {
+	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || !readerValid(time.Now()) {
+		return nil, dborderowner.ErrUnavailable
+	}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	exchange := &cnpgAuditCutExchange{id: id.String(), query: query, ctx: ctx, readerValid: readerValid, result: make(chan []byte, 1)}
 	a.mu.Lock()
 	if active := a.pending; active != nil && (active.claimed || active.ctx.Err() == nil) {
 		a.mu.Unlock()
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+		return nil, dborderowner.ErrUnavailable
 	}
 	a.pending = exchange
 	a.mu.Unlock()
@@ -111,14 +124,12 @@ func (a *cnpgAuditCutAuthority) serveCut(w http.ResponseWriter, r *http.Request)
 
 	select {
 	case body := <-exchange.result:
-		if len(body) > 0 && ctx.Err() == nil && ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(body)
-			return
+		if len(body) > 0 && ctx.Err() == nil && readerValid(time.Now()) {
+			return body, nil
 		}
 	case <-ctx.Done():
 	}
-	w.WriteHeader(http.StatusServiceUnavailable)
+	return nil, dborderowner.ErrUnavailable
 }
 
 // serveLifecycle handles arming, challenges and barriers on the lifecycle listener.
@@ -259,7 +270,7 @@ func (a *cnpgAuditCutAuthority) verifyCut(ctx context.Context, exchange *cnpgAud
 
 func validCNPGNativeAuditExchange(ctx context.Context, exchange *cnpgAuditCutExchange, boundary *tls.ConnectionState) bool {
 	now := time.Now()
-	return ctx.Err() == nil && exchange.ctx.Err() == nil && ownerhttp.PeerValidAt(*exchange.reader, now) && ownerhttp.PeerValidAt(*boundary, now)
+	return ctx.Err() == nil && exchange.ctx.Err() == nil && exchange.readerValid(now) && ownerhttp.PeerValidAt(*boundary, now)
 }
 
 func cnpgAuditExactPath(r *http.Request, path string) bool {

@@ -38,6 +38,8 @@ type cnpgAuditAuthorityConfig struct {
 	Reader              cnpgAuditPortFile      `json:"reader"`
 	Lifecycle           cnpgAuditPortFile      `json:"lifecycle"`
 	Events              cnpgAuditPortFile      `json:"events"`
+
+	QualificationCapture *databaseQualificationCaptureEnrollment `json:"qualificationCapture,omitempty"`
 }
 
 type cnpgAuditAPIServerFile struct {
@@ -75,11 +77,11 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 	if err := decodeStrictJSON(raw, &cfg, cnpgAuditAuthorityName); err != nil {
 		return err
 	}
-	servers, coverage, err := cfg.open()
+	servers, authority, err := cfg.open()
 	if err != nil {
 		return err
 	}
-	defer coverage.Close()
+	defer authority.coverage.Close()
 
 	// Acquire all three sockets before admitting traffic on any of them.
 	listeners := make([]net.Listener, 0, len(servers))
@@ -100,7 +102,7 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 	return group.Wait()
 }
 
-func (cfg cnpgAuditAuthorityConfig) open() ([]*http.Server, *dbordereffect.CNPGNativeAuditCoverage, error) {
+func (cfg cnpgAuditAuthorityConfig) open() ([]*http.Server, *cnpgAuditCutAuthority, error) {
 	timeout := cfg.Timeout.Value()
 	if cfg.Version != 1 || timeout <= 0 || timeout > 30*time.Second || !validMaterialPath(cfg.AuditFile) ||
 		!validMaterialPath(cfg.CutKeyFile) || cfg.AuditFile == cfg.CutKeyFile || !strings.Contains(cfg.CreateWebhookName, ".") {
@@ -150,7 +152,18 @@ func (cfg cnpgAuditAuthorityConfig) open() ([]*http.Server, *dbordereffect.CNPGN
 	servers[0].Handler = cfg.Reader.protect(timeout, http.HandlerFunc(authority.serveCut))
 	servers[1].Handler = cfg.Lifecycle.protect(timeout, http.HandlerFunc(authority.serveLifecycle))
 	servers[2].Handler = cfg.Events.protect(timeout, coverage)
-	return servers, coverage, nil
+	if capture := cfg.QualificationCapture; capture != nil {
+		caller, err := capture.Caller.peer()
+		if err != nil || seenPins[caller.SPKISHA256] || seenURIs[caller.URI] {
+			coverage.Close()
+			return nil, nil, dborderowner.ErrDenied
+		}
+		if err := capture.mount(servers[0], authority, cfg.AuditFile, caller); err != nil {
+			coverage.Close()
+			return nil, nil, err
+		}
+	}
+	return servers, authority, nil
 }
 
 func (cfg cnpgAuditAuthorityConfig) epoch() dbordereffect.CNPGNativeAuditCoverageEpoch {
