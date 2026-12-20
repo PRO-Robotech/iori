@@ -1,8 +1,15 @@
 apiVersion: audit.k8s.io/v1
 kind: Policy
-# Keep both sides of a CREATE and all competing and denied attempts. The
-# reader requires complete, untruncated events from this namespace only.
 rules:
+  # Secret bodies and patches can contain passwords and private keys. The
+  # admission annotation for the managed password contains only identities.
+  - level: Metadata
+    verbs: ["create", "update", "patch"]
+    namespaces: ["prt-cnpg"]
+    resources:
+      - group: ""
+        resources: ["secrets"]
+  # Keep the complete CNPG CREATE exchanges, including denied attempts.
   - level: RequestResponse
     verbs: ["create"]
     namespaces: ["prt-cnpg"]

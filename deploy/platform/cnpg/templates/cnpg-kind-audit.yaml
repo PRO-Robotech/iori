@@ -65,7 +65,7 @@
 {{- $roleRules := dict
       $namespace (list (dict "apiGroups" (list "") "resources" (list "configmaps") "resourceNames" (list $epoch $public) "verbs" (list "get" "patch"))
                       (dict "apiGroups" (list "") "resources" (list "configmaps") "resourceNames" (list "iori-cnpg-qualification-profile") "verbs" (list "get"))
-                      (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list $name) "verbs" (list "get")))
+                      (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list $name "cnpg") "verbs" (list "get")))
       "kube-system" (list (dict "apiGroups" (list "") "resources" (list "pods") "resourceNames" (list $mirrorName) "verbs" (list "get")))
       "prt-openbao" (list (dict "apiGroups" (list "") "resources" (list "configmaps")
                             "resourceNames" (list "openbao-database-v2-public" "openbao-database-v2-endpoints") "verbs" (list "get"))
@@ -126,6 +126,7 @@ metadata:
 rules:
   - {apiGroups: [""], resources: [namespaces], resourceNames: [{{ $namespace }}], verbs: [get]}
   - {apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations], verbs: [list]}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingadmissionpolicies, validatingadmissionpolicybindings], resourceNames: [iori-cnpg-runtime-password], verbs: [get]}
   - {nonResourceURLs: [/metrics], verbs: [get]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

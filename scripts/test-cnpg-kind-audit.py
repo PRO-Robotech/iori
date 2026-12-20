@@ -130,7 +130,7 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
     def test_kind_audit_limits_rbac_and_network(self):
         resources = self.render_kind_mode()
         expected_names = {
-            NAMESPACE: {"iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public", "iori-cnpg-qualification-profile", CAPTURE},
+            NAMESPACE: {"iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public", "iori-cnpg-qualification-profile", CAPTURE, "cnpg"},
             "prt-openbao": {"openbao-database-v2-public", "openbao-database-v2-endpoints", "openbao-platform-controller"},
             "kube-system": {MIRROR},
         }
@@ -147,6 +147,8 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         self.assertEqual(resources["ClusterRole", NAMESPACE, AUDIT_ROLE]["rules"], [
             {"apiGroups": [""], "resources": ["namespaces"], "resourceNames": [NAMESPACE], "verbs": ["get"]},
             {"apiGroups": ["admissionregistration.k8s.io"], "resources": ["validatingwebhookconfigurations"], "verbs": ["list"]},
+            {"apiGroups": ["admissionregistration.k8s.io"], "resources": ["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+             "resourceNames": ["iori-cnpg-runtime-password"], "verbs": ["get"]},
             {"nonResourceURLs": ["/metrics"], "verbs": ["get"]},
         ])
         policy = resources["NetworkPolicy", NAMESPACE, CAPTURE]["spec"]

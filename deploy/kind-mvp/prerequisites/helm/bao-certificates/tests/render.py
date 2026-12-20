@@ -264,6 +264,8 @@ data:
         ])
         policy = yaml.safe_load((site / "node/cnpg-audit-policy.yaml").read_text())
         self.assertEqual(policy, {"apiVersion": "audit.k8s.io/v1", "kind": "Policy", "rules": [
+            {"level": "Metadata", "verbs": ["create", "update", "patch"], "namespaces": ["prt-cnpg"], "resources": [
+                {"group": "", "resources": ["secrets"]}]},
             {"level": "RequestResponse", "verbs": ["create"], "namespaces": ["prt-cnpg"], "resources": [
                 {"group": "postgresql.cnpg.io", "resources": ["clusters", "databases", "databaseroles"]}]},
             {"level": "None"},

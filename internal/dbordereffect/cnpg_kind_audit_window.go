@@ -18,13 +18,12 @@ import (
 )
 
 // CNPGKindAuditSample is read directly from the pinned single kube-apiserver.
-// Requests counts policy evaluations at RequestResponse. Events counts stages
-// before the blocking-strict backend writes them. No other policy level may
-// emit events in this installation.
+// Requests and MetadataRequests count evaluations at the two emitting levels.
+// Events counts stages before the blocking-strict backend writes them.
 type CNPGKindAuditSample struct {
-	Epoch        CNPGNativeAuditCoverageEpoch
-	ProcessStart time.Time
-	Requests     uint64
+	Epoch                      CNPGNativeAuditCoverageEpoch
+	ProcessStart               time.Time
+	Requests, MetadataRequests uint64
 	CNPGNativeAuditMetrics
 }
 
@@ -50,9 +49,9 @@ type CNPGKindAuditWindow struct {
 	ready          atomic.Bool
 }
 
-// CNPGKindAuditStart is sealed once when the native file and both counters
-// are empty. An installed reader can resume only against the same source,
-// policy, API server process and namespace, revalidating every recorded pair.
+// CNPGKindAuditStart is sealed before the first CNPG CREATE. The native file
+// may already contain complete Metadata exchanges for Secret provisioning.
+// A restart revalidates the prefix in the same process, source and namespace.
 type CNPGKindAuditStart struct {
 	Epoch                     CNPGNativeAuditCoverageEpoch
 	ProcessStart, CoveredFrom time.Time
@@ -129,15 +128,24 @@ func openCNPGKindWindow(ctx context.Context, epoch CNPGNativeAuditCoverageEpoch,
 
 func (w *CNPGKindAuditWindow) initialize(ctx context.Context) error {
 	before, err := w.read(ctx)
-	if err != nil || before.Requests != 0 || before.Events != 0 {
+	if err != nil || before.Requests != 0 || before.Events != 2*before.MetadataRequests {
 		return dborderowner.ErrUnavailable
 	}
-	w.start = time.Now().UTC()
 	info, err := w.file.Stat()
-	if err != nil || info.Size() != 0 {
+	if err != nil {
 		return dborderowner.ErrUnavailable
 	}
 	w.info = info
+	if before.MetadataRequests != 0 {
+		w.start, w.through = before.ProcessStart, before.ProcessStart
+		_, raw, err := w.inspect(ctx)
+		clear(raw)
+		if err != nil || w.last.Requests != 0 {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}
+	w.start = time.Now().UTC()
 	after, err := w.read(ctx)
 	if err != nil || before != after || !w.sameFile(0) || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
@@ -161,7 +169,8 @@ func (w *CNPGKindAuditWindow) read(ctx context.Context) (CNPGKindAuditSample, er
 	s.ProcessStart = s.ProcessStart.UTC()
 	if s.Epoch != w.epoch || s.ProcessStart.IsZero() || s.ProcessStart.After(time.Now()) ||
 		(!w.last.ProcessStart.IsZero() && s.ProcessStart != w.last.ProcessStart) ||
-		s.Requests < w.last.Requests || s.Events < w.last.Events || s.Requests > cnpgNativeAuditMaxExchanges ||
+		s.Requests < w.last.Requests || s.MetadataRequests < w.last.MetadataRequests || s.Events < w.last.Events ||
+		s.Requests > cnpgNativeAuditMaxExchanges || s.MetadataRequests > cnpgNativeAuditMaxExchanges-s.Requests ||
 		s.Events > 2*cnpgNativeAuditMaxExchanges || s.SinkErrors != 0 || s.RejectedRequests != 0 {
 		w.failed.Store(true)
 		return none, dborderowner.ErrUnavailable
@@ -315,7 +324,7 @@ func (w *CNPGKindAuditWindow) snapshot(ctx context.Context, after time.Time) (CN
 func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, []byte, error) {
 	var none CNPGNativeAuditCut
 	before, err := w.read(ctx)
-	if err != nil || before.Events != before.Requests*2 {
+	if err != nil || before.Events != 2*(before.Requests+before.MetadataRequests) {
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	through := time.Now().UTC()
@@ -358,7 +367,7 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	if bytes.Count(raw, []byte{'\n'}) != int(after.Events) || len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		return none, nil, dborderowner.ErrUnavailable
 	}
-	if !validateCNPGNativeAuditPairs(ctx, raw, w.epoch.Namespace.Namespace, w.start, through, int(after.Requests), nil) {
+	if !validateCNPGMixedAuditPairs(ctx, raw, w.epoch.Namespace.Namespace, w.start, through, int(after.Requests), int(after.MetadataRequests), nil) {
 		if ctx.Err() == nil {
 			w.failed.Store(true)
 		}

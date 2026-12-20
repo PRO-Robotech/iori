@@ -62,6 +62,7 @@ type cnpgAuditCutAuthority struct {
 	coverage    *dbordereffect.CNPGNativeAuditCoverage
 	kind        *dbordereffect.CNPGKindAuditWindow
 	guard       *cnpgKindGuardService
+	password    *cnpgKindPasswordWriter
 	epoch       dbordereffect.CNPGNativeAuditCoverageEpoch
 	webhookName string
 	signingKey  ed25519.PrivateKey

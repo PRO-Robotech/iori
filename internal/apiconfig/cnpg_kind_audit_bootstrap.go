@@ -224,6 +224,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 		return nil, nil, err
 	}
 	a := &cnpgAuditCutAuthority{epoch: k.epoch, webhookName: dbordereffect.CNPGKindWriterFenceWebhook, kind: window, signingKey: cut}
+	a.password = &cnpgKindPasswordWriter{peer: k, audit: window}
 	a.guard = &cnpgKindGuardService{open: func(ctx context.Context) (*dbordereffect.CNPGGuardWitness, error) {
 		return k.guardWitness(ctx, window, keys)
 	}}

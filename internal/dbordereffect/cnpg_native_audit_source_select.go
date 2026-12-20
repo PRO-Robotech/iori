@@ -168,7 +168,12 @@ func (s cnpgNativeAuditSelector) pairTimestamps(exchange *cnpgNativeAuditExchang
 	username, _ := actor["username"].(string)
 	ref, _ := received["objectRef"].(map[string]any)
 	finalRef, _ := completed["objectRef"].(map[string]any)
-	if username == "" || ref["namespace"] != s.namespace || ref["apiGroup"] != cnpgGroup || ref["apiVersion"] != cnpgVersion ||
+	group, version := cnpgGroup, cnpgVersion
+	if exchange.resource == "secrets" && completed["level"] == "Metadata" {
+		group, version = "", "v1"
+	}
+	actualGroup, _ := ref["apiGroup"].(string)
+	if username == "" || ref["namespace"] != s.namespace || actualGroup != group || ref["apiVersion"] != version ||
 		ref["resource"] != exchange.resource || !emptyString(ref["subresource"]) || !emptyString(finalRef["subresource"]) {
 		return time.Time{}, time.Time{}
 	}
@@ -191,8 +196,9 @@ func (s cnpgNativeAuditSelector) pairTimestamps(exchange *cnpgNativeAuditExchang
 }
 
 type cnpgNativeAuditHeader struct {
-	id, stage, uri, verb string
-	annotations          map[string]string
+	id, stage, uri, verb, level string
+	annotations                 map[string]string
+	bodies                      bool
 }
 
 // Discard unprojected values without decoding them into Go fields or copying
@@ -213,7 +219,7 @@ func readCNPGNativeAuditHeader(raw []byte) (cnpgNativeAuditHeader, bool) {
 	var version, kind string
 	var discard cnpgNativeAuditDiscard
 	fields := map[string]any{"apiVersion": &version, "kind": &kind, "stage": &header.stage, "auditID": &header.id,
-		"requestURI": &header.uri, "verb": &header.verb, "annotations": &header.annotations}
+		"requestURI": &header.uri, "verb": &header.verb, "level": &header.level, "annotations": &header.annotations}
 	seen := make(map[string]struct{})
 	for reader.More() {
 		token, err := reader.Token()
@@ -225,6 +231,7 @@ func readCNPGNativeAuditHeader(raw []byte) (cnpgNativeAuditHeader, bool) {
 			return header, false
 		}
 		seen[name] = struct{}{}
+		header.bodies = header.bodies || name == "requestObject" || name == "responseObject"
 		value := fields[name]
 		if value == nil {
 			value = &discard

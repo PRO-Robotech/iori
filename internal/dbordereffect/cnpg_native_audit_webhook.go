@@ -176,19 +176,34 @@ func (c *CNPGNativeAuditCoverage) matchesAuditFile(ctx context.Context, raw []by
 func validateCNPGNativeAuditPairs(ctx context.Context, raw []byte, namespace string, start, through time.Time, count int,
 	witness func(cnpgNativeAuditCoverageEvent) bool,
 ) bool {
+	return validateCNPGMixedAuditPairs(ctx, raw, namespace, start, through, count, 0, witness)
+}
+
+func validateCNPGMixedAuditPairs(ctx context.Context, raw []byte, namespace string, start, through time.Time, count, metadataCount int,
+	witness func(cnpgNativeAuditCoverageEvent) bool,
+) bool {
 	selector := cnpgNativeAuditSelector{namespace: namespace}
-	seen := make(map[string][]byte, count)
-	completed := 0
+	seen := make(map[string][]byte, count+metadataCount)
+	completed, metadataCompleted := 0, 0
 	for len(raw) > 0 && ctx.Err() == nil {
 		line, rest, newline := bytes.Cut(raw, []byte{'\n'})
 		raw = rest
-		event, valid := cnpgNativeAuditCoverageReceipt(jsonObject(line), selector.namespace, true)
-		if !newline || !valid || (witness != nil && !witness(event)) {
+		header, valid := readCNPGNativeAuditHeader(line)
+		if !newline || !valid || (header.level == "Metadata" && (metadataCount == 0 || header.bodies)) {
+			return false
+		}
+		var event cnpgNativeAuditCoverageEvent
+		if header.level == "Metadata" {
+			event, valid = cnpgSecretMetadataReceipt(header, jsonObject(line), namespace)
+		} else {
+			event, valid = cnpgNativeAuditCoverageReceipt(jsonObject(line), selector.namespace, true)
+		}
+		if !valid || (witness != nil && !witness(event)) {
 			return false
 		}
 		opening, inFile := seen[event.id]
 		if event.opening {
-			if inFile || len(seen) >= count {
+			if inFile || len(seen) >= count+metadataCount {
 				return false
 			}
 			seen[event.id] = line
@@ -202,7 +217,11 @@ func validateCNPGNativeAuditPairs(ctx context.Context, raw []byte, namespace str
 			return false
 		}
 		seen[event.id] = nil
-		completed++
+		if header.level == "Metadata" {
+			metadataCompleted++
+		} else {
+			completed++
+		}
 	}
-	return ctx.Err() == nil && completed == count
+	return ctx.Err() == nil && completed == count && metadataCompleted == metadataCount
 }

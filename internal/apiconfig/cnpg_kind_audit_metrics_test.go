@@ -39,6 +39,10 @@ func TestCNPGKindAuditMetrics(t *testing.T) {
 	if err != nil || active.Requests != 9 || active.Events != 18 || active.ProcessStart != baseline.ProcessStart {
 		t.Fatalf("active: %+v %v", active, err)
 	}
+	mixed, err := parse(wire + cnpgKindAuditMetadata + " 2\n")
+	if err != nil || mixed.MetadataRequests != 2 || mixed.Requests != 9 {
+		t.Fatalf("mixed levels: %+v %v", mixed, err)
+	}
 	beforeRestart := strings.Replace(wire, "1.79774390269e+09", "1.79774390169e+09", 1)
 	other, err := parse(beforeRestart)
 	if err != nil || other.ProcessStart != baseline.ProcessStart.Add(-time.Second) {
@@ -47,7 +51,7 @@ func TestCNPGKindAuditMetrics(t *testing.T) {
 	for key, change := range map[string]string{
 		"bad version":      strings.Replace(wire, "v1.37.0", "v1.37.1", 1),
 		"bad commit":       strings.Replace(wire, "f54c212e", "b54c212e", 1),
-		"different policy": wire + cnpgKindAuditLevel + `{level="Metadata"} 2` + "\n",
+		"different policy": wire + cnpgKindAuditLevel + `{level="Request"} 2` + "\n",
 		"sink error":       wire + `apiserver_audit_error_total{plugin="log"} 1` + "\n",
 		"nan":              strings.Replace(wire, "4.456152e+06", "NaN", 1),
 		"infinite":         strings.Replace(wire, "1.79774390269e+09", "+Inf", 1),

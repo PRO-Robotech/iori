@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	cnpgKindAuditPolicyDigest  = "a9f91f47577b0b1138e01d321b90a36a24d9dcecbdb633209b99549a2d75394b"
+	cnpgKindAuditPolicyDigest  = "527fa5e1dfcc3498b95919f6c96541eae0e38955bfbadf1a863b5f87559e489f"
 	cnpgKindAuditImageDigest   = "sha256:01f809fd8e1fc928f22ea4e21aaee74f52f7feda0a0b9dacc539acb269e07ca3"
 	cnpgKindAuditImageRepo     = "/iori/upstream/registry.k8s.io/kube-apiserver"
 	cnpgKindAuditFile          = "/var/log/iori-cnpg-audit/private/events.jsonl"
@@ -268,7 +268,8 @@ func (k *cnpgKindAuditPeer) sample(ctx context.Context) (dbordereffect.CNPGKindA
 
 func (k *cnpgKindAuditPeer) get(ctx context.Context, path string, metrics bool) ([]byte, error) {
 	if metrics != (path == "/metrics") || (!metrics && path != cnpgKindAuditNamespacePath && path != cnpgKindAuditPodPath+k.enrollment.Node &&
-		path != cnpgKindWriterAccountPath && path != cnpgKindQualifierAccountPath && path != cnpgKindProfilePath) {
+		path != cnpgKindWriterAccountPath && path != cnpgKindQualifierAccountPath && path != cnpgKindProfilePath &&
+		path != cnpgKindPasswordOperatorPath && path != cnpgKindPasswordPolicyPath && path != cnpgKindPasswordBindingPath) {
 		return nil, dborderowner.ErrInvalid
 	}
 	tok, err := k.readToken(ctx)

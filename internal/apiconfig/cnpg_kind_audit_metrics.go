@@ -19,6 +19,7 @@ const (
 	cnpgKindAuditLevel        = "apiserver_audit_level_total"
 	cnpgKindAuditNone         = cnpgKindAuditLevel + `{level="None"}`
 	cnpgKindAuditRequests     = cnpgKindAuditLevel + `{level="RequestResponse"}`
+	cnpgKindAuditMetadata     = cnpgKindAuditLevel + `{level="Metadata"}`
 	cnpgKindAuditEvents       = "apiserver_audit_event_total"
 	cnpgKindAuditRejected     = "apiserver_audit_requests_rejected_total"
 	cnpgKindAuditStarted      = "process_start_time_seconds"
@@ -27,8 +28,8 @@ const (
 )
 
 // The pinned kube-apiserver exposes Prometheus text 0.0.4. The level and
-// error vectors are lazy. RequestResponse first appears on the first matching
-// request. An error series means the sink has already reported a failure.
+// error vectors are lazy. Each level appears on its first matching request.
+// An error series means the sink has already reported a failure.
 // The public None counter changes on every scrape and is never compared.
 func parseCNPGKindAuditMetrics(raw []byte, epoch dbordereffect.CNPGNativeAuditCoverageEpoch) (dbordereffect.CNPGKindAuditSample, error) {
 	var none dbordereffect.CNPGKindAuditSample
@@ -80,7 +81,7 @@ func parseCNPGKindAuditMetrics(raw []byte, epoch dbordereffect.CNPGNativeAuditCo
 			} else if n != math.Trunc(n) {
 				return none, dborderowner.ErrDenied
 			}
-		case cnpgKindAuditEvents, cnpgKindAuditRequests, cnpgKindAuditRejected:
+		case cnpgKindAuditEvents, cnpgKindAuditRequests, cnpgKindAuditMetadata, cnpgKindAuditRejected:
 			n, err := strconv.ParseUint(value, 10, 64)
 			if err != nil || strconv.FormatUint(n, 10) != value {
 				return none, dborderowner.ErrDenied
@@ -90,6 +91,8 @@ func parseCNPGKindAuditMetrics(raw []byte, epoch dbordereffect.CNPGNativeAuditCo
 				result.Events = n
 			case cnpgKindAuditRequests:
 				result.Requests = n
+			case cnpgKindAuditMetadata:
+				result.MetadataRequests = n
 			case cnpgKindAuditRejected:
 				result.RejectedRequests = n
 			}
