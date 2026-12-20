@@ -21,11 +21,14 @@ import (
 // guarded creation. The caller independently checks the exact accepted,
 // frozen order and the current native status and credentials.
 func (w *CNPGKindAuditWindow) ConfirmMaterialCreateWriters(ctx context.Context, current CNPGMaterialCurrent,
-	order dborderowner.AcceptedOrder, writer WriterIdentity, webhook string,
+	order dborderowner.AcceptedOrder, frozen dborderowner.FrozenEffectPlan, writer WriterIdentity, webhook string,
 ) error {
+	digest, err := dborderowner.CanonicalEffectPlanDigest(frozen.Plan)
+	key := dborderowner.EffectOrder{Key: order.Key, AttemptID: order.AttemptID, DecisionID: order.DecisionID}
 	if w == nil || !cnpgNativeAuditCoversNamespace(w.epoch.Namespace, current.Namespace) ||
 		order.Key.Scope != current.Namespace.Scope || order.AcceptedAt.IsZero() || webhook != CNPGKindWriterFenceWebhook ||
-		!validMaterialReader(writer) || writer == current.Reader {
+		!validMaterialReader(writer) || writer == current.Reader || err != nil || frozen.Plan.Order != key ||
+		frozen.FrozenAt.Before(order.AcceptedAt) || digest != frozen.Digest {
 		return dborderowner.ErrDenied
 	}
 	cut, raw, err := w.snapshot(ctx, time.Time{})
@@ -33,20 +36,25 @@ func (w *CNPGKindAuditWindow) ConfirmMaterialCreateWriters(ctx context.Context, 
 		return err
 	}
 	defer clear(raw)
-	return confirmMaterialCreateWriters(ctx, cut, raw, current, order.AcceptedAt, writer, webhook)
+	return confirmMaterialCreateWriters(ctx, cut, raw, current, frozen.FrozenAt, frozen.Plan, writer, webhook)
 }
 
 func confirmMaterialCreateWriters(ctx context.Context, cut CNPGNativeAuditCut, raw []byte, current CNPGMaterialCurrent,
-	accepted time.Time, writer WriterIdentity, webhook string,
+	frozenAt time.Time, plan dborderowner.EffectPlan, writer WriterIdentity, webhook string,
 ) error {
 	type observed struct {
 		kind string
 		item CNPGMaterialObject
+		op   dborderowner.EffectOperation
 	}
 	targets := map[string]observed{
-		"clusters":      {"Cluster", current.Cluster.CNPGMaterialObject},
-		"databases":     {"Database", current.Database.CNPGMaterialObject},
-		"databaseroles": {"DatabaseRole", current.RuntimeRole.CNPGMaterialObject},
+		"clusters":      {"Cluster", current.Cluster.CNPGMaterialObject, dborderowner.CreateCluster},
+		"databases":     {"Database", current.Database.CNPGMaterialObject, dborderowner.CreateDatabase},
+		"databaseroles": {"DatabaseRole", current.RuntimeRole.CNPGMaterialObject, dborderowner.CreateRuntimeRole},
+	}
+	descriptors := make(map[dborderowner.EffectOperation]dborderowner.EffectDescriptor)
+	for _, descriptor := range plan.Operations {
+		descriptors[descriptor.Operation] = descriptor
 	}
 	path := cnpgNativeAuditNamespacePath(current.Namespace.Namespace)
 	selector := cnpgNativeAuditSelector{namespace: current.Namespace.Namespace,
@@ -101,12 +109,16 @@ func confirmMaterialCreateWriters(ctx context.Context, cut CNPGNativeAuditCut, r
 		meta, _ := object["metadata"].(map[string]any)
 		generation, _ := meta["generation"].(json.Number)
 		value, err := generation.Int64()
+		body, validBody := bodyDigest(coords, object)
+		descriptor := descriptors[target.op]
 		start, finish := selector.pairTimestamps(&cnpgNativeAuditExchange{received: before, completed: line, resource: collection})
 		actor, _ := event["user"].(map[string]any)
 		if found[collection] || err != nil || value != 1 || target.item.Generation != value || target.item.Deleting ||
-			target.item.SpecDigest != objectSpecDigest(spec) || start.IsZero() || start.Before(accepted) ||
+			target.item.SpecDigest != objectSpecDigest(spec) || start.IsZero() || start.Before(frozenAt) ||
 			start.Before(cut.CoveredFrom) || finish.After(cut.CoveredThrough) || !jwsv1.ValidJTI(header.id) ||
-			event["impersonatedUser"] != nil || event["level"] != "RequestResponse" ||
+			event["impersonatedUser"] != nil || event["level"] != "RequestResponse" || !validBody ||
+			descriptor.TargetDigest != TargetDigest(coords, target.op) || descriptor.PlanDigest != body ||
+			descriptor.Principal != writer.Username || descriptor.PrincipalUID != writer.UID ||
 			actor["username"] != writer.Username || actor["uid"] != writer.UID || !materialCreateConsumed(header, coords, webhook) {
 			return dborderowner.ErrDenied
 		}

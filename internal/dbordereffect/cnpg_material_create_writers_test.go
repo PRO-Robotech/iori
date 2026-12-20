@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
 func TestCNPGMaterialCreateWriterRequiresExactPositiveNativeEvidence(t *testing.T) {
@@ -19,8 +21,11 @@ func TestCNPGMaterialCreateWriterRequiresExactPositiveNativeEvidence(t *testing.
 	specification := map[string]any{"destination": "frozen"}
 	marks := []*CNPGMaterialObject{&f.current.Cluster.CNPGMaterialObject, &f.current.Database.CNPGMaterialObject, &f.current.RuntimeRole.CNPGMaterialObject}
 	names := []string{"Cluster", "Database", "DatabaseRole"}
+	operations := []dborderowner.EffectOperation{dborderowner.CreateCluster, dborderowner.CreateDatabase, dborderowner.CreateRuntimeRole}
 	const hook = CNPGKindWriterFenceWebhook
+	var plan dborderowner.EffectPlan
 	build := func(fault string) []byte {
+		plan.Operations = nil
 		var raw bytes.Buffer
 		rows := json.NewEncoder(&raw)
 		for index, mark := range marks {
@@ -50,6 +55,19 @@ func TestCNPGMaterialCreateWriterRequiresExactPositiveNativeEvidence(t *testing.
 			}
 			value := map[string]any{"apiVersion": cnpgGroup + "/" + cnpgVersion, "kind": kind, "spec": specification,
 				"metadata": map[string]any{"name": item.Name, "namespace": target.Namespace, "resourceVersion": "121", "uid": item.UID, "generation": 1}}
+			rawValue, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, ok := bodyDigest(target, jsonObject(rawValue))
+			if !ok {
+				t.Fatal("invalid frozen body in fixture")
+			}
+			if index == 1 && fault == "other frozen body" {
+				digest = materialTestPlan
+			}
+			plan.Operations = append(plan.Operations, dborderowner.EffectDescriptor{Operation: operations[index], PlanDigest: digest,
+				TargetDigest: TargetDigest(target, operations[index]), Principal: writer.Username, PrincipalUID: writer.UID})
 			event["requestObject"], event["responseObject"] = value, value
 			if index != 0 || fault != "no consumption" {
 				event["annotations"] = map[string]any{hook + "/" + AuditAnnotationKey: materialTestPlan,
@@ -72,12 +90,12 @@ func TestCNPGMaterialCreateWriterRequiresExactPositiveNativeEvidence(t *testing.
 		}
 		return raw.Bytes()
 	}
-	if raw := build(""); confirmMaterialCreateWriters(t.Context(), cut, raw, f.current, accepted, writer, hook) != nil {
+	if raw := build(""); confirmMaterialCreateWriters(t.Context(), cut, raw, f.current, accepted, plan, writer, hook) != nil {
 		t.Fatal("complete scoped native CREATE evidence was denied")
 	}
-	for _, fault := range []string{"other writer", "other uid", "missing stage", "dry-run", "no consumption", "new generation", "new spec", "duplicate"} {
+	for _, fault := range []string{"other writer", "other uid", "missing stage", "dry-run", "no consumption", "new generation", "new spec", "other frozen body", "duplicate"} {
 		t.Run(fault, func(t *testing.T) {
-			if raw := build(fault); confirmMaterialCreateWriters(t.Context(), cut, raw, f.current, accepted, writer, hook) == nil {
+			if raw := build(fault); confirmMaterialCreateWriters(t.Context(), cut, raw, f.current, accepted, plan, writer, hook) == nil {
 				t.Fatal("unproved native writer was accepted")
 			}
 		})

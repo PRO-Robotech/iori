@@ -34,6 +34,7 @@ const (
 type cnpgKindQualificationSelector struct {
 	Request   dbordereffect.CNPGQualificationRequest `json:"request,omitzero"`
 	Metadata  *cnpgKindTLSMetadataQuery              `json:"metadata,omitempty"`
+	Material  *cnpgKindMaterialQuery                 `json:"material,omitempty"`
 	ExpiresAt time.Time                              `json:"expiresAt"`
 }
 
@@ -44,6 +45,7 @@ type cnpgKindQualificationStateRequest struct {
 	Claim    string                                        `json:"claim,omitempty"`
 	Capture  *dbordereffect.SignedCNPGQualificationCapture `json:"capture,omitempty"`
 	Metadata *cnpgKindTLSMetadataProof                     `json:"metadata,omitempty"`
+	Material *cnpgKindMaterialEvidence                     `json:"material,omitempty"`
 }
 
 type cnpgKindQualificationStateResponse struct {
@@ -51,6 +53,11 @@ type cnpgKindQualificationStateResponse struct {
 	Pending  []cnpgKindQualificationSelector               `json:"pending,omitempty"`
 	Capture  *dbordereffect.SignedCNPGQualificationCapture `json:"capture,omitempty"`
 	Metadata *cnpgKindTLSMetadataProof                     `json:"metadata,omitempty"`
+	Material *cnpgKindMaterialEvidence                     `json:"material,omitempty"`
+}
+
+func (r cnpgKindQualificationStateResponse) hasProof() bool {
+	return r.Capture != nil || r.Metadata != nil || r.Material != nil
 }
 
 type cnpgKindQualificationCall func(context.Context, cnpgKindQualificationStateRequest) (cnpgKindQualificationStateResponse, error)
@@ -119,8 +126,7 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 	}
 	selector := *request.Selector
 	nonce := selector.nonce()
-	if !witness && ((selector.Metadata == nil && callerURI != cnpgKindCaptureCaller) ||
-		(selector.Metadata != nil && selector.Metadata.Caller != callerURI)) {
+	if !witness && !selector.requestedBy(callerURI) {
 		return empty, dborderowner.ErrDenied
 	}
 	if !selector.valid(peer.epoch.Namespace, qualifier, time.Now()) || nonce == request.Nonce ||
@@ -143,6 +149,14 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 		if len(rows[0].Capture) == 0 {
 			return reply, nil
 		}
+		if selector.Material != nil {
+			var proof cnpgKindMaterialEvidence
+			if !decodeDatabaseOwnerPacket(rows[0].Capture, &proof) || !selector.acceptsMaterial(proof, peer.captureKey, qualifier, time.Now()) {
+				return empty, dborderowner.ErrDenied
+			}
+			reply.Material = &proof
+			return reply, nil
+		}
 		if selector.Metadata != nil {
 			var metadata cnpgKindTLSMetadataProof
 			if !decodeDatabaseOwnerPacket(rows[0].Capture, &metadata) || !selector.acceptsMetadata(metadata, peer.captureKey, time.Now()) {
@@ -161,9 +175,11 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 	var proof []byte
 	if request.Action == "publish" {
 		switch {
-		case selector.Metadata != nil && request.Metadata != nil && selector.acceptsMetadata(*request.Metadata, peer.captureKey, time.Now()):
+		case request.Material != nil && selector.acceptsMaterial(*request.Material, peer.captureKey, qualifier, time.Now()):
+			proof, err = json.Marshal(request.Material)
+		case request.Metadata != nil && selector.acceptsMetadata(*request.Metadata, peer.captureKey, time.Now()):
 			proof, err = json.Marshal(request.Metadata)
-		case selector.Metadata == nil && request.Capture != nil && selector.accepts(*request.Capture, peer.captureKey, time.Now()):
+		case selector.Metadata == nil && selector.Material == nil && request.Capture != nil && selector.accepts(*request.Capture, peer.captureKey, time.Now()):
 			proof, err = json.Marshal(request.Capture)
 		default:
 			return empty, dborderowner.ErrDenied
@@ -178,23 +194,48 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 }
 
 func (q cnpgKindQualificationStateRequest) allowed(witness bool) bool {
+	noProof := q.Capture == nil && q.Metadata == nil && q.Material == nil
 	switch q.Action {
 	case "request", "read":
-		return !witness && q.Selector != nil && q.Claim == "" && q.Capture == nil && q.Metadata == nil
+		return !witness && q.Selector != nil && q.Claim == "" && noProof
 	case "pending":
-		return witness && q.Selector == nil && q.Claim == "" && q.Capture == nil && q.Metadata == nil
+		return witness && q.Selector == nil && q.Claim == "" && noProof
 	case "claim":
-		return witness && q.Selector != nil && jwsv1.ValidJTI(q.Claim) && q.Capture == nil && q.Metadata == nil
+		return witness && q.Selector != nil && jwsv1.ValidJTI(q.Claim) && noProof
 	case "publish":
-		return witness && q.Selector != nil && jwsv1.ValidJTI(q.Claim) && ((q.Capture != nil) != (q.Metadata != nil))
+		if !witness || q.Selector == nil || !jwsv1.ValidJTI(q.Claim) {
+			return false
+		}
+		switch {
+		case q.Selector.Material != nil:
+			return q.Material != nil && q.Metadata == nil && q.Capture == nil
+		case q.Selector.Metadata != nil:
+			return q.Material == nil && q.Metadata != nil && q.Capture == nil
+		default:
+			return q.Material == nil && q.Metadata == nil && q.Capture != nil
+		}
 	default:
 		return false
+	}
+}
+
+func (q cnpgKindQualificationSelector) requestedBy(callerURI string) bool {
+	switch {
+	case q.Material != nil:
+		return callerURI == cnpgKindReaderURI
+	case q.Metadata != nil:
+		return callerURI == q.Metadata.Caller
+	default:
+		return callerURI == cnpgKindCaptureCaller
 	}
 }
 
 func (q cnpgKindQualificationSelector) valid(scope cnpgAuditNamespaceFile, qualifier string, now time.Time) bool {
 	if !now.Before(q.ExpiresAt) || q.ExpiresAt.After(now.Add(10*time.Second)) || !q.ExpiresAt.Equal(q.ExpiresAt.Truncate(time.Microsecond)) {
 		return false
+	}
+	if q.Material != nil {
+		return q.Metadata == nil && q.Request == (dbordereffect.CNPGQualificationRequest{}) && q.Material.valid(scope)
 	}
 	if q.Metadata != nil {
 		return q.Request == (dbordereffect.CNPGQualificationRequest{}) && q.Metadata.valid(scope)
@@ -208,6 +249,9 @@ func (q cnpgKindQualificationSelector) valid(scope cnpgAuditNamespaceFile, quali
 }
 
 func (q cnpgKindQualificationSelector) nonce() string {
+	if q.Material != nil {
+		return q.Material.Challenge
+	}
 	if q.Metadata != nil {
 		_, _, nonce := q.Metadata.scope()
 		return nonce
@@ -292,7 +336,7 @@ func deferredCNPGKindQualificationClient(owner ReadOwner, uri string, getPin fun
 			return empty, err
 		}
 		reply, err := client(ctx, request)
-		if err != nil || reply.Capture == nil && reply.Metadata == nil {
+		if err != nil || !reply.hasProof() {
 			return reply, err
 		}
 		current, err := getPin(ctx)
@@ -313,7 +357,7 @@ func readCNPGKindQualificationCapture(ctx context.Context, call cnpgKindQualific
 	if err != nil {
 		return empty, err
 	}
-	if response.Capture == nil || response.Metadata != nil || response.Capture.Capture.Request != request {
+	if response.Capture == nil || response.Metadata != nil || response.Material != nil || response.Capture.Capture.Request != request {
 		return empty, dborderowner.ErrDenied
 	}
 	return *response.Capture, nil
@@ -334,7 +378,7 @@ func readCNPGKindQualificationResponse(ctx context.Context, client cnpgKindQuali
 	packet.Action = "read"
 	for ctx.Err() == nil {
 		reply, err := client(ctx, packet)
-		if err == nil && (reply.Capture != nil || reply.Metadata != nil) {
+		if err == nil && reply.hasProof() {
 			if len(reply.Pending) != 0 || ctx.Err() != nil {
 				return empty, dborderowner.ErrDenied
 			}

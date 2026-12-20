@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -71,8 +72,9 @@ func (r cnpgMaterialResponse) proofBody() ([]byte, error) {
 }
 
 type assignmentCNPGMaterialClient struct {
-	rpc *ownerhttp.Client
-	key ed25519.PublicKey
+	rpc              *ownerhttp.Client
+	key              ed25519.PublicKey
+	readKindEvidence readCNPGKindMaterialEvidence
 }
 
 func newAssignmentCNPGMaterialClient(transport ownerhttp.Config, key ed25519.PublicKey) (*assignmentCNPGMaterialClient, error) {
@@ -114,11 +116,22 @@ func (c *assignmentCNPGMaterialClient) bind(owner *dborderbridge.NativeOwnerConf
 		if until.Before(validUntil) {
 			validUntil = until
 		}
+		var evidence atomic.Pointer[cnpgKindMaterialEvidence]
 		return dbordereffect.CNPGMaterialReadSession{Reader: reader, ValidUntil: validUntil,
 			ReadCurrent: func(ctx context.Context, asked dbordereffect.CNPGMaterialQuery) (dbordereffect.CNPGMaterialCurrent, error) {
 				var empty dbordereffect.CNPGMaterialCurrent
 				if asked != query {
 					return empty, dborderowner.ErrDenied
+				}
+				if c.readKindEvidence != nil {
+					evidence.Store(nil)
+					proof, err := c.readKindEvidence(ctx, order, query)
+					if err != nil || proof.Current.Reader != reader || proof.Current.Namespace != ns ||
+						ctx.Err() != nil || !time.Now().Before(proof.Approval.ValidUntil) {
+						return empty, dborderowner.ErrUnavailable
+					}
+					evidence.Store(&proof)
+					return proof.Current, nil
 				}
 				reply, err := c.read(ctx, order, query, nil)
 				if err != nil || reply.Current == nil || reply.Values != nil || reply.Approval != nil || reply.Current.Reader != reader ||
@@ -136,6 +149,15 @@ func (c *assignmentCNPGMaterialClient) bind(owner *dborderbridge.NativeOwnerConf
 				if proof.Order != order || proof.Namespace != ns || proof.Reader != reader {
 					return empty, noApproval, dborderowner.ErrDenied
 				}
+				witness := evidence.Swap(nil)
+				if c.readKindEvidence != nil {
+					if witness == nil || witness.Source != proof || !time.Now().Before(witness.Approval.ValidUntil) {
+						return empty, noApproval, dborderowner.ErrDenied
+					}
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, witness.Approval.ValidUntil)
+					defer cancel()
+				}
 				reply, err := c.read(ctx, order, query, &proof)
 				if err != nil || reply.Current != nil || reply.Values == nil || reply.Approval == nil ||
 					reply.Approval.AccountPKI != proof.AccountPKIWriters() || !time.Now().Before(reply.Approval.ValidUntil) ||
@@ -144,6 +166,9 @@ func (c *assignmentCNPGMaterialClient) bind(owner *dborderbridge.NativeOwnerConf
 					return empty, noApproval, dborderowner.ErrUnavailable
 				}
 				values := reply.Values
+				if witness != nil && witness.Approval.ValidUntil.Before(reply.Approval.ValidUntil) {
+					reply.Approval.ValidUntil = witness.Approval.ValidUntil
+				}
 				return dbordereffect.CNPGMaterialSecrets{Query: proof.SecretQuery(), Reader: reader, MeasuredAt: values.MeasuredAt,
 						Username: values.Username, Password: values.Password, PublicCA: values.PublicCA, PublicTLSCertificate: values.PublicTLSCertificate},
 					*reply.Approval, nil

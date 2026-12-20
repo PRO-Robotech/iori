@@ -129,8 +129,9 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
+	var readKindEvidence readCNPGKindMaterialEvidence
 	if audit.KindConfigurationSHA256 != "" {
-		err = cnpg.bindKindControllerTLSMetadata(dir.GuardConfigFile, p.CapturePublicKeyFile, audit.Owner.TLS)
+		readKindEvidence, err = cnpg.bindKindControllerEvidence(dir.GuardConfigFile, p.CapturePublicKeyFile, audit.Owner.TLS)
 	} else {
 		err = cnpg.bindRemoteCertificateMetadata(transport)
 	}
@@ -145,6 +146,7 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
+	material.readKindEvidence = readKindEvidence
 	if !distinctAssignmentDatabaseFiles(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile) || p.Admission.ServingPinFile == "" {
 		return nil, dborderowner.ErrInvalid
 	}

@@ -8,7 +8,6 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
@@ -22,45 +21,38 @@ type cnpgMaterialProvenance struct {
 	tenantTLS func(context.Context, dbordereffect.NamespaceTarget) error
 }
 
+type cnpgMaterialObservation struct {
+	current    dbordereffect.CNPGMaterialCurrent
+	target     dbordereffect.CNPGMaterialTarget
+	accepted   dborderowner.AcceptedOrder
+	profile    dbordereffect.CNPGOrderPlanProfile
+	plan       dborderowner.FrozenEffectPlan
+	validUntil time.Time
+}
+
 func (p databaseQualificationCaptureEnrollment) protectedMaterialHandler(audit *cnpgAuditCutAuthority,
-	verifier, reader AssignmentDatabaseQualificationPeer, password func(context.Context, dbordereffect.CNPGMaterialSourceProof) (time.Time, error),
-	confirmTLS func(*AssignmentDatabaseCNPG, context.Context, dbordereffect.NamespaceTarget) error,
+	cfg AssignmentDatabaseQualificationReadConfig, caller AssignmentDatabaseQualificationPeer, provenance cnpgMaterialProvenance,
 ) (http.Handler, error) {
 	if audit.kind == nil || len(audit.signingKey) != ed25519.PrivateKeySize || p.materialGrants == nil ||
-		!p.ServerMetadata || password == nil || confirmTLS == nil {
+		!p.ServerMetadata || provenance.password == nil || provenance.tenantTLS == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	var mu sync.Mutex
-	var ready *AssignmentDatabaseQualificationReadConfig
-	open := func() (AssignmentDatabaseQualificationReadConfig, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if ready == nil {
-			cfg, err := p.openServerMetadata(audit, verifier)
-			if err != nil {
-				return AssignmentDatabaseQualificationReadConfig{}, err
-			}
-			ready = &cfg
-		}
-		return *ready, nil
-	}
-	return qualificationOwnerHandler(assignmentCNPGMaterialPath, assignmentCNPGMaterialRequestLimit, p.Read.Timeout.Value(), reader,
+	return qualificationOwnerHandler(assignmentCNPGMaterialPath, assignmentCNPGMaterialRequestLimit, p.Read.Timeout.Value(), caller,
 		func(ctx context.Context, raw []byte) ([]byte, error) {
 			var request cnpgMaterialRequest
-			if !decodeDatabaseOwnerPacket(raw, &request) || request.Version != 1 || !jwsv1.ValidJTI(request.Challenge) {
+			if !decodeDatabaseOwnerPacket(raw, &request) || request.Version != 1 || request.Source == nil || !jwsv1.ValidJTI(request.Challenge) {
 				return nil, dborderowner.ErrInvalid
 			}
-			cfg, err := open()
-			if err != nil || ctx.Err() != nil || !audit.armed(ctx) {
+			if ctx.Err() != nil || !audit.armed(ctx) {
 				return nil, dborderowner.ErrUnavailable
 			}
-			provenance := cnpgMaterialProvenance{password: password,
-				tenantTLS: func(ctx context.Context, namespace dbordereffect.NamespaceTarget) error {
-					return confirmTLS(cfg.CNPG, ctx, namespace)
-				}}
-			reply, err := p.readMaterial(ctx, audit, cfg, request, provenance)
-			defer reply.Values.erase()
-			if err != nil {
+			reply := cnpgMaterialResponse{Request: request}
+			defer func() { reply.Values.erase() }()
+			if err := p.observeMaterial(ctx, audit, cfg, request, func(ctx context.Context, observed cnpgMaterialObservation,
+				reader *dbordereffect.CNPGMaterialReader,
+			) error {
+				return readCNPGVerifiedMaterial(ctx, audit, observed, reader, provenance, &reply)
+			}); err != nil {
 				return nil, err
 			}
 			proof, err := reply.proofBody()
@@ -78,78 +70,82 @@ func (p databaseQualificationCaptureEnrollment) protectedMaterialHandler(audit *
 		}), nil
 }
 
-func (p databaseQualificationCaptureEnrollment) readMaterial(ctx context.Context, audit *cnpgAuditCutAuthority,
-	cfg AssignmentDatabaseQualificationReadConfig, request cnpgMaterialRequest, provenance cnpgMaterialProvenance,
-) (cnpgMaterialResponse, error) {
-	var none cnpgMaterialResponse
+// observeMaterial holds only the existing, independently confirmed exact read
+// grant. Both the public witness and the private read recheck the live state
+// and public certificate after the grant has been revoked.
+func (p databaseQualificationCaptureEnrollment) observeMaterial(ctx context.Context, audit *cnpgAuditCutAuthority,
+	cfg AssignmentDatabaseQualificationReadConfig, request cnpgMaterialRequest,
+	use func(context.Context, cnpgMaterialObservation, *dbordereffect.CNPGMaterialReader) error,
+) error {
 	q, order := request.Query, request.Order
 	if q.Namespace != cfg.CNPG.namespace(order.Key.Scope, cfg.Registry.ClusterID) || !validCNPGQualificationOrder(cfg.Registry.InstallationID, order) {
-		return none, dborderowner.ErrDenied
+		return dborderowner.ErrDenied
 	}
 	_, authority, err := cfg.open(ctx, order)
 	if err != nil {
-		return none, err
+		return err
 	}
 	defer authority.Close()
 	state, err := authority.Read(ctx, order)
 	if err != nil || !state.Frozen || state.Closed || state.Namespace != q.Namespace {
-		return none, dborderowner.ErrDenied
+		return dborderowner.ErrDenied
+	}
+	plan, err := authority.ReadFrozenPlan(ctx, order)
+	if err != nil || plan.Plan.Order != order || (request.Source != nil && request.Source.ProviderPlanDigest != plan.Digest) {
+		return dborderowner.ErrDenied
 	}
 	profiles, err := cfg.CNPG.qualificationReader(q.Namespace)
 	if err != nil {
-		return none, err
+		return err
 	}
 	profile, err := profiles.Read(ctx)
 	if err != nil {
-		return none, err
+		return err
 	}
 	target, err := cnpgMaterialServerTarget(request, state, profile, cfg.CNPG.qualificationActor())
 	if err != nil {
-		return none, err
+		return err
 	}
 
 	certificate, err := profiles.ReadServerCertificate(ctx, profile, order)
 	if err != nil || certificate.Secret.Item != q.TLSSecret {
-		return none, dborderowner.ErrDenied
+		return dborderowner.ErrDenied
 	}
 	reader, err := p.orderMaterialReader(audit.epoch.APIServer, cfg.CNPG, q, profile, profiles.Read, certificate)
 	if err != nil {
-		return none, err
+		return err
 	}
-	reply := cnpgMaterialResponse{Request: request}
 	err = p.materialGrants.readWithGrant(ctx, cnpgMaterialGrantIntent{order: order, namespace: q.Namespace,
 		purpose: cnpgMaterialBindingGrant, migration: cfg.CNPG.file.Migration != nil}, func(ctx context.Context) error {
 		current, err := reader.ReadCurrent(ctx, q)
 		if err != nil {
 			return err
 		}
-		if request.Source == nil {
-			reply.Current = &current
-			return nil
-		}
-		return readCNPGVerifiedMaterial(ctx, audit, authority.ValidUntil(), state.Accepted, profile, target, current,
-			reader.ReadSecrets, provenance, &reply)
+		current.MeasuredAt = current.MeasuredAt.UTC()
+		observed := cnpgMaterialObservation{current: current, target: target, accepted: state.Accepted,
+			profile: profile, plan: plan, validUntil: authority.ValidUntil()}
+		// The immutable CREATE body is checked against the frozen plan before
+		// attesting this owner. V3 uses postgres, prior orders keep their owner.
+		observed.target.DatabaseOwner = current.Database.Owner
+		return use(ctx, observed, reader)
 	})
 	if err != nil {
-		reply.Values.erase()
-		return none, err
+		return err
 	}
 
 	// Read back the public leaf and live assignment after transient access has
 	// been revoked. Rotations and a concurrent order close invalidate a reply.
 	closing, err := authority.Read(ctx, order)
 	if err != nil || closing != state || ctx.Err() != nil {
-		reply.Values.erase()
-		return none, dborderowner.ErrUnavailable
+		return dborderowner.ErrUnavailable
 	}
 	latest, err := profiles.ReadServerCertificate(ctx, profile, order)
 	if err != nil || latest.Secret != certificate.Secret || latest.Certificate != certificate.Certificate ||
 		latest.Request != certificate.Request || latest.LeafDERSHA256 != certificate.LeafDERSHA256 ||
 		ctx.Err() != nil || !time.Now().Before(latest.NotAfter) {
-		reply.Values.erase()
-		return none, dborderowner.ErrUnavailable
+		return dborderowner.ErrUnavailable
 	}
-	return reply, nil
+	return nil
 }
 
 func cnpgMaterialServerTarget(request cnpgMaterialRequest, state dbordereffect.CNPGQualificationState,
@@ -174,7 +170,7 @@ func cnpgMaterialServerTarget(request cnpgMaterialRequest, state dbordereffect.C
 		return none, dborderowner.ErrDenied
 	}
 	if source := request.Source; source != nil && (source.Order != order || source.Namespace != q.Namespace || source.Reader != reader ||
-		source.Target != target || source.Cluster.Item != q.Cluster || source.Database.Item != q.Database || source.RuntimeRole.Item != q.RuntimeRole ||
+		source.Cluster.Item != q.Cluster || source.Database.Item != q.Database || source.RuntimeRole.Item != q.RuntimeRole ||
 		source.CASecret.Item != trust.CASecret || source.TLSSecret.Item != trust.TLSSecret || !source.ValidUntil.IsZero() ||
 		source.ObservedAt.IsZero() || time.Since(source.ObservedAt) > assignmentCNPGMaterialLifetime || source.ObservedAt.After(time.Now())) {
 		return none, dborderowner.ErrDenied
@@ -211,32 +207,23 @@ func (p databaseQualificationCaptureEnrollment) orderMaterialReader(api dbordere
 	})
 }
 
-func readCNPGVerifiedMaterial(ctx context.Context, audit *cnpgAuditCutAuthority, assignmentUntil time.Time,
-	accepted dborderowner.AcceptedOrder, profile dbordereffect.CNPGOrderPlanProfile, target dbordereffect.CNPGMaterialTarget,
-	current dbordereffect.CNPGMaterialCurrent, readSecrets func(context.Context, dbordereffect.CNPGMaterialSecretQuery) (dbordereffect.CNPGMaterialSecrets, error),
-	provenance cnpgMaterialProvenance, reply *cnpgMaterialResponse,
+func readCNPGVerifiedMaterial(ctx context.Context, audit *cnpgAuditCutAuthority, observed cnpgMaterialObservation,
+	reader *dbordereffect.CNPGMaterialReader, provenance cnpgMaterialProvenance, reply *cnpgMaterialResponse,
 ) error {
-	source := reply.Request.Source
-	actual, err := current.SourceProof(reply.Request.Order, source.ProviderPlanDigest, target, reply.Request.Query)
+	actual, err := observed.current.SourceProof(reply.Request.Order, observed.plan.Digest, observed.target, reply.Request.Query)
 	if err != nil {
 		return err
 	}
 	expected := actual
-	expected.ObservedAt = source.ObservedAt
-	if expected != *source {
+	expected.ObservedAt = reply.Request.Source.ObservedAt
+	if expected != *reply.Request.Source {
 		return dborderowner.ErrDenied
 	}
-	if err := audit.kind.ConfirmMaterialCreateWriters(ctx, current, accepted, profile.Writer, audit.webhookName); err != nil {
+	approval, err := observed.confirmWriters(ctx, audit, actual, provenance)
+	if err != nil {
 		return err
 	}
-	passwordUntil, err := provenance.password(ctx, actual)
-	if err != nil || !time.Now().Before(passwordUntil) {
-		return dborderowner.ErrDenied
-	}
-	if err := provenance.tenantTLS(ctx, actual.Namespace); err != nil {
-		return err
-	}
-	material, err := readSecrets(ctx, actual.SecretQuery())
+	material, err := reader.ReadSecrets(ctx, actual.SecretQuery())
 	values := &cnpgMaterialWireValues{MeasuredAt: material.MeasuredAt, Username: material.Username, Password: material.Password,
 		PublicCA: material.PublicCA, PublicTLSCertificate: material.PublicTLSCertificate}
 	if err != nil || material.Query != actual.SecretQuery() || material.Reader != actual.Reader || ctx.Err() != nil {
@@ -247,17 +234,37 @@ func readCNPGVerifiedMaterial(ctx context.Context, audit *cnpgAuditCutAuthority,
 		values.erase()
 		return err
 	}
-	until := values.MeasuredAt.Add(assignmentCNPGMaterialLifetime)
-	for _, expires := range []time.Time{assignmentUntil, passwordUntil, current.RuntimeRole.PasswordExpiry} {
+	if !time.Now().Before(approval.ValidUntil) || ctx.Err() != nil {
+		values.erase()
+		return dborderowner.ErrUnavailable
+	}
+	reply.Approval = &approval
+	reply.Values = values
+	return nil
+}
+
+func (o cnpgMaterialObservation) confirmWriters(ctx context.Context, audit *cnpgAuditCutAuthority,
+	actual dbordereffect.CNPGMaterialSourceProof, provenance cnpgMaterialProvenance,
+) (dbordereffect.CNPGMaterialWriterApproval, error) {
+	var empty dbordereffect.CNPGMaterialWriterApproval
+	if err := audit.kind.ConfirmMaterialCreateWriters(ctx, o.current, o.accepted, o.plan, o.profile.Writer, audit.webhookName); err != nil {
+		return empty, err
+	}
+	passwordUntil, err := provenance.password(ctx, actual)
+	if err != nil || !time.Now().Before(passwordUntil) {
+		return empty, dborderowner.ErrDenied
+	}
+	if err := provenance.tenantTLS(ctx, actual.Namespace); err != nil {
+		return empty, err
+	}
+	until := o.current.MeasuredAt.Add(assignmentCNPGMaterialLifetime)
+	for _, expires := range []time.Time{o.validUntil, passwordUntil, o.current.RuntimeRole.PasswordExpiry} {
 		if !expires.IsZero() && expires.Before(until) {
 			until = expires
 		}
 	}
 	if !time.Now().Before(until) || ctx.Err() != nil {
-		values.erase()
-		return dborderowner.ErrUnavailable
+		return empty, dborderowner.ErrUnavailable
 	}
-	reply.Approval = &dbordereffect.CNPGMaterialWriterApproval{ValidUntil: until, AccountPKI: actual.AccountPKIWriters()}
-	reply.Values = values
-	return nil
+	return dbordereffect.CNPGMaterialWriterApproval{ValidUntil: until.UTC(), AccountPKI: actual.AccountPKIWriters()}, nil
 }

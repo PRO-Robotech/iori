@@ -147,7 +147,7 @@ func newCNPGKindTLSMetadataReaders(client cnpgKindQualificationCall, uri string,
 		if err != nil {
 			return empty, err
 		}
-		if result.Metadata == nil || result.Capture != nil || !selector.acceptsMetadata(*result.Metadata, key, time.Now()) {
+		if result.Metadata == nil || result.Capture != nil || result.Material != nil || !selector.acceptsMetadata(*result.Metadata, key, time.Now()) {
 			return empty, dborderowner.ErrDenied
 		}
 		return result.Metadata.Revision, nil
@@ -182,36 +182,39 @@ func (c *AssignmentDatabaseCNPG) bindKindTLSMetadata(readers cnpgKindTLSMetadata
 	return nil
 }
 
-func (c *AssignmentDatabaseCNPG) bindKindControllerTLSMetadata(guardFile, keyFile string, existing MTLS) error {
+func (c *AssignmentDatabaseCNPG) bindKindControllerEvidence(guardFile, keyFile string, existing MTLS) (readCNPGKindMaterialEvidence, error) {
 	raw, err := readMaterial(guardFile, maxConfigSize, false)
 	if err != nil {
-		return dborderowner.ErrUnavailable
+		return nil, dborderowner.ErrUnavailable
 	}
 	defer clear(raw)
 	var profile nativeCNPGWriterGuardFile
 	if decodeStrictJSON(raw, &profile, "CNPG TLS metadata controller enrollment") != nil || profile.Version != 3 ||
 		profile.Kind == nil || profile.Kind.Reader.TLS != existing || profile.ReadTokenFile != "/var/run/iori/cnpg-native/webhook-inventory.token" {
-		return dborderowner.ErrDenied
+		return nil, dborderowner.ErrDenied
 	}
 	kube := c.file.Kubernetes
 	getPin, err := profile.Kind.centralServerPinReader(dbordereffect.CNPGWriterGuardAPIServer{
 		Origin: kube.Origin, UID: profile.APIServerUID, SPKISHA256: c.serverPin,
 	}, kube.CAFile, profile.ReadTokenFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	key, err := loadD5LeasePublicKey(keyFile)
 	if err != nil || key.Equal(c.approvalKey) {
-		return dborderowner.ErrDenied
+		return nil, dborderowner.ErrDenied
 	}
 	signingPin, err := qualificationKeyPin(key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	client := deferredCNPGKindQualificationClient(profile.Kind.Reader, cnpgKindReaderURI, getPin, signingPin)
 	readers, err := newCNPGKindTLSMetadataReaders(client, cnpgKindReaderURI, key)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.bindKindTLSMetadata(readers)
+	if err := c.bindKindTLSMetadata(readers); err != nil {
+		return nil, err
+	}
+	return newCNPGKindMaterialEvidenceReader(client, key, c.qualificationActor().UID), nil
 }

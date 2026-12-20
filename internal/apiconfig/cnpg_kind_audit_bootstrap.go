@@ -234,6 +234,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	reader := installCNPGKindReader(server, a, pins)
 	a.qualification = &cnpgKindQualificationWorker{
 		ready: a.publicationReady, capture: reader.captureInstalledQualification, metadata: reader.captureInstalledTLSMetadata,
+		material: reader.captureInstalledMaterial,
 		open: func() (cnpgKindQualificationCall, error) {
 			endpoint, err := keys.projectionEndpoint()
 			if err != nil {

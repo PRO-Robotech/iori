@@ -34,6 +34,7 @@ type cnpgKindReader struct {
 	capture     http.Handler
 	qualify     dbordereffect.CaptureCNPGQualificationDryRun
 	metadataKey ed25519.PrivateKey
+	material    func(context.Context, cnpgKindMaterialQuery) (cnpgKindMaterialEvidence, error)
 	grants      *cnpgMaterialGrants
 	grantRead   *AssignmentDatabaseQualificationReadConfig
 }
@@ -192,8 +193,8 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	}
 
 	materialReader := AssignmentDatabaseQualificationPeer{URI: cnpgKindReaderURI, SPKISHA256: cnpgAuditSHA256(pins[kindQualificationReadCallerPin])}
-	material, err := p.protectedMaterialHandler(r.audit, caller, materialReader, r.audit.confirmRuntimePasswordWriter,
-		(*AssignmentDatabaseCNPG).confirmTenantTLSGuards)
+	provenance := cnpgMaterialProvenance{password: r.audit.confirmRuntimePasswordWriter, tenantTLS: grantRead.CNPG.confirmTenantTLSGuards}
+	material, err := p.protectedMaterialHandler(r.audit, grantRead, materialReader, provenance)
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +207,9 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 		return nil, err
 	}
 	r.grantRead, r.qualify, r.metadataKey = &grantRead, qualify, metadataKey
+	r.material = func(ctx context.Context, query cnpgKindMaterialQuery) (cnpgKindMaterialEvidence, error) {
+		return p.readMaterialEvidence(ctx, r.audit, grantRead, query, provenance)
+	}
 	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case assignmentCNPGMaterialPath:
