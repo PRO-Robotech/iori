@@ -24,27 +24,31 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 // ManagedHTTPSIssuerOwnerConfig is installed only in the isolated route PKI
 // owner. The two Unix sockets belong to Agents with distinct projected
 // identities. VaultCA authenticates the TLS listener used by cert-manager.
 // SigningRoot is the public platform root of the namespaced issuing CA.
+// The caller keeps Journal open until the owner has stopped.
 type ManagedHTTPSIssuerOwnerConfig struct {
 	Kubernetes                           kubeobserve.RouteReferenceReaderConfig
 	ClusterID                            string
-	VaultOrigin, StateDirectory          string
+	VaultOrigin                          string
+	Journal                              *ManagedHTTPSIssuerJournal
 	VaultReaderSocket, VaultWriterSocket string
 	VaultCA, SigningRoot                 []byte
 }
 
 type ManagedHTTPSIssuerOwner struct {
-	kubernetes                        kubernetesAPI
-	credential                        kubeobserve.CredentialProvider
-	reader, writer                    *http.Client
-	clusterID, vaultOrigin, directory string
-	vaultCA                           []byte
-	signingRoot                       *x509.Certificate
+	kubernetes             kubernetesAPI
+	credential             kubeobserve.CredentialProvider
+	reader, writer         *http.Client
+	clusterID, vaultOrigin string
+	journal                *ManagedHTTPSIssuerJournal
+	vaultCA                []byte
+	signingRoot            *x509.Certificate
 }
 
 func NewManagedHTTPSIssuerOwner(cfg ManagedHTTPSIssuerOwnerConfig) (*ManagedHTTPSIssuerOwner, error) {
@@ -68,15 +72,15 @@ func NewManagedHTTPSIssuerOwner(cfg ManagedHTTPSIssuerOwnerConfig) (*ManagedHTTP
 	if _, err := openBaoCARoots(cfg.VaultCA, now); err != nil {
 		return nil, err
 	}
-	if err := checkManagedHTTPSIssuerDirectory(cfg.StateDirectory); err != nil {
-		return nil, err
+	if cfg.Journal == nil || trustedfile.CheckPrivateDirectory(cfg.Journal.directory) != nil {
+		return nil, errRouteIssuerState
 	}
 	client := newAPIClient(cfg.Kubernetes.RootCAs.Clone(), endpoint.Hostname())
 	client.Timeout = cfg.Kubernetes.Timeout
 	return &ManagedHTTPSIssuerOwner{
 		kubernetes: kubernetesAPI{client: client, origin: *endpoint}, credential: cfg.Kubernetes.Credentials,
 		reader: newAuditAgentClient(cfg.VaultReaderSocket), writer: newAuditAgentClient(cfg.VaultWriterSocket),
-		clusterID: cfg.ClusterID, vaultOrigin: vaultOrigin, directory: cfg.StateDirectory, vaultCA: bytes.Clone(cfg.VaultCA), signingRoot: root,
+		clusterID: cfg.ClusterID, vaultOrigin: vaultOrigin, journal: cfg.Journal, vaultCA: bytes.Clone(cfg.VaultCA), signingRoot: root,
 	}, nil
 }
 

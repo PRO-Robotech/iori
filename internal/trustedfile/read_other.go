@@ -22,3 +22,11 @@ func WritePrivate(string, []byte) error {
 func CreatePrivate(string, []byte) error {
 	return ErrUnsafe
 }
+
+func CheckPrivateDirectory(*os.File) error { return ErrUnsafe }
+
+func ReadPrivateAt(*os.File, string, int) ([]byte, error) { return nil, ErrUnsafe }
+
+func WritePrivateAt(*os.File, string, []byte) error { return ErrUnsafe }
+
+func CreatePrivateAt(*os.File, string, []byte) error { return ErrUnsafe }

@@ -29,7 +29,18 @@ func Read(path string, limit int, secret bool) ([]byte, error) {
 		return nil, ErrUnsafe
 	}
 	defer directory.Close()
-	fd, err := unix.Openat(int(directory.Fd()), filepath.Base(absolute), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	raw, err := readAt(directory, filepath.Base(absolute), limit, secret)
+	if err != nil {
+		return nil, ErrUnsafe
+	}
+	return raw, nil
+}
+
+func readAt(directory *os.File, name string, limit int, secret bool) ([]byte, error) {
+	fd, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, os.ErrNotExist
+	}
 	if err != nil {
 		return nil, ErrUnsafe
 	}
@@ -123,15 +134,18 @@ func publishPrivate(path string, raw []byte, replace bool) error {
 		return ErrUnsafe
 	}
 	defer directory.Close()
+	return publishPrivateAt(directory, filepath.Base(path), raw, replace)
+}
+
+func publishPrivateAt(directory *os.File, name string, raw []byte, replace bool) error {
 	dirFD := int(directory.Fd())
 	euid := os.Geteuid()
 	var stat unix.Stat_t
 	if unix.Fstat(dirFD, &stat) != nil || int(stat.Uid) != euid || stat.Mode&0022 != 0 {
 		return ErrUnsafe
 	}
-	name := filepath.Base(path)
 	if replace {
-		err = unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		err := unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
 		if err == nil {
 			if stat.Mode&unix.S_IFMT != unix.S_IFREG || int(stat.Uid) != euid || stat.Mode&0022 != 0 || stat.Nlink != 1 {
 				return ErrUnsafe

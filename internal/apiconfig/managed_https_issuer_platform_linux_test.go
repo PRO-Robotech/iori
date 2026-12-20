@@ -43,6 +43,16 @@ func managedIssuerEnrollmentRoute(t *testing.T) *kubeobserve.ManagedHTTPSRoute {
 	return route
 }
 
+func managedIssuerTestJournal(t *testing.T, directory, volume string) *kindidentity.ManagedHTTPSIssuerJournal {
+	t.Helper()
+	journal, err := kindidentity.OpenManagedHTTPSIssuerJournal(directory, volume, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
+	return journal
+}
+
 func TestManagedIssuerPlatformRetainsExactEnrollment(t *testing.T) {
 	route := managedIssuerEnrollmentRoute(t)
 	profile := route.IssuerProfile()
@@ -50,7 +60,14 @@ func TestManagedIssuerPlatformRetainsExactEnrollment(t *testing.T) {
 	config.GatewayClass.UID = ""
 	actual := profile.GatewayClass
 	authorized := false
-	platform := newManagedIssuerPlatform(config, protectedFixtureDir(t),
+	volume := protectedFixtureDir(t)
+	directory := filepath.Join(volume, "journal")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	journal := managedIssuerTestJournal(t, directory, "")
+	receipt := filepath.Join(directory, issuerPlatformReceipt)
+	platform := newManagedIssuerPlatform(config, journal,
 		func(_ context.Context, requester kubeobserve.RouteReferenceObject) (kubeobserve.RouteReferenceObject, error) {
 			if requester != profile.CertificateRequester {
 				t.Error("reader got a different cert-manager identity")
@@ -76,14 +93,18 @@ func TestManagedIssuerPlatformRetainsExactEnrollment(t *testing.T) {
 	if err := platform.confirm(t.Context(), route, true); err == nil {
 		t.Fatal("enrolled without confirmed signing authority")
 	}
-	if _, err := os.Lstat(platform.receipt); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read-only resolution or failed authorization wrote a receipt: %v", err)
 	}
 	authorized = true
 	if err := platform.confirm(t.Context(), route, true); err != nil {
 		t.Fatal(err)
 	}
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
+	}
 	restart := *platform
+	restart.journal = managedIssuerTestJournal(t, "", volume)
 	restart.verifyAuthority = func(context.Context, *kubeobserve.ManagedHTTPSRoute) error {
 		t.Error("existing installation enrollment tried to enroll again")
 		return errors.New("already enrolled")
@@ -99,7 +120,7 @@ func TestManagedIssuerPlatformRetainsExactEnrollment(t *testing.T) {
 		t.Fatal("replacement GatewayClass overwrote the receipt")
 	}
 	actual = profile.GatewayClass
-	if err := os.WriteFile(restart.receipt, []byte("{}"), 0600); err != nil {
+	if err := os.WriteFile(receipt, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := restart.resolve(t.Context()); err == nil {
@@ -123,7 +144,7 @@ func TestManagedIssuerPlatformConcurrentDifferentUIDsHaveOneWinner(t *testing.T)
 	type key struct{}
 	var active sync.WaitGroup
 	active.Add(2)
-	platform := newManagedIssuerPlatform(config, protectedFixtureDir(t),
+	platform := newManagedIssuerPlatform(config, managedIssuerTestJournal(t, "", protectedFixtureDir(t)),
 		func(ctx context.Context, _ kubeobserve.RouteReferenceObject) (kubeobserve.RouteReferenceObject, error) {
 			return ctx.Value(key{}).(kubeobserve.RouteReferenceObject), nil
 		},
@@ -157,7 +178,7 @@ func TestManagedIssuerPlatformConcurrentDifferentUIDsHaveOneWinner(t *testing.T)
 }
 
 const managedIssuerV3Fixture = `{
-		"version":3,"timeout":"45s","stateDirectory":"/var/lib/iori-managed-https-issuer/state",
+		"version":3,"timeout":"45s","stateVolume":"/var/lib/iori-managed-https-issuer/state",
 		"assignmentApi":{
 			"caFile":"/etc/iori/openbao-pki/backend-servers-ca.crt",
 			"certificateFile":"/etc/iori/managed-https-tls/tls.crt",
@@ -180,11 +201,13 @@ func TestManagedIssuerRuntimeProfileIsClientOnlyAndDefersGatewayEnrollment(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AssignmentAPI.CertificateFile != "/etc/iori/managed-https-tls/tls.crt" || profile.GatewayClass.Name != "envoy" || profile.GatewayClass.UID != "" {
+	if cfg.AssignmentAPI.CertificateFile != "/etc/iori/managed-https-tls/tls.crt" || profile.GatewayClass.Name != "envoy" || profile.GatewayClass.UID != "" ||
+		cfg.StateDirectory != "" || cfg.StateVolume != "/var/lib/iori-managed-https-issuer/state" {
 		t.Fatal("startup did not defer GatewayClass enrollment or use the projected client credential")
 	}
 	for name, value := range map[string]any{
 		"version": 2, "listen": map[string]string{"address": ":8443"}, "controllerUri": managedControllerURI, "assignmentApi": nil,
+		"stateDirectory": "/var/lib/iori-managed-https-issuer/other", "stateVolume": "relative/path",
 	} {
 		var input map[string]any
 		if err := json.Unmarshal([]byte(managedIssuerV3Fixture), &input); err != nil {
@@ -241,10 +264,12 @@ func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 		pullErr   error
 		permitErr error
 		wantGET   bool
+		badVolume bool
 	}{
 		{name: "Iori has not started", pullErr: errors.New("Iori API unavailable")},
 		{name: "withdrawn assignment", permitErr: issuercontrol.ErrInvalidAssignment},
 		{name: "authorized assignment before Gateway API", wantGET: true},
+		{name: "journal is a symlink", badVolume: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV3Fixture))
@@ -252,7 +277,19 @@ func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := protectedFixtureDir(t)
-			cfg.StateDirectory = dir
+			cfg.StateVolume = filepath.Join(dir, "volume")
+			if err := os.Mkdir(cfg.StateVolume, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(cfg.StateVolume, 0777); err != nil {
+				t.Fatal(err)
+			}
+			journal := filepath.Join(cfg.StateVolume, "journal")
+			if tc.badVolume {
+				if err := os.Symlink(dir, journal); err != nil {
+					t.Fatal(err)
+				}
+			}
 			cfg.AssignmentAPI = managedIssuerFixtureIdentity(t, dir)
 			cfg.SigningRootFile, cfg.VaultCAFile = cfg.AssignmentAPI.CAFile, cfg.AssignmentAPI.CAFile
 			cfg.VaultReaderSocket, cfg.VaultWriterSocket = filepath.Join(dir, "reader.sock"), filepath.Join(dir, "writer.sock")
@@ -290,6 +327,14 @@ func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := writeFile(t, dir, "issuer.json", raw, 0644)
+			if err := ManagedHTTPSIssuerReady(path); err == nil {
+				t.Fatal("issuer was ready before startup")
+			}
+			if !tc.badVolume {
+				if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("readiness created a journal: %v", err)
+				}
+			}
 			if _, err := managedHTTPSAssignmentClient(cfg.AssignmentAPI, profile); err != nil {
 				t.Fatal(err)
 			}
@@ -299,6 +344,17 @@ func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
+			if tc.badVolume {
+				if err := runManagedHTTPSIssuer(ctx, cfg, profile, api); err == nil {
+					t.Fatal("issuer started through a symlinked journal")
+				}
+				select {
+				case <-api.pulled:
+					t.Fatal("issuer contacted Iori with an unsafe journal")
+				default:
+				}
+				return
+			}
 			stopped := make(chan error, 1)
 			go func() { stopped <- runManagedHTTPSIssuer(ctx, cfg, profile, api) }()
 			select {

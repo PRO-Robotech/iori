@@ -7,4 +7,4 @@ package kindidentity
 
 func (*ManagedHTTPSIssuerOwner) LockReconciler() (func(), error) { return nil, errRouteIssuerState }
 
-func ManagedHTTPSIssuerReconcilerReady(string) error { return errRouteIssuerState }
+func ManagedHTTPSIssuerReconcilerReady(*ManagedHTTPSIssuerJournal) error { return errRouteIssuerState }

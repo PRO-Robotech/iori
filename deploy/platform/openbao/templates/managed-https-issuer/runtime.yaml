@@ -44,7 +44,7 @@ listener "unix" {
 {{- if ne .Release.Namespace $namespace -}}
   {{- fail "managed-https-issuer requires namespace prt-openbao" -}}
 {{- end -}}
-{{- range $field := list "image" "agentImage" "controllerImage" -}}
+{{- range $field := list "image" "agentImage" -}}
   {{- $image := get $runtime $field -}}
   {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
     {{- fail (printf "iori.platform.openbao.managedHTTPS.runtime.%s must pin an image by sha256 digest" $field) -}}
@@ -86,8 +86,7 @@ listener "unix" {
 {{- $vaultTrust := "/etc/iori/openbao" -}}
 {{- $pkiDir := "/etc/iori/openbao-pki" -}}
 {{- $tlsDir := "/etc/iori/managed-https-tls" -}}
-{{- $stateMount := "/var/lib/iori-controller-bootstrap" -}}
-{{- $stateDir := "/var/lib/iori-managed-https-issuer/state" -}}
+{{- $stateVolume := "/var/lib/iori-managed-https-issuer/state" -}}
 {{- $pvc := printf "%s-state" $name -}}
 {{- $agents := list
   (dict "name" "openbao-reader" "role" "iori-managed-https-issuer-reader" "socketDir" "/var/run/iori/bao-reader")
@@ -106,7 +105,7 @@ listener "unix" {
 {{- with $external -}}
   {{- $_ := set $profile "externalDomain" . -}}
 {{- end -}}
-{{- $config := dict "version" 3 "timeout" "45s" "profile" $profile "stateDirectory" $stateDir
+{{- $config := dict "version" 3 "timeout" "45s" "profile" $profile "stateVolume" $stateVolume
   "assignmentApi" (dict "certificateFile" (printf "%s/tls.crt" $tlsDir) "keyFile" (printf "%s/tls.key" $tlsDir)
     "caFile" (printf "%s/backend-servers-ca.crt" $pkiDir))
   "kubernetes" (dict "origin" $apiBackend.origin "caFile" (printf "%s/ca.crt" $kubeDir) "tokenFile" (printf "%s/token" $kubeDir))
@@ -165,17 +164,6 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        - name: prepare-state
-          image: {{ $runtime.controllerImage | quote }}
-          imagePullPolicy: IfNotPresent
-          command: [/iori-controller]
-          args: [prepare-state, --volume, {{ $stateMount | quote }}]
-          securityContext: {{ $security | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 32Mi}
-          volumeMounts:
-            - {name: state, mountPath: {{ $stateMount }}}
         {{- range $agent := $agents }}
         - name: {{ $agent.name }}
           image: {{ $runtime.agentImage | quote }}
@@ -214,7 +202,7 @@ spec:
             - {name: kubernetes-api, mountPath: {{ $kubeDir }}, readOnly: true}
             - {name: openbao-trust, mountPath: {{ $vaultTrust }}, readOnly: true}
             - {name: openbao-pki, mountPath: {{ $pkiDir }}, readOnly: true}
-            - {name: state, mountPath: {{ $stateDir }}, subPath: journal}
+            - {name: state, mountPath: {{ $stateVolume }}}
             {{- range $agent := $agents }}
             - {name: {{ $agent.name }}-socket, mountPath: {{ $agent.socketDir }}, readOnly: true}
             {{- end }}

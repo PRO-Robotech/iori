@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 
 	"github.com/google/uuid"
 
@@ -22,8 +21,24 @@ import (
 
 var errRouteIssuerState = errors.New("managed HTTPS issuer receipt is unavailable")
 
+// ManagedHTTPSIssuerJournal holds the private directory pinned at startup.
+type ManagedHTTPSIssuerJournal struct {
+	directory *os.File
+}
+
+func (j *ManagedHTTPSIssuerJournal) Close() error { return j.directory.Close() }
+
+func (j *ManagedHTTPSIssuerJournal) Read(name string, limit int) ([]byte, error) {
+	return trustedfile.ReadPrivateAt(j.directory, name, limit)
+}
+
+func (j *ManagedHTTPSIssuerJournal) Create(name string, data []byte) error {
+	return trustedfile.CreatePrivateAt(j.directory, name, data)
+}
+
 type routeIssuerState struct {
-	path, binding, namespaceUID string
+	journal                     *ManagedHTTPSIssuerJournal
+	name, binding, namespaceUID string
 	receipt                     routeIssuerReceipt
 	release                     func()
 }
@@ -47,7 +62,7 @@ func (o *ManagedHTTPSIssuerOwner) openRouteIssuerState(plan kubeobserve.ManagedH
 		return nil, errRouteIssuerState
 	}
 	base := plan.Namespace + "-" + plan.ServiceAccount
-	release, err := lockManagedHTTPSIssuerState(o.directory, base+".lock")
+	release, err := lockManagedHTTPSIssuerState(o.journal, base+".lock")
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +71,7 @@ func (o *ManagedHTTPSIssuerOwner) openRouteIssuerState(plan kubeobserve.ManagedH
 	raw = append(raw, caDigest[:]...)
 	raw = append(raw, rootDigest[:]...)
 	digest := sha256.Sum256(raw)
-	s := &routeIssuerState{path: filepath.Join(o.directory, base+".json"), binding: hex.EncodeToString(digest[:]),
+	s := &routeIssuerState{journal: o.journal, name: base + ".json", binding: hex.EncodeToString(digest[:]),
 		namespaceUID: plan.Deployment.NamespaceUID, release: release}
 	if err := s.load(); err != nil {
 		release()
@@ -66,13 +81,11 @@ func (o *ManagedHTTPSIssuerOwner) openRouteIssuerState(plan kubeobserve.ManagedH
 }
 
 func (s *routeIssuerState) load() error {
-	if _, err := os.Lstat(s.path); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return errRouteIssuerState
-	}
 	const limit = 4 << 10
-	raw, err := trustedfile.Read(s.path, limit, true)
+	raw, err := s.journal.Read(s.name, limit)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil || json.Unmarshal(raw, &s.receipt) != nil || !s.receipt.valid() {
 		return errRouteIssuerState
 	}
@@ -156,7 +169,7 @@ func (s *routeIssuerState) save() error {
 		return errRouteIssuerState
 	}
 	data, err := json.Marshal(s.receipt)
-	if err != nil || trustedfile.WritePrivate(s.path, data) != nil {
+	if err != nil || trustedfile.WritePrivateAt(s.journal.directory, s.name, data) != nil {
 		return errRouteIssuerState
 	}
 	return nil

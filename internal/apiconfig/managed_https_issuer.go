@@ -27,7 +27,8 @@ type managedIssuerConfiguration struct {
 		CAFile    string `json:"caFile"`
 		TokenFile string `json:"tokenFile"`
 	} `json:"kubernetes"`
-	StateDirectory    string               `json:"stateDirectory"`
+	StateDirectory    string               `json:"stateDirectory,omitempty"`
+	StateVolume       string               `json:"stateVolume,omitempty"`
 	VaultReaderSocket string               `json:"vaultReaderSocket"`
 	VaultWriterSocket string               `json:"vaultWriterSocket"`
 	VaultCAFile       string               `json:"vaultCaFile"`
@@ -74,7 +75,10 @@ func parseManagedHTTPSIssuer(raw []byte) (managedIssuerConfiguration, kubeobserv
 	}
 	profile, err := cfg.Profile.installed()
 	timeout := cfg.Timeout.Value()
+	statePathValid := (cfg.StateVolume == "" && validMaterialPath(cfg.StateDirectory)) ||
+		(cfg.StateDirectory == "" && validMaterialPath(cfg.StateVolume))
 	if err != nil || cfg.Version != 3 || timeout <= 0 || timeout > issuercontrol.MaxAssignmentAttempt ||
+		!statePathValid ||
 		profile.CertificateRequester.Namespace != "prt-cert-manager" || profile.CertificateRequester.Name != "cert-manager" ||
 		profile.VaultOrigin != "https://openbao.prt-openbao.svc.cluster.local:8200" ||
 		profile.GatewayClass.Name != "envoy" || profile.ControllerName != "gateway.envoyproxy.io/prt-envoy" ||
@@ -143,15 +147,20 @@ func runManagedHTTPSIssuer(ctx context.Context, cfg managedIssuerConfiguration, 
 		return err
 	}
 	defer verifier.Close()
+	journal, err := kindidentity.OpenManagedHTTPSIssuerJournal(cfg.StateDirectory, cfg.StateVolume, true)
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
 	owner, err := kindidentity.NewManagedHTTPSIssuerOwner(kindidentity.ManagedHTTPSIssuerOwnerConfig{
-		Kubernetes: reader, ClusterID: profile.ClusterID, VaultOrigin: profile.VaultOrigin, StateDirectory: cfg.StateDirectory,
+		Kubernetes: reader, ClusterID: profile.ClusterID, VaultOrigin: profile.VaultOrigin, Journal: journal,
 		VaultReaderSocket: cfg.VaultReaderSocket, VaultWriterSocket: cfg.VaultWriterSocket, VaultCA: vaultCA, SigningRoot: root,
 	})
 	if err != nil {
 		return err
 	}
 	defer owner.Close()
-	platform := newManagedIssuerPlatform(profile, cfg.StateDirectory, verifier.ReadManagedHTTPSIssuerClass, owner.VerifyEnrollmentAuthority)
+	platform := newManagedIssuerPlatform(profile, journal, verifier.ReadManagedHTTPSIssuerClass, owner.VerifyEnrollmentAuthority)
 	reconciler, err := issuercontrol.NewReconciler(issuercontrol.ReconcilerConfig{
 		InstallationID: profile.InstallationID, ClusterID: profile.ClusterID, Timeout: cfg.Timeout.Value(),
 		API: api, Effects: owner, ResolveProfile: platform.resolve, ConfirmProfile: platform.confirm,
@@ -176,5 +185,10 @@ func ManagedHTTPSIssuerReady(path string) error {
 	if err != nil {
 		return err
 	}
-	return kindidentity.ManagedHTTPSIssuerReconcilerReady(cfg.StateDirectory)
+	journal, err := kindidentity.OpenManagedHTTPSIssuerJournal(cfg.StateDirectory, cfg.StateVolume, false)
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	return kindidentity.ManagedHTTPSIssuerReconcilerReady(journal)
 }

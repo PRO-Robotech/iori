@@ -9,8 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -21,17 +21,17 @@ var errIssuerPlatform = errors.New("managed HTTPS issuer platform lifetime is un
 
 type managedIssuerPlatform struct {
 	profile         kubeobserve.ManagedHTTPSProfile
-	receipt         string
+	journal         *kindidentity.ManagedHTTPSIssuerJournal
 	readClass       func(context.Context, kubeobserve.RouteReferenceObject) (kubeobserve.RouteReferenceObject, error)
 	verifyAuthority func(context.Context, *kubeobserve.ManagedHTTPSRoute) error
 }
 
-func newManagedIssuerPlatform(profile kubeobserve.ManagedHTTPSProfile, directory string,
+func newManagedIssuerPlatform(profile kubeobserve.ManagedHTTPSProfile, journal *kindidentity.ManagedHTTPSIssuerJournal,
 	readClass func(context.Context, kubeobserve.RouteReferenceObject) (kubeobserve.RouteReferenceObject, error),
 	verifyAuthority func(context.Context, *kubeobserve.ManagedHTTPSRoute) error,
 ) *managedIssuerPlatform {
 	return &managedIssuerPlatform{
-		profile: profile, receipt: filepath.Join(directory, issuerPlatformReceipt),
+		profile: profile, journal: journal,
 		readClass: readClass, verifyAuthority: verifyAuthority,
 	}
 }
@@ -85,7 +85,7 @@ func (p *managedIssuerPlatform) confirm(ctx context.Context, route *kubeobserve.
 	if err != nil || ctx.Err() != nil {
 		return errIssuerPlatform
 	}
-	if err := trustedfile.CreatePrivate(p.receipt, data); err != nil && !errors.Is(err, trustedfile.ErrExists) {
+	if err := p.journal.Create(issuerPlatformReceipt, data); err != nil && !errors.Is(err, trustedfile.ErrExists) {
 		return errIssuerPlatform
 	}
 	present, err := p.hasReceipt(current)
@@ -99,7 +99,8 @@ func (p *managedIssuerPlatform) confirm(ctx context.Context, route *kubeobserve.
 }
 
 func (p *managedIssuerPlatform) hasReceipt(profile kubeobserve.ManagedHTTPSProfile) (bool, error) {
-	if _, err := os.Lstat(p.receipt); errors.Is(err, os.ErrNotExist) {
+	raw, err := p.journal.Read(issuerPlatformReceipt, 4<<10)
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	} else if err != nil {
 		return false, errIssuerPlatform
@@ -108,8 +109,7 @@ func (p *managedIssuerPlatform) hasReceipt(profile kubeobserve.ManagedHTTPSProfi
 	if err != nil {
 		return false, errIssuerPlatform
 	}
-	raw, err := trustedfile.Read(p.receipt, 4<<10, true)
-	if err != nil || !bytes.Equal(raw, want) {
+	if !bytes.Equal(raw, want) {
 		return false, errIssuerPlatform
 	}
 	return true, nil

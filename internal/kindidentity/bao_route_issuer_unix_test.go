@@ -38,6 +38,7 @@ const (
 type routeIssuerFixture struct {
 	owner                   *ManagedHTTPSIssuerOwner
 	route                   *kubeobserve.ManagedHTTPSRoute
+	volume                  string
 	credential              string
 	kube, bao               map[string]map[string]any
 	kubeWrites, baoWrites   int
@@ -71,10 +72,16 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	directory := t.TempDir()
-	if err := os.Chmod(directory, 0700); err != nil {
+	volume := t.TempDir()
+	directory := filepath.Join(volume, "journal")
+	if err := os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
+	journal, err := OpenManagedHTTPSIssuerJournal(directory, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
 	payload, err := json.Marshal(map[string]any{
@@ -91,7 +98,7 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 	owner, err := NewManagedHTTPSIssuerOwner(ManagedHTTPSIssuerOwnerConfig{
 		Kubernetes: kubeobserve.RouteReferenceReaderConfig{Origin: "https://kubernetes.default.svc", RootCAs: pool, Timeout: time.Second,
 			Credentials: func(context.Context) (string, error) { return credential, nil }},
-		VaultOrigin: fixtureRouteOrigin, ClusterID: profile.ClusterID, StateDirectory: directory,
+		VaultOrigin: fixtureRouteOrigin, ClusterID: profile.ClusterID, Journal: journal,
 		VaultReaderSocket: filepath.Join(directory, "reader.sock"), VaultWriterSocket: filepath.Join(directory, "writer.sock"),
 		VaultCA: []byte(kindPKIPublicPEM(root)), SigningRoot: []byte(kindPKIPublicPEM(root)),
 	})
@@ -99,7 +106,7 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(owner.Close)
-	f := &routeIssuerFixture{owner: owner, route: route, credential: credential, kube: make(map[string]map[string]any), bao: make(map[string]map[string]any)}
+	f := &routeIssuerFixture{owner: owner, route: route, volume: volume, credential: credential, kube: make(map[string]map[string]any), bao: make(map[string]map[string]any)}
 	for _, parent := range []struct{ path, version, kind, ns, name, uid string }{
 		{"/api/v1/namespaces/" + account, "v1", "Namespace", "", account, deployment.NamespaceUID},
 		{"/apis/apps/v1/namespaces/" + account + "/deployments/" + env, "apps/v1", "Deployment", account, env, deployment.UID},
@@ -276,6 +283,15 @@ func TestManagedHTTPSIssuerOwnerResolvesLostCreateAndRejectsReplacement(t *testi
 	if err != nil || uid != kindPKITestID(34) || f.kubeWrites != 4 || f.baoWrites != 2 {
 		t.Fatalf("managed issuer enrollment uid=%q kube writes=%d Bao writes=%d error=%v", uid, f.kubeWrites, f.baoWrites, err)
 	}
+	if err := f.owner.journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := OpenManagedHTTPSIssuerJournal("", f.volume, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	f.owner.journal = journal
 	if replay, err := f.owner.Ensure(t.Context(), f.route, check); err != nil || replay != uid || f.kubeWrites != 4 || f.baoWrites != 2 {
 		t.Fatalf("replay wrote another object or changed the issuer UID, got %q, %v", replay, err)
 	}

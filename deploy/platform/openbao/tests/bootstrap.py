@@ -104,7 +104,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "helm", "template", release, str(self.chart), "-n", namespace, "--kube-version", "1.37.0",
             "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(self.kubeconfig),
             "--set-string", f"adapterImage={image}", "--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}",
-            "--set-string", f"runtime.image={fixture.IMAGE}", "--set-string", f"runtime.controllerImage={fixture.IMAGE}",
+            "--set-string", f"runtime.image={fixture.IMAGE}",
             *args,
         ], env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
             text=True, capture_output=True, timeout=40, check=False)
@@ -407,14 +407,14 @@ class OpenBaoBootstrapTest(unittest.TestCase):
 
     def test_managed_https_runtime_confines_local_state_and_credentials(self):
         adapter = "registry.example/iori/adapter@sha256:" + "a" * 64
-        controller = "registry.example/iori/controller@sha256:" + "b" * 64
-        docs = self.render("--set-string", f"runtime.image={adapter}",
-                           "--set-string", f"runtime.controllerImage={controller}")
+        docs = self.render("--set-string", f"runtime.image={adapter}")
         name = "iori-managed-https-issuer-owner"
         cfg_dir = "/etc/iori/managed-https"
         data = docs["ConfigMap", name]["data"]
         config = json.loads(data["config.json"])
         self.assertEqual(config["timeout"], "45s")
+        self.assertEqual(config["stateVolume"], "/var/lib/iori-managed-https-issuer/state")
+        self.assertNotIn("stateDirectory", config)
         self.assertEqual(config["profile"], {
             "installationId": "iori-mvp", "clusterId": "iori-kind", "clusterDomain": "cluster.local",
             "envoyNamespace": "prt-envoy", "controllerName": "gateway.envoyproxy.io/prt-envoy",
@@ -448,19 +448,14 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"},
         })
         owner, = pod["containers"]
-        prepare, reader, writer = pod["initContainers"]
-        self.assertEqual([c["name"] for c in (owner, prepare, reader, writer)],
-                         ["issuer", "prepare-state", "openbao-reader", "openbao-writer"])
-        for container in (owner, prepare, reader, writer):
+        reader, writer = pod["initContainers"]
+        self.assertEqual([c["name"] for c in (owner, reader, writer)], ["issuer", "openbao-reader", "openbao-writer"])
+        for container in (owner, reader, writer):
             with self.subTest(container=container["name"]):
                 self.assertRegex(container["image"], r"@sha256:[a-f0-9]{64}$")
                 self.assertEqual(container["securityContext"], {
                     "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
                 })
-        self.assertEqual(prepare["image"], controller)
-        self.assertEqual(prepare["command"], ["/iori-controller"])
-        self.assertEqual(prepare["args"], ["prepare-state", "--volume", "/var/lib/iori-controller-bootstrap"])
-        self.assertEqual(prepare["volumeMounts"], [{"name": "state", "mountPath": "/var/lib/iori-controller-bootstrap"}])
         self.assertEqual(owner["image"], adapter)
         self.assertEqual(owner["command"], ["/iori-adapter"])
         self.assertEqual(owner["args"], ["managed-https-issuer", "--config", cfg_dir + "/config.json"])
@@ -468,8 +463,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "issuer-config", "issuer-tls", "kubernetes-api", "openbao-trust", "openbao-pki",
             "state", "openbao-reader-socket", "openbao-writer-socket",
         ])
-        self.assertIn({"name": "state", "mountPath": config["stateDirectory"], "subPath": "journal"},
-                      owner["volumeMounts"])
+        self.assertIn({"name": "state", "mountPath": config["stateVolume"]}, owner["volumeMounts"])
         volumes = {v["name"]: v for v in pod["volumes"]}
         self.assertEqual(volumes["issuer-tls"]["secret"], {
             "secretName": "tls-iori-managed-https-issuer-client", "defaultMode": 0o440,
@@ -586,8 +580,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                 self.render(error="requires exactly one Ready IPv4 backend")
 
     def test_managed_https_requires_pinned_runtime_images(self):
-        for field, value in (("image", ""), ("agentImage", "openbao:latest"),
-                             ("controllerImage", "iori-controller:latest")):
+        for field, value in (("image", ""), ("agentImage", "openbao:latest")):
             with self.subTest(image=field):
                 self.render("--set-string", f"runtime.{field}={value}",
                             error=f"runtime.{field} must pin an image by sha256 digest")

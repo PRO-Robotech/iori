@@ -5,6 +5,10 @@
 
 package kindidentity
 
-func checkManagedHTTPSIssuerDirectory(string) error { return errRouteIssuerState }
+func OpenManagedHTTPSIssuerJournal(string, string, bool) (*ManagedHTTPSIssuerJournal, error) {
+	return nil, errRouteIssuerState
+}
 
-func lockManagedHTTPSIssuerState(string, string) (func(), error) { return nil, errRouteIssuerState }
+func lockManagedHTTPSIssuerState(*ManagedHTTPSIssuerJournal, string) (func(), error) {
+	return nil, errRouteIssuerState
+}

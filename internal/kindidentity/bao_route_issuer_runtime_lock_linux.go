@@ -14,7 +14,7 @@ const managedHTTPSIssuerRuntimeLock = ".issuer-reconciler.lock"
 // LockReconciler gives the installed issuer a single running owner for its
 // persistent journal. The readiness command only observes this lock.
 func (o *ManagedHTTPSIssuerOwner) LockReconciler() (func(), error) {
-	fd, err := openManagedHTTPSIssuerLock(o.directory, managedHTTPSIssuerRuntimeLock, unix.O_RDWR|unix.O_CREAT)
+	fd, err := openManagedHTTPSIssuerLock(o.journal, managedHTTPSIssuerRuntimeLock, unix.O_RDWR|unix.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
@@ -29,8 +29,8 @@ func (o *ManagedHTTPSIssuerOwner) LockReconciler() (func(), error) {
 
 // ManagedHTTPSIssuerReconcilerReady needs no Iori or Kubernetes connectivity.
 // An old lock file alone carries no readiness across a process restart.
-func ManagedHTTPSIssuerReconcilerReady(directory string) error {
-	fd, err := openManagedHTTPSIssuerLock(directory, managedHTTPSIssuerRuntimeLock, unix.O_RDONLY)
+func ManagedHTTPSIssuerReconcilerReady(journal *ManagedHTTPSIssuerJournal) error {
+	fd, err := openManagedHTTPSIssuerLock(journal, managedHTTPSIssuerRuntimeLock, unix.O_RDONLY)
 	if err != nil {
 		return err
 	}
