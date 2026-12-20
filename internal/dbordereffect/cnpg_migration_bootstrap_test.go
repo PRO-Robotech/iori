@@ -117,13 +117,13 @@ func TestCNPGMigrationBootstrapIssuesAndRetiresExactLease(t *testing.T) {
 	_, err = migration.Exec(t.Context(), "CREATE FUNCTION iori_example.bad() RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'")
 	deny(err)
 
-	args := []any{plan.Approval().DecisionID, plan.Digest(), jobUID, podUID}
+	args := []any{plan.Approval().DecisionID, plan.Login(), plan.Digest(), jobUID, podUID}
 	var drained bool
-	err = machine.QueryRow(t.Context(), "SELECT iori_migration.drain($1::text::uuid,$2,$3::text::uuid,$4::text::uuid)", args...).Scan(&drained)
+	err = machine.QueryRow(t.Context(), "SELECT iori_migration.drain($1::text::uuid,$2,$3,$4::text::uuid,$5::text::uuid)", args...).Scan(&drained)
 	deny(err)
 	for range 2 {
 		var disabled uint32
-		err = machine.QueryRow(t.Context(), "SELECT iori_migration.disable($1::text::uuid,$2,$3::text::uuid,$4::text::uuid)", args...).Scan(&disabled)
+		err = machine.QueryRow(t.Context(), "SELECT iori_migration.disable($1::text::uuid,$2,$3,$4::text::uuid,$5::text::uuid)", args...).Scan(&disabled)
 		if err != nil || disabled != role {
 			t.Fatalf("disable did not select the login OID: %d, %v", disabled, err)
 		}
@@ -134,7 +134,7 @@ func TestCNPGMigrationBootstrapIssuesAndRetiresExactLease(t *testing.T) {
 		t.Fatal("disabled login authenticated again")
 	}
 	for range 2 {
-		err = machine.QueryRow(t.Context(), "SELECT iori_migration.drain($1::text::uuid,$2,$3::text::uuid,$4::text::uuid)", args...).Scan(&drained)
+		err = machine.QueryRow(t.Context(), "SELECT iori_migration.drain($1::text::uuid,$2,$3,$4::text::uuid,$5::text::uuid)", args...).Scan(&drained)
 		if err != nil || !drained {
 			t.Fatalf("exact lease drain failed: %t, %v", drained, err)
 		}
@@ -147,4 +147,23 @@ func TestCNPGMigrationBootstrapIssuesAndRetiresExactLease(t *testing.T) {
 	if _, err := issue(machine, next, podUID, password); err != nil {
 		t.Fatalf("serialized next lease did not start after verified drain: %v", err)
 	}
+
+	cancelled := newCNPGMigrationFixture(t)
+	cancelled.approval.DecisionID = uid(85)
+	cancelled.approval.Target.Job.Key.RunKey = "migration.3"
+	cancelled.current.Target = cancelled.approval.Target
+	pending, err := cancelled.verifier.Verify(t.Context(), cancelled.approval, cancelled.sign(t, cancelled.approval))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = []any{pending.Approval().DecisionID, pending.Login(), pending.Digest(), jobUID, podUID}
+	for range 2 {
+		var disabled uint32
+		err := machine.QueryRow(t.Context(), "SELECT iori_migration.disable($1::text::uuid,$2,$3,$4::text::uuid,$5::text::uuid)", args...).Scan(&disabled)
+		if err != nil || disabled != 0 {
+			t.Fatalf("cancellation before SQL creation did not retain a tombstone: %d, %v", disabled, err)
+		}
+	}
+	_, err = issue(machine, pending, podUID, password)
+	deny(err)
 }

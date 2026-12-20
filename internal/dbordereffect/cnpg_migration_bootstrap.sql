@@ -8,6 +8,11 @@ DO $bootstrap$
 BEGIN
   IF current_database() <> 'application' OR session_user <> 'postgres' OR current_user <> 'postgres'
      OR current_setting('server_version_num')::integer < 180000
+     OR current_setting('max_prepared_transactions')::integer <> 0
+     OR EXISTS (SELECT FROM pg_database AS db
+                CROSS JOIN LATERAL aclexplode(coalesce(db.datacl, acldefault('d', db.datdba))) AS grant_entry
+                WHERE db.datname <> 'application' AND db.datallowconn
+                  AND grant_entry.grantee = 0 AND grant_entry.privilege_type = 'CONNECT')
      OR NOT EXISTS (SELECT FROM pg_database WHERE datname = current_database()
                     AND pg_get_userbyid(datdba) = 'bootstrap_owner') THEN
     RAISE EXCEPTION 'unexpected CNPG migration bootstrap context' USING ERRCODE = '42501';
@@ -41,7 +46,8 @@ CREATE TABLE iori_migration.leases (
   expires_at timestamptz NOT NULL,
   disabled_at timestamptz,
   retired_at timestamptz,
-  CHECK (retired_at IS NULL OR disabled_at IS NOT NULL AND retired_at >= disabled_at)
+  CHECK (retired_at IS NULL OR disabled_at IS NOT NULL AND retired_at >= disabled_at),
+  CHECK (login_oid <> 0 OR (retired_at IS NOT NULL AND credential_digest = ''::bytea))
 );
 REVOKE ALL ON TABLE iori_migration.leases FROM PUBLIC;
 CREATE UNIQUE INDEX iori_migration_active_lease ON iori_migration.leases ((true)) WHERE retired_at IS NULL;
@@ -124,18 +130,38 @@ BEGIN
 END;
 $issue$;
 
-CREATE FUNCTION iori_migration.disable(requested_decision uuid, requested_plan text, requested_job uuid, requested_pod uuid) RETURNS oid
+CREATE FUNCTION iori_migration.disable(
+  requested_decision uuid, requested_login text, requested_plan text, requested_job uuid, requested_pod uuid
+) RETURNS oid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $disable$
 DECLARE
   lease iori_migration.leases%ROWTYPE;
+  cancelled_at timestamptz;
 BEGIN
-  IF session_user <> 'iori_migration_broker' OR current_database() <> 'application' THEN
-    RAISE EXCEPTION 'invalid CNPG migration caller' USING ERRCODE = '42501';
+  IF session_user <> 'iori_migration_broker' OR current_database() <> 'application'
+     OR requested_decision IS NULL OR requested_job IS NULL OR requested_pod IS NULL
+     OR requested_job = requested_pod OR requested_login IS NULL OR requested_login !~ '^iori_migrate_[0-9a-f]{32}$'
+     OR requested_plan IS NULL OR requested_plan !~ '^sha256:[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'invalid CNPG migration caller or lease' USING ERRCODE = '42501';
   END IF;
   LOCK TABLE iori_migration.leases IN SHARE ROW EXCLUSIVE MODE;
-  SELECT * INTO lease FROM iori_migration.leases
-    WHERE decision_id = requested_decision AND plan_digest = requested_plan AND job_uid = requested_job AND pod_uid = requested_pod;
+  SELECT * INTO lease FROM iori_migration.leases WHERE decision_id = requested_decision;
   IF NOT FOUND THEN
+    IF EXISTS (SELECT FROM iori_migration.leases WHERE login_name::text = requested_login)
+       OR EXISTS (SELECT FROM pg_roles WHERE rolname::text = requested_login) THEN
+      RAISE EXCEPTION 'CNPG migration login belongs to another attempt' USING ERRCODE = '42501';
+    END IF;
+    -- Retirement may race the first dispatch or follow a lost response.
+    -- Consume the decision even when no login has been issued yet.
+    cancelled_at := clock_timestamp();
+    INSERT INTO iori_migration.leases(decision_id, login_name, login_oid, plan_digest, job_uid, pod_uid,
+                                      credential_digest, expires_at, disabled_at, retired_at)
+      VALUES (requested_decision, requested_login, 0, requested_plan, requested_job, requested_pod,
+              ''::bytea, cancelled_at, cancelled_at, cancelled_at);
+    RETURN 0;
+  END IF;
+  IF lease.login_name::text <> requested_login OR lease.plan_digest <> requested_plan
+     OR lease.job_uid <> requested_job OR lease.pod_uid <> requested_pod THEN
     RAISE EXCEPTION 'unknown CNPG migration lease' USING ERRCODE = '42501';
   END IF;
   IF lease.retired_at IS NOT NULL THEN
@@ -156,7 +182,9 @@ BEGIN
 END;
 $disable$;
 
-CREATE FUNCTION iori_migration.drain(requested_decision uuid, requested_plan text, requested_job uuid, requested_pod uuid) RETURNS boolean
+CREATE FUNCTION iori_migration.drain(
+  requested_decision uuid, requested_login text, requested_plan text, requested_job uuid, requested_pod uuid
+) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $drain$
 DECLARE
   lease iori_migration.leases%ROWTYPE;
@@ -167,7 +195,8 @@ BEGIN
   END IF;
   LOCK TABLE iori_migration.leases IN SHARE ROW EXCLUSIVE MODE;
   SELECT * INTO lease FROM iori_migration.leases
-    WHERE decision_id = requested_decision AND plan_digest = requested_plan AND job_uid = requested_job AND pod_uid = requested_pod;
+    WHERE decision_id = requested_decision AND login_name::text = requested_login AND plan_digest = requested_plan
+      AND job_uid = requested_job AND pod_uid = requested_pod;
   IF NOT FOUND OR lease.disabled_at IS NULL THEN
     RAISE EXCEPTION 'CNPG migration lease must be disabled before drain' USING ERRCODE = '42501';
   END IF;
@@ -197,10 +226,10 @@ END;
 $drain$;
 
 REVOKE ALL ON FUNCTION iori_migration.issue(uuid, text, text, uuid, uuid, timestamptz, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION iori_migration.disable(uuid, text, uuid, uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION iori_migration.drain(uuid, text, uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION iori_migration.disable(uuid, text, text, uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION iori_migration.drain(uuid, text, text, uuid, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION iori_migration.issue(uuid, text, text, uuid, uuid, timestamptz, text) TO iori_migration_broker;
-GRANT EXECUTE ON FUNCTION iori_migration.disable(uuid, text, uuid, uuid) TO iori_migration_broker;
-GRANT EXECUTE ON FUNCTION iori_migration.drain(uuid, text, uuid, uuid) TO iori_migration_broker;
+GRANT EXECUTE ON FUNCTION iori_migration.disable(uuid, text, text, uuid, uuid) TO iori_migration_broker;
+GRANT EXECUTE ON FUNCTION iori_migration.drain(uuid, text, text, uuid, uuid) TO iori_migration_broker;
 
 COMMIT;
