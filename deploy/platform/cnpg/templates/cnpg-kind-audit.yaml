@@ -68,8 +68,7 @@
                       (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list $name) "verbs" (list "get")))
       "kube-system" (list (dict "apiGroups" (list "") "resources" (list "pods") "resourceNames" (list $mirrorName) "verbs" (list "get")))
       "prt-openbao" (list (dict "apiGroups" (list "") "resources" (list "configmaps")
-                            "resourceNames" (list "openbao-database-v2-public" "openbao-database-v2-endpoints") "verbs" (list "get")))
-      "prt-iori" (list (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list "iori-controller") "verbs" (list "get"))) -}}
+                            "resourceNames" (list "openbao-database-v2-public" "openbao-database-v2-endpoints") "verbs" (list "get"))) -}}
 {{- $certificates := dict "reader" "tls-iori-cnpg-audit-reader-server" -}}
 {{- range $leaf := list "target" "wal" "postgres" "directory" -}}
   {{- $_ := set $certificates $leaf (printf "tls-iori-cnpg-qualification-%s-client" $leaf) -}}

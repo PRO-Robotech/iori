@@ -131,9 +131,11 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         resources = self.render_kind_mode()
         expected_names = {
             NAMESPACE: {"iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public", "iori-cnpg-qualification-profile", CAPTURE},
-            "prt-iori": {"iori-controller"}, "prt-openbao": {"openbao-database-v2-public", "openbao-database-v2-endpoints"},
+            "prt-openbao": {"openbao-database-v2-public", "openbao-database-v2-endpoints"},
             "kube-system": {MIRROR},
         }
+        self.assertNotIn(("Role", "prt-iori", AUDIT_ROLE), resources)
+        self.assertNotIn(("RoleBinding", "prt-iori", AUDIT_ROLE), resources)
         for namespace, names in expected_names.items():
             role = resources["Role", namespace, AUDIT_ROLE]
             binding = resources["RoleBinding", namespace, AUDIT_ROLE]

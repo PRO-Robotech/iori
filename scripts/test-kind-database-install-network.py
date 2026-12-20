@@ -1,0 +1,236 @@
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Render each opted-in release in order and check the actual receiver paths."""
+
+from copy import deepcopy
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+
+def load_fixture(name, filename):
+    spec = spec_from_file_location(name, Path(__file__).with_name(filename))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cnpg = load_fixture("cnpg_kind_fixture", "test-cnpg-kind-audit.py")
+native = load_fixture("native_db_fixture", "test-kind-native-database-render.py")
+fixture = cnpg.fixture
+API_SLICE = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
+CNPG_MAPS = "/api/v1/namespaces/prt-cnpg/configmaps/"
+CNPG_ACCOUNTS = "/api/v1/namespaces/prt-cnpg/serviceaccounts/"
+CAPTURE = "iori-cnpg-qualification-capture"
+PLATFORM = "openbao-platform-controller"
+ACTOR_UID = "781e605e-29ae-4e16-bd8d-b3cadbedde83"
+PROFILE_UID = "8b3ed855-d8be-4858-a989-68b56cc9c38a"
+ITEM_READER_UID = "67280e3d-9ee4-4bdc-a067-d79289346a5c"
+
+
+def labels(deployment):
+    return deployment["spec"]["template"]["metadata"]["labels"]
+
+
+def selects(selector, pod_labels):
+    if selector.get("matchExpressions"):
+        return False
+    return all(pod_labels.get(key) == value for key, value in selector.get("matchLabels", {}).items())
+
+
+def permits_pod(policy, direction, policy_namespace, peer_namespace, peer_labels, port, named_port=None):
+    """Match the exact namespace and Pod selectors used by these routes."""
+    peer_field = {"ingress": "from", "egress": "to"}[direction]
+    ports = {port, named_port} if named_port is not None else {port}
+    for rule in policy["spec"].get(direction, []):
+        if not any(p.get("protocol", "TCP") == "TCP" and p.get("port") in ports for p in rule.get("ports", [])):
+            continue
+        for peer in rule.get(peer_field, []):
+            if "ipBlock" in peer or "podSelector" not in peer:
+                continue
+            namespace = peer.get("namespaceSelector")
+            pods = peer["podSelector"]
+            if namespace is None and policy_namespace != peer_namespace:
+                continue
+            if namespace is not None and not selects(namespace, {"kubernetes.io/metadata.name": peer_namespace}):
+                continue
+            if selects(pods, peer_labels):
+                return True
+    return False
+
+
+class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
+    publish = native.KindNativeDatabaseRenderTests.publish
+    install_public_openbao = native.KindNativeDatabaseRenderTests.install_openbao
+
+    def rename_control_plane(self, name, address):
+        self.node["metadata"]["name"] = name
+        self.node["metadata"]["labels"]["kubernetes.io/hostname"] = name
+        self.node["status"]["addresses"][0]["address"] = address
+        mirror_name = f"kube-apiserver-{name}"
+        self.mirror["metadata"]["name"] = mirror_name
+        self.mirror["spec"]["nodeName"] = name
+        self.mirror["status"]["hostIP"] = address
+        self.server.documents.pop(cnpg.MIRROR_PATH)
+        self.server.documents[f"/api/v1/namespaces/kube-system/pods/{mirror_name}"] = self.mirror
+        self.server.documents[API_SLICE]["endpoints"][0]["addresses"] = [address]
+
+    def render_stages(self, node, address):
+        self.rename_control_plane(node, address)
+        openbao = self.render_openbao("iori-database", cnpgWriterFence={
+            "enabled": True, "installationId": "iori-mvp", "controlPlaneNode": node,
+        })
+        for doc in openbao.values():
+            self.assertEqual(doc["metadata"].get("namespace", "prt-openbao"), "prt-openbao")
+        fence = json.loads(openbao["ConfigMap", "openbao-cnpg-writer-fence"]["data"]["profile.json"])
+        self.assertEqual(fence, {"version": 1, "installationId": "iori-mvp", "controlPlaneNode": node})
+
+        pki = fixture.install_pki(self.server.documents, self.database_inventory)
+        pki["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
+        cnpg_docs = self.render_kind_mode()
+        self.assertTrue(all(ns in {"prt-openbao", "prt-cnpg", "kube-system"} for _, ns, _ in cnpg_docs))
+        authority = json.loads(cnpg_docs["ConfigMap", "prt-cnpg", "iori-cnpg-kind-audit-config"]["data"]["authority.json"])
+        self.assertEqual(authority["kind"], {"node": node, "nodeUid": cnpg.NODE_UID, "address": address, "podUid": cnpg.MIRROR_UID})
+
+        documents = self.server.documents
+        documents[fixture.CNPG_NAMESPACE_PATH]["metadata"]["labels"] = {"kubernetes.io/metadata.name": "prt-cnpg"}
+        for kind, path, name, uid in (
+            ("ConfigMap", CNPG_MAPS, "iori-cnpg-qualification-profile", PROFILE_UID),
+            ("ServiceAccount", CNPG_ACCOUNTS, CAPTURE, ACTOR_UID),
+            ("ServiceAccount", CNPG_ACCOUNTS, "iori-cnpg-item-reader", ITEM_READER_UID),
+        ):
+            resource = deepcopy(cnpg_docs[kind, "prt-cnpg", name])
+            resource["metadata"].update(uid=uid, resourceVersion="900")
+            documents[path + name] = resource
+        epoch_name = "iori-cnpg-native-audit-epoch"
+        public_name = "iori-cnpg-qualification-public"
+        for name in (epoch_name, public_name):
+            reservation = deepcopy(cnpg_docs["ConfigMap", "prt-cnpg", name])
+            reservation["metadata"].update(uid=fixture.fixture.UID, resourceVersion="901")
+            documents[CNPG_MAPS + name] = reservation
+
+        self.pki = pki
+        with patch.object(fixture.applications, "API_BACKEND", address), patch.object(fixture.applications, "API_ORIGIN", f"https://{address}:6443"):
+            iori_values = self.iori_inputs()
+        iori_values["kindApplication"]["nodeName"] = node
+        iori_values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
+        openbao_public = self.install_public_openbao()
+        self.render_database_qualification(iori_values, error="requires the immutable enrollment ConfigMap prt-cnpg/iori-cnpg-native-audit-epoch")
+
+        epoch = {"version": 1, "configurationSha256": native.pin("audit-policy"), "createWebhookName": "cnpg-create.iori.pro-robotech.io",
+                 "apiServer": {"origin": f"https://{address}:6443", "uid": cnpg.MIRROR_UID, "spkiSha256": native.pin("api-server")},
+                 "node": {"name": node, "uid": cnpg.NODE_UID}, "namespace": {"name": "prt-cnpg", "uid": fixture.CNPG_NAMESPACE_UID,
+                                                                            "installationId": "iori-mvp", "clusterId": "iori-kind"}}
+        documents[CNPG_MAPS + epoch_name].update(immutable=True, data={"authority.json": json.dumps(epoch), "source.sha256": native.pin("audit-source")})
+        documents[CNPG_MAPS + public_name].update(immutable=True, data={
+            "approval.ed25519": openbao_public["approval.ed25519"], "audit.ed25519": native.proof_key("audit"),
+            "lease.ed25519": native.proof_key("lease"), "capture.ed25519": native.proof_key("capture"),
+            "reader-server.spki.sha256": native.pin("capture-reader"), "wal-client.spki.sha256": native.pin("capture-wal"),
+            "target-client.spki.sha256": native.pin("capture-target"),
+        })
+        iori = self.render_database_qualification(iori_values)
+        proxy = iori["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        self.assertEqual(proxy["nodeSelector"]["kubernetes.io/hostname"], node)
+        controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in iori.items()
+                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        self.assertEqual(controller["databaseOrderAudit"]["itemReader"]["kindNode"]["name"], node)
+        return openbao, cnpg_docs, iori
+
+    def assert_path(self, sender_namespace, sender_pod, sender_policy, recipient_namespace, recipient_pod, recipient_policy,
+                    service, service_port):
+        for pod, policy in ((sender_pod, sender_policy), (recipient_pod, recipient_policy)):
+            if policy is not None:
+                self.assertTrue(selects(policy["spec"]["podSelector"], labels(pod)))
+        self.assertTrue(all(labels(recipient_pod).get(k) == v for k, v in service["spec"]["selector"].items()))
+        listener, = [p for p in service["spec"]["ports"] if p["port"] == service_port]
+        target = listener["targetPort"]
+        port = target
+        if isinstance(target, str):
+            port, = [p["containerPort"] for c in recipient_pod["spec"]["template"]["spec"]["containers"]
+                     for p in c.get("ports", []) if p.get("name") == target]
+        if sender_policy is not None:
+            self.assertTrue(permits_pod(sender_policy, "egress", sender_namespace, recipient_namespace, labels(recipient_pod), port, target),
+                            f"missing egress from {sender_pod['metadata']['name']} to {service['metadata']['name']} TCP {port}")
+        self.assertTrue(permits_pod(recipient_policy, "ingress", recipient_namespace, sender_namespace, labels(sender_pod), port, target),
+                        f"missing ingress from {sender_pod['metadata']['name']} to {service['metadata']['name']} TCP {port}")
+
+    def test_nondefault_kind_install_order_and_network(self):
+        node, address = "audit-lab-control-plane", "172.26.0.5"
+        openbao, cnpg_docs, iori = self.render_stages(node, address)
+        capture = cnpg_docs["Deployment", "prt-cnpg", CAPTURE]
+        capture_policy = cnpg_docs["NetworkPolicy", "prt-cnpg", CAPTURE]
+        platform = openbao["Deployment", PLATFORM]
+        platform_policy = openbao["NetworkPolicy", PLATFORM]
+        api = iori["Deployment", "iori-api"]
+        api_policy = iori["NetworkPolicy", "iori-api"]
+        proxy = iori["Deployment", "iori-proxy"]
+        proxy_policy = iori["NetworkPolicy", "iori-proxy"]
+        controller = iori["Deployment", "iori-controller"]
+        controller_policy = iori["NetworkPolicy", "iori-controller"]
+        capture_service = cnpg_docs["Service", "prt-cnpg", CAPTURE]
+        for sender, policy in ((proxy, proxy_policy), (controller, controller_policy)):
+            self.assert_path("prt-iori", sender, policy, "prt-cnpg", capture, capture_policy, capture_service, 18447)
+        self.assert_path("prt-cnpg", capture, capture_policy, "prt-openbao", platform, platform_policy, openbao["Service", PLATFORM], 20447)
+        self.assert_path("prt-cnpg", capture, capture_policy, "prt-iori", api, api_policy, iori["Service", "iori-api-projection"], 11443)
+        self.assert_path("prt-cnpg", capture, capture_policy, "prt-iori", proxy, proxy_policy, iori["Service", "iori-wal-owner"], 443)
+        directory = iori["Service", "iori-controller-native-create"]
+        # The API render enforces ingress and does not isolate its egress.
+        self.assertFalse(any(kind == "NetworkPolicy" and doc["metadata"].get("namespace", "prt-iori") == "prt-iori"
+                             and "Egress" in doc["spec"].get("policyTypes", []) and selects(doc["spec"]["podSelector"], labels(api))
+                             for (kind, _), doc in iori.items()))
+        for sender_ns, sender, policy in (("prt-iori", proxy, proxy_policy), ("prt-iori", api, None),
+                                          ("prt-openbao", platform, platform_policy)):
+            self.assert_path(sender_ns, sender, policy, "prt-iori", controller, controller_policy, directory, 20443)
+        self.assert_path("prt-iori", controller, controller_policy, "prt-iori", proxy, proxy_policy,
+                         iori["Service", "iori-vault-workload-route"], 19443)
+        self.assertFalse(permits_pod(platform_policy, "ingress", "prt-openbao", "prt-iori", labels(controller), 20447))
+        openbao_server = openbao["StatefulSet", "openbao"]
+        openbao_service = openbao["Service", "openbao"]
+        native_audit_policy = openbao["NetworkPolicy", "openbao-native-audit"]
+        self.assert_path("prt-iori", controller, controller_policy, "prt-openbao", openbao_server, native_audit_policy,
+                         openbao["Service", "openbao-native-audit"], 22443)
+        self.assert_path("prt-iori", controller, controller_policy, "prt-openbao", platform, platform_policy,
+                         openbao["Service", PLATFORM], 21443)
+        initializer = "iori-d5-lease-key-initializer"
+        initializer_job, = [job for (kind, name), job in iori.items() if kind == "Job" and name.startswith(initializer + "-")]
+        lease = "iori-openbao-binding-lease"
+        for name, sender in ((initializer, initializer_job), (lease, iori["Deployment", lease])):
+            self.assert_path("prt-iori", sender, iori["NetworkPolicy", name], "prt-openbao", openbao_server,
+                             native_audit_policy, openbao_service, 8200)
+            self.assertFalse(permits_pod(native_audit_policy, "ingress", "prt-openbao", "prt-iori", labels(sender), 22443))
+            self.assertFalse(permits_pod(native_audit_policy, "ingress", "prt-openbao", "other", labels(sender), 8200))
+        cert_manager_labels = {"app.kubernetes.io/name": "cert-manager", "app.kubernetes.io/instance": "cert-manager"}
+        self.assertTrue(permits_pod(openbao["NetworkPolicy", "openbao-iori-ingress"], "ingress", "prt-openbao",
+                                    "prt-cert-manager", cert_manager_labels, 8200))
+
+        postgres_labels = {"cnpg.io/cluster": "iori-postgres"}
+        for policy, namespace in ((capture_policy, "prt-cnpg"), (proxy_policy, "prt-iori"), (controller_policy, "prt-iori")):
+            self.assertTrue(permits_pod(policy, "egress", namespace, "prt-iori", postgres_labels, 5432))
+        self.assertEqual(iori["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
+        client_admission = iori["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]["validations"]
+        self.assertTrue(any('"kubernetes.io/metadata.name":"prt-cnpg"' in check["expression"] and CAPTURE in check["expression"]
+                            for check in client_admission))
+        client_config = json.loads(iori["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])
+        self.assertTrue(client_config["qualificationCapture"])
+
+        for policy in (capture_policy, platform_policy, proxy_policy, controller_policy):
+            self.assertTrue(any({"ipBlock": {"cidr": f"{address}/32"}} in rule.get("to", []) and
+                                {"port": 6443, "protocol": "TCP"} in rule.get("ports", []) for rule in policy["spec"]["egress"]))
+            self.assertTrue(any({"port": 53, "protocol": "UDP"} in rule.get("ports", []) and
+                                {"port": 53, "protocol": "TCP"} in rule.get("ports", []) for rule in policy["spec"]["egress"]))
+        self.assertEqual(iori["Role", "iori-managed-cnpg-qualification-reader-writer"]["rules"], [
+            {"apiGroups": [""], "resources": ["serviceaccounts"], "resourceNames": ["iori-controller"], "verbs": ["get"]},
+        ])
+        self.assertIn({"kind": "ServiceAccount", "name": CAPTURE, "namespace": "prt-cnpg"},
+                      iori["RoleBinding", "iori-managed-cnpg-qualification-reader-writer"]["subjects"])
+
+    def test_default_kind_install_uses_live_node_and_endpoint(self):
+        self.render_stages(cnpg.NODE, cnpg.ADDRESS)
+
+
+if __name__ == "__main__":
+    unittest.main(defaultTest=["KindDatabaseInstallNetworkTests.test_nondefault_kind_install_order_and_network",
+                               "KindDatabaseInstallNetworkTests.test_default_kind_install_uses_live_node_and_endpoint"])
