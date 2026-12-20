@@ -43,7 +43,13 @@ V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.20.tgz"
 V73_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.21.tgz"
 V72_KANAME_IMAGE_DIGEST = b"2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef"
+V73_KANAME_IMAGE_DIGEST = b"e02e7770300de9d582a22266577994152ae30918f4d87a742c2245d2aad56cd5"
 KIND_APPLICATION_TEMPLATE = "deploy/iori/templates/_kind-application.tpl"
+# Source bytes from 135f4701, before the v73 Kaname image change.
+V72_KANAME_ASSET_SHA256 = {
+    KIND_APPLICATION_TEMPLATE: "160c33062fcaedc267f4955a0abe376885ada120b836d67ab6ac662ffd92c016",
+    "deploy/iori/tests/bao_install.py": "bdd2ce31a7a32b3562655cdc2e5a96bb1df2cedda9e4ea59a5ac1e2055650a74",
+}
 PLATFORM_KANAME_CHART = "deploy/platform/helm/iori-kaname-0.2.0.tgz"
 PLATFORM_OBSERVABILITY_CHART = "deploy/platform/helm/iori-observability-0.2.0.tgz"
 PLATFORM_IORI_CHART = HELM_INVENTORY["UNIFIED_IORI_CHART"]
@@ -240,6 +246,13 @@ class LocalEvidencePinTest(unittest.TestCase):
                 self.assertEqual(len(checked["COMPONENTS"][pin.package_version]), pin.component_count)
 
 
+def restore_v72_kaname_image(original):
+    prefix = b"/kaname@sha256:"
+    if original.count(prefix) != 1 or original.count(prefix + V73_KANAME_IMAGE_DIGEST) != 1:
+        raise ValueError("expected one pinned v73 Kaname image")
+    return original.replace(prefix + V73_KANAME_IMAGE_DIGEST, prefix + V72_KANAME_IMAGE_DIGEST)
+
+
 class HelmAssetInventoryTest(unittest.TestCase):
     def test_v59_helm_install_pin_allows_normalizing_the_release_revision_and_image_table(self):
         instructions = (SCRIPTS / "testdata/kind-v59-inputs.md").read_text(encoding="utf-8")
@@ -279,12 +292,21 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertIn(readme, inventory(61))
 
     def test_v61_installation_plan_pins_eleven_distinct_namespaces_and_release_inputs(self):
-        instructions = (SCRIPTS.parent / HELM_INVENTORY["KIND_RUNBOOK"]).read_text(encoding="utf-8")
+        current = (SCRIPTS.parent / HELM_INVENTORY["KIND_RUNBOOK"]).read_bytes()
+        archived = restore_v72_kaname_image(current)
         components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
-        book = HELM_INVENTORY["kind_runbook"](instructions, REVISION, components, 61)
+        for version in range(61, 74):
+            expected, other = (current, archived) if version == 73 else (archived, current)
+            with self.subTest(version=version):
+                self._assert_installation_plan(expected.decode("utf-8"), components, version)
+                with self.assertRaisesRegex(ValueError, "unexpected Kind Helm install plan digest"):
+                    HELM_INVENTORY["kind_runbook"](other.decode("utf-8"), REVISION, components, version)
+
+    def _assert_installation_plan(self, instructions, components, version):
+        book = HELM_INVENTORY["kind_runbook"](instructions, REVISION, components, version)
         digest = HELM_INVENTORY["kind_install_plan_sha256"]
-        self.assertEqual(digest(book, 61), HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][61])
-        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][61]
+        self.assertEqual(digest(book, version), HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][version])
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][version]
         commands = [line for line in book.splitlines() if line.startswith("helm install ")]
         installs = json.loads((SCRIPTS.parent / "deploy/platform/installations.json").read_bytes())
         self.assertEqual(len(installs), 11)
@@ -304,7 +326,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         for replacement in (commands[1], commands[0] + " --set debug=true", "", commands[0] + "\n" + commands[0]):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 HELM_INVENTORY["kind_runbook"](instructions.replace(commands[0], replacement, 1),
-                                               REVISION, components, 61)
+                                               REVISION, components, version)
 
     def test_v62_preserves_the_v61_installation_plan_and_pins_except_the_iori_chart(self):
         self.assertEqual(HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][62],
@@ -824,11 +846,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         kaname, = (entry for entry in plan if entry["namespace"] == previous.namespace)
         kaname["dependencies"] = previous.dependencies
         self.replace_site_asset(path, (json.dumps(plan, indent=2) + "\n").encode("utf-8"))
-        for path in (HELM_INVENTORY["KIND_RUNBOOK"], KIND_APPLICATION_TEMPLATE, "deploy/iori/tests/bao_install.py"):
-            original = (self.bundle / path).read_bytes()
-            data, count = re.subn(rb"(?<=/kaname@sha256:)[0-9a-f]{64}", V72_KANAME_IMAGE_DIGEST, original)
-            self.assertEqual(count, 1, path)
-            self.replace_site_asset(path, data)
+        for path in (HELM_INVENTORY["KIND_RUNBOOK"], *V72_KANAME_ASSET_SHA256):
+            self.replace_site_asset(path, restore_v72_kaname_image((self.bundle / path).read_bytes()))
         iori = installations["iori"]
         files = NAMESPACE_CHARTS["members"](source, iori)
         files[KIND_APPLICATION_TEMPLATE.removeprefix("deploy/iori/")] = (self.bundle / KIND_APPLICATION_TEMPLATE).read_bytes()
@@ -3441,6 +3460,9 @@ class ReleaseComponentsTest(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                                      HELM_INVENTORY["V59_BUILD_REGISTRY_SHA256"][name])
                 original = source.read_bytes()
+                if self.metadata["version"] <= 72 and name in V72_KANAME_ASSET_SHA256:
+                    original = restore_v72_kaname_image(original)
+                    self.assertEqual(hashlib.sha256(original).hexdigest(), V72_KANAME_ASSET_SHA256[name])
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o644)
                 entry = self.metadata["siteAssets"].pop(name)
