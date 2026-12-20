@@ -269,6 +269,27 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
         self.assertNotIn(("Issuer", "bao-d5-mount-read"), docs)
 
+    def test_database_verifier_can_publish_pins_and_check_the_live_listener(self):
+        source = self.server.documents["/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"]
+        source["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
+        docs = self.render("--set-string", "certificateProfile=iori-database",
+                           "--set-string", "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database")
+        proof = docs["Job", "bao-certificates-verify"]["spec"]["template"]
+        policy = docs["NetworkPolicy", "openbao-database-v2-endpoints"]["spec"]
+        self.assertEqual(policy["podSelector"], {"matchLabels": proof["metadata"]["labels"]})
+        self.assertEqual(policy["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(policy["ingress"], [])
+        server = docs["NetworkPolicy", "openbao-iori-ingress"]["spec"]
+        self.assertIn({"podSelector": policy["podSelector"]}, server["ingress"][0]["from"])
+        self.assertEqual(server["ingress"][0]["ports"], [{"protocol": "TCP", "port": 8200}])
+        self.assertCountEqual(policy["egress"], [
+            {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
+            {"to": [{"podSelector": server["podSelector"]}], "ports": [{"protocol": "TCP", "port": 8200}]},
+            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+        ])
+
     def test_database_jwts_are_projected_only_into_the_platform_controller(self):
         docs = self.render()
         pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]

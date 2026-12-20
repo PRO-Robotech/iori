@@ -3461,7 +3461,7 @@ index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..ebb7f7e805f024ad9dd9a8e964350aa7
        ports: [{protocol: TCP, port: {{ $apiBackend.port }}}]
      - to:
 diff --git a/deploy/platform/openbao/templates/working-certificates.yaml b/deploy/platform/openbao/templates/working-certificates.yaml
-index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc96e0170bb 100644
+index 073f31437fafbb8b81d874731dd017e137c90485..fada26080ae676556a26bfdaea2a79b9d4440540 100644
 --- a/deploy/platform/openbao/templates/working-certificates.yaml
 +++ b/deploy/platform/openbao/templates/working-certificates.yaml
 @@ -8,6 +8,23 @@
@@ -3514,7 +3514,7 @@ index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc9
    {{- with .uri }}
    uris: [{{ . | quote }}]
    {{- end }}
-@@ -103,6 +131,55 @@ metadata:
+@@ -103,6 +131,69 @@ metadata:
    name: {{ $verify }}
    namespace: {{ $namespace }}
  automountServiceAccountToken: false
@@ -3561,16 +3561,30 @@ index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc9
 +spec:
 +  podSelector:
 +    matchLabels: {app.kubernetes.io/name: bao-certificates-verify, app.kubernetes.io/instance: bao-certificates}
-+  policyTypes: [Egress]
++  policyTypes: [Ingress, Egress]
++  ingress: []
 +  egress:
 +    {{- $api := include "iori.platform.openbao.controlPlaneBackend" $verify | mustFromJson }}
 +    - to: [{ipBlock: {cidr: {{ printf "%s/32" $api.address | quote }}}}]
 +      ports: [{protocol: TCP, port: {{ $api.port }}}]
++    - to:
++        - podSelector:
++            matchLabels:
++              app.kubernetes.io/name: openbao
++              app.kubernetes.io/instance: openbao
++              component: server
++      ports: [{protocol: TCP, port: 8200}]
++    - to:
++        - namespaceSelector:
++            matchLabels: {kubernetes.io/metadata.name: kube-system}
++          podSelector:
++            matchLabels: {k8s-app: kube-dns}
++      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
 +{{- end }}
  ---
  apiVersion: batch/v1
  kind: Job
-@@ -138,6 +215,9 @@ spec:
+@@ -138,6 +229,9 @@ spec:
            args: [verify-bao-certificates, {{ $namespace | quote }}]
            env:
              - {name: IORI_OPENBAO_VERIFY_PUBLIC_TRUST, value: "1"}
@@ -3580,7 +3594,7 @@ index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc9
            securityContext:
              allowPrivilegeEscalation: false
              readOnlyRootFilesystem: true
-@@ -146,7 +226,20 @@ spec:
+@@ -146,7 +240,20 @@ spec:
              - name: certificates
                mountPath: /var/run/iori/bao-certificates
                readOnly: true
@@ -3602,7 +3616,7 @@ index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc9
            projected:
              defaultMode: 0444
 diff --git a/deploy/platform/openbao/tests/bootstrap.py b/deploy/platform/openbao/tests/bootstrap.py
-index 2d850c49ac4c82f161e29240efbc7decc39d5271..94549bc16c1f9d68ea47d03921397cf8ebbfcc31 100644
+index 2d850c49ac4c82f161e29240efbc7decc39d5271..65832331d71f9c8c18edeffdd43a9252127333e3 100644
 --- a/deploy/platform/openbao/tests/bootstrap.py
 +++ b/deploy/platform/openbao/tests/bootstrap.py
 @@ -55,6 +55,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
@@ -3618,6 +3632,34 @@ index 2d850c49ac4c82f161e29240efbc7decc39d5271..94549bc16c1f9d68ea47d03921397cf8
          self.server.documents["/version"] = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
          extra_groups = {
              "trust.cert-manager.io/v1alpha1": [("bundles", "Bundle", False)],
+@@ -263,6 +269,27 @@ class OpenBaoBootstrapTest(unittest.TestCase):
+         self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
+         self.assertNotIn(("Issuer", "bao-d5-mount-read"), docs)
+
++    def test_database_verifier_can_publish_pins_and_check_the_live_listener(self):
++        source = self.server.documents["/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"]
++        source["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
++        docs = self.render("--set-string", "certificateProfile=iori-database",
++                           "--set-string", "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database")
++        proof = docs["Job", "bao-certificates-verify"]["spec"]["template"]
++        policy = docs["NetworkPolicy", "openbao-database-v2-endpoints"]["spec"]
++        self.assertEqual(policy["podSelector"], {"matchLabels": proof["metadata"]["labels"]})
++        self.assertEqual(policy["policyTypes"], ["Ingress", "Egress"])
++        self.assertEqual(policy["ingress"], [])
++        server = docs["NetworkPolicy", "openbao-iori-ingress"]["spec"]
++        self.assertIn({"podSelector": policy["podSelector"]}, server["ingress"][0]["from"])
++        self.assertEqual(server["ingress"][0]["ports"], [{"protocol": "TCP", "port": 8200}])
++        self.assertCountEqual(policy["egress"], [
++            {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
++            {"to": [{"podSelector": server["podSelector"]}], "ports": [{"protocol": "TCP", "port": 8200}]},
++            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
++                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
++             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
++        ])
++
+     def test_database_jwts_are_projected_only_into_the_platform_controller(self):
+         docs = self.render()
+         pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
 diff --git a/deploy/platform/openbao/values.yaml b/deploy/platform/openbao/values.yaml
 index 9b7bb561e9c31bd324ba596297533582c99cd4f2..d727d8e9f0016ca8a26559ad87a777e9f7ce8a29 100644
 --- a/deploy/platform/openbao/values.yaml
