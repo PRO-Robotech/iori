@@ -55,6 +55,31 @@ func TestReadSignedMigrationApprovalRequiresCurrentPreparedJob(t *testing.T) {
 	if !bytes.Equal(f.plan.JobMigrationApproval, private) {
 		t.Fatal("the returned permit aliases the private profile")
 	}
+	for _, tc := range []struct {
+		name        string
+		readReceipt jobissuance.Receipt
+		readErr     error
+		want        error
+	}{
+		{"exact WAL receipt", handoff.Prepare, nil, nil},
+		{"durability unavailable", jobissuance.Receipt{}, jobissuance.ErrUnavailable, ErrApprovalUnavailable},
+		{"different WAL receipt", jobissuance.Receipt{Digest: provenanceDigest("7"), RecordedAt: handoff.Prepare.RecordedAt}, nil, ErrApprovalDenied},
+		{"different recording time", jobissuance.Receipt{Digest: handoff.Prepare.Digest, RecordedAt: time.Now().Add(time.Second)}, nil, ErrApprovalDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := observer.ReadConfirmedMigrationApproval(t.Context(), handoff, selection.DecisionID,
+				func(_ context.Context, q jobissuance.ReceiptLookup) (jobissuance.Receipt, error) {
+					if q.Marker.AttemptID != handoff.AttemptID || q.Marker.ReceiptDigest != handoff.Prepare.Digest ||
+						q.Scope != approved.Scope || q.Job != approved.Job || q.Pod != approved.Query || q.AuditID != approved.AuditID {
+						t.Fatal("independent readback received a different Prepare query")
+					}
+					return tc.readReceipt, tc.readErr
+				})
+			if !errors.Is(err, tc.want) || (tc.want == nil && !bytes.Equal(got, private)) || (tc.want != nil && got != nil) {
+				t.Fatalf("migration readback returned %v, want %v", err, tc.want)
+			}
+		})
+	}
 	requireDenied := func(handoff JobMigrationHandoff, decision string) {
 		t.Helper()
 		if got, err := observer.ReadSignedMigrationApproval(t.Context(), handoff, decision); !errors.Is(err, ErrApprovalDenied) || got != nil {

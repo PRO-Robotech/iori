@@ -12,7 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -94,7 +96,8 @@ func migrationNetworkFixture(t *testing.T, identity int) (cnpgMigrationNetworkIn
 	}
 	intent := cnpgMigrationNetworkIntent{Lease: dbordereffect.CNPGMigrationLeaseRequest{Key: key, Job: job.Key, ExpiresAt: approval.ExpiresAt},
 		Witness: workloadfederation.JobMigrationWitness{Selection: selection, Run: run,
-			Pod:               workloadfederation.ApprovalQuery{PodName: pod.Name, PodUID: pod.UID},
+			Pod: workloadfederation.ApprovalQuery{PodName: pod.Name, PodUID: pod.UID, ProfileID: "test-profile",
+				LaunchPlanDigest: digest, MaterialDigest: digest},
 			ServiceAccountUID: uid(11), AuditID: uid(identity + 12), ImageDigest: digest, TemplateDigest: digest, SpecDigest: digest},
 		AttemptID: uid(identity + 13), Prepare: jobissuance.Receipt{Digest: digest, RecordedAt: now}}
 	if !intent.valid() {
@@ -104,12 +107,13 @@ func migrationNetworkFixture(t *testing.T, identity int) (cnpgMigrationNetworkIn
 		Prepare: intent.Prepare, ValidUntil: approval.ExpiresAt}
 }
 
-func TestNativeJobMigrationIngressProtectsTheExactLease(t *testing.T) {
-	intent, handoff := migrationNetworkFixture(t, 0)
+var migrationCNPGInstances = json.RawMessage(`{"metadata":{"name":"iori-cnpg-instances","namespace":"prt-cnpg"},
+	"spec":{"podSelector":{"matchLabels":{"cnpg.io/podRole":"instance"}},"policyTypes":["Ingress"],
+	"ingress":[{"ports":[{"protocol":"TCP","port":8000}]}]}}`)
+
+func migrationNetworkKubeFixture(t *testing.T, intent cnpgMigrationNetworkIntent) (*cnpgNetworkKubernetes, *cnpgNetworkKubeFixture) {
+	t.Helper()
 	api, fake := newNetworkKubeFixture(t, intent)
-	instances := json.RawMessage(`{"metadata":{"name":"iori-cnpg-instances","namespace":"prt-cnpg"},
-		"spec":{"podSelector":{"matchLabels":{"cnpg.io/podRole":"instance"}},"policyTypes":["Ingress"],
-		"ingress":[{"ports":[{"protocol":"TCP","port":8000}]}]}}`)
 	var spec map[string]any
 	if json.Unmarshal(fake.policy, &spec) != nil {
 		t.Fatal("read the ordinary policy")
@@ -127,14 +131,44 @@ func TestNativeJobMigrationIngressProtectsTheExactLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.timeout = 3 * time.Second
-	network := &nativeJobMigrationNetwork{kube: api}
-	if err := network.enable(t.Context(), intent.Lease, handoff); !errors.Is(err, dborderowner.ErrDenied) || fake.object != nil {
+	api.timeout = time.Second
+	return api, fake
+}
+
+func migrationNetworkJournalFixture(t *testing.T, intent cnpgMigrationNetworkIntent) readMigrationNetworkIntents {
+	t.Helper()
+	raw, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(_ context.Context, after string, _ int) ([]dbordereffect.CNPGMigrationNetworkRow, error) {
+		if after != "" {
+			return nil, nil
+		}
+		return []dbordereffect.CNPGMigrationNetworkRow{{DecisionID: intent.Lease.Key.DecisionID, Intent: raw}}, nil
+	}
+}
+
+func TestNativeJobMigrationIngressProtectsTheExactLease(t *testing.T) {
+	intent, _ := migrationNetworkFixture(t, 0)
+	api, fake := migrationNetworkKubeFixture(t, intent)
+	network := newNativeJobMigrationNetwork(api)
+	read := migrationNetworkJournalFixture(t, intent)
+	var checkErr error
+	check := func(_ context.Context, read cnpgMigrationNetworkIntent) error {
+		if read != intent {
+			t.Fatal("a different lease was observed during reconciliation")
+		}
+		return checkErr
+	}
+	network.sweep(t.Context(), read, check, nil)
+	if err := network.observations[intent.Lease.Key.DecisionID].err; !errors.Is(err, dborderowner.ErrDenied) || fake.object != nil {
 		t.Fatalf("accepted CNPG without its instance ingress isolation policy: %v", err)
 	}
-	fake.additional = []json.RawMessage{instances}
-	if err := network.enable(t.Context(), intent.Lease, handoff); err != nil {
-		t.Fatal(err)
+	fake.additional = []json.RawMessage{migrationCNPGInstances}
+	network.sweep(t.Context(), read, check, nil)
+	if err := network.observations[intent.Lease.Key.DecisionID].err; err != nil || fake.object == nil {
+		t.Fatalf("failed to reconcile an issued lease: %v", err)
 	}
 	p := fake.object.Spec.Ingress[0].From[0]
 	if p.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != intent.Lease.Job.Address.AccountID ||
@@ -147,13 +181,9 @@ func TestNativeJobMigrationIngressProtectsTheExactLease(t *testing.T) {
 	if replacement.name() == intent.name() {
 		t.Fatal("a replacement Job shared the previous grant")
 	}
+	network.sweep(t.Context(), read, check, nil)
 	if len(fake.mutations) != 1 || fake.mutations[0] != "POST" {
-		t.Fatal("a grant needs exactly one write")
-	}
-	// An authorized retry on the same Pod keeps the original public intent.
-	handoff.AttemptID = "10000000-0000-4000-8000-000000000010"
-	if err := network.enable(t.Context(), intent.Lease, handoff); err != nil || len(fake.mutations) != 1 {
-		t.Fatalf("an exact migration retry rewrote its grant: %v", err)
+		t.Fatal("the stored lease was granted more than once")
 	}
 	var revocations int
 	revoke := func(_ context.Context, lease dbordereffect.CNPGMigrationLeaseRequest) error {
@@ -176,25 +206,111 @@ func TestNativeJobMigrationIngressProtectsTheExactLease(t *testing.T) {
 		{workloadfederation.ErrApprovalDenied, true, false, 1},
 		{workloadfederation.ErrApprovalDenied, false, false, 2},
 	} {
-		network.sweep(t.Context(), func(_ context.Context, read cnpgMigrationNetworkIntent) error {
-			if read != intent {
-				t.Fatal("a different lease was observed during reconciliation")
-			}
-			return step.check
-		}, revoke, false)
+		checkErr = step.check
+		network.sweep(t.Context(), read, check, revoke)
 		if (fake.object != nil) != step.exists || (step.exists && (len(fake.object.Spec.Ingress) > 0) != step.open) ||
 			revocations != step.revocations {
 			t.Fatalf("unexpected reconciled policy state for %v", step.check)
 		}
 	}
-	if err := network.enable(t.Context(), intent.Lease, handoff); err != nil {
-		t.Fatal(err)
-	}
-	fake.additional = []json.RawMessage{instances, json.RawMessage(`{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
+	checkErr = nil
+	network.sweep(t.Context(), read, check, nil)
+	fake.additional = []json.RawMessage{migrationCNPGInstances, json.RawMessage(`{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
 		"metadata":{"name":"overlapping","namespace":"prt-cnpg"},"spec":{"podSelector":{},"policyTypes":["Ingress"],
 		"ingress":[{"ports":[{"protocol":"TCP","port":5432}]}]}}`)}
-	if err := network.enable(t.Context(), intent.Lease, handoff); !errors.Is(err, dborderowner.ErrDenied) || fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
-		t.Fatalf("another SQL ingress policy did not prevent the grant and close its existing rule: %v", err)
+	network.sweep(t.Context(), read, check, nil)
+	if err := network.observations[intent.Lease.Key.DecisionID].err; !errors.Is(err, dborderowner.ErrDenied) || fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
+		t.Fatalf("another SQL ingress policy did not close the existing rule: %v", err)
+	}
+}
+
+func TestNativeJobMigrationNetworkRecoversAfterPrepareAndControllerExit(t *testing.T) {
+	intent, handoff := migrationNetworkFixture(t, 0)
+	api, fake := migrationNetworkKubeFixture(t, intent)
+	fake.additional = []json.RawMessage{migrationCNPGInstances}
+	read := migrationNetworkJournalFixture(t, intent)
+	// The fixture accepts writes only from the real controller loop, including
+	// cleanup. The waiting Prepare requests use unmarked contexts below.
+	type controllerKey struct{}
+	controller := context.WithValue(t.Context(), controllerKey{}, true)
+	wrote := make(chan struct{}, 1)
+	fake.write = func(request *http.Request) {
+		if request.Context().Value(controllerKey{}) != true {
+			t.Error("Prepare issued a Kubernetes mutation")
+		}
+		if request.Method == http.MethodPost && request.URL.Query().Get("dryRun") == "" {
+			select {
+			case wrote <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	first := newNativeJobMigrationNetwork(api)
+	reading := make(chan struct{})
+	stop := first.start(controller, read, func(ctx context.Context, _ cnpgMigrationNetworkIntent) error {
+		close(reading)
+		<-ctx.Done()
+		return ctx.Err()
+	}, nil)
+	t.Cleanup(stop)
+	<-reading
+	wait, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer cancel()
+	if err := first.wait(wait, intent.Lease, handoff.Witness); !errors.Is(err, workloadfederation.ErrApprovalUnavailable) {
+		t.Fatalf("a pending controller was reported ready: %v", err)
+	}
+	stop()
+	if len(fake.mutations) != 0 {
+		t.Fatal("a Kubernetes mutation occurred before the controller recovered")
+	}
+
+	restarted := newNativeJobMigrationNetwork(api)
+	stop = restarted.start(controller, read, func(_ context.Context, got cnpgMigrationNetworkIntent) error {
+		if got != intent {
+			t.Error("restarted controller used a different Prepare receipt")
+			return dborderowner.ErrDenied
+		}
+		return nil
+	}, nil)
+	t.Cleanup(stop)
+	deadline, finish := context.WithTimeout(t.Context(), 5*time.Second)
+	defer finish()
+	select {
+	case <-wrote:
+	case <-deadline.Done():
+		t.Fatal("no ingress reconciliation occurred independently of Prepare")
+	}
+	fake.mu.Lock()
+	opened := fake.object != nil && len(fake.object.Spec.Ingress) == 1
+	fake.mu.Unlock()
+	if !opened {
+		t.Fatal("the restarted controller did not install the persisted ingress")
+	}
+
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- restarted.wait(deadline, intent.Lease, handoff.Witness) }()
+	}
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Fatalf("an exact concurrent waiter did not receive readback: %v", err)
+		}
+	}
+	wrong := handoff.Witness
+	wrong.Pod.PodUID = "10000000-0000-4000-8000-000000000010"
+	if err := restarted.wait(deadline, intent.Lease, wrong); !errors.Is(err, workloadfederation.ErrApprovalDenied) {
+		t.Fatalf("a different Pod used an observed grant: %v", err)
+	}
+	fake.mu.Lock()
+	fake.guardReady = func(ctx context.Context) bool { return ctx.Value(controllerKey{}) == true }
+	fake.mu.Unlock()
+	if err := restarted.wait(deadline, intent.Lease, handoff.Witness); !errors.Is(err, workloadfederation.ErrApprovalUnavailable) {
+		t.Fatalf("Prepare accepted a drifted admission policy after the controller's observation: %v", err)
+	}
+	stop()
+	if !reflect.DeepEqual(fake.mutations, []string{"POST", "PUT"}) || len(fake.object.Spec.Ingress) != 0 {
+		t.Fatalf("controller did not open once and close on exit: %v", fake.mutations)
 	}
 }
 

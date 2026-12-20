@@ -164,12 +164,14 @@ func (cfg workloadDeliveryOwnerConfiguration) openJobMigration(ctx context.Conte
 	if err != nil {
 		return nil, nil, err
 	}
-	migration, release, err := OpenNativeCNPGJobMigrationDelivery(ctx, *cfg.NativeJobMigration, network.enable)
+	migration, release, err := OpenNativeCNPGJobMigrationDelivery(ctx, *cfg.NativeJobMigration, network.wait)
 	if err != nil {
 		network.kube.client.CloseIdleConnections()
 		return nil, nil, err
 	}
-	stop := network.start(ctx, observation, migration.ConfirmNetwork, migration.RevokeNetworkLease)
+	stop := network.start(ctx, migration.config.Journal.ListNetworkIntents, func(ctx context.Context, intent cnpgMigrationNetworkIntent) error {
+		return confirmJobMigrationNetwork(ctx, observation, migration.ConfirmNetwork, intent)
+	}, migration.RevokeNetworkLease)
 	return migration, func() {
 		stop()
 		release()

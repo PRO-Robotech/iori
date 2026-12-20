@@ -19,9 +19,8 @@ import (
 // another policy that could admit this Job to a database instance on 5432.
 func (k *cnpgNetworkKubernetes) confirmMigrationIngress(ctx context.Context,
 	wanted cnpgMigrationNetworkIntent,
-) (cnpgMigrationNetworkIntent, error) {
-	current := wanted
-	var isolated, conflict bool
+) (bool, error) {
+	var open, isolated, conflict bool
 	err := k.visitPolicies(ctx, "", func(raw json.RawMessage) error {
 		var item cnpgIngressInspection
 		if json.Unmarshal(raw, &item) != nil || !listedNetworkPolicyType(item.APIVersion, item.Kind) ||
@@ -30,10 +29,10 @@ func (k *cnpgNetworkKubernetes) confirmMigrationIngress(ctx context.Context,
 		}
 		if item.Metadata.Name == wanted.name() {
 			stored, ok := decodeCNPGMigrationNetworkPolicy(raw, k.namespaceUID)
-			if !ok || stored.Lease != wanted.Lease || stored.Witness != wanted.Witness {
+			if !ok || stored != wanted {
 				return dborderowner.ErrDenied
 			}
-			current = stored
+			open = len(item.Spec.Ingress) > 0
 			return nil
 		}
 		if item.isolatesCNPGInstances() {
@@ -45,12 +44,12 @@ func (k *cnpgNetworkKubernetes) confirmMigrationIngress(ctx context.Context,
 		return nil
 	})
 	if err != nil {
-		return current, err
+		return false, err
 	}
 	if !isolated || conflict {
-		return current, dborderowner.ErrDenied
+		return false, dborderowner.ErrDenied
 	}
-	return current, nil
+	return open, nil
 }
 
 type cnpgIngressInspection struct {

@@ -5,6 +5,7 @@ package dbordereffect
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -79,6 +80,10 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	if err != nil {
 		t.Fatal(err)
 	}
+	networkSQL, err := os.ReadFile("../../deploy/postgresql/20261220191000_job_migration_network.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = admin.Exec(ctx, `
         REVOKE ALL ON DATABASE iori FROM public;
         CREATE ROLE iori_job_migration_owner NOLOGIN;
@@ -90,7 +95,7 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
         GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_migration_runtime,iori_job_migration_read;
         GRANT CREATE ON DATABASE iori TO iori_job_migration_owner;
         SET ROLE iori_job_migration_owner;
-    `+string(sql)+`
+    `+string(sql)+string(networkSQL)+`
         RESET ROLE;
         REVOKE CREATE ON DATABASE iori FROM iori_job_migration_owner;
     `, pgx.QueryExecModeSimpleProtocol)
@@ -242,6 +247,66 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 		check(err, denied)
 	}
 
+	t.Run("network intent and SQL issue are an exact atomic handoff", func(t *testing.T) {
+		q := request(310)
+		build := func(attempt, podUID string) json.RawMessage {
+			raw, err := json.Marshal(map[string]any{
+				"Lease": q, "AttemptID": attempt, "Witness": map[string]any{
+					"Run": map[string]string{"JobUID": q.Key.JobUID}, "Pod": map[string]string{"pod_uid": podUID},
+					"Selection": map[string]string{"decisionId": q.Key.DecisionID, "approvalDigest": q.Key.ApprovalDigest},
+				}, "Prepare": map[string]any{"Digest": q.Key.LeaseDigest, "RecordedAt": time.Now().UTC()},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		reserved, err := w.Reserve(ctx, q)
+		check(err, nil)
+		_, err = w.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(uid(311), uid(312)))
+		check(err, denied)
+		if got, err := r.ReadLease(ctx, q); err != nil || got != reserved {
+			t.Fatal("a substituted Pod committed the issued phase", err)
+		}
+		if rows, err := w.ListNetworkIntents(ctx, "", 1); err != nil || len(rows) != 0 {
+			t.Fatal("an unissued lease exposed a network intent", err)
+		}
+		first := uid(313)
+		wal.reject.Store(true)
+		_, err = w.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(first, q.Key.PodUID))
+		check(err, unavailable)
+		_, err = w.ListNetworkIntents(ctx, "", 1)
+		check(err, unavailable)
+		wal.reject.Store(false)
+		reopened, err := OpenCNPGMigrationLeasePostgres(ctx, writeCfg, wal)
+		check(err, nil)
+		defer reopened.Close()
+		issued, err := reopened.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(uid(314), q.Key.PodUID))
+		check(err, nil)
+		if issued.Phase != CNPGMigrationIssued || issued.Version != 2 || issued.LoginOID != 73 {
+			t.Fatal("exact retry failed to recover issuance")
+		}
+		rows, err := reopened.ListNetworkIntents(ctx, "", 1)
+		if err != nil || len(rows) != 1 || rows[0].DecisionID != q.Key.DecisionID {
+			t.Fatal("new controller could not read the exact committed intent", err)
+		}
+		var saved struct{ AttemptID string }
+		if err := json.Unmarshal(rows[0].Intent, &saved); err != nil || saved.AttemptID != first {
+			t.Fatal("retry changed the first durable Prepare receipt", err)
+		}
+		if rows, err := reopened.ListNetworkIntents(ctx, q.Key.DecisionID, 1); err != nil || len(rows) != 0 {
+			t.Fatal("an exclusive cursor repeated the issued lease", err)
+		}
+		closed, err := reopened.BeginRevoke(ctx, q)
+		check(err, nil)
+		_, err = reopened.ConfirmIssuedWithNetworkIntent(ctx, issued, 73, build(first, q.Key.PodUID))
+		check(err, denied)
+		if rows, err := reopened.ListNetworkIntents(ctx, "", 1); err != nil || len(rows) != 0 {
+			t.Fatal("a closed lease remained available for network reconciliation", err)
+		}
+		check(reopened.FinishRevoke(ctx, closed), nil)
+	})
+
 	t.Run("row lock cannot extend expiry", func(t *testing.T) {
 		q := request(305)
 		q.ExpiresAt = time.Now().UTC().Add(time.Second).Truncate(time.Microsecond)
@@ -293,7 +358,10 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	if rows, err := w.FindRevocable(ctx, 32); err != nil || len(rows) != 32 {
 		t.Fatal("batch bound", err)
 	}
-	for _, query := range []string{`SELECT * FROM iori_job_migration.leases`, `SELECT * FROM iori_job_migration.revocable(1)`, `SELECT * FROM iori_job_migration.transition('close','{}',0,0,0)`} {
+	for _, query := range []string{`SELECT * FROM iori_job_migration.leases`, `SELECT * FROM iori_job_migration.revocable(1)`,
+		`SELECT * FROM iori_job_migration.transition('close','{}',0,0,0)`,
+		`SELECT * FROM iori_job_migration.network_intents('00000000-0000-0000-0000-000000000000',1)`,
+		`SELECT iori_job_migration.remember_network('{}','{}',1,1)`} {
 		if _, err := r.journal.pool.Exec(ctx, query); err == nil {
 			t.Fatal("reader acquired excess privileges")
 		}

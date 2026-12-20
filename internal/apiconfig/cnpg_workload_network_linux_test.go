@@ -16,6 +16,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,6 +99,7 @@ func TestCNPGDatabaseNetworkReopensTransientClosureAndRevokes(t *testing.T) {
 }
 
 type cnpgNetworkKubeFixture struct {
+	mu         sync.Mutex
 	t          *testing.T
 	name       string
 	policy     json.RawMessage
@@ -105,6 +107,8 @@ type cnpgNetworkKubeFixture struct {
 	additional []json.RawMessage
 	mutations  []string
 	expired    bool
+	write      func(*http.Request)
+	guardReady func(context.Context) bool
 }
 
 func newNetworkKubeFixture(t *testing.T, intent cnpgIngressIntent) (*cnpgNetworkKubernetes, *cnpgNetworkKubeFixture) {
@@ -132,12 +136,17 @@ func newNetworkKubeFixture(t *testing.T, intent cnpgIngressIntent) (*cnpgNetwork
 }
 
 func (f *cnpgNetworkKubeFixture) RoundTrip(request *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	path, method := request.URL.Path, request.Method
+	if f.write != nil && method != http.MethodGet {
+		f.write(request)
+	}
 	code, body := http.StatusOK, []byte(`{"apiVersion":"v1","kind":"Status"}`)
 	switch {
 	case strings.Contains(path, "/validatingadmissionpolicies/"):
 		observed := 1
-		if f.expired {
+		if f.expired || (f.guardReady != nil && !f.guardReady(request.Context())) {
 			observed = 0
 		}
 		body = fmt.Appendf(nil, `{"apiVersion":%q,"kind":"ValidatingAdmissionPolicy","metadata":{"name":%q,"uid":"48000000-0000-4000-8000-000000000008","resourceVersion":"123","generation":1},"spec":%s,"status":{"observedGeneration":%d,"typeChecking":{}}}`,

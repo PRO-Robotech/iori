@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
@@ -21,13 +23,39 @@ type AssignmentCNPGJobMigrationDeliveryConfig struct {
 	ApprovalKey    ed25519.PublicKey
 	ReadDatabase   dborderbridge.ReadNativeMigrationDatabaseOrder
 	ReadMachineTLS dbordereffect.ReadCNPGMigrationMachineTLS
-	Journal        dbordereffect.CNPGMigrationLeaseJournal
+	Journal        cnpgMigrationNetworkJournal
 	ReadLease      dbordereffect.ReadCNPGMigrationLease
+	ReadPrepare    func(context.Context, jobissuance.ReceiptLookup) (jobissuance.Receipt, error)
 	Stage          *dbordereffect.CNPGMigrationOpenBaoStage
-	OpenNetwork    OpenCNPGMigrationNetwork
+	WaitNetwork    WaitCNPGMigrationNetwork
 }
 
-type OpenCNPGMigrationNetwork func(context.Context, dbordereffect.CNPGMigrationLeaseRequest, workloadfederation.JobMigrationHandoff) error
+type WaitCNPGMigrationNetwork func(context.Context, dbordereffect.CNPGMigrationLeaseRequest, workloadfederation.JobMigrationWitness) error
+
+type cnpgMigrationNetworkJournal interface {
+	dbordereffect.CNPGMigrationLeaseJournal
+	ConfirmIssuedWithNetworkIntent(context.Context, dbordereffect.CNPGMigrationLeaseRecord, uint32, json.RawMessage) (dbordereffect.CNPGMigrationLeaseRecord, error)
+	ListNetworkIntents(context.Context, string, int) ([]dbordereffect.CNPGMigrationNetworkRow, error)
+}
+
+type cnpgMigrationIssuanceJournal struct {
+	cnpgMigrationNetworkJournal
+	handoff workloadfederation.JobMigrationHandoff
+}
+
+func (j cnpgMigrationIssuanceJournal) ConfirmIssued(ctx context.Context, record dbordereffect.CNPGMigrationLeaseRecord,
+	oid uint32,
+) (dbordereffect.CNPGMigrationLeaseRecord, error) {
+	intent := cnpgMigrationNetworkIntent{Lease: record.Request, Witness: j.handoff.Witness, AttemptID: j.handoff.AttemptID, Prepare: j.handoff.Prepare}
+	if !intent.valid() {
+		return dbordereffect.CNPGMigrationLeaseRecord{}, dborderowner.ErrDenied
+	}
+	raw, err := json.Marshal(intent)
+	if err != nil {
+		return dbordereffect.CNPGMigrationLeaseRecord{}, dborderowner.ErrUnavailable
+	}
+	return j.ConfirmIssuedWithNetworkIntent(ctx, record, oid, raw)
+}
 
 // AssignmentCNPGJobMigrationDelivery binds existing scoped authorities to the
 // native Job Prepare handler. It has no general secret-read route.
@@ -38,7 +66,7 @@ type AssignmentCNPGJobMigrationDelivery struct {
 func NewAssignmentCNPGJobMigrationDelivery(cfg AssignmentCNPGJobMigrationDeliveryConfig) (*AssignmentCNPGJobMigrationDelivery, error) {
 	if len(cfg.ApprovalKey) != ed25519.PublicKeySize || ([ed25519.PublicKeySize]byte)(cfg.ApprovalKey) == ([ed25519.PublicKeySize]byte{}) ||
 		cfg.ReadDatabase == nil || cfg.ReadMachineTLS == nil || cfg.Journal == nil || cfg.ReadLease == nil ||
-		cfg.Stage == nil || cfg.OpenNetwork == nil {
+		cfg.ReadPrepare == nil || cfg.Stage == nil || cfg.WaitNetwork == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	cfg.ApprovalKey = bytes.Clone(cfg.ApprovalKey)
@@ -62,11 +90,12 @@ func (d *AssignmentCNPGJobMigrationDelivery) deliver(ctx context.Context, observ
 	var empty workloadfederation.JobMigrationMaterial
 	ctx, cancel := context.WithDeadline(ctx, handoff.ValidUntil)
 	defer cancel()
-	broker, receipt, pod, err := d.migrationBroker(ctx, observer, handoff)
+	broker, receipt, pod, err := d.migrationBroker(ctx, observer, handoff, false)
 	if err != nil {
 		return empty, err
 	}
-	coordinator, err := dbordereffect.NewCNPGMigrationCoordinator(broker, d.config.Journal, d.config.Stage)
+	journal := cnpgMigrationIssuanceJournal{cnpgMigrationNetworkJournal: d.config.Journal, handoff: handoff}
+	coordinator, err := dbordereffect.NewCNPGMigrationCoordinator(broker, journal, d.config.Stage)
 	if err != nil {
 		return empty, workloadfederation.ErrApprovalUnavailable
 	}
@@ -78,11 +107,8 @@ func (d *AssignmentCNPGJobMigrationDelivery) deliver(ctx context.Context, observ
 	if err := d.revokeDeniedMigration(ctx, lease, d.confirmNetworkLease(ctx, broker, receipt, pod, lease)); err != nil {
 		return empty, err
 	}
-	if err := d.config.OpenNetwork(ctx, lease, handoff); err != nil {
-		if errors.Is(err, workloadfederation.ErrApprovalDenied) {
-			return empty, d.revokeDeniedMigration(ctx, lease, err)
-		}
-		return empty, workloadfederation.ErrApprovalUnavailable
+	if err := d.config.WaitNetwork(ctx, lease, handoff.Witness); err != nil {
+		return empty, err
 	}
 	if err := d.revokeDeniedMigration(ctx, lease, d.confirmNetworkLease(ctx, broker, receipt, pod, lease)); err != nil {
 		return empty, err
@@ -103,7 +129,7 @@ func (d *AssignmentCNPGJobMigrationDelivery) ConfirmNetwork(ctx context.Context,
 	}
 	ctx, cancel := context.WithDeadline(ctx, handoff.ValidUntil)
 	defer cancel()
-	broker, receipt, pod, err := d.migrationBroker(ctx, observer, handoff)
+	broker, receipt, pod, err := d.migrationBroker(ctx, observer, handoff, true)
 	if err != nil {
 		return err
 	}
@@ -146,13 +172,19 @@ func (d *AssignmentCNPGJobMigrationDelivery) RevokeNetworkLease(ctx context.Cont
 }
 
 func (d *AssignmentCNPGJobMigrationDelivery) migrationBroker(ctx context.Context, observer *workloadfederation.JobApprovalObserver,
-	handoff workloadfederation.JobMigrationHandoff,
+	handoff workloadfederation.JobMigrationHandoff, readPrepare bool,
 ) (*dbordereffect.CNPGMigrationBroker, dbordereffect.CNPGMigrationApprovalReceipt, dbordereffect.CNPGMigrationPod, error) {
 	var none dbordereffect.CNPGMigrationApprovalReceipt
 	var noPod dbordereffect.CNPGMigrationPod
 	witness := handoff.Witness
 	selection := witness.Selection
-	raw, err := observer.ReadSignedMigrationApproval(ctx, handoff, selection.DecisionID)
+	var raw []byte
+	var err error
+	if readPrepare {
+		raw, err = observer.ReadConfirmedMigrationApproval(ctx, handoff, selection.DecisionID, d.config.ReadPrepare)
+	} else {
+		raw, err = observer.ReadSignedMigrationApproval(ctx, handoff, selection.DecisionID)
+	}
 	if err != nil {
 		return nil, none, noPod, err
 	}

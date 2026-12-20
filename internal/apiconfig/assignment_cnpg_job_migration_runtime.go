@@ -56,13 +56,13 @@ func (p NativeCNPGMigrationEndpoint) load(timeout time.Duration) (ownerhttp.Conf
 // the existing delivery process and keeps retiring leases after a Pod exits.
 // The resolved native Job observer supplies the live Job evidence.
 func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMigrationConfig,
-	openNetwork OpenCNPGMigrationNetwork,
+	waitNetwork WaitCNPGMigrationNetwork,
 ) (*AssignmentCNPGJobMigrationDelivery, func(), error) {
 	files := []string{cfg.CNPGFile, cfg.ApprovalKeyFile, cfg.Lease.Database.DSNFile, cfg.LeaseWALPeerSPKIFile, cfg.OpenBaoCAFile}
 	if cfg.OpenBaoServerSPKIFile != "" {
 		files = append(files, cfg.OpenBaoServerSPKIFile)
 	}
-	if ctx == nil || ctx.Err() != nil || openNetwork == nil || !distinctAssignmentDatabaseFiles(nil, files...) ||
+	if ctx == nil || ctx.Err() != nil || waitNetwork == nil || !distinctAssignmentDatabaseFiles(nil, files...) ||
 		cfg.Stage.Owner.Origin != "https://"+cnpgMigrationStageHost+cnpgMigrationStageAddress ||
 		cfg.Stage.Owner.PeerURI != cnpgMigrationStageServerURI ||
 		cfg.Capture.Owner.Origin != "https://iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local:18447" ||
@@ -138,13 +138,24 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		stage.Close()
 		return nil, nil, err
 	}
+	prepare, err := OpenNativeJobIssuanceReader(startup, NativeJobIssuanceConfig{
+		Database: Database{DSNFile: "/var/run/iori/job-issuance-reader/issuance-reader.dsn",
+			CAFile: "/var/run/iori/job-issuance-reader/postgres-ca.crt"},
+		WAL: cfg.Lease.WAL, Timeout: cfg.Lease.Timeout,
+	})
+	if err != nil {
+		journal.Close()
+		stage.Close()
+		return nil, nil, err
+	}
 	release := func() {
+		prepare.Close()
 		journal.Close()
 		stage.Close()
 	}
 	delivery, err := NewAssignmentCNPGJobMigrationDelivery(AssignmentCNPGJobMigrationDeliveryConfig{
 		ApprovalKey: approvalKey, ReadDatabase: readDatabase, ReadMachineTLS: readTLS, Journal: journal,
-		ReadLease: readLease, Stage: stage, OpenNetwork: openNetwork,
+		ReadLease: readLease, ReadPrepare: prepare.ConfirmReceipt, Stage: stage, WaitNetwork: waitNetwork,
 	})
 	if err != nil {
 		release()

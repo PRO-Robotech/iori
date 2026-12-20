@@ -100,7 +100,7 @@ func checkMigrationJournal(ctx context.Context, conn interface {
         AND NOT has_table_privilege(login.oid,tab.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
         AND NOT has_any_column_privilege(login.oid,tab.oid,'SELECT,INSERT,UPDATE,REFERENCES')
         AND has_function_privilege(login.oid,'pg_catalog.pg_control_system()','EXECUTE')
-        AND (SELECT count(*)=3 AND bool_and(
+		AND (SELECT count(*)=5 AND bool_and(
             p.proowner=owner.oid AND p.prosecdef AND p.proisstrict AND p.prokind='f'
             AND has_function_privilege(login.oid,p.oid,'EXECUTE')=(acl.allowed=expected.oid)
             AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
@@ -118,6 +118,14 @@ func checkMigrationJournal(ctx context.Context, conn interface {
                     p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
                     AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql')
                     AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='68250b3b9c2c301c1177f2c5fd0d2a744bfe9abadaa25d0169eadd1baafd5544'
+                WHEN 'iori_job_migration.remember_network(jsonb,jsonb,bigint,bigint)'::regprocedure THEN
+                    p.proconfig=ARRAY['search_path=pg_catalog, pg_temp','TimeZone=UTC']
+                    AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+                    AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='bbe079a5dbaf415a074376406e5b7f39f9181445b00af040e0cc57b973c06233'
+                WHEN 'iori_job_migration.network_intents(uuid,integer)'::regprocedure THEN
+                    p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+                    AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql')
+                    AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='7ffd0c1e8287f1e7d07ac2139575390df9efc3d84d161adb4f7c1f922fb9d042'
                 ELSE false END) IS TRUE)
             FROM pg_proc p CROSS JOIN LATERAL (SELECT CASE WHEN p.oid='iori_job_migration.read_lease(jsonb)'::regprocedure
                             THEN reader.oid ELSE writer.oid END AS allowed) acl WHERE p.pronamespace=schema.oid)
@@ -175,11 +183,29 @@ func (s *CNPGMigrationLeasePostgres) Reserve(ctx context.Context, q CNPGMigratio
 	return s.transition(ctx, "reserve", CNPGMigrationLeaseRecord{Request: q}, 0)
 }
 func (s *CNPGMigrationLeasePostgres) ConfirmIssued(ctx context.Context, r CNPGMigrationLeaseRecord, oid uint32) (CNPGMigrationLeaseRecord, error) {
+	return s.confirmIssued(ctx, r, oid, nil)
+}
+
+// ConfirmIssuedWithNetworkIntent commits the issued lease and the controller's
+// public witness in one WAL-confirmed transaction. The witness contains no
+// credential and the first receipt for an exact Job and Pod is retained.
+func (s *CNPGMigrationLeasePostgres) ConfirmIssuedWithNetworkIntent(ctx context.Context, r CNPGMigrationLeaseRecord,
+	oid uint32, intent json.RawMessage,
+) (CNPGMigrationLeaseRecord, error) {
+	if len(intent) >= 16384 || !json.Valid(intent) {
+		return CNPGMigrationLeaseRecord{}, dborderowner.ErrDenied
+	}
+	return s.confirmIssued(ctx, r, oid, intent)
+}
+
+func (s *CNPGMigrationLeasePostgres) confirmIssued(ctx context.Context, r CNPGMigrationLeaseRecord,
+	oid uint32, intent json.RawMessage,
+) (CNPGMigrationLeaseRecord, error) {
 	if !r.Valid() || oid == 0 || (r.Phase != CNPGMigrationReserved && r.Phase != CNPGMigrationIssued) ||
 		(r.Phase == CNPGMigrationIssued && r.LoginOID != oid) {
 		return CNPGMigrationLeaseRecord{}, dborderowner.ErrDenied
 	}
-	return s.transition(ctx, "issue", r, oid)
+	return s.transitionWithNetworkIntent(ctx, "issue", r, oid, intent)
 }
 func (s *CNPGMigrationLeasePostgres) BeginRevoke(ctx context.Context, q CNPGMigrationLeaseRequest) (CNPGMigrationLeaseRecord, error) {
 	return s.transition(ctx, "close", CNPGMigrationLeaseRecord{Request: q}, 0)
@@ -193,6 +219,12 @@ func (s *CNPGMigrationLeasePostgres) FinishRevoke(ctx context.Context, r CNPGMig
 }
 
 func (s *CNPGMigrationLeasePostgres) transition(ctx context.Context, op string, r CNPGMigrationLeaseRecord, oid uint32) (CNPGMigrationLeaseRecord, error) {
+	return s.transitionWithNetworkIntent(ctx, op, r, oid, nil)
+}
+
+func (s *CNPGMigrationLeasePostgres) transitionWithNetworkIntent(ctx context.Context, op string,
+	r CNPGMigrationLeaseRecord, oid uint32, intent json.RawMessage,
+) (CNPGMigrationLeaseRecord, error) {
 	var empty CNPGMigrationLeaseRecord
 	if s == nil || s.pool == nil || ctx == nil || ctx.Err() != nil {
 		return empty, dborderowner.ErrUnavailable
@@ -215,7 +247,21 @@ func (s *CNPGMigrationLeasePostgres) transition(ctx context.Context, op string, 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, dborderowner.ErrDenied
 		}
-		return true, err
+		if err != nil || intent == nil {
+			return err == nil, err
+		}
+		if phase != string(CNPGMigrationIssued) || loginOID != int64(oid) {
+			return false, dborderowner.ErrDenied
+		}
+		var saved bool
+		if err := tx.QueryRow(ctx, `SELECT iori_job_migration.remember_network($1,$2,$3,$4)`,
+			encoded, intent, version, loginOID).Scan(&saved); err != nil {
+			return false, err
+		}
+		if !saved {
+			return false, dborderowner.ErrDenied
+		}
+		return true, nil
 	})
 	if errors.Is(err, dborderowner.ErrDenied) {
 		return empty, dborderowner.ErrDenied
