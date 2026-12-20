@@ -12,6 +12,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -31,6 +32,7 @@ type activeDatabaseWriterSessions struct {
 type readInitialDatabaseOrder func(context.Context, dborderowner.Key) (dborderbridge.NativeInitialBindingObservation, error)
 
 type activeDatabaseWriterSession struct {
+	readStatus      dborderstatus.Reader
 	readInitial     readInitialDatabaseOrder
 	profile         dborderbridge.NativeDatabaseProviderProfileSession
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error)
@@ -47,6 +49,7 @@ type activeDatabaseWriterRegistration struct {
 	probe         dborderbridge.NativeDatabaseProviderProbeConfig
 	vaultAudience string
 	publication   bool
+	status        bool
 	enrollment    dborderowner.ScopeEnrollment
 }
 
@@ -72,7 +75,17 @@ func (r *activeDatabaseWriterRegistration) register(ctx context.Context, owner *
 				return nil, err
 			}
 		}
-		return r.sessions.registerOwner(ctx, authority.ProviderProfile(), authority.Read, authority.ReadInitialBinding, activate)
+		var status dborderstatus.Reader
+		if r.status {
+			status, err = owner.DatabaseOrderStatusReader(config, r.probe, r.vaultAudience)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return r.sessions.registerOwner(ctx, authority.ProviderProfile(), authority.Read, authority.ReadInitialBinding, activate, status)
+	}
+	if r.status {
+		return nil, dborderowner.ErrDenied
 	}
 	session, err := owner.ProviderProfileSession(config, r.probe, r.vaultAudience)
 	if err != nil {
@@ -94,12 +107,12 @@ func (s *activeDatabaseWriterSessions) registerWithPublication(ctx context.Conte
 func (s *activeDatabaseWriterSessions) registerWriter(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error), activate activateScopedDatabasePublication,
 ) (func(), error) {
-	return s.registerOwner(ctx, profile, readPublication, nil, activate)
+	return s.registerOwner(ctx, profile, readPublication, nil, activate, nil)
 }
 
 func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
-	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication,
+	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication, status dborderstatus.Reader,
 ) (func(), error) {
 	if s == nil || ctx == nil || !validDatabaseMetadataScope(profile.Scope) || !jwsv1.ValidID(profile.TargetID) ||
 		!spec.ValidComponentID(profile.ComponentID) || !jwsv1.ValidID(profile.ClusterID) || profile.VaultAudience == "" ||
@@ -107,7 +120,7 @@ func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profil
 		profile.ReadTarget == nil || profile.ConfirmWriter == nil || profile.ReadProvider == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	if profile.Scope.InstallationID != s.installationID || ((activate != nil || readInitial != nil) && readPublication == nil) {
+	if profile.Scope.InstallationID != s.installationID || ((activate != nil || readInitial != nil || status != nil) && readPublication == nil) {
 		return nil, dborderowner.ErrDenied
 	}
 	until, bounded := ctx.Deadline()
@@ -131,7 +144,7 @@ func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profil
 		return nil, dborderowner.ErrConflict
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate, publicationID: publicationID,
+	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate, readStatus: status, publicationID: publicationID,
 		lifetime: lifetime, cancel: cancel, until: until}
 	s.current = entry
 	return sync.OnceFunc(func() {

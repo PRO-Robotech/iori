@@ -88,7 +88,7 @@ func TestInitialDatabaseBindingDirectoryRequiresReportAndActiveWriter(t *testing
 			got.ObservedAt = time.Now().UTC()
 			got.ValidUntil = got.ObservedAt.Add(dborderowner.DatabaseProviderProbeLifetime)
 			return got, read.Err()
-		}, nil)
+		}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
