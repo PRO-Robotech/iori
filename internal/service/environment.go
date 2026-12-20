@@ -120,6 +120,7 @@ type Service struct {
 	ingressLogs         IngressLogsReader
 	workloadLogs        WorkloadLogsReader
 	databaseOrderStatus *databaseOrderStatusReader
+	databaseMigration   DatabaseMigrationAuthority
 	vault               *vaultResources
 	requestQuota        RequestQuota
 }

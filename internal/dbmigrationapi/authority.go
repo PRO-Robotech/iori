@@ -204,7 +204,7 @@ func (a *Authority) admit(ctx context.Context, actor access.Actor, address store
 	}
 	user, human := strings.CutPrefix(actor.SubjectID, "user:")
 	if !human || !ids.IsValid(user, "usr") || actor.InstallationController || !time.Now().Before(actor.ExpiresAt) ||
-		actor.AccountID != address.AccountID || address.AccountID == a.cfg.Installation.ControllerHomeAccountID ||
+		(actor.AccountID != "" && actor.AccountID != address.AccountID) || address.AccountID == a.cfg.Installation.ControllerHomeAccountID ||
 		!ids.IsValid(address.AccountID, "acc") || !ids.IsValid(address.ProjectID, "prj") ||
 		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
 		return apierror.Forbidden()

@@ -41,6 +41,7 @@ var (
 	envPath                 = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController|prepareDeletion|completeDeletion))?$`)
 	envRecordsPath          = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
 	envAssignmentPath       = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
+	envMigrationPath        = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/databaseMigration(:approve)?$`)
 	envStatusPath           = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
 	appPath                 = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration|enrollWorkloadIdentity))?$`)
 	vaultItemPath           = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue|confirmRegistration))?$`)
@@ -133,8 +134,17 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-Id", requestID)
 	w.Header().Set("Cache-Control", "no-store")
-	deadline := started.Add(attemptBudget)
 	shape, rpc, match := e.route(r.Method, r.URL.Path)
+	budget := attemptBudget
+	if match {
+		switch rpc {
+		case ioriv1.EnvironmentService_PreviewDatabaseMigration_FullMethodName:
+			budget = 9 * time.Second
+		case ioriv1.EnvironmentService_ApproveDatabaseMigration_FullMethodName:
+			budget = 18 * time.Second
+		}
+	}
+	deadline := started.Add(budget)
 	if !match {
 		rpc = "unmatched"
 	}
@@ -171,6 +181,15 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeError(w, apierror.Authentication())
 		return
+	}
+	// The migration authority revalidates the exact installation through
+	// multiple bounded provider calls. Keep the normal deadline for other RPCs.
+	if budget > attemptBudget {
+		err := http.NewResponseController(bodyWriter).SetWriteDeadline(deadline.Add(2 * time.Second))
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+			writeError(w, apierror.Dependency())
+			return
+		}
 	}
 	ctx, cancel := context.WithDeadline(access.WithTraceID(r.Context(), requestID), deadline)
 	defer cancel()
@@ -287,6 +306,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
 		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) ||
+		rpc == ioriv1.EnvironmentService_ApproveDatabaseMigration_FullMethodName ||
 		rpc == ioriv1.EnvironmentService_PrepareDeletion_FullMethodName || rpc == ioriv1.EnvironmentService_CompleteDeletion_FullMethodName ||
 		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName || rpc == ioriv1.EnvironmentService_Delete_FullMethodName {
 		values := r.Header.Values("Idempotency-Key")
@@ -303,6 +323,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func usesHeavyQueryPool(rpc, query string) bool {
 	switch rpc {
 	case ioriv1.ApplicationService_List_FullMethodName, ioriv1.EnvironmentService_List_FullMethodName,
+		ioriv1.EnvironmentService_PreviewDatabaseMigration_FullMethodName, ioriv1.EnvironmentService_ApproveDatabaseMigration_FullMethodName,
 		ioriv1.EnvironmentService_ValidateSpec_FullMethodName, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName,
 		ioriv1.EnvironmentService_ListSpecRevisions_FullMethodName, ioriv1.EnvironmentService_ListAuditEvents_FullMethodName,
 		ioriv1.SecretService_List_FullMethodName, ioriv1.SecretService_Create_FullMethodName,
@@ -372,6 +393,12 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 			return (*ioriv1.EnrollWorkloadIdentityInput)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName, e.workloadEnrollmentEnabled && method == http.MethodPost
 		}
 		return nil, ioriv1.ApplicationService_Get_FullMethodName, e.catalogEnabled && method == http.MethodGet
+	}
+	if match := envMigrationPath.FindStringSubmatch(path); match != nil {
+		if match[1] == ":approve" {
+			return (*ioriv1.ApproveDatabaseMigrationInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_ApproveDatabaseMigration_FullMethodName, method == http.MethodPost
+		}
+		return nil, ioriv1.EnvironmentService_PreviewDatabaseMigration_FullMethodName, method == http.MethodGet
 	}
 	if match := envPath.FindStringSubmatch(path); match != nil {
 		switch match[1] {

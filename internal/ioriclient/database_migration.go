@@ -74,6 +74,17 @@ func (p DatabaseMigrationPreview) matches(id string) bool {
 		specDigest.MatchString(p.SpecDigest) && specDigest.MatchString(p.ImageDigest) && specDigest.MatchString(p.TargetDigest)
 }
 
+// Keep the longer default isolated to approval. An explicit timeout is
+// always honored and the shared client is never changed during a request.
+func (c *Client) migrationClient() *Client {
+	if c.migrationTimeout == 0 || c.migrationTimeout == c.timeout {
+		return c
+	}
+	copy := *c
+	copy.timeout = c.migrationTimeout
+	return &copy
+}
+
 // ApproveDatabaseMigration sends exactly one request for an explicitly chosen
 // target. Repeating a decision uses the same body and Idempotency-Key.
 func (c *Client) ApproveDatabaseMigration(ctx context.Context, id, targetDigest, decisionID string) (DatabaseMigrationApproval, ResponseMeta, error) {
@@ -88,7 +99,7 @@ func (c *Client) ApproveDatabaseMigration(ctx context.Context, id, targetDigest,
 	if err != nil {
 		return result, ResponseMeta{}, inputError("cannot encode the Iori database migration decision")
 	}
-	raw, meta, err := c.do(ctx, http.MethodPost, environmentsPath+id+"/databaseMigration:approve", nil, input, decisionID)
+	raw, meta, err := c.migrationClient().do(ctx, http.MethodPost, environmentsPath+id+"/databaseMigration:approve", nil, input, decisionID)
 	if err != nil {
 		return result, meta, err
 	}

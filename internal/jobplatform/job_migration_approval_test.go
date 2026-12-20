@@ -156,6 +156,37 @@ func TestInstalledJobMigrationApprovalRecoversOriginalDecisionAfterResponseLoss(
 	}
 }
 
+func TestInstalledJobMigrationApprovalExpiredDecisionOverMTLS(t *testing.T) {
+	fixture := newJobMigrationRPCFixture(t)
+	approval := fixture.approval
+	approval.ExpiresAt = time.Now().UTC().Truncate(time.Second).Add(-time.Second)
+	approval.IssuedAt = approval.ExpiresAt.Add(-time.Minute)
+	fixture.storage.saved = signJobMigrationRPCApproval(t, approval)
+	route := fixture.handler(t)
+	reader, err := NewJobMigrationApprovalReader(pinnedAuthorityHandlerConfig(t,
+		installedJobPlanProxyURI, installedJobPlanControllerURI, "", route))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	got, err := reader.ReadJobMigrationApproval(t.Context(), fixture.target)
+	if !errors.Is(err, workloadplans.ErrJobMigrationApprovalExpired) || !errors.Is(err, jobledger.ErrDenied) || len(got.Receipt) != 0 {
+		t.Fatalf("expired receipt was exposed or lost its typed denial: %v", err)
+	}
+	writer, err := NewJobMigrationApprovalWriter(pinnedAuthorityHandlerConfig(t,
+		installedJobPlanProxyURI, installedJobPlanAPIURI, "", route))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	original := bytes.Clone(fixture.storage.saved.Receipt)
+	got, err = writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, fixture.evidence)
+	if !errors.Is(err, workloadplans.ErrJobMigrationApprovalExpired) || !errors.Is(err, jobledger.ErrDenied) ||
+		len(got.Receipt) != 0 || !bytes.Equal(original, fixture.storage.saved.Receipt) {
+		t.Fatalf("retry of an expired decision lost its typed denial or changed the saved receipt: %v", err)
+	}
+}
+
 func TestInstalledJobMigrationApprovalRejectsWrongTargetAndExpiredRequest(t *testing.T) {
 	fixture := newJobMigrationRPCFixture(t)
 	route := fixture.handler(t)

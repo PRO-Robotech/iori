@@ -69,7 +69,8 @@ func (cfg InstalledJobPlanOwnerConfig) jobMigrationApprovalOperation(write bool)
 					return nil, err
 				case readErr != nil:
 					return nil, readErr
-				case !sameMigrationDecision(target, evidence, saved):
+				}
+				if err := checkMigrationDecision(target, evidence, saved); err != nil {
 					return nil, err
 				}
 				evidence = saved

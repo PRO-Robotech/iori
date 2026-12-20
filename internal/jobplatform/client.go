@@ -116,6 +116,11 @@ func (c *Client) read(ctx context.Context, operation string, input any, dataRequ
 			return receipt{}, jobledger.ErrConflict
 		}
 		return receipt{}, jobledger.ErrUnavailable
+	case "expired":
+		if operation == writeNativeJobMigrationApproval || operation == readNativeJobMigrationApproval {
+			return receipt{}, workloadplans.ErrJobMigrationApprovalExpired
+		}
+		return receipt{}, jobledger.ErrUnavailable
 	case "notFound":
 		if operation == readNativeJobMigrationApproval {
 			return receipt{}, workloadplans.ErrJobMigrationApprovalNotFound

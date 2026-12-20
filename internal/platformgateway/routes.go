@@ -139,6 +139,8 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodPost, environment+":prepareDeletion", "EnvironmentService_PrepareDeletion"),
 	pattern(http.MethodPost, environment+":completeDeletion", "EnvironmentService_CompleteDeletion"),
 	pattern(http.MethodPost, environment+":confirmRegistration", "EnvironmentService_ConfirmRegistration"),
+	pattern(http.MethodGet, environment+"/databaseMigration", "EnvironmentService_PreviewDatabaseMigration"),
+	pattern(http.MethodPost, environment+"/databaseMigration:approve", "EnvironmentService_ApproveDatabaseMigration"),
 	pattern(http.MethodPost, environment+":validateSpec", "EnvironmentService_ValidateSpec"),
 	pattern(http.MethodPost, environment+":replaceSpec", "EnvironmentService_ReplaceSpec"),
 	pattern(http.MethodGet, environment+"/specRevisions", "EnvironmentService_ListSpecRevisions"),

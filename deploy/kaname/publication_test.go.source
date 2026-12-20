@@ -51,21 +51,22 @@ type policyDocument struct {
 }
 
 type openAPIOperation struct {
-	HTTPOnly      bool   `yaml:"x-iori-http-only"`
-	RPC           string `yaml:"x-proto-rpc"`
-	Permission    string `yaml:"x-kaname-permission"`
-	Lane          string `yaml:"x-authz-lane"`
-	Target        string `yaml:"x-kaname-resource"`
-	Action        string `yaml:"x-kaname-action"`
-	Project       string `yaml:"x-kaname-project-relation"`
-	ProjectField  string `yaml:"x-kaname-project-field"`
-	Item          string `yaml:"x-kaname-item-action"`
-	ItemSummary   string `yaml:"x-kaname-item-summary-action"`
-	Summary       string `yaml:"x-kaname-summary-action"`
-	DraftCreator  string `yaml:"x-kaname-draft-owner-relation"`
-	DraftSupport  string `yaml:"x-kaname-draft-support-relation"`
-	IncludeValues string `yaml:"x-kaname-include-values-action"`
-	DatabaseOrder string `yaml:"x-kaname-new-database-request-action"`
+	HTTPOnly          bool   `yaml:"x-iori-http-only"`
+	RPC               string `yaml:"x-proto-rpc"`
+	Permission        string `yaml:"x-kaname-permission"`
+	Lane              string `yaml:"x-authz-lane"`
+	Target            string `yaml:"x-kaname-resource"`
+	Action            string `yaml:"x-kaname-action"`
+	Project           string `yaml:"x-kaname-project-relation"`
+	ProjectField      string `yaml:"x-kaname-project-field"`
+	Item              string `yaml:"x-kaname-item-action"`
+	ItemSummary       string `yaml:"x-kaname-item-summary-action"`
+	Summary           string `yaml:"x-kaname-summary-action"`
+	DraftCreator      string `yaml:"x-kaname-draft-owner-relation"`
+	DraftSupport      string `yaml:"x-kaname-draft-support-relation"`
+	IncludeValues     string `yaml:"x-kaname-include-values-action"`
+	DatabaseOrder     string `yaml:"x-kaname-new-database-request-action"`
+	DatabaseMigration string `yaml:"x-kaname-database-migration-action"`
 }
 
 type openAPIDocument struct {
@@ -553,6 +554,9 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		if contexts["item"].Action != "" && row.RPC != "kacho.cloud.iori.v1.EnvironmentService/List" && op.Item == "" {
 			t.Errorf("%s OpenAPI is missing the per-item action", row.RPC)
 		}
+		if want := contexts["database_migration_approval"].Action; op.DatabaseMigration != want {
+			t.Errorf("%s OpenAPI migration action = %q, policy = %q", row.RPC, op.DatabaseMigration, want)
+		}
 		if want := contexts["new_database_request"].Action; op.DatabaseOrder != want {
 			t.Errorf("%s OpenAPI database request action = %q, policy = %q", row.RPC, op.DatabaseOrder, want)
 		}
@@ -618,6 +622,8 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 			{"active_environment", "iori_environment", "writeSpec"},
 			{"suspension", "iori_environment", "readRevisionStatus"},
 		},
+		"EnvironmentService/PreviewDatabaseMigration": {{"database_migration_approval", "iori_database", "migrateDatabase"}},
+		"EnvironmentService/ApproveDatabaseMigration": {{"database_migration_approval", "iori_database", "migrateDatabase"}},
 		"EnvironmentService/ValidateSpec": {
 			{"application_image_repository", "iori_application", "useImageRepository"},
 			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},

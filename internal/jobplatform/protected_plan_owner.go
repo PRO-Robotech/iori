@@ -188,6 +188,9 @@ func (o *protectedPlanOwner) handler(path string, peers []string, limit int64, o
 		switch {
 		case ctx.Err() != nil:
 			reply.Outcome, reply.Data = "unavailable", nil
+		case (packet.Operation == writeNativeJobMigrationApproval || packet.Operation == readNativeJobMigrationApproval) &&
+			errors.Is(err, workloadplans.ErrJobMigrationApprovalExpired):
+			reply.Outcome, reply.Data = "expired", nil
 		case errors.Is(err, jobledger.ErrDenied), errors.Is(err, jobledger.ErrInvalid), errors.Is(err, jobledger.ErrStale):
 			reply.Outcome, reply.Data = "denied", nil
 		case errors.Is(err, jobledger.ErrConflict):

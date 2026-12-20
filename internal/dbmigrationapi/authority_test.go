@@ -81,6 +81,16 @@ func TestPreviewAndApproveReturnTheCurrentTargetAndOriginalReceipt(t *testing.T)
 	}
 }
 
+func TestMigrationInteractiveSessionWithoutActiveAccount(t *testing.T) {
+	f := newFixture(t)
+	f.actor.AccountID = ""
+	api := f.authority(t)
+	digest := previewDigest(t, api, f)
+	if _, err := api.Approve(t.Context(), f.actor, f.job, digest, uuid.NewString()); err != nil || f.puts != 1 {
+		t.Fatalf("interactive approval for the two checked resources: %v, writes %d", err, f.puts)
+	}
+}
+
 func TestMigrationDeniesNonHumanAndWithdrawnGrants(t *testing.T) {
 	t.Run("non-human actor cannot read or approve", func(t *testing.T) {
 		f := newFixture(t)

@@ -896,6 +896,8 @@ func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1
 	call := k.checks.Add(1)
 	wantSubject, wantObject, wantRelation := "user:usr1", "iori_environment:env1", "v_writespec"
 	switch k.initiatorQuestion.Load() {
+	case migrationQuestion:
+		wantSubject, wantObject, wantRelation = "user:"+migrationUser, "iori_database:"+migrationSource, "v_migratedatabase"
 	case imageImportQuestion:
 		wantSubject, wantObject, wantRelation = "user:"+imageImportUser, "iori_application:"+initiatorApplicationID, "v_publishimagerepository"
 	case catalogAccountViewerQuestion:

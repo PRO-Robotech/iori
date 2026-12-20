@@ -64,6 +64,8 @@ func CNPGMigrationTargetDigest(target CNPGMigrationTarget) (string, error) {
 
 // Approve signs one human confirmation. It separately checks writeSpec on
 // the Job's Environment and migrateDatabase on the exact registered database.
+// Interactive tokens can omit the active account. Both verified resources
+// must still belong to the same account and an explicit scope must match it.
 // The signed output carries only public plan coordinates.
 func (a *CNPGMigrationApprovalAuthority) Approve(ctx context.Context, actor access.Actor, selection CNPGMigrationApprovalSelection,
 ) (CNPGMigrationApproval, []byte, error) {
@@ -76,7 +78,9 @@ func (a *CNPGMigrationApprovalAuthority) Approve(ctx context.Context, actor acce
 	if !human || !ids.IsValid(user, "usr") || !versionOK || actor.InstallationController || !time.Now().Before(actor.ExpiresAt) ||
 		!jwsv1.ValidJTI(selection.DecisionID) || !workloaddelivery.ValidMaterialDigest(selection.TargetDigest) ||
 		!jwsv1.ValidEnvironmentID(selection.Job.Address.EnvironmentID) ||
-		selection.Job.Address.AccountID != actor.AccountID || selection.DatabaseOrder.Key.Scope.Address.AccountID != actor.AccountID {
+		!jwsv1.ValidID(selection.Job.Address.AccountID) ||
+		selection.DatabaseOrder.Key.Scope.Address.AccountID != selection.Job.Address.AccountID ||
+		(actor.AccountID != "" && selection.Job.Address.AccountID != actor.AccountID) {
 		return empty, nil, dborderowner.ErrDenied
 	}
 	checks := func(ctx context.Context, db CNPGMigrationDatabase) error {

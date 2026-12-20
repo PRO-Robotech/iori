@@ -76,6 +76,7 @@ type Client struct {
 	credentials           CredentialProvider
 	vaultCredentials      CredentialProvider
 	timeout               time.Duration
+	migrationTimeout      time.Duration
 	retryRateLimitedReads bool
 	reads                 *http.Transport
 	writes                *http.Transport
@@ -148,7 +149,9 @@ func New(config Config) (*Client, error) {
 	if config.RequestTimeout < 0 {
 		return nil, inputError("invalid Iori request timeout")
 	}
+	migrationTimeout := config.RequestTimeout
 	if config.RequestTimeout == 0 {
+		migrationTimeout = 23 * time.Second
 		config.RequestTimeout = defaultRequestTimeout
 	}
 	roots := config.Roots
@@ -167,7 +170,7 @@ func New(config Config) (*Client, error) {
 	writes := newTransport(roots, true)
 	return &Client{
 		origin: origin, credentials: config.Credentials, vaultCredentials: config.VaultCredentials,
-		timeout: config.RequestTimeout, reads: reads, writes: writes,
+		timeout: config.RequestTimeout, migrationTimeout: migrationTimeout, reads: reads, writes: writes,
 		retryRateLimitedReads: config.RetryRateLimitedReads,
 	}, nil
 }

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -26,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
@@ -331,6 +333,16 @@ func (k *Kaname) checkSessionRevocation(ctx context.Context, jti string) error {
 var ioriRelation = regexp.MustCompile(`^v_[a-z][a-z0-9_]*$`)
 
 func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string) (bool, error) {
+	// This question is valid only for the caller's own interactive session.
+	// Keep it out of the general stored-initiator and controller checks.
+	if source, database := strings.CutPrefix(object, "iori_database:"); database {
+		user, human := strings.CutPrefix(actor.SubjectID, "user:")
+		if !human || !ids.IsValid(user, "usr") || actor.InstallationController ||
+			!databaseidentity.ValidSourceID(source) || relation != "v_migratedatabase" {
+			return false, fmt.Errorf("%w: invalid database migration question", ErrUnavailable)
+		}
+		return k.askIAM(ctx, actor, actor.SubjectID, object, relation)
+	}
 	return k.checkSubject(ctx, actor, actor.SubjectID, object, relation)
 }
 

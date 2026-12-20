@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/dbmigrationapi"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -130,6 +131,16 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 		svc, err = svc.WithDatabaseOrderStatus(cfg.DatabaseOrderStatus)
 		if err != nil {
 			return nil, fmt.Errorf("configure database order status: %w", err)
+		}
+	}
+	if cfg.DatabaseMigration != nil {
+		authority, err := dbmigrationapi.New(cfg.DatabaseMigration, public, svc)
+		if err != nil {
+			return nil, fmt.Errorf("database migration authority: %w", err)
+		}
+		svc, err = svc.WithDatabaseMigration(authority)
+		if err != nil {
+			return nil, fmt.Errorf("database migration service: %w", err)
 		}
 	}
 	if cfg.WorkloadLogs != nil {

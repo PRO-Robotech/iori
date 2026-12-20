@@ -143,21 +143,27 @@ func (c *JobMigrationApprovalWriter) ConfirmJobMigrationApproval(ctx context.Con
 		return empty, jobledger.ErrUnavailable
 	}
 	saved := data.evidence()
-	if !sameMigrationDecision(target, evidence, saved) {
-		return empty, jobledger.ErrConflict
+	if err := checkMigrationDecision(target, evidence, saved); err != nil {
+		return empty, err
 	}
 	return saved, nil
 }
 
 // The signed timestamp and signature can differ when the first response was
 // lost. The entire target and the person approving it must still match.
-func sameMigrationDecision(target workloadplans.JobMigrationApprovalTarget, requested, saved workloadplans.JobMigrationApprovalEvidence) bool {
+func checkMigrationDecision(target workloadplans.JobMigrationApprovalTarget, requested, saved workloadplans.JobMigrationApprovalEvidence) error {
 	a, err := decodeJobMigrationApproval(target, requested)
 	if err != nil {
-		return false
+		return err
 	}
 	b, err := decodeJobMigrationApproval(target, saved)
-	return err == nil && a.SubjectID == b.SubjectID && a.DecisionID == b.DecisionID && a.Target == b.Target
+	if err != nil {
+		return err
+	}
+	if a.SubjectID != b.SubjectID || a.DecisionID != b.DecisionID || a.Target != b.Target {
+		return jobledger.ErrConflict
+	}
+	return nil
 }
 
 type jobMigrationApprovalInput struct {
