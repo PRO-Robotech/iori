@@ -80,6 +80,9 @@
   {{- $roles = append $roles (dict "name" "iori_vault_projection_proof" "inherit" true "inRoles" (list "iori_vault_projection_reader")) }}
   {{- $roles = append $roles (dict "name" "iori_vault_projection_reconcile" "inherit" true "inRoles" (list "iori_vault_projection_runtime")) }}
 {{- end }}
+{{- if hasKey $journals "job-issuance" }}
+  {{- $roles = append $roles (merge (dict "name" "iori_job_issuance_reader" "inherit" true "inRoles" (list "iori_job_issuance_native_reader")) $restrictedRole) }}
+{{- end }}
 {{- if hasKey $journals "job-migration" }}
   {{- $roles = append $roles (merge (dict "name" "iori_job_migration_reader" "inherit" true "inRoles" (list "iori_job_migration_read")) $restrictedRole) }}
 {{- end }}
@@ -246,7 +249,8 @@ spec:
         {{- end }}
         {{- if hasKey $journals "job-issuance" }}
         - CREATE ROLE iori_job_issuance_native_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
-        - GRANT CONNECT ON DATABASE iori TO iori_job_issuance_native_runtime
+        - CREATE ROLE iori_job_issuance_native_reader NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_job_issuance_native_runtime, iori_job_issuance_native_reader
         {{- end }}
         {{- if hasKey $journals "job-migration" }}
         - CREATE ROLE iori_job_migration_read NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
@@ -386,7 +390,7 @@ data:
     RESET ROLE;
     REVOKE CREATE ON DATABASE iori FROM {{ $role }}_owner;
     {{- if eq $name "job-issuance" }}
-    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_issuance_native_runtime;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_issuance_native_runtime, iori_job_issuance_native_reader;
     {{- else }}
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {{ $role }}_runtime;
     {{- end }}

@@ -144,6 +144,7 @@ def assert_order_role_tls(test, admin, psql, port, tls, env, switch_to_qualifica
                               ("iori_job_plan", "iori_proxy", "iori_controller"),
                               ("iori_job_migration", "iori_proxy", "openbao_platform_controller"),
                               ("iori_job_migration_reader", "openbao_platform_controller", "iori_proxy"),
+                              ("iori_job_issuance_reader", "iori_proxy", "iori_controller"),
                               ("iori_job_issuance", "iori_proxy", "iori_controller")):
         with test.subTest(job_role=role, certificate=peer):
             test.assertEqual(connect(role, auth_query, peer), f"{role}|t")

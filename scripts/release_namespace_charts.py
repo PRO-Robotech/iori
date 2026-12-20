@@ -36,7 +36,8 @@ IORI_JOB_SQL = {
         "20261220060000_kind_job_activation.sql",
     ),
     "plan": ("20261207020000_job_plans.sql",),
-    "issuance": ("20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql"),
+    "issuance": ("20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
+                 "20261220090000_kind_job_native_issuance_readback.sql"),
     "migration": ("20261220070000_job_migration_leases.sql",),
 }
 IORI_DATABASE_ORDER_SQL = (
