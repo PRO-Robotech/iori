@@ -82,6 +82,7 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		if err != nil {
 			return apiruntime.CNPGKindWriterFenceHandlers{}, err
 		}
+		projection.CNPGMigrationReadPeer = authority.migrationReadPeer
 		files := c.VaultProjectionAuthority.Listen
 		listener.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			pair, err := loadKeyPair(files.CertificateFile, files.KeyFile)

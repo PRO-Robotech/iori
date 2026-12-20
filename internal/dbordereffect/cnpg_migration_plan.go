@@ -159,6 +159,9 @@ func (t CNPGMigrationTarget) valid() bool {
 	return t.Database.valid()
 }
 
+// Valid reports whether the public migration coordinates identify one database.
+func (db CNPGMigrationDatabase) Valid() bool { return db.valid() }
+
 func (db CNPGMigrationDatabase) valid() bool {
 	scope := db.Order.Key.Scope
 	a := scope.Address

@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
@@ -52,6 +53,31 @@ func (s *activeDatabaseWriterSessions) observePublicationRead(ctx context.Contex
 ) kindidentity.DatabasePublicationReadResult {
 	q := claim.Request
 	result := kindidentity.DatabasePublicationReadResult{WriterSessionID: entry.publicationID}
+	if q.Migration != nil {
+		if entry.migration.order == nil {
+			return result
+		}
+		fact, err := entry.migration.order(ctx, q.Migration.Subject, q.MigrationOrder(), q.Migration.RegisteredVersion)
+		if ctx.Err() != nil {
+			return result
+		}
+		assignment := claim.Assignment
+		switch {
+		case errors.Is(err, dborderowner.ErrDenied), errors.Is(err, dborderowner.ErrNotFound):
+			assignment.ObservedAt = time.Now().UTC()
+			result.Migration = &kindidentity.DatabaseMigrationReadObservation{Denied: true, Assignment: assignment}
+		case err == nil:
+			if assignment.ValidUntil.Before(fact.FreshUntil) {
+				fact.FreshUntil = assignment.ValidUntil
+			}
+			assignment.ObservedAt, assignment.ValidUntil = fact.ObservedAt, fact.FreshUntil
+			result.Migration = &kindidentity.DatabaseMigrationReadObservation{Fact: &fact, Assignment: assignment}
+		}
+		if _, ok := result.Confirmation(q, time.Now()); !ok {
+			result.Migration = nil
+		}
+		return result
+	}
 	if q.Kind != "publication" && entry.readInitial != nil && s.enrollments != nil && s.enrollments.reports != nil {
 		fact, err := s.readInitialBinding(ctx, entry, q.Initial(), q.StartedAt)
 		if err == nil {

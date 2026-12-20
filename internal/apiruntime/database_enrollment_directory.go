@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -59,6 +60,7 @@ type databaseEnrollmentAuthority struct {
 	publicationReads databasePublicationReadStorage
 	bindingControl   databaseBindingControlStorage
 	bindingSlots     chan struct{}
+	migrationReads   dbordereffect.ReadCNPGMigrationLease
 }
 
 func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *http.Server, pool *pgxpool.Pool,
@@ -156,6 +158,11 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 		},
 	}
 	authority.mount(server)
+	if c.DatabaseMigration != nil && projection.CNPGMigrationReadPeer != nil {
+		if err := c.mountCNPGMigrationPublicationRead(ctx, server, pool, wal, authority); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

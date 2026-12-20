@@ -29,15 +29,16 @@ const (
 // DatabasePublicationReadRequest always calls for an observation taken after
 // StartedAt. A retry carries the same nonce, selectors and absolute deadline.
 type DatabasePublicationReadRequest struct {
-	Version       int               `json:"version"`
-	Nonce         string            `json:"nonce"`
-	Kind          string            `json:"kind"`
-	Key           dborderowner.Key  `json:"key"`
-	DecisionID    string            `json:"decisionId,omitempty"`
-	Generation    string            `json:"generation,omitempty"`
-	ReceiptSHA256 [sha256.Size]byte `json:"receiptSha256,omitzero"`
-	StartedAt     time.Time         `json:"startedAt"`
-	Deadline      time.Time         `json:"deadline"`
+	Version       int                            `json:"version"`
+	Nonce         string                         `json:"nonce"`
+	Kind          string                         `json:"kind"`
+	Key           dborderowner.Key               `json:"key"`
+	DecisionID    string                         `json:"decisionId,omitempty"`
+	Generation    string                         `json:"generation,omitempty"`
+	ReceiptSHA256 [sha256.Size]byte              `json:"receiptSha256,omitzero"`
+	Migration     *DatabaseMigrationReadSelector `json:"migration,omitempty"`
+	StartedAt     time.Time                      `json:"startedAt"`
+	Deadline      time.Time                      `json:"deadline"`
 }
 
 func (r DatabasePublicationReadRequest) Valid(now time.Time) bool {
@@ -47,9 +48,12 @@ func (r DatabasePublicationReadRequest) Valid(now time.Time) bool {
 		return false
 	}
 	if r.Kind == "publication" {
-		return r.Generation == "" && r.ReceiptSHA256 == ([sha256.Size]byte{}) && r.Publication().Valid()
+		return r.Migration == nil && r.Generation == "" && r.ReceiptSHA256 == ([sha256.Size]byte{}) && r.Publication().Valid()
 	}
-	return r.Initial().Valid() && ((r.Kind == "initial" && r.DecisionID == "") ||
+	if r.Kind == "migration" {
+		return r.Migration != nil && r.Generation == "" && r.ReceiptSHA256 == ([sha256.Size]byte{}) && r.Migration.valid(r, now)
+	}
+	return r.Migration == nil && r.Initial().Valid() && ((r.Kind == "initial" && r.DecisionID == "") ||
 		(r.Kind == "current" && jwsv1.ValidJTI(r.DecisionID)))
 }
 
@@ -65,12 +69,25 @@ type DatabasePublicationReadResult struct {
 	WriterSessionID string                                               `json:"writerSessionId"`
 	Initial         *BaoDatabaseInitialBindingResponse                   `json:"initial,omitempty"`
 	Publication     *dborderbridge.NativePublicationConfirmationResponse `json:"publication,omitempty"`
+	Migration       *DatabaseMigrationReadObservation                    `json:"migration,omitempty"`
 }
 
 // A result with neither observation records a failed attempt. It carries no
 // authority and lets the OpenBao caller proceed to its ordinary retry.
 func (r DatabasePublicationReadResult) Confirmation(q DatabasePublicationReadRequest, now time.Time) (DatabaseEnrollmentConfirmation, bool) {
 	if !q.Valid(now) || !jwsv1.ValidJTI(r.WriterSessionID) || (r.Initial != nil && r.Publication != nil) {
+		return DatabaseEnrollmentConfirmation{}, false
+	}
+	if q.Kind == "migration" {
+		if r.Initial != nil || r.Publication != nil {
+			return DatabaseEnrollmentConfirmation{}, false
+		}
+		if r.Migration == nil {
+			return DatabaseEnrollmentConfirmation{}, true
+		}
+		return r.Migration.confirm(q, now)
+	}
+	if r.Migration != nil {
 		return DatabaseEnrollmentConfirmation{}, false
 	}
 	if r.Initial != nil {
@@ -166,11 +183,15 @@ func awaitDatabasePublicationRead(ctx context.Context, client *ownerhttp.Client,
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
+	return awaitDatabasePublicationReply(ctx, client, request, wire)
+}
+
+func awaitDatabasePublicationReply(ctx context.Context, client *ownerhttp.Client, request DatabasePublicationReadRequest, wire []byte) (*DatabasePublicationReadResult, error) {
 	for ctx.Err() == nil {
 		raw, status, err := client.PostStatus(ctx, wire)
 		if err == nil && status == http.StatusOK {
 			var reply DatabasePublicationReadResponse
-			if !decodeBaoDatabaseControllerPacket(raw, &reply) || reply.Request != request {
+			if !decodeBaoDatabaseControllerPacket(raw, &reply) || !reply.Request.matches(request) {
 				return nil, dborderowner.ErrDenied
 			}
 			if reply.Result != nil {

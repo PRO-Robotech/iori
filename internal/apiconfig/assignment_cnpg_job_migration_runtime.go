@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
@@ -21,16 +22,17 @@ import (
 )
 
 type NativeCNPGJobMigrationConfig struct {
-	CNPGFile              string                      `json:"cnpgFile"`
-	ApprovalKeyFile       string                      `json:"approvalKeyFile"`
-	Lease                 NativeJobIssuanceConfig     `json:"lease"`
-	LeaseWALPeerSPKIFile  string                      `json:"leaseWALPeerSpkiFile"`
-	Stage                 NativeCNPGMigrationEndpoint `json:"stage"`
-	Capture               NativeCNPGMigrationEndpoint `json:"capture"`
-	DatabaseProof         NativeCNPGMigrationEndpoint `json:"databaseProof"`
-	OpenBaoCAFile         string                      `json:"openBaoCaFile"`
-	OpenBaoServerSPKIFile string                      `json:"openBaoServerSpkiFile,omitempty"`
-	OpenBaoServerSPKI     string                      `json:"openBaoServerSpkiSha256,omitempty"`
+	CNPGFile              string                         `json:"cnpgFile"`
+	ApprovalKeyFile       string                         `json:"approvalKeyFile"`
+	Lease                 NativeJobIssuanceConfig        `json:"lease"`
+	LeaseWALPeerSPKIFile  string                         `json:"leaseWALPeerSpkiFile"`
+	Stage                 NativeCNPGMigrationEndpoint    `json:"stage"`
+	Capture               NativeCNPGMigrationEndpoint    `json:"capture"`
+	DatabaseProof         NativeCNPGMigrationEndpoint    `json:"databaseProof"`
+	CentralDatabaseProof  *cnpgKindQualificationEndpoint `json:"centralDatabaseProof,omitempty"`
+	OpenBaoCAFile         string                         `json:"openBaoCaFile"`
+	OpenBaoServerSPKIFile string                         `json:"openBaoServerSpkiFile,omitempty"`
+	OpenBaoServerSPKI     string                         `json:"openBaoServerSpkiSha256,omitempty"`
 }
 
 type NativeCNPGMigrationEndpoint struct {
@@ -66,8 +68,7 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		cfg.Stage.Owner.Origin != "https://"+cnpgMigrationStageHost+cnpgMigrationStageAddress ||
 		cfg.Stage.Owner.PeerURI != cnpgMigrationStageServerURI ||
 		cfg.Capture.Owner.Origin != "https://iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local:18447" ||
-		cfg.Capture.Owner.PeerURI != "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" ||
-		cfg.DatabaseProof.Owner.Origin != nativeMigrationDatabaseOrigin || cfg.DatabaseProof.Owner.PeerURI != nativeMigrationDatabaseURI {
+		cfg.Capture.Owner.PeerURI != "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" {
 		return nil, nil, dborderowner.ErrInvalid
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(cfg.CNPGFile)
@@ -89,12 +90,8 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if err != nil {
 		return nil, nil, err
 	}
-	databasePeer, err := cfg.DatabaseProof.load(dborderowner.DatabaseProviderProbeLifetime)
-	if err != nil {
-		return nil, nil, err
-	}
 	baoPin, err := assignmentDatabaseOpenBaoV2Pin(cfg.OpenBaoServerSPKI, cfg.OpenBaoServerSPKIFile)
-	if err != nil || !distinctCNPGMigrationTransportKeys(baoPin, stagePeer, capturePeer, databasePeer) {
+	if err != nil || !distinctCNPGMigrationTransportKeys(baoPin, stagePeer, capturePeer) {
 		return nil, nil, dborderowner.ErrDenied
 	}
 	roots, err := LoadRoots(cfg.OpenBaoCAFile)
@@ -114,7 +111,7 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if err != nil {
 		return nil, nil, err
 	}
-	readDatabase, err := NewAssignmentCNPGMigrationDatabaseProofClient("iori-mvp", databasePeer)
+	readDatabase, err := cfg.migrationDatabaseReader(cnpg, baoPin, stagePeer, capturePeer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -177,6 +174,25 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		<-done
 		release()
 	}), nil
+}
+
+func (cfg NativeCNPGJobMigrationConfig) migrationDatabaseReader(cnpg *AssignmentDatabaseCNPG, baoPin [sha256.Size]byte, stage, capture ownerhttp.Config) (
+	dborderbridge.ReadNativeMigrationDatabaseOrder, error,
+) {
+	if cfg.CentralDatabaseProof != nil {
+		if cfg.DatabaseProof != (NativeCNPGMigrationEndpoint{}) || cfg.CentralDatabaseProof.Owner.TLS != cfg.Capture.Owner.TLS {
+			return nil, dborderowner.ErrDenied
+		}
+		return cfg.CentralDatabaseProof.migrationPublicationReader(cnpg, baoPin, stage.PeerSPKISHA256, capture.PeerSPKISHA256)
+	}
+	if cfg.DatabaseProof.Owner.Origin != nativeMigrationDatabaseOrigin || cfg.DatabaseProof.Owner.PeerURI != nativeMigrationDatabaseURI {
+		return nil, dborderowner.ErrInvalid
+	}
+	database, err := cfg.DatabaseProof.load(dborderowner.DatabaseProviderProbeLifetime)
+	if err != nil || !distinctCNPGMigrationTransportKeys(baoPin, stage, capture, database) {
+		return nil, dborderowner.ErrDenied
+	}
+	return NewAssignmentCNPGMigrationDatabaseProofClient("iori-mvp", database)
 }
 
 func (cfg NativeCNPGJobMigrationConfig) loadLease() (*pgxpool.Config, *walauthority.Client, error) {

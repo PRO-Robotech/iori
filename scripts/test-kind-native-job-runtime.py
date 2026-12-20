@@ -146,7 +146,13 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(cfg["cnpgFile"], f"{db_mount}/cnpg.json")
         self.assertEqual(cfg["approvalKeyFile"], "/var/run/iori/public-pins/iori-api-migration-approval.ed25519")
         self.assertEqual(cfg["leaseWALPeerSpkiFile"], f"{db_mount}/iori-proxy-server.spki.sha256")
-        self.assertEqual(cfg["databaseProof"]["owner"]["tls"]["certificateFile"], f"{db_mount}/provider.crt")
+        self.assertNotIn("databaseProof", cfg)
+        proof = cfg["centralDatabaseProof"]
+        self.assertEqual(proof["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
+        self.assertEqual(proof["owner"]["peerUri"], "spiffe://iori-kind.local/owners/iori-api")
+        self.assertEqual(proof["owner"]["tls"], cfg["capture"]["owner"]["tls"])
+        self.assertEqual(proof["apiServerUid"], "9357e202-59a3-4fbc-be29-c1fa293cbea9")
+        self.assertEqual(proof["clientPinsUid"], "c8f18ee7-babd-4dde-ace6-14e128425d56")
         self.assertEqual(cfg["stage"]["owner"]["tls"], cfg["capture"]["owner"]["tls"])
         self.assertEqual(cfg["stage"]["owner"]["tls"]["certificateFile"], f"{db_mount}/verifier.crt")
         self.assertEqual(cfg["openBaoServerSpkiSha256"], NATIVE["pin"]("openbao-server"))
@@ -187,7 +193,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                         for mount in container.get("volumeMounts", []):
                             if mount["name"] == volume["name"]:
                                 private_mounts.append((name, container["name"], mount["mountPath"], mount.get("readOnly")))
-        self.assertEqual(private_mounts, [("iori-api", "iori-api", "/var/run/iori/api", True)])
+        self.assertEqual(private_mounts, [("iori-api", "iori-api", "/var/run/iori/database-migration-approval", True)])
         for name in ("iori-controller", "iori-proxy"):
             pod = rendered["Deployment", name]["spec"]["template"]["spec"]
             volume, = [v["configMap"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]

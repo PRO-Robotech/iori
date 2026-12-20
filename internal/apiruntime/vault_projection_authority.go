@@ -4,7 +4,9 @@
 package apiruntime
 
 import (
+	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -22,11 +24,12 @@ import (
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
 // its independently installed current IAM reader.
 type VaultProjectionAuthorityConfig struct {
-	Listener            *http.Server
-	Handler             vaultgrant.ProjectionAuthorityHandlerConfig
-	Subjects            vaultgrant.ProjectionSubjectChecker
-	NativeWorkloads     *NativeWorkloadProjectionConfig
-	CNPGKindWriterFence func(*store.Store) (CNPGKindWriterFenceHandlers, error)
+	Listener              *http.Server
+	Handler               vaultgrant.ProjectionAuthorityHandlerConfig
+	Subjects              vaultgrant.ProjectionSubjectChecker
+	NativeWorkloads       *NativeWorkloadProjectionConfig
+	CNPGKindWriterFence   func(*store.Store) (CNPGKindWriterFenceHandlers, error)
+	CNPGMigrationReadPeer func(context.Context, *tls.ConnectionState) (bool, error)
 }
 
 type CNPGKindWriterFenceHandlers struct {

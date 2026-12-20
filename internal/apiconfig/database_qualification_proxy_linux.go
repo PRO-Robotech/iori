@@ -99,12 +99,6 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 	return mountQualificationAuthority(server, AssignmentDatabaseQualificationIssuePath, caller, handler)
 }
 
-type cnpgKindQualificationEndpoint struct {
-	Owner         ReadOwner `json:"owner"`
-	APIServerUID  string    `json:"apiServerUid"`
-	ClientPinsUID string    `json:"clientPinsUid"`
-}
-
 func (p cnpgKindQualificationEndpoint) client(installation string, cnpg *AssignmentDatabaseCNPG,
 	read AssignmentDatabaseQualificationReadConfig, caller AssignmentDatabaseQualificationPeer,
 ) (*AssignmentDatabaseQualificationCaptureClient, error) {
@@ -112,10 +106,7 @@ func (p cnpgKindQualificationEndpoint) client(installation string, cnpg *Assignm
 		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer {
 		return nil, dborderowner.ErrInvalid
 	}
-	kube := cnpg.file.Kubernetes
-	getPin, err := newCNPGKindProjectionServerPinReader(dbordereffect.CNPGWriterGuardAPIServer{
-		Origin: kube.Origin, UID: p.APIServerUID, SPKISHA256: cnpg.serverPin,
-	}, kube.CAFile, kube.TokenFile, p.ClientPinsUID)
+	getPin, err := p.projectionPinReader(cnpg)
 	if err != nil {
 		return nil, err
 	}

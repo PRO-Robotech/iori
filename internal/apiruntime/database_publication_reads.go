@@ -217,6 +217,11 @@ func (a *databaseEnrollmentAuthority) completePublicationRead(ctx context.Contex
 func (a *databaseEnrollmentAuthority) currentPublicationRead(ctx context.Context, q kindidentity.DatabasePublicationReadRequest,
 	record *store.DatabasePublicationRead,
 ) (kindidentity.DatabaseEnrollmentConfirmation, error) {
+	if q.Migration != nil && q.Migration.Lease != nil {
+		if err := a.confirmMigrationPublicationLease(ctx, *q.Migration.Lease); err != nil {
+			return kindidentity.DatabaseEnrollmentConfirmation{}, err
+		}
+	}
 	current, orders, err := a.observe(ctx, q.Key.Scope)
 	if err != nil || ctx.Err() != nil || !slices.Contains(orders, q.Key) || (q.Generation != "" && q.Generation != current.EnrollmentGeneration) ||
 		(record != nil && (record.EnrollmentGeneration != current.EnrollmentGeneration || record.AssignmentGeneration != current.AssignmentGeneration ||
