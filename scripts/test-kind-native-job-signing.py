@@ -23,10 +23,14 @@ class KindNativeJobSigningTests(database.KindNativeDatabaseRenderTests):
             "extraEnvironmentVars": {"IORI_CERTIFICATE_PROFILE": "iori-base", "IORI_NATIVE_JOBS": "true"},
         }})
         key = ("Role", "openbao-login-profile")
-        rule, = enabled[key]["rules"]
-        before, = baseline[key]["rules"]
-        self.assertEqual(set(rule["resourceNames"]) - set(before["resourceNames"]), {name})
-        self.assertEqual(rule["verbs"], ["get", "patch"])
+        self.assertEqual(enabled[key]["rules"], baseline[key]["rules"])
+        self.assertNotIn(("Role", name), baseline)
+        self.assertEqual(enabled["Role", name]["rules"], [{
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [name], "verbs": ["get", "patch"],
+        }])
+        self.assertEqual(enabled["RoleBinding", name]["subjects"], [{
+            "kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao",
+        }])
         public = enabled["ConfigMap", name]
         self.assertEqual(public.get("data", {}), {})
         self.assertEqual({key for key in baseline if key[0] in {"Job", "Deployment", "StatefulSet"}},

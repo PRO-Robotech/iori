@@ -144,6 +144,10 @@ func (b baoClient) ensureBootstrapMaterial(ctx context.Context, token, path, val
 			return "", errors.Join(errors.New("could not confirm OpenBao bootstrap material"), writeErr, err)
 		}
 	}
+	return bootstrapMaterialValue(data, valid)
+}
+
+func bootstrapMaterialValue(data map[string]any, valid func(string) bool) (string, error) {
 	values, _ := data["data"].(map[string]any)
 	meta, _ := data["metadata"].(map[string]any)
 	saved, _ := values["value"].(string)

@@ -112,12 +112,6 @@ func OpenBaoPostStart(ctx context.Context) error {
 	bao.http.Timeout = 20 * time.Second
 	defer bao.http.CloseIdleConnections()
 	if err := bao.start(ctx, api, func() (initialSetup, error) {
-		if nativeJobSigning {
-			reservation, err := api.readPublicTrust(ctx, nativeJobSigningMap)
-			if err != nil || reservation.Immutable || len(reservation.Data) != 0 {
-				return nil, errors.New("OpenBao native Job signing requires its installed public reservation")
-			}
-		}
 		kubernetesCA, err := readProjected(caPath)
 		if err != nil {
 			return nil, errors.New("missing Kubernetes trust for OpenBao")
@@ -135,11 +129,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 				return err
 			}
 			if nativeJobSigning {
-				material, err := bao.initializeNativeJobSigning(ctx, token)
-				if err != nil {
-					return err
-				}
-				if err := api.sealPublicTrust(ctx, nativeJobSigningMap, material, nil); err != nil {
+				if _, err := bao.initializeNativeJobSigning(ctx, token); err != nil {
 					return err
 				}
 			}
@@ -175,12 +165,6 @@ func OpenBaoPostStart(ctx context.Context) error {
 		}, nil
 	}); err != nil {
 		return err
-	}
-	if nativeJobSigning {
-		publication, err := api.readPublicTrust(ctx, nativeJobSigningMap)
-		if err != nil || !validNativeJobSigningPublication(publication) {
-			return errors.New("OpenBao native Job signing was not published by this installation")
-		}
 	}
 	pki, err := api.readPublicTrust(ctx, trustManagerPublicMap)
 	if err != nil {

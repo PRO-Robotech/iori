@@ -300,7 +300,7 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 	}
 	if nativeJobSigning {
 		role := nativeJobSigningRole()
-		auditRules = append(auditRules, foundationACLRule{path: role.Path()})
+		auditRules = append(auditRules, foundationACLRule{path: role.Path()}, foundationACLRule{path: nativeJobPublicPath})
 		writes = append(writes, foundationRoleWrites(role, []foundationACLRule{{path: nativeJobSigningPath}})...)
 	}
 	if profile == databaseKindPKIProfile {

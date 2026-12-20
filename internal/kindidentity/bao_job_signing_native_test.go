@@ -37,9 +37,10 @@ func TestOpenBaoNativeJobSigningBootstrap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			proxy := FoundationProxyReader().Role
-			credentials := make(map[string]databaseDataProbeReviewCredential, 2)
-			for i, role := range []FoundationRole{test.reader, proxy} {
+			proxy, auditor := FoundationProxyReader().Role, FoundationAuditor()
+			roles := []FoundationRole{test.reader, proxy, auditor}
+			credentials := make(map[string]databaseDataProbeReviewCredential, len(roles))
+			for i, role := range roles {
 				uid := kindPKITestID(300 + i)
 				jwt := databaseOfferFixtureJWT(t, private, time.Now(), role, role.Audience(), func(claims map[string]any) {
 					claims["kubernetes.io"].(map[string]any)["serviceaccount"].(map[string]string)["uid"] = uid
@@ -54,7 +55,8 @@ func TestOpenBaoNativeJobSigningBootstrap(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, write := range inactive {
-				if write.Path == nativeJobSigningRole().Path() || strings.Contains(string(write.Data), nativeJobSigningPath) {
+				if write.Path == nativeJobSigningRole().Path() || strings.Contains(string(write.Data), nativeJobSigningPath) ||
+					strings.Contains(string(write.Data), nativeJobPublicPath) {
 					t.Fatal("disabled Job profile created a signing authorization")
 				}
 			}
@@ -73,7 +75,8 @@ func TestOpenBaoNativeJobSigningBootstrap(t *testing.T) {
 				case FoundationKubernetesConfigPath:
 					write.Data = kubeConfig
 				case "sys/auth/" + FoundationAuthMount, "sys/mounts/" + platformsecrets.Mount, FoundationKVConfigPath,
-					"sys/policies/acl/" + test.reader.Name, test.reader.Path(), "sys/policies/acl/" + proxy.Name, proxy.Path():
+					"sys/policies/acl/" + test.reader.Name, test.reader.Path(), "sys/policies/acl/" + proxy.Name, proxy.Path(),
+					"sys/policies/acl/" + auditor.Name, auditor.Path():
 				default:
 					continue
 				}
@@ -89,7 +92,7 @@ func TestOpenBaoNativeJobSigningBootstrap(t *testing.T) {
 			if err != nil || !maps.Equal(public, repeat) {
 				t.Fatalf("native Job signing key changed on retry: %v", err)
 			}
-			for _, role := range []FoundationRole{test.reader, proxy} {
+			for _, role := range roles {
 				body, err := json.Marshal(map[string]string{"role": role.Name, "jwt": credentials[role.Audience()].jwt})
 				if err != nil {
 					t.Fatal(err)
@@ -105,12 +108,24 @@ func TestOpenBaoNativeJobSigningBootstrap(t *testing.T) {
 					t.Fatalf("the expected service account could not authenticate: %v", err)
 				}
 				if err := bao.call(ctx, http.MethodGet, nativeJobSigningPath, login.Auth.Token, nil, nil); (role == test.reader && err != nil) ||
-					(role == proxy && (err == nil || !strings.HasSuffix(err.Error(), "HTTP 403"))) {
+					(role != test.reader && (err == nil || !strings.HasSuffix(err.Error(), "HTTP 403"))) {
 					t.Fatalf("unexpected read privilege for %s: %v", role.Name, err)
+				}
+				if role == auditor {
+					data, err := bao.readDatabaseEnrollmentRecord(ctx, login.Auth.Token, nativeJobPublicPath)
+					read, invalid := bootstrapMaterialValue(data, validNativeJobSigningPublicKey)
+					if err != nil || invalid != nil || read != public[nativeJobSigningPublic] {
+						t.Fatalf("the auditor did not read the exact public Job key: %v %v", err, invalid)
+					}
+				} else if err := bao.call(ctx, http.MethodGet, nativeJobPublicPath, login.Auth.Token, nil, nil); err == nil ||
+					!strings.HasSuffix(err.Error(), "HTTP 403") {
+					t.Fatalf("unexpected public material authority for %s: %v", role.Name, err)
 				}
 				for _, denied := range []struct{ method, path string }{
 					{http.MethodGet, nativeJobSigningPath + "-other"},
 					{http.MethodPost, nativeJobSigningPath},
+					{http.MethodPost, nativeJobPublicPath},
+					{http.MethodGet, nativeJobPublicPath + "-other"},
 					{http.MethodGet, strings.Replace(nativeJobSigningPath, "/data/", "/metadata/", 1)},
 				} {
 					if err := bao.call(ctx, denied.method, denied.path, login.Auth.Token, nil, nil); err == nil || !strings.HasSuffix(err.Error(), "HTTP 403") {
@@ -118,8 +133,8 @@ func TestOpenBaoNativeJobSigningBootstrap(t *testing.T) {
 					}
 				}
 			}
-			if reviews.Load() != 2 {
-				t.Fatal("expected Kubernetes TokenReview for both OpenBao logins")
+			if reviews.Load() != int64(len(roles)) {
+				t.Fatal("expected Kubernetes TokenReview for all OpenBao logins")
 			}
 		})
 	}
