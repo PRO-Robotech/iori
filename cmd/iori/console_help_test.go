@@ -38,3 +38,19 @@ func TestConsoleHelpNeverRunsLocalGrantsOrPrintsArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestConsoleCommandsExplainWhereToRunWithoutEchoingFlags(t *testing.T) {
+	for line, want := range map[string]string{
+		"project list":                     "iori get projects",
+		"project grant --confirm hidden":   "iori admin attach --port PORT console",
+		"web check --env hidden":           "iori admin attach --port PORT console",
+		"workload grant --app hidden":      "iori admin attach --port PORT console",
+		"workload revoke --binding hidden": "iori admin attach --port PORT console",
+	} {
+		var out, diag bytes.Buffer
+		if code := run(t.Context(), strings.Fields(line), &out, &diag); code != 2 || out.Len() != 0 ||
+			!strings.Contains(diag.String(), want) || strings.Contains(diag.String(), "hidden") {
+			t.Errorf("unexpected guidance for %q: exit %d, stdout %q, stderr %q", line, code, out.String(), diag.String())
+		}
+	}
+}

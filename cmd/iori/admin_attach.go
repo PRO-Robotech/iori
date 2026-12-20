@@ -148,7 +148,8 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 	if isConsole {
 		fmt.Fprintln(stderr, "The console session ended. Its files and sign-in are not available in a new session. Check the original operation before repeating a write.")
-		fmt.Fprintln(stderr, "After signing in again, use project status --operation IOP_ID for a project or operation get --id IOR_ID for an Iori operation. Without a project operation ID, check get projects --account ACCOUNT_ID.")
+		fmt.Fprintln(stderr, "After signing in again, check the saved ID with account status --operation IOP_ID, member status --operation IOP_ID, project status --operation IOP_ID or operation get --id IOR_ID.")
+		fmt.Fprintln(stderr, "Without a project operation ID, check get projects --account ACCOUNT_ID. For access, check get grant/BINDING_ID --project PROJECT_ID. Use get databases --env ENV_ID to inspect declarations only.")
 	}
 	if ctx.Err() != nil {
 		return ioriclient.ExitCode(ctx.Err())

@@ -204,6 +204,8 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		{"grant create --role=iori.operator --app " + appID + " --env " + envID,
 			"grant create --role=iori.operator --app " + appID + " --env " + envID},
 		{"grant create --role iori.operator-private", "grant create --role *"},
+		{"auth status --account account/" + accountID, "auth status --account account/" + accountID},
+		{"auth status --account=account/" + password, "auth status --account=*"},
 		{"member invite --account account/" + accountID, "member invite --account account/" + accountID},
 		{"grant create --project project/" + projectID + " --user member/" + userID,
 			"grant create --project project/" + projectID + " --user member/" + userID},

@@ -187,6 +187,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return name + "-ref", true
 		}
 	}
+	if verb == "auth" && subcommand == "status" && name == "account" {
+		return "account-ref", true
+	}
 	if verb == "status" && name == "env" {
 		return "env-ref", true
 	}

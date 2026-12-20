@@ -147,6 +147,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 {
 		switch args[0] {
+		case "project", "workload", "web":
+			if len(args) >= 2 && args[0] == "project" && args[1] == "list" {
+				fmt.Fprintln(stderr, "List projects with iori get projects or iori get projects --account ACCOUNT_ID. In the admin console, use project list.")
+				return 2
+			}
+			if len(args) >= 2 && consoleTopic(args[:2]) != "" {
+				fmt.Fprintln(stderr, "Run this command in the installed console. Connect with iori admin attach --port PORT console. Use iori admin attach --help for connection details.")
+				return 2
+			}
 		case "version", "--version":
 			return runVersion(args[1:], localHelp, stdout, stderr)
 		case "help":
