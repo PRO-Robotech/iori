@@ -135,6 +135,7 @@ const (
 	installationProxyReadbackOrigin = "https://iori-workload-readback.prt-iori.svc.cluster.local"
 	installationProxyWALOrigin      = "https://iori-wal-owner.prt-iori.svc.cluster.local"
 	installationProxyPolicyOrigin   = "https://iori-vault-projection-proof.prt-iori.svc.cluster.local"
+	installationProxyDatabaseOrigin = installationProxyGuardOrigin + ":19443"
 )
 
 type controllerEndpointPin struct {
@@ -754,8 +755,12 @@ func bindControllerNativeSampler(bound *rolloutbridge.SampleClient, boundPin con
 
 // The installed proxy can use one mTLS pair across roles with different HTTPS
 // origins. All other profiles must reserve their identities individually.
+func (c *controllerEndpointClaims) installedProxyEndpoint(pin controllerEndpointPin, origin string) bool {
+	return c.installed && pin.Origin == origin && pin.PeerURI == installationProxyServerURI && pin.ClientURI == installationControllerProxyURI
+}
+
 func (c *controllerEndpointClaims) claimProxyEndpoint(pin controllerEndpointPin, trust ownerhttp.Config, origin string) bool {
-	if !c.installed || pin.Origin != origin || pin.PeerURI != installationProxyServerURI || pin.ClientURI != installationControllerProxyURI {
+	if !c.installedProxyEndpoint(pin, origin) {
 		return claimControllerEndpoint(pin, c.origins, c.identities)
 	}
 	leaf := trust.ClientCertificate.Leaf.Raw

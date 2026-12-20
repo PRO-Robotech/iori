@@ -92,9 +92,19 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 		if err != nil {
 			return nil, err
 		}
-		if databasePin.Origin == vault.Origin || databasePin.Origin == owner || databasePin.Origin == kaname ||
-			bytes.Equal(databaseTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo, policyTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) ||
-			!claimControllerEndpoint(databasePin, claims.origins, claims.identities) {
+		if databasePin.Origin == vault.Origin || databasePin.Origin == owner || databasePin.Origin == kaname {
+			return nil, errors.New("local workload plan preparation requires a distinct database provisioner endpoint")
+		}
+		// Both installed listeners serve the same controller through iori-proxy.
+		// Reuse only the exact client leaf and trust already claimed by policy.
+		var claimed bool
+		if claims.installedProxyEndpoint(pin, installationProxyPolicyOrigin) && claims.installedProxyEndpoint(databasePin, installationProxyDatabaseOrigin) {
+			claimed = claims.claimProxyEndpoint(databasePin, databaseTrust, installationProxyDatabaseOrigin)
+		} else {
+			claimed = !bytes.Equal(databaseTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo, policyTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) &&
+				claimControllerEndpoint(databasePin, claims.origins, claims.identities)
+		}
+		if !claimed {
 			return nil, errors.New("local workload plan preparation requires a distinct database provisioner endpoint")
 		}
 		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{

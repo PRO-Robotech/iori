@@ -28,12 +28,8 @@ type databaseStartupTargets struct {
 
 func (t databaseStartupTargets) BoundController() (string, string) { return t.controller, t.home }
 
-func TestDatabaseRegistryBeforeFirstWorkload(t *testing.T) {
-	cfg := installationWorkloadConfigFixture(t)
-	profile := *cfg.AccountTemplate.InstallationWorkload
-	profile.NativeAdmission = &assignmentNativeCreateAdmission{}
-	profile.DatabaseOrderRegistry = &assignmentDatabaseOrderRegistry{RequiredPlatforms: []string{"linux/amd64"}}
-	owner := cfg.AccountTemplate.Owners[0]
+func assignmentPlanPreparationFixture(t *testing.T, cfg assignmentControllerConfig) (assignmentWorkloadPlanPreparation, workloadPlanMaterialAuthority) {
+	t.Helper()
 	kube := cfg.Iori.FederatedCredential.Kubernetes
 	ca, err := os.ReadFile(kube.CAFile)
 	if err != nil {
@@ -41,15 +37,25 @@ func TestDatabaseRegistryBeforeFirstWorkload(t *testing.T) {
 	}
 	issuer := cfg.Iori.FederatedCredential.Issuance.Origin
 	authority := workloadPlanMaterialAuthority{
-		ClusterID: profile.ClusterID, Kubernetes: workloadKubernetesReader{Origin: kube.Origin, CAFile: kube.CAFile},
+		ClusterID: cfg.AccountTemplate.InstallationWorkload.ClusterID, Kubernetes: workloadKubernetesReader{Origin: kube.Origin, CAFile: kube.CAFile},
 		KanameOrigin: issuer, Issuer: issuer, VaultOrigin: "https://vault.fixture.test", IoriKVMount: "managed",
 		ProtectedOwnerOrigin: "https://delivery.fixture.test", ProtectedOwnerCADigest: fmt.Sprintf("sha256:%x", sha256.Sum256(ca)),
 	}
 	plan := assignmentWorkloadPlanPreparation{
 		ProfileDigest: "sha256:" + strings.Repeat("a", 64), SubjectTokenAudience: "urn:iori:workload",
 		VaultAudience: "https://vault.fixture.test/workload", ProtectedOwnerCAFile: kube.CAFile,
-		PolicyOwner: owner.EmbeddedWorkload.PlanOwner,
+		PolicyOwner: cfg.AccountTemplate.Owners[0].EmbeddedWorkload.PlanOwner,
 	}
+	return plan, authority
+}
+
+func TestDatabaseRegistryBeforeFirstWorkload(t *testing.T) {
+	cfg := installationWorkloadConfigFixture(t)
+	profile := *cfg.AccountTemplate.InstallationWorkload
+	profile.NativeAdmission = &assignmentNativeCreateAdmission{}
+	profile.DatabaseOrderRegistry = &assignmentDatabaseOrderRegistry{RequiredPlatforms: []string{"linux/amd64"}}
+	owner := cfg.AccountTemplate.Owners[0]
+	plan, authority := assignmentPlanPreparationFixture(t, cfg)
 	claims := &controllerEndpointClaims{origins: map[string]bool{}, identities: map[string]bool{}}
 	prepared, err := plan.load(cfg.InstallationID, authority, cfg.Timeout.Value(), claims, func(context.Context) (string, error) {
 		t.Fatal("installation attempted a per-application credential read")

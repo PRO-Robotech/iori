@@ -160,6 +160,9 @@ func (cfg assignmentControllerConfig) embeddedWorkloadRegistryMaterials(embedded
 		if preparation := plan.Preparation; preparation != nil {
 			paths = append(paths, preparation.ProtectedOwnerCAFile)
 			peers = append(peers, preparation.PolicyOwner.TLS)
+			if db := preparation.DatabaseOwner; db != nil {
+				peers = append(peers, db.TLS)
+			}
 		}
 	}
 	if cfg.AccountTemplate != nil && cfg.AccountTemplate.InstallationWorkload != nil {
