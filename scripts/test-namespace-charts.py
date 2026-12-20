@@ -1707,6 +1707,11 @@ class NamespaceChartTests(unittest.TestCase):
     def publish_native_job_key(self):
         # Mirror the immutable public record established by OpenBao. Keep the
         # default fixture empty so enabling Jobs without a key still fails.
+        self.server.documents["/api/v1/namespaces/kube-system/serviceaccounts/job-controller"] = {
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"namespace": "kube-system", "name": "job-controller",
+                         "uid": "5109bf52-d02b-4af5-be60-bf6cefe901b5"},
+        }
         name = "openbao-native-job-public"
         public = base64.urlsafe_b64encode(sha256(b"native-job-owner").digest()).decode().rstrip("=")
         self.server.documents["/api/v1/namespaces/prt-openbao/configmaps/" + name] = publication(

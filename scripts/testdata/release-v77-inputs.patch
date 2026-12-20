@@ -8837,7 +8837,7 @@ index 5c2c9ef309d97ecd1b9f731981a604b94b3eae25..512fd54f684a037773de826b6f22687e
          projected:
            defaultMode: 288
 diff --git a/deploy/platform/oci-publish/templates/publisher.yaml b/deploy/platform/oci-publish/templates/publisher.yaml
-index dabfbce294114e05f5aea7f6dad11d2796e43553..d6217fb60aff03c1916c5ccb0e14d283742b894b 100644
+index dabfbce294114e05f5aea7f6dad11d2796e43553..ad84820194909ff138c6a8cd3bb2c8e75be02530 100644
 --- a/deploy/platform/oci-publish/templates/publisher.yaml
 +++ b/deploy/platform/oci-publish/templates/publisher.yaml
 @@ -17,6 +17,9 @@
@@ -8876,7 +8876,7 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..d6217fb60aff03c1916c5ccb0e14d283
  data:
    source-ca.crt: {{ $sourceCA | quote }}
 -  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
-+  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling "carrierDigest" $carrierDigest | mustToJson | quote }}
++  server.json: {{ dict "installationId" "iori-mvp" "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling "carrierDigest" $carrierDigest | mustToJson | quote }}
  ---
  apiVersion: v1
  kind: ServiceAccount
@@ -12858,6 +12858,32 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
  Для федерации сохранённый ID операции Kaname позволяет повторить чтение. Ошибка `registration workload federate` сообщает фазу ответа и, когда это подтверждено, вид операции и числовой код gRPC. HTTP 200 при опросе ещё не означает выдачу ключа. При неизвестном исходе отправка останавливается. Только [подтверждённый откат](#откат-выдачи-федеративного-ключа) позволяет CLI получить одну принятую замену на том же ServiceAccount. Сам сценарий приёмки выдачу не повторяет.
 
+diff --git a/internal/dborderowner/qualification.sql b/internal/dborderowner/qualification.sql
+index 32f16b0a8cd91f9620322e03ca32cd2f3ee641dd..d551df57b05e95939cff2ec940ac0f3e9802c414 100644
+--- a/internal/dborderowner/qualification.sql
++++ b/internal/dborderowner/qualification.sql
+@@ -31,5 +31,21 @@ GRANT SELECT (installation_id, account_id, project_id, application_id, environme
+     evidence_digest, accepted_at) ON iori_db_order.orders TO iori_db_order_qualification;
+ GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+     ON iori_db_order.effect_plans, iori_db_order.effect_closures TO iori_db_order_qualification;
++-- Only a named order can return a frozen public CREATE descriptor.
++CREATE FUNCTION iori_db_order.qualification_frozen_plan(text, text, text, text, text, uuid, uuid, text)
++RETURNS TABLE(provider_plan_digest text, plan bytea, frozen_at timestamptz)
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
++AS $frozen$
++    SELECT frozen.provider_plan_digest, frozen.plan, frozen.frozen_at
++    FROM iori_db_order.effect_plans AS frozen JOIN iori_db_order.orders AS orders
++        USING (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
++    WHERE (frozen.installation_id, frozen.account_id, frozen.project_id, frozen.application_id, frozen.environment_id)
++        = ($1, $2, $3, $4, $5)
++        AND frozen.attempt_id = $6 AND orders.decision_id = $7 AND orders.request_id = $8
++        AND iori_db_order.scope_matches($1, $2, $3, $4, $5);
++$frozen$;
++REVOKE ALL ON FUNCTION iori_db_order.qualification_frozen_plan(text, text, text, text, text, uuid, uuid, text) FROM PUBLIC;
++GRANT EXECUTE ON FUNCTION iori_db_order.qualification_frozen_plan(text, text, text, text, text, uuid, uuid, text)
++    TO iori_db_order_qualification;
+
+ COMMIT;
 diff --git a/scripts/build-kind-kaname-oci.py b/scripts/build-kind-kaname-oci.py
 index a81c1e45d9c70d829ffa1b83b779d8ca9b422f5a..610728ab7100c54ee3cf600ab3964544321e6853 100755
 --- a/scripts/build-kind-kaname-oci.py

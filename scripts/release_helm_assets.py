@@ -523,8 +523,8 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "6158e3894f88804f966210072d6d56d53ed5d90bab8134a52f0a115fd28c3870",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "ac7acdeeeee2f97dcc89d8dd3c7a7ff60a6ae5de75e3c1c23fdac8566cc274c5",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e510bcfe1bf5b36c7e7de8e72dfc3bb1533625085dec253583ffe700318a6b3a",
-    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "165a02256cf8126485b53059bc716522f3b301d69ca77f0421d23918d14be9df",
-    "deploy/platform/helm/iori-0.2.0.tgz": "a77b24841b807542bcf51507eb9278f4685e34a84bbb7a3e26aa6b0600fb0af3",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "0cb0f5bd69cce91d7044f91f695162f43693bf840d42bc9dfa9ea71ad9bacec2",
+    "deploy/platform/helm/iori-0.2.0.tgz": "9a7abfe02021dcc831274d3ac2895acb450b9d23418c3b8534742dc3170bd711",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -594,6 +594,10 @@ V77_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "46adb855cf2b094cefc1783f248e79467b683632a5f69270bc25adf37b5caa8f",
     "qualification.sql": "a4a351792fca0756c5d6ee285c7ec183b5168e150810c74d6cb47345dda3e704",
 }
+V78_DATABASE_ORDER_WAL_SQL_SHA256 = {
+    **V77_DATABASE_ORDER_WAL_SQL_SHA256,
+    "qualification.sql": "bda7ed16c370756c725c1f590e3c1fd2578fba39cec5f5c2b22e0b74b322e1c5",
+}
 OPENBAO_BINDING_LEASE_SQL = "deploy/postgresql/openbao-binding-leases.sql"
 V65_OPENBAO_BINDING_LEASE_SQL_SHA256 = "5c0598873a4aa06a1ab7414369a25013b46e6ebba7bf4d793fe5cddfa180b372"
 OPENBAO_BINDING_LEASE_SQL_SHA256 = {
@@ -625,6 +629,8 @@ ENVIRONMENT_WITHDRAWAL_MIGRATION = "20261220040000_environment_withdrawal.sql"
 ENVIRONMENT_WITHDRAWAL_MIGRATION_SHA256 = "a1a651bdaea52d1f93c64e6f8546a54ede06b33407f77d4afaadd180e221c632"
 INSTALLATION_JOB_ASSIGNMENTS_MIGRATION = "20261220050000_installation_job_assignments.sql"
 INSTALLATION_JOB_ASSIGNMENTS_MIGRATION_SHA256 = "436dd7bd716835dd262921e2053f5a61bad6b5da324a052a0ab142831c913eec"
+APPLICATION_IMAGE_IMPORTS_MIGRATION = "20261220160000_application_image_imports.sql"
+APPLICATION_IMAGE_IMPORTS_MIGRATION_SHA256 = "8edb9b2ec010434fdcdbe9795774ffae5d139f3ada9321adf51fd511aad312ab"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -730,8 +736,10 @@ def verify_release_migration_tail(names, digest, version):
         pins += ((ENVIRONMENT_WITHDRAWAL_MIGRATION, ENVIRONMENT_WITHDRAWAL_MIGRATION_SHA256,
                   "environment withdrawal"),
                  (INSTALLATION_JOB_ASSIGNMENTS_MIGRATION, INSTALLATION_JOB_ASSIGNMENTS_MIGRATION_SHA256,
-                  "installation Job assignments"))
-        missing = "release requires the previous migration sequence followed by environment withdrawal and installation Job assignments"
+                  "installation Job assignments"),
+                 (APPLICATION_IMAGE_IMPORTS_MIGRATION, APPLICATION_IMAGE_IMPORTS_MIGRATION_SHA256, "application image imports"))
+        missing = ("release requires the previous migration sequence followed by environment withdrawal, "
+                   "installation Job assignments and application image imports")
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:
@@ -750,7 +758,9 @@ def verify_database_order_sql(root, version):
                 if hashlib.file_digest(file, "sha256").hexdigest() != digest:
                     raise ValueError(f"unexpected database order scope SQL source digest: internal/dborderowner/{name}")
     if version >= 63:
-        wal = V77_DATABASE_ORDER_WAL_SQL_SHA256 if version >= 77 else V63_DATABASE_ORDER_WAL_SQL_SHA256
+        wal = V63_DATABASE_ORDER_WAL_SQL_SHA256
+        if version >= 77:
+            wal = V77_DATABASE_ORDER_WAL_SQL_SHA256 if version == 77 else V78_DATABASE_ORDER_WAL_SQL_SHA256
         pins.update(wal)
         description = "database order bootstrap SQL"
         for name, digest in wal.items():

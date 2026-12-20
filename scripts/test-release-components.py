@@ -320,7 +320,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "1a185cb96b5b36fe7527863efa9193121f0891c9c6a00d0d29c6e3634391b2c5")
+    return checked_inputs(previous, "84ff0229aad19a895f5bda5e4330295ccaae252f53882edb0964d17dc8f8db36")
 
 
 @cache
@@ -1187,6 +1187,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.remove_last_migration(HELM_INVENTORY["APPLICATION_IMAGE_IMPORTS_MIGRATION"], "applicationImageImportsSQL")
         self.remove_last_migration(HELM_INVENTORY["INSTALLATION_JOB_ASSIGNMENTS_MIGRATION"],
                                    "installationJobAssignmentsSQL")
         self.remove_last_migration(HELM_INVENTORY["ENVIRONMENT_WITHDRAWAL_MIGRATION"], "environmentWithdrawalSQL")
@@ -6588,7 +6589,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
 
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220050000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220160000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
@@ -6645,15 +6646,16 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.replace_site_asset(path, previous)
                 self.update_bundle()
 
-    def test_requires_the_job_assignment_and_withdrawal_migrations(self):
-        for key, variable in (("INSTALLATION_JOB_ASSIGNMENTS_MIGRATION", "installationJobAssignmentsSQL"),
+    def test_requires_the_withdrawal_job_assignment_and_image_import_migrations(self):
+        for key, variable in (("APPLICATION_IMAGE_IMPORTS_MIGRATION", "applicationImageImportsSQL"),
+                              ("INSTALLATION_JOB_ASSIGNMENTS_MIGRATION", "installationJobAssignmentsSQL"),
                               ("ENVIRONMENT_WITHDRAWAL_MIGRATION", "environmentWithdrawalSQL")):
             with self.subTest(migration=key):
                 self.remove_last_migration(HELM_INVENTORY[key], variable)
                 self.update_bundle()
                 result = self.verify()
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("environment withdrawal and installation Job assignments", result.stderr)
+                self.assertIn("environment withdrawal, installation Job assignments and application image imports", result.stderr)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):
