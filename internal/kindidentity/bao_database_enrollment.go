@@ -152,22 +152,13 @@ func (b databaseEnrollmentClient) provision(ctx context.Context, reader, writer 
 	}
 	issuerSPKI := sha256.Sum256(issuer.RawSubjectPublicKeyInfo)
 	manifest := make([]DatabaseEnrollmentIdentity, 0, len(roles))
-	type rolePlan struct {
-		Name        string            `json:"name"`
-		Certificate [sha256.Size]byte `json:"certificateSha256"`
-		Paths       map[string]any    `json:"paths"`
-	}
-	plan := make([]rolePlan, 0, len(roles))
 	for _, role := range roles {
 		manifest = append(manifest, DatabaseEnrollmentIdentity{Role: role.name, Policy: role.name, SPKISHA256: role.spki})
-		plan = append(plan, rolePlan{Name: role.name, Certificate: sha256.Sum256(decodeKindPKIPEM(role.certificate, "CERTIFICATE")), Paths: role.paths})
 	}
-	document, err := json.Marshal(plan)
+	planDigest, err := databaseEnrollmentPlanDigest(roles)
 	if err != nil {
 		return none, errors.New("could not encode OpenBao database enrollment pins")
 	}
-	manifestHash := sha256.Sum256(append([]byte("iori/database/openbao/initial-enrollment/v1\x00"), document...))
-	planDigest := hex.EncodeToString(manifestHash[:])
 	labels := map[string]string{"iori_database_generation": input.Generation, "iori_database_plan_sha256": planDigest,
 		"iori_database_issuer_sha256": hex.EncodeToString(issuerSPKI[:])}
 	namespacePath := databaseEnrollmentNamespacePath(names.Namespace)
