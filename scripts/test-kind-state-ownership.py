@@ -71,10 +71,6 @@ UPSTREAM_CONTROLLERS = {
     ("prt-kyverno", "kyverno-cleanup-controller", "controller"),
     ("prt-kyverno", "kyverno-reports-controller", "controller"),
 }
-UPSTREAM_BOOTSTRAP = {
-    ("prt-cert-manager", "cert-manager-startupapicheck", "containers", "cert-manager-startupapicheck"),
-    ("prt-kyverno", "kyverno-admission-controller", "initContainers", "kyverno-pre"),
-}
 SENSITIVE_HOST_PATHS = {"/etc/kubernetes", "/var/lib/kubelet", "/var/run/docker.sock", "/run/docker.sock",
                         "/var/run/containerd", "/run/containerd", "/var/run/crio", "/run/crio"}
 PUBLIC_CNPG_HOST_FILES = {"/etc/kubernetes/pki/apiserver.crt", "/etc/kubernetes/iori-registry/cnpg-audit-policy.yaml"}
@@ -250,14 +246,30 @@ def lasting_owner(doc, pod, stage, container):
     return (*owner, mode) in CONTROLLERS
 
 
-def upstream_bootstrap(doc, pod, stage, container, writes):
-    entry = doc.namespace, doc.name, stage, container["name"]
-    if not doc.vendor or pod.get("serviceAccountName") != doc.name or entry not in UPSTREAM_BOOTSTRAP:
-        return False
-    if doc.domain == "cert-manager":
-        return (doc.kind == "Job" and doc.hook == "post-install" and container.get("args", [])[:2] == ["check", "api"]
-                and writes == {"create cert-manager.io/certificaterequests"})
-    return doc.kind == "Deployment" and not doc.hook and doc.domain == "kyverno"
+def upstream_dry_run(doc, pod, stage, container, writes):
+    # This exact upstream command uses a client with DryRun enabled.
+    return (doc.vendor and doc.domain == "cert-manager" and doc.namespace == "prt-cert-manager"
+            and doc.name == "cert-manager-startupapicheck" and doc.kind == "Job" and doc.hook == "post-install"
+            and pod.get("serviceAccountName") == doc.name and stage == "containers" and container["name"] == doc.name
+            and container.get("args", [])[:2] == ["check", "api"]
+            and writes == {"create cert-manager.io/certificaterequests"})
+
+
+def admitted_kyverno_pod(docs, doc, pod):
+    # Model only the checked, unconditional single removal. The Kubernetes
+    # evaluator in TestKyvernoPodGuards runs the actual CEL and JSONPatch.
+    rules = FIXTURE["kyverno_guards"]()
+    actual = [d.data for d in docs if d.domain == "openbao" and d.name in
+              {"iori-kyverno-fresh-install", "iori-kyverno-init-isolation"}]
+    init = pod.get("initContainers", [])
+    if (len(actual) != 4 or not all(rule in actual for rule in rules)
+            or doc.namespace != "prt-kyverno" or doc.kind != "Deployment" or not doc.vendor
+            or pod.get("serviceAccountName") != "kyverno-admission-controller"
+            or len(init) != 2 or init[0]["name"] != "install-iori-registry-helper" or init[1]["name"] != "kyverno-pre"
+            or not init[1]["image"].endswith("/iori/upstream/reg.kyverno.io/kyverno/kyvernopre:v1.20.0@sha256:"
+                                             "0b3ef40d1570c36b5f00c2847e48c1be80130af2eb97712f78f6fb225a064625")):
+        return pod
+    return {**pod, "initContainers": init[:1]}
 
 
 def unsafe_host_mount(doc, container, volume, mount):
@@ -278,6 +290,8 @@ def ownership_violations(docs):
         if doc.kind not in POD_KINDS:
             continue
         pod = pod_template(doc)["spec"]
+        if doc.domain == "kyverno" and doc.name == "kyverno-admission-controller":
+            pod = admitted_kyverno_pod(docs, doc, pod)
         volumes = {v["name"]: v for v in pod.get("volumes", [])}
         account = pod.get("serviceAccountName", "default")
         writes = set().union(*(write_rules(rule) for _, rule in access.permissions(doc.namespace, account)))
@@ -294,7 +308,7 @@ def ownership_violations(docs):
                         violations.append(f"{name} mounts Kubernetes host credentials or a runtime socket through {mount['name']}")
                 credential = access.credentials(doc, pod, container)
                 if (credential and writes and not lasting_owner(doc, pod, stage, container)
-                        and not upstream_bootstrap(doc, pod, stage, container, writes)):
+                        and not upstream_dry_run(doc, pod, stage, container, writes)):
                     violations.append(f"{name} has write or token issuance access through {account}: {', '.join(sorted(writes))}")
                 for event_name, event in (container.get("lifecycle") or {}).items():
                     command = " ".join(event.get("exec", {}).get("command", []))
@@ -360,6 +374,7 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         }.get(domain)
         flags = ()
         if domain == "kyverno":
+            fixture["install_kyverno_guards"](documents)
             flags = ("-f", str(fixture["SOURCE"] / "deploy/platform/kyverno/registry-helper.yaml"),
                      "--set-string", f"kyverno.admissionController.extraInitContainers[0].image={image}")
         if domain == "oci-publish":
@@ -385,6 +400,9 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 docs = list(self.render_releases(native))
                 self.assertEqual({doc.domain for doc in docs}, RELEASES)
                 self.assertFalse(violations := ownership_violations(docs), "\n" + "\n".join(violations))
+                for guard in ("iori-kyverno-fresh-install", "iori-kyverno-init-isolation"):
+                    stripped = [doc for doc in docs if doc.name != guard]
+                    self.assertTrue(any("initContainers/kyverno-pre" in problem for problem in ownership_violations(stripped)))
                 access = RenderedKubernetesAccess(docs)
                 token_rules = [(binding.namespace, rule) for binding, rule in access.permissions("prt-openbao", "openbao-platform-controller")
                                if {TOKEN_REQUEST, "*", "*/token"}.intersection(rule.get("resources", []))
@@ -411,6 +429,24 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                                       "--set-string", f"kyverno.admissionController.extraInitContainers[0].image={FIXTURE['IMAGE']}",
                                       "--set-string", "kyverno.admissionController.extraInitContainers[0].volumeMounts[1].mountPath=/other"),
                     error="requires an empty read-only volume at the Kubernetes token path")
+
+
+def kyverno_guard_fixture():
+    """Supply the real upstream Pod and both platform policies to the CEL test."""
+    case = KindStateOwnershipTests("test_active_release_ownership")
+    case.setUpClass()
+    try:
+        case.setUp()
+        docs = case.render_release("kyverno", False)
+        deployment, = [doc for doc in docs if doc.kind == "Deployment" and doc.name == "kyverno-admission-controller"]
+        pod = pod_template(deployment)
+        pod["metadata"].update({"name": "kyverno-admission-controller-test", "namespace": deployment.namespace})
+        policies = {obj["kind"]: obj for obj in FIXTURE["kyverno_guards"]()}
+        return {"pod": pod, **policies}
+    finally:
+        case.doCleanups()
+        case.tearDownClass()
+        case.doClassCleanups()
 
 
 def load_tests(loader, tests, pattern):

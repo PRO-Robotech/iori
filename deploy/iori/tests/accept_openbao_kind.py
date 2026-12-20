@@ -1963,6 +1963,32 @@ def verify_platform_keys(read):
             "invalid D5 lease signing key or installation")
 
 
+def verify_kyverno_startup(read):
+    ns = "prt-kyverno"
+    leases = read("-n", ns, "get", "leases.coordination.k8s.io").get("items")
+    require(isinstance(leases, list) and all(item.get("metadata", {}).get("name") not in
+            {"kyvernopre", "kyvernopre-lock"} for item in leases), "Kyverno ran the legacy cleanup election")
+    pods = read("-n", ns, "get", "pods").get("items")
+    require(isinstance(pods, list), "missing Kyverno Pod inventory")
+    admission = [p for p in pods if p.get("spec", {}).get("serviceAccountName") == "kyverno-admission-controller"]
+    require(admission, "missing Kyverno admission Pod")
+    for pod in admission:
+        spec, status = pod["spec"], pod.get("status", {})
+        init = spec.get("initContainers", [])
+        completed = status.get("initContainerStatuses", [])
+        require([c["name"] for c in init] == ["install-iori-registry-helper"]
+                and init[0].get("command") == ["/iori", "install-kyverno-registry-helper"]
+                and [c["name"] for c in completed] == ["install-iori-registry-helper"]
+                and completed[0].get("state", {}).get("terminated", {}).get("exitCode") == 0,
+                "Kyverno admission Pod has an unexpected or incomplete init container")
+        mounts = init[0].get("volumeMounts", [])
+        require(len(mounts) == 2 and {(m["name"], m["mountPath"], m.get("readOnly", False)) for m in mounts} == {
+                    ("iori-registry-helper-no-api-token", "/var/run/secrets/kubernetes.io/serviceaccount", True),
+                    ("iori-zot-helper", "/run/iori/registry-helper", False)}
+                and {v["name"] for v in spec.get("volumes", []) if "emptyDir" in v} >= {m["name"] for m in mounts},
+                "Kyverno registry helper can access material outside the local emptyDir volumes")
+
+
 def verify_no_installation_jobs(read):
     # CNPG and the workload controllers legitimately own runtime Jobs.
     for ns in ("prt-openbao", "prt-envoy", "prt-zot", "prt-kaname", "prt-oci-publish", "prt-iori"):
@@ -3098,6 +3124,7 @@ class Acceptance:
 
     def verify_controller_state(self):
         verify_no_installation_jobs(self.read_kube)
+        verify_kyverno_startup(self.read_kube)
         verify_platform_keys(self.read_kube)
         verify_kaname_publication(self.read_kube, self.registry)
 

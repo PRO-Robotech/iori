@@ -63,10 +63,28 @@ func TestKindCNPGAuditPolicy(t *testing.T) {
 		}
 	}
 
+	// Writer attribution requires audit metadata in prt-cnpg. Recording
+	// either body would expose the database login or a private TLS key.
 	for _, tc := range []struct{ name, method, path string }{
 		{"secret_create", http.MethodPost, "/api/v1/namespaces/prt-cnpg/secrets"},
-		{"secret_read", http.MethodGet, "/api/v1/namespaces/prt-cnpg/secrets/cnpg-app"},
 		{"secret_update", http.MethodPut, "/api/v1/namespaces/prt-cnpg/secrets/cnpg-app"},
+		{"secret_patch", http.MethodPatch, "/api/v1/namespaces/prt-cnpg/secrets/cnpg-app"},
+	} {
+		for _, actor := range actors {
+			t.Run(tc.name+"/"+actor.name, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, tc.path, nil)
+				attrs := cnpgAuditAttributes(t, req, actor.user)
+				if got := evaluator.EvaluatePolicyRule(attrs).Level; got != auditapi.LevelMetadata {
+					t.Fatalf("%s %s audit level is %q, want Metadata", tc.method, tc.path, got)
+				}
+			})
+		}
+	}
+	for _, tc := range []struct{ name, method, path string }{
+		{"secret_read", http.MethodGet, "/api/v1/namespaces/prt-cnpg/secrets/cnpg-app"},
+		{"secret_list", http.MethodGet, "/api/v1/namespaces/prt-cnpg/secrets"},
+		{"secret_delete", http.MethodDelete, "/api/v1/namespaces/prt-cnpg/secrets/cnpg-app"},
+		{"other_namespace_secret", http.MethodPost, "/api/v1/namespaces/prt-iori/secrets"},
 		{"pod_create", http.MethodPost, "/api/v1/namespaces/prt-cnpg/pods"},
 		{"non_resource", http.MethodGet, "/readyz"},
 		{"discovery", http.MethodGet, cnpg},

@@ -1,0 +1,91 @@
+# Only fresh installs are supported. Kyverno 3.10 includes a privileged
+# legacy cleanup step unconditionally. Admit the controller Pods without
+# that step, with only the unprivileged local registry helper remaining.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: iori-kyverno-fresh-install
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+        scope: Namespaced
+  matchConditions:
+    - name: kyverno-admission
+      expression: >-
+        request.namespace == 'prt-kyverno' && has(object.spec.serviceAccountName) &&
+        object.spec.serviceAccountName == 'kyverno-admission-controller'
+    - name: pinned-legacy-cleanup
+      expression: >-
+        has(object.spec.initContainers) && size(object.spec.initContainers) == 2 &&
+        object.spec.initContainers[0].name == 'install-iori-registry-helper' &&
+        object.spec.initContainers[1].name == 'kyverno-pre' &&
+        object.spec.initContainers[1].image.endsWith('/iori/upstream/reg.kyverno.io/kyverno/kyvernopre:v1.20.0@sha256:0b3ef40d1570c36b5f00c2847e48c1be80130af2eb97712f78f6fb225a064625')
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >-
+          [JSONPatch{op: 'remove', path: '/spec/initContainers/1'}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: iori-kyverno-fresh-install
+spec:
+  policyName: iori-kyverno-fresh-install
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: prt-kyverno
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-kyverno-init-isolation
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+        scope: Namespaced
+  matchConditions:
+    - name: kyverno-admission
+      expression: >-
+        request.namespace == 'prt-kyverno' && has(object.spec.serviceAccountName) &&
+        object.spec.serviceAccountName == 'kyverno-admission-controller'
+  validations:
+    - expression: >-
+        has(object.spec.initContainers) && size(object.spec.initContainers) == 1 &&
+        object.spec.initContainers[0].name == 'install-iori-registry-helper' &&
+        object.spec.initContainers[0].command == ['/iori', 'install-kyverno-registry-helper'] &&
+        size(object.spec.initContainers[0].volumeMounts) == 2 &&
+        object.spec.initContainers[0].volumeMounts.exists(m,
+          m.name == 'iori-registry-helper-no-api-token' &&
+          m.mountPath == '/var/run/secrets/kubernetes.io/serviceaccount' && m.readOnly) &&
+        object.spec.initContainers[0].volumeMounts.exists(m,
+          m.name == 'iori-zot-helper' && m.mountPath == '/run/iori/registry-helper') &&
+        object.spec.volumes.exists(v, v.name == 'iori-registry-helper-no-api-token' && has(v.emptyDir)) &&
+        object.spec.volumes.exists(v, v.name == 'iori-zot-helper' && has(v.emptyDir))
+      message: Kyverno admission only permits its local registry helper with isolated emptyDir mounts
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-kyverno-init-isolation
+spec:
+  policyName: iori-kyverno-init-isolation
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: prt-kyverno

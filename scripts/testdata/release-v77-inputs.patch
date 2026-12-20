@@ -2258,7 +2258,7 @@ index ec0f995165fffcc3036ee3d52a80df386ee57a92..b082c961aa56df7a8b28e7216f46dd3a
      - expression: >-
          request.namespace == {{ .Release.Namespace | toJson }} && request.name == 'iori-wal-genesis-intake' &&
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9d9fac3cc 100644
+index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..239204cd545d7a040b0e7f55ed6202ac9e1133c1 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -50,20 +50,13 @@ RELEASES = {
@@ -2340,7 +2340,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
      digest = admin.get("digest")
      require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
              and local.get("path") == "bin/iori" and client.name == "iori" and client.parent.name == "bin"
-@@ -1946,7 +1933,167 @@ def verify_console_candidate(read, client):
+@@ -1946,7 +1933,193 @@ def verify_console_candidate(read, client):
                      and (expected is None or image == expected) and actual[0].get("imageID") == image
                      and actual[0].get("ready") is True, "running admin image differs from the candidate")
              expected = image
@@ -2373,6 +2373,32 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
 +            and re.fullmatch(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", key)
 +            and ann.get("iori.pro-robotech.io/d5-public-key", key) == key,
 +            "invalid D5 lease signing key or installation")
++
++
++def verify_kyverno_startup(read):
++    ns = "prt-kyverno"
++    leases = read("-n", ns, "get", "leases.coordination.k8s.io").get("items")
++    require(isinstance(leases, list) and all(item.get("metadata", {}).get("name") not in
++            {"kyvernopre", "kyvernopre-lock"} for item in leases), "Kyverno ran the legacy cleanup election")
++    pods = read("-n", ns, "get", "pods").get("items")
++    require(isinstance(pods, list), "missing Kyverno Pod inventory")
++    admission = [p for p in pods if p.get("spec", {}).get("serviceAccountName") == "kyverno-admission-controller"]
++    require(admission, "missing Kyverno admission Pod")
++    for pod in admission:
++        spec, status = pod["spec"], pod.get("status", {})
++        init = spec.get("initContainers", [])
++        completed = status.get("initContainerStatuses", [])
++        require([c["name"] for c in init] == ["install-iori-registry-helper"]
++                and init[0].get("command") == ["/iori", "install-kyverno-registry-helper"]
++                and [c["name"] for c in completed] == ["install-iori-registry-helper"]
++                and completed[0].get("state", {}).get("terminated", {}).get("exitCode") == 0,
++                "Kyverno admission Pod has an unexpected or incomplete init container")
++        mounts = init[0].get("volumeMounts", [])
++        require(len(mounts) == 2 and {(m["name"], m["mountPath"], m.get("readOnly", False)) for m in mounts} == {
++                    ("iori-registry-helper-no-api-token", "/var/run/secrets/kubernetes.io/serviceaccount", True),
++                    ("iori-zot-helper", "/run/iori/registry-helper", False)}
++                and {v["name"] for v in spec.get("volumes", []) if "emptyDir" in v} >= {m["name"] for m in mounts},
++                "Kyverno registry helper can access material outside the local emptyDir volumes")
 +
 +
 +def verify_no_installation_jobs(read):
@@ -2509,7 +2535,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
 
 
  def verify_carrier_publication(read, package):
-@@ -1957,31 +2104,12 @@ def verify_carrier_publication(read, package):
+@@ -1957,31 +2130,12 @@ def verify_carrier_publication(read, package):
              and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid packaged carrier manifest reference")
      image = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + digest
 
@@ -2546,7 +2572,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
              "Zot carrier publication differs from the packaged manifest or signer")
      return image
 
-@@ -2063,7 +2191,7 @@ def verify_public_gateway_pods(read):
+@@ -2063,7 +2217,7 @@ def verify_public_gateway_pods(read):
          require([container.get("name") for container in init] == list(PUBLIC_GATEWAY_INIT_MOUNTS)
                  and len(init_statuses) == len(init) and {item.get("name") for item in init_statuses} == set(PUBLIC_GATEWAY_INIT_MOUNTS)
                  and all(item.get("state", {}).get("terminated", {}).get("exitCode") == 0 for item in init_statuses),
@@ -2555,7 +2581,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
          for container in init:
              verify_public_gateway_mounts(container, PUBLIC_GATEWAY_INIT_MOUNTS[container["name"]])
          containers = pod_spec.get("containers", [])
-@@ -2084,7 +2212,13 @@ def verify_public_gateway_pods(read):
+@@ -2084,7 +2238,13 @@ def verify_public_gateway_pods(read):
          verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True)})
          volumes = pod_spec.get("volumes", [])
          runtime_volumes = [volume for volume in volumes if volume.get("name") == "gateway"]
@@ -2570,7 +2596,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
          verify_public_gateway_runtime_projection(runtime_volumes[0])
      require(len(pod_uids) == 2, "public gateway Pod identities are not distinct")
 
-@@ -2411,10 +2545,10 @@ def verify_trust_manager_identity(pair):
+@@ -2411,10 +2571,10 @@ def verify_trust_manager_identity(pair):
 
 
  def verify_installed_certificates(items, managed=None, *, database=False):
@@ -2584,7 +2610,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
      total = sum(counts.values())
      unbound = {TENANT_DATABASE_ISSUER} if database else set()
      expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
-@@ -2480,6 +2614,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
+@@ -2480,6 +2640,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
      "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
      "object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"
  )
@@ -2597,7 +2623,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
  MANAGED_HTTPS_ADMISSION_RULES = [
      {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
       "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
-@@ -2503,9 +2643,11 @@ def verify_managed_https_admission_route(hook):
+@@ -2503,9 +2669,11 @@ def verify_managed_https_admission_route(hook):
      require(hook.get("name") == "managed-https-create.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
              and hook.get("sideEffects") == "NoneOnDryRun" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
              and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
@@ -2611,7 +2637,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
              "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
 
 
-@@ -2954,30 +3096,10 @@ class Acceptance:
+@@ -2954,30 +3122,11 @@ class Acceptance:
                                               "environmentId": env}, "assignment changed scope")
          return result
 
@@ -2641,12 +2667,13 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
 -                time.sleep(min(2, seconds_left(deadline, "timed out waiting for installation Job " + identity)))
 +    def verify_controller_state(self):
 +        verify_no_installation_jobs(self.read_kube)
++        verify_kyverno_startup(self.read_kube)
 +        verify_platform_keys(self.read_kube)
 +        verify_kaname_publication(self.read_kube, self.registry)
 
      def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
          self.scenario = scenario
-@@ -2994,10 +3116,12 @@ class Acceptance:
+@@ -2994,10 +3143,12 @@ class Acceptance:
          actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
          require(len(releases) == len(RELEASES) == 11 and actual == expected, "expected release inventory is not deployed")
          require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
@@ -2662,7 +2689,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..ffd46c30dce13fcc3dce0d43fb18caa9
          print("CHECK verified installed admin source", revision, flush=True)
          self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
          self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
-@@ -4738,6 +4862,16 @@ class Acceptance:
+@@ -4738,6 +4889,16 @@ class Acceptance:
                  "database access changed the workload service account")
          self.verify_database_delivery(address, revision, image, grant, uid)
          self.verify_live_usage(console, address, revision)
@@ -3428,7 +3455,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..c3b10c24614c91714e6066dc3f898d7f
               "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
              {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca494de3cc7 100644
+index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..80216a26a9fad3bccec49b950699965161bfc7d8 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -52,7 +52,8 @@ def installed_profile():
@@ -3679,7 +3706,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
      def test_database_ingress_pins_logical_version_owner_and_port(self):
          prefix = "iori.pro-robotech.io/"
          cluster = "iori-" + "a" * 24 + "-pg"
-@@ -5249,57 +5293,118 @@ print(json.dumps({"status": "verified", "next": "synthetic next command"}), flus
+@@ -5249,57 +5293,148 @@ print(json.dumps({"status": "verified", "next": "synthetic next command"}), flus
 
  class AcceptanceInputTest(unittest.TestCase):
      @staticmethod
@@ -3789,6 +3816,36 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
 +                with self.assertRaises(acceptance.AcceptanceFailure):
 +                    acceptance.verify_platform_keys(read)
 +
++    def test_kyverno_admission_accepts_only_local_init_without_legacy_cleanup(self):
++        init = {"name": "install-iori-registry-helper", "command": ["/iori", "install-kyverno-registry-helper"],
++                "volumeMounts": [{"name": "iori-registry-helper-no-api-token", "readOnly": True,
++                                  "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"},
++                                 {"name": "iori-zot-helper", "mountPath": "/run/iori/registry-helper"}]}
++        pod = {"spec": {"serviceAccountName": "kyverno-admission-controller", "initContainers": [init],
++                        "volumes": [{"name": m["name"], "emptyDir": {}} for m in init["volumeMounts"]]},
++               "status": {"initContainerStatuses": [{"name": init["name"], "state": {"terminated": {"exitCode": 0}}}]}}
++        def read(flag, ns, action, resource):
++            self.assertEqual((flag, ns, action), ("-n", "prt-kyverno", "get"))
++            return {"items": inventory[resource]}
++
++        valid = {"pods": [pod], "leases.coordination.k8s.io": [{"metadata": {"name": "kyverno"}}]}
++        inventory = deepcopy(valid)
++        acceptance.verify_kyverno_startup(read)
++        for fault, change in {
++                "missing": lambda d: d["pods"].clear(),
++                "cleanup": lambda d: d["pods"][0]["spec"]["initContainers"].append({"name": "kyverno-pre"}),
++                "token": lambda d: d["pods"][0]["spec"]["volumes"][0].pop("emptyDir"),
++                "writable": lambda d: d["pods"][0]["spec"]["initContainers"][0]["volumeMounts"][0].pop("readOnly"),
++                "running": lambda d: d["pods"][0]["status"]["initContainerStatuses"][0]["state"].clear(),
++                "legacy lease": lambda d: d["leases.coordination.k8s.io"].append({"metadata": {"name": "kyvernopre"}}),
++                "legacy lock": lambda d: d["leases.coordination.k8s.io"].append({"metadata": {"name": "kyvernopre-lock"}}),
++        }.items():
++            with self.subTest(fault=fault):
++                inventory = deepcopy(valid)
++                change(inventory)
++                with self.assertRaises(acceptance.AcceptanceFailure):
++                    acceptance.verify_kyverno_startup(read)
++
 +    def test_setup_jobs_rejected_without_rejecting_cnpg_or_workload_jobs(self):
 +        def read(flag, ns, action, resource):
 +            self.assertEqual((flag, action, resource), ("-n", "get", "jobs.batch"))
@@ -3846,7 +3903,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
 
      def test_context_mismatch_stops_before_helm_or_port_forward(self):
          with (
-@@ -5323,14 +5428,16 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5323,14 +5458,16 @@ class AcceptanceInputTest(unittest.TestCase):
          releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                      for ns, names in acceptance.RELEASES.items() for name in names]
          checks = Mock()
@@ -3865,7 +3922,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
              patch.object(acceptance, "verify_console_candidate", checks.admin),
              patch.object(acceptance, "verify_carrier_publication", checks.carrier),
              patch.object(acceptance, "verify_installed_certificates", checks.certificates),
-@@ -5345,9 +5452,9 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5345,9 +5482,9 @@ class AcceptanceInputTest(unittest.TestCase):
          self.assertEqual(checks.mock_calls, [
              call.output("kubectl", "config", "current-context"),
              call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
@@ -3878,7 +3935,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
              call.carrier(runner.read_kube, Path("/fixture")),
              call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
              call.certificates([], database=True),
-@@ -5414,7 +5521,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5414,7 +5551,7 @@ class AcceptanceInputTest(unittest.TestCase):
              parsed = acceptance.arguments()
          self.assertEqual(parsed[3:], ("all", (prior, web)))
          runner = acceptance.Acceptance()
@@ -3887,7 +3944,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
          runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
          events = []
          runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(("inventory", targets)))
-@@ -5431,7 +5538,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5431,7 +5568,8 @@ class AcceptanceInputTest(unittest.TestCase):
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
                patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
@@ -3897,7 +3954,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
                patch.object(acceptance, "verify_carrier_publication"),
                patch.object(acceptance, "verify_public_gateway"),
                patch.object(acceptance, "verify_admission_transport") as admission,
-@@ -5480,7 +5588,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5480,7 +5618,7 @@ class AcceptanceInputTest(unittest.TestCase):
              parsed = acceptance.arguments()
          self.assertEqual(parsed[3:], ("admin-auth-context", ()))
          runner = acceptance.Acceptance()
@@ -3906,7 +3963,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
          runner.verify_certificate_inventory = Mock()
          runner.admin_auth_context = Mock()
          runner.deploy_as_fresh_user = Mock()
-@@ -5489,7 +5597,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5489,7 +5627,8 @@ class AcceptanceInputTest(unittest.TestCase):
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
                patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
@@ -3916,7 +3973,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
                patch.object(acceptance, "verify_carrier_publication"),
                patch.object(acceptance, "read_bundle_ca", return_value=b"public-ca"),
                patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
-@@ -5511,7 +5620,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5511,7 +5650,7 @@ class AcceptanceInputTest(unittest.TestCase):
              parsed = acceptance.arguments()
          self.assertEqual(parsed[3:], ("revocation", routes))
          runner = acceptance.Acceptance()
@@ -3925,7 +3982,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..d7c023c491edb50ea896ca53456dbca4
          runner.verify_certificate_inventory = Mock()
          runner.deploy_as_fresh_user = Mock()
          runner.account_replay = Mock()
-@@ -5519,7 +5628,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5519,7 +5658,8 @@ class AcceptanceInputTest(unittest.TestCase):
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
                patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
@@ -8809,10 +8866,10 @@ index 0eb1b173866b21b798f2517835bdd24f30dc1fb8..04fd2de6065a2e87ebb01fac657d9582
 +            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
 +            readOnly: true
 diff --git a/deploy/platform/kyverno/templates/installation.yaml b/deploy/platform/kyverno/templates/installation.yaml
-index 80b6400739346d5fbcbc2db92f5c61a4a295d77f..6a5fea935afc57b775226b353be66ef4c95771ba 100644
+index 80b6400739346d5fbcbc2db92f5c61a4a295d77f..97bf805dddff96c3bdf52f3ff421400fae8e0356 100644
 --- a/deploy/platform/kyverno/templates/installation.yaml
 +++ b/deploy/platform/kyverno/templates/installation.yaml
-@@ -11,3 +11,10 @@
+@@ -11,3 +11,47 @@
                  (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` ($helper.image | default ""))) -}}
    {{- fail "Kyverno requires the pinned Iori registry helper and its install command" -}}
  {{- end -}}
@@ -8822,6 +8879,43 @@ index 80b6400739346d5fbcbc2db92f5c61a4a295d77f..6a5fea935afc57b775226b353be66ef4
 +{{- if not (and (deepEqual $helper.volumeMounts $mounts)
 +                (has (dict "name" $isolation "emptyDir" (dict)) .Values.kyverno.admissionController.extraVolumes)) -}}
 +  {{- fail "Kyverno registry helper requires an empty read-only volume at the Kubernetes token path" -}}
++{{- end -}}
++{{/* A missing or modified guard would let an upstream migration run with
++     the permissions of the live admission controller. Read before install. */}}
++{{- $policies := required "missing Kyverno Pod guards" (.Files.Get "files/platform/kyverno-admission-pods.yaml") -}}
++{{- $objects := splitList "\n---\n" $policies -}}
++{{- if ne (len $objects) 4 }}{{ fail "incomplete Kyverno Pod guards" }}{{ end -}}
++{{- range $doc := $objects -}}
++  {{- $want := $doc | fromYaml -}}
++  {{- $got := lookup $want.apiVersion $want.kind "" $want.metadata.name | default dict -}}
++  {{- $meta := $got.metadata | default dict -}}
++  {{- $annotations := $meta.annotations | default dict -}}
++  {{- if not (and (eq $got.apiVersion $want.apiVersion) (eq $got.kind $want.kind)
++                  (eq $meta.name $want.metadata.name) $meta.uid $meta.resourceVersion
++                  (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
++                  (eq (get ($meta.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
++                  (eq (get $annotations "meta.helm.sh/release-name") "openbao")
++                  (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")) -}}
++    {{- fail (printf "Kyverno requires OpenBao's installed %s %s" $want.kind $want.metadata.name) -}}
++  {{- end -}}
++  {{- $actual := deepCopy $got.spec -}}
++  {{- if hasSuffix "Binding" $want.kind -}}
++    {{- if eq $actual.matchResources.matchPolicy "Equivalent" -}}
++      {{- $_ := unset $actual.matchResources "matchPolicy" -}}
++    {{- end -}}
++    {{- if empty $actual.matchResources.objectSelector -}}
++      {{- $_ := unset $actual.matchResources "objectSelector" -}}
++    {{- end -}}
++  {{- else -}}
++    {{- range $field := list "namespaceSelector" "objectSelector" -}}
++      {{- if empty (get $actual.matchConstraints $field) -}}
++        {{- $_ := unset $actual.matchConstraints $field -}}
++      {{- end -}}
++    {{- end -}}
++  {{- end -}}
++  {{- if not (deepEqual $want.spec $actual) -}}
++    {{- fail (printf "unexpected Kyverno Pod guard %s %s" $want.kind $want.metadata.name) -}}
++  {{- end -}}
 +{{- end -}}
 diff --git a/deploy/platform/kyverno/values.yaml b/deploy/platform/kyverno/values.yaml
 index 5c2c9ef309d97ecd1b9f731981a604b94b3eae25..512fd54f684a037773de826b6f22687e963af260 100644
@@ -10531,6 +10625,107 @@ index e7e2e98f1d776bd942b45ad6102161044de30741..3b6da53826420697b228526323170af1
          ):
              wrong = deepcopy(role)
              wrong["rules"][0][field] = value
+diff --git a/deploy/platform/openbao/tests/admission/go.mod b/deploy/platform/openbao/tests/admission/go.mod
+index f045dd9c5f63d85fad4b4471ec180b2806039604..18b7282a1cc2c2bdf6daa0e31ef7bc4974c4c0db 100644
+--- a/deploy/platform/openbao/tests/admission/go.mod
++++ b/deploy/platform/openbao/tests/admission/go.mod
+@@ -15,6 +15,8 @@ require (
+ 	github.com/beorn7/perks v1.0.1 // indirect
+ 	github.com/blang/semver/v4 v4.0.0 // indirect
+ 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
++	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
++	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
+ 	github.com/fxamacker/cbor/v2 v2.9.1 // indirect
+ 	github.com/go-logr/logr v1.4.3 // indirect
+ 	github.com/go-openapi/jsonpointer v1.0.0 // indirect
+@@ -32,6 +34,7 @@ require (
+ 	github.com/go-openapi/swag/typeutils v0.27.1 // indirect
+ 	github.com/go-openapi/swag/yamlutils v0.27.1 // indirect
+ 	github.com/google/gnostic-models v0.7.0 // indirect
++	github.com/google/uuid v1.6.0 // indirect
+ 	github.com/json-iterator/go v1.1.12 // indirect
+ 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
+ 	github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee // indirect
+@@ -49,13 +52,18 @@ require (
+ 	go.yaml.in/yaml/v3 v3.0.4 // indirect
+ 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f // indirect
+ 	golang.org/x/net v0.57.0 // indirect
++	golang.org/x/oauth2 v0.36.0 // indirect
+ 	golang.org/x/sync v0.22.0 // indirect
+ 	golang.org/x/sys v0.47.0 // indirect
++	golang.org/x/term v0.45.0 // indirect
+ 	golang.org/x/text v0.40.0 // indirect
++	golang.org/x/time v0.15.0 // indirect
+ 	google.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa // indirect
+ 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
+ 	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
++	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
+ 	gopkg.in/inf.v0 v0.9.1 // indirect
++	k8s.io/client-go v0.37.0 // indirect
+ 	k8s.io/component-base v0.37.0 // indirect
+ 	k8s.io/klog/v2 v2.140.0 // indirect
+ 	k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad // indirect
+diff --git a/deploy/platform/openbao/tests/admission/go.sum b/deploy/platform/openbao/tests/admission/go.sum
+index 432b3f04720283ea867a7cc29a1a3ddc3a851e06..f1b81653618640465d7119020b86860c6d2070c2 100644
+--- a/deploy/platform/openbao/tests/admission/go.sum
++++ b/deploy/platform/openbao/tests/admission/go.sum
+@@ -11,6 +11,10 @@ github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XL
+ github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
+ github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
++github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=
++github.com/emicklei/go-restful/v3 v3.13.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
+ github.com/fxamacker/cbor/v2 v2.9.1 h1:2rWm8B193Ll4VdjsJY28jxs70IdDsHRWgQYAI80+rMQ=
+ github.com/fxamacker/cbor/v2 v2.9.1/go.mod h1:vM4b+DJCtHn+zz7h3FFp/hDAI9WNWCsZj23V5ytsSxQ=
+ github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=
+@@ -48,6 +52,8 @@ github.com/google/cel-go v0.29.2/go.mod h1:X0bD6iVNR8pkROSOoHVdgTkzmRcosof7WQqCD
+ github.com/google/gnostic-models v0.7.0 h1:qwTtogB15McXDaNqTZdzPJRHvaVJlAl+HVQnLmJEJxo=
+ github.com/google/gnostic-models v0.7.0/go.mod h1:whL5G0m6dmc5cPxKc5bdKdEN3UjI7OUGxBlw57miDrQ=
+ github.com/google/gofuzz v1.0.0/go.mod h1:dBl0BpW6vV/+mYPU4Po3pmUjxk6FQPldtuIdl/M65Eg=
++github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
++github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+ github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
+ github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
+ github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
+@@ -90,12 +96,18 @@ golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f h1:W3F4c+6OLc6H2lb//N1q4WpJk
+ golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f/go.mod h1:J1xhfL/vlindoeF/aINzNzt2Bket5bjo9sdOYzOsU80=
+ golang.org/x/net v0.57.0 h1:K5+3DljvIuDG9/Jv9rvyMywYNFCQ9RSUY6OOTTkT+tE=
+ golang.org/x/net v0.57.0/go.mod h1:KpXc8iv+r3XplLAG/f7Jsf9RPszJzdR0f58q9vGOuEU=
++golang.org/x/oauth2 v0.36.0 h1:peZ/1z27fi9hUOFCAZaHyrpWG5lwe0RJEEEeH0ThlIs=
++golang.org/x/oauth2 v0.36.0/go.mod h1:YDBUJMTkDnJS+A4BP4eZBjCqtokkg1hODuPjwiGPO7Q=
+ golang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=
+ golang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=
+ golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
+ golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/term v0.45.0 h1:NwWyBmoJCbfTHpxrWoZ9C6/VxOf7ic219I8xZZFdrf0=
++golang.org/x/term v0.45.0/go.mod h1:9aqxs0blBcrm/n0L9QW0aRVD+ktan8ssZromtqJC43w=
+ golang.org/x/text v0.40.0 h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=
+ golang.org/x/text v0.40.0/go.mod h1:hpnzDAfGV753zIKo+wk3u1bVKCGPbrnF7+7LBF/UHVY=
++golang.org/x/time v0.15.0 h1:bbrp8t3bGUeFOx08pvsMYRTCVSMk89u4tKbNOZbp88U=
++golang.org/x/time v0.15.0/go.mod h1:Y4YMaQmXwGQZoFaVFk4YpCt4FLQMYKZe9oeV/f4MSno=
+ google.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa h1:Kjn0N0tCrDgiAFW+lGO4JZ3ck44CehvJQMAwj9QF0G8=
+ google.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa/go.mod h1:q4lMZS6kskjT5HvCPrnnypcDPVJqT/f4nfxmkE7gryY=
+ google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa h1:mZHHdPZl0dbGHCflZgAq/Q468DWVFcU2whhB2KAo8fk=
+@@ -103,6 +115,8 @@ google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa/go.
+ google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af h1:+5/Sw3GsDNlEmu7TfklWKPdQ0Ykja5VEmq2i817+jbI=
+ google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
++gopkg.in/evanphx/json-patch.v4 v4.13.0 h1:czT3CmqEaQ1aanPc5SdlgQrrEIb8w/wwCvWWnfEbYzo=
++gopkg.in/evanphx/json-patch.v4 v4.13.0/go.mod h1:p8EYWUEYMpynmqDbY58zCKCFZw8pRWMG4EsWvDvM72M=
+ gopkg.in/inf.v0 v0.9.1 h1:73M5CoZyi3ZLMOyDlQh031Cx6N9NDJ2Vvfl76EDAgDc=
+ gopkg.in/inf.v0 v0.9.1/go.mod h1:cWUDdTG/fYaXco+Dcufb5Vnc6Gp2YChqWtbxRZE0mXw=
+ k8s.io/api v0.37.0 h1:Z//Vj9N7RA/yS2sDmxyeo7h+RR4zbUrd2vrd3Z0TbB4=
+@@ -111,6 +125,8 @@ k8s.io/apimachinery v0.37.0 h1:Np2AbDtf8x6RDHiD8T9LbKJ9gaegeVNa8yNm5FuGKm0=
+ k8s.io/apimachinery v0.37.0/go.mod h1:RN3nhprFSCxOi5Selxd7oMTXOe/c+ZbcE7Im+TS2zkE=
+ k8s.io/apiserver v0.37.0 h1:TXg7OxsOWrAH8J4Zi/gBAZuMw1Dfdd+6cca2h4qjRqo=
+ k8s.io/apiserver v0.37.0/go.mod h1:OddHDF4gy9qyIb8o/3+qaeP6S0vEObWLgOygVqXksv0=
++k8s.io/client-go v0.37.0 h1:nsN31fy8wBySuZ+QRnKmrjRSQLOG2rvoGN0tKd12zhQ=
++k8s.io/client-go v0.37.0/go.mod h1:FcGqw+Ll/gNQiq+nPGY1Oyt9y7SgDh1d3MW3RFDEbn0=
+ k8s.io/component-base v0.37.0 h1:3SdSa4+itMdFTDFTeR8CxKGmSTSMXFlKL4ky8OqjguM=
+ k8s.io/component-base v0.37.0/go.mod h1:LjOebp4R9y6LODWZQv102ZQxGheLcDO2ZJLAw6bbh4I=
+ k8s.io/klog/v2 v2.140.0 h1:Tf+J3AH7xnUzZyVVXhTgGhEKnFqye14aadWv7bzXdzc=
 diff --git a/deploy/platform/openbao/tests/bootstrap.py b/deploy/platform/openbao/tests/bootstrap.py
 index 65832331d71f9c8c18edeffdd43a9252127333e3..1dfb7c8c5c8a87612fa005d7a7aab11364c98116 100644
 --- a/deploy/platform/openbao/tests/bootstrap.py
@@ -12650,7 +12845,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa9131abb9eee 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f46b649cf 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,6 +1,10 @@
@@ -12726,7 +12921,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
  Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
-@@ -119,42 +126,42 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -119,42 +126,44 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
 
  ## Последовательность установки
 
@@ -12758,6 +12953,8 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
 -У Kaname и издателя образов параметр `--wait-for-jobs` гарантирует, что следующая установка сможет проверить опубликованные идентификаторы и открытые ключи. У Iori он также дожидается завершения начальной настройки. Для OpenBao этот параметр не используется. Его Job `openbao-authorization-controller` ждёт регистрации OAuth-клиента `vault` последним релизом. После установки Iori приёмка проверяет восемь обычных установочных Job, включая этот. Helm hooks учитываются отдельно.
 +Каждая команда ждёт готовности релиза. Контроллер платформы связывает квитанцию модели Kaname с реальными UID и состоянием PostgreSQL. Перед готовностью `application-publisher` сверяет закреплённый OCI-образ лаунчера в Zot, его подпись и открытое подтверждение. Дальнейшие установки читают эти данные. Для настройки не требуется запускать Job или изменять Kubernetes вручную.
++
++В [штатном чарте Kyverno 3.10.0](https://github.com/kyverno/kyverno/blob/v1.20.0/charts/kyverno/templates/admission-controller/deployment.yaml) есть обязательный init-контейнер `kyverno-pre`. Он [выбирает лидера и очищает данные старой установки](https://github.com/kyverno/kyverno/blob/v1.20.0/cmd/kyverno-init/main.go). На чистом Kind старая установка отсутствует. Вместе с защитой служебных учётных записей Helm в релизе OpenBao устанавливает политики `iori-kyverno-fresh-install` и `iori-kyverno-init-isolation` с их привязками. Перед установкой Kyverno его родительский чарт читает все четыре объекта и сверяет владельца и спецификации. При создании Pod только для `prt-kyverno/kyverno-admission-controller` встроенная [MutatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/) исключает из шаблона закреплённую версию `kyverno-pre`. ValidatingAdmissionPolicy требует единственный локальный помощник реестра с двумя томами `emptyDir`. В Deployment остаётся исходный шаблон вендора. Приёмка проверяет запущенные Pod и отсутствие Lease `kyvernopre` и `kyvernopre-lock`. Этот профиль предназначен только для новой установки.
 
 -У Envoy параметр `--no-hooks` отключает штатную генерацию закрытых ключей. Имена TLS Secret заполняет cert-manager. Релиз `iori` объявляет CRD, закрытый `WALAdmission` поколения 0 и единственный Cluster с двумя экземплярами PostgreSQL. Штатный init-контейнер прокси связывает запись допуска с реальными UID кластера, дисков и реплик. Клиенты получают сетевой доступ к БД после подтверждения исходного WAL. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
 +У Envoy флаг `--no-hooks` отключает штатную генерацию закрытых ключей. TLS Secret заполняет cert-manager. Helm создаёт CRD, закрытый `WALAdmission` поколения 0, исходную NetworkPolicy и единственный Cluster Iori из двух экземпляров PostgreSQL. `iori-controller` сверяет UID кластера, дисков и экземпляров, подтверждает репликацию исходного WAL и меняет список разрешённых клиентов. `iori-migrate --require-wal` в Pod API читает допуск, выполняет SQL и завершается. У него нет полномочий изменять объекты Kubernetes. [Условия допуска и поведение при отказе](openbao-bootstrap-calls.md#как-открывается-доступ-к-postgresql). В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
@@ -12782,7 +12979,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
  4. В самом релизе OpenBao первый Vault Issuer работает через начальный TLS на порту 8215. Для `bao-managed-https-issuer-server` контроллер платформы после сверки каталога устанавливает новое TLS-соединение с OpenBao на порту 8200, доверяя только `trust-openbao-server`. Он публикует тот же публичный CA в `prt-openbao/openbao-serving-ca` только после успешной проверки `GET /v1/sys/health`. cert-manager наблюдает за именованным `caBundleSecretRef`. Поэтому создание Secret становится сигналом повторить проверку Issuer с уже действующей цепочкой. В последующих релизах родительский чарт берёт `caBundle` из проверенного результата `trust-openbao-server`. cert-manager получает короткоживущий токен нужного ServiceAccount и выпускает сертификат через именованную роль PKI в OpenBao. Вебхукам Kubernetes доверие доставляет cainjector по аннотации.
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
-@@ -174,7 +181,7 @@ Vector на каждом узле читает журналы контейнер
+@@ -174,7 +183,7 @@ Vector на каждом узле читает журналы контейнер
 
  ### Имена и границы доступа
 
@@ -12791,7 +12988,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
  | Пример | Кто предъявляет сертификат |
  |---|---|
-@@ -185,9 +192,9 @@ Vector на каждом узле читает журналы контейнер
+@@ -185,9 +194,9 @@ Vector на каждом узле читает журналы контейнер
  | `tls-envoy-peer` | Участник обмена, которому нужны оба назначения TLS. |
  | `tls-iori-controller-workload-signer` | Контроллер для подписи подтверждения. У ключа нет назначения TLS. |
 
@@ -12803,7 +13000,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
  ### DNS для обращений к владельцу WAL
 
-@@ -205,22 +212,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
+@@ -205,22 +214,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
  В профиле с отдельным [хранилищем аудита OpenBao](../product/production/openbao-platform.md) к StatefulSet подключается PVC `audit` на 2 GiB с доступом ReadWriteOnce. Проверьте состояние `Bound` и отдельный том `data` для PebbleDB. Установочный контейнер создаёт закрытый каталог на диске аудита. Журнал не нужно передавать в консоль пользователя или монтировать вместе с данными OpenBao в Iori.
 
@@ -12835,7 +13032,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
  ## Приёмка чартов
 
-@@ -232,7 +238,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
+@@ -232,7 +240,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
  python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout
  ```
 
@@ -12844,7 +13041,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..bab18cdc05812c6fa662d766a33aa913
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
-@@ -272,11 +278,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -272,11 +280,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Через 45 секунд после успешной проверки всего списка контроллер при очередном опросе начинает следующую полную проверку назначений. Одно чтение списка не продлевает готовность. Ошибка получения списка снимает готовность и останавливает выдачу новых задач. При подтверждённой смене ревизии контроллер приостанавливает выдачу задач для затронутого приложения на время повторного обхода. Остальные приложения продолжают свои проверки. Маркер готовности действует две минуты.
 

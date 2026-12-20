@@ -312,6 +312,7 @@ V78_PLATFORM_ADDITIONS = (
     "deploy/platform/kaname/templates/postgresql-ingress.yaml",
     "deploy/platform/openbao/templates/_native-job-signing.tpl",
     "deploy/platform/openbao/templates/certificate-publication-prerequisites.yaml",
+    "deploy/platform/openbao/templates/kyverno-admission-pods.yaml",
     "deploy/platform/openbao/templates/platform-key-publication.yaml",
 )
 
@@ -320,7 +321,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "1a185cb96b5b36fe7527863efa9193121f0891c9c6a00d0d29c6e3634391b2c5")
+    return checked_inputs(previous, "d715c462dd0ba8e4335e7a2cd4f2423b0d8d76ebc46b58eb8b2f417edfe06db2")
 
 
 @cache

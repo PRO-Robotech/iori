@@ -5353,6 +5353,36 @@ class AcceptanceInputTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure):
                     acceptance.verify_platform_keys(read)
 
+    def test_kyverno_admission_accepts_only_local_init_without_legacy_cleanup(self):
+        init = {"name": "install-iori-registry-helper", "command": ["/iori", "install-kyverno-registry-helper"],
+                "volumeMounts": [{"name": "iori-registry-helper-no-api-token", "readOnly": True,
+                                  "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"},
+                                 {"name": "iori-zot-helper", "mountPath": "/run/iori/registry-helper"}]}
+        pod = {"spec": {"serviceAccountName": "kyverno-admission-controller", "initContainers": [init],
+                        "volumes": [{"name": m["name"], "emptyDir": {}} for m in init["volumeMounts"]]},
+               "status": {"initContainerStatuses": [{"name": init["name"], "state": {"terminated": {"exitCode": 0}}}]}}
+        def read(flag, ns, action, resource):
+            self.assertEqual((flag, ns, action), ("-n", "prt-kyverno", "get"))
+            return {"items": inventory[resource]}
+
+        valid = {"pods": [pod], "leases.coordination.k8s.io": [{"metadata": {"name": "kyverno"}}]}
+        inventory = deepcopy(valid)
+        acceptance.verify_kyverno_startup(read)
+        for fault, change in {
+                "missing": lambda d: d["pods"].clear(),
+                "cleanup": lambda d: d["pods"][0]["spec"]["initContainers"].append({"name": "kyverno-pre"}),
+                "token": lambda d: d["pods"][0]["spec"]["volumes"][0].pop("emptyDir"),
+                "writable": lambda d: d["pods"][0]["spec"]["initContainers"][0]["volumeMounts"][0].pop("readOnly"),
+                "running": lambda d: d["pods"][0]["status"]["initContainerStatuses"][0]["state"].clear(),
+                "legacy lease": lambda d: d["leases.coordination.k8s.io"].append({"metadata": {"name": "kyvernopre"}}),
+                "legacy lock": lambda d: d["leases.coordination.k8s.io"].append({"metadata": {"name": "kyvernopre-lock"}}),
+        }.items():
+            with self.subTest(fault=fault):
+                inventory = deepcopy(valid)
+                change(inventory)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_kyverno_startup(read)
+
     def test_setup_jobs_rejected_without_rejecting_cnpg_or_workload_jobs(self):
         def read(flag, ns, action, resource):
             self.assertEqual((flag, action, resource), ("-n", "get", "jobs.batch"))

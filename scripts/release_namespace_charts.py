@@ -178,6 +178,12 @@ def members(source, item):
         for name in templates:
             add("templates/platform/" + name, common / name)
 
+    # Archived charts predate Pod admission. Whenever the installation guard
+    # refers to this file, require the same bytes used by OpenBao.
+    guards = "files/platform/kyverno-admission-pods.yaml"
+    if item.domain == "kyverno" and guards.encode() in files["templates/installation.yaml"]:
+        add(guards, source / PLATFORM / "openbao/templates/kyverno-admission-pods.yaml")
+
     if item.domain == "kaname":
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             add("files/authority/" + name, source / "deploy/kaname" / name)

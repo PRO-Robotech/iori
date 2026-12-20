@@ -162,6 +162,30 @@ def configmap_references(value):
             yield from configmap_references(child)
 
 
+def kyverno_guards():
+    return list(yaml.safe_load_all((SOURCE / charts.PLATFORM / "openbao/templates/kyverno-admission-pods.yaml").read_text()))
+
+
+def install_kyverno_guards(documents):
+    api = "/apis/admissionregistration.k8s.io/v1"
+    resources = documents[api]["resources"]
+    for doc in kyverno_guards():
+        kind = doc["kind"]
+        resource = kind.lower() + "s" if kind.endswith("Binding") else kind.lower()[:-1] + "ies"
+        if not any(item["name"] == resource for item in resources):
+            resources.append({"name": resource, "kind": kind, "namespaced": False, "verbs": ["get"]})
+        meta, spec = doc["metadata"], doc["spec"]
+        meta.update({"uid": fixture.UID, "resourceVersion": "1",
+                     "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                     "annotations": {"meta.helm.sh/release-name": "openbao",
+                                     "meta.helm.sh/release-namespace": "prt-openbao"}})
+        if kind.endswith("Binding"):
+            spec["matchResources"].update({"matchPolicy": "Equivalent", "objectSelector": {}})
+        else:
+            spec["matchConstraints"].update({"namespaceSelector": {}, "objectSelector": {}})
+        documents[f"{api}/{resource}/{meta['name']}"] = doc
+
+
 def install_pki(documents, inventory):
     keys = {key for key, _ in trust_bundle_plan(inventory).values()}
     return trust.install(documents, fixture.UID, {key: trust.pem(key) for key in keys})
@@ -284,6 +308,7 @@ class NamespaceChartTests(unittest.TestCase):
         }
         docs[slices] = {"kind": "EndpointSliceList", "apiVersion": "discovery.k8s.io/v1", "items": [endpoint]}
         install_d5_admission_guards(docs)
+        install_kyverno_guards(docs)
 
     def render(self, domain, *, error=None, values=None, release=None, flags=()):
         item = PLAN[domain]
@@ -2924,6 +2949,12 @@ class NamespaceChartTests(unittest.TestCase):
         image = f"kyverno.admissionController.extraInitContainers[0].image={IMAGE}"
         docs = self.render(item.domain, flags=["-f", str(helper), "--set-string", image])
         self.render(item.domain, error="Kyverno requires the pinned Iori registry helper", flags=["--set-string", image])
+        guard = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings/iori-kyverno-init-isolation"
+        obj = self.server.documents.pop(guard)
+        self.render(item.domain, error="Kyverno requires OpenBao's installed", flags=["-f", str(helper), "--set-string", image])
+        obj["spec"]["validationActions"] = ["Audit"]
+        self.server.documents[guard] = obj
+        self.render(item.domain, error="unexpected Kyverno Pod guard", flags=["-f", str(helper), "--set-string", image])
         self.assertNotIn(("Job", "bao-kyverno-profile"), docs)
         self.assertEqual(set(docs["ConfigMap", "iori-zot-admission-ca"]["data"]), {"docker-config.json"})
         self.assertIn('"name": "trust-zot-server"', json.dumps(docs["Deployment", "kyverno-admission-controller"]))
