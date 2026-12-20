@@ -64,6 +64,51 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 	}
 }
 
+func TestNativeJobMigrationRenderedProfileUsesTheInstalledAuthorities(t *testing.T) {
+	dir := os.Getenv("IORI_TEST_NATIVE_JOB_V3_PROFILE_DIR")
+	if dir == "" {
+		t.Skip("requires the fixture's rendered V3 delivery profile")
+	}
+	cfg := readNativeJobRenderedProfile(t, dir, "delivery-v3", func(cfg *workloadDeliveryOwnerConfiguration, raw []byte) error {
+		return cfg.installedPublicReferences().resolveWithLoader(raw, func() (map[string]string, error) { return publicPinFixture(22), nil })
+	})
+	cnpg := readNativeJobRenderedProfile[assignmentDatabaseCNPGFile](t, dir, "cnpg-v3", nil)
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	migration := cfg.NativeJobMigration
+	if migration == nil || cnpg.Migration == nil || !cnpg.Kubernetes.ManagedQualification ||
+		!jwsv1.ValidJTI(cnpg.Migration.BootstrapUID) || migration.Stage.Owner.PeerURI != cnpgMigrationStageServerURI ||
+		migration.DatabaseProof.Owner.Origin != nativeMigrationDatabaseOrigin || migration.DatabaseProof.Owner.PeerURI != nativeMigrationDatabaseURI ||
+		migration.DatabaseProof.Owner.TLS == migration.Stage.Owner.TLS || migration.Capture.Owner.TLS != migration.Stage.Owner.TLS ||
+		migration.Lease.WAL != cfg.NativeObservation.WAL {
+		t.Fatal("the rendered migration profile does not join the installed authorities")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*workloadDeliveryOwnerConfiguration, *NativeCNPGJobMigrationConfig)
+	}{
+		{"legacy delivery", func(c *workloadDeliveryOwnerConfiguration, _ *NativeCNPGJobMigrationConfig) {
+			c.NativeObservation = nil
+		}},
+		{"borrowed issuance role", func(c *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			p.Lease.Database = c.JobIssuance.Database
+		}},
+		{"other WAL authority", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			p.Lease.WAL.Owner.Origin = "https://other.iori.test"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, invalid := cfg, *migration
+			c.NativeJobMigration = &invalid
+			tc.edit(&c, &invalid)
+			if c.validate() == nil {
+				t.Fatal("accepted a migration profile outside the installed Job, SQL or WAL authority")
+			}
+		})
+	}
+}
+
 func readNativeJobRenderedProfile[T any](t *testing.T, dir, name string, resolve func(*T, []byte) error) T {
 	t.Helper()
 	var decoded T

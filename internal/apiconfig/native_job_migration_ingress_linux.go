@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -20,7 +21,7 @@ func (k *cnpgNetworkKubernetes) confirmMigrationIngress(ctx context.Context,
 	wanted cnpgMigrationNetworkIntent,
 ) (cnpgMigrationNetworkIntent, error) {
 	current := wanted
-	var conflict bool
+	var isolated, conflict bool
 	err := k.visitPolicies(ctx, "", func(raw json.RawMessage) error {
 		var item cnpgIngressInspection
 		if json.Unmarshal(raw, &item) != nil || !listedNetworkPolicyType(item.APIVersion, item.Kind) ||
@@ -35,6 +36,9 @@ func (k *cnpgNetworkKubernetes) confirmMigrationIngress(ctx context.Context,
 			current = stored
 			return nil
 		}
+		if item.isolatesCNPGInstances() {
+			isolated = true
+		}
 		if item.couldAdmitMigration(wanted) {
 			conflict = true
 		}
@@ -43,7 +47,7 @@ func (k *cnpgNetworkKubernetes) confirmMigrationIngress(ctx context.Context,
 	if err != nil {
 		return current, err
 	}
-	if conflict {
+	if !isolated || conflict {
 		return current, dborderowner.ErrDenied
 	}
 	return current, nil
@@ -53,8 +57,9 @@ type cnpgIngressInspection struct {
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`
 	Metadata   struct {
-		Name      string `json:"name"`
-		Namespace string `json:"namespace"`
+		Name              string     `json:"name"`
+		Namespace         string     `json:"namespace"`
+		DeletionTimestamp *time.Time `json:"deletionTimestamp"`
 	} `json:"metadata"`
 	Spec struct {
 		PodSelector cnpgIngressLabelSelector `json:"podSelector"`
@@ -92,6 +97,13 @@ type cnpgIngressLabelSelector struct {
 type cnpgIngressLabel struct {
 	value  string
 	absent bool
+}
+
+func (p cnpgIngressInspection) isolatesCNPGInstances() bool {
+	// A CNPG Pod selected by no ingress policy has open ingress by default.
+	selector := p.Spec.PodSelector
+	return p.Metadata.Name == "iori-cnpg-instances" && p.Metadata.DeletionTimestamp == nil && slices.Contains(p.Spec.PolicyTypes, "Ingress") &&
+		len(selector.MatchLabels) == 1 && selector.MatchLabels["cnpg.io/podRole"] == "instance" && len(selector.MatchExpressions) == 0
 }
 
 func (p cnpgIngressInspection) couldAdmitMigration(intent cnpgMigrationNetworkIntent) bool {

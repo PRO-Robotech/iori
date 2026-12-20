@@ -41,6 +41,12 @@ func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
 		cfg.JobIssuance.WAL != obs.WAL)) {
 		return errors.New("native Job delivery requires separate issuance and admitted Pod SQL roles on the installed WAL authority")
 	}
+	if migration := cfg.NativeJobMigration; migration != nil && (cfg.JobIssuance == nil || len(obs.DatabaseMounts) != 1 ||
+		!validMaterialPath(migration.CNPGFile) || migration.Lease.WAL != obs.WAL ||
+		!distinctAssignmentDatabaseFiles(nil, migration.Lease.Database.DSNFile, cfg.JobIssuance.Database.DSNFile,
+			obs.PlanDatabase.DSNFile, obs.Job.PodDatabase.DSNFile)) {
+		return errors.New("native migration delivery requires the installed database profile and a separate lease writer on the Job WAL authority")
+	}
 	return cfg.validateRoutes()
 }
 
@@ -104,7 +110,17 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 			observation.close()
 			return nil, err
 		}
-		closeObservation = func() { issuer.Close(); observation.close() }
+		migration, closeMigration, err := cfg.openJobMigration(ctx, observation)
+		if err != nil {
+			issuer.Close()
+			observation.close()
+			return nil, err
+		}
+		closeObservation = func() {
+			closeMigration()
+			issuer.Close()
+			observation.close()
+		}
 		prepare.JobTargetID = "native-jobs"
 		prepare.ResolveJob = func(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery) (workloadfederation.ResolvedJobDelivery, error) {
 			var resolved workloadfederation.ResolvedJobDelivery
@@ -125,6 +141,9 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 				}
 			}
 			resolved.Issuance = issuer
+			if migration != nil {
+				resolved.Migration = migration.ForObserver(resolved.Observer)
+			}
 			return resolved, err
 		}
 	}
@@ -134,6 +153,27 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 		return nil, err
 	}
 	return closeObservation, nil
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) openJobMigration(ctx context.Context, observation *nativeWorkloadObservation,
+) (*AssignmentCNPGJobMigrationDelivery, func(), error) {
+	if cfg.NativeJobMigration == nil {
+		return nil, func() {}, nil
+	}
+	network, err := openNativeJobMigrationNetwork(cfg.NativeJobMigration.CNPGFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	migration, release, err := OpenNativeCNPGJobMigrationDelivery(ctx, *cfg.NativeJobMigration, network.enable)
+	if err != nil {
+		network.kube.client.CloseIdleConnections()
+		return nil, nil, err
+	}
+	stop := network.start(ctx, observation, migration.ConfirmNetwork, migration.RevokeNetworkLease)
+	return migration, func() {
+		stop()
+		release()
+	}, nil
 }
 
 func (o *nativeWorkloadObservation) resolveDelivery(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery,

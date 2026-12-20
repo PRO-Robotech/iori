@@ -49,6 +49,8 @@ func (i cnpgMigrationNetworkIntent) valid() bool {
 		job.JobUID == key.JobUID && pod.PodUID == key.PodUID && pod.PodName != "" &&
 		i.Witness.Selection.Valid() && i.Witness.Selection.DecisionID == key.DecisionID && i.Witness.Selection.ApprovalDigest == key.ApprovalDigest &&
 		jwsv1.ValidJTI(i.Witness.ServiceAccountUID) && jwsv1.ValidJTI(i.Witness.AuditID) && jwsv1.ValidJTI(i.AttemptID) &&
+		workloaddelivery.ValidMaterialDigest(i.Witness.SpecDigest) && workloaddelivery.ValidMaterialDigest(i.Witness.ImageDigest) &&
+		workloaddelivery.ValidMaterialDigest(i.Witness.TemplateDigest) &&
 		workloaddelivery.ValidMaterialDigest(i.Prepare.Digest) && !i.Prepare.RecordedAt.IsZero()
 }
 

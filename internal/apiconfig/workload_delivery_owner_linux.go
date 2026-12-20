@@ -49,6 +49,8 @@ type workloadDeliveryOwnerConfiguration struct {
 	JobIssuance       *jobIssuanceConfiguration       `json:"jobIssuance,omitempty"`
 	ClusterID         string                          `json:"clusterId,omitempty"`
 	NativeObservation *nativeVaultWorkloadObservation `json:"nativeObservation,omitempty"`
+
+	NativeJobMigration *NativeCNPGJobMigrationConfig `json:"nativeJobMigration,omitempty"`
 }
 
 type jobIssuanceConfiguration struct {
@@ -127,6 +129,9 @@ func (cfg workloadDeliveryOwnerConfiguration) validate() error {
 	}
 	if cfg.NativeObservation != nil {
 		return cfg.validateNative()
+	}
+	if cfg.NativeJobMigration != nil {
+		return errors.New("migration delivery requires an installed native Job and database profile")
 	}
 	if cfg.ClusterID != "" {
 		return errors.New("native cluster and Vault profile pins require native workload observation")
