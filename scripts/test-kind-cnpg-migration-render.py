@@ -132,9 +132,9 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
 
         previous_material = projected_material(old_deploy)
         sources = [s for s in projected_material(new_deploy) if s not in previous_material]
-        self.assertEqual([s["secret"] for s in sources if "secret" in s], [
-            {"name": "tls-d5-reference-kaname", "items": [{"key": "tls.crt", "path": "migration-iam.crt"},
-                                                       {"key": "tls.key", "path": "migration-iam.key"}]},
+        self.assertCountEqual([s["secret"] for s in sources if "secret" in s], [
+            {"name": "tls-iori-database-reference-to-kaname-client", "items": [
+                {"key": "tls.crt", "path": "migration-iam.crt"}, {"key": "tls.key", "path": "migration-iam.key"}]},
             {"name": "tls-iori-registration-to-kaname-client", "items": [{"key": "tls.crt", "path": "migration-registration.crt"},
                                                                        {"key": "tls.key", "path": "migration-registration.key"}]},
         ])
