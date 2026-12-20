@@ -16,7 +16,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
-	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -168,7 +167,7 @@ func (a *managedHTTPSAuthority) observeOpen(ctx context.Context, request managed
 		selected.plan.ComponentID != lookup.component {
 		return managedHTTPSSelection{}, workloadfence.ErrStale
 	}
-	policy, err := managedHTTPSBasePolicy(target, request.pair)
+	policy, err := controllertarget.ManagedHTTPSBasePolicy(target, request.pair)
 	if err != nil {
 		return managedHTTPSSelection{}, err
 	}
@@ -222,24 +221,11 @@ func (a *managedHTTPSAuthority) confirmSelection(ctx context.Context, request ma
 	if err != nil || current != bound.selection || ctx.Err() != nil || !proto.Equal(target.GetCurrent(), spec) {
 		return workloadfence.ErrStale
 	}
-	confirmedPolicy, err := managedHTTPSBasePolicy(target, request.pair)
+	confirmedPolicy, err := controllertarget.ManagedHTTPSBasePolicy(target, request.pair)
 	if err != nil || !proto.Equal(confirmedPolicy, bound.policy) || !proto.Equal(target.GetManagedHttpsIssuer(), bound.issuer) {
 		return workloadfence.ErrStale
 	}
 	return ctx.Err()
-}
-
-// The ordinary installation admits base workloads outside policy transitions.
-// Match both the active policy and the admission stored on the open fence.
-func managedHTTPSBasePolicy(target *ioriv1.ControllerTarget, pair workloadfence.Pair) (*ioriv1.TrustedBuildState, error) {
-	policy := target.GetTrustedBuildState()
-	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
-		policy.GetAssignmentGeneration() != pair.Generation || policy.GetGeneration() < 0 || policy.GetTransitionOpen() ||
-		policy.GetTransition() != nil || target.GetActiveTrustedBuildBarrier() != nil || policy.GetPolicyId() != "" ||
-		policy.GetPolicyRevision() != "" || policy.GetPolicyDigest() != "" || len(policy.GetRequiredPlatforms()) == 0 {
-		return nil, workloadfence.ErrDenied
-	}
-	return policy, nil
 }
 
 type managedHTTPSPolicyFenceRead struct {
@@ -263,17 +249,12 @@ func (r managedHTTPSPolicyFenceRead) Read(ctx context.Context, key workloadfence
 }
 
 func (a *managedHTTPSAuthority) planFromDeclaration(selected directDeploymentSelection, target *ioriv1.ControllerTarget) (*kubeobserve.ManagedHTTPSRoute, error) {
-	snapshot := target.GetCurrent()
-	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
-	if err != nil || normalized.Digest != selected.specDigest || !proto.Equal(normalized.Spec, snapshot.GetSpec()) ||
-		len(normalized.Spec.GetComponents()) != 1 || len(snapshot.GetComponentFingerprints()) != 1 {
-		return nil, workloadfence.ErrStale
-	}
-	component := normalized.Spec.GetComponents()[0]
-	fingerprint := snapshot.GetComponentFingerprints()[0]
 	id := selected.plan.ComponentID
-	if fingerprint.GetComponentId() != id || fingerprint.GetFingerprint() != normalized.ComponentFingerprints[id] ||
-		component.GetComponentId() != id || component.GetKind() != "web" || component.GetRoute() != nil || component.GetSuspended() {
+	component, err := controllertarget.ManagedHTTPSComponent(target, selected.specDigest, id)
+	if err != nil {
+		return nil, err
+	}
+	if component.GetKind() != "web" || component.GetRoute() != nil || component.GetSuspended() {
 		return nil, workloadfence.ErrDenied
 	}
 	address := selected.plan.Scope.Address

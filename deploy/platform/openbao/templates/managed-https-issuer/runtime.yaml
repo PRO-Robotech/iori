@@ -36,7 +36,7 @@ listener "unix" {
 {{- $runtime := .Values.runtime -}}
 {{- $name := "iori-managed-https-issuer-owner" -}}
 {{- $namespace := "prt-openbao" -}}
-{{- $controllerLabels := dict "app.kubernetes.io/name" "iori-controller" "app.kubernetes.io/instance" "iori-controller" -}}
+{{- $apiLabels := dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 {{- $openbaoLabels := dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server" -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
@@ -106,10 +106,9 @@ listener "unix" {
 {{- with $external -}}
   {{- $_ := set $profile "externalDomain" . -}}
 {{- end -}}
-{{- $config := dict "version" 2 "timeout" "45s" "profile" $profile "stateDirectory" $stateDir
-  "controllerUri" "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller"
-  "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $tlsDir) "keyFile" (printf "%s/tls.key" $tlsDir)
-    "clientCAFile" (printf "%s/controller-client.ca.crt" $pkiDir))
+{{- $config := dict "version" 3 "timeout" "45s" "profile" $profile "stateDirectory" $stateDir
+  "assignmentApi" (dict "certificateFile" (printf "%s/tls.crt" $tlsDir) "keyFile" (printf "%s/tls.key" $tlsDir)
+    "caFile" (printf "%s/backend-servers-ca.crt" $pkiDir))
   "kubernetes" (dict "origin" $apiBackend.origin "caFile" (printf "%s/ca.crt" $kubeDir) "tokenFile" (printf "%s/token" $kubeDir))
   "vaultReaderSocket" (index $agents 0).socket "vaultWriterSocket" (index $agents 1).socket
   "vaultCaFile" (printf "%s/ca.crt" $vaultTrust) "signingRootFile" (printf "%s/root.crt" $pkiDir) -}}
@@ -134,20 +133,6 @@ spec:
   resources:
     requests:
       storage: {{ $size | quote }}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-spec:
-  type: ClusterIP
-  selector: {{ $labels | toYaml | nindent 4 }}
-  ports:
-    - name: https
-      port: 443
-      targetPort: https
-      protocol: TCP
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -215,15 +200,11 @@ spec:
           command: [/iori-adapter]
           args: [managed-https-issuer, --config, {{ printf "%s/config.json" $configDir | quote }}]
           securityContext: {{ $security | toYaml | nindent 12 }}
-          ports:
-            - {name: https, containerPort: 8443, protocol: TCP}
-          startupProbe:
-            tcpSocket: {port: https}
-            periodSeconds: 2
-            failureThreshold: 30
           readinessProbe:
-            tcpSocket: {port: https}
+            exec:
+              command: [/iori-adapter, managed-https-issuer-ready, --config, {{ printf "%s/config.json" $configDir | quote }}]
             periodSeconds: 5
+            timeoutSeconds: 3
           resources:
             requests: {cpu: 25m, memory: 32Mi}
             limits: {cpu: 250m, memory: 128Mi}
@@ -244,7 +225,7 @@ spec:
             items: [{key: config.json, path: config.json}]
         - name: issuer-tls
           secret:
-            secretName: tls-iori-managed-https-issuer-server
+            secretName: tls-iori-managed-https-issuer-client
             defaultMode: 0440
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
         - name: kubernetes-api
@@ -266,8 +247,8 @@ spec:
                   name: trust-openbao-root
                   items: [{key: ca.crt, path: root.crt}]
               - configMap:
-                  name: trust-controller-client
-                  items: [{key: ca.crt, path: controller-client.ca.crt}]
+                  name: trust-backend-servers
+                  items: [{key: ca.crt, path: backend-servers-ca.crt}]
         - name: state
           persistentVolumeClaim:
             claimName: {{ $pvc }}
@@ -294,14 +275,14 @@ spec:
   podSelector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  ingress:
-    - from:
+  ingress: []
+  egress:
+    - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:
-            matchLabels: {{ $controllerLabels | toYaml | nindent 14 }}
-      ports: [{port: 8443, protocol: TCP}]
-  egress:
+            matchLabels: {{ $apiLabels | toYaml | nindent 14 }}
+      ports: [{port: 18443, protocol: TCP}]
     - to:
         - ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}
       ports: [{port: {{ $apiBackend.port }}, protocol: TCP}]

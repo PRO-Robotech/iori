@@ -271,7 +271,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-victoria-webhook":                         {"bao-victoria-webhook", "bao-victoria-webhook", "prt-observability", "vault://prt-observability/bao-victoria-webhook", 60},
 	"bao-kaname-server":                            {"bao-kaname-server", "bao-kaname-server", "prt-kaname", "vault://prt-kaname/bao-kaname-server", 60},
 	"bao-kaname-internal":                          {"bao-kaname-internal", "bao-kaname-internal", "prt-openbao", "vault://prt-openbao/bao-kaname-internal", 60},
-	"bao-managed-https-issuer-server":              {"bao-managed-https-issuer-server", "bao-managed-https-issuer-server", "prt-openbao", "vault://prt-openbao/bao-managed-https-issuer-server", 60},
+	"bao-managed-https-issuer-client":              {"bao-managed-https-issuer-client", "bao-managed-https-issuer-client", "prt-openbao", "vault://prt-openbao/bao-managed-https-issuer-client", 60},
 	"bao-openbao-server":                           {"bao-openbao-server", "bao-openbao-server", "prt-openbao", "vault://prt-openbao/bao-openbao-server", 60},
 	"bao-kaname-bootstrap-signer":                  {"bao-kaname-bootstrap-signer", "bao-kaname-bootstrap-signer", "prt-kaname", "vault://prt-kaname/bao-kaname-bootstrap-signer", 60},
 	"bao-kaname-environment-withdrawal-receipt":    {"bao-kaname-environment-withdrawal-receipt", "bao-kaname-environment-withdrawal-receipt", "prt-kaname", "vault://prt-kaname/bao-kaname-environment-withdrawal-receipt", 60},

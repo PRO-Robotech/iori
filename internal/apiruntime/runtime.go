@@ -104,6 +104,7 @@ type MaintenanceConfig struct {
 type ImagePipeline struct {
 	Registry, Installation string
 	PublisherRoots         *x509.CertPool
+	IssuerClientCAPEM      []byte
 	ServerCertificate      func() (tls.Certificate, error)
 }
 
@@ -382,6 +383,16 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		cfg.Listeners.ImageImportAuthority, err = applicationpublish.NewAuthorityServer(pipeline.ServerCertificate, pipeline.PublisherRoots, authority)
 		if err != nil {
 			return nil, err
+		}
+		if native := cfg.VaultProjectionAuthority; native != nil && native.NativeWorkloads != nil {
+			if cfg.WorkloadEnrollment == nil || pipeline.Installation != cfg.Vault.InstallationID {
+				return nil, errors.New("managed HTTPS requires a single enrolled installation")
+			}
+			assignments := &managedIssuerAuthority{projection: cfg.nativeProjection(repository, svc), repo: repository}
+			if err := assignments.mount(cfg.Listeners.ImageImportAuthority, pipeline.IssuerClientCAPEM); err != nil {
+				return nil, err
+			}
+			svc = svc.WithManagedIssuerLookup(assignments.lookup)
 		}
 	}
 	metrics := prometheus.NewRegistry()

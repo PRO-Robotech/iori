@@ -58,11 +58,7 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		if c.WorkloadEnrollment == nil || !svc.AssignmentsEnabled() {
 			return nil, errors.New("native workload projection requires application enrollment and Iori assignments")
 		}
-		resolver := nativeWorkloadProjection{
-			config: *cfg.NativeWorkloads, installationID: profile.InstallationID, cluster: c.WorkloadEnrollment.ClusterID,
-			audience: c.WorkloadEnrollment.VaultAudience, assignments: svc, enrollments: repository, subjects: cfg.Subjects,
-			historyStore: repository,
-		}
+		resolver := c.nativeProjection(repository, svc)
 		handlerConfig.NativeWorkloads, err = resolver.routes()
 		if err != nil {
 			return nil, err
@@ -74,4 +70,13 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	}
 	cfg.Listener.Handler = handler
 	return cfg.Listener, nil
+}
+
+func (c Config) nativeProjection(repository *store.Store, svc *service.Service) nativeWorkloadProjection {
+	cfg := c.VaultProjectionAuthority
+	return nativeWorkloadProjection{
+		config: *cfg.NativeWorkloads, installationID: c.Vault.InstallationID, cluster: c.WorkloadEnrollment.ClusterID,
+		audience: c.WorkloadEnrollment.VaultAudience, assignments: svc, enrollments: repository, subjects: cfg.Subjects,
+		historyStore: repository,
+	}
 }

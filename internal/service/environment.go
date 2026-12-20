@@ -109,6 +109,7 @@ type Service struct {
 	catalog            *catalog
 	history            *history
 	audit              *audit
+	managedIssuer      ManagedIssuerLookup
 	assignments        *assignments
 	barriers           *assignmentBarriers
 	statuses           *statusReports

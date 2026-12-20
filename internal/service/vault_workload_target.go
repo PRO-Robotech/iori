@@ -47,12 +47,25 @@ func (s *Service) ReadInstallationDatabaseTarget(ctx context.Context, pin VaultW
 	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, workloadDatabaseTarget)
 }
 
+// ReadInstallationManagedHTTPSTarget selects an installed workload for the
+// private issuer API. An explicitly configured route can withdraw a previous
+// managed route. It cannot authorize an automatic issuer.
+func (s *Service) ReadInstallationManagedHTTPSTarget(ctx context.Context, pin VaultWorkloadInstallation,
+	address store.Address, componentID string,
+) (*ioriv1.ControllerTarget, error) {
+	if !pin.valid() || !validInstallationWorkloadProject(address) || address.AccountID == pin.ControllerHomeAccountID {
+		return nil, apierror.NotFound()
+	}
+	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, workloadManagedHTTPSTarget)
+}
+
 type vaultWorkloadTargetUse uint8
 
 const (
 	workloadACLTarget vaultWorkloadTargetUse = iota
 	workloadDatabaseTarget
 	workloadJobTarget
+	workloadManagedHTTPSTarget
 )
 
 func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Address, componentID, targetID string,
@@ -149,8 +162,8 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 	switch use {
 	case workloadJobTarget:
 		return s.installedJobWorkloadTarget(ctx, current, latest, mode, planState)
-	case workloadDatabaseTarget:
-		return s.databaseWorkloadTarget(ctx, current, latest, mode, planState, componentID)
+	case workloadDatabaseTarget, workloadManagedHTTPSTarget:
+		return s.installedApplicationTarget(ctx, current, latest, mode, planState, componentID, use)
 	}
 	reply := &ioriv1.ControllerTarget{
 		Target: controllerTargetSummary(current, latest, mode), PlanState: planState,
@@ -179,8 +192,8 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 	return reply, nil
 }
 
-func (s *Service) databaseWorkloadTarget(ctx context.Context, current store.AssignmentState, latest *store.AssignmentRecord,
-	mode, planState, componentID string,
+func (s *Service) installedApplicationTarget(ctx context.Context, current store.AssignmentState, latest *store.AssignmentRecord,
+	mode, planState, componentID string, use vaultWorkloadTargetUse,
 ) (*ioriv1.ControllerTarget, error) {
 	if mode != "active" || planState != "usable" || current.Current == nil || latest.Generation != 1 ||
 		len(latest.Targets) != 1 || len(current.RouteRetirements) != 0 || len(current.WorkloadRetirements) != 0 ||
@@ -194,7 +207,7 @@ func (s *Service) databaseWorkloadTarget(ctx context.Context, current store.Assi
 	}
 	components := reply.GetCurrent().GetSpec().GetComponents()
 	if len(components) != 1 || components[0].GetComponentId() != componentID ||
-		(components[0].GetKind() != "worker" && components[0].GetKind() != "web") || components[0].GetRoute() != nil {
+		(components[0].GetKind() != "worker" && components[0].GetKind() != "web") || (use == workloadDatabaseTarget && components[0].GetRoute() != nil) {
 		return nil, nil
 	}
 	identity, err := s.controllerWorkloadIdentity(ctx, current, mode)

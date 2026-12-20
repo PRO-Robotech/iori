@@ -637,6 +637,8 @@ APPLICATION_IMAGE_IMPORTS_MIGRATION = "20261220160000_application_image_imports.
 APPLICATION_IMAGE_IMPORTS_MIGRATION_SHA256 = "8edb9b2ec010434fdcdbe9795774ffae5d139f3ada9321adf51fd511aad312ab"
 APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION = "20261220193000_application_image_import_cleanup.sql"
 APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION_SHA256 = "33e4c6d003deedead3a6ee2530ad2cb68ada8d473083ae325db86c6f2c5cf83b"
+MANAGED_HTTPS_ISSUERS_MIGRATION = "20261220213000_managed_https_issuers.sql"
+MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256 = "c3506819b53fb52399f1973b09160e3847d9c9190a60e4122d0773ca18fb1a03"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -745,9 +747,11 @@ def verify_release_migration_tail(names, digest, version):
                   "installation Job assignments"),
                  (APPLICATION_IMAGE_IMPORTS_MIGRATION, APPLICATION_IMAGE_IMPORTS_MIGRATION_SHA256, "application image imports"),
                  (APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION, APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION_SHA256,
-                  "application image import cleanup"))
+                  "application image import cleanup"),
+                 (MANAGED_HTTPS_ISSUERS_MIGRATION, MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256,
+                  "managed HTTPS issuer assignments"))
         missing = ("release requires the previous migration sequence followed by environment withdrawal, "
-                   "installation Job assignments, application image imports and publisher cleanup")
+                   "installation Job assignments, application image imports, publisher cleanup and managed HTTPS issuer assignments")
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:

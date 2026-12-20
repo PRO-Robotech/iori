@@ -652,13 +652,11 @@ prt-openbao:
       authority: kaname-postgres
       usage: client auth
       commonName: kaname_publication_reader
-    managed-https-issuer-server:
-      certificateName: tls-iori-managed-https-issuer-server
-      secretName: tls-iori-managed-https-issuer-server
-      authority: backend-servers
-      usage: server auth
-      dnsNames:
-        - iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local
+    managed-https-issuer-client:
+      certificateName: tls-iori-managed-https-issuer-client
+      secretName: tls-iori-managed-https-issuer-client
+      authority: controller-client
+      usage: client auth
       uris:
         - spiffe://iori-kind.local/owners/iori-managed-https-issuer
   peerTrust:

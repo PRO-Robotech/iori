@@ -335,12 +335,12 @@ class CertificateInventoryTest(unittest.TestCase):
         self.assertEqual(reader["metadata"]["namespace"], "prt-openbao")
         self.assertEqual(reader["spec"]["commonName"], "kaname_publication_reader")
         self.assertEqual(reader["spec"]["usages"], ["digital signature", "client auth"])
-        name = "tls-iori-managed-https-issuer-server"
+        name = "tls-iori-managed-https-issuer-client"
         leaf, = (obj for obj in leaves if obj["metadata"]["name"] == name)
         self.assertEqual(leaf["metadata"]["namespace"], "prt-openbao")
         self.assertEqual(leaf["spec"]["secretName"], name)
-        self.assertEqual(leaf["spec"]["usages"], ["digital signature", "server auth"])
-        self.assertEqual(leaf["spec"]["dnsNames"], ["iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"])
+        self.assertEqual(leaf["spec"]["usages"], ["digital signature", "client auth"])
+        self.assertNotIn("dnsNames", leaf["spec"])
         self.assertEqual(leaf["spec"]["uris"], ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"])
 
     def test_withdrawal_signers_belong_to_the_two_distinct_authorities(self):

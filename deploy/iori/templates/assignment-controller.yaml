@@ -529,14 +529,6 @@ spec:
     {{- if $managedHTTPS }}
     - to:
         - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: iori-managed-https-issuer-owner
-              app.kubernetes.io/instance: iori-managed-https-issuer-owner
-      ports: [{protocol: TCP, port: 8443}]
-    - to:
-        - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: {{ $managedHTTPS.envoyNamespace | quote }}}
           podSelector:
             matchLabels:

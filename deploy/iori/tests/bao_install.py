@@ -410,6 +410,10 @@ class BaoInstallTests(CNPGMutualTLS):
             "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-oci-publish"}},
             "podSelector": {"matchLabels": {"app.kubernetes.io/name": "application-publisher",
                                            "app.kubernetes.io/instance": "application-publisher"}},
+        }, {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-openbao"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-managed-https-issuer-owner",
+                                           "app.kubernetes.io/instance": "iori-managed-https-issuer-owner"}},
         }])
         self.assertEqual(secret_sources(api, "material")["tls-iori-api-to-postgres-client"], [
             {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
@@ -854,12 +858,10 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(network["ingress"], [{
             "from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 9444}],
         }])
-        for port, namespace, name in (
-            (8443, "prt-openbao", "iori-managed-https-issuer-owner"), (10443, "prt-envoy", "envoy"),
-        ):
-            peer, = [rule["to"][0] for rule in network["egress"] if rule["ports"] == [{"protocol": "TCP", "port": port}]
-                     and rule["to"][0].get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == namespace]
-            self.assertEqual(peer["podSelector"]["matchLabels"]["app.kubernetes.io/name"], name)
+        self.assertNotIn("iori-managed-https-issuer-owner", json.dumps(network["egress"]))
+        peer, = [rule["to"][0] for rule in network["egress"] if rule["ports"] == [{"protocol": "TCP", "port": 10443}]
+                 and rule["to"][0].get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "prt-envoy"]
+        self.assertEqual(peer["podSelector"]["matchLabels"]["app.kubernetes.io/name"], "envoy")
         api_routes = [rule for rule in network["egress"] if any("ipBlock" in target for target in rule["to"])]
         self.assertEqual(api_routes, [{
             "to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],

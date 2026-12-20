@@ -116,7 +116,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			"iori-cnpg-audit-cut-signing":             "tls-iori-cnpg-audit-cut-signer",
 			"iori-cnpg-qualification-capture-signing": "tls-iori-cnpg-qualification-capture-signer",
 			"iori-cnpg-guard-lease-signing":           "tls-iori-cnpg-guard-lease-signer",
-			"managed-https-issuer-server":             "tls-iori-managed-https-issuer-server",
+			"managed-https-issuer-client":             "tls-iori-managed-https-issuer-client",
 			"cnpg-webhook":                            "cnpg-webhook-cert",
 			"victoria-webhook":                        "iori-victoria-operator-validation",
 			"kyverno-admission":                       "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",

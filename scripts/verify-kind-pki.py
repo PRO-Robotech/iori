@@ -72,8 +72,8 @@ NAMESPACE_AUTHORITIES = {
 IORI_NAMESPACE = "prt-iori"
 MANAGED_ISSUER_NAMESPACE = "prt-openbao"
 MANAGED_ISSUER_SERVICE = "iori-managed-https-issuer-owner"
-MANAGED_ISSUER_CERTIFICATE = "tls-iori-managed-https-issuer-server"
-MANAGED_VAULT_ISSUER = "bao-managed-https-issuer-server"
+MANAGED_ISSUER_CERTIFICATE = "tls-iori-managed-https-issuer-client"
+MANAGED_VAULT_ISSUER = "bao-managed-https-issuer-client"
 OPENBAO_SERVING_CA = "openbao-serving-ca"
 OPENBAO_CONTROLLER = "openbao-platform-controller"
 IORI_LISTENERS = (
@@ -99,7 +99,7 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 50, "server": 23, "peer": 3, "signer": 13, "ca": 1}
+DATABASE_CERTIFICATE_ROLES = {"client": 51, "server": 22, "peer": 3, "signer": 13, "ca": 1}
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
@@ -597,10 +597,40 @@ def pinned_tls13_context(root):
     return context
 
 
-def verify_managed_issuer_listener(kube, read, leaves, root):
-    name = MANAGED_ISSUER_SERVICE
-    verify_private_listener(kube, read, leaves, root, MANAGED_ISSUER_NAMESPACE, name, MANAGED_ISSUER_CERTIFICATE,
-                            {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}, "https", "h2")
+def verify_managed_issuer_client(read, leaves):
+    namespace, name = MANAGED_ISSUER_NAMESPACE, MANAGED_ISSUER_SERVICE
+    leaf = leaves[namespace, MANAGED_ISSUER_CERTIFICATE]
+    require(role_of(leaf) == "client", "managed HTTPS requires a client-only certificate")
+    check_names(leaf, {"uris": ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"]})
+    selector = f"app.kubernetes.io/name={name},app.kubernetes.io/instance={name}"
+    pods = read("pods", "-n", namespace, "-l", selector)["items"]
+    require(len(pods) == 1, "expected one managed HTTPS issuer Pod")
+    pod = pods[0]
+    labels = pod["metadata"]["labels"]
+    spec = pod["spec"]
+    require(not pod["metadata"].get("deletionTimestamp") and spec["serviceAccountName"] == name and
+            any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"]["conditions"]),
+            "managed HTTPS issuer Pod is not ready")
+    services = read("services", "-n", namespace)["items"]
+    for service in services:
+        selected = service["spec"].get("selector", {})
+        require(service["metadata"]["name"] != name and
+                not (selected and all(labels.get(key) == value for key, value in selected.items())),
+                "a Service exposes the managed HTTPS issuer")
+    volumes = [v["name"] for v in spec["volumes"]
+               if v.get("secret", {}).get("secretName") == MANAGED_ISSUER_CERTIFICATE]
+    require(volumes == ["issuer-tls"], "unexpected managed HTTPS credential volume")
+    issuer = [c for c in spec["containers"] if c["name"] == "issuer"]
+    require(len(issuer) == 1 and not issuer[0].get("ports") and
+            issuer[0]["readinessProbe"].get("exec", {}).get("command") ==
+            ["/iori-adapter", "managed-https-issuer-ready", "--config", "/etc/iori/managed-https/config.json"],
+            "managed HTTPS issuer must reconcile as an outbound client")
+    mounts = [(c["name"], m["mountPath"], m.get("readOnly")) for c in
+              spec.get("initContainers", []) + spec["containers"] + spec.get("ephemeralContainers", [])
+              for m in c.get("volumeMounts", []) if m["name"] in volumes]
+    require(mounts == [("issuer", "/etc/iori/managed-https-tls", True)],
+            "managed HTTPS credential must be private to the issuer")
+    print("PASS managed HTTPS issuer client identity and private credential mount")
 
 
 def verify_observation_listener(kube, read, leaves, root):
@@ -705,7 +735,7 @@ def main():
         probe(kube, leaves, root, "prt-zot", "zot", 5000, path, status)
     verify_iori_listeners(kube, read, leaves, root)
     verify_native_admission_bundles(read, root)
-    verify_managed_issuer_listener(kube, read, leaves, root)
+    verify_managed_issuer_client(read, leaves)
     verify_observation_listener(kube, read, leaves, root)
 
 

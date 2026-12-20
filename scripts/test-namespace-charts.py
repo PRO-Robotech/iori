@@ -548,7 +548,14 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
-        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 63)
+        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 62)
+        # Publisher and managed HTTPS both pull from the same API.
+        for namespace, role in (("prt-oci-publish", "application-publisher-client"),
+                                ("prt-openbao", "managed-https-issuer-client")):
+            cert = self.inventory[namespace]["certificates"][role]
+            self.assertEqual(cert["usage"], "client auth")
+            self.assertFalse(cert.get("dnsNames"))
+            self.assertNotIn(role.removesuffix("-client") + "-server", self.inventory[namespace]["certificates"])
 
     def test_standalone_kaname_guide_matches_the_pinned_package(self):
         archive, = PLAN["kaname"].dependencies
@@ -873,7 +880,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 49)
+        self.assertEqual(len(database_certificates), 48)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         certificate_plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
         self.assertEqual(certificate_plan["profile"], "iori-database")
@@ -1098,7 +1105,7 @@ class NamespaceChartTests(unittest.TestCase):
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
         profile = self.inventory["prt-iori"]["certificates"]
-        self.assertEqual(len(profile), 35)
+        self.assertEqual(len(profile), 34)
         database = self.database_inventory["prt-iori"]["certificates"]
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
@@ -2455,7 +2462,7 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_iori_full_certificate_profile(self):
         full_pki = install_pki(self.server.documents, self.full_inventory)
-        self.assertEqual(len(full_pki["data"]), 33)
+        self.assertEqual(len(full_pki["data"]), 32)
         # The unified profiles exclude unused roles. Exercise full issuance independently.
         docs = self.render("iori", values={
             "certificateProfile": "full",
@@ -2660,8 +2667,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
         self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
-        self.assertEqual(len(expected_bundles), 29)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
+        self.assertEqual(len(expected_bundles), 28)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 65)
+        self.assertNotIn("trust-application-publisher-server", expected_bundles)
+        self.assertEqual(expected_bundles["trust-application-publisher-client"][1], ["prt-iori", "prt-oci-publish", "prt-openbao"])
         self.assertEqual(expected_bundles["trust-iori-signing"][1], ["prt-iori", "prt-kaname", "prt-openbao"])
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
@@ -2676,7 +2685,7 @@ class NamespaceChartTests(unittest.TestCase):
                     }]}},
                 })
         trust_keys = {key for key, _ in expected_bundles.values()}
-        self.assertEqual(len(trust_keys), 29)
+        self.assertEqual(len(trust_keys), 28)
         self.assertEqual({key for key, _ in trust_bundle_plan(self.full_inventory).values()} - trust_keys,
                          INACTIVE_CA_KEYS)
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
@@ -2706,7 +2715,7 @@ class NamespaceChartTests(unittest.TestCase):
         }])
         self.assert_rbac_binding(docs, "ClusterRoleBinding", namespace_reader, "ClusterRole", subject)
 
-        vault = docs["Issuer", "bao-managed-https-issuer-server"]["spec"]["vault"]
+        vault = docs["Issuer", "bao-managed-https-issuer-client"]["spec"]["vault"]
         self.assertEqual(vault["server"], "https://openbao.prt-openbao.svc.cluster.local:8200")
         self.assertEqual(vault["caBundleSecretRef"], {"name": serving_ca, "key": "ca.crt"})
         self.assertNotIn("caBundle", vault)
@@ -2725,7 +2734,7 @@ class NamespaceChartTests(unittest.TestCase):
                          {"policyName": "iori-public-trust", "validationActions": ["Deny"]})
         self.assertIn("system:serviceaccount:prt-openbao:openbao", guard["validations"][0]["expression"])
         self.assertIn("system:serviceaccount:prt-trust-manager:trust-manager", guard["validations"][1]["expression"])
-        self.assertIn("size(object.data) == 29", guard["validations"][0]["expression"])
+        self.assertIn(f"size(object.data) == {len(trust_keys)}", guard["validations"][0]["expression"])
         for key in trust_keys:
             self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
         for key in INACTIVE_CA_KEYS:

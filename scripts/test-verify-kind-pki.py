@@ -205,50 +205,64 @@ class PortForwardTest(unittest.TestCase):
                     self.fail("missing port was accepted")
 
 
-class ManagedIssuerListenerTest(unittest.TestCase):
+class ManagedIssuerClientTest(unittest.TestCase):
+    def test_private_outbound_identity_and_mount(self):
+        name = PKI.MANAGED_ISSUER_SERVICE
+        leaf = mock.Mock()
+        leaves = {("prt-openbao", PKI.MANAGED_ISSUER_CERTIFICATE): leaf}
+        mount = {"name": "issuer-tls", "mountPath": "/etc/iori/managed-https-tls", "readOnly": True}
+        issuer = {"name": "issuer", "volumeMounts": [mount], "readinessProbe": {"exec": {"command": [
+            "/iori-adapter", "managed-https-issuer-ready", "--config", "/etc/iori/managed-https/config.json",
+        ]}}}
+        pod = {"metadata": {"labels": {"app.kubernetes.io/name": name}}, "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+               "spec": {"containers": [issuer], "serviceAccountName": name,
+                        "volumes": [{"name": "issuer-tls", "secret": {"secretName": PKI.MANAGED_ISSUER_CERTIFICATE}}]}}
+        services = []
+        def read(resource, *args):
+            self.assertIn(resource, ("pods", "services"))
+            return {"items": [pod] if resource == "pods" else services}
+        with mock.patch.object(PKI, "role_of", return_value="client") as role, mock.patch.object(PKI, "check_names") as check:
+            PKI.verify_managed_issuer_client(read, leaves)
+            check.assert_called_once_with(leaf, {"uris": ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"]})
+            role.return_value = "server"
+            with self.assertRaisesRegex(FAILURE, "client-only"):
+                PKI.verify_managed_issuer_client(read, leaves)
+            role.return_value = "client"
+            services.append({"metadata": {"name": "other"}, "spec": {"selector": pod["metadata"]["labels"]}})
+            with self.assertRaisesRegex(FAILURE, "Service exposes"):
+                PKI.verify_managed_issuer_client(read, leaves)
+            services.clear()
+            pod["spec"]["initContainers"] = [{"name": "reader", "volumeMounts": [mount]}]
+            with self.assertRaisesRegex(FAILURE, "private to the issuer"):
+                PKI.verify_managed_issuer_client(read, leaves)
+
+
+class ObservationListenerTest(unittest.TestCase):
     def setUp(self):
-        self.name = "iori-managed-https-issuer-owner"
-        self.lookup = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": self.name, "namespace": "prt-openbao"},
+        self.name = "iori-observability-query"
+        self.lookup = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": self.name, "namespace": "prt-observability"},
                        "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10",
-                                "selector": {"app.kubernetes.io/name": self.name, "app.kubernetes.io/instance": self.name},
-                                "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}]}}
+                                "selector": {"app.kubernetes.io/instance": "iori-observability",
+                                             "app.kubernetes.io/part-of": "iori-observability",
+                                             "app.kubernetes.io/component": "query"},
+                                "ports": [{"name": "https", "port": 443, "targetPort": "queries", "protocol": "TCP"}]}}
         self.read = mock.Mock(return_value=self.lookup)
         self.root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
-        self.leaves = {("prt-openbao", "tls-iori-managed-https-issuer-server"):
+        self.leaves = {("prt-observability", "tls-iori-observability-query-server"):
                        mock.Mock(public_bytes=mock.Mock(return_value=b"issued-leaf"))}
         self.enterContext(mock.patch.dict(PKI.KIND, port_forward=mock.Mock(return_value=nullcontext(58200))))
         self.forward = PKI.KIND["port_forward"]
         self.connect = self.enterContext(mock.patch.object(PKI.socket, "create_connection", return_value=nullcontext("socket")))
         self.context = self.enterContext(mock.patch.object(PKI.ssl, "SSLContext")).return_value
         self.conn = mock.Mock(getpeercert=mock.Mock(return_value=b"issued-leaf"), version=mock.Mock(return_value="TLSv1.3"),
-                              selected_alpn_protocol=mock.Mock(return_value="h2"))
+                              selected_alpn_protocol=mock.Mock(return_value="http/1.1"))
         self.context.wrap_socket.return_value = nullcontext(self.conn)
         alert = ssl.SSLError("certificate required")
         alert.reason = "TLSV13_ALERT_CERTIFICATE_REQUIRED"
         self.conn.recv.side_effect = alert
 
-    def test_checks_service_tls_identity_and_requires_a_client_certificate(self):
-        with redirect_stdout(io.StringIO()) as log:
-            PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
-        self.read.assert_called_once_with("service", self.name, "-n", "prt-openbao")
-        self.forward.assert_called_once_with(KUBE, "prt-openbao", "svc/" + self.name, 443)
-        self.connect.assert_called_once_with(("127.0.0.1", 58200), timeout=10)
-        self.context.wrap_socket.assert_called_once_with("socket", server_hostname=f"{self.name}.prt-openbao.svc.cluster.local")
-        self.context.set_alpn_protocols.assert_called_once_with(["h2"])
-        self.context.load_verify_locations.assert_called_once_with(cadata="root-pem")
-        self.context.load_cert_chain.assert_not_called()
-        self.conn.recv.assert_called_once_with(1)
-        self.conn.sendall.assert_not_called()
-        self.assertIn("missing client certificate rejected", log.getvalue())
-
     def test_observation_reader_requires_the_private_query_service_and_client_identity(self):
-        ns, name = "prt-observability", "iori-observability-query"
-        self.lookup["metadata"].update(name=name, namespace=ns)
-        self.lookup["spec"]["selector"] = {"app.kubernetes.io/instance": "iori-observability",
-                                           "app.kubernetes.io/part-of": "iori-observability",
-                                           "app.kubernetes.io/component": "query"}
-        self.lookup["spec"]["ports"][0]["targetPort"] = "queries"
-        self.leaves = {(ns, "tls-iori-observability-query-server"): mock.Mock(public_bytes=mock.Mock(return_value=b"issued-leaf"))}
+        ns, name = "prt-observability", self.name
         self.conn.selected_alpn_protocol.return_value = "http/1.1"
         with redirect_stdout(io.StringIO()):
             PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
@@ -263,15 +277,15 @@ class ManagedIssuerListenerTest(unittest.TestCase):
     def test_rejects_public_service_before_connecting(self):
         self.lookup["spec"].update(type="NodePort")
         with self.assertRaisesRegex(FAILURE, "exact private ClusterIP"):
-            PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+            PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
         self.connect.assert_not_called()
 
-    def test_rejects_wrong_leaf_or_missing_h2(self):
-        for leaf, alpn in ((b"foreign", "h2"), (b"issued-leaf", None)):
+    def test_rejects_wrong_leaf_or_missing_alpn(self):
+        for leaf, alpn in ((b"foreign", "http/1.1"), (b"issued-leaf", None)):
             self.conn.getpeercert.return_value = leaf
             self.conn.selected_alpn_protocol.return_value = alpn
             with self.subTest(alpn=alpn), self.assertRaisesRegex(FAILURE, "issued TLS identity"):
-                PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+                PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
         self.conn.recv.assert_not_called()
 
     def test_other_alerts_or_eof_do_not_prove_client_auth(self):
@@ -280,7 +294,7 @@ class ManagedIssuerListenerTest(unittest.TestCase):
         for incoming in (alert, b"", b"x"):
             self.conn.recv.side_effect = [incoming]
             with self.subTest(incoming=incoming), self.assertRaisesRegex(FAILURE, "unexpected TLS alert|missing client certificate"):
-                PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+                PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
 
 
 class NativeAdmissionBundleTest(unittest.TestCase):
@@ -492,7 +506,7 @@ class TrustDistributionTest(unittest.TestCase):
 
 class OpenBaoServingCATest(unittest.TestCase):
     namespace = "prt-openbao"
-    issuer_name = "bao-managed-https-issuer-server"
+    issuer_name = "bao-managed-https-issuer-client"
     secret_name = "openbao-serving-ca"
     cluster_role = "openbao-public-ca-namespaces"
     secret_query = ("secret", secret_name, "-n", namespace)
@@ -718,7 +732,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "probe") as services,
             mock.patch.object(PKI, "verify_iori_listeners") as listeners,
             mock.patch.object(PKI, "verify_native_admission_bundles") as admission,
-            mock.patch.object(PKI, "verify_managed_issuer_listener") as issuer,
+            mock.patch.object(PKI, "verify_managed_issuer_client") as issuer,
             mock.patch.object(PKI, "verify_observation_listener") as observation,
         ):
             listeners.side_effect = lambda kube, read, leaves, root: read("pods", "-n", NAMESPACE)
@@ -736,7 +750,7 @@ class MainTest(unittest.TestCase):
         ])
         listeners.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         admission.assert_called_once_with(mock.ANY, root)
-        issuer.assert_called_once_with(KUBE, mock.ANY, leaves, root)
+        issuer.assert_called_once_with(mock.ANY, leaves)
         observation.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         self.assertEqual(output.call_args_list, [
             mock.call("kubectl", "config", "current-context"),
@@ -761,7 +775,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "probe"),
             mock.patch.object(PKI, "verify_iori_listeners"),
             mock.patch.object(PKI, "verify_native_admission_bundles"),
-            mock.patch.object(PKI, "verify_managed_issuer_listener"),
+            mock.patch.object(PKI, "verify_managed_issuer_client"),
             mock.patch.object(PKI, "verify_observation_listener"),
             redirect_stdout(io.StringIO()) as log,
         ):

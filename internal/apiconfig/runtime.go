@@ -365,8 +365,16 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		if err != nil {
 			return apiruntime.Config{}, fmt.Errorf("configure image publisher client trust: %w", err)
 		}
+		var issuerCA []byte
+		if c.VaultProjectionAuthority != nil && c.VaultProjectionAuthority.NativeWorkloads != nil {
+			issuerCA, err = readMaterial(c.Private.ClientCAFile, maxCertificateSize, false)
+			if err != nil {
+				return apiruntime.Config{}, errors.New("configure managed HTTPS client trust")
+			}
+		}
 		result.ImagePipeline = &apiruntime.ImagePipeline{
-			Registry: pipeline.Registry, Installation: c.InstallationID, PublisherRoots: roots,
+			IssuerClientCAPEM: issuerCA,
+			Registry:          pipeline.Registry, Installation: c.InstallationID, PublisherRoots: roots,
 			ServerCertificate: func() (tls.Certificate, error) {
 				return loadKeyPair(c.Public.CertificateFile, c.Public.KeyFile)
 			},

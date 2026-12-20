@@ -28,6 +28,16 @@ const (
 	controllerListParallelism = 8
 )
 
+// ManagedIssuerLookup reads an observation bound to the exact assignment
+// already authorized by GetTarget. It cannot initiate issuer work.
+type ManagedIssuerLookup func(context.Context, store.AssignmentState) (*ioriv1.ManagedHTTPSIssuerStatus, error)
+
+func (s *Service) WithManagedIssuerLookup(lookup ManagedIssuerLookup) *Service {
+	enabled := *s
+	enabled.managedIssuer = lookup
+	return &enabled
+}
+
 // Controller serves assignment reads on the private controller listener.
 type Controller struct {
 	ioriv1.UnimplementedInternalControllerServiceServer
@@ -322,6 +332,13 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if err != nil {
 		return nil, err
 	}
+	var issuer *ioriv1.ManagedHTTPSIssuerStatus
+	if s.managedIssuer != nil && identity != nil && mode == "active" && state.Current != nil {
+		issuer, err = s.managedIssuer(ctx, state)
+		if err != nil || ctx.Err() != nil {
+			return nil, apierror.Dependency()
+		}
+	}
 	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, state, mode, readCurrentTarget)
 	if err != nil {
 		return nil, err
@@ -332,6 +349,11 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	}
 	if planState == "usable" && identity != nil && identity.GetExpiresAt().AsTime().After(time.Now()) {
 		target.LiveWorkloadIdentity = identity
+		if issuer != nil && issuer.GetClusterId() == identity.GetClusterId() &&
+			issuer.GetGeneration() == target.GetTarget().GetGeneration() && issuer.GetRevision() == target.GetCurrent().GetRevision() &&
+			issuer.GetSpecDigest() == target.GetCurrent().GetSpecDigest() && issuer.GetProtectedTargetsDigest() == target.GetProtectedTargetsDigest() {
+			target.ManagedHttpsIssuer = issuer
+		}
 	}
 	return target, nil
 }

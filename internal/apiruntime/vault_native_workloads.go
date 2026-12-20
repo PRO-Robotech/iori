@@ -238,6 +238,18 @@ func (r nativeWorkloadProjection) readDatabaseTarget(ctx context.Context, addres
 	if target == nil {
 		return nil, nil
 	}
+	proof, err := r.verifyApplicationTarget(ctx, address, target)
+	if err != nil || proof == nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+// verifyApplicationTarget requires agreement between the accepted assignment,
+// the live Kaname enrollment and the independently read Kubernetes fence.
+func (r nativeWorkloadProjection) verifyApplicationTarget(ctx context.Context, address store.Address, target *ioriv1.ControllerTarget,
+) (*vaultgrant.NativeWorkloadCandidate, error) {
+	pin := r.config.Installation
 	summary := target.GetTarget()
 	coords := summary.GetAddress()
 	identity := target.GetLiveWorkloadIdentity()
@@ -263,7 +275,7 @@ func (r nativeWorkloadProjection) readDatabaseTarget(ctx context.Context, addres
 		!time.Now().Before(expiry.AsTime()) {
 		return nil, vaultkv.ErrUnavailable
 	}
-	return target, nil
+	return proof, nil
 }
 
 func (r nativeWorkloadProjection) observe(ctx context.Context, candidate service.VaultWorkloadCandidate,

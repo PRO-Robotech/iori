@@ -178,7 +178,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
         for name, role, authority, port, trust in [
             ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
-            ("tls-iori-managed-https-issuer-server", "managed-https-issuer-server", "backend-servers", 8200, ("openbao-serving-ca", "ca.crt")),
+            ("tls-iori-managed-https-issuer-client", "managed-https-issuer-client", "controller-client", 8200, ("openbao-serving-ca", "ca.crt")),
         ]:
             identity = f"bao-{role}"
             certificate = docs["Certificate", name]["spec"]
@@ -197,7 +197,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(role["rules"], [{
             "apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
             "resourceNames": ["bao-openbao-server", "bao-openbao-platform-to-kaname-postgres-client",
-                              "bao-managed-https-issuer-server", "bao-iori-oauth-mint", "bao-kaname-internal"],
+                              "bao-managed-https-issuer-client", "bao-iori-oauth-mint", "bao-kaname-internal"],
         }])
         self.assertEqual(docs["RoleBinding", "bao-certificates-tokenrequest"]["subjects"], [
             {"kind": "ServiceAccount", "name": "cert-manager", "namespace": "prt-cert-manager"},
@@ -358,7 +358,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         owner = "iori-managed-https-issuer-owner"
         self.assertFalse([path for path in self.server.requests if "gatewayclasses" in path])
         config = json.loads(docs["ConfigMap", owner]["data"]["config.json"])
-        self.assertEqual(config["version"], 2)
+        self.assertEqual(config["version"], 3)
         origin = config["kubernetes"]["origin"]
         self.assertEqual(origin, "https://172.18.0.2:6443")
         controller, = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]["containers"]
@@ -372,7 +372,11 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(config["profile"]["certificateRequester"], {
             "name": "cert-manager", "namespace": "prt-cert-manager", "uid": fixture.UID,
         })
-        self.assertEqual(config["controllerUri"], "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller")
+        self.assertFalse({"controllerUri", "listen"} & config.keys())
+        self.assertEqual(config["assignmentApi"], {
+            "caFile": "/etc/iori/openbao-pki/backend-servers-ca.crt",
+            "certificateFile": "/etc/iori/managed-https-tls/tls.crt", "keyFile": "/etc/iori/managed-https-tls/tls.key",
+        })
         resource = docs["ClusterRole", owner]
         self.assertEqual([rule for rule in resource["rules"] if "gatewayclasses" in rule["resources"]], [{
             "apiGroups": ["gateway.networking.k8s.io"], "resources": ["gatewayclasses"],
@@ -380,17 +384,23 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         }])
         pod = docs["Deployment", owner]["spec"]["template"]["spec"]
         container, = pod["containers"]
-        self.assertEqual(container["readinessProbe"]["tcpSocket"], {"port": "https"})
-        self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        self.assertEqual(container["readinessProbe"]["exec"]["command"],
+                         ["/iori-adapter", "managed-https-issuer-ready", "--config", "/etc/iori/managed-https/config.json"])
+        self.assertNotIn("ports", container)
         volumes = {v["name"]: v for v in pod["volumes"]}
         self.assertEqual(volumes["openbao-trust"]["configMap"], {
             "name": "trust-openbao-server", "items": [{"key": "ca.crt", "path": "ca.crt"}],
         })
         self.assertEqual(volumes["state"]["persistentVolumeClaim"], {"claimName": owner + "-state"})
         self.assertFalse([name for kind, name in docs if kind == "ValidatingWebhookConfiguration"])
-        self.assertEqual(docs["Service", owner]["spec"]["type"], "ClusterIP")
-        self.assertEqual(docs["NetworkPolicy", owner]["spec"]["ingress"][0]["from"][0]["namespaceSelector"],
-                         {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}})
+        self.assertNotIn(("Service", owner), docs)
+        policy = docs["NetworkPolicy", owner]["spec"]
+        self.assertEqual(policy["ingress"], [])
+        self.assertIn({"to": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}},
+        }], "ports": [{"port": 18443, "protocol": "TCP"}]}, policy["egress"])
+        self.assertEqual(volumes["issuer-tls"]["secret"]["secretName"], "tls-iori-managed-https-issuer-client")
         self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "managed-https-issuer-status.iori.pro-robotech.io"]["spec"],
                          {"policyName": "managed-https-issuer-status.iori.pro-robotech.io", "validationActions": ["Deny"]})
 

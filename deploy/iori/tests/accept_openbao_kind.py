@@ -1417,10 +1417,10 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "7ddd52425f5533008fee36f4976a67f0838d83d02f3f8a91fec04c1856cababe"
+CERTIFICATE_BINDINGS_SHA256 = "d272c4a2e092f8bfd674c906446035dc008ca7a5352b066da6871c44e981d672"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "077483035b5808c6b2b3352695d8cdb3148ea86037584587a26862a4506d39c4"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "d616b2ebf762a2d6f5bf5007ade53a3a0e1f86166334e0920546a50a8d1cacd6"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 

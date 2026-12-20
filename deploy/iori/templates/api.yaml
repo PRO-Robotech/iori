@@ -97,6 +97,9 @@
     {{- $sources = list (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-oci-publish"))
                            "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "application-publisher"
                                                                   "app.kubernetes.io/instance" "application-publisher"))) }}
+    {{- $issuer := "iori-managed-https-issuer-owner" }}
+    {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
+                           "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" $issuer "app.kubernetes.io/instance" $issuer))) }}
   {{- end }}
   {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
     {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}
