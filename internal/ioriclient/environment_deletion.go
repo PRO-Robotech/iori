@@ -36,7 +36,7 @@ func (c *Client) DeleteEnvironment(ctx context.Context, appID, envID, subjectID,
 	}
 	receipt, err := parseEnvironmentDeletionReceipt(op)
 	address := receipt.GetEnvironment()
-	if err != nil || address.GetApplicationId() != appID || address.GetEnvironmentId() != envID || op.GetPrincipalId() != userID {
+	if err != nil || receipt.GetResult() != "discarded" || address.GetApplicationId() != appID || address.GetEnvironmentId() != envID || op.GetPrincipalId() != userID {
 		return nil, meta, ambiguousMutation()
 	}
 	return op, meta, nil
@@ -45,7 +45,8 @@ func (c *Client) DeleteEnvironment(ctx context.Context, appID, envID, subjectID,
 func parseEnvironmentDeletionReceipt(op *operation.Operation) (*ioriv1.EnvironmentDeletionReceipt, error) {
 	receipt := new(ioriv1.EnvironmentDeletionReceipt)
 	if op.GetResponse().GetTypeUrl() != environmentDeletionReceiptType || op.GetResponse().UnmarshalTo(receipt) != nil ||
-		!completeAddress(receipt.GetEnvironment()) || receipt.GetResult() != "discarded" ||
+		!completeAddress(receipt.GetEnvironment()) ||
+		!(receipt.GetResult() == "discarded" && receipt.Revision == nil || receipt.GetResult() == "retired" && receipt.GetRevision() > 0) ||
 		receipt.GetCommittedAt().CheckValid() != nil || !proto.Equal(receipt.GetCommittedAt(), op.GetCreatedAt()) ||
 		!proto.Equal(receipt.GetCommittedAt(), op.GetModifiedAt()) || op.GetPrincipalType() != "user" ||
 		op.GetPrincipalId() == "" || op.GetCreatedBy() != op.GetPrincipalId() {

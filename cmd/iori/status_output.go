@@ -77,6 +77,9 @@ func writeOperation(out io.Writer, format string, op *operation.Operation) error
 	case *ioriv1.EnvironmentDeletionReceipt:
 		action, envID = "delete_environment_reservation", receipt.GetEnvironment().GetEnvironmentId()
 		target, result = "env/"+envID, receipt.GetResult()
+		if receipt.GetRevision() > 0 {
+			action, revision = "delete_environment", statusRevision(receipt.GetRevision())
+		}
 	case *ioriv1.RegistrationReceipt:
 		action, envID, result = "confirm_registration", receipt.GetAddress().GetEnvironmentId(), receipt.GetResult()
 		target = "app/" + receipt.GetAddress().GetApplicationId()

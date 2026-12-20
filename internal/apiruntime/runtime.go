@@ -126,6 +126,7 @@ type Config struct {
 	ApplicationMetrics       *appmetrics.Client
 	WorkloadUsage            *workloadusage.Client
 	WorkloadUsageCluster     string
+	EnvironmentWithdrawal    *service.EnvironmentWithdrawalConfig
 	IngressLogs              *ingresslogs.Client
 	WorkloadLogs             *ingresslogs.Client
 	DatabaseOrderStatus      service.DatabaseOrderStatusReader

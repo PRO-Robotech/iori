@@ -38,7 +38,7 @@ const (
 )
 
 var (
-	envPath                 = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController))?$`)
+	envPath                 = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController|prepareDeletion|completeDeletion))?$`)
 	envRecordsPath          = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
 	envAssignmentPath       = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
 	envStatusPath           = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
@@ -102,29 +102,30 @@ func NewObservedWithVaultCredential(svc *service.Service, authority access.Autho
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting, metrics: metrics,
 		vaultCredentials: vaultCredentials, observability: svc,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
-		workloadEnrollmentEnabled: svc.WorkloadEnrollmentEnabled(),
-		historyEnabled:            svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
+		workloadEnrollmentEnabled: svc.WorkloadEnrollmentEnabled(), environmentWithdrawalEnabled: svc.EnvironmentWithdrawalEnabled(),
+		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
 	}, nil
 }
 
 type edge struct {
-	next                      http.Handler
-	observability             *service.Service
-	authority                 access.Authority
-	accepting                 func() bool
-	metrics                   *Metrics
-	ceremonyAvailable         bool
-	reservationsEnabled       bool
-	confirmationEnabled       bool
-	workloadEnrollmentEnabled bool
-	catalogEnabled            bool
-	historyEnabled            bool
-	auditEnabled              bool
-	assignmentsEnabled        bool
-	statusEnabled             bool
-	vaultEnabled              bool
-	vaultCredentials          VaultCredentialBinder
+	next                         http.Handler
+	observability                *service.Service
+	authority                    access.Authority
+	accepting                    func() bool
+	metrics                      *Metrics
+	ceremonyAvailable            bool
+	reservationsEnabled          bool
+	confirmationEnabled          bool
+	workloadEnrollmentEnabled    bool
+	environmentWithdrawalEnabled bool
+	catalogEnabled               bool
+	historyEnabled               bool
+	auditEnabled                 bool
+	assignmentsEnabled           bool
+	statusEnabled                bool
+	vaultEnabled                 bool
+	vaultCredentials             VaultCredentialBinder
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +188,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	minimumACR := "1"
-	if rpc == ioriv1.EnvironmentService_Delete_FullMethodName {
+	switch rpc {
+	case ioriv1.EnvironmentService_Delete_FullMethodName, ioriv1.EnvironmentService_PrepareDeletion_FullMethodName, ioriv1.EnvironmentService_CompleteDeletion_FullMethodName:
 		minimumACR = "2"
 	}
 	if strings.HasPrefix(actor.SubjectID, "user:") && actor.Level < acrlevel.Rank(minimumACR) {
@@ -285,6 +287,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
 		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) ||
+		rpc == ioriv1.EnvironmentService_PrepareDeletion_FullMethodName || rpc == ioriv1.EnvironmentService_CompleteDeletion_FullMethodName ||
 		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName || rpc == ioriv1.EnvironmentService_Delete_FullMethodName {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
@@ -372,6 +375,10 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 	}
 	if match := envPath.FindStringSubmatch(path); match != nil {
 		switch match[1] {
+		case "prepareDeletion":
+			return (*ioriv1.PrepareEnvironmentDeletionInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_PrepareDeletion_FullMethodName, method == http.MethodPost && e.environmentWithdrawalEnabled
+		case "completeDeletion":
+			return (*ioriv1.CompleteEnvironmentDeletionInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_CompleteDeletion_FullMethodName, method == http.MethodPost && e.environmentWithdrawalEnabled
 		case "validateSpec":
 			return (*ioriv1.ApplicationSpec)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, method == http.MethodPost
 		case "replaceSpec":

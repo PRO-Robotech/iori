@@ -42,6 +42,8 @@ Iori регистрирует поставляемый `corelib.operation.Operat
 | `EnvironmentService.List` | `GET /environments?applicationId=…` |
 | `EnvironmentService.Create` | `POST /environments` |
 | `EnvironmentService.Delete` | Исходный создатель с тем же OAuth-клиентом, ACR 2 и текущим `reserveEnvironment` на подтверждённом приложении. Явные ID приложения и окружения, `expectedRevision=0`, ключ. | `Operation.response = EnvironmentDeletionReceipt` освобождает имя отдельной неподтверждённой резервации без зависимостей. | Старый ID и квитанции сохраняются. Новая резервация имени получает новый ID. |
+| `EnvironmentService.PrepareDeletion` | Исходный создатель с тем же OAuth-клиентом, ACR 2 и текущим `reserveEnvironment` на App. Для первоначальной подготовки нужны `writeSpec`, `readRevisionStatus` и доказательство остановки точной положительной ревизии. | `EnvironmentDeletionPreparation` содержит ID удержанного намерения, актуальный допуск для Kaname либо признак уже завершённого удаления. | Имя остаётся занятым. Iori закрывает записи и выдачу цели контроллеру. Повтор сохраняет ID. |
+| `EnvironmentService.CompleteDeletion` | Исходный создатель с тем же OAuth-клиентом, ACR 2, текущим `reserveEnvironment` на App и точной подписанной квитанцией Kaname. | `Operation.response = EnvironmentDeletionReceipt` с `result=retired` и номером остановленной ревизии. | Iori освобождает имя и слот контроллера, сохраняя прежние ID и историю. |
 | `EnvironmentService.Get` | `GET /environments/{environment_id}` |
 | `EnvironmentService.ConfirmRegistration` | `POST /environments/{environment_id}:confirmRegistration` |
 | `EnvironmentService.ValidateSpec` | `POST /environments/{environment_id}:validateSpec` |

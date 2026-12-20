@@ -299,11 +299,17 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 		}
 		result = env
 	case store.DeleteEnvironmentRPC:
-		if receipt.Result != store.ResultDiscarded {
+		var revision *int64
+		switch {
+		case receipt.Result == store.ResultDiscarded && receipt.Revision == 0:
+			description = "Delete environment reservation"
+		case receipt.Result == store.ResultRetired && receipt.Revision > 0:
+			description = "Delete stopped environment"
+			revision = proto.Int64(receipt.Revision)
+		default:
 			return nil, apierror.Dependency()
 		}
-		description = "Delete environment reservation"
-		result = &ioriv1.EnvironmentDeletionReceipt{CommittedAt: at, Environment: environment, Result: receipt.Result}
+		result = &ioriv1.EnvironmentDeletionReceipt{CommittedAt: at, Environment: environment, Result: receipt.Result, Revision: revision}
 	case store.EnrollWorkloadIdentityRPC:
 		if receipt.Result != store.ResultWorkloadEnrolled || address.EnvironmentID != "" {
 			return nil, apierror.Dependency()

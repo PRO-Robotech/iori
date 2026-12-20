@@ -114,6 +114,35 @@ message DeleteEnvironmentRequest {
   optional int64 expected_revision = 3;
 }
 
+message PrepareEnvironmentDeletionRequest {
+  string environment_id = 1;
+  PrepareEnvironmentDeletionInput input = 2;
+}
+
+message PrepareEnvironmentDeletionInput {
+  string application_id = 1;
+  int64 expected_revision = 2;
+}
+
+message EnvironmentDeletionPreparation {
+  EnvironmentAddress environment = 1;
+  int64 revision = 2;
+  string operation_id = 3;
+  string withdrawal_permit = 4;
+  bool completed = 5;
+}
+
+message CompleteEnvironmentDeletionRequest {
+  string environment_id = 1;
+  CompleteEnvironmentDeletionInput input = 2;
+}
+
+message CompleteEnvironmentDeletionInput {
+  string application_id = 1;
+  int64 expected_revision = 2;
+  string withdrawal_receipt = 3;
+}
+
 // Клиент передаёт либо подписанное свидетельство, либо точную версию своей регистрации в Kaname.
 message ConfirmRegistrationInput {
   string catalog_revision = 1;
@@ -156,6 +185,7 @@ message EnvironmentDeletionReceipt {
   google.protobuf.Timestamp committed_at = 1;
   EnvironmentAddress environment = 2;
   string result = 3;
+  optional int64 revision = 4;
 }
 
 // Читает точную исходную резервацию и подтверждённые этапы регистрации.

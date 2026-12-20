@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 var errReservationWait = errors.New("Iori reservations do not wait for an application revision")
@@ -26,6 +27,7 @@ type nativeRegistrationDriver struct {
 	workloadIdentity        *workloadIdentityRegistration
 	workloadIdentityErr     error
 	registrationCredentials ioriclient.CredentialProvider
+	withdrawEnvironment     func(context.Context, *ioriv1.EnvironmentDeletionPreparation, string) (string, ioriclient.ResponseMeta, error)
 	recoveryProfile         *registrationRecoveryProfile
 	verifyWorkloadIdentity  func(context.Context, ioriclient.NativeWorkloadEnrollment, string) error
 }

@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package jwsv1 decodes the wire format shared by Iori v1 attestations.
+// Package jwsv1 implements the wire format shared by Iori v1 attestations.
 package jwsv1
 
 import (
@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -47,6 +48,28 @@ type Compact struct {
 	SigningInput []byte
 	Signature    []byte
 	Payload      []byte
+}
+
+// Sign produces a compact Ed25519 proof with JCS-encoded claims.
+func Sign(key ed25519.PrivateKey, typ, keyID string, claims any) (string, error) {
+	if len(key) != ed25519.PrivateKeySize || typ == "" || !ValidID(keyID) {
+		return "", errors.New("invalid attestation signing key or type")
+	}
+	envelope, err := encodeCanonical(header{Algorithm: signatureAlgorithm, KeyID: keyID, Type: typ})
+	if err != nil {
+		return "", err
+	}
+	payload, err := encodeCanonical(claims)
+	if err != nil {
+		return "", err
+	}
+	encoding := base64.RawURLEncoding
+	input := encoding.EncodeToString(envelope) + "." + encoding.EncodeToString(payload)
+	proof := input + "." + encoding.EncodeToString(ed25519.Sign(key, []byte(input)))
+	if len(proof) > MaxProofBytes {
+		return "", errors.New("attestation exceeds maximum size")
+	}
+	return proof, nil
 }
 
 // Decode parses a compact proof with an exact type and a closed claims struct.
@@ -93,10 +116,14 @@ func DecodeCanonical(data []byte, target any) bool {
 	if json.Unmarshal(data, target) != nil {
 		return false
 	}
+	canonical, err := encodeCanonical(target)
+	return err == nil && bytes.Equal(canonical, data)
+}
+
+func encodeCanonical(target any) ([]byte, error) {
 	encoded, err := json.Marshal(target)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	canonical, err := jcs.Transform(encoded)
-	return err == nil && bytes.Equal(canonical, data)
+	return jcs.Transform(encoded)
 }

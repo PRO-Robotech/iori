@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
@@ -35,9 +38,11 @@ func parseEnvironmentDeletion(cmd *command, flags *commandFlags, args []string) 
 	if !jwsv1.ValidEnvironmentID(cmd.envID) || !jwsv1.ValidApplicationID(cmd.parentID) {
 		return *cmd, flags.argumentError("specify one environment ID and its application ID")
 	}
-	if expected != "0" {
-		return *cmd, flags.argumentError("deleting an unused environment reservation requires --if-revision 0")
+	revision, err := strconv.ParseInt(expected, 10, 64)
+	if err != nil || revision < 0 || strconv.FormatInt(revision, 10) != expected {
+		return *cmd, flags.argumentError("provide a nonnegative --if-revision")
 	}
+	cmd.baseRevision = revision
 	if confirm != "env/"+cmd.envID {
 		return *cmd, flags.argumentError("repeat the exact env/ID in --confirm")
 	}
@@ -45,14 +50,24 @@ func parseEnvironmentDeletion(cmd *command, flags *commandFlags, args []string) 
 }
 
 func runEnvironmentDeletion(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	session, code, err := profileClient(ctx, cmd.profile, boundReads)
+	mode := boundReads
+	if cmd.baseRevision > 0 {
+		mode = boundWithRegistration
+	}
+	session, code, err := profileClient(ctx, cmd.profile, mode)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code
 	}
 	defer session.client.CloseIdleConnections()
 
-	op, meta, err := session.client.DeleteEnvironment(ctx, cmd.parentID, cmd.envID, session.actor.SubjectID, uuid.NewString())
+	var op *operation.Operation
+	var meta ioriclient.ResponseMeta
+	if cmd.baseRevision == 0 {
+		op, meta, err = session.client.DeleteEnvironment(ctx, cmd.parentID, cmd.envID, session.actor.SubjectID, uuid.NewString())
+	} else {
+		op, meta, err = deleteStoppedEnvironment(ctx, cmd, session)
+	}
 	if err != nil {
 		writeRequestError(stderr, meta, err)
 		var remote *ioriclient.APIError
@@ -60,6 +75,12 @@ func runEnvironmentDeletion(ctx context.Context, cmd command, stdout, stderr io.
 			switch remote.Reason {
 			case "ENVIRONMENT_NOT_DRAFT":
 				fmt.Fprintln(stderr, "Choose an unused, unconfirmed environment reserved separately from its application.")
+			case "ENVIRONMENT_SUSPEND_REQUIRED":
+				fmt.Fprintln(stderr, "Stop the exact current revision, wait for suspended, and retry with the stopped revision number.")
+			case "ENVIRONMENT_HAS_DEPENDENCIES":
+				fmt.Fprintln(stderr, "Keep this environment and its dependencies. See the environment deletion section in the Iori CLI guide.")
+			case "ENVIRONMENT_WITHDRAWAL_REQUIRED":
+				fmt.Fprintln(stderr, "Repeat the same delete command to resume the pending withdrawal.")
 			case "TARGET_NOT_FOUND":
 				fmt.Fprintln(stderr, "Check the application and environment IDs and use the profile that reserved the environment.")
 			case "FORBIDDEN_ACTION":
@@ -69,7 +90,7 @@ func runEnvironmentDeletion(ctx context.Context, cmd command, stdout, stderr io.
 		if errors.Is(err, ioriclient.ErrAmbiguous) {
 			fmt.Fprintln(stderr, "Repeat the same delete command with the same application and environment IDs to verify the outcome.")
 		}
-		return ioriclient.ExitCode(err)
+		return mutationExitCode(err)
 	}
 	switch cmd.output {
 	case "json":
@@ -84,4 +105,37 @@ func runEnvironmentDeletion(ctx context.Context, cmd command, stdout, stderr io.
 		return 1
 	}
 	return 0
+}
+
+func deleteStoppedEnvironment(ctx context.Context, cmd command, session profileSession) (*operation.Operation, ioriclient.ResponseMeta, error) {
+	native := session.nativeRegistration
+	if native == nil || native.registrationCredentials == nil || native.withdrawEnvironment == nil {
+		return nil, ioriclient.ResponseMeta{}, stoppedDeletionLoginError()
+	}
+	ctx = context.WithValue(ctx, registrationAccountKey{}, session.activeAccount)
+	credential, err := native.registrationCredentials(ctx)
+	if ctx.Err() != nil {
+		return nil, ioriclient.ResponseMeta{}, ctx.Err()
+	}
+	if err != nil || credential.SubjectID != session.actor.SubjectID || credential.ClientID != native.pin.ClientID {
+		return nil, ioriclient.ResponseMeta{}, stoppedDeletionLoginError()
+	}
+	subject, key := session.actor.SubjectID, uuid.NewString()
+	prepared, meta, err := session.client.PrepareEnvironmentDeletion(ctx, cmd.parentID, cmd.envID, subject, key, cmd.baseRevision)
+	if err != nil {
+		return nil, meta, err
+	}
+	ctx = context.WithValue(ctx, registrationAccountKey{}, prepared.GetEnvironment().GetAccountId())
+	receipt := ""
+	if !prepared.GetCompleted() {
+		receipt, meta, err = native.withdrawEnvironment(ctx, prepared, subject)
+		if err != nil {
+			return nil, meta, fmt.Errorf("withdrawal is pending for operation %s: %w", prepared.GetOperationId(), err)
+		}
+	}
+	return session.client.CompleteEnvironmentDeletion(ctx, prepared, subject, key, receipt)
+}
+
+func stoppedDeletionLoginError() error {
+	return fmt.Errorf("%w: use auth login --acr 2 and auth login --registration --acr 2 as the original user", cliintent.ErrIdentityMismatch)
 }

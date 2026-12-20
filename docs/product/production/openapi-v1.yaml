@@ -633,6 +633,89 @@ paths:
           $ref: '#/components/responses/Status500'
         '503':
           $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:prepareDeletion:
+    post:
+      operationId: EnvironmentService_PrepareDeletion
+      summary: Закрепить остановленную ревизию и удерживать имя до снятия регистрации
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/PrepareDeletion
+      x-kaname-action: reserveEnvironment
+      x-kaname-resource: iori_application
+      x-kaname-permission: iori.environments.prepareDeletion
+      x-authz-lane: scope_filtered
+      x-user-journey: [F05]
+      x-acceptance-case: V40
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareEnvironmentDeletionInput'
+      responses:
+        '200':
+          description: Закрепить остановленную ревизию и удерживать имя до снятия регистрации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnvironmentDeletionPreparation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:completeDeletion:
+    post:
+      operationId: EnvironmentService_CompleteDeletion
+      summary: Завершить удаление по точной квитанции Kaname
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/CompleteDeletion
+      x-kaname-action: reserveEnvironment
+      x-kaname-resource: iori_application
+      x-kaname-permission: iori.environments.completeDeletion
+      x-authz-lane: scope_filtered
+      x-user-journey: [F05]
+      x-acceptance-case: V41
+      x-operation-response: kacho.cloud.iori.v1.EnvironmentDeletionReceipt
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteEnvironmentDeletionInput'
+      responses:
+        '200':
+          description: Завершить удаление по точной квитанции Kaname.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnvironmentDeletionReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments/{environment_id}:confirmRegistration:
     post:
       operationId: EnvironmentService_ConfirmRegistration
@@ -5042,6 +5125,59 @@ components:
                 $ref: '#/components/schemas/EnvironmentAddress'
               recoveryProfile:
                 $ref: '#/components/schemas/RegistrationRecoveryProfile'
+    PrepareEnvironmentDeletionInput:
+      type: object
+      additionalProperties: false
+      required: [applicationId, expectedRevision]
+      properties:
+        applicationId:
+          type: string
+          pattern: '^iap-[0-9a-hjkmnp-tv-z]{17}$'
+        expectedRevision:
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
+    CompleteEnvironmentDeletionInput:
+      type: object
+      additionalProperties: false
+      required: [applicationId, expectedRevision, withdrawalReceipt]
+      properties:
+        applicationId:
+          type: string
+          pattern: '^iap-[0-9a-hjkmnp-tv-z]{17}$'
+        expectedRevision:
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
+        withdrawalReceipt:
+          type: string
+          maxLength: 4096
+    EnvironmentDeletionPreparation:
+      type: object
+      additionalProperties: false
+      required: [environment, revision, operationId]
+      properties:
+        environment:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        revision:
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
+        operationId:
+          type: string
+          pattern: '^ior-[0-9a-hjkmnp-tv-z]{17}$'
+        withdrawalPermit:
+          type: string
+          maxLength: 4096
+        completed:
+          type: boolean
+      oneOf:
+      - required: [withdrawalPermit]
+        properties:
+          completed:
+            const: false
+      - required: [completed]
+        properties:
+          completed:
+            const: true
+          withdrawalPermit: false
     EnvironmentDeletionReceiptOperation:
       allOf:
       - $ref: '#/components/schemas/TerminalOperation'
@@ -5064,7 +5200,19 @@ components:
               environment:
                 $ref: '#/components/schemas/EnvironmentAddress'
               result:
-                const: discarded
+                enum: [discarded, retired]
+              revision:
+                type: string
+                pattern: '^[1-9][0-9]{0,18}$'
+            oneOf:
+            - properties:
+                result:
+                  const: discarded
+                revision: false
+            - required: [revision]
+              properties:
+                result:
+                  const: retired
     ReplaceSpecReceiptOperation:
       allOf:
       - $ref: '#/components/schemas/TerminalOperation'

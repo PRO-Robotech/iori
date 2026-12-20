@@ -129,6 +129,29 @@ service EnvironmentService {
     option (corelib.authz.v1.required_acr_min) = "2";
   }
 
+  // Hold the name and fence mutations on the current, proven suspended revision.
+  rpc PrepareDeletion(PrepareEnvironmentDeletionRequest) returns (EnvironmentDeletionPreparation) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}:prepareDeletion"
+      body: "input"
+    };
+    option (corelib.authz.v1.permission) = "iori.environments.prepareDeletion";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "2";
+  }
+
+  // Release the name only after the exact native Kaname withdrawal.
+  rpc CompleteDeletion(CompleteEnvironmentDeletionRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}:completeDeletion"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "EnvironmentDeletionReceipt"};
+    option (corelib.authz.v1.permission) = "iori.environments.completeDeletion";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "2";
+  }
+
   // V09 · Прочитать окружение и состояние записи из одного снимка.
   rpc Get(GetEnvironmentRequest) returns (EnvironmentView) {
     option (google.api.http) = {get: "/iori/v1/environments/{environment_id}"};

@@ -1848,11 +1848,13 @@ const file_kacho_cloud_iori_v1_iori_service_proto_rawDesc = "" +
 	"\x03Get\x12*.kacho.cloud.iori.v1.GetApplicationRequest\x1a .kacho.cloud.iori.v1.Application\"P\x8a\xb5\x18\x15iori.applications.get\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02(\x12&/iori/v1/applications/{application_id}\x12\x86\x02\n" +
 	"\x13ConfirmRegistration\x12:.kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest\x1a\x1c.corelib.operation.Operation\"\x94\x01\x8a\xb5\x18%iori.applications.confirmRegistration\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x15\x12\x13RegistrationReceipt\x82\xd3\xe4\x93\x02C:\x05input\":/iori/v1/applications/{application_id}:confirmRegistration\x12\xec\x01\n" +
 	"\x13RecoverRegistration\x12/.kacho.cloud.iori.v1.RecoverRegistrationRequest\x1a).kacho.cloud.iori.v1.RegistrationRecovery\"y\x8a\xb5\x18%iori.applications.recoverRegistration\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02A:\x05input\"8/iori/v1/reservations/{operation_id}:recoverRegistration\x12\x8d\x02\n" +
-	"\x16EnrollWorkloadIdentity\x122.kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest\x1a\x1c.corelib.operation.Operation\"\xa0\x01\x8a\xb5\x18(iori.applications.enrollWorkloadIdentity\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x1b\x12\x19WorkloadEnrollmentReceipt\x82\xd3\xe4\x93\x02F:\x05input\"=/iori/v1/applications/{application_id}:enrollWorkloadIdentity2\xf7\x15\n" +
+	"\x16EnrollWorkloadIdentity\x122.kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest\x1a\x1c.corelib.operation.Operation\"\xa0\x01\x8a\xb5\x18(iori.applications.enrollWorkloadIdentity\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x1b\x12\x19WorkloadEnrollmentReceipt\x82\xd3\xe4\x93\x02F:\x05input\"=/iori/v1/applications/{application_id}:enrollWorkloadIdentity2\xf1\x19\n" +
 	"\x12EnvironmentService\x12\xa5\x01\n" +
 	"\x04List\x12,.kacho.cloud.iori.v1.ListEnvironmentsRequest\x1a-.kacho.cloud.iori.v1.ListEnvironmentsResponse\"@\x8a\xb5\x18\x16iori.environments.list\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02\x17\x12\x15/iori/v1/environments\x12\xbf\x01\n" +
 	"\x06Create\x12-.kacho.cloud.iori.v1.CreateEnvironmentRequest\x1a\x1c.corelib.operation.Operation\"h\x8a\xb5\x18\x18iori.environments.create\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x1f\x12\x1dEnvironmentReservationReceipt\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/iori/v1/environments\x12\xca\x01\n" +
-	"\x06Delete\x12-.kacho.cloud.iori.v1.DeleteEnvironmentRequest\x1a\x1c.corelib.operation.Operation\"s\x8a\xb5\x18\x18iori.environments.delete\xa2\xb5\x18\x012\xb0\xb5\x18\x01\xb2\xd2*\x1c\x12\x1aEnvironmentDeletionReceipt\x82\xd3\xe4\x93\x02(*&/iori/v1/environments/{environment_id}\x12\xa9\x01\n" +
+	"\x06Delete\x12-.kacho.cloud.iori.v1.DeleteEnvironmentRequest\x1a\x1c.corelib.operation.Operation\"s\x8a\xb5\x18\x18iori.environments.delete\xa2\xb5\x18\x012\xb0\xb5\x18\x01\xb2\xd2*\x1c\x12\x1aEnvironmentDeletionReceipt\x82\xd3\xe4\x93\x02(*&/iori/v1/environments/{environment_id}\x12\xf3\x01\n" +
+	"\x0fPrepareDeletion\x126.kacho.cloud.iori.v1.PrepareEnvironmentDeletionRequest\x1a3.kacho.cloud.iori.v1.EnvironmentDeletionPreparation\"s\x8a\xb5\x18!iori.environments.prepareDeletion\xa2\xb5\x18\x012\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02?:\x05input\"6/iori/v1/environments/{environment_id}:prepareDeletion\x12\x81\x02\n" +
+	"\x10CompleteDeletion\x127.kacho.cloud.iori.v1.CompleteEnvironmentDeletionRequest\x1a\x1c.corelib.operation.Operation\"\x95\x01\x8a\xb5\x18\"iori.environments.completeDeletion\xa2\xb5\x18\x012\xb0\xb5\x18\x01\xb2\xd2*\x1c\x12\x1aEnvironmentDeletionReceipt\x82\xd3\xe4\x93\x02@:\x05input\"7/iori/v1/environments/{environment_id}:completeDeletion\x12\xa9\x01\n" +
 	"\x03Get\x12*.kacho.cloud.iori.v1.GetEnvironmentRequest\x1a$.kacho.cloud.iori.v1.EnvironmentView\"P\x8a\xb5\x18\x15iori.environments.get\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02(\x12&/iori/v1/environments/{environment_id}\x12\x86\x02\n" +
 	"\x13ConfirmRegistration\x12:.kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest\x1a\x1c.corelib.operation.Operation\"\x94\x01\x8a\xb5\x18%iori.environments.confirmRegistration\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x15\x12\x13RegistrationReceipt\x82\xd3\xe4\x93\x02C:\x05input\":/iori/v1/environments/{environment_id}:confirmRegistration\x12\xce\x01\n" +
 	"\fValidateSpec\x12(.kacho.cloud.iori.v1.ValidateSpecRequest\x1a&.kacho.cloud.iori.v1.ValidateSpecReply\"l\x8a\xb5\x18\x1eiori.environments.validateSpec\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02;:\x04spec\"3/iori/v1/environments/{environment_id}:validateSpec\x12\xda\x01\n" +
@@ -1948,26 +1950,29 @@ var file_kacho_cloud_iori_v1_iori_service_proto_goTypes = []any{
 	(*CreateApplicationRequest)(nil),              // 43: kacho.cloud.iori.v1.CreateApplicationRequest
 	(*CreateEnvironmentRequest)(nil),              // 44: kacho.cloud.iori.v1.CreateEnvironmentRequest
 	(*DeleteEnvironmentRequest)(nil),              // 45: kacho.cloud.iori.v1.DeleteEnvironmentRequest
-	(*ListApplicationsResponse)(nil),              // 46: kacho.cloud.iori.v1.ListApplicationsResponse
-	(*operation.Operation)(nil),                   // 47: corelib.operation.Operation
-	(*Application)(nil),                           // 48: kacho.cloud.iori.v1.Application
-	(*RegistrationRecovery)(nil),                  // 49: kacho.cloud.iori.v1.RegistrationRecovery
-	(*ListEnvironmentsResponse)(nil),              // 50: kacho.cloud.iori.v1.ListEnvironmentsResponse
-	(*EnvironmentView)(nil),                       // 51: kacho.cloud.iori.v1.EnvironmentView
-	(*ValidateSpecReply)(nil),                     // 52: kacho.cloud.iori.v1.ValidateSpecReply
-	(*ListSpecRevisionsResponse)(nil),             // 53: kacho.cloud.iori.v1.ListSpecRevisionsResponse
-	(*SpecSnapshot)(nil),                          // 54: kacho.cloud.iori.v1.SpecSnapshot
-	(*RevisionStatus)(nil),                        // 55: kacho.cloud.iori.v1.RevisionStatus
-	(*ListAuditEventsResponse)(nil),               // 56: kacho.cloud.iori.v1.ListAuditEventsResponse
-	(*AssignmentView)(nil),                        // 57: kacho.cloud.iori.v1.AssignmentView
-	(*ListAssignedProjectsResponse)(nil),          // 58: kacho.cloud.iori.v1.ListAssignedProjectsResponse
-	(*ListTargetsResponse)(nil),                   // 59: kacho.cloud.iori.v1.ListTargetsResponse
-	(*ControllerTarget)(nil),                      // 60: kacho.cloud.iori.v1.ControllerTarget
-	(*ListSecretsResponse)(nil),                   // 61: kacho.cloud.iori.v1.ListSecretsResponse
-	(*VaultItemMetadata)(nil),                     // 62: kacho.cloud.iori.v1.VaultItemMetadata
-	(*ReadSecretValueResponse)(nil),               // 63: kacho.cloud.iori.v1.ReadSecretValueResponse
-	(*ListConfigsResponse)(nil),                   // 64: kacho.cloud.iori.v1.ListConfigsResponse
-	(*GetConfigResponse)(nil),                     // 65: kacho.cloud.iori.v1.GetConfigResponse
+	(*PrepareEnvironmentDeletionRequest)(nil),     // 46: kacho.cloud.iori.v1.PrepareEnvironmentDeletionRequest
+	(*CompleteEnvironmentDeletionRequest)(nil),    // 47: kacho.cloud.iori.v1.CompleteEnvironmentDeletionRequest
+	(*ListApplicationsResponse)(nil),              // 48: kacho.cloud.iori.v1.ListApplicationsResponse
+	(*operation.Operation)(nil),                   // 49: corelib.operation.Operation
+	(*Application)(nil),                           // 50: kacho.cloud.iori.v1.Application
+	(*RegistrationRecovery)(nil),                  // 51: kacho.cloud.iori.v1.RegistrationRecovery
+	(*ListEnvironmentsResponse)(nil),              // 52: kacho.cloud.iori.v1.ListEnvironmentsResponse
+	(*EnvironmentDeletionPreparation)(nil),        // 53: kacho.cloud.iori.v1.EnvironmentDeletionPreparation
+	(*EnvironmentView)(nil),                       // 54: kacho.cloud.iori.v1.EnvironmentView
+	(*ValidateSpecReply)(nil),                     // 55: kacho.cloud.iori.v1.ValidateSpecReply
+	(*ListSpecRevisionsResponse)(nil),             // 56: kacho.cloud.iori.v1.ListSpecRevisionsResponse
+	(*SpecSnapshot)(nil),                          // 57: kacho.cloud.iori.v1.SpecSnapshot
+	(*RevisionStatus)(nil),                        // 58: kacho.cloud.iori.v1.RevisionStatus
+	(*ListAuditEventsResponse)(nil),               // 59: kacho.cloud.iori.v1.ListAuditEventsResponse
+	(*AssignmentView)(nil),                        // 60: kacho.cloud.iori.v1.AssignmentView
+	(*ListAssignedProjectsResponse)(nil),          // 61: kacho.cloud.iori.v1.ListAssignedProjectsResponse
+	(*ListTargetsResponse)(nil),                   // 62: kacho.cloud.iori.v1.ListTargetsResponse
+	(*ControllerTarget)(nil),                      // 63: kacho.cloud.iori.v1.ControllerTarget
+	(*ListSecretsResponse)(nil),                   // 64: kacho.cloud.iori.v1.ListSecretsResponse
+	(*VaultItemMetadata)(nil),                     // 65: kacho.cloud.iori.v1.VaultItemMetadata
+	(*ReadSecretValueResponse)(nil),               // 66: kacho.cloud.iori.v1.ReadSecretValueResponse
+	(*ListConfigsResponse)(nil),                   // 67: kacho.cloud.iori.v1.ListConfigsResponse
+	(*GetConfigResponse)(nil),                     // 68: kacho.cloud.iori.v1.GetConfigResponse
 }
 var file_kacho_cloud_iori_v1_iori_service_proto_depIdxs = []int32{
 	31, // 0: kacho.cloud.iori.v1.CreateVaultItemRequest.values:type_name -> kacho.cloud.iori.v1.CreateVaultItemRequest.ValuesEntry
@@ -1993,73 +1998,77 @@ var file_kacho_cloud_iori_v1_iori_service_proto_depIdxs = []int32{
 	15, // 20: kacho.cloud.iori.v1.EnvironmentService.List:input_type -> kacho.cloud.iori.v1.ListEnvironmentsRequest
 	44, // 21: kacho.cloud.iori.v1.EnvironmentService.Create:input_type -> kacho.cloud.iori.v1.CreateEnvironmentRequest
 	45, // 22: kacho.cloud.iori.v1.EnvironmentService.Delete:input_type -> kacho.cloud.iori.v1.DeleteEnvironmentRequest
-	16, // 23: kacho.cloud.iori.v1.EnvironmentService.Get:input_type -> kacho.cloud.iori.v1.GetEnvironmentRequest
-	17, // 24: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest
-	18, // 25: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:input_type -> kacho.cloud.iori.v1.ValidateSpecRequest
-	19, // 26: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:input_type -> kacho.cloud.iori.v1.ReplaceSpecRequest
-	20, // 27: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:input_type -> kacho.cloud.iori.v1.ListSpecRevisionsRequest
-	21, // 28: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:input_type -> kacho.cloud.iori.v1.GetSpecRevisionRequest
-	22, // 29: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:input_type -> kacho.cloud.iori.v1.GetRevisionStatusRequest
-	23, // 30: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:input_type -> kacho.cloud.iori.v1.ListAuditEventsRequest
-	24, // 31: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:input_type -> kacho.cloud.iori.v1.GetControllerAssignmentRequest
-	25, // 32: kacho.cloud.iori.v1.EnvironmentService.AssignController:input_type -> kacho.cloud.iori.v1.AssignControllerRequest
-	26, // 33: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:input_type -> kacho.cloud.iori.v1.ListAssignedProjectsRequest
-	27, // 34: kacho.cloud.iori.v1.InternalControllerService.ListTargets:input_type -> kacho.cloud.iori.v1.ListTargetsRequest
-	28, // 35: kacho.cloud.iori.v1.InternalControllerService.GetTarget:input_type -> kacho.cloud.iori.v1.GetTargetRequest
-	29, // 36: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:input_type -> kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
-	30, // 37: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:input_type -> kacho.cloud.iori.v1.ReportStatusRequest
-	0,  // 38: kacho.cloud.iori.v1.SecretService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
-	1,  // 39: kacho.cloud.iori.v1.SecretService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
-	2,  // 40: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
-	3,  // 41: kacho.cloud.iori.v1.SecretService.Get:input_type -> kacho.cloud.iori.v1.GetSecretRequest
-	6,  // 42: kacho.cloud.iori.v1.SecretService.Update:input_type -> kacho.cloud.iori.v1.UpdateSecretRequest
-	8,  // 43: kacho.cloud.iori.v1.SecretService.Delete:input_type -> kacho.cloud.iori.v1.DeleteSecretRequest
-	4,  // 44: kacho.cloud.iori.v1.SecretService.ReadValue:input_type -> kacho.cloud.iori.v1.ReadSecretValueRequest
-	0,  // 45: kacho.cloud.iori.v1.ConfigService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
-	1,  // 46: kacho.cloud.iori.v1.ConfigService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
-	2,  // 47: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
-	5,  // 48: kacho.cloud.iori.v1.ConfigService.Get:input_type -> kacho.cloud.iori.v1.GetConfigRequest
-	7,  // 49: kacho.cloud.iori.v1.ConfigService.Update:input_type -> kacho.cloud.iori.v1.UpdateConfigRequest
-	9,  // 50: kacho.cloud.iori.v1.ConfigService.Delete:input_type -> kacho.cloud.iori.v1.DeleteConfigRequest
-	46, // 51: kacho.cloud.iori.v1.ApplicationService.List:output_type -> kacho.cloud.iori.v1.ListApplicationsResponse
-	47, // 52: kacho.cloud.iori.v1.ApplicationService.Create:output_type -> corelib.operation.Operation
-	48, // 53: kacho.cloud.iori.v1.ApplicationService.Get:output_type -> kacho.cloud.iori.v1.Application
-	47, // 54: kacho.cloud.iori.v1.ApplicationService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	49, // 55: kacho.cloud.iori.v1.ApplicationService.RecoverRegistration:output_type -> kacho.cloud.iori.v1.RegistrationRecovery
-	47, // 56: kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity:output_type -> corelib.operation.Operation
-	50, // 57: kacho.cloud.iori.v1.EnvironmentService.List:output_type -> kacho.cloud.iori.v1.ListEnvironmentsResponse
-	47, // 58: kacho.cloud.iori.v1.EnvironmentService.Create:output_type -> corelib.operation.Operation
-	47, // 59: kacho.cloud.iori.v1.EnvironmentService.Delete:output_type -> corelib.operation.Operation
-	51, // 60: kacho.cloud.iori.v1.EnvironmentService.Get:output_type -> kacho.cloud.iori.v1.EnvironmentView
-	47, // 61: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	52, // 62: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:output_type -> kacho.cloud.iori.v1.ValidateSpecReply
-	47, // 63: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:output_type -> corelib.operation.Operation
-	53, // 64: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:output_type -> kacho.cloud.iori.v1.ListSpecRevisionsResponse
-	54, // 65: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:output_type -> kacho.cloud.iori.v1.SpecSnapshot
-	55, // 66: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:output_type -> kacho.cloud.iori.v1.RevisionStatus
-	56, // 67: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:output_type -> kacho.cloud.iori.v1.ListAuditEventsResponse
-	57, // 68: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:output_type -> kacho.cloud.iori.v1.AssignmentView
-	47, // 69: kacho.cloud.iori.v1.EnvironmentService.AssignController:output_type -> corelib.operation.Operation
-	58, // 70: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:output_type -> kacho.cloud.iori.v1.ListAssignedProjectsResponse
-	59, // 71: kacho.cloud.iori.v1.InternalControllerService.ListTargets:output_type -> kacho.cloud.iori.v1.ListTargetsResponse
-	60, // 72: kacho.cloud.iori.v1.InternalControllerService.GetTarget:output_type -> kacho.cloud.iori.v1.ControllerTarget
-	47, // 73: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:output_type -> corelib.operation.Operation
-	47, // 74: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:output_type -> corelib.operation.Operation
-	61, // 75: kacho.cloud.iori.v1.SecretService.List:output_type -> kacho.cloud.iori.v1.ListSecretsResponse
-	47, // 76: kacho.cloud.iori.v1.SecretService.Create:output_type -> corelib.operation.Operation
-	47, // 77: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	62, // 78: kacho.cloud.iori.v1.SecretService.Get:output_type -> kacho.cloud.iori.v1.VaultItemMetadata
-	47, // 79: kacho.cloud.iori.v1.SecretService.Update:output_type -> corelib.operation.Operation
-	47, // 80: kacho.cloud.iori.v1.SecretService.Delete:output_type -> corelib.operation.Operation
-	63, // 81: kacho.cloud.iori.v1.SecretService.ReadValue:output_type -> kacho.cloud.iori.v1.ReadSecretValueResponse
-	64, // 82: kacho.cloud.iori.v1.ConfigService.List:output_type -> kacho.cloud.iori.v1.ListConfigsResponse
-	47, // 83: kacho.cloud.iori.v1.ConfigService.Create:output_type -> corelib.operation.Operation
-	47, // 84: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	65, // 85: kacho.cloud.iori.v1.ConfigService.Get:output_type -> kacho.cloud.iori.v1.GetConfigResponse
-	47, // 86: kacho.cloud.iori.v1.ConfigService.Update:output_type -> corelib.operation.Operation
-	47, // 87: kacho.cloud.iori.v1.ConfigService.Delete:output_type -> corelib.operation.Operation
-	51, // [51:88] is the sub-list for method output_type
-	14, // [14:51] is the sub-list for method input_type
+	46, // 23: kacho.cloud.iori.v1.EnvironmentService.PrepareDeletion:input_type -> kacho.cloud.iori.v1.PrepareEnvironmentDeletionRequest
+	47, // 24: kacho.cloud.iori.v1.EnvironmentService.CompleteDeletion:input_type -> kacho.cloud.iori.v1.CompleteEnvironmentDeletionRequest
+	16, // 25: kacho.cloud.iori.v1.EnvironmentService.Get:input_type -> kacho.cloud.iori.v1.GetEnvironmentRequest
+	17, // 26: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest
+	18, // 27: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:input_type -> kacho.cloud.iori.v1.ValidateSpecRequest
+	19, // 28: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:input_type -> kacho.cloud.iori.v1.ReplaceSpecRequest
+	20, // 29: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:input_type -> kacho.cloud.iori.v1.ListSpecRevisionsRequest
+	21, // 30: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:input_type -> kacho.cloud.iori.v1.GetSpecRevisionRequest
+	22, // 31: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:input_type -> kacho.cloud.iori.v1.GetRevisionStatusRequest
+	23, // 32: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:input_type -> kacho.cloud.iori.v1.ListAuditEventsRequest
+	24, // 33: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:input_type -> kacho.cloud.iori.v1.GetControllerAssignmentRequest
+	25, // 34: kacho.cloud.iori.v1.EnvironmentService.AssignController:input_type -> kacho.cloud.iori.v1.AssignControllerRequest
+	26, // 35: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:input_type -> kacho.cloud.iori.v1.ListAssignedProjectsRequest
+	27, // 36: kacho.cloud.iori.v1.InternalControllerService.ListTargets:input_type -> kacho.cloud.iori.v1.ListTargetsRequest
+	28, // 37: kacho.cloud.iori.v1.InternalControllerService.GetTarget:input_type -> kacho.cloud.iori.v1.GetTargetRequest
+	29, // 38: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:input_type -> kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
+	30, // 39: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:input_type -> kacho.cloud.iori.v1.ReportStatusRequest
+	0,  // 40: kacho.cloud.iori.v1.SecretService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
+	1,  // 41: kacho.cloud.iori.v1.SecretService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
+	2,  // 42: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
+	3,  // 43: kacho.cloud.iori.v1.SecretService.Get:input_type -> kacho.cloud.iori.v1.GetSecretRequest
+	6,  // 44: kacho.cloud.iori.v1.SecretService.Update:input_type -> kacho.cloud.iori.v1.UpdateSecretRequest
+	8,  // 45: kacho.cloud.iori.v1.SecretService.Delete:input_type -> kacho.cloud.iori.v1.DeleteSecretRequest
+	4,  // 46: kacho.cloud.iori.v1.SecretService.ReadValue:input_type -> kacho.cloud.iori.v1.ReadSecretValueRequest
+	0,  // 47: kacho.cloud.iori.v1.ConfigService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
+	1,  // 48: kacho.cloud.iori.v1.ConfigService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
+	2,  // 49: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
+	5,  // 50: kacho.cloud.iori.v1.ConfigService.Get:input_type -> kacho.cloud.iori.v1.GetConfigRequest
+	7,  // 51: kacho.cloud.iori.v1.ConfigService.Update:input_type -> kacho.cloud.iori.v1.UpdateConfigRequest
+	9,  // 52: kacho.cloud.iori.v1.ConfigService.Delete:input_type -> kacho.cloud.iori.v1.DeleteConfigRequest
+	48, // 53: kacho.cloud.iori.v1.ApplicationService.List:output_type -> kacho.cloud.iori.v1.ListApplicationsResponse
+	49, // 54: kacho.cloud.iori.v1.ApplicationService.Create:output_type -> corelib.operation.Operation
+	50, // 55: kacho.cloud.iori.v1.ApplicationService.Get:output_type -> kacho.cloud.iori.v1.Application
+	49, // 56: kacho.cloud.iori.v1.ApplicationService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	51, // 57: kacho.cloud.iori.v1.ApplicationService.RecoverRegistration:output_type -> kacho.cloud.iori.v1.RegistrationRecovery
+	49, // 58: kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity:output_type -> corelib.operation.Operation
+	52, // 59: kacho.cloud.iori.v1.EnvironmentService.List:output_type -> kacho.cloud.iori.v1.ListEnvironmentsResponse
+	49, // 60: kacho.cloud.iori.v1.EnvironmentService.Create:output_type -> corelib.operation.Operation
+	49, // 61: kacho.cloud.iori.v1.EnvironmentService.Delete:output_type -> corelib.operation.Operation
+	53, // 62: kacho.cloud.iori.v1.EnvironmentService.PrepareDeletion:output_type -> kacho.cloud.iori.v1.EnvironmentDeletionPreparation
+	49, // 63: kacho.cloud.iori.v1.EnvironmentService.CompleteDeletion:output_type -> corelib.operation.Operation
+	54, // 64: kacho.cloud.iori.v1.EnvironmentService.Get:output_type -> kacho.cloud.iori.v1.EnvironmentView
+	49, // 65: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	55, // 66: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:output_type -> kacho.cloud.iori.v1.ValidateSpecReply
+	49, // 67: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:output_type -> corelib.operation.Operation
+	56, // 68: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:output_type -> kacho.cloud.iori.v1.ListSpecRevisionsResponse
+	57, // 69: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:output_type -> kacho.cloud.iori.v1.SpecSnapshot
+	58, // 70: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:output_type -> kacho.cloud.iori.v1.RevisionStatus
+	59, // 71: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:output_type -> kacho.cloud.iori.v1.ListAuditEventsResponse
+	60, // 72: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:output_type -> kacho.cloud.iori.v1.AssignmentView
+	49, // 73: kacho.cloud.iori.v1.EnvironmentService.AssignController:output_type -> corelib.operation.Operation
+	61, // 74: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:output_type -> kacho.cloud.iori.v1.ListAssignedProjectsResponse
+	62, // 75: kacho.cloud.iori.v1.InternalControllerService.ListTargets:output_type -> kacho.cloud.iori.v1.ListTargetsResponse
+	63, // 76: kacho.cloud.iori.v1.InternalControllerService.GetTarget:output_type -> kacho.cloud.iori.v1.ControllerTarget
+	49, // 77: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:output_type -> corelib.operation.Operation
+	49, // 78: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:output_type -> corelib.operation.Operation
+	64, // 79: kacho.cloud.iori.v1.SecretService.List:output_type -> kacho.cloud.iori.v1.ListSecretsResponse
+	49, // 80: kacho.cloud.iori.v1.SecretService.Create:output_type -> corelib.operation.Operation
+	49, // 81: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	65, // 82: kacho.cloud.iori.v1.SecretService.Get:output_type -> kacho.cloud.iori.v1.VaultItemMetadata
+	49, // 83: kacho.cloud.iori.v1.SecretService.Update:output_type -> corelib.operation.Operation
+	49, // 84: kacho.cloud.iori.v1.SecretService.Delete:output_type -> corelib.operation.Operation
+	66, // 85: kacho.cloud.iori.v1.SecretService.ReadValue:output_type -> kacho.cloud.iori.v1.ReadSecretValueResponse
+	67, // 86: kacho.cloud.iori.v1.ConfigService.List:output_type -> kacho.cloud.iori.v1.ListConfigsResponse
+	49, // 87: kacho.cloud.iori.v1.ConfigService.Create:output_type -> corelib.operation.Operation
+	49, // 88: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	68, // 89: kacho.cloud.iori.v1.ConfigService.Get:output_type -> kacho.cloud.iori.v1.GetConfigResponse
+	49, // 90: kacho.cloud.iori.v1.ConfigService.Update:output_type -> corelib.operation.Operation
+	49, // 91: kacho.cloud.iori.v1.ConfigService.Delete:output_type -> corelib.operation.Operation
+	53, // [53:92] is the sub-list for method output_type
+	14, // [14:53] is the sub-list for method input_type
 	14, // [14:14] is the sub-list for extension type_name
 	14, // [14:14] is the sub-list for extension extendee
 	0,  // [0:14] is the sub-list for field type_name

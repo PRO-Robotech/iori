@@ -88,6 +88,7 @@ func TestKanamePublishedRoutes(t *testing.T) {
 		{http.MethodGet, "/iam/v1/accounts/acc00000000000000001/memberships", teamMemberRoute, Catalog},
 		{http.MethodPost, "/iam/v1/memberships", "MembershipService_Create", Catalog},
 		{http.MethodPost, "/iam/v1/childRegistrations:register", "ChildRegistrationService_Register", Catalog},
+		{http.MethodPost, environmentWithdrawalPrefix + routeTestEnvironment + ":withdraw", environmentWithdrawalRoute, Catalog},
 		{http.MethodPost, "/iam/v1/serviceAccounts", "ServiceAccountService_Create", Catalog},
 		{http.MethodGet, "/iam/v1/serviceAccounts/" + routeTestSA, "ServiceAccountService_Get", Catalog},
 		{http.MethodGet, "/iam/v1/serviceAccounts/" + routeTestSA + "/keys", "SAKeyService_List", Catalog},

@@ -115,8 +115,10 @@ const (
 	accessBinding   = accessBindings + "/acb" + resourceIDSuffix
 	kanameOp        = "/operations/iop" + resourceIDSuffix
 
-	databaseRegistrationRoute  = "ChildRegistrationService_GetIoriDatabaseRegistration"
-	databaseRegistrationPrefix = "/iam/v1/childRegistrations/iori/database/"
+	databaseRegistrationRoute   = "ChildRegistrationService_GetIoriDatabaseRegistration"
+	databaseRegistrationPrefix  = "/iam/v1/childRegistrations/iori/database/"
+	environmentWithdrawalRoute  = "ChildRegistrationService_WithdrawIoriEnvironment"
+	environmentWithdrawalPrefix = "/iam/v1/childRegistrations/iori/environments/"
 )
 
 // The Iori API is published on the primary host. The shared operations have
@@ -134,6 +136,8 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	exact(http.MethodPost, environments, "EnvironmentService_Create"),
 	pattern(http.MethodGet, environment, "EnvironmentService_Get"),
 	pattern(http.MethodDelete, environment, "EnvironmentService_Delete"),
+	pattern(http.MethodPost, environment+":prepareDeletion", "EnvironmentService_PrepareDeletion"),
+	pattern(http.MethodPost, environment+":completeDeletion", "EnvironmentService_CompleteDeletion"),
 	pattern(http.MethodPost, environment+":confirmRegistration", "EnvironmentService_ConfirmRegistration"),
 	pattern(http.MethodPost, environment+":validateSpec", "EnvironmentService_ValidateSpec"),
 	pattern(http.MethodPost, environment+":replaceSpec", "EnvironmentService_ReplaceSpec"),
@@ -218,6 +222,7 @@ var kanameCatalog = routeGroup{backend: Catalog, protected: true, rules: []route
 	exact(http.MethodPost, "/iam/v1/memberships", "MembershipService_Create"),
 	exact(http.MethodPost, "/iam/v1/childRegistrations:register", "ChildRegistrationService_Register"),
 	pattern(http.MethodGet, databaseRegistrationPrefix+`db-[0-9a-f]{64}`, databaseRegistrationRoute),
+	pattern(http.MethodPost, environmentWithdrawalPrefix+"ien-"+resourceIDSuffix+":withdraw", environmentWithdrawalRoute),
 	exact(http.MethodPost, serviceAccounts, "ServiceAccountService_Create"),
 	pattern(http.MethodGet, serviceAccount, "ServiceAccountService_Get"),
 	pattern(http.MethodGet, serviceAccount+"/keys", "SAKeyService_List"),

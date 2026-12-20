@@ -44,6 +44,7 @@ type RuntimeConfig struct {
 	DatabaseOrderStatus       *databaseOrderStatusConfig        `json:"databaseOrderStatus,omitempty"`
 	ApplicationMetrics        *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
 	WorkloadUsage             *workloadUsageConfig              `json:"workloadUsage,omitempty"`
+	EnvironmentWithdrawal     *environmentWithdrawalConfig      `json:"environmentWithdrawal,omitempty"`
 	IngressLogs               *ingressLogsConfig                `json:"ingressLogs,omitempty"`
 	WorkloadLogs              *ingressLogsConfig                `json:"workloadLogs,omitempty"`
 }
@@ -57,6 +58,23 @@ type workloadUsageConfig struct {
 	QueryURL  string `json:"queryUrl"`
 	ClusterID string `json:"clusterId"`
 	TLS       MTLS   `json:"tls"`
+}
+
+type environmentWithdrawalConfig struct {
+	PermitSeedFile   string `json:"permitSeedFile"`
+	ReceiptPublicKey string `json:"receiptPublicKey"`
+}
+
+func (c environmentWithdrawalConfig) load(installation string) (*service.EnvironmentWithdrawalConfig, error) {
+	permit, err := loadEd25519SigningKey(c.PermitSeedFile, true)
+	if err != nil {
+		return nil, err
+	}
+	receipt, err := decodeProofKey(c.ReceiptPublicKey)
+	if err != nil {
+		return nil, err
+	}
+	return &service.EnvironmentWithdrawalConfig{Installation: installation, PermitSigningKey: permit, ReceiptVerificationKey: receipt}, nil
 }
 
 func (c applicationMetricsConfig) load() (*appmetrics.Client, error) {
@@ -225,6 +243,12 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		return apiruntime.Config{}, err
 	}
 	runtime := c.Runtime
+	if runtime.EnvironmentWithdrawal != nil {
+		result.EnvironmentWithdrawal, err = runtime.EnvironmentWithdrawal.load(c.InstallationID)
+		if err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.environmentWithdrawal: %w", err)
+		}
+	}
 	result.DatabaseRequests = runtime.DatabaseRequests
 	if runtime.DatabaseOrderStatus != nil {
 		if result.DatabaseOrderStatus, err = runtime.DatabaseOrderStatus.load(c.InstallationID, c.Platform.References.Databases); err != nil {

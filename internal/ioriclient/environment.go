@@ -338,10 +338,14 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 			result.Description = "Reserve environment"
 		}
 	case environmentDeletionReceiptType:
-		if _, err := parseEnvironmentDeletionReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
+		receipt, err := parseEnvironmentDeletionReceipt(result)
+		if err != nil || !canonicalDeletionRevision(shape.Response.Revision, receipt) || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
 			return nil, protocolError("invalid Iori environment deletion receipt")
 		}
 		result.Description = "Delete environment reservation"
+		if receipt.GetResult() == "retired" {
+			result.Description = "Delete stopped environment"
+		}
 	case assignmentReceiptType:
 		receipt, err := parseAssignmentReceipt(result)
 		if err != nil || !canonicalNumber(shape.Response.Generation, receipt.GetGeneration()) ||

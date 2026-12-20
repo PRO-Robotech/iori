@@ -122,6 +122,9 @@ var environmentReservationDeletionSQL string
 //go:embed migrations/20261220030000_workload_usage_observations.sql
 var workloadUsageObservationsSQL string
 
+//go:embed migrations/20261220040000_environment_withdrawal.sql
+var environmentWithdrawalSQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -173,6 +176,7 @@ var migrations = []migration{
 	{20261220010000, reservationRecoverySQL},
 	{20261220020000, environmentReservationDeletionSQL},
 	{20261220030000, workloadUsageObservationsSQL},
+	{20261220040000, environmentWithdrawalSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

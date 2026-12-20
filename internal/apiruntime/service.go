@@ -102,6 +102,12 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 			return nil, fmt.Errorf("configure status reports: %w", err)
 		}
 	}
+	if cfg.EnvironmentWithdrawal != nil {
+		svc, err = svc.WithEnvironmentWithdrawal(repo, *cfg.EnvironmentWithdrawal)
+		if err != nil {
+			return nil, fmt.Errorf("configure environment withdrawal: %w", err)
+		}
+	}
 	if cfg.ApplicationMetrics != nil {
 		svc, err = svc.WithApplicationMetrics(cfg.ApplicationMetrics)
 		if err != nil {

@@ -163,6 +163,7 @@ func (p profile) newNativeRegistrationDriver(name string, actor cliintent.Actor,
 		workloadIdentity:        workloadIdentity,
 		workloadIdentityErr:     err,
 		registrationCredentials: credentials,
+		withdrawEnvironment:     client.WithdrawIoriEnvironment,
 		recoveryProfile:         newRegistrationRecoveryProfile(p, registration),
 		verifyWorkloadIdentity:  client.VerifyActiveWorkloadIdentity,
 	}, nil

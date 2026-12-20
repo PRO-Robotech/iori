@@ -69,6 +69,8 @@ var primaryPermissions = map[string]permission{
 	"EnvironmentService_List":                    exactPermission(queryParent, "iori_application", "v_listenvironments", "v_readapplication"),
 	"EnvironmentService_Create":                  exactPermission(bodyParent, "iori_application", "v_reserveenvironment", "v_readapplication"),
 	"EnvironmentService_Delete":                  {source: queryParent, kind: "iori_application", relation: "v_reserveenvironment", visible: "v_readapplication", level: 2},
+	"EnvironmentService_PrepareDeletion":         {source: bodyParent, kind: "iori_application", relation: "v_reserveenvironment", visible: "v_readapplication", level: 2},
+	"EnvironmentService_CompleteDeletion":        {source: bodyParent, kind: "iori_application", relation: "v_reserveenvironment", visible: "v_readapplication", level: 2},
 	"EnvironmentService_Get":                     {source: serviceDecision, level: 1}, // possible creator-only draft
 	"EnvironmentService_ConfirmRegistration":     {source: serviceDecision, level: 1}, // permission on owning application
 	"EnvironmentService_ValidateSpec":            exactPermission(pathObject, "iori_environment", "v_writespec", "v_readenvironment"),
@@ -115,6 +117,7 @@ var catalogPermissions = map[string]permission{
 	"MembershipService_Create":          {source: bodyParent, kind: "account", relation: "editor", level: 2},
 	"ChildRegistrationService_Register": exactPermission(bodyParent, "project", "admin", ""),
 	databaseRegistrationRoute:           {source: serviceDecision, level: 2}, // Kaname checks original authorship and the live exact grant.
+	environmentWithdrawalRoute:          {source: serviceDecision, level: 2}, // Kaname verifies the signed intent and its current parent.
 	"ServiceAccountService_Create":      exactPermission(bodyParent, "account", "service_account_creator", ""),
 	"ServiceAccountService_Get":         exactPermission(pathObject, "iam_service_account", "v_get", ""),
 	"SAKeyService_List":                 exactPermission(pathObject, "iam_service_account", "v_list", ""),
@@ -182,7 +185,8 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 	if route.workloadGrant != nil && actor.SubjectID != route.workloadGrant.Subject {
 		return ErrForbidden
 	}
-	if (route.Name == databaseRegistrationRoute || route.workloadGrant != nil) && (actor.DirectAudience != "https://"+r.Host || !ids.IsValid(user, "usr")) {
+	if (route.Name == databaseRegistrationRoute || route.Name == environmentWithdrawalRoute || route.workloadGrant != nil) &&
+		(actor.DirectAudience != "https://"+r.Host || !ids.IsValid(user, "usr")) {
 		return ErrUnauthorized
 	}
 	if actor.Level < rule.level {
@@ -321,6 +325,10 @@ func readParent(route Route, r *http.Request) (string, error) {
 		msg = &iamv1.CreateServiceAccountRequest{}
 	case "ChildRegistrationService_Register":
 		msg = &iamv1.RegisterChildRequest{}
+	case "EnvironmentService_PrepareDeletion":
+		msg = &ioriv1.PrepareEnvironmentDeletionInput{}
+	case "EnvironmentService_CompleteDeletion":
+		msg = &ioriv1.CompleteEnvironmentDeletionInput{}
 	default:
 		return "", ErrForbidden
 	}
@@ -334,6 +342,10 @@ func readParent(route Route, r *http.Request) (string, error) {
 	case *ioriv1.CreateApplicationRequest:
 		return req.GetProjectId(), nil
 	case *ioriv1.CreateEnvironmentRequest:
+		return req.GetApplicationId(), nil
+	case *ioriv1.PrepareEnvironmentDeletionInput:
+		return req.GetApplicationId(), nil
+	case *ioriv1.CompleteEnvironmentDeletionInput:
 		return req.GetApplicationId(), nil
 	case *ioriv1.CreateVaultItemRequest:
 		return req.GetEnvironmentId(), nil

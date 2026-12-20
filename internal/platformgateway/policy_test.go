@@ -100,6 +100,8 @@ func TestPolicyResolvesExactAudienceAndResource(t *testing.T) {
 		{"GET", environments + "?applicationId=" + routeTestApplication, "", "iori_application:" + routeTestApplication + "#v_listenvironments", false},
 		{"POST", environments, `{"applicationId":"` + routeTestApplication + `"}`, "iori_application:" + routeTestApplication + "#v_reserveenvironment", false},
 		{"DELETE", environments + "/" + routeTestEnvironment + "?applicationId=" + routeTestApplication + "&expectedRevision=0", "", "iori_application:" + routeTestApplication + "#v_reserveenvironment", false},
+		{"POST", environments + "/" + routeTestEnvironment + ":prepareDeletion", `{"applicationId":"` + routeTestApplication + `","expectedRevision":"2"}`, "iori_application:" + routeTestApplication + "#v_reserveenvironment", false},
+		{"POST", environments + "/" + routeTestEnvironment + ":completeDeletion", `{"applicationId":"` + routeTestApplication + `","expectedRevision":"2","withdrawalReceipt":"fixture"}`, "iori_application:" + routeTestApplication + "#v_reserveenvironment", false},
 		{"GET", environments + "/" + routeTestEnvironment + "/specRevisions/1", "", "iori_environment:" + routeTestEnvironment + "#v_readspechistory", false},
 		{"GET", environments + "/" + routeTestEnvironment + "/databaseRequests/primary/status", "", "iori_environment:" + routeTestEnvironment + "#v_readenvironment", false},
 		{"POST", environments + "/" + routeTestEnvironment + ":replaceSpec", "{}", "iori_environment:" + routeTestEnvironment + "#v_writespec", false},

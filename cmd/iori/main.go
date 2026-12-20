@@ -74,7 +74,7 @@ const usage = `Usage:
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
   iori image import --app APP_ID --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST
   iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
-  iori delete env/ENV_ID --app app/APP_ID --if-revision 0 --confirm env/ENV_ID [-o table|name|json]
+  iori delete env/ENV_ID --app app/APP_ID --if-revision N --confirm env/ENV_ID [-o table|name|json]
   iori copy env/SOURCE --revision N --to app/DEST --name NAME [--intent-file PATH] [--reserve-only] [-o table|name|json]
   iori copy app/SOURCE --from-env env/SOURCE_ENV --revision N --to project/DEST --name NAME [--env-name NAME] [--intent-file PATH] [--reserve-only] [-o table|name|json]
   iori copy env/SOURCE --revision N --into env/DEST --out-file PATH [--if-revision N] [--reuse-image] [--copy-command] [--connections FILE] [-o table|name|json]

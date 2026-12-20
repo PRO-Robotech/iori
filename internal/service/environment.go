@@ -113,6 +113,7 @@ type Service struct {
 	barriers           *assignmentBarriers
 	statuses           *statusReports
 	statusReads        RevisionStatusRepository
+	withdrawal         *environmentWithdrawal
 
 	applicationMetrics  ApplicationMetricsReader
 	workloadUsage       *workloadUsage
