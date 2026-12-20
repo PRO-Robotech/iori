@@ -52,9 +52,13 @@ func reportNativeRegistrationFailure(stderr io.Writer, meta ioriclient.ResponseM
 
 func parseRegistrationCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	var input ioriclient.ReservationInput
+	var plan bool
 	if cmd.name == "app create" {
 		flags.StringVar(&input.ProjectID, "project", "", "Kaname project ID")
 		flags.StringVar(&input.InitialEnvironmentName, "env-name", "", "first environment name")
+		flags.BoolVar(&plan, "plan", false, "preview registration in the selected project")
+		singleStringFlag(flags, "confirm-grant", &cmd.firstApplyConfirmation)
+		flags.DurationVar(&cmd.timeout, "timeout", 0, "application registration timeout")
 	} else {
 		flags.StringVar(&input.ApplicationID, "app", "", "Iori application ID")
 	}
@@ -63,6 +67,9 @@ func parseRegistrationCommand(cmd *command, flags *commandFlags, args []string) 
 	flags.BoolVar(&cmd.reserveOnly, "reserve-only", false, "return the reserved IDs before registering with Kaname")
 	if err := flags.parse(args); err != nil {
 		return *cmd, err
+	}
+	if cmd.name == "app create" && (flagWasSet(flags, "plan") || flagWasSet(flags, "confirm-grant") || flagWasSet(flags, "timeout")) {
+		return parseAppOnboarding(*cmd, flags, input, plan)
 	}
 	if err := flags.validateOutput(cmd.output, "json"); err != nil {
 		return *cmd, err

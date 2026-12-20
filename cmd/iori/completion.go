@@ -11,6 +11,8 @@ import (
 )
 
 const contextSelectionFlags = "--account --app --project"
+const appCreationFlags = "--confirm-grant --env-name --name --plan --project --reserve-only --timeout"
+const imageImportFlags = "--app --source"
 
 // Only fixed words are eligible. No lookup of IDs, user profiles or files.
 // The local shell and the attached console share the application vocabulary.
@@ -69,9 +71,19 @@ func consoleCompletion(line string) (string, string) {
 	}
 	prefix = strings.TrimLeft(prefix, " \t")
 	words := completionWords(true)[verb]
-	if tail, ok := strings.CutPrefix(prefix, "use "); verb == "context" && ok {
+	subcommand, tail, hasTail := strings.Cut(prefix, " ")
+	if hasTail {
 		prefix = strings.TrimLeft(tail, " \t")
-		words = contextSelectionFlags
+		switch verb + " " + subcommand {
+		case "context use":
+			words = contextSelectionFlags
+		case "app create":
+			words = appCreationFlags
+		case "image import":
+			words = imageImportFlags
+		default:
+			words = ""
+		}
 	}
 	var matches []string
 	for _, word := range strings.Fields(words) {
@@ -128,8 +140,12 @@ _iori_complete() {
 		fmt.Fprintf(&script, "            %s) choices='%s' ;;\n", key, words[key])
 	}
 	script.WriteString(`           esac ;;
-	        3) if [[ ${COMP_WORDS[1]} == context && ${COMP_WORDS[2]} == use ]]; then
+        3) if [[ ${COMP_WORDS[1]} == context && ${COMP_WORDS[2]} == use ]]; then
                choices='` + contextSelectionFlags + `'
+           elif [[ ${COMP_WORDS[1]} == app && ${COMP_WORDS[2]} == create ]]; then
+               choices='` + appCreationFlags + `'
+           elif [[ ${COMP_WORDS[1]} == image && ${COMP_WORDS[2]} == import ]]; then
+               choices='` + imageImportFlags + `'
            elif [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach ]]; then
                choices='--port auth console register'
            fi ;;

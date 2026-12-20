@@ -224,8 +224,17 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "assignment-generation", true
 		}
 	}
-	if (verb == "app" || verb == "env") && subcommand == "create" && adminConsoleWord(flag, "--reserve-only", partial) {
-		return "", true
+	if (verb == "app" || verb == "env") && subcommand == "create" {
+		switch {
+		case adminConsoleWord(flag, "--reserve-only", partial):
+			return "", true
+		case verb == "app" && adminConsoleWord(flag, "--plan", partial):
+			return "", true
+		case verb == "app" && adminConsoleWord(flag, "--timeout", partial):
+			return "duration", true
+		case verb == "app" && (name == "name" || name == "env-name" || name == "confirm-grant"):
+			return "hidden", true
+		}
 	}
 	if verb == "grant" {
 		switch {

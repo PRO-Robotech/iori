@@ -190,26 +190,13 @@ func prepareFirstApply(ctx context.Context, selected selectedContext, session pr
 	cmd command, manifest environmentDeployment,
 ) (firstApplyPlan, ioriclient.ResponseMeta, error) {
 	var plan firstApplyPlan
-	if catalog.actor != session.actor || !selected.matchesProfile(selected.Profile, catalog.primary) {
-		return plan, ioriclient.ResponseMeta{}, cliintent.ErrIdentityMismatch
+	project, accounts, err := deploymentProject(selected, session, catalog)
+	if err != nil {
+		return plan, ioriclient.ResponseMeta{}, err
 	}
-	for _, project := range catalog.projects {
-		if project.ID == selected.Scope.ProjectID && project.AccountID == selected.Scope.AccountID {
-			plan.project = project
-			break
-		}
-	}
-	if plan.project.ID == "" {
-		return plan, ioriclient.ResponseMeta{}, errors.New("the selected project is outside the current user's catalog. Check get projects -o name")
-	}
-	accounts := catalog.primary.Registration.GrantAccounts
-	if !accounts.Valid() || session.nativeRegistration == nil || session.nativeRegistration.recoveryProfile == nil ||
-		session.nativeRegistration.unavailable != nil {
-		return plan, ioriclient.ResponseMeta{}, errors.New("the installed Iori registration profile or controller grant target is unavailable. Check the installed profile and auth status")
-	}
+	plan.project = project
 	var app *ioriv1.Application
 	var meta ioriclient.ResponseMeta
-	var err error
 	if cmd.name == "copy first" {
 		app, meta, err = session.client.GetApplication(ctx, cmd.reservation.Input().ApplicationID)
 	} else {
@@ -248,6 +235,27 @@ func prepareFirstApply(ctx context.Context, selected selectedContext, session pr
 		plan.confirmation = firstApplyDigest(plan.journalKey, string(body), strconv.FormatBool(from.ReuseImage), strconv.FormatBool(from.CopyCommand))
 	}
 	return plan, meta, nil
+}
+
+func deploymentProject(selected selectedContext, session profileSession, catalog *projectCatalog,
+) (ioriclient.KanameProject, ioriclient.ProjectGrantAccounts, error) {
+	var accounts ioriclient.ProjectGrantAccounts
+	if catalog.actor != session.actor || !selected.matchesProfile(selected.Profile, catalog.primary) {
+		return ioriclient.KanameProject{}, accounts, cliintent.ErrIdentityMismatch
+	}
+	if catalog.primary.Registration != nil {
+		accounts = catalog.primary.Registration.GrantAccounts
+	}
+	if !accounts.Valid() || session.nativeRegistration == nil || session.nativeRegistration.recoveryProfile == nil ||
+		session.nativeRegistration.unavailable != nil {
+		return ioriclient.KanameProject{}, accounts, errors.New("the installed Iori registration profile or controller grant target is unavailable. Check the installed profile and auth status")
+	}
+	for _, project := range catalog.projects {
+		if project.ID == selected.Scope.ProjectID && project.AccountID == selected.Scope.AccountID {
+			return project, accounts, nil
+		}
+	}
+	return ioriclient.KanameProject{}, accounts, errors.New("the selected project is outside the current user's catalog. Check get projects -o name")
 }
 
 func firstApplyDigest(fields ...string) string {
@@ -372,7 +380,11 @@ func (p firstApplyPlan) write(out io.Writer, cmd command) error {
 }
 
 func firstApplyError(ctx context.Context, stderr io.Writer, stage string, meta ioriclient.ResponseMeta, err error, hint string) int {
-	fmt.Fprintf(stderr, "First deployment stopped while %s.\n", stage)
+	return deploymentFlowError(ctx, stderr, "First deployment", stage, meta, err, hint)
+}
+
+func deploymentFlowError(ctx context.Context, stderr io.Writer, flow, stage string, meta ioriclient.ResponseMeta, err error, hint string) int {
+	fmt.Fprintf(stderr, "%s stopped while %s.\n", flow, stage)
 	writeRequestError(stderr, meta, err)
 	if hint != "" {
 		fmt.Fprintln(stderr, hint)

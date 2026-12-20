@@ -73,8 +73,9 @@ const usage = `Usage:
   iori project status --operation OPERATION_ID` + profileSelectionUsage + ` [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
+  iori app create --name NAME --env-name NAME (--plan | --confirm-grant PLAN)` + profileSelectionUsage + ` [--timeout 10m] [-o table|json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
-  iori image import --app APP_ID --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST
+  iori image import [--app app/NAME|app/APP_ID] --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST` + profileSelectionUsage + `
   iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
   iori delete env/ENV_ID --app app/APP_ID --if-revision N --confirm env/ENV_ID [-o table|name|json]
   iori copy env/SOURCE --revision N --to app/DEST --name NAME (--plan | --confirm-grant PLAN) [--reuse-image] [--copy-command] [--connections FILE] [--timeout 10m] [-o table|json]
@@ -141,6 +142,7 @@ type command struct {
 	resourceName                                                             string
 	vaultID, vaultName, valuesFile, outFile, getHelpTopic                    string
 	reservation                                                              ioriclient.ReservationWrite
+	appOnboarding                                                            ioriclient.ReservationInput
 	assignment                                                               ioriclient.AssignmentWrite
 	catalogPage                                                              ioriclient.CatalogPage
 	rollbackTo, sourceRevision, baseRevision, vaultVersion                   int64
@@ -268,6 +270,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runEnvironmentDeletion(ctx, cmd, stdout, stderr)
 	case "apply first", "copy first":
 		return runFirstDeployment(ctx, cmd, stdout, stderr)
+	case "app onboarding":
+		return runAppOnboarding(ctx, cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "stop", "start", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":

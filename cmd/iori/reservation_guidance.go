@@ -134,6 +134,11 @@ func reportFirstAssignment(ctx context.Context, out io.Writer, record cliintent.
 	fmt.Fprintf(out, "Check the current assignment with get assignment --env %s\n", env)
 	fmt.Fprintln(out, "If this environment is still unassigned, run the following command to select the installed controller.")
 	fmt.Fprintf(out, "  env assign --env %s --controller %s --expected-generation 0\n", env, controller)
+	app := record.Receipt.ReservationTarget.ApplicationID
+	if record.Kind == cliintent.ReserveApplication && jwsv1.ValidApplicationID(app) {
+		fmt.Fprintf(out, "Import an approved digest-pinned image with image import --app app/%s --source SOURCE_IMAGE.\n", app)
+		fmt.Fprintf(out, "Use the returned image in FILE and run apply env/%s -f FILE --if-empty --wait.\n", env)
+	}
 }
 
 func reservationGrantCommand(project, operation, app string) string {

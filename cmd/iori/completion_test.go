@@ -83,6 +83,8 @@ func TestConsoleCompletion(t *testing.T) {
 		{"auth ", "", "login  status"}, {"auth rec", "", ""}, {"put name", "", ""},
 		{"get project/hidden", "", ""}, {"member invite --email=hidden", "", ""},
 		{"context use --ap", "p ", ""}, {"context use --app hidden", "", ""},
+		{"app create --pla", "n ", ""}, {"image import --sou", "rce ", ""},
+		{"image import --source hidden", "", ""},
 		{"copy en", "v ", ""},
 		{"secret read --out-file ", "", ""}, {"--profile", "", ""}, {"auth login --", "", ""},
 	} {
@@ -130,6 +132,9 @@ check "register" auth reg
 check "bash" completion b
 check "attach" admin att
 check "--app" context use --ap
+check "--plan" app create --pla
+check "--source" image import --sou
+check "" image import --source hidden
 check "env" copy en
 check "" context use --app hidden
 check "console" admin attach co

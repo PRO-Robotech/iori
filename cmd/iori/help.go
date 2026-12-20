@@ -151,6 +151,9 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "You can paste get -o name references such as account/ID, project/ID, member/ID, app/ID and env/ID. Revoke with grant/ID and repeat the same binding in --confirm.")
 	case "app create", "env create":
 		fmt.Fprintln(stdout, "Use a project/ID for --project or an app/ID for --app, as printed by get -o name. Bare IDs also work.")
+	case "image", "image import":
+		fmt.Fprintln(stdout, "Import an approved digest-pinned iori/imports image after auth login --acr 2. Use the returned image digest in your declaration.")
+		fmt.Fprintln(stdout, "Omit --app to use the selected application, or pass app/NAME under the selected project. An exact application ID works without a context.")
 	case "delete":
 		fmt.Fprintln(stdout, "Use --if-revision 0 for your unused, unconfirmed environment reservation after auth login --acr 2.")
 		fmt.Fprintln(stdout, "With Kaname withdrawal enabled, pass a dependency-free worker environment's exact stopped revision and sign in with auth login --registration --acr 2.")
@@ -292,6 +295,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Use -o table for the revision and first reported reason, or -o wide for the desired revision and next action.")
 		fmt.Fprintln(stdout, "Use describe env/ENV_ID for current environment diagnostics. Use -o json for details about the selected revision.")
 	case "app create", "env create":
+		if prefix == "app create" {
+			fmt.Fprintln(stdout, "Select a project with context use --project project/ID. Sign in to both portals using auth login --acr 2 and auth login --registration --acr 2.")
+			fmt.Fprintln(stdout, "Run app create --name NAME --env-name NAME --plan. A project owner or administrator can copy the confirmation command to request the listed Iori grants, register the application and enroll its federation.")
+			fmt.Fprintln(stdout, "Repeat the confirmed command in the same session after an interruption. The result includes commands for image import and first apply.")
+		}
 		fmt.Fprintln(stdout, "A configured registration profile continues registration after reservation. Use --reserve-only to stop after reservation.")
 		if inside {
 			showReservationHelp(stdout, prefix)

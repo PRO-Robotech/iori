@@ -215,21 +215,24 @@ func adminProjectReservationGrants(ctx context.Context, primary profile, credent
 	if err != nil || address.GetAccountId() != project.AccountID || address.GetProjectId() != project.ID {
 		return nil, errors.New("the Iori reservation does not match this user, Project, parent or registration profile. Check the reservation ID and auth status, then use the original profile")
 	}
-	grants := adminProjectEnvironmentGrants(project.ID, address.GetEnvironmentId(), userID, controller)
 	if application == "" {
-		app := &iamv1.ResourceRef{Type: "iori.application", Id: address.GetApplicationId()}
-		grants[0].Targets = append([]*iamv1.ResourceRef{app}, grants[0].Targets...)
-		user := grants[0].Subject
-		grants = append(grants,
-			ioriclient.KanameProjectGrant{
-				ProjectID: project.ID, RoleID: adminProjectImageUserRole, Subject: user, Targets: []*iamv1.ResourceRef{app},
-			},
-			ioriclient.KanameProjectGrant{
-				ProjectID: project.ID, RoleID: adminProjectImagePublisherRole, Subject: user, Targets: []*iamv1.ResourceRef{app},
-			},
-		)
+		return adminProjectApplicationGrants(project.ID, address.GetApplicationId(), address.GetEnvironmentId(), userID, controller), nil
 	}
-	return grants, nil
+	return adminProjectEnvironmentGrants(project.ID, address.GetEnvironmentId(), userID, controller), nil
+}
+
+func adminProjectApplicationGrants(project, application, environment, user, controller string) []ioriclient.KanameProjectGrant {
+	grants := adminProjectEnvironmentGrants(project, environment, user, controller)
+	app := &iamv1.ResourceRef{Type: "iori.application", Id: application}
+	grants[0].Targets = append([]*iamv1.ResourceRef{app}, grants[0].Targets...)
+	return append(grants,
+		ioriclient.KanameProjectGrant{
+			ProjectID: project, RoleID: adminProjectImageUserRole, Subject: grants[0].Subject, Targets: []*iamv1.ResourceRef{app},
+		},
+		ioriclient.KanameProjectGrant{
+			ProjectID: project, RoleID: adminProjectImagePublisherRole, Subject: grants[0].Subject, Targets: []*iamv1.ResourceRef{app},
+		},
+	)
 }
 
 func adminProjectEnvironmentGrants(project, environment, user, controller string) []ioriclient.KanameProjectGrant {

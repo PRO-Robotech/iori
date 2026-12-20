@@ -93,7 +93,7 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 				"Check the image and required references. Preview the deployment again after editing its inputs.")
 		}
 	}
-	meta, err = assignFirstApply(ctx, session, target, plan.controller, prefix+"-assignment.json", stderr)
+	_, meta, err = assignFirstApply(ctx, session, target, plan.controller, prefix+"-assignment.json", stderr)
 	if err != nil {
 		return firstApplyError(ctx, stderr, "requesting the first controller assignment", meta, err,
 			fmt.Sprintf("Inspect the assignment with get assignment --env env/%s.", target.EnvironmentID))
@@ -128,6 +128,26 @@ func reserveFirstApply(ctx context.Context, session profileSession, plan firstAp
 	input := ioriclient.ReservationInput{
 		ApplicationID: plan.appID, Name: plan.manifest.environment, RecoveryProfile: session.nativeRegistration.recoveryDigest(false),
 	}
+	journal, result, err := openDeploymentReservation(ctx, session, input, path, stderr)
+	if err != nil {
+		return nil, result, err
+	}
+	address := journal.Record().Receipt.ReservationTarget
+	if address.AccountID != plan.project.AccountID || address.ProjectID != plan.project.ID || address.ApplicationID != plan.appID {
+		err = fmt.Errorf("%w. The reservation response differs from the selected project and application", errFirstApplyConflict)
+	} else if plan.source.Copy != nil && address.EnvironmentID == plan.source.Copy.Address.EnvironmentID {
+		err = fmt.Errorf("%w. The reservation response points to the source environment", errFirstApplyConflict)
+	}
+	if err != nil {
+		_ = journal.Close()
+		return nil, result, err
+	}
+	return journal, result, nil
+}
+
+func openDeploymentReservation(ctx context.Context, session profileSession, input ioriclient.ReservationInput, path string,
+	stderr io.Writer,
+) (*cliintent.Journal, mutationResult, error) {
 	write, err := ioriclient.PrepareReservation(input)
 	if err != nil {
 		return nil, mutationResult{}, err
@@ -150,14 +170,6 @@ func reserveFirstApply(ctx context.Context, session profileSession, plan firstAp
 	var result mutationResult
 	if err == nil {
 		result, err = recoverReservation(ctx, session, journal, record, stderr)
-	}
-	if err == nil {
-		address := journal.Record().Receipt.ReservationTarget
-		if address.AccountID != plan.project.AccountID || address.ProjectID != plan.project.ID || address.ApplicationID != plan.appID {
-			err = fmt.Errorf("%w. The reservation response differs from the selected project and application", errFirstApplyConflict)
-		} else if plan.source.Copy != nil && address.EnvironmentID == plan.source.Copy.Address.EnvironmentID {
-			err = fmt.Errorf("%w. The reservation response points to the source environment", errFirstApplyConflict)
-		}
 	}
 	if err != nil {
 		_ = journal.Close()
@@ -243,38 +255,38 @@ func checkFirstApplySpec(session profileSession, plan firstApplyPlan, record cli
 
 func assignFirstApply(ctx context.Context, session profileSession, target cliintent.Target, controller, path string,
 	stderr io.Writer,
-) (ioriclient.ResponseMeta, error) {
+) (string, ioriclient.ResponseMeta, error) {
 	write, err := ioriclient.PrepareAssignment(ioriclient.AssignmentInput{EnvironmentID: target.EnvironmentID, ControllerSubjectID: controller, ExpectedGeneration: 0})
 	if err != nil {
-		return ioriclient.ResponseMeta{}, err
+		return "", ioriclient.ResponseMeta{}, err
 	}
 	journal, err := cliintent.CreateAssignment(ctx, path, session.client.Origin(), session.actor, write)
 	if errors.Is(err, cliintent.ErrExists) {
 		journal, err = cliintent.Open(ctx, path)
 	}
 	if err != nil {
-		return ioriclient.ResponseMeta{}, err
+		return "", ioriclient.ResponseMeta{}, err
 	}
 	defer journal.Close()
 	record := journal.Record()
 	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
-		return ioriclient.ResponseMeta{}, err
+		return "", ioriclient.ResponseMeta{}, err
 	}
 	saved, err := record.AssignmentRequest()
 	if err != nil || saved.Input() != write.Input() {
-		return ioriclient.ResponseMeta{}, cliintent.ErrBodyMismatch
+		return "", ioriclient.ResponseMeta{}, cliintent.ErrBodyMismatch
 	}
 	result, err := resumeAssignment(ctx, session, journal, record, stderr)
 	if err != nil {
-		return result.meta, err
+		return "", result.meta, err
 	}
 	assignment := journal.Record().Receipt.Assignment
 	if assignment.Target != target || assignment.Generation != 1 {
-		return result.meta, fmt.Errorf("%w. The assignment receipt differs from generation 1 at the reserved address", errFirstApplyConflict)
+		return "", result.meta, fmt.Errorf("%w. The assignment receipt differs from generation 1 at the reserved address", errFirstApplyConflict)
 	}
 	view, meta, err := session.client.GetControllerAssignment(ctx, target.EnvironmentID)
 	if err != nil {
-		return meta, err
+		return "", meta, err
 	}
 	entry := view.GetActive()
 	if view.GetState() == "pending_barrier" {
@@ -282,9 +294,9 @@ func assignFirstApply(ctx context.Context, session profileSession, target cliint
 	}
 	if cliintent.TargetFrom(view.GetAddress()) != target || view.GetLastGeneration() != 1 ||
 		entry.GetGeneration() != 1 || entry.GetControllerSubjectId() != controller {
-		return meta, fmt.Errorf("%w. The current assignment differs from the confirmed controller generation", errFirstApplyConflict)
+		return "", meta, fmt.Errorf("%w. The current assignment differs from the confirmed controller generation", errFirstApplyConflict)
 	}
-	return meta, nil
+	return view.GetState(), meta, nil
 }
 
 func waitFirstApply(ctx context.Context, client *ioriclient.Client, result mutationResult, cmd command, stdout, stderr io.Writer) int {

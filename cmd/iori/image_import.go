@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/corelib/acrlevel"
 	"github.com/PRO-Robotech/corelib/ids"
 
+	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -46,6 +47,7 @@ var (
 
 type imageImportOptions struct {
 	applicationID string
+	accountID     string
 	source        string
 	digest        string
 }
@@ -61,17 +63,21 @@ type imageImportReply struct {
 
 func parseImageImportCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	options := &cmd.imageImport
-	flags.StringVar(&options.applicationID, "app", "", "target Iori Application ID")
-	flags.StringVar(&options.source, "source", "", "digest-pinned source OCI image")
+	singleStringFlag(flags, "app", &options.applicationID)
+	singleStringFlag(flags, "source", &options.source)
 	if err := flags.parse(args); err != nil {
 		return *cmd, err
 	}
 	if err := flags.validateOutput(cmd.output, "json"); err != nil {
 		return *cmd, err
 	}
-	options.applicationID = resourceArgument("app", options.applicationID)
-	if !jwsv1.ValidApplicationID(options.applicationID) {
-		return *cmd, errors.New("image import requires --app APP_ID and --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST")
+	if options.applicationID != "" {
+		reference := options.applicationID
+		options.applicationID = resourceArgument("app", reference)
+		if !jwsv1.ValidApplicationID(options.applicationID) &&
+			(!strings.HasPrefix(reference, "app/") || !validContextName(options.applicationID)) {
+			return *cmd, errors.New("image import requires --app to be an exact application ID or app/NAME")
+		}
 	}
 	ref, err := spec.ParseImage(options.source)
 	if err != nil || !strings.Contains(ref.Registry, ":") || ref.Registry == imageImportRegistry ||
@@ -122,6 +128,15 @@ func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, errImageImportAuth)
 		return 3
 	}
+	ctx, cancel := context.WithTimeout(ctx, imageImportTimeout)
+	defer cancel()
+	options := cmd.imageImport
+	if !jwsv1.ValidApplicationID(options.applicationID) {
+		meta, err := resolveImageImportApplication(ctx, p, cmd.profile, verified.Credential, &options)
+		if err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+	}
 	transport, err := ioriclient.NewSingleExchangeTransport(p.CAFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -129,15 +144,14 @@ func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 	}
 	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(ctx, imageImportTimeout)
-	defer cancel()
-	image, err := waitImageImport(ctx, transport, origin, verified.Credential.Bearer, cmd.imageImport, imageImportPollInterval)
+	image, err := waitImageImport(ctx, transport, origin, verified.Credential.Bearer, options, imageImportPollInterval)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		switch err {
 		case errImageImportAuth:
 			return 3
 		case errImageImportDenied:
+			fmt.Fprintln(stderr, "Check your access to this application. The project owner can check its exact Iori image grants.")
 			return 4
 		default:
 			return ioriclient.ExitCode(err)
@@ -150,6 +164,47 @@ func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 		return 1
 	}
 	return 0
+}
+
+func resolveImageImportApplication(ctx context.Context, p profile, name string, credential ioriclient.Credential,
+	options *imageImportOptions,
+) (ioriclient.ResponseMeta, error) {
+	selected, err := readSelectedContext(name)
+	if err != nil || selected.Scope.ProjectID == "" {
+		return ioriclient.ResponseMeta{}, errNamedProject
+	}
+	if vaultFileMode() || !selected.matchesProfile(name, p) || selected.Actor != credentialActor(credential) ||
+		(credential.ActiveAccount != "" && credential.ActiveAccount != selected.Scope.AccountID) {
+		return ioriclient.ResponseMeta{}, fmt.Errorf("%w. %s", cliintent.ErrIdentityMismatch, contextLoginError(name))
+	}
+	if options.applicationID == "" && selected.Scope.ApplicationID == "" {
+		return ioriclient.ResponseMeta{}, errNamedApp
+	}
+	client, err := ioriclient.New(ioriclient.Config{Origin: p.APIURL, CAFile: p.CAFile, Credentials: func(context.Context) (ioriclient.Credential, error) {
+		return credential, nil
+	}})
+	if err != nil {
+		return ioriclient.ResponseMeta{}, err
+	}
+	defer client.CloseIdleConnections()
+	if options.applicationID != "" {
+		app, meta, err := findContextApplication(ctx, client, selected.Scope, options.applicationID)
+		if err != nil {
+			return meta, err
+		}
+		options.applicationID = app.GetId()
+	} else {
+		app, meta, err := client.GetApplication(ctx, selected.Scope.ApplicationID)
+		if err != nil {
+			return meta, err
+		}
+		if !matchesContextScope(selected.Scope, app) || app.GetId() != selected.Scope.ApplicationID || app.GetRegistration() != "confirmed" {
+			return meta, errNamedMissing
+		}
+		options.applicationID = selected.Scope.ApplicationID
+	}
+	options.accountID = selected.Scope.AccountID
+	return ioriclient.ResponseMeta{}, nil
 }
 
 func waitImageImport(ctx context.Context, transport *http.Transport, origin, bearer string, options imageImportOptions, interval time.Duration) (string, error) {
@@ -232,5 +287,6 @@ func postImageImport(ctx context.Context, transport *http.Transport, endpoint, b
 func (o imageImportOptions) matches(image string) bool {
 	repository, ok := strings.CutPrefix(image, imageImportRegistry+"/iori/apps/")
 	account, suffix, separated := strings.Cut(repository, "--")
-	return ok && separated && ids.IsValid(account, "acc") && suffix == o.applicationID+"@"+o.digest
+	return ok && separated && ids.IsValid(account, "acc") && (o.accountID == "" || account == o.accountID) &&
+		suffix == o.applicationID+"@"+o.digest
 }
