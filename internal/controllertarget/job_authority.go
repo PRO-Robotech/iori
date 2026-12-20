@@ -197,9 +197,30 @@ func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component s
 	if err != nil {
 		return JobPlanQuery{}, err
 	}
+	return currentJobDefinition(target, a.cfg.Scope, a.cfg.ControllerID, a.cfg.ClusterID, component, a.cfg.InitialJobComponent != "")
+}
+
+// InstalledJobDefinition verifies a target obtained from the installed assignment
+// authority. It derives only a declaration. It cannot open a gate or admit a Pod,
+// and it needs no Kubernetes credentials or physical namespace identity.
+func InstalledJobDefinition(target *ioriv1.ControllerTarget, scope jobledger.Scope, controller, cluster, audience string) (JobPlanQuery, error) {
+	components := target.GetCurrent().GetSpec().GetComponents()
+	if !subjectPattern.MatchString(scope.InstallationID) || !subjectPattern.MatchString(scope.OwnerID) ||
+		!subjectPattern.MatchString(scope.TargetID) || !subjectPattern.MatchString(controller) || !subjectPattern.MatchString(cluster) ||
+		!componentPattern.MatchString(scope.Address.AccountID) || !subjectPattern.MatchString(scope.Address.ProjectID) ||
+		!subjectPattern.MatchString(scope.Address.ApplicationID) || !subjectPattern.MatchString(scope.Address.EnvironmentID) ||
+		len(components) != 1 || !componentPattern.MatchString(components[0].GetComponentId()) ||
+		!matchesInitialJobTarget(components[0].GetComponentId(), scope.TargetID, target) ||
+		audience == "" || target.GetLiveWorkloadIdentity().GetAudience() != audience {
+		return JobPlanQuery{}, jobledger.ErrDenied
+	}
+	return currentJobDefinition(target, scope, controller, cluster, components[0].GetComponentId(), true)
+}
+
+func currentJobDefinition(target *ioriv1.ControllerTarget, scope jobledger.Scope, controller, cluster, component string, installed bool) (JobPlanQuery, error) {
 	summary := target.GetTarget()
 	pair := jobledger.Pair{Generation: summary.GetGeneration(), Revision: summary.GetRevision(), TargetsDigest: target.GetProtectedTargetsDigest()}
-	gate := jobledger.Gate{Scope: a.cfg.Scope, ControllerID: a.cfg.ControllerID, Pair: pair, Open: true}
+	gate := jobledger.Gate{Scope: scope, ControllerID: controller, Pair: pair, Open: true}
 	if pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
 		return JobPlanQuery{}, jobledger.ErrUnavailable
 	}
@@ -210,11 +231,11 @@ func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component s
 	if current == nil {
 		return JobPlanQuery{}, jobledger.ErrDenied
 	}
-	if err := a.requireCurrentJobFederation(target); err != nil {
+	if err := requireJobFederation(target, cluster, installed); err != nil {
 		return JobPlanQuery{}, err
 	}
 	query, _, err := selectJobDefinition(gate, component, current, inventory)
-	if err == nil && a.cfg.InitialJobComponent != "" {
+	if err == nil && installed {
 		query.Federation = proto.CloneOf(target.GetLiveWorkloadIdentity())
 	}
 	return query, err
@@ -457,12 +478,16 @@ func matchesInitialJobTarget(componentID, targetID string, target *ioriv1.Contro
 }
 
 func (a *JobAuthority) requireCurrentJobFederation(target *ioriv1.ControllerTarget) error {
-	if a.cfg.InitialJobComponent == "" {
+	return requireJobFederation(target, a.cfg.ClusterID, a.cfg.InitialJobComponent != "")
+}
+
+func requireJobFederation(target *ioriv1.ControllerTarget, cluster string, installed bool) error {
+	if !installed {
 		return nil
 	}
 	identity := target.GetLiveWorkloadIdentity()
 	expires := identity.GetExpiresAt()
-	if identity == nil || len(identity.ProtoReflect().GetUnknown()) != 0 || identity.GetClusterId() != a.cfg.ClusterID || identity.GetAudience() == "" ||
+	if identity == nil || len(identity.ProtoReflect().GetUnknown()) != 0 || identity.GetClusterId() != cluster || identity.GetAudience() == "" ||
 		!ids.IsValid(identity.GetServiceAccountId(), "sva") || !ids.IsValid(identity.GetClientId(), "soc") || expires == nil ||
 		len(expires.ProtoReflect().GetUnknown()) != 0 || expires.CheckValid() != nil || !time.Now().Before(expires.AsTime()) {
 		return jobledger.ErrUnavailable

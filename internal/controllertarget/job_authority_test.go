@@ -321,6 +321,29 @@ func TestJobAuthorityInstallationRequiresFederationAndProtectedPlan(t *testing.T
 	}
 	target.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{ClusterId: cfg.ClusterID, Audience: "urn:iori:workload",
 		ServiceAccountId: "sva00000000000000001", ClientId: "soc00000000000000001", ExpiresAt: timestamppb.New(time.Now().Add(time.Minute))}
+	query, err := InstalledJobDefinition(target, cfg.Scope, cfg.ControllerID, cfg.ClusterID, "urn:iori:workload")
+	if err != nil || query.Gate != gate || query.Key != key || query.DefinitionDigest != definition ||
+		!proto.Equal(query.Federation, target.LiveWorkloadIdentity) {
+		t.Fatalf("reader disagrees with the installed Job authority: %v", err)
+	}
+	for _, mutate := range []func(*ioriv1.ControllerTarget){
+		func(x *ioriv1.ControllerTarget) { x.LiveWorkloadIdentity.Audience = "different" },
+		func(x *ioriv1.ControllerTarget) { x.LiveWorkloadIdentity.ClusterId = "foreign" },
+		func(x *ioriv1.ControllerTarget) {
+			x.LiveWorkloadIdentity.ExpiresAt = timestamppb.New(time.Now().Add(-time.Second))
+		},
+		func(x *ioriv1.ControllerTarget) { x.Target.Generation++ },
+		func(x *ioriv1.ControllerTarget) { x.Target.Address.EnvironmentId = "foreign" },
+		func(x *ioriv1.ControllerTarget) { x.Current.Spec.Components[0].RunKey = proto.String("other") },
+		func(x *ioriv1.ControllerTarget) { x.PlanState = "outdated" },
+	} {
+		stale := proto.CloneOf(target)
+		mutate(stale)
+		if _, err := InstalledJobDefinition(stale, cfg.Scope, cfg.ControllerID, cfg.ClusterID, "urn:iori:workload"); err == nil {
+			t.Fatal("changed assignment or federation produced a Job definition")
+		}
+	}
+
 	if err := authority.AuthorizeRun(t.Context(), gate, key, definition); err != nil {
 		t.Fatal(err)
 	}
