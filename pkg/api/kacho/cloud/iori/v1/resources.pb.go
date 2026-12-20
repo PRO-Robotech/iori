@@ -5775,11 +5775,12 @@ func (x *ComponentSpec) GetDatabaseMigration() *JobDatabaseMigration {
 }
 
 type JobDatabaseMigration struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	EnvironmentId string                 `protobuf:"bytes,1,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
-	RequestId     string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	EnvironmentId     string                 `protobuf:"bytes,1,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
+	RequestId         string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	RegisteredVersion string                 `protobuf:"bytes,3,opt,name=registered_version,json=registeredVersion,proto3" json:"registered_version,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *JobDatabaseMigration) Reset() {
@@ -5822,6 +5823,13 @@ func (x *JobDatabaseMigration) GetEnvironmentId() string {
 func (x *JobDatabaseMigration) GetRequestId() string {
 	if x != nil {
 		return x.RequestId
+	}
+	return ""
+}
+
+func (x *JobDatabaseMigration) GetRegisteredVersion() string {
+	if x != nil {
+		return x.RegisteredVersion
 	}
 	return ""
 }
@@ -7462,11 +7470,12 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x0f_container_portB\n" +
 	"\n" +
 	"\b_run_keyJ\x04\b\x05\x10\x06R\n" +
-	"parameters\"\\\n" +
+	"parameters\"\x8b\x01\n" +
 	"\x14JobDatabaseMigration\x12%\n" +
 	"\x0eenvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x02 \x01(\tR\trequestId\"\xd9\x05\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12-\n" +
+	"\x12registered_version\x18\x03 \x01(\tR\x11registeredVersion\"\xd9\x05\n" +
 	"\x14ComponentObservation\x12!\n" +
 	"\fcomponent_id\x18\x01 \x01(\tR\vcomponentId\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x14\n" +

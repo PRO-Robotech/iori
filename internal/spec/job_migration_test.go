@@ -19,7 +19,7 @@ func TestMigrationDeclarationCommitsTheDatabaseOrderAndOnlyThatJob(t *testing.T)
 	}
 	request := proto.CloneOf(plain)
 	request.Components[0].DatabaseMigration = &ioriv1.JobDatabaseMigration{
-		EnvironmentId: "ien-0123456789abcdefg", RequestId: "postgres",
+		EnvironmentId: "ien-0123456789abcdefg", RequestId: "postgres", RegisteredVersion: "initial-1796389931234567",
 	}
 	signed, err := NormalizeV1(request, Version3)
 	if err != nil || before.Digest == signed.Digest || before.ComponentFingerprints["job"] == signed.ComponentFingerprints["job"] {
@@ -28,6 +28,7 @@ func TestMigrationDeclarationCommitsTheDatabaseOrderAndOnlyThatJob(t *testing.T)
 	for _, change := range []func(*ioriv1.JobDatabaseMigration){
 		func(m *ioriv1.JobDatabaseMigration) { m.EnvironmentId = "ien-0123456789abcdefh" },
 		func(m *ioriv1.JobDatabaseMigration) { m.RequestId = "second" },
+		func(m *ioriv1.JobDatabaseMigration) { m.RegisteredVersion = "initial-1796389931234568" },
 	} {
 		other := proto.CloneOf(request)
 		change(other.Components[0].DatabaseMigration)
@@ -37,6 +38,10 @@ func TestMigrationDeclarationCommitsTheDatabaseOrderAndOnlyThatJob(t *testing.T)
 		}
 	}
 	for name, change := range map[string]func(*ioriv1.ApplicationSpec, *ioriv1.ComponentSpec){
+		"missing registration": func(_ *ioriv1.ApplicationSpec, c *ioriv1.ComponentSpec) { c.DatabaseMigration.RegisteredVersion = "" },
+		"noncanonical registration": func(_ *ioriv1.ApplicationSpec, c *ioriv1.ComponentSpec) {
+			c.DatabaseMigration.RegisteredVersion = "initial-01"
+		},
 		"invalid source": func(_ *ioriv1.ApplicationSpec, c *ioriv1.ComponentSpec) { c.DatabaseMigration.RequestId = "*" },
 		"invalid environment": func(_ *ioriv1.ApplicationSpec, c *ioriv1.ComponentSpec) {
 			c.DatabaseMigration.EnvironmentId = "not-an-environment"
@@ -50,7 +55,7 @@ func TestMigrationDeclarationCommitsTheDatabaseOrderAndOnlyThatJob(t *testing.T)
 			s.Components = append(s.Components, testWorker())
 		},
 		"unknown field": func(_ *ioriv1.ApplicationSpec, c *ioriv1.ComponentSpec) {
-			c.DatabaseMigration.ProtoReflect().SetUnknown([]byte{0x18, 0x01})
+			c.DatabaseMigration.ProtoReflect().SetUnknown([]byte{0x20, 0x01})
 		},
 		"reserved output": func(_ *ioriv1.ApplicationSpec, c *ioriv1.ComponentSpec) {
 			c.Bindings = []*ioriv1.EnvBinding{{Kind: "config", EnvName: "MIGRATION_DATABASE_URL", Key: "host", Ref: &ioriv1.ExternalRef{Id: "config", Version: "1"}}}

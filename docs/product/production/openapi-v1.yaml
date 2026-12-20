@@ -3361,12 +3361,16 @@ components:
       type: object
       additionalProperties: false
       description: Миграция базы в другом окружении этого же приложения. До запуска Job пользователь отдельно подтверждает точный заказ, регистрацию и образ.
-      required: [environmentId, requestId]
+      required: [environmentId, requestId, registeredVersion]
       properties:
         environmentId:
           $ref: '#/components/schemas/EnvironmentId'
         requestId:
           $ref: '#/components/schemas/Name'
+        registeredVersion:
+          type: string
+          description: Точная версия регистрации заказа в Kaname. Повторная регистрация требует нового подтверждения.
+          pattern: '^initial-[1-9][0-9]{0,17}$'
     DatabaseRequest:
       type: object
       description: Намерение заказать базу данных по предложению установки.

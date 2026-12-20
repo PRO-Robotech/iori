@@ -132,7 +132,7 @@ func newJobProvenanceFixture(t *testing.T, empty bool, migration ...workloaddeli
 	component := application.Components[0]
 	component.Kind, component.Replicas, component.RunKey = "job", nil, proto.String("run-a")
 	if len(migration) == 1 && !migration[0].IsZero() {
-		component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-00000000000000099", RequestId: "postgres"}
+		component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-00000000000000099", RequestId: "postgres", RegisteredVersion: "initial-1796389931234567"}
 		plan.DirectDelivery.JobMigration = migration[0]
 	}
 	if empty {

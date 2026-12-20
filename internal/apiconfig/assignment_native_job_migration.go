@@ -101,6 +101,7 @@ func newInstalledJobMigrationApproval(ctx context.Context, expected controllerta
 	dbAddress := expected.Key.Address
 	dbAddress.EnvironmentID = request.GetEnvironmentId()
 	if err != nil || approval.Target.Job != job || orderKey.RequestID != request.GetRequestId() ||
+		approval.Target.Database.RegisteredVersion != request.GetRegisteredVersion() ||
 		orderKey.Scope != (dborderowner.Scope{InstallationID: expected.Key.InstallationID, Address: dbAddress}) {
 		return nil, jobledger.ErrDenied
 	}

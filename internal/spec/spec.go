@@ -135,6 +135,9 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 			if !databaseidentity.ValidRequestID(migration.GetRequestId()) {
 				return Normalized{}, invalid(field+"/databaseMigration/requestId", "use a valid database request ID")
 			}
+			if _, ok := databaseidentity.RegistrationTime(migration.GetRegisteredVersion()); !ok {
+				return Normalized{}, invalid(field+"/databaseMigration/registeredVersion", "use the registered version of the database order")
+			}
 			for index, binding := range c.GetBindings() {
 				if binding.GetKind() == "database" || binding.GetEnvName() == "MIGRATION_DATABASE_URL" ||
 					binding.GetEnvName() == "MIGRATION_DATABASE_CA" {

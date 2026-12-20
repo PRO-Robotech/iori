@@ -90,10 +90,11 @@ func (cfg InstalledJobPlanOwnerConfig) jobMigrationApprovalOperation(write bool)
 }
 
 type jobMigrationDeclaration struct {
-	snapshot      snapshotWire
-	imageDigest   string
-	dbEnvironment string
-	dbRequest     string
+	snapshot          snapshotWire
+	imageDigest       string
+	dbEnvironment     string
+	dbRequest         string
+	registeredVersion string
 }
 
 func currentJobMigration(ctx context.Context, definitions JobDefinitionReader, target workloadplans.JobMigrationApprovalTarget,
@@ -124,7 +125,7 @@ func currentJobMigration(ctx context.Context, definitions JobDefinitionReader, t
 		return empty, jobledger.ErrUnavailable
 	}
 	return jobMigrationDeclaration{snapshot: input.Snapshot, imageDigest: image.Digest,
-		dbEnvironment: migration.GetEnvironmentId(), dbRequest: migration.GetRequestId()}, nil
+		dbEnvironment: migration.GetEnvironmentId(), dbRequest: migration.GetRequestId(), registeredVersion: migration.GetRegisteredVersion()}, nil
 }
 
 func (d jobMigrationDeclaration) checkEvidence(target workloadplans.JobMigrationApprovalTarget,
@@ -137,7 +138,8 @@ func (d jobMigrationDeclaration) checkEvidence(target workloadplans.JobMigration
 	job := approval.Target.Job
 	db := approval.Target.Database.Order.Key
 	if job.SpecDigest != d.snapshot.SpecDigest || job.ImageDigest != d.imageDigest ||
-		db.Scope.Address.EnvironmentID != d.dbEnvironment || db.RequestID != d.dbRequest {
+		db.Scope.Address.EnvironmentID != d.dbEnvironment || db.RequestID != d.dbRequest ||
+		approval.Target.Database.RegisteredVersion != d.registeredVersion {
 		return time.Time{}, jobledger.ErrDenied
 	}
 	return approval.ExpiresAt, nil

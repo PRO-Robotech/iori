@@ -157,6 +157,11 @@ func TestInstalledJobMigrationApprovalRejectsWrongTargetAndExpiredRequest(t *tes
 			expired.IssuedAt = expired.ExpiresAt.Add(-time.Minute)
 			input.Evidence = wireJobMigrationApproval(signJobMigrationRPCApproval(t, expired))
 		}},
+		{"changed Kaname registration", func(input *jobMigrationApprovalPut) {
+			foreign := fixture.approval
+			foreign.Target.Database.RegisteredVersion = databaseidentity.RegisteredVersion(foreign.IssuedAt.Add(-2 * time.Minute))
+			input.Evidence = wireJobMigrationApproval(signJobMigrationRPCApproval(t, foreign))
+		}},
 		{"different database request", func(input *jobMigrationApprovalPut) {
 			foreign := fixture.approval
 			database := &foreign.Target.Database
@@ -282,8 +287,9 @@ func newJobMigrationRPCFixture(t *testing.T) *jobMigrationRPCFixture {
 	query.Key.InstallationID, query.Key.Address = query.Gate.Scope.InstallationID, address
 	dbAddress := address
 	dbAddress.EnvironmentID = "ien-00000000000000002"
+	now := time.Now().UTC().Truncate(time.Second)
 	desired := proto.CloneOf(query.Current.GetSpec())
-	desired.Components[0].DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: dbAddress.EnvironmentID, RequestId: "postgres"}
+	desired.Components[0].DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: dbAddress.EnvironmentID, RequestId: "postgres", RegisteredVersion: databaseidentity.RegisteredVersion(now.Add(-time.Minute))}
 	normalized, err := spec.NormalizeV1(desired, spec.Version3)
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +302,6 @@ func newJobMigrationRPCFixture(t *testing.T) *jobMigrationRPCFixture {
 
 	databaseScope := dborderowner.Scope{InstallationID: query.Key.InstallationID, Address: dbAddress}
 	namespace := dbordereffect.NamespaceTarget{Scope: databaseScope, ClusterID: "iori-kind", Namespace: "database", NamespaceUID: uuid.NewString()}
-	now := time.Now().UTC().Truncate(time.Second)
 	approval := dbordereffect.CNPGMigrationApproval{SubjectID: "user:usr00000000000000001", DecisionID: uuid.NewString(),
 		IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute),
 		Target: dbordereffect.CNPGMigrationTarget{

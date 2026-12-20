@@ -69,7 +69,8 @@ func (f *MaterialFactory) matchesJobMigration(q controllertarget.JobPlanQuery) b
 	}
 	request := components[0].GetDatabaseMigration()
 	if request == nil || request.GetEnvironmentId() != target.Database.Order.Key.Scope.Address.EnvironmentID ||
-		request.GetRequestId() != target.Database.Order.Key.RequestID {
+		request.GetRequestId() != target.Database.Order.Key.RequestID ||
+		request.GetRegisteredVersion() != target.Database.RegisteredVersion {
 		return false
 	}
 	image, err := spec.ParseImage(components[0].GetImage())

@@ -198,7 +198,7 @@ func newInstalledJobMigrationFixture(t *testing.T) *installedJobMigrationFixture
 	db := approval.Target.Database.Order.Key
 	desired := &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{{
 		Kind: "job", ComponentId: job.Key.ComponentID, RunKey: proto.String(job.Key.RunKey), Image: "registry.test/team/migration@" + job.ImageDigest,
-		DatabaseMigration: &ioriv1.JobDatabaseMigration{EnvironmentId: db.Scope.Address.EnvironmentID, RequestId: db.RequestID},
+		DatabaseMigration: &ioriv1.JobDatabaseMigration{EnvironmentId: db.Scope.Address.EnvironmentID, RequestId: db.RequestID, RegisteredVersion: approval.Target.Database.RegisteredVersion},
 	}}}
 	normalized, err := spec.NormalizeV1(desired, spec.Version3)
 	if err != nil {

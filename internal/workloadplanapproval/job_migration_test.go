@@ -59,7 +59,7 @@ func testMigrationPermit(t *testing.T, q controllertarget.JobPlanQuery, mode str
 		Namespace:         dbordereffect.NamespaceTarget{Scope: scope, ClusterID: "cluster", Namespace: a.AccountID, NamespaceUID: uid(3)},
 		Resources:         dborderowner.Resources{ClusterID: "cluster", NamespaceUID: uid(3), DatabaseClusterUID: uid(4), DatabaseUID: uid(5), RuntimeRoleUID: uid(6)},
 		SourceID:          databaseidentity.SourceID(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, "postgres"),
-		RegisteredVersion: databaseidentity.RegisteredVersion(now.Add(-time.Minute)), SourceRevision: "1", SourceDigest: materialDigest("3"), ProviderPlanDigest: materialDigest("4"),
+		RegisteredVersion: "initial-1796389931234567", SourceRevision: "1", SourceDigest: materialDigest("3"), ProviderPlanDigest: materialDigest("4"),
 	}
 	target := dbordereffect.CNPGMigrationTarget{Job: job, Database: database}
 	approval := dbordereffect.CNPGMigrationApproval{Target: target, SubjectID: "user:usr" + strings.Repeat("0", 16) + "1", DecisionID: uid(7), IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(2 * time.Minute)}
@@ -107,7 +107,7 @@ func testMigrationPermit(t *testing.T, q controllertarget.JobPlanQuery, mode str
 }
 
 func TestMigrationJobBindsPermitBeforePublishingMaterial(t *testing.T) {
-	for _, mode := range []string{"accepted", "foreign run", "stale gate", "wrong image", "wrong definition", "wrong spec", "wrong database", "same environment", "bad signature", "expired", "wrong digest", "unavailable", "withdrawn at write", "withdrawn before freeze"} {
+	for _, mode := range []string{"accepted", "foreign run", "stale gate", "wrong image", "wrong definition", "wrong spec", "wrong database", "different registration", "same environment", "bad signature", "expired", "wrong digest", "unavailable", "withdrawn at write", "withdrawn before freeze"} {
 		t.Run(mode, func(t *testing.T) {
 			kube, factory, renderer, q := jobMaterialFixture(t)
 			plain, _, err := factory.PrepareJob(t.Context(), q)
@@ -115,7 +115,10 @@ func TestMigrationJobBindsPermitBeforePublishingMaterial(t *testing.T) {
 				t.Fatal(err)
 			}
 			q.Current.Spec.Components[0].DatabaseMigration = &ioriv1.JobDatabaseMigration{
-				EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres",
+				EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres", RegisteredVersion: "initial-1796389931234567",
+			}
+			if mode == "different registration" {
+				q.Current.Spec.Components[0].DatabaseMigration.RegisteredVersion = "initial-1796389931234568"
 			}
 			if mode == "wrong database" {
 				q.Current.Spec.Components[0].DatabaseMigration.RequestId = "another"

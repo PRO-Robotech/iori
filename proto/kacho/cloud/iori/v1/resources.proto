@@ -707,6 +707,8 @@ message JobDatabaseMigration {
   // Database order in another environment of this same application.
   string environment_id = 1;
   string request_id = 2;
+  // Exact Kaname database registration approved by the user.
+  string registered_version = 3;
 }
 
 // Плоская форма компонента отчёта. Допустимые поля и свидетельства зависят от kind и state.
