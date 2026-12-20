@@ -51,7 +51,7 @@ func TestCNPGKindAuditProjectsOnlySignedCreateToReader(t *testing.T) {
 	profile := assignmentDatabaseOrderAudit{
 		Owner: f.readerEndpoint.Owner, KindConfigurationSHA256: f.config.ConfigurationSHA256, KindPeerSPKISHA256: f.readerEndpoint.PeerSPKISHA256,
 		CutPublicKey: base64.RawURLEncoding.EncodeToString(f.signingPublic),
-		ItemReader:   &assignmentDatabaseOrderItemReader{Username: "system:serviceaccount:prt-cnpg:reader", UID: "00000000-0000-4000-8000-000000000091", TokenFile: "/var/run/reader/token"},
+		ItemReader:   &assignmentDatabaseOrderItemReader{Username: cnpgItemReaderUsername, KindNode: cnpgKindNode{Name: "db-test-control-plane", UID: "00000000-0000-4000-8000-0000000000b0"}, UID: "00000000-0000-4000-8000-000000000091", TokenFile: "/var/run/reader/token"},
 	}
 	profile.Owner.Origin = "https://" + listener.Addr().String()
 	open := func(cfg assignmentDatabaseOrderAudit) (*assignmentDatabaseOrderAuditReader, error) {

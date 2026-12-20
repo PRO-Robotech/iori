@@ -37,9 +37,10 @@ type assignmentDatabaseOrderAudit struct {
 }
 
 type assignmentDatabaseOrderItemReader struct {
-	Username  string `json:"username"`
-	UID       string `json:"uid"`
-	TokenFile string `json:"tokenFile"`
+	Username  string       `json:"username"`
+	UID       string       `json:"uid"`
+	TokenFile string       `json:"tokenFile"`
+	KindNode  cnpgKindNode `json:"kindNode,omitzero"`
 }
 
 type assignmentDatabaseAuditRequest struct {
@@ -79,6 +80,10 @@ func (cfg *assignmentDatabaseOrderAudit) open(budget time.Duration, claims *cont
 	var itemReader assignmentDatabaseOrderItemReader
 	if cfg.ItemReader != nil {
 		itemReader = *cfg.ItemReader
+		if (kindConfig != zero && (!itemReader.KindNode.valid() || itemReader.Username != cnpgItemReaderUsername || itemReader.KindNode.UID == itemReader.UID)) ||
+			(kindConfig == zero && itemReader.KindNode != (cnpgKindNode{})) {
+			return nil, dborderowner.ErrInvalid
+		}
 		if itemReader.Username == "" || !jwsv1.ValidJTI(itemReader.UID) || !validMaterialPath(itemReader.TokenFile) ||
 			itemReader.TokenFile == cfg.AuditFile || itemReader.TokenFile == cfg.Owner.TLS.CertificateFile ||
 			itemReader.TokenFile == cfg.Owner.TLS.KeyFile || itemReader.TokenFile == cfg.Owner.TLS.CAFile {
@@ -183,10 +188,14 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 		if cnpg.Observer.ReadItem != nil || cnpg.Observer.VerifyNamespace != nil || cnpg.Writer.VerifyNamespace == nil {
 			return dborderowner.ErrInvalid
 		}
+		credentials, err := r.itemReader.credentials(cnpg.Writer, r.timeout)
+		if err != nil {
+			return err
+		}
 		items, err := dbordereffect.NewCNPGCreateItemReader(dbordereffect.CNPGCreateItemReaderConfig{
 			Guard: cnpg.Guard, Writer: cnpg.Writer, WebhookName: cnpg.Observer.WebhookName, Timeout: r.timeout,
 			Reader:      dbordereffect.WriterIdentity{Username: r.itemReader.Username, UID: r.itemReader.UID},
-			Credentials: effectTokenFile(r.itemReader.TokenFile, true),
+			Credentials: credentials,
 		})
 		if err != nil {
 			return err
