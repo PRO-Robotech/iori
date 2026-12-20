@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -32,10 +33,11 @@ type NativeActivationConfig struct {
 	OwnerID, TargetID         string
 	ControllerID, PeerURI     string
 	Timeout                   time.Duration
+	ReadMigrationApproval     func(context.Context, NativeActivationQuery) (time.Time, error)
 }
 
 type NativeActivationPublisher interface {
-	Activate(context.Context, string, kubeobserve.UID, func(context.Context, kubeobserve.JobAdmissionActivation) error) (jobledger.JobActivationReceipt, error)
+	Activate(context.Context, string, kubeobserve.UID, jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error)
 }
 
 type NativeJobTargetReader interface {
@@ -45,23 +47,25 @@ type NativeJobTargetReader interface {
 // NativeActivationQuery binds the controller's request for middleware coverage
 // to the exact accepted active Job and the native Namespace lifetime.
 type NativeActivationQuery struct {
-	Gate             jobledger.Gate
-	Key              jobledger.Key
-	NamespaceUID     string
-	DefinitionDigest string
+	Gate              jobledger.Gate
+	Key               jobledger.Key
+	NamespaceUID      string
+	DefinitionDigest  string
+	MigrationApproval workloaddelivery.JobMigrationSelection
 }
 
 type nativeActivationRequest struct {
-	Version          int          `json:"version"`
-	RequestID        string       `json:"requestId"`
-	ClusterID        string       `json:"clusterId"`
-	OwnerID          string       `json:"ownerId"`
-	TargetID         string       `json:"targetId"`
-	ControllerID     string       `json:"controllerId"`
-	Pair             pairWire     `json:"pair"`
-	Key              activeRunKey `json:"key"`
-	NamespaceUID     string       `json:"namespaceUid"`
-	DefinitionDigest string       `json:"definitionDigest"`
+	Version           int                                    `json:"version"`
+	RequestID         string                                 `json:"requestId"`
+	ClusterID         string                                 `json:"clusterId"`
+	OwnerID           string                                 `json:"ownerId"`
+	TargetID          string                                 `json:"targetId"`
+	ControllerID      string                                 `json:"controllerId"`
+	Pair              pairWire                               `json:"pair"`
+	Key               activeRunKey                           `json:"key"`
+	NamespaceUID      string                                 `json:"namespaceUid"`
+	DefinitionDigest  string                                 `json:"definitionDigest"`
+	MigrationApproval workloaddelivery.JobMigrationSelection `json:"migrationApproval,omitzero"`
 }
 
 type nativeActivationReply struct {
@@ -80,12 +84,24 @@ func (r nativeActivationRequest) valid() bool {
 		ids.IsValid(a.AccountID, "acc") && ids.IsValid(a.ProjectID, "prj") && jwsv1.ValidApplicationID(a.ApplicationID) &&
 		jwsv1.ValidEnvironmentID(a.EnvironmentID) && namePattern.MatchString(r.Key.ComponentID) && jwsv1.ValidID(r.Key.RunKey) &&
 		jwsv1.ValidJTI(r.NamespaceUID) && r.Pair.Generation == 1 && r.Pair.Revision > 0 &&
-		digestPattern.MatchString(r.Pair.TargetsDigest) && digestPattern.MatchString(r.DefinitionDigest)
+		digestPattern.MatchString(r.Pair.TargetsDigest) && digestPattern.MatchString(r.DefinitionDigest) &&
+		(r.MigrationApproval.IsZero() || r.MigrationApproval.Valid())
 }
 
 func (r nativeActivationRequest) matchesConfig(c NativeActivationConfig) bool {
 	return r.Key.InstallationID == c.InstallationID && r.ClusterID == c.ClusterID && r.OwnerID == c.OwnerID &&
 		r.TargetID == c.TargetID && r.ControllerID == c.ControllerID
+}
+
+func (r nativeActivationRequest) query() NativeActivationQuery {
+	address := store.Address(r.Key.Address)
+	return NativeActivationQuery{
+		Gate: jobledger.Gate{Scope: jobledger.Scope{InstallationID: r.Key.InstallationID, OwnerID: r.OwnerID, TargetID: r.TargetID,
+			Address: address}, Pair: jobledger.Pair{Generation: int64(r.Pair.Generation), Revision: int64(r.Pair.Revision),
+			TargetsDigest: r.Pair.TargetsDigest}, ControllerID: r.ControllerID, Open: true},
+		Key:          jobledger.Key{InstallationID: r.Key.InstallationID, Address: address, ComponentID: r.Key.ComponentID, RunKey: r.Key.RunKey},
+		NamespaceUID: r.NamespaceUID, DefinitionDigest: r.DefinitionDigest, MigrationApproval: r.MigrationApproval,
+	}
 }
 
 // NewNativeActivationHandler is installed on the existing proxy mTLS port.
@@ -127,17 +143,35 @@ func NewNativeActivationHandler(cfg NativeActivationConfig, targets NativeJobTar
 			fail(w, jobledger.ErrDenied)
 			return
 		}
-		confirm := func(ctx context.Context, coverage kubeobserve.JobAdmissionActivation) error {
+		confirm := func(ctx context.Context, coverage kubeobserve.JobAdmissionActivation) (jobledger.JobActivationPlan, error) {
+			var empty jobledger.JobActivationPlan
 			if coverage.InstallationID != cfg.InstallationID || coverage.ClusterID != cfg.ClusterID || coverage.Namespace != request.Key.Address.AccountID ||
 				coverage.NamespaceUID != request.NamespaceUID || !digestPattern.MatchString(coverage.ProfileDigest) ||
 				coverage.CreatorName != kubeobserve.NativeJobPodCreator || !jwsv1.ValidJTI(coverage.CreatorUID) {
-				return jobledger.ErrDenied
+				return empty, jobledger.ErrDenied
 			}
 			target, err := targets.ReadJobTarget(ctx, store.Address(request.Key.Address))
 			if err != nil || ctx.Err() != nil || !matchesNativeActivationTarget(target, request) {
-				return jobledger.ErrDenied
+				return empty, jobledger.ErrDenied
 			}
-			return nil
+			query := request.query()
+			plan := jobledger.JobActivationPlan{Gate: query.Gate, Key: query.Key, DefinitionDigest: query.DefinitionDigest}
+			declared := target.GetCurrent().GetSpec().GetComponents()[0].GetDatabaseMigration()
+			if declared == nil {
+				if !query.MigrationApproval.IsZero() {
+					return empty, jobledger.ErrDenied
+				}
+				return plan, nil
+			}
+			if !query.MigrationApproval.Valid() || cfg.ReadMigrationApproval == nil {
+				return empty, jobledger.ErrDenied
+			}
+			expires, err := cfg.ReadMigrationApproval(ctx, query)
+			if err != nil || ctx.Err() != nil || !time.Now().Before(expires) {
+				return empty, jobledger.ErrDenied
+			}
+			plan.DecisionID, plan.ApprovalDigest, plan.ExpiresAt = query.MigrationApproval.DecisionID, query.MigrationApproval.ApprovalDigest, expires.UTC()
+			return plan, nil
 		}
 		result, err := publisher.Activate(ctx, request.Key.Address.AccountID, kubeobserve.UID(request.NamespaceUID), confirm)
 		if err != nil || ctx.Err() != nil || !jwsv1.ValidJTI(result.ID) || !nativeActivationPeer(r, cfg.PeerURI) {
@@ -213,7 +247,7 @@ func (c *NativeActivationClient) Activate(ctx context.Context, q NativeActivatio
 		OwnerID: q.Gate.Scope.OwnerID, TargetID: q.Gate.Scope.TargetID, ControllerID: q.Gate.ControllerID,
 		Pair:         pairWire{Generation: decimal(q.Gate.Pair.Generation), Revision: decimal(q.Gate.Pair.Revision), TargetsDigest: q.Gate.Pair.TargetsDigest},
 		Key:          activeRunKey{InstallationID: q.Key.InstallationID, Address: activeRunAddress(q.Key.Address), ComponentID: q.Key.ComponentID, RunKey: q.Key.RunKey},
-		NamespaceUID: q.NamespaceUID, DefinitionDigest: q.DefinitionDigest}
+		NamespaceUID: q.NamespaceUID, DefinitionDigest: q.DefinitionDigest, MigrationApproval: q.MigrationApproval}
 	if !request.valid() {
 		return empty, jobledger.ErrInvalid
 	}

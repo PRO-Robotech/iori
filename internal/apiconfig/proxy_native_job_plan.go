@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jobeffectapi"
@@ -131,13 +132,6 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 		return nil, nil, err
 	}
 	cleanups = append(cleanups, activation.Close)
-	activationRoute, err := jobeffectapi.NewNativeActivationHandler(jobeffectapi.NativeActivationConfig{
-		InstallationID: c.InstallationID, ClusterID: cfg.Material.ClusterID, OwnerID: "native-jobs", TargetID: "native-jobs",
-		ControllerID: cfg.ControllerID, PeerURI: installationControllerProxyURI, Timeout: budget,
-	}, targets, activation)
-	if err != nil {
-		return nil, nil, err
-	}
 	database, err := cfg.Database.Load()
 	if err != nil {
 		return nil, nil, err
@@ -156,6 +150,16 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 		return nil, nil, err
 	}
 	cleanups = append(cleanups, plans.Close)
+	activationRoute, err := jobeffectapi.NewNativeActivationHandler(jobeffectapi.NativeActivationConfig{
+		InstallationID: c.InstallationID, ClusterID: cfg.Material.ClusterID, OwnerID: "native-jobs", TargetID: "native-jobs",
+		ControllerID: cfg.ControllerID, PeerURI: installationControllerProxyURI, Timeout: budget,
+		ReadMigrationApproval: func(ctx context.Context, query jobeffectapi.NativeActivationQuery) (time.Time, error) {
+			return readNativeJobActivationApproval(ctx, plans.ReadJobMigrationApproval, query)
+		},
+	}, targets, activation)
+	if err != nil {
+		return nil, nil, err
+	}
 	read, publish, err := jobplatform.NewInstalledJobPlanOwner(jobplatform.InstalledJobPlanOwnerConfig{
 		ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
 		ReaderURI: installationControllerProxyURI, PublisherURI: installationControllerProxyURI, DeliveryReaderURIs: []string{installationProxyInternalURI},
@@ -224,6 +228,29 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	keep = true
 	pins := nativeJobPlanPeerPins{controller: controllerSPKI, delivery: deliverySPKI, api: apiSPKI}
 	return pins.handler(fallback, read, publish, activationRoute), closeAll, nil
+}
+
+func readNativeJobActivationApproval(ctx context.Context, read installedJobMigrationApprovalReader,
+	query jobeffectapi.NativeActivationQuery,
+) (time.Time, error) {
+	target := workloadplans.JobMigrationApprovalTarget{Selection: workloadplans.JobPlanSelection{Gate: query.Gate, Key: query.Key},
+		DefinitionDigest: query.DefinitionDigest}
+	evidence, err := read(ctx, target)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if evidence.Selection != query.MigrationApproval {
+		return time.Time{}, jobledger.ErrDenied
+	}
+	receipt, err := dbordereffect.DecodeCNPGMigrationApprovalReceipt(evidence.Selection, evidence.Receipt)
+	if err != nil {
+		return time.Time{}, jobledger.ErrDenied
+	}
+	job := receipt.Approval.Target.Job
+	if job.Gate != query.Gate || job.Key != query.Key || job.DefinitionDigest != query.DefinitionDigest {
+		return time.Time{}, jobledger.ErrDenied
+	}
+	return receipt.Approval.ExpiresAt, nil
 }
 
 type nativeJobPlanPeerPins struct {

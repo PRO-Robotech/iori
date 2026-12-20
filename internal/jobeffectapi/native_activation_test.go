@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -39,8 +40,17 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 		Key: activeRunKey{InstallationID: cfg.InstallationID, Address: address, ComponentID: "task", RunKey: "Run.first"}}
 	witness := kubeobserve.JobAdmissionActivation{InstallationID: cfg.InstallationID, ClusterID: cfg.ClusterID, Namespace: address.AccountID,
 		NamespaceUID: namespaceUID, ProfileDigest: digest, CreatorName: kubeobserve.NativeJobPodCreator, CreatorUID: creatorUID}
-	var reads, writes int
-	var staleAfter bool
+	var reads, writes, approvalReads int
+	var staleAfter, declaredMigration bool
+	migration := workloaddelivery.JobMigrationSelection{DecisionID: "10000000-0000-4000-8000-000000000005", ApprovalDigest: digest}
+	expires := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
+	cfg.ReadMigrationApproval = func(_ context.Context, q NativeActivationQuery) (time.Time, error) {
+		approvalReads++
+		if q.MigrationApproval != migration || q.Gate != request.query().Gate || q.Key != request.query().Key || q.DefinitionDigest != digest {
+			return time.Time{}, jobledger.ErrDenied
+		}
+		return expires, nil
+	}
 	targets := nativeActivationTargetsFunc(func(_ context.Context, got store.Address) (*ioriv1.ControllerTarget, error) {
 		reads++
 		if got != store.Address(address) {
@@ -50,25 +60,36 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 		if staleAfter && reads%2 == 0 {
 			runKey = "Run.other"
 		}
+		component := &ioriv1.ComponentSpec{Kind: "job", ComponentId: request.Key.ComponentID, RunKey: &runKey}
+		if declaredMigration {
+			component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres"}
+		}
 		return &ioriv1.ControllerTarget{Target: &ioriv1.ControllerTargetSummary{Mode: "active", Generation: 1, Revision: proto.Int64(4),
 			Address: &ioriv1.EnvironmentAddress{AccountId: address.AccountID, ProjectId: address.ProjectID,
 				ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID}},
 			PlanState: "usable", ProtectedTargetsDigest: digest, ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "jobs", TargetId: cfg.TargetID}},
 			Current: &ioriv1.SpecSnapshot{Revision: 4, Spec: &ioriv1.ApplicationSpec{Components: []*ioriv1.ComponentSpec{
-				{Kind: "job", ComponentId: request.Key.ComponentID, RunKey: &runKey}}}, ComponentFingerprints: []*ioriv1.ComponentFingerprint{
+				component}}, ComponentFingerprints: []*ioriv1.ComponentFingerprint{
 				{ComponentId: request.Key.ComponentID, Fingerprint: digest}}},
 			LiveWorkloadIdentity: &ioriv1.LiveWorkloadIdentity{ClusterId: cfg.ClusterID, ExpiresAt: timestamppb.New(time.Now().Add(time.Minute))},
 		}, nil
 	})
-	publisher := nativeActivationPublisherFunc(func(ctx context.Context, namespace string, uid kubeobserve.UID, confirm func(context.Context, kubeobserve.JobAdmissionActivation) error) (jobledger.JobActivationReceipt, error) {
+	publisher := nativeActivationPublisherFunc(func(ctx context.Context, namespace string, uid kubeobserve.UID, confirm jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error) {
 		if namespace != address.AccountID || string(uid) != namespaceUID {
 			t.Fatal("activation writer received another namespace lifetime")
 		}
-		if err := confirm(ctx, witness); err != nil {
+		plan, err := confirm(ctx, witness)
+		if err != nil {
 			return jobledger.JobActivationReceipt{}, err
 		}
+		if declaredMigration && (plan.DecisionID != migration.DecisionID || plan.ApprovalDigest != digest || !expires.Equal(plan.ExpiresAt)) {
+			t.Fatal("authenticated migration permit and expiry were not carried to the SQL publisher")
+		}
+		if !declaredMigration && (!plan.ExpiresAt.IsZero() || plan.DecisionID != "" || plan.ApprovalDigest != "") {
+			t.Fatal("ordinary Job inherited a migration selection")
+		}
 		writes++
-		if err := confirm(ctx, witness); err != nil {
+		if _, err := confirm(ctx, witness); err != nil {
 			return jobledger.JobActivationReceipt{}, err
 		}
 		return jobledger.JobActivationReceipt{ID: activationID, Admission: witness}, nil
@@ -113,6 +134,23 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 	if out := post(request, peer); out.Code == http.StatusOK || reads != 4 || writes != 2 || strings.Contains(out.Body.String(), activationID) {
 		t.Fatal("changed Job returned an activation receipt")
 	}
+	staleAfter = false
+	withPermit := request
+	withPermit.MigrationApproval = migration
+	if out := post(withPermit, peer); out.Code == http.StatusOK || approvalReads != 0 || writes != 2 {
+		t.Fatal("the caller could select the migration branch for an ordinary Job")
+	}
+	declaredMigration = true
+	if out := post(request, peer); out.Code == http.StatusOK || approvalReads != 0 || writes != 2 {
+		t.Fatal("omitting the permit turned a migration Job into an ordinary Job")
+	}
+	if out := post(withPermit, peer); out.Code != http.StatusOK || approvalReads != 2 || writes != 3 {
+		t.Fatal("the current migration permit was not bound on both sides of activation")
+	}
+	expires = time.Now().UTC().Add(-time.Second)
+	if out := post(withPermit, peer); out.Code == http.StatusOK || approvalReads != 3 || writes != 3 {
+		t.Fatal("an expired migration approval reached the activation write")
+	}
 }
 
 type nativeActivationTargetsFunc func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
@@ -121,10 +159,10 @@ func (f nativeActivationTargetsFunc) ReadJobTarget(ctx context.Context, address 
 	return f(ctx, address)
 }
 
-type nativeActivationPublisherFunc func(context.Context, string, kubeobserve.UID, func(context.Context, kubeobserve.JobAdmissionActivation) error) (jobledger.JobActivationReceipt, error)
+type nativeActivationPublisherFunc func(context.Context, string, kubeobserve.UID, jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error)
 
 func (f nativeActivationPublisherFunc) Activate(ctx context.Context, namespace string, uid kubeobserve.UID,
-	confirm func(context.Context, kubeobserve.JobAdmissionActivation) error,
+	confirm jobledger.AuthorizeJobActivation,
 ) (jobledger.JobActivationReceipt, error) {
 	return f(ctx, namespace, uid, confirm)
 }

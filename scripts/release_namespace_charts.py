@@ -34,6 +34,7 @@ IORI_JOB_SQL = {
         "20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
         "20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql",
         "20261220060000_kind_job_activation.sql", "20261220100000_kind_job_outcome_readback.sql",
+        "20261220190000_kind_job_activation_expiry.sql",
     ),
     "plan": ("20261207020000_job_plans.sql", "20261220180000_job_migration_approvals.sql"),
     "issuance": ("20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",

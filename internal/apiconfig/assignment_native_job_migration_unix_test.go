@@ -46,7 +46,7 @@ func TestInstalledNativeJobMigrationBindsPrepareAndFreshActivation(t *testing.T)
 	if _, err := activatePreparedNativeJob(t.Context(), fixture.query, namespaceUID, permit, func(ctx context.Context, got jobeffectapi.NativeActivationQuery) (jobledger.JobActivationReceipt, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || !deadline.Equal(fixture.approval.ExpiresAt) || got.Gate != fixture.query.Gate || got.Key != fixture.query.Key ||
-			got.NamespaceUID != namespaceUID || got.DefinitionDigest != fixture.query.DefinitionDigest ||
+			got.NamespaceUID != namespaceUID || got.DefinitionDigest != fixture.query.DefinitionDigest || got.MigrationApproval != fixture.evidence.Selection ||
 			fixture.permitReads != 2 || fixture.databaseReads != 2 || fixture.definitionReads != 4 || fixture.gateReads != 2 {
 			t.Fatal("activation escaped the rechecked permit, current Job or its deadline")
 		}
@@ -158,6 +158,26 @@ func TestInstalledNativeJobMigrationVerifiesTheDedicatedSignatureAndDatabaseOrde
 	fixture.evidence = signInstalledJobMigration(t, fixture.approval, fixture.signer)
 	if p, err := fixture.approvalFor(t.Context()); p != nil || !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("declared database differs from the signed order: %v", err)
+	}
+}
+
+func TestNativeJobActivationReadsTheExactStoredApprovalDeadline(t *testing.T) {
+	fixture := newInstalledJobMigrationFixture(t)
+	query := jobeffectapi.NativeActivationQuery{Gate: fixture.query.Gate, Key: fixture.query.Key,
+		DefinitionDigest: fixture.query.DefinitionDigest, MigrationApproval: fixture.evidence.Selection}
+	read := func(_ context.Context, target workloadplans.JobMigrationApprovalTarget) (workloadplans.JobMigrationApprovalEvidence, error) {
+		if target != installedJobMigrationTarget(fixture.query) {
+			t.Fatal("activation looked up a different gate or Job definition")
+		}
+		return fixture.evidence, nil
+	}
+	expires, err := readNativeJobActivationApproval(t.Context(), read, query)
+	if err != nil || !expires.Equal(fixture.approval.ExpiresAt) {
+		t.Fatalf("activation did not take its deadline from the stored permit: %v", err)
+	}
+	query.MigrationApproval.DecisionID = uuid.NewString()
+	if _, err := readNativeJobActivationApproval(t.Context(), read, query); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("activation substituted a different stored permit: %v", err)
 	}
 }
 

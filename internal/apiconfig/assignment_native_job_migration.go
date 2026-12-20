@@ -193,6 +193,7 @@ func activatePreparedNativeJob(ctx context.Context, query controllertarget.JobPl
 	if installedJobMigrationTarget(query) != migration.target {
 		return empty, jobledger.ErrStale
 	}
+	request.MigrationApproval = migration.preparation.Selection
 	ctx, cancel := context.WithDeadline(ctx, migration.receipt.Approval.ExpiresAt)
 	defer cancel()
 	if err := migration.confirm(ctx); err != nil {

@@ -18,8 +18,10 @@ import (
 
 const (
 	activationLogin         = "iori_job_activation"
-	activationProcedure     = "iori_job_ledger.activate_job_pod_admission(text,text,text,uuid,text,text,uuid)"
-	activationRoutineDigest = "fe939d78bb5f82289c3ff49a2600ddeb452ea23348a1822060b4ccc73162f3ea"
+	activationBaseProcedure = "iori_job_ledger.activate_job_pod_admission(text,text,text,uuid,text,text,uuid)"
+	activationBaseDigest    = "fe939d78bb5f82289c3ff49a2600ddeb452ea23348a1822060b4ccc73162f3ea"
+	activationProcedure     = "iori_job_ledger.activate_job_pod_admission_for_plan(text,text,text,uuid,text,text,uuid,text,text,text,text,bigint,bigint,text,text,text,text,text,text,timestamptz)"
+	activationRoutineDigest = "fd5ec9cce32175b1c90b0a26afc22c23a3a7dc4be84f68be9e2954ad4c920f53"
 )
 
 // JobActivationPostgres publishes only observed namespace coverage using the
@@ -34,6 +36,33 @@ type JobActivationPostgres struct {
 type JobActivationReceipt struct {
 	ID        string
 	Admission kubeobserve.JobAdmissionActivation
+}
+
+// JobActivationPlan selects the exact frozen Job. The proxy supplies the
+// migration decision and deadline from its WAL-confirmed receipt.
+type JobActivationPlan struct {
+	Gate             Gate
+	Key              Key
+	DefinitionDigest string
+	DecisionID       string
+	ApprovalDigest   string
+	ExpiresAt        time.Time
+}
+
+type AuthorizeJobActivation func(context.Context, kubeobserve.JobAdmissionActivation) (JobActivationPlan, error)
+
+func (p JobActivationPlan) valid(namespace string) bool {
+	gate := p.Gate
+	if !gate.valid() || !gate.Open || gate.Scope.InstallationID != "iori-mvp" || gate.Scope.OwnerID != "native-jobs" ||
+		gate.Scope.TargetID != "native-jobs" || gate.Pair.Generation != 1 || !p.Key.valid() || !p.Key.inside(gate.Scope) ||
+		p.Key.Address.AccountID != namespace || !digestPattern.MatchString(p.DefinitionDigest) {
+		return false
+	}
+	if p.DecisionID == "" && p.ApprovalDigest == "" && p.ExpiresAt.IsZero() {
+		return true
+	}
+	return jwsv1.ValidJTI(p.DecisionID) && digestPattern.MatchString(p.ApprovalDigest) &&
+		p.ExpiresAt.Unix() > 0 && p.ExpiresAt.Nanosecond() == 0
 }
 
 func OpenJobActivationPostgres(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority,
@@ -68,7 +97,7 @@ func (p *JobActivationPostgres) Close() { p.pool.Close() }
 // current authorized placement. The caller provides its independent scope
 // check in-process. No authority comes from the namespace name alone.
 func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, namespaceUID kubeobserve.UID,
-	authorize func(context.Context, kubeobserve.JobAdmissionActivation) error,
+	authorize AuthorizeJobActivation,
 ) (JobActivationReceipt, error) {
 	var empty JobActivationReceipt
 	if p == nil || ctx == nil || ctx.Err() != nil || authorize == nil {
@@ -80,17 +109,22 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 	if err != nil || before.InstallationID != "iori-mvp" || before.ClusterID != "iori-kind" || ctx.Err() != nil {
 		return empty, ErrDenied
 	}
-	if err := authorize(ctx, before); err != nil || ctx.Err() != nil {
+	plan, err := authorize(ctx, before)
+	if err != nil || !plan.valid(namespace) || ctx.Err() != nil {
 		return empty, ErrDenied
+	}
+	if !plan.ExpiresAt.IsZero() {
+		var expire context.CancelFunc
+		ctx, expire = context.WithDeadline(ctx, plan.ExpiresAt)
+		defer expire()
 	}
 	var activation string
 	err = store.WithWAL(ctx, p.pool, p.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		if err := checkJobActivationPostgres(ctx, tx); err != nil {
 			return false, err
 		}
-		const query = `SELECT iori_job_ledger.activate_job_pod_admission($1,$2,$3,$4::text::uuid,$5,$6,$7::text::uuid)::text`
-		err := tx.QueryRow(ctx, query, before.InstallationID, before.ClusterID, before.Namespace,
-			before.NamespaceUID, before.ProfileDigest, before.CreatorName, before.CreatorUID).Scan(&activation)
+		var err error
+		activation, err = writeJobPlanActivation(ctx, tx, before, plan)
 		if err != nil || !jwsv1.ValidJTI(activation) {
 			return false, ErrUnavailable
 		}
@@ -100,7 +134,11 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 		return empty, ErrUnavailable
 	}
 	after, err := p.coverage.Confirm(ctx, namespace, namespaceUID)
-	if err != nil || before != after || ctx.Err() != nil || authorize(ctx, after) != nil || ctx.Err() != nil {
+	if err != nil || before != after || ctx.Err() != nil {
+		return empty, ErrDenied
+	}
+	confirmed, err := authorize(ctx, after)
+	if err != nil || confirmed != plan || ctx.Err() != nil {
 		return empty, ErrDenied
 	}
 	return JobActivationReceipt{ID: activation, Admission: after}, nil
@@ -108,6 +146,24 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 
 type jobActivationQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func writeJobPlanActivation(ctx context.Context, conn jobActivationQueryer, coverage kubeobserve.JobAdmissionActivation,
+	plan JobActivationPlan,
+) (string, error) {
+	const query = `SELECT iori_job_ledger.activate_job_pod_admission_for_plan($1,$2,$3,$4::text::uuid,$5,$6,$7::text::uuid,
+		$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)::text`
+	var decision, digest, expires any
+	if !plan.ExpiresAt.IsZero() {
+		decision, digest, expires = plan.DecisionID, plan.ApprovalDigest, plan.ExpiresAt
+	}
+	address, gate, key := plan.Key.Address, plan.Gate, plan.Key
+	var activation string
+	err := conn.QueryRow(ctx, query, coverage.InstallationID, coverage.ClusterID, coverage.Namespace,
+		coverage.NamespaceUID, coverage.ProfileDigest, coverage.CreatorName, coverage.CreatorUID, address.ProjectID,
+		address.ApplicationID, address.EnvironmentID, gate.ControllerID, gate.Pair.Generation, gate.Pair.Revision,
+		gate.Pair.TargetsDigest, key.ComponentID, key.RunKey, plan.DefinitionDigest, decision, digest, expires).Scan(&activation)
+	return activation, err
 }
 
 func checkJobActivationPostgres(ctx context.Context, conn jobActivationQueryer) error {
@@ -133,11 +189,17 @@ func checkJobActivationPostgres(ctx context.Context, conn jobActivationQueryer) 
 	AND fn.proowner = schema.nspowner AND fn.prokind = 'f' AND fn.prosecdef AND NOT fn.proretset
 	AND fn.prorettype = 'uuid'::regtype AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
 	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(fn.prosrc, 'UTF8')), 'hex') = $2
-	FROM pg_catalog.pg_namespace schema, pg_catalog.pg_proc fn, pg_catalog.pg_roles role
+	AND NOT pg_catalog.has_function_privilege(session_user, base.oid, 'EXECUTE')
+	AND base.proowner = schema.nspowner AND base.prokind = 'f' AND base.prosecdef AND NOT base.proretset
+	AND base.prorettype = 'uuid'::regtype AND base.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(base.prosrc, 'UTF8')), 'hex') = $4
+	FROM pg_catalog.pg_namespace schema, pg_catalog.pg_proc fn, pg_catalog.pg_proc base, pg_catalog.pg_roles role
 	WHERE schema.nspname = 'iori_job_ledger' AND fn.pronamespace = schema.oid AND fn.oid = pg_catalog.to_regprocedure($1)
+	AND base.pronamespace = schema.oid AND base.oid = pg_catalog.to_regprocedure($3)
 	AND role.rolname = 'iori_job_activation_runtime'`
 	var admitted bool
-	if err := conn.QueryRow(ctx, query, activationProcedure, activationRoutineDigest).Scan(&admitted); err != nil || !admitted {
+	if err := conn.QueryRow(ctx, query, activationProcedure, activationRoutineDigest, activationBaseProcedure, activationBaseDigest).
+		Scan(&admitted); err != nil || !admitted {
 		return ErrDenied
 	}
 	return ctx.Err()
