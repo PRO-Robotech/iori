@@ -69,28 +69,71 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
 
 Для PostgreSQL выбран CloudNativePG `v1.31.0`. Он поддерживает декларативные `Cluster`, `Database` и `DatabaseRole`, стабильный endpoint записи, failover, TLS, PgBouncer и восстановление через резервные копии и WAL. Альтернатива Percona также поддерживает failover и PITR с pgBackRest. Для этого сценария решающими стали декларативные роли и БД в CNPG и понятные отдельные профили подключения. [Релиз CNPG](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0) · [Документация CNPG](https://cloudnative-pg.io/docs/1.31/) · [Percona PostgreSQL Operator](https://docs.percona.com/percona-operator-for-postgresql/latest/features.html)
 
-1. Подтвердите Environment в Iori. Площадка предлагает `postgres-small` для точного окружения через `runtime.databaseRequests` с полями `accountId`, `projectId`, `applicationId`, `environmentId` и `class`. Администратор Kaname публикует редакцию 2 каталога Iori и выдаёт `requestdatabase` на этом Environment субъекту с `writespec`. Iori проверяет `v_requestdatabase` при добавлении заявки. Для сохранения ранее принятых заявок достаточно `writespec`. Для новой заявки укажите локальный ID `notes-db`. В первой декларации оставьте образ и параметры приложения. Подключение к БД добавляется после готовности. На существующем Environment сохраните текущие привязки до готовности новой базы. [Публикация каталога и выдачи](../../deploy/kaname/README.md)
-2. Выполните `iori spec validate --env "$ENV_ID" --spec iori.yaml` и затем `iori deploy --env "$ENV_ID" --spec iori.yaml --intent-file "$ORDER_INTENT"`. Сохранённая операция подтверждает запись заявки. На первом заказе пример ожидает привязку к БД и остаётся без `Ready`. Используйте команду без `--wait` и проверяйте готовность заказа у владельца БД. Для отката работающего приложения выбирайте подтверждённую ревизию с подключением к БД.
-3. Провижионер площадки читает действующую декларацию через приватный `GetTarget`. Он сверяет допуск к заказу, окружение, ревизию и поколение в точке применения. Канонический адрес Environment и `notes-db` определяют неизменный заказ. В Kubernetes ему соответствует один ресурс CloudNativePG. Заказ должен переживать повтор и обычный откат приложения. [Демонстрационный chart и издатель привязки](../../deploy/database-example/README.md)
-4. После готовности базы владелец подключения подтверждает рабочий endpoint, точную запись в OpenBao и права использования. Потребитель получает разрешённые `id`, `version` и имена ключей `dsn` и `ca`. Это метаданные ссылки. Для `DATABASE_URL` и `DATABASE_CA` укажите те же `id` и `version` в `iori.yaml`.
+### Порядок действий в консоли admin
 
-Подача заявки и публикация логических ссылок требуют установленного владельца заказов БД с D5/D6 read-back. Для демонстрационного профиля администратор может применить chart напрямую. Chart и Job подтверждают PostgreSQL и физическую KV-версию, после чего владелец площадки регистрирует логическую версию в своём профиле. Пользовательский CLI и сервер Iori работают без учётных данных Kubernetes и PostgreSQL. [Граница D5/D6](../product/production/platform-adapters.md#d5-проверка-версии-маршрута-и-привязки-бд)
+Выполните [вход и регистрацию окружения](cli.md#работа-через-iori-admin-0). Выберите пустое назначенное окружение. Подставьте его ID, ID приложения и полученную через `image import` ссылку `PUBLISHED_IMAGE` с digest. Для первой проверки используется Alpine с `/bin/sleep`. Завершите ввод файла отдельной точкой.
 
-### Серверный TLS в целевой схеме площадки
+```text
+put order.yaml
+schemaVersion: "2"
+databaseRequests:
+  - id: notes-db
+    class: postgres-small
+components:
+  - componentId: app
+    kind: worker
+    replicas: 1
+    image: PUBLISHED_IMAGE
+    command: {values: ["/bin/sleep"]}
+    args: {values: ["3600"]}
+.
+spec validate --env ENV_ID --spec order.yaml
+apply env/ENV_ID -f order.yaml --if-empty --intent-file order.intent.json
+get databases --env env/ENV_ID
+```
 
-У каждого Account свой корневой CA. Его ключ хранится офлайн или в HSM. Серверные сертификаты выпускает промежуточный CA этого Account в OpenBao. Внешний провижионер площадки ведёт жизненный цикл TLS-профилей. Kaname управляет IAM, а Iori хранит декларацию и принимает сведения о готовности от владельца ресурса. [OpenBao PKI](https://openbao.org/docs/secrets/pki/)
+Продолжайте только при `valid: true` и успешной записи. Сохраните номер ревизии как `ORDER_REVISION`. В результате `get` найдите строку с `REQUEST ID` равным `notes-db` и классом `postgres-small`. Скопируйте `SOURCE ID` целиком, включая префикс `db-`. Для добавления заявки Kaname проверяет право `requestdatabase` именно на это окружение. Сохраняйте все принятые заявки при каждой замене декларации.
 
-Провижионер создаёт отдельный профиль для каждого фактического TLS endpoint. В закрытом инфраструктурном namespace ему соответствуют `Certificate`, namespaced `Issuer` cert-manager и выделенный ServiceAccount. В Kubernetes auth mount этого кластера отдельная роль OpenBao проверяет точный namespace, имя ServiceAccount и аудиторию `vault://<namespace>/<issuer-name>`. Политика роли ограничивает подпись до `update` на `pki-<account>/sign/<endpoint-role>`. cert-manager получает право `create` на `serviceaccounts/token` только для выделенного ServiceAccount. Право изменять `Issuer` и заказывать сертификаты в этом namespace получают только провижионер и контроллеры площадки по своим ролям. Приложение использует свой обычный ServiceAccount для чтения разрешённой KV-привязки. [Аутентификация Issuer](https://cert-manager.io/docs/configuration/vault/) · [Kubernetes auth OpenBao](https://openbao.org/docs/api/auth/kubernetes/)
+```text
+describe database/SOURCE_ID --env env/ENV_ID
+wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID --timeout 15m
+workload grant --app APP_ID --env ENV_ID --database notes-db
+workload grant --app APP_ID --env ENV_ID --database notes-db --binding BINDING_ID
+```
 
-В `Certificate.spec.dnsNames` провижионер указывает точное имя утверждённого HTTPS-маршрута для приложения или имя сервиса записи CNPG для PostgreSQL. Имя сервиса записи совпадает с хостом в публикуемом DSN. Роль PKI привязана к промежуточному CA через `issuer_ref` и разрешает серверную выдачу только для указанного DNS-имени. Wildcard, шаблоны, поддомены, `localhost` и IP SAN запрещены. Два кластера CNPG получают два DNS-имени, например `orders-rw.db-acc123.svc` и `billing-rw.db-acc123.svc`, и два независимых права выдачи под одним корнем Account. Две логические БД на одном PostgreSQL endpoint используют общий TLS-профиль и отдельные SQL-роли и KV-привязки приложений. [Роли PKI OpenBao](https://openbao.org/docs/api/secret/pki/#createupdate-role)
+Команды выполняйте по очереди. Дождитесь `Ready` и причины `PostgreSQLReady`. В случае задержки посмотрите `reason` и `nextAction` в `describe database/SOURCE_ID --env env/ENV_ID -o json`. При `Unknown` проверьте состояние назначения и повторите чтение. Не отправляйте новый заказ.
 
-В лабораторной реализации D6 внешний edge-шлюз завершает TLS, проверяет SNI и `Host` и направляет запрос через узловой relay на действующий Pod. Для маршрута, которому должны доверять обычные браузеры, площадка настраивает публично доверенный CA. Приложение подключается к сервису записи PostgreSQL напрямую внутри площадки. Iori обслуживает свой API отдельно от обоих путей трафика. [Транспорт эталонного edge](platform.md#подключение-узлового-relay-маршрута-d6)
+Первая команда `workload grant` регистрирует источник в Kaname и выдаёт право на него федеративной учётной записи приложения. Во второй подставьте полученный `bindingId`. Проверьте `ACTIVE`, тот же `serviceAccountId`, цель `iori.database` с вашим `SOURCE_ID` и ту же `databaseVersion`. Если сеанс прервался, [восстановите привязку](cli.md#доступ-приложения-к-postgresql) по сохранённому ID. При отсутствии версии остановитесь до подтверждения регистрации.
 
-Для целевой конфигурации выбран Envoy Gateway. В YAML шлюза площадка задаёт `backend.mode` отдельно для каждого маршрута. `http` использует обычный Service, `tls` закрепляет CA аккаунта и имя backend, а `mtls` также указывает клиентский сертификат Envoy. Во всех трёх режимах публичный вход завершает HTTPS на Envoy. В `iori.yaml` остаётся ссылка на одобренный маршрут. [Профиль Envoy Gateway и JSON-логи](../../deploy/envoy-gateway/README.md)
+В полном файле приложения `bound.yaml` сохраните `databaseRequests`. В профиле Kind для доступа к БД используется компонент `app`. Добавьте к нему обе ссылки с одной подтверждённой версией.
 
-В CNPG `serverTLSSecret` содержит закрытый ключ, сертификат сервера и промежуточную цепочку. Площадка помещает публичный PEM корня в `serverCASecret` и в `ca` привязки для `DATABASE_CA`. Клиент проверяет имя и цепочку через `sslmode=verify-full`. PKI-роль задаёт короткий `max_ttl` для endpoint. cert-manager обновляет сертификат и ключ до истечения срока с `rotationPolicy` `Always`, а CNPG перечитывает Secret с меткой `cnpg.io/reload`. При смене корня владелец сначала добавляет оба корня в `serverCASecret` и в новую версию привязки, обновляет потребителей, затем переключает выдачу и после перехода убирает старый корень. При удалении endpoint провижионер отключает разрешение подписи и удаляет `Certificate` и `Issuer`, чтобы прекратить обновление. [Сертификаты CNPG](https://cloudnative-pg.io/docs/1.31/certificates/) · [Обновление сертификатов cert-manager](https://cert-manager.io/docs/usage/certificate/)
+```yaml
+bindings:
+  - kind: database
+    ref: {id: SOURCE_ID, version: "DATABASE_VERSION"}
+    key: dsn
+    envName: DATABASE_URL
+  - kind: database
+    ref: {id: SOURCE_ID, version: "DATABASE_VERSION"}
+    key: ca
+    envName: DATABASE_CA
+```
 
-По умолчанию демонстрационный chart использует CA, который генерирует CNPG. Для проверки CA аккаунта укажите оба существующих Secret в `postgres.certificates.serverTLSSecret` и `postgres.certificates.serverCASecret`. Издатель использует `ca.crt` из того же CA Secret в привязке `dsn` и `ca`. Выдача и ротация принадлежат площадке. [Установка с CA аккаунта](../../deploy/database-example/README.md#tls-с-корневым-ca-аккаунта)
+Замените проверочный worker на приложение, умеющее читать эти переменные. Введите весь файл через `put bound.yaml`. Передайте только идентификаторы и версии. Инжектор получает значения из OpenBao после проверки доступа в Kaname.
+
+```text
+spec validate --env ENV_ID --spec bound.yaml
+apply env/ENV_ID -f bound.yaml --if-revision ORDER_REVISION --intent-file bound.intent.json
+describe env/ENV_ID
+get events --for env/ENV_ID -o wide
+top env/ENV_ID --resources
+```
+
+Проверьте новую ревизию и состояние компонента. Самостоятельно проверьте запись и чтение данных через интерфейс своего приложения. Статус заказа подтверждает состояние PostgreSQL, а результат пользовательской операции зависит ещё и от схемы и прав приложения. Техническая роль приложения не получает права администратора базы.
+
+### Серверный TLS в Kind
+
+Для клиентского соединения с PostgreSQL используется общий корень OpenBao. Контроллер заказывает в `prt-cnpg` сертификат через namespaced Issuer `bao-iori-cnpg-tenant-server`. cert-manager выпускает серверный сертификат для одного имени `CLUSTER-rw.prt-cnpg.svc`. CNPG использует публичную цепочку из `iori-cnpg-server-ca` и свой Secret `CLUSTER-server-tls`. Пароль приложения и закрытые ключи отсутствуют в декларации. Клиент проверяет цепочку и имя сервиса с `sslmode=verify-full`.
 
 ## Подать значения и выполнить деплой
 

@@ -896,7 +896,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                                            for key, name in (("dsn", "DATABASE_URL"), ("ca", "DATABASE_CA"))])
         self.assertIn("unset DATABASE_URL DATABASE_CA", app["args"]["values"][1])
         self.assertNotIn("password", json.dumps(spec).lower())
-        self.assertEqual(self.runner.write_revision.call_args.args[-2:], ("--if-revision", "1"))
+        self.assertEqual(self.runner.write_revision.call_args.args[2:],
+                         ("apply", "env/" + env, "-f", "bound.yaml", "--if-revision", "1"))
         self.runner.observe.assert_called_once_with(self.console, env, "2")
         self.runner.verify_database_delivery.assert_called_once_with(self.address, "2", "image",
                                                                       dict(self.grant, operationId="iop" + "7" * 17), "expected-uid")

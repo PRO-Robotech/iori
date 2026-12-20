@@ -4720,8 +4720,9 @@ class Acceptance:
         args = ("--env", env, "--spec", "bound.yaml")
         valid = self.validate_spec(console, "validate both connection references", *args)
         require(valid.get("valid") is True, "the registered database references were not accepted")
-        revision = self.write_revision(console, "deploy the database references", "deploy", *args,
-                                       "--if-revision", str(first), intent="bound.intent.json", timeout=110)["revision"]
+        revision = self.write_revision(console, "apply the database references", "apply", "env/" + env,
+                                       "-f", "bound.yaml", "--if-revision", str(first),
+                                       intent="bound.intent.json", timeout=110)["revision"]
         require(int(revision) == int(first) + 1, "unexpected database revision")
         self.observe(console, env, revision)
         require(self.service_account_uid(address["accountId"], app) == uid,

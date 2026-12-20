@@ -300,7 +300,7 @@ def checked_inputs(previous, expected):
 def v76_inputs():
     # Recover the installed v76 sources at 03eaead72f035f1133f982fd45a5a8fb89554987.
     previous = archived_inputs(76, {})
-    return checked_inputs(previous, "51007e73536bbefa40b2fbcf5189b2166149a3fdcc4ce4f00bc15db9705a1f7b")
+    return checked_inputs(previous, "ee81008296b5fbea2a085ec955e94574f19668aee724ba6d4c5cc8da20bf79ff")
 
 
 @cache
