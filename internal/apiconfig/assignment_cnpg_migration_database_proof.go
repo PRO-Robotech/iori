@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,6 +141,7 @@ func cnpgMigrationDatabaseProofHandler(installation string, caller AssignmentDat
 }
 
 func attachCNPGMigrationDatabaseProof(server *http.Server, installation string, callers []AssignmentDatabaseQualificationPeer,
+	existing []AssignmentDatabaseQualificationPeer,
 	read dborderbridge.ReadNativeMigrationDatabaseOrder,
 ) error {
 	if !jwsv1.ValidID(installation) || read == nil || len(callers) == 0 || len(callers) > 2 ||
@@ -176,13 +178,15 @@ func attachCNPGMigrationDatabaseProof(server *http.Server, installation string, 
 	}
 	server.TLSConfig = cfg
 	routes := server.Handler
+	existing = slices.Clone(existing)
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		index := migrationPeer(r.TLS)
 		if index >= 0 && r.URL.Path == AssignmentCNPGMigrationDatabaseProofPath {
 			handlers[index].ServeHTTP(w, r)
 			return
 		}
-		if index >= 0 || r.URL.Path == AssignmentCNPGMigrationDatabaseProofPath {
+		if r.URL.Path == AssignmentCNPGMigrationDatabaseProofPath ||
+			(index >= 0 && !slices.Contains(existing, callers[index])) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

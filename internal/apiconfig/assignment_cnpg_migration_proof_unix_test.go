@@ -60,10 +60,12 @@ func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.
 			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, VerifyConnection: func(tls.ConnectionState) error { return nil }},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			otherCalls.Add(1)
-			w.WriteHeader(http.StatusNoContent)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{}"))
 		}),
 	}
 	err = attachCNPGMigrationDatabaseProof(listener, order.Key.Scope.InstallationID, []AssignmentDatabaseQualificationPeer{asPeer(proxy), asPeer(api)},
+		[]AssignmentDatabaseQualificationPeer{asPeer(api)},
 		func(_ context.Context, subject string, got dborderowner.EffectOrder, wantVersion string) (dborderbridge.NativeMigrationDatabaseObservation, error) {
 			readCalls.Add(1)
 			if got != order || wantVersion != version || subject != approval.SubjectID || revoked.Load() {
@@ -104,12 +106,16 @@ func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, status, err := owner.PostStatus(t.Context(), []byte("{}")); err != nil || status != http.StatusForbidden || otherCalls.Load() != 0 {
-			t.Fatal("migration client crossed into another directory route")
+		want := http.StatusForbidden
+		if client.Leaf.Equal(api.Leaf) {
+			want = http.StatusOK
+		}
+		if _, status, err := owner.PostStatus(t.Context(), []byte("{}")); err != nil || status != want {
+			t.Fatal("migration proof changed the separate existing directory lane")
 		}
 	}
-	if readCalls.Load() != 2 {
-		t.Fatalf("unexpected proof calls: %d", readCalls.Load())
+	if readCalls.Load() != 2 || otherCalls.Load() != 1 {
+		t.Fatalf("unexpected proof calls: proof %d, previous lane %d", readCalls.Load(), otherCalls.Load())
 	}
 	cfg.ClientCertificate = proxy
 	read, err := NewAssignmentCNPGMigrationDatabaseProofClient(order.Key.Scope.InstallationID, cfg)

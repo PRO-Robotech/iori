@@ -169,15 +169,25 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 				return nil, err
 			}
 		}
-		for _, peer := range peers {
+		previous := []AssignmentDatabaseQualificationPeer{{URI: profile.PeerURI, SPKISHA256: peerPin},
+			{URI: statusURI, SPKISHA256: statusPin}}
+		for index, peer := range peers {
 			pin := peer.SPKISHA256
-			if pin == admissionPin || pin == kubePin || pin == peerPin || pin == admissionClientPin || pin == pubPin || pin == statusPin ||
-				peer.URI == profile.PeerURI || peer.URI == admissionURI || peer.URI == publication.PeerURI || peer.URI == statusURI ||
+			if pin == admissionPin || pin == kubePin || pin == admissionClientPin || pin == pubPin ||
+				peer.URI == admissionURI || peer.URI == publication.PeerURI ||
 				ownerhttp.MatchesPeerURI(admissionCertificate.Leaf, peer.URI) {
 				return nil, dborderowner.ErrDenied
 			}
+			for role, enrolled := range previous {
+				if peer.URI != enrolled.URI && pin != enrolled.SPKISHA256 {
+					continue
+				}
+				if role != index || peer != enrolled {
+					return nil, dborderowner.ErrDenied
+				}
+			}
 		}
-		if err := attachCNPGMigrationDatabaseProof(server, cfg.InstallationID, peers, sessions.migrationDatabase); err != nil {
+		if err := attachCNPGMigrationDatabaseProof(server, cfg.InstallationID, peers, previous, sessions.migrationDatabase); err != nil {
 			return nil, err
 		}
 	}
