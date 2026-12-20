@@ -24,7 +24,7 @@ import (
 )
 
 func TestNativeJobIssuancePostgresRequiresCurrentRegisteredPodAndPlan(t *testing.T) {
-	admin, ledger, writer, wal := nativeIssuanceFixture(t)
+	admin, ledger, writer, wal, _ := nativeIssuanceFixture(t)
 	ctx := t.Context()
 	const account = "acc0123456789abcdefg"
 	first := nativeReceiptApproval(account, "ien-0123456789abcdefg")
@@ -120,6 +120,66 @@ func TestNativeJobIssuancePostgresRequiresCurrentRegisteredPodAndPlan(t *testing
 	}
 }
 
+func TestNativeJobIssuancePostgresConfirmsHistoricalMarker(t *testing.T) {
+	admin, ledger, writer, wal, reader := nativeIssuanceFixture(t)
+	ctx := t.Context()
+	approval := nativeReceiptApproval("acc0123456789abcdefg", "ien-0123456789abcdefg")
+	binding, gate := reserveNativeReceiptFixture(t, admin, ledger, approval)
+	attempt, lookup := issuanceLookup(t, approval, []workloaddelivery.Binding{binding})
+	if got, err := reader.ConfirmReceipt(ctx, lookup); err != ErrUnavailable || got != (Receipt{}) {
+		t.Fatalf("unissued native marker was confirmed: %v", err)
+	}
+	written, err := writer.Record(ctx, attempt)
+	if err != nil || wal.confirms.Load() != 1 {
+		t.Fatalf("native issuance fixture was not WAL confirmed: %v", err)
+	}
+	gate.Open = false
+	gate.Pair.Revision++
+	if _, err := ledger.Close(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.ConfirmReceipt(ctx, lookup); err != nil || got != written || wal.confirms.Load() != 2 {
+		t.Fatalf("closed run did not retain its exact Prepare receipt: %v", err)
+	}
+	for name, alter := range map[string]func(*ReceiptLookup){
+		"different audit ID": func(q *ReceiptLookup) { q.AuditID = issuanceUUID("d") },
+		"different revision": func(q *ReceiptLookup) { q.Scope.Revision = "13" },
+		"different Pod": func(q *ReceiptLookup) {
+			q.Pod.PodUID = issuanceUUID("d")
+			q.Marker.Pod = q.Pod
+		},
+		"different receipt digest": func(q *ReceiptLookup) { q.Marker.ReceiptDigest = "sha256:" + strings.Repeat("a", 64) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := lookup
+			alter(&changed)
+			if got, err := reader.ConfirmReceipt(ctx, changed); err != ErrUnavailable || got != (Receipt{}) {
+				t.Fatalf("unrecognized marker exposed a receipt: %v", err)
+			}
+		})
+	}
+	if _, err := reader.pool.Exec(ctx, `SELECT metadata FROM iori_job_issuance_native.receipts`); issuanceSQLState(err) != "42501" {
+		t.Fatalf("terminal reader gained direct table readback: %v", err)
+	}
+	if _, err := reader.pool.Exec(ctx, `SELECT iori_job_issuance_native.record_native_receipt($1::bytea)`, []byte(attempt.canonical)); issuanceSQLState(err) != "42501" {
+		t.Fatalf("terminal reader reached the writer: %v", err)
+	}
+	if _, err := writer.pool.Exec(ctx, `SELECT iori_job_issuance_native.confirm_native_receipt('', '', '', '', '', NULL, '', NULL, NULL, '')`); issuanceSQLState(err) != "42501" {
+		t.Fatalf("issuance writer could read historical receipts: %v", err)
+	}
+	wal.reject.Store(true)
+	if got, err := reader.ConfirmReceipt(ctx, lookup); err != ErrUnavailable || got != (Receipt{}) || wal.confirms.Load() != 3 {
+		t.Fatalf("unconfirmed WAL exposed a historical receipt: %v", err)
+	}
+	wal.reject.Store(false)
+	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_issuance_native.receipts TO iori_job_issuance_native_reader`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.ConfirmReceipt(ctx, lookup); err != ErrUnavailable || got != (Receipt{}) {
+		t.Fatalf("reader accepted direct SQL privilege drift: %v", err)
+	}
+}
+
 func nativeReceiptApproval(account, environment string) workloadgrant.Approval {
 	approval := receiptApprovalInEnvironment(account, environment)
 	approval.Scope.InstallationID, approval.Scope.ClusterID, approval.Scope.ProjectID = "iori-mvp", "iori-kind", "prj0123456789abcdefg"
@@ -203,7 +263,7 @@ func reserveNativeReceiptFixture(t *testing.T, admin *pgxpool.Pool, ledger *jobl
 	return binding, opened
 }
 
-func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *NativePostgres, *issuanceFixtureWAL) {
+func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *NativePostgres, *issuanceFixtureWAL, *NativeReceiptReader) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -233,13 +293,15 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 	for _, query := range []string{`CREATE DATABASE iori`, `CREATE ROLE iori_job_ledger_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_native_ledger_fixture LOGIN IN ROLE iori_job_ledger_runtime`, `CREATE ROLE iori_job_plan_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_issuance_runtime NOLOGIN`, `CREATE ROLE iori_job_issuance_native_runtime NOLOGIN`,
-		`CREATE ROLE iori_job_issuance LOGIN IN ROLE iori_job_issuance_native_runtime`} {
+		`CREATE ROLE iori_job_issuance LOGIN IN ROLE iori_job_issuance_native_runtime`, `CREATE ROLE iori_job_issuance_native_reader NOLOGIN`,
+		`CREATE ROLE iori_job_issuance_reader LOGIN IN ROLE iori_job_issuance_native_reader`} {
 		if _, err := cluster.Exec(ctx, query); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
 		for _, query := range []string{`DROP DATABASE iori`, `DROP ROLE iori_job_issuance`, `DROP ROLE iori_job_issuance_native_runtime`,
+			`DROP ROLE iori_job_issuance_reader`, `DROP ROLE iori_job_issuance_native_reader`,
 			`DROP ROLE iori_job_issuance_runtime`, `DROP ROLE iori_job_plan_runtime`, `DROP ROLE iori_job_native_ledger_fixture`, `DROP ROLE iori_job_ledger_runtime`} {
 			if _, err := cluster.Exec(context.Background(), query); err != nil {
 				t.Error(err)
@@ -252,7 +314,8 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 	}
 	t.Cleanup(owner.Close)
 	for _, name := range []string{"20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql", "20261213020000_job_fence_dispatch.sql",
-		"20261213030000_job_pod_attempts.sql", "20261207020000_job_plans.sql", "20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql"} {
+		"20261213030000_job_pod_attempts.sql", "20261207020000_job_plans.sql", "20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
+		"20261220090000_kind_job_native_issuance_readback.sql"} {
 		raw, err := os.ReadFile("../../deploy/postgresql/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -263,7 +326,8 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 			}
 		}
 	}
-	if _, err := owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_ledger_runtime, iori_job_issuance_native_runtime`); err != nil {
+	if _, err := owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
+		TO iori_job_ledger_runtime, iori_job_issuance_native_runtime, iori_job_issuance_native_reader`); err != nil {
 		t.Fatal(err)
 	}
 	ledger, err := jobledger.OpenPodAdmissionPostgres(ctx, parse(ledgerLogin, "iori"), &issuanceFixtureWAL{})
@@ -277,5 +341,10 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 		t.Fatal(err)
 	}
 	t.Cleanup(writer.Close)
-	return owner, ledger, writer, wal
+	reader, err := OpenNativeReceiptReader(ctx, parse(nativeReceiptReadLogin, "iori"), wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reader.Close)
+	return owner, ledger, writer, wal, reader
 }

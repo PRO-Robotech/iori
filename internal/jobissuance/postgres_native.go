@@ -22,6 +22,14 @@ const (
 	nativeIssuanceBody     = "a6ab727f02eabc742ceaaab979aaff9fd97e9b314c65a7cef6fb3249194314a0"
 )
 
+type nativeReceiptAccess struct {
+	login, role, function, bodyDigest, volatility string
+}
+
+var nativeReceiptWriteAccess = nativeReceiptAccess{
+	login: nativeIssuanceLogin, role: nativeIssuanceRole, function: nativeIssuanceFunction, bodyDigest: nativeIssuanceBody, volatility: "v",
+}
+
 // NativePostgres records Job Prepare receipts after the installed SQL
 // authority joins the exact currently open run, sealed plan, and admitted Pod.
 // Its database login has no direct receipt, plan or Job ledger data privileges.
@@ -33,18 +41,35 @@ type NativePostgres struct {
 var _ Recorder = (*NativePostgres)(nil)
 
 func OpenNativePostgres(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority) (*NativePostgres, error) {
-	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User != nativeIssuanceLogin ||
+	pool, err := openNativeReceiptPool(ctx, config, wal, nativeReceiptWriteAccess)
+	if err != nil {
+		return nil, err
+	}
+	return &NativePostgres{pool: pool, wal: wal}, nil
+}
+
+func openNativeReceiptPool(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority, access nativeReceiptAccess) (*pgxpool.Pool, error) {
+	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User != access.login ||
 		config.ConnConfig.Database != "iori" || wal == nil || !allowedNativeStartup(config) {
 		return nil, ErrUnavailable
 	}
 	config = config.Copy()
+	validate := config.ConnConfig.ValidateConnect
 	config.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
-		if err := confirmPrimaryLogin(ctx, conn, nativeIssuanceLogin); err != nil {
+		if err := confirmPrimaryLogin(ctx, conn, access.login); err != nil {
 			return err
 		}
-		return conn.Exec(ctx, "SET search_path TO "+receiptSearchPath).Close()
+		if err := conn.Exec(ctx, "SET search_path TO "+receiptSearchPath).Close(); err != nil {
+			return ErrUnavailable
+		}
+		if validate != nil {
+			return validate(ctx, conn)
+		}
+		return nil
 	}
-	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error { return admitNativePostgres(ctx, conn) }
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return admitNativeReceiptAccess(ctx, conn, access)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, ErrUnavailable
@@ -53,7 +78,7 @@ func OpenNativePostgres(ctx context.Context, config *pgxpool.Config, wal store.W
 		pool.Close()
 		return nil, ErrUnavailable
 	}
-	return &NativePostgres{pool: pool, wal: wal}, nil
+	return pool, nil
 }
 
 func allowedNativeStartup(config *pgxpool.Config) bool {
@@ -71,7 +96,7 @@ func (s *NativePostgres) Record(ctx context.Context, attempt Attempt) (Receipt, 
 	}
 	var receipt Receipt
 	err := store.WithWALLocalFlush(ctx, s.pool, s.wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
-		if err := admitNativePostgres(ctx, tx); err != nil {
+		if err := admitNativeReceiptAccess(ctx, tx, nativeReceiptWriteAccess); err != nil {
 			return false, err
 		}
 		const write = `SELECT receipt_digest, recorded_at FROM iori_job_issuance_native.record_native_receipt($1::bytea)`
@@ -81,7 +106,7 @@ func (s *NativePostgres) Record(ctx context.Context, attempt Attempt) (Receipt, 
 		if !receipt.Matches(attempt) {
 			return false, ErrUnavailable
 		}
-		return true, admitNativePostgres(ctx, tx)
+		return true, admitNativeReceiptAccess(ctx, tx, nativeReceiptWriteAccess)
 	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -98,7 +123,7 @@ type nativePostgresQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func admitNativePostgres(ctx context.Context, conn nativePostgresQueryer) error {
+func admitNativeReceiptAccess(ctx context.Context, conn nativePostgresQueryer, access nativeReceiptAccess) error {
 	const query = `WITH members AS (
 		SELECT oid, rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
 		FROM pg_catalog.pg_roles WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
@@ -114,12 +139,13 @@ func admitNativePostgres(ctx context.Context, conn nativePostgresQueryer) error 
 	AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
 	AND NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'CREATE')
 	AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-	AND pg_catalog.has_function_privilege(session_user, writer.oid, 'EXECUTE')
-	AND writer.proowner = schema.nspowner AND writer.prosecdef AND writer.prokind = 'f' AND writer.proretset
-	AND writer.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
-	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(writer.prosrc, 'UTF8')), 'hex') = $4
-	AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS other WHERE other.pronamespace = schema.oid AND other.oid <> writer.oid
-		AND pg_catalog.has_function_privilege(session_user, other.oid, 'EXECUTE'))
+	AND pg_catalog.has_function_privilege(session_user, authority.oid, 'EXECUTE')
+	AND authority.proowner = schema.nspowner AND authority.prosecdef AND authority.prokind = 'f' AND authority.proretset
+	AND authority.provolatile::text = $6 AND authority.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(authority.prosrc, 'UTF8')), 'hex') = $4
+	AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS other JOIN pg_catalog.pg_namespace AS ns ON ns.oid = other.pronamespace
+		WHERE ns.nspname IN ('iori_job_ledger', 'iori_job_plan', 'iori_job_issuance', 'iori_job_issuance_native')
+		AND other.oid <> authority.oid AND pg_catalog.has_function_privilege(session_user, other.oid, 'EXECUTE'))
 	AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 		WHERE ns.nspname IN ('iori_job_ledger', 'iori_job_plan', 'iori_job_issuance', 'iori_job_issuance_native')
 		AND rel.relkind IN ('r','p','v','m','f') AND (pg_catalog.has_table_privilege(session_user, rel.oid,
@@ -137,13 +163,13 @@ func admitNativePostgres(ctx context.Context, conn nativePostgresQueryer) error 
 		AND guard.prorettype = 'trigger'::regtype AND NOT guard.prosecdef
 		AND guard.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
 		AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(guard.prosrc, 'UTF8')), 'hex') = $5)
-	FROM pg_catalog.pg_namespace AS schema, pg_catalog.pg_proc AS writer, pg_catalog.pg_class AS receipts,
+	FROM pg_catalog.pg_namespace AS schema, pg_catalog.pg_proc AS authority, pg_catalog.pg_class AS receipts,
 		pg_catalog.pg_roles AS login, pg_catalog.pg_roles AS role
 	WHERE schema.nspname = 'iori_job_issuance_native' AND receipts.relnamespace = schema.oid AND receipts.relname = 'receipts'
-	AND writer.pronamespace = schema.oid AND writer.oid = pg_catalog.to_regprocedure($3)
+	AND authority.pronamespace = schema.oid AND authority.oid = pg_catalog.to_regprocedure($3)
 	AND login.rolname = session_user AND role.rolname = $2::name`
 	var admitted bool
-	if err := conn.QueryRow(ctx, query, nativeIssuanceLogin, nativeIssuanceRole, nativeIssuanceFunction, nativeIssuanceBody, receiptGuardSHA256).Scan(&admitted); err != nil || !admitted {
+	if err := conn.QueryRow(ctx, query, access.login, access.role, access.function, access.bodyDigest, receiptGuardSHA256, access.volatility).Scan(&admitted); err != nil || !admitted {
 		return ErrUnavailable
 	}
 	return ctx.Err()
