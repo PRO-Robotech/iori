@@ -21,8 +21,14 @@ func TestRegistrationRecoveryOpenAPIContract(t *testing.T) {
 		Properties map[string]struct {
 			Type string
 			Ref  string `yaml:"$ref"`
+			Enum []string
 		}
-		If struct {
+		DependentSchemas map[string]struct {
+			Required   []string
+			Properties map[string]struct{ Const string }
+		} `yaml:"dependentSchemas"`
+		DependentRequired map[string][]string `yaml:"dependentRequired"`
+		If                struct {
 			Required   []string
 			Properties map[string]struct{ Const bool }
 		}
@@ -71,16 +77,33 @@ func TestRegistrationRecoveryOpenAPIContract(t *testing.T) {
 	}
 	var readForbidden []string
 	for _, forbidden := range input.Else.Not.AnyOf {
-		readForbidden = append(readForbidden, forbidden.Required...)
+		if len(forbidden.Required) != 1 {
+			t.Fatal("each claim field must independently invalidate a read")
+		}
+		readForbidden = append(readForbidden, forbidden.Required[0])
 	}
-	if !slices.Equal(readForbidden, claimFields) {
-		t.Fatal("OpenAPI allows claim fields on a read")
+	if !slices.Equal(readForbidden, append(slices.Clone(claimFields), "workloadStep")) {
+		t.Fatalf("unexpected fields excluded from a read: %v", readForbidden)
+	}
+	account := input.DependentSchemas["serviceAccountId"]
+	if !slices.Equal(input.Properties["workloadStep"].Enum, []string{"federation", "issuance"}) ||
+		!slices.Equal(account.Required, []string{"serviceAccountOperationId", "workloadStep"}) ||
+		account.Properties["workloadStep"].Const != "federation" ||
+		!slices.Equal(input.DependentSchemas["serviceAccountOperationId"].Required, []string{"serviceAccountId"}) {
+		t.Fatal("OpenAPI must bind the service account and its operation exclusively to federation")
+	}
+	observation := doc.Components.Schemas["RegistrationWorkloadObservation"]
+	if !slices.Equal(observation.Required, []string{"serviceAccountId", "serviceAccountOperationId"}) ||
+		!slices.Equal(observation.DependentRequired["clientId"], []string{"kanameOperationId"}) ||
+		!slices.Equal(observation.DependentRequired["kanameOperationId"], []string{"clientId"}) {
+		t.Fatal("OpenAPI permits an incomplete workload observation")
 	}
 	if input.Properties["claimProfile"].Ref != "#/components/schemas/RegistrationRecoveryClaimProfile" {
 		t.Fatal("OpenAPI claim uses a different profile schema")
 	}
 
 	for name, descriptor := range map[string]protoreflect.MessageDescriptor{
+		"RegistrationWorkloadObservation":  (&ioriv1.RegistrationWorkloadObservation{}).ProtoReflect().Descriptor(),
 		"RecoverRegistrationInput":         (&ioriv1.RecoverRegistrationInput{}).ProtoReflect().Descriptor(),
 		"RegistrationRecoveryClaimProfile": (&ioriv1.RegistrationRecoveryClaimProfile{}).ProtoReflect().Descriptor(),
 		"RegistrationRecovery":             (&ioriv1.RegistrationRecovery{}).ProtoReflect().Descriptor(),
