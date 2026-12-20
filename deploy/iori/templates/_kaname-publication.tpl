@@ -61,6 +61,14 @@
 {{- end -}}
 
 {{- define "iori.kanamePublicationPins" -}}
+{{- if eq (dig "metadata" "annotations" "kaname.cloud/publication-profile" "" (.deployment | default dict)) "kaname-model-installation/v1" -}}
+  {{- include "iori.kanameNativePublicationPins" . -}}
+{{- else -}}
+  {{- include "iori.kanameLegacyPublicationPins" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.kanameLegacyPublicationPins" -}}
 {{- $receipt := .receipt | default dict -}}
 {{- $deployment := .deployment | default dict -}}
 {{- $receiptMeta := dig "metadata" (dict) $receipt -}}
@@ -180,4 +188,167 @@
   {{- fail "Kaname Deployment must be ready on the same pinned image as the publication" -}}
 {{- end -}}
 {{- dict "modelRevision" $data.revision "modelDigest" $data.digest "catalogRevision" $data.catalogId | toJson -}}
+{{- end -}}
+
+{{- define "iori.kanameNativePublicationPins" -}}
+{{- $profile := "kaname-model-installation/v1" -}}
+{{- $sha := "^[a-f0-9]{64}$" -}}
+{{- $digest := "^sha256:[a-f0-9]{64}$" -}}
+{{- $digestImage := "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" -}}
+{{- $pub := .receipt | default dict -}}
+{{- $deployment := .deployment | default dict -}}
+{{- $data := $pub.data | default dict -}}
+{{- if not (and (eq $pub.apiVersion "v1") (eq $pub.kind "ConfigMap") $pub.immutable
+                (eq $deployment.apiVersion "apps/v1") (eq $deployment.kind "Deployment")
+                (empty $pub.binaryData) (eq (len $data) 2) (get $data "state.json") (get $data "receipt.json")
+                (regexMatch $digestImage .image)) -}}
+  {{- fail "Kaname requires its sealed native model receipt and digest-pinned Deployment" -}}
+{{- end -}}
+{{- $owner := include "iori.kanamePublicationPublicInput" "kaname-publication-owner" | mustFromJson -}}
+{{- $descriptorRaw := get $owner "delivery.json" -}}
+{{- $descriptor := $descriptorRaw | mustFromJson -}}
+{{- $hash := get $descriptor "manifestSha256" -}}
+{{- $head := int64 (get $descriptor "migrationHead") -}}
+{{- $manifests := include "iori.kanamePublicationPublicInput" "kaname-authority-delivery" | mustFromJson -}}
+{{- if not (and (eq (len $owner) 2) (eq (len $descriptor) 5)
+                (eq (get $descriptor "profile") $profile) (eq (get $descriptor "kanameImage") .image)
+                (regexMatch $digestImage (get $descriptor "databaseImage")) (regexMatch $sha $hash)
+                (eq $head (int64 (trim (get $owner "migration-version")))) (gt $head (int64 0))
+                (deepEqual (keys $manifests | sortAlpha) (list "iori-controller.iam.yaml" "iori-installation.iam.yaml" "iori.iam.yaml" | sortAlpha))
+                (eq (sha256sum ($manifests | mustToJson)) $hash)) -}}
+  {{- fail "Kaname model delivery differs from its immutable owner descriptor" -}}
+{{- end -}}
+{{- $fingerprint := printf "sha256:%s" ($descriptorRaw | sha256sum) -}}
+{{- $dbRecord := lookup "v1" "ConfigMap" "prt-kaname" "kaname-model-database" | default dict -}}
+{{- $ownerRecord := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-owner" | default dict -}}
+{{- $bindings := dict "kaname-publication-receipt" $pub "kaname" $deployment "kaname-model-database" $dbRecord "kaname-publication-owner" $ownerRecord -}}
+{{- range $name, $object := $bindings -}}
+  {{- $meta := $object.metadata | default dict -}}
+  {{- if not (and (eq $meta.name $name) (eq $meta.namespace "prt-kaname") $meta.uid $meta.resourceVersion
+                   (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+                   (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+                   (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "kaname")
+                   (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) "prt-kaname")
+                   (eq (dig "annotations" "kaname.cloud/publication-profile" "" $meta) $profile)
+                   (eq (dig "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $meta) $fingerprint)) -}}
+    {{- fail (printf "Kaname model object %s does not bind to the current Helm delivery" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- $pinData := include "iori.kanamePublicationPublicInput" "kaname-model-database" | mustFromJson -}}
+{{- $pin := get $pinData "database.json" | mustFromJson -}}
+{{- $state := get $data "state.json" | mustFromJson -}}
+{{- $receipt := get $data "receipt.json" | mustFromJson -}}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" "prt-kaname" "kaname-postgres" | default dict -}}
+{{- if not (and (eq (len $pinData) 1) (eq (len $pin) 3)
+                 (regexMatch "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" (get $pin "clusterUID"))
+                 (regexMatch "^-?[1-9][0-9]{0,18}$" (get $pin "systemIdentifier"))
+                 (regexMatch "^[1-9][0-9]{0,9}$" (get $pin "databaseOID"))
+                 (eq $cluster.apiVersion "postgresql.cnpg.io/v1") (eq $cluster.kind "Cluster")
+                 (eq (dig "metadata" "name" "" $cluster) "kaname-postgres")
+                 (eq (dig "metadata" "namespace" "" $cluster) "prt-kaname") (dig "metadata" "resourceVersion" "" $cluster)
+                 (eq (dig "metadata" "uid" "" $cluster) (get $pin "clusterUID"))
+                 (not (dig "metadata" "deletionTimestamp" "" $cluster))
+                 (eq (dig "metadata" "labels" "app.kubernetes.io/managed-by" "" $cluster) "Helm")
+                 (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $cluster) "kaname")
+                 (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $cluster) "prt-kaname")
+                 (eq (dig "spec" "imageName" "" $cluster) (get $descriptor "databaseImage"))
+                 (eq (len $state) 2) (eq (get $state "phase") "sealed") (deepEqual $state.database $pin)
+                 (eq (len $receipt) 7) (eq $receipt.profile $profile) (deepEqual $receipt.database $pin)
+                 (eq (int64 $receipt.migrationHead) $head)) -}}
+  {{- fail "Kaname sealed model receipt differs from its independent primary database pin" -}}
+{{- end -}}
+{{- $bootstrap := include "iori.kanamePublicationPublicInput" "bao-certificates-public" | mustFromJson -}}
+{{- $identity := include "iori.kanamePublicationPublicInput" "iori-kind-identity" | mustFromJson -}}
+{{- $boot := get $bootstrap "bootstrap-public.sha256" -}}
+{{- $federation := get $identity "initial-federation.sha256" -}}
+{{- $rawFederation := get $identity "initial-federation.json" -}}
+{{- $expectedDelivery := dict "profile" $profile "manifestSha256" $hash "bootstrapPemSha256" $boot "initialFederationSha256" $federation -}}
+{{- $fingerprintWire := printf "{\"profile\":%s,\"manifestSha256\":%s,\"bootstrapPemSha256\":%s,\"initialFederationSha256\":%s}"
+                            ($profile | mustToJson) ($hash | mustToJson) ($boot | mustToJson) ($federation | mustToJson) -}}
+{{- if not (and (eq (len $bootstrap) 1) (eq (len $identity) 3) (regexMatch $sha $boot) (regexMatch $sha $federation)
+                (regexMatch "^[A-Za-z0-9_-]{43}$" (get $identity "signer.kid")) $rawFederation
+                (le (len $rawFederation) 16384) (eq (sha256sum $rawFederation) $federation)
+                (deepEqual $receipt.delivery $expectedDelivery)
+                (eq $receipt.deliveryDigest (printf "sha256:%s" (sha256sum $fingerprintWire)))) -}}
+  {{- fail "Kaname sealed native delivery does not bind the exact bootstrap and federation inputs" -}}
+{{- end -}}
+{{- $origin := $receipt.origin | default dict -}}
+{{- $active := $receipt.active | default dict -}}
+{{- if not (and (eq (len $origin) 3) (eq (int64 $origin.revision) (int64 1))
+                (regexMatch $digest (get $origin "digest")) (regexMatch $sha (get $origin "catalogId"))
+                (eq (len $active) 4) (ge (int64 $active.revision) (int64 1))
+                (regexMatch $digest (get $active "digest")) (regexMatch $sha (get $active "catalogId"))
+                (eq (get $active "projectorVersion") "granteffect/v2")
+                (or (gt (int64 $active.revision) (int64 1))
+                    (and (eq $active.digest $origin.digest) (eq $active.catalogId $origin.catalogId)))) -}}
+  {{- fail "Kaname sealed native publication requires an exact revision 1 origin and a compatible active model" -}}
+{{- end -}}
+{{- include "iori.kanameNativePublicationPod" (dict "deployment" $deployment "image" .image "profile" $profile
+              "fingerprint" $fingerprint "manifestSHA256" $hash "values" .Values) -}}
+{{- dict "modelRevision" "1" "modelDigest" $origin.digest "catalogRevision" $origin.catalogId | toJson -}}
+{{- end -}}
+
+{{- define "iori.kanameNativePublicationPod" -}}
+{{- $deployment := .deployment -}}
+{{- $annotations := dig "spec" "template" "metadata" "annotations" (dict) $deployment -}}
+{{- $spec := dig "spec" "template" "spec" (dict) $deployment -}}
+{{- $init := get $spec "initContainers" | default list -}}
+{{- $containers := get $spec "containers" | default list -}}
+{{- if not (and (eq (get $annotations "kaname.cloud/publication-profile") .profile)
+                (eq (get $annotations "kaname.cloud/publication-delivery-fingerprint") .fingerprint)
+                (eq (len $init) 3) (eq (len $containers) 1)
+                (eq (get $spec "serviceAccountName") "kaname") (eq (toString (get $spec "automountServiceAccountToken")) "false")) -}}
+  {{- fail "Kaname must run the pinned native publication Pod layout" -}}
+{{- end -}}
+{{- $agent := index $init 0 -}}
+{{- $goose := index $init 1 -}}
+{{- $model := index $init 2 -}}
+{{- $serve := index $containers 0 -}}
+{{- $command := "/usr/local/bin/kaname-migrator" -}}
+{{- $publishArgs := list "model" "startup" "--installation-state-file" "/etc/kaname/publication/state.json"
+                     "--database-pin-file" "/etc/kaname/database/database.json" "--manifest-dir" "/etc/kaname/manifests"
+                     "--manifest-sha256" .manifestSHA256 "--bootstrap-pem-sha256" "$(BOOTSTRAP_PUBLIC_KEY_SHA256)"
+                     "--initial-federation-file" "/etc/kaname/publication-input/initial-federation.json"
+                     "--initial-federation-sha256" "$(INITIAL_FEDERATION_SHA256)" -}}
+{{- if not (and (eq $agent.name "openbao-private-agent") (eq $agent.image (include "iori.kindOpenBaoImage" .))
+                (deepEqual $agent.command (list "/usr/bin/bao")) (deepEqual $agent.args (list "agent" "-config=/etc/iori/bao-private-agent/agent.hcl"))
+                (eq $agent.restartPolicy "Always") (not (empty $agent.startupProbe))
+                (eq $goose.name "migrate") (eq $goose.image .image)
+                (deepEqual $goose.command (list $command "up")) (empty $goose.args) (empty $goose.restartPolicy)
+                (eq $model.name "publish-model") (eq $model.image .image)
+                (deepEqual $model.command (list $command)) (deepEqual $model.args $publishArgs) (empty $model.restartPolicy)
+                (eq $serve.name "kaname") (eq $serve.image .image)
+                (deepEqual $serve.command (list "/usr/local/bin/kaname" "serve")) (empty $serve.args)) -}}
+  {{- fail "Kaname requires its pinned native serve, finite Goose, model startup and single private Agent" -}}
+{{- end -}}
+{{- include "iori.kanameCheckProjectedPublicationEnv" $model -}}
+{{- $volumes := dict -}}
+{{- $mounts := dict -}}
+{{- range $volume := get $spec "volumes" | default list -}}
+  {{- if hasKey $volumes $volume.name -}}{{- fail "duplicate Kaname volume" -}}{{- end -}}
+  {{- $_ := set $volumes $volume.name $volume -}}
+{{- end -}}
+{{- range $mount := $model.volumeMounts | default list -}}
+  {{- if hasKey $mounts $mount.name -}}{{- fail "duplicate Kaname model mount" -}}{{- end -}}
+  {{- $_ := set $mounts $mount.name $mount -}}
+{{- end -}}
+{{- $required := dict "publication-state" (list "kaname-publication-receipt" "/etc/kaname/publication")
+                        "publication-database" (list "kaname-model-database" "/etc/kaname/database")
+                        "publication-input" (list "iori-kind-identity" "/etc/kaname/publication-input") -}}
+{{- range $name, $binding := $required -}}
+  {{- if not (and (eq (dig $name "configMap" "name" "" $volumes) (index $binding 0))
+                   (eq (dig $name "mountPath" "" $mounts) (index $binding 1))
+                   (dig $name "readOnly" false $mounts)) -}}
+    {{- fail (printf "Kaname requires the exact read-only model projection %s" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- $generation := int (dig "metadata" "generation" 0 $deployment) -}}
+{{- $status := get $deployment "status" | default dict -}}
+{{- if not (and (gt $generation 0) (eq (int (dig "spec" "replicas" 0 $deployment)) 1)
+                (eq (dig "spec" "strategy" "type" "" $deployment) "Recreate")
+                (eq (int (get $status "observedGeneration")) $generation)
+                (eq (int (get $status "replicas")) 1) (eq (int (get $status "updatedReplicas")) 1)
+                (eq (int (get $status "readyReplicas")) 1) (eq (int (get $status "availableReplicas")) 1)) -}}
+  {{- fail "Kaname Deployment must be ready on the same pinned image as the sealed native publication" -}}
+{{- end -}}
 {{- end -}}

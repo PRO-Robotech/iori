@@ -27,10 +27,16 @@ SERVICE_PATH = "/api/v1/namespaces/default/services/kubernetes"
 ENDPOINT_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
 IDENTITY = "iori-kind-identity"
 RECEIPT = "kaname-publication-receipt"
+OWNER = "kaname-publication-owner"
+MODEL_DATABASE = "kaname-model-database"
+AUTHORITY_DELIVERY = "kaname-authority-delivery"
+MODEL_PROFILE = "kaname-model-installation/v1"
+KANAME_IMAGE = "fixture.test/kaname@sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979"
 PROFILE = "kaname.cloud/publication-profile"
 FINGERPRINT = "kaname.cloud/publication-delivery-fingerprint"
 PUBLIC_PATH = f"/api/v1/namespaces/{NAMESPACE}/configmaps/"
 DEPLOYMENT_PATH = f"/apis/apps/v1/namespaces/{NAMESPACE}/deployments/kaname"
+CLUSTER_PATH = f"/apis/postgresql.cnpg.io/v1/namespaces/{NAMESPACE}/clusters/kaname-postgres"
 
 sys.path.insert(0, str(DEPLOY / "iori/tests"))
 sys.path.insert(0, str(REPO / "scripts"))
@@ -47,6 +53,50 @@ def published_map(namespace, name, release, data, annotations=None):
                      "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": namespace,
                                      **(annotations or {})}},
     }
+
+
+def native_publication_documents(docs, identity, bootstrap_sha):
+    deployment = deepcopy(docs["Deployment", "kaname"])
+    annotations = docs["ConfigMap", RECEIPT]["metadata"]["annotations"]
+    deployment["metadata"].update(published_map(NAMESPACE, "kaname", "kaname", {}, annotations)["metadata"], generation=1)
+    deployment["status"] = {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
+                            "readyReplicas": 1, "availableReplicas": 1}
+    federation_sha = identity["initial-federation.sha256"]
+    owner = docs["ConfigMap", OWNER]["data"]
+    descriptor = json.loads(owner["delivery.json"])
+    database = {"clusterUID": fixture.UID, "systemIdentifier": "1020304050607080", "databaseOID": "16384"}
+    state = {"phase": "sealed", "database": database}
+    delivery = {
+        "profile": MODEL_PROFILE, "manifestSha256": descriptor["manifestSha256"],
+        "bootstrapPemSha256": bootstrap_sha, "initialFederationSha256": federation_sha,
+    }
+    delivery_digest = "sha256:" + sha256(json.dumps(delivery, separators=(",", ":")).encode()).hexdigest()
+    origin = {"revision": 1, "digest": "sha256:" + "b" * 64, "catalogId": "c" * 64}
+    receipt = {
+        "profile": MODEL_PROFILE, "database": database, "migrationHead": descriptor["migrationHead"],
+        "delivery": delivery, "deliveryDigest": delivery_digest, "origin": origin,
+        "active": {**origin, "revision": 2, "digest": "sha256:" + "d" * 64, "projectorVersion": "granteffect/v2"},
+    }
+    cluster = deepcopy(docs["Cluster", "kaname-postgres"])
+    cluster["metadata"].update(uid=fixture.UID, resourceVersion="1")
+    fixture_documents = {
+        DEPLOYMENT_PATH: deployment, CLUSTER_PATH: cluster,
+        PUBLIC_PATH + OWNER: published_map(NAMESPACE, OWNER, "kaname", owner, annotations),
+        PUBLIC_PATH + MODEL_DATABASE: published_map(NAMESPACE, MODEL_DATABASE, "kaname", {
+            "database.json": json.dumps(database, separators=(",", ":")),
+        }, annotations),
+        PUBLIC_PATH + AUTHORITY_DELIVERY: published_map(NAMESPACE, AUTHORITY_DELIVERY, "kaname",
+                                                      docs["ConfigMap", AUTHORITY_DELIVERY]["data"]),
+        PUBLIC_PATH + "bao-certificates-public": published_map(NAMESPACE, "bao-certificates-public", "kaname", {
+            "bootstrap-public.sha256": bootstrap_sha,
+        }),
+        PUBLIC_PATH + IDENTITY: published_map(NAMESPACE, IDENTITY, "kaname", identity),
+        PUBLIC_PATH + RECEIPT: published_map(NAMESPACE, RECEIPT, "kaname", {
+            "state.json": json.dumps(state, separators=(",", ":")),
+            "receipt.json": json.dumps(receipt, separators=(",", ":")),
+        }, annotations),
+    }
+    return fixture_documents, state, receipt
 
 
 class KanameReleaseTest(unittest.TestCase):
@@ -67,11 +117,13 @@ class KanameReleaseTest(unittest.TestCase):
         templates = cls.consumer / "templates"
         templates.mkdir(parents=True)
         (cls.consumer / "Chart.yaml").write_text("apiVersion: v2\nname: iori-pins\nversion: 0.1.0\n")
-        for name in ("_kaname-publication.tpl", "_openbao-agent.tpl"):
+        for name in ("_kaname-publication.tpl", "_kind-application.tpl", "_openbao-agent.tpl"):
             shutil.copyfile(DEPLOY / "iori/templates" / name, templates / name)
         (templates / "pins.yaml").write_text('''
 {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" -}}
 {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" -}}
+{{- $profile := dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment -}}
+{{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment "profile" $profile) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -89,7 +141,7 @@ data:
             "discovery.k8s.io/v1": [("endpointslices", "EndpointSlice", True)],
             "gateway.envoyproxy.io/v1alpha1": [("backends", "Backend", True), ("httproutefilters", "HTTPRouteFilter", True),
                                                ("backendtrafficpolicies", "BackendTrafficPolicy", True)],
-            "postgresql.cnpg.io/v1": [("databases", "Database", True), ("databaseroles", "DatabaseRole", True)],
+            "postgresql.cnpg.io/v1": [("clusters", "Cluster", True), ("databases", "Database", True), ("databaseroles", "DatabaseRole", True)],
         }.items():
             path = f"/apis/{group}"
             if path in docs:
@@ -123,7 +175,7 @@ data:
             "helm", "template", release, str(chart or self.chart), "-n", namespace, "--kube-version", "1.36.1",
             "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(self.kubeconfig),
             "--set-string", f"adapterImage={fixture.IMAGE}",
-            "--set-string", f"kaname.image={fixture.IMAGE}",
+            "--set-string", f"kaname.image={KANAME_IMAGE}",
             "--set", "authEdge.enabled=true", "--set", "mailbox.enabled=true", *args,
         ], env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
             text=True, capture_output=True, timeout=30, check=False)
@@ -159,14 +211,16 @@ data:
         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["kaname"])
         self.assertIn(("StatefulSet", "kaname-mailbox"), docs)
         self.assertIn(("HTTPRoute", "kaname-auth-edge"), docs)
-        self.assertIn(("Job", "bao-agent-keys"), docs)
+        self.assertNotIn(("Job", "bao-agent-keys"), docs)
+        self.assertEqual(docs["RoleBinding", "openbao-platform-key-state"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
         for kind in ("Job", "ServiceAccount", "Role", "RoleBinding"):
             self.assertNotIn((kind, "bao-cnpg-profile"), docs)
         self.assertNotIn(("Job", "bao-certificates-verify"), docs)
         self.assertEqual(docs["RoleBinding", "bao-certificate-publication"]["subjects"], [
             {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
-        for name in (IDENTITY, "bao-certificates-public", "kaname-server-public", RECEIPT):
-            self.assertNotIn("data", docs["ConfigMap", name])
+        for name in (IDENTITY, "bao-certificates-public", "kaname-server-public", RECEIPT, MODEL_DATABASE):
+            self.assertFalse(docs["ConfigMap", name].get("data"))
             # Helm's dry-run may check ownership of each rendered object once.
             self.assertLessEqual(self.server.requests.count(f"/api/v1/namespaces/{NAMESPACE}/configmaps/{name}"), 1)
         cert_requests = [path for path in self.server.requests if f"/namespaces/{NAMESPACE}/certificates/" in path]
@@ -183,32 +237,53 @@ data:
 
         workload = docs["Deployment", "kaname"]["spec"]["template"]
         receipt = docs["ConfigMap", RECEIPT]["metadata"]["annotations"]
-        self.assertEqual(receipt[PROFILE], "initial-full-pod-v2")
+        self.assertEqual(receipt[PROFILE], MODEL_PROFILE)
         self.assertEqual(receipt[FINGERPRINT], workload["metadata"]["annotations"][FINGERPRINT])
+        self.assertEqual(receipt[FINGERPRINT], docs["ConfigMap", MODEL_DATABASE]["metadata"]["annotations"][FINGERPRINT])
+        descriptor = docs["ConfigMap", OWNER]["data"]["delivery.json"]
+        self.assertEqual(receipt[FINGERPRINT], "sha256:" + sha256(descriptor.encode()).hexdigest())
+        self.assertEqual(json.loads(descriptor)["migrationHead"], 20261220130000)
         pod = workload["spec"]
         stages = {stage["name"]: stage for stage in pod["initContainers"]}
+        self.assertEqual(list(stages), ["openbao-private-agent", "migrate", "publish-model"])
+        self.assertEqual(stages["migrate"]["command"], ["/usr/local/bin/kaname-migrator", "up"])
+        self.assertNotIn("restartPolicy", stages["migrate"])
+        self.assertNotIn("startupProbe", stages["migrate"])
+        model = stages["publish-model"]
+        self.assertEqual(model["command"], ["/usr/local/bin/kaname-migrator"])
+        self.assertEqual(model["args"][:2], ["model", "startup"])
+        self.assertIn("--installation-state-file", model["args"])
+        self.assertNotIn("restartPolicy", model)
         pins = {"BOOTSTRAP_PUBLIC_KEY_SHA256": ("bao-certificates-public", "bootstrap-public.sha256"),
                 "INITIAL_FEDERATION_SHA256": (IDENTITY, "initial-federation.sha256")}
-        for name in ("claim-receipt", "complete-publication", "publish-receipt"):
-            env = {var["name"]: var for var in stages[name]["env"]}
-            for pin, (record, key) in pins.items():
-                self.assertEqual(env[pin]["valueFrom"]["configMapKeyRef"], {"name": record, "key": key})
-        for name, phase in (("claim-receipt", "claim"), ("publish-receipt", "seal")):
-            self.assertEqual(stages[name]["args"], ["kaname-publication-receipt", phase])
-            self.assertIn({"name": "PUBLICATION_RECEIPT_PROFILE", "value": receipt[PROFILE]}, stages[name]["env"])
-        self.assertEqual([stage["name"] for stage in pod["initContainers"]][-2:], ["confirm-database", "publish-receipt"])
+        env = {var["name"]: var for var in model["env"]}
+        for pin, (record, key) in pins.items():
+            self.assertEqual(env[pin]["valueFrom"]["configMapKeyRef"], {"name": record, "key": key})
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
-        self.assertIn({"configMap": {"name": IDENTITY, "items": [
-            {"key": "initial-federation.json", "path": "initial-federation.json"},
-        ]}}, volumes["owner"]["projected"]["sources"])
+        self.assertNotIn("receipt-kube", volumes)
+        self.assertNotIn("iori-hook", volumes)
+        self.assertEqual(volumes["publication-state"]["configMap"]["name"], RECEIPT)
+        self.assertEqual(volumes["publication-database"]["configMap"]["name"], MODEL_DATABASE)
         self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertEqual(pod["containers"][0]["args"], ["kaname-serve", "serve"])
+        self.assertEqual(pod["containers"][0]["command"], ["/usr/local/bin/kaname", "serve"])
+        self.assertNotIn("args", pod["containers"][0])
         self.assertEqual(stages["openbao-private-agent"]["restartPolicy"], "Always")
-        self.assertEqual(docs["Cluster", "kaname-postgres"]["spec"]["postgresql"]["pg_hba"], [
+        self.assertIn("startupProbe", stages["openbao-private-agent"])
+        writer = docs["Role", "kaname-publication-controller"]["rules"]
+        self.assertEqual(next(rule for rule in writer if "patch" in rule["verbs"])["resourceNames"], [MODEL_DATABASE, RECEIPT])
+        self.assertEqual(docs["RoleBinding", "kaname-publication-controller"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"},
+        ])
+        cluster = docs["Cluster", "kaname-postgres"]["spec"]
+        self.assertEqual(cluster["postgresql"]["pg_hba"], [
             "hostssl kaname kaname_migrator,kaname_runtime all cert", "hostssl kaname kaname_role_writer all cert map=kaname_writer",
+            "hostssl kaname kaname_publication_reader all cert",
             "host all all all reject", "host replication all all reject",
         ])
-        authority = docs["ConfigMap", "kaname-authority-delivery"]["data"]
+        sql, = cluster["bootstrap"]["initdb"]["postInitApplicationSQL"]
+        self.assertIn("GRANT EXECUTE ON FUNCTION public.kaname_installation_database_identity()", sql)
+        self.assertIn("REVOKE TEMPORARY ON DATABASE kaname FROM PUBLIC", sql)
+        authority = docs["ConfigMap", AUTHORITY_DELIVERY]["data"]
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             self.assertEqual(authority[name], (DEPLOY / "kaname" / name).read_text())
 
@@ -218,7 +293,6 @@ data:
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         stages = {stage["name"]: stage for stage in pod["initContainers"]}
         for volume, config, agent, directory in (
-            ("bao-agent-config", "kaname-bao-agent-config", "openbao-agent", "/etc/iori/bao-agent"),
             ("bao-private-agent-config", "kaname-bao-private-agent-config", "openbao-private-agent",
              "/etc/iori/bao-private-agent"),
         ):
@@ -230,6 +304,8 @@ data:
                 files = docs["ConfigMap", config]["data"]
                 self.assertEqual(set(files), {"agent.hcl"})
                 self.assertIn(f'ca_cert = "{directory}/ca.crt"', files["agent.hcl"])
+                for key in ("jwks-encryption", "second-factor-encryption"):
+                    self.assertIn(f'/var/run/kaname/bao-keys/{key}.key', files["agent.hcl"])
                 self.assertIn({"name": volume, "mountPath": directory, "readOnly": True},
                               stages[agent]["volumeMounts"])
 
@@ -334,50 +410,56 @@ data:
                     '"keys":["iori.iam.yaml","iori-installation.iam.yaml","unapproved.iam.yaml"]}]',
                     error="exact projected keys for kaname-authority-delivery")
 
+
     def test_iori_pins_the_sealed_receipt_and_rejects_drifting_inputs(self):
         docs = self.render()
-        deployment = docs["Deployment", "kaname"]
-        annotations = docs["ConfigMap", RECEIPT]["metadata"]["annotations"]
-        deployment["metadata"].update(published_map(NAMESPACE, "kaname", "kaname", {}, annotations)["metadata"], generation=1)
-        deployment["status"] = {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
-                                "readyReplicas": 1, "availableReplicas": 1}
         federation = '{"issuer":"https://kubernetes.default.svc.cluster.local"}'
-        federation_sha = sha256(federation.encode()).hexdigest()
-        bootstrap_sha = "a" * 64
-        digest = sha256("\n".join((annotations[PROFILE], annotations[FINGERPRINT], bootstrap_sha, federation_sha)).encode()).hexdigest()
-        self.server.documents.update({
-            DEPLOYMENT_PATH: deployment,
-            PUBLIC_PATH + "bao-certificates-public": published_map(NAMESPACE, "bao-certificates-public", "kaname", {
-                "bootstrap-public.sha256": bootstrap_sha,
-            }),
-            PUBLIC_PATH + IDENTITY: published_map(NAMESPACE, IDENTITY, "kaname", {
-                "initial-federation.json": federation, "initial-federation.sha256": federation_sha, "signer.kid": "B" * 43,
-            }),
-            PUBLIC_PATH + RECEIPT: published_map(NAMESPACE, RECEIPT, "kaname", {
-                "revision": "1", "deliveryFingerprint": f"sha256:{digest}", "digest": "sha256:" + "b" * 64,
-                "catalogId": "c" * 64, "systemIdentifier": "1020304050607080", "databaseOID": "16384",
-            }, annotations),
-        })
+        identity = {"initial-federation.json": federation, "initial-federation.sha256": sha256(federation.encode()).hexdigest(),
+                    "signer.kid": "B" * 43}
+        fixture_documents, state, receipt = native_publication_documents(docs, identity, "a" * 64)
+        origin = receipt["origin"]
+        self.server.documents.update(fixture_documents)
+        destination = os.environ.get("KANAME_NATIVE_FIXTURE_JSON")
+        if destination:
+            Path(destination).write_text(json.dumps(fixture_documents, indent=2) + "\n")
+
         def render():
             return subprocess.run([
                 "helm", "template", "iori", str(self.consumer), "-n", "prt-iori", "--dry-run=server", "--disable-openapi-validation",
-                "--kubeconfig", str(self.kubeconfig), "--set-string", f"image={fixture.IMAGE}",
+                "--kubeconfig", str(self.kubeconfig), "--set-string", f"image={KANAME_IMAGE}",
+                "--set-string", f"api.kanamePublicationImage={KANAME_IMAGE}",
             ], text=True, capture_output=True, timeout=30, check=False)
 
         valid = render()
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertEqual(json.loads(yaml.safe_load(valid.stdout)["data"]["pins"]), {
-            "modelRevision": "1", "modelDigest": "sha256:" + "b" * 64, "catalogRevision": "c" * 64,
+            "modelRevision": "1", "modelDigest": origin["digest"], "catalogRevision": origin["catalogId"],
         })
-        good_identity = deepcopy(self.server.documents[PUBLIC_PATH + IDENTITY])
-        self.server.documents[PUBLIC_PATH + IDENTITY]["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
-        self.assertIn("owned by the kaname release", render().stderr)
-        self.server.documents[PUBLIC_PATH + IDENTITY] = good_identity
-        self.server.documents[PUBLIC_PATH + RECEIPT]["data"]["deliveryFingerprint"] = annotations[FINGERPRINT]
-        self.assertIn("verified delivery and database", render().stderr)
-        self.server.documents[PUBLIC_PATH + RECEIPT]["data"]["deliveryFingerprint"] = f"sha256:{digest}"
-        claim = next(stage for stage in deployment["spec"]["template"]["spec"]["initContainers"] if stage["name"] == "claim-receipt")
-        next(env for env in claim["env"] if env["name"] == "INITIAL_FEDERATION_SHA256")["valueFrom"]["configMapKeyRef"]["name"] = "foreign"
+        cases = [
+            (PUBLIC_PATH + IDENTITY, "owned by the kaname release",
+             lambda obj: obj["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"})),
+            (PUBLIC_PATH + RECEIPT, "independent primary database pin",
+             lambda obj: obj["data"].update({"state.json": json.dumps({**state, "phase": "initial"})})),
+            (PUBLIC_PATH + RECEIPT, "exact bootstrap and federation inputs",
+             lambda obj: obj["data"].update({"receipt.json": json.dumps({**receipt, "deliveryDigest": "sha256:" + "0" * 64})})),
+            (PUBLIC_PATH + RECEIPT, "compatible active model",
+             lambda obj: obj["data"].update({"receipt.json": json.dumps({**receipt,
+                 "active": {**receipt["active"], "projectorVersion": "granteffect/v1"}})})),
+            (CLUSTER_PATH, "independent primary database pin",
+             lambda obj: obj["metadata"].update({"uid": "10000000-1234-4234-8234-999999999999"})),
+            (DEPLOYMENT_PATH, "Kaname Deployment must be ready",
+             lambda obj: obj["status"].update({"readyReplicas": 0})),
+        ]
+        for path, diagnostic, mutate in cases:
+            with self.subTest(diagnostic=diagnostic):
+                before = deepcopy(self.server.documents[path])
+                mutate(self.server.documents[path])
+                self.assertIn(diagnostic, render().stderr)
+                self.server.documents[path] = before
+
+        stages = self.server.documents[DEPLOYMENT_PATH]["spec"]["template"]["spec"]["initContainers"]
+        stage = next(entry for entry in stages if entry["name"] == "publish-model")
+        next(env for env in stage["env"] if env["name"] == "INITIAL_FEDERATION_SHA256")["valueFrom"]["configMapKeyRef"]["name"] = "foreign"
         self.assertIn("exact projected INITIAL_FEDERATION_SHA256", render().stderr)
 
 

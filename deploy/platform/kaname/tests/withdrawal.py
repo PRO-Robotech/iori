@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import sys
 import unittest
+
+from render import KANAME_IMAGE, PUBLIC_PATH, native_publication_documents
 from unittest.mock import patch
 
 
@@ -42,8 +44,20 @@ def suite(dependency):
     class InstalledWithdrawal(fixtures.NamespaceChartTests):
         def test_withdrawal_profiles(self):
             with patch.object(charts, "package", package):
-                kaname = self.render("kaname", values={"kaname": {"image": fixtures.IMAGE}})
-                iori = self.render("iori", values=self.iori_inputs())
+                kaname = self.render("kaname", values={"kaname": {"image": KANAME_IMAGE}})
+                values = self.iori_inputs()
+                values.setdefault("api", {})["kanamePublicationImage"] = KANAME_IMAGE
+                values.setdefault("kindApplication", {})["kanameImage"] = KANAME_IMAGE
+                records = self.server.documents
+                authority = records["/apis/postgresql.cnpg.io/v1"]["resources"]
+                if not any(item["name"] == "clusters" for item in authority):
+                    authority.append({"name": "clusters", "namespaced": True, "kind": "Cluster",
+                                      "verbs": ["get"], "singularName": "cluster"})
+                identity = records[PUBLIC_PATH + "iori-kind-identity"]["data"]
+                bootstrap = records[PUBLIC_PATH + "bao-certificates-public"]["data"]["bootstrap-public.sha256"]
+                native_records, _, _ = native_publication_documents(kaname, identity, bootstrap)
+                records.update(native_records)
+                iori = self.render("iori", values=values)
                 self.render("kaname", values={"kaname": {"image": fixtures.IMAGE, "env": {
                     "KANAME_IORI_ENV_WITHDRAWAL_CONFIG_FILE": "/untrusted",
                 }}}, error="Kind Kaname configures Iori environment withdrawal through its projected certificate profile")
@@ -64,7 +78,7 @@ def suite(dependency):
                 "installation": "iori-mvp", "receiptCertificateFile": mount + "/receipt.crt",
                 "receiptKeyFile": mount + "/receipt.key", "issuerCaFile": mount + "/issuer.crt",
             })
-            self.assertEqual(kaname["ConfigMap", "kaname-publication-owner"]["data"]["migration-version"].strip(), "20261220050000")
+            self.assertEqual(kaname["ConfigMap", "kaname-publication-owner"]["data"]["migration-version"].strip(), "20261220130000")
 
             api = json.loads(iori["ConfigMap", "iori-api-config"]["data"]["config.json"])
             self.assertEqual(api["runtime"]["environmentWithdrawal"], {

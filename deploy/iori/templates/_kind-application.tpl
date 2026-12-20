@@ -52,21 +52,32 @@
 {{- dict "image" $target "publicKey" $public | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.kindApplicationPublication" -}}
+{{- $deployment := .deployment -}}
+{{- $profile := .profile -}}
+  {{- if eq $profile "kaname-model-installation/v1" -}}
+    {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" -}}
+    {{- $_ := include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment
+                  "image" .root.Values.api.kanamePublicationImage "Values" .root.Values) -}}
+  {{- else -}}
+    {{- $receipt := include "iori.kindPublicConfig" (dict "name" "kaname-publication-receipt" "release" "kaname") | mustFromJson -}}
+    {{- $static := dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $deployment -}}
+    {{- if not (and (eq $profile "initial-full-pod-v2")
+               (eq (get $receipt "deliveryFingerprint") (include "iori.kanameProjectedPublicationFingerprint" $static))) -}}
+      {{- fail "the active Kaname installation does not seal this Kind identity" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
 {{- define "iori.kindApplicationBindings" -}}
 {{- $unified := not (empty (include "iori.kindUnifiedWALInstallation" .)) -}}
 {{- $identity := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity" "release" (ternary "kaname" "iori-kind-identity" $unified)) | mustFromJson -}}
 {{- $published := dict -}}
+{{- $profile := "" -}}
 {{- if $unified -}}
-  {{/* The v2 Kaname receipt binds this exact federation file and the issued signer.
-       The previous owner ConfigMap contains only the migration version in v2. */}}
-  {{- $receipt := include "iori.kindPublicConfig" (dict "name" "kaname-publication-receipt" "release" "kaname") | mustFromJson -}}
   {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" | default dict -}}
-  {{- $profile := dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment -}}
-  {{- $static := dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $deployment -}}
-  {{- if not (and (eq $profile "initial-full-pod-v2")
-             (eq (get $receipt "deliveryFingerprint") (include "iori.kanameProjectedPublicationFingerprint" $static))) -}}
-    {{- fail "the active Kaname installation does not seal this Kind identity" -}}
-  {{- end -}}
+  {{- $profile = dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment -}}
+  {{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment "profile" $profile) -}}
 {{- else -}}
   {{- $published = include "iori.kindPublicConfig" (dict "name" "kaname-publication-owner" "release" "kaname") | mustFromJson -}}
 {{- end -}}
@@ -164,7 +175,11 @@
 {{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
 {{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
 {{- $release := .Values.kindApplication -}}
-{{- if not (regexMatch "^[^@[:space:]]+/kaname@sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663$" ($release.kanameImage | default "")) -}}
+{{- $kanameDigest := "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" -}}
+{{- if eq $profile "kaname-model-installation/v1" -}}
+  {{- $kanameDigest = "sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979" -}}
+{{- end -}}
+{{- if not (regexMatch (printf "^[^@[:space:]]+/kaname@%s$" $kanameDigest) ($release.kanameImage | default "")) -}}
   {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
 {{- end -}}
 {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}
