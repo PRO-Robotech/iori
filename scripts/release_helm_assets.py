@@ -247,6 +247,7 @@ V77_BUILD_REGISTRY_SHA256 = {
 }
 V78_BUILD_REGISTRY_SHA256 = {
     **V77_BUILD_REGISTRY_SHA256,
+    "deploy/iori/templates/_database-workload.tpl": "9639d59bb5b3e87c110e3f3ce69c06fd93706b06d6c470d2f4cf0065fd7a33be",
     "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "7a7db033b2084f65d44a34d2cf1ac7972074b4edeefb3b948104ce3b7cced44b",
     "deploy/postgresql/20261205130000_job_ledger.sql": "90109e60277fd35faf1266894c9547a7dcdf3a81c6a08e6505cebc31945f497f",
     "deploy/postgresql/20261205140000_job_outcomes.sql": "bfec444e0164f17010332a375ad188e356c4f60c68dad61d16e80cc969debe15",
@@ -254,6 +255,7 @@ V78_BUILD_REGISTRY_SHA256 = {
     "deploy/postgresql/20261213030000_job_pod_attempts.sql": "9841aea26181aa607da0c830ef6cf3d766d7172319f94e9d4f119609af89e459",
     "deploy/postgresql/20261220060000_kind_job_activation.sql": "f915c9fa0c155a7c67397a1e6e090df444bcf9946d706658b6b1f48944b32f4c",
     "deploy/postgresql/20261220100000_kind_job_outcome_readback.sql": "dc438e2455ac01f05a844aed0be828b7821d87bc7bd901b7e4a4ba5938355c53",
+    "deploy/postgresql/20261220190000_kind_job_activation_expiry.sql": "328eaaa3fdcf1d1b6f0cfcfe3b0a4e18f44d4d9e43997fb02793a4f75a4cf502",
     "deploy/postgresql/20261207020000_job_plans.sql": "508edac0b30ba25283674e871404669fdb3e911dad59d331053a9b0007f44d91",
     "deploy/postgresql/20261220180000_job_migration_approvals.sql": "8f9dd641e064b39e619a92e8112d3c28994079035dfac0c31929a6f33df28764",
     "deploy/postgresql/20261213010000_job_issuance.sql": "96de508f12e86ced076e65ec7fbc1ca3685e606c51a6ee439f92edca947f2f88",
@@ -525,7 +527,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "6e969f1e8e06c76ac8ffbbfc44fef5913049793122bef61a8cae6b2beff55b02",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "67ccbd3888b3c30cb679e84debe3e75f7029da7cbc1c7e655563ed4707d2cec3",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "9e185047dff73c09e6b535b17e7ae0d39ee303f7e21d7411549f0b6aa92c1eb7",
-    "deploy/platform/helm/iori-0.2.0.tgz": "833c041bc2fca1a285090a0008fe1f35e8b6b23ba3484de59865d55ffc7edaa0",
+    "deploy/platform/helm/iori-0.2.0.tgz": "7d36eeea1164d00e2cc315a92aef44c2de09979a81a4e4e50ec7b1e8819cc0e1",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1536,10 +1538,13 @@ V77_HELM_ADDITIONS = (
 
 V78_HELM_ADDITIONS = (
     *KANAME_NATIVE_ASSETS,
+    "deploy/iori/files/kind/cnpg-migration-ingress.cel",
     "deploy/iori/templates/_job-storage.tpl",
+    "deploy/iori/templates/_kind-cnpg-migration-proof.tpl",
     "deploy/iori/templates/_kind-cnpg-migration.tpl",
     "deploy/iori/templates/_kind-cnpg-tenant-tls-v3.tpl",
     "deploy/iori/templates/_native-job-admission.tpl",
+    "deploy/iori/templates/_native-job-migration.tpl",
     "deploy/iori/templates/_native-job-runtime.tpl",
     "deploy/iori/templates/_native-job-signing.tpl",
     "deploy/iori/templates/_openbao-database-admission.tpl",
@@ -1557,6 +1562,7 @@ V78_HELM_ADDITIONS = (
     "deploy/postgresql/20261220100000_kind_job_outcome_readback.sql",
     "deploy/postgresql/20261220120000_kind_job_admitted_pod_readback.sql",
     "deploy/postgresql/20261220180000_job_migration_approvals.sql",
+    "deploy/postgresql/20261220190000_kind_job_activation_expiry.sql",
     "examples/config-secret-postgres/README.md",
     "examples/config-secret-postgres/config.go",
     "examples/config-secret-postgres/go.mod",

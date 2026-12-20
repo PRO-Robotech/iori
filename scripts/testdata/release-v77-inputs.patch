@@ -470,6 +470,20 @@ index 61213a48dc1eadbdee2930886ea19b1e9f947e77..333e72441db7e2c17b9dbcb316c82a31
    "application-publisher-client" "tls-iori-api-to-application-publisher-client"
    "controller" "tls-iori-controller-to-api-client"
    "controller-owner-control" "tls-iori-controller-to-owner-control-client"
+diff --git a/deploy/iori/templates/_database-workload.tpl b/deploy/iori/templates/_database-workload.tpl
+index 548ae0826ae984954b10049f09842f2c2557e98c..95e8822af028bd8f6433c39d8d1bcbe2a41eaa99 100644
+--- a/deploy/iori/templates/_database-workload.tpl
++++ b/deploy/iori/templates/_database-workload.tpl
+@@ -49,6 +49,9 @@
+       presents its live certificate to the TLS client on every call. */ -}}
+ {{- $clientPins := list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" -}}
+ {{- $databasePins := list "iori-proxy-to-database-metadata-client" "iori-controller-database-provider-server" "d5-lease-server" -}}
++{{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
++  {{- $databasePins = append $databasePins "iori-proxy-server" -}}
++{{- end -}}
+ {{- range $name, $roles := dict "iori-certificates-public" $clientPins "iori-d5-certificates-public" $databasePins -}}
+   {{- $items := list -}}
+   {{- range $role := $roles -}}
 diff --git a/deploy/iori/templates/_kaname-publication.tpl b/deploy/iori/templates/_kaname-publication.tpl
 index 91eb16303135482527b2f57155935167b3993f9a..2e08acc24e5d968d34333560b9fa89baba252fcc 100644
 --- a/deploy/iori/templates/_kaname-publication.tpl
@@ -904,7 +918,7 @@ index 376f539b364210aefcc898bcc842daca33f2065a..67a29c3842f3c658f79c265cd672a995
 +{{- dict "config" ($config | mustToJson) "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_private-adapter.tpl b/deploy/iori/templates/_private-adapter.tpl
-index a9d47b55bb97b03b4e35de455416e3ee005efbea..7f95e40e19ff85a46995a21fed2e1537800beed0 100644
+index a9d47b55bb97b03b4e35de455416e3ee005efbea..84092b413d98ee6b1c9dea151a84ec79cebd4773 100644
 --- a/deploy/iori/templates/_private-adapter.tpl
 +++ b/deploy/iori/templates/_private-adapter.tpl
 @@ -440,6 +440,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
@@ -942,7 +956,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7f95e40e19ff85a46995a21fed2e1537
      {{- end }}
    egress:
      {{- $egress | uniq | toYaml | nindent 4 }}
-+    {{- if include "iori.cnpgMigrationStageEnabled" . }}
++    {{- if dig "config" "nativeJobMigration" (dict) $delivery }}
 +    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao-platform-controller" "port" (include "iori.cnpgMigrationStagePort" .)) | nindent 4 }}
 +    {{- end }}
      {{- if and (or $ingressPorts $fence) (not $proof) }}
@@ -1034,16 +1048,29 @@ index fd8877518cf065bb4ab9d6657a30155697255d1e..6440bb1cf511f3f140867fad528c2467
                  "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
  {{- else -}}
 diff --git a/deploy/iori/templates/_workload-delivery.tpl b/deploy/iori/templates/_workload-delivery.tpl
-index a8b2773ca1e144e5dcfa0030e9a92c8319540ce8..34e4f3826db3329e6e8ca66f2361c1a04d451843 100644
+index a8b2773ca1e144e5dcfa0030e9a92c8319540ce8..e007559a0a6c741c2acc45f09963b49373c8fabd 100644
 --- a/deploy/iori/templates/_workload-delivery.tpl
 +++ b/deploy/iori/templates/_workload-delivery.tpl
-@@ -76,6 +76,10 @@
+@@ -22,7 +22,7 @@
+   {{- fail "proxy.workloadDelivery requires version 1 and the dedicated Kaname, TokenReview, guard and proof signer settings" -}}
+ {{- end -}}
+ {{- range list "clusterId" "vaultProfileDigest" "profileId" "profileDigest" "observationVault" "observation" "nativeObservation"
+-                "jobIssuance" "kanameTokenCaFile" "listen" "routes" -}}
++                "jobIssuance" "nativeJobMigration" "kanameTokenCaFile" "listen" "routes" -}}
+   {{- if hasKey $cfg . -}}
+     {{- fail (printf "Helm supplies workload delivery %s for the installed native guard" .) -}}
+   {{- end -}}
+@@ -76,6 +76,14 @@
  {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $cfg "mount" $mount "paths" $material.paths) -}}
  {{- $_ := unset $material "paths" -}}
  {{- $_ := set $cfg "nativeObservation" $guard.nativeObservation -}}
 +{{- if include "iori.nativeJobsEnabled" $root -}}
 +  {{- $_ := set $cfg "jobIssuance" (dict "database" (include "iori.nativeJobDatabase" "issuance" | mustFromJson)
 +      "wal" $guard.nativeObservation.wal) -}}
++  {{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
++    {{- $_ := set $cfg "nativeJobMigration" (include "iori.nativeJobMigrationDelivery"
++        (dict "root" $root "wal" $guard.nativeObservation.wal) | mustFromJson) -}}
++  {{- end -}}
 +{{- end -}}
  {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname"))
                   "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
@@ -1205,7 +1232,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..97b0776f259ad06a032851db2ed2329f
          {{- else if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
 diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
-index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e9ecf0664 100644
+index 309311be205fcca91f3805fba5220f61f6db4436..01c925e81e7c253101a8b25c05224ea14d351e3d 100644
 --- a/deploy/iori/templates/assignment-controller.yaml
 +++ b/deploy/iori/templates/assignment-controller.yaml
 @@ -4,6 +4,7 @@
@@ -1216,10 +1243,19 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
  {{- $mount := "/var/run/iori/controller" -}}
  {{- $state := "/var/lib/iori-controller" -}}
  {{- $ops := "/var/run/iori/controller-ops" -}}
-@@ -247,6 +248,26 @@
+@@ -247,6 +248,40 @@
    {{- end -}}
    {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
  {{- end -}}
++{{- if hasKey $directory "migrationProof" -}}
++  {{- fail "databaseOrderDirectory.migrationProof is supplied by the installed native CNPG migration profile" -}}
++{{- end -}}
++{{- $migrationProof := include "iori.kindCNPGMigrationProof" (dict "root" . "mount" $mount
++      "status" $databaseStatus "publication" ($directory.publicationPeer | default dict)) | mustFromJson -}}
++{{- if $migrationProof -}}
++  {{- $_ := set $directory "migrationProof" $migrationProof.config -}}
++  {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources $migrationProof.sources) -}}
++{{- end -}}
 +{{- $controllerKeys := dict -}}
 +{{- $nativeJobSigning := and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
 +{{- if $nativeJobSigning -}}
@@ -1233,6 +1269,11 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
 +  {{- $_ := set $config.accountTemplate.installationWorkload "job" (dict "targetId" "native-jobs" "native" $nativeJob) -}}
 +  {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "secret" (dict "name" "tls-iori-proxy-server"
 +      "items" (list (dict "key" "tls.crt" "path" "job-proxy.crt"))))) -}}
++  {{- if dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict) -}}
++    {{- $pin := "iori-proxy-server.spki.sha256" -}}
++    {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "configMap"
++        (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin))))) -}}
++  {{- end -}}
 +{{- end -}}
 +{{- if $databaseV2 -}}
 +  {{- $controllerKeys = $databaseV2.agent -}}
@@ -1243,7 +1284,17 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
  {{- $report := hasKey $directory "enrollmentReport" -}}
  {{- $kubernetesReport := false -}}
  {{- if $report -}}
-@@ -369,9 +390,15 @@ metadata:
+@@ -274,6 +309,9 @@
+   {{- fail "assignmentController requires exact egress peers" }}
+ {{- end }}
+ {{- $egress := list -}}
++{{- if $migrationProof -}}
++  {{- $egress = append $egress $migrationProof.egress -}}
++{{- end -}}
+ {{- range $peer := $profile.egressPeers }}
+   {{- if not (and (kindIs "map" $peer) (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` $peer.namespace)
+                    (kindIs "map" $peer.podLabels) $peer.podLabels (regexMatch `^[1-9][0-9]{0,4}$` (toString $peer.port))
+@@ -369,9 +407,15 @@ metadata:
    namespace: {{ .Release.Namespace | quote }}
  immutable: true
  data: {{ $materialFiles | toYaml | nindent 2 }}
@@ -1261,7 +1312,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
  ---
  apiVersion: v1
  kind: ConfigMap
-@@ -471,7 +498,7 @@ spec:
+@@ -471,7 +515,7 @@ spec:
      {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao"
            "port" (include "iori.databaseOpenBaoNativeAuditPort" .)) | nindent 4 }}
      {{- end }}
@@ -1270,7 +1321,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
      - to:
          - namespaceSelector:
              matchLabels: {kubernetes.io/metadata.name: prt-openbao}
-@@ -507,7 +534,7 @@ spec:
+@@ -507,7 +551,7 @@ spec:
      - to:
          - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
        ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
@@ -1279,7 +1330,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
      - to:
          - podSelector:
              matchLabels:
-@@ -650,6 +677,16 @@ webhooks:
+@@ -650,6 +694,16 @@ webhooks:
            request.userInfo.username == {{ $writer | toJson }} ||
            (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
             object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))
@@ -1296,7 +1347,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
      rules:
        # Match each served version. The webhook admits only the pinned version
        # without CRD version conversion.
-@@ -705,6 +742,9 @@ webhooks:
+@@ -705,6 +759,9 @@ webhooks:
      rules:
        - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
        - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}
@@ -1306,7 +1357,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
  ---
  apiVersion: admissionregistration.k8s.io/v1
  kind: MutatingWebhookConfiguration
-@@ -732,6 +772,9 @@ webhooks:
+@@ -732,6 +789,9 @@ webhooks:
          expression: {{ printf $deploymentPod "object" | quote }}
      rules:
        - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
@@ -1316,7 +1367,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
    {{- end }}
  ---
  apiVersion: rbac.authorization.k8s.io/v1
-@@ -748,6 +791,10 @@ rules:
+@@ -748,6 +808,10 @@ rules:
    - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
    - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
    {{- end }}
@@ -1327,7 +1378,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
    {{- if $managedHTTPS }}
    - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
    - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
-@@ -776,6 +823,10 @@ subjects:
+@@ -776,6 +840,10 @@ subjects:
    - kind: ServiceAccount
      name: {{ $name }}
      namespace: {{ .Release.Namespace | quote }}
@@ -1338,7 +1389,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
  {{- end }}
  ---
  apiVersion: apps/v1
-@@ -809,10 +860,10 @@ spec:
+@@ -809,10 +877,10 @@ spec:
        {{- with $profile.imagePullSecrets }}
        imagePullSecrets: {{ toYaml . | nindent 8 }}
        {{- end }}
@@ -1352,7 +1403,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
          {{- end }}
          {{- if not $coldStart }}
          - name: prepare-state
-@@ -830,6 +881,7 @@ spec:
+@@ -830,6 +898,7 @@ spec:
          - name: {{ $name }}
            image: {{ $profile.image | quote }}
            args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}
@@ -1360,7 +1411,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
                   {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
            securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
            {{- if $nativeCreate }}
-@@ -865,6 +917,9 @@ spec:
+@@ -865,6 +934,9 @@ spec:
              - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
              {{- if $workloadJournal }}
              - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
@@ -1370,7 +1421,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
              {{- if $localWorkloadPlan }}
              - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
              {{- end }}
-@@ -872,7 +927,9 @@ spec:
+@@ -872,7 +944,9 @@ spec:
              - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
              {{- if $databaseV2 }}
              - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
@@ -1381,7 +1432,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
              {{- end }}
              {{- if $qualificationSQL }}
              - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
-@@ -887,10 +944,23 @@ spec:
+@@ -887,10 +961,23 @@ spec:
              - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
              {{- end }}
              - {name: ops, mountPath: {{ $ops | quote }}}
@@ -1406,7 +1457,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..537cbeccb2530e04b3a72e7018373d5e
          {{- end }}
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
-@@ -914,6 +984,9 @@ spec:
+@@ -914,6 +1001,9 @@ spec:
                {{- $baoMaterials.sources | toYaml | nindent 14 }}
          {{- if $workloadJournal }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
@@ -1639,6 +1690,24 @@ index 9835941e4ace769023f632584f5f923ddf23ae0b..503e9e7077c9773c0b3bf87087554917
  apiVersion: admissionregistration.k8s.io/v1
  kind: ValidatingAdmissionPolicy
  metadata:
+diff --git a/deploy/iori/templates/cnpg-workload-ingress.yaml b/deploy/iori/templates/cnpg-workload-ingress.yaml
+index 37cec2ec30071387588014d917c94c54590be7a5..59bcec35d1c9416744ef5c3ffd523a17827e4121 100644
+--- a/deploy/iori/templates/cnpg-workload-ingress.yaml
++++ b/deploy/iori/templates/cnpg-workload-ingress.yaml
+@@ -3,6 +3,13 @@
+ {{- $name := "iori-cnpg-workload-ingress" -}}
+ {{- $proxy := dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori" -}}
+ {{- $spec := .Files.Get "files/kind/cnpg-workload-ingress-policy.json" | replace "@NAMESPACE_UID@" $q.namespaceUid | mustFromJson -}}
++{{- if (include "iori.kindCNPGMigrationProfile" . | mustFromJson) -}}
++  {{- $match := index $spec.matchConditions 0 -}}
++  {{- $_ := set $match "expression" ($match.expression | replace "^iori-cnpg-workload-" "^iori-cnpg-(workload|migration)-") -}}
++  {{- $rule := index $spec.validations 0 -}}
++  {{- $migration := .Files.Get "files/kind/cnpg-migration-ingress.cel" | trim | replace "@NAMESPACE_UID@" $q.namespaceUid -}}
++  {{- $_ := set $rule "expression" (printf "(%s) || (%s)" $rule.expression $migration) -}}
++{{- end -}}
+ apiVersion: admissionregistration.k8s.io/v1
+ kind: ValidatingAdmissionPolicy
+ metadata: {name: {{ $name }}}
 diff --git a/deploy/iori/templates/database-reference.yaml b/deploy/iori/templates/database-reference.yaml
 index 04e1e0330566404599160b345fedf8b46d0c81b4..6b09bf99bc9901926fb65e06c76772d066a88262 100644
 --- a/deploy/iori/templates/database-reference.yaml
@@ -1915,7 +1984,7 @@ index 94f7f554c3a8374092b70e9b7ef709c01a935b3e..2f128e771c49dd0cd9bf4ba4bf708c6f
 +  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
  {{- end -}}
 diff --git a/deploy/iori/templates/postgresql.yaml b/deploy/iori/templates/postgresql.yaml
-index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4567ce7bc4e55642bde2cda0db8a2be9122bacf9 100644
+index af985f0d0fc35cd9952b1b8fdebff94c0a423289..7d37a0d09059a37112329a3eb0f0f57a47eafcd0 100644
 --- a/deploy/iori/templates/postgresql.yaml
 +++ b/deploy/iori/templates/postgresql.yaml
 @@ -51,16 +51,20 @@
@@ -2053,7 +2122,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4567ce7bc4e55642bde2cda0db8a2be9
    namespace: {{ $.Release.Namespace | quote }}
    annotations:
      helm.sh/resource-policy: keep
-@@ -345,13 +382,37 @@ data:
+@@ -345,13 +382,50 @@ data:
    contract.sql: |-
      BEGIN;
      SET LOCAL search_path = pg_catalog, pg_temp;
@@ -2081,6 +2150,19 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4567ce7bc4e55642bde2cda0db8a2be9
 -    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_{{ $name }}_runtime;
 -    {{- if eq $name "fence" }}
 +    REVOKE CREATE ON DATABASE iori FROM {{ $role }}_owner;
++    {{- if eq $name "job-plan" }}
++    -- Only the NOLOGIN owner of activate_job_pod_admission_for_plan
++    -- may compare the immutable plan and the permit after bootstrap.
++    GRANT USAGE ON SCHEMA iori_job_plan TO iori_job_ledger_owner;
++    GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
++        controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key,
++        definition_digest, cluster_id, namespace_uid, delivery_profile)
++        ON iori_job_plan.approved_plans TO iori_job_ledger_owner;
++    GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
++        controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key,
++        definition_digest, decision_id, approval_digest, receipt, expires_at)
++        ON iori_job_plan.migration_approvals TO iori_job_ledger_owner;
++    {{- end }}
 +    {{- if eq $name "job-issuance" }}
 +    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_issuance_native_runtime, iori_job_issuance_native_reader;
 +    {{- else }}
@@ -12781,7 +12863,7 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..5572c9bd534453a9c7cdcec8eeedaab0
 
  В консоли `admin` проверьте опубликованный HTTPS-адрес своего web-приложения. Откройте его в браузере и выполните команды с идентификатором того же окружения.
 diff --git a/docs/deployment/job-effect-owner.md b/docs/deployment/job-effect-owner.md
-index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..e29de4fde2b5efbe17171e9d565f55c576630fda 100644
+index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..bcde25628b2d7ff09b30bd77b4c1c8bd6fdb27e1 100644
 --- a/docs/deployment/job-effect-owner.md
 +++ b/docs/deployment/job-effect-owner.md
 @@ -2,7 +2,22 @@
@@ -12802,7 +12884,7 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..e29de4fde2b5efbe17171e9d565f55c5
 +
 +Каждый логин использует TLS-сертификат своего компонента и одну группу PostgreSQL. Пароли отключены. Правила CNPG проверяют одновременно метки Pod, имя из сертификата и логин. Внутри одного процесса эти логины разделяют права подключений, но один скомпрометированный процесс имеет доступ ко всем своим ролям.
 +
-+Функция `iori_job_ledger.activate_job_pod_admission` принимает координаты установки `iori-mvp`, кластера `iori-kind`, namespace аккаунта и удостоверения Job-контроллера. Проверку действующей конфигурации webhook выполняет вызывающий компонент. Точный повтор возвращает прежний ID. При расхождении профиля или UID владельца функция отказывает. Отозванный профиль повторно активировать нельзя. У вызывающей роли нет доступа к таблице активаций. Пока весь путь от проверки webhook до запуска не подтверждён на Kind, профиль выключен по умолчанию.
++Роль `iori_job_activation` вызывает `iori_job_ledger.activate_job_pod_admission_for_plan`. Она сверяет установку `iori-mvp`, кластер `iori-kind`, UID namespace аккаунта, контроллер, ревизию, компонент, ключ запуска и отпечаток определения с сохранённым планом. Вызывающий компонент предварительно проверяет действующую конфигурацию webhook. Для миграции требуется подписанное разрешение именно на эту регистрацию базы в Kaname и этот Job. PostgreSQL проверяет срок до активации и ещё раз после получения блокировки. Если срок истёк за время ожидания, транзакция откатывается. Точный повтор возвращает прежний ID. При расхождении профиля или UID владельца функция отказывает. Отозванный профиль повторно активировать нельзя. Вызывающей роли закрыты таблица активаций и внутренняя функция `activate_job_pod_admission`. Пока весь путь от проверки webhook до запуска не подтверждён на Kind, профиль выключен по умолчанию.
 +
 +## Подготовить хранение и удостоверения отдельного владельца
 

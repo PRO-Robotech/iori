@@ -324,7 +324,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "5ea37d32df7e2f4724e561f1805e9abad9564eee14617c21f5686c7028dc026e")
+    return checked_inputs(previous, "8c36037a73a0d7d023d5dccf927f00d9aaec97777db838f6e7dc8a0cf2864dca")
 
 
 @cache
@@ -6639,7 +6639,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         helper = "deploy/platform/kyverno/registry-helper.yaml"
         for path, data in ((PLATFORM_IORI_CHART, v77_charts()[PLATFORM_IORI_CHART]),
                            (helper, v77_inputs()[helper]),
-                           ("deploy/postgresql/20261220100000_kind_job_outcome_readback.sql", b"SELECT 1;\n")):
+                           ("deploy/postgresql/20261220100000_kind_job_outcome_readback.sql", b"SELECT 1;\n"),
+                           ("deploy/postgresql/20261220190000_kind_job_activation_expiry.sql", b"SELECT 1;\n")):
             with self.subTest(path=path):
                 previous = (self.bundle / path).read_bytes()
                 self.replace_site_asset(path, data)

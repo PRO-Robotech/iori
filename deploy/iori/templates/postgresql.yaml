@@ -401,6 +401,19 @@ data:
     {{- $body | trim | nindent 4 }}
     RESET ROLE;
     REVOKE CREATE ON DATABASE iori FROM {{ $role }}_owner;
+    {{- if eq $name "job-plan" }}
+    -- Only the NOLOGIN owner of activate_job_pod_admission_for_plan
+    -- may compare the immutable plan and the permit after bootstrap.
+    GRANT USAGE ON SCHEMA iori_job_plan TO iori_job_ledger_owner;
+    GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
+        controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key,
+        definition_digest, cluster_id, namespace_uid, delivery_profile)
+        ON iori_job_plan.approved_plans TO iori_job_ledger_owner;
+    GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
+        controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key,
+        definition_digest, decision_id, approval_digest, receipt, expires_at)
+        ON iori_job_plan.migration_approvals TO iori_job_ledger_owner;
+    {{- end }}
     {{- if eq $name "job-issuance" }}
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_issuance_native_runtime, iori_job_issuance_native_reader;
     {{- else }}

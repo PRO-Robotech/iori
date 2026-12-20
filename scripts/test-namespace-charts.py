@@ -1715,8 +1715,9 @@ class NamespaceChartTests(unittest.TestCase):
         stores = {
             "ledger": ["20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
                        "20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql",
-                       "20261220060000_kind_job_activation.sql", "20261220100000_kind_job_outcome_readback.sql"],
-            "plan": ["20261207020000_job_plans.sql"],
+                       "20261220060000_kind_job_activation.sql", "20261220100000_kind_job_outcome_readback.sql",
+                       "20261220190000_kind_job_activation_expiry.sql"],
+            "plan": ["20261207020000_job_plans.sql", "20261220180000_job_migration_approvals.sql"],
             "issuance": ["20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
                          "20261220090000_kind_job_native_issuance_readback.sql"],
             "migration": ["20261220070000_job_migration_leases.sql"],
@@ -1935,20 +1936,56 @@ class NamespaceChartTests(unittest.TestCase):
         service_uid = "dddddddd-1111-4aaa-8ccc-ffffffffffff"
         creator = "system:serviceaccount:kube-system:job-controller"
         profile = "sha256:" + "a" * 64
+        definition = "sha256:" + "b" * 64
+        targets = "sha256:" + "c" * 64
+        identity = f"'iori-mvp', 'iori-kind', '{namespace}', '{uid}', '{profile}', '{creator}', '{service_uid}'"
+        query(f"""
+            SET SESSION AUTHORIZATION iori_job_activation;
+            SELECT iori_job_ledger.activate_job_pod_admission({identity});
+        """, expected_error="permission denied")
         statement = f"""
             SET SESSION AUTHORIZATION iori_job_activation;
-            SELECT iori_job_ledger.activate_job_pod_admission(
-              'iori-mvp', 'iori-kind', '{namespace}', '{uid}', '{profile}', '{creator}', '{service_uid}');
+            SELECT iori_job_ledger.activate_job_pod_admission_for_plan(
+              {identity}, 'prj0123456789abcdefg', 'iap-0123456789abcdefg', 'ien-0123456789abcdefg',
+              'sva00000000000000001', 1, 9007199254740993, '{targets}', 'task', 'run-1', '{definition}', NULL, NULL, NULL);
         """
+        query(statement, expected_error="exact frozen native Job plan is required")
+        query(f"""
+            INSERT INTO iori_job_plan.approved_plans
+                (installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id, controller_id,
+                 assignment_generation, spec_revision, protected_targets_digest, component_id, run_key, definition_digest,
+                 snapshot_digest, change_digest, image_digest, manifest_digest, cluster_id, namespace_uid, job_name,
+                 pod_template, delivery_profile)
+            VALUES ('iori-mvp', '{namespace}', 'prj0123456789abcdefg', 'iap-0123456789abcdefg', 'ien-0123456789abcdefg',
+                    'native-jobs', 'native-jobs', 'sva00000000000000001', 1, 9007199254740993, '{targets}', 'task',
+                    'run-1', '{definition}', '{profile}', 'sha256:{sha256(b"{}").hexdigest()}', '{profile}', '{profile}',
+                    'iori-kind', '{uid}', 'iori-job-{"a" * 52}', '{{}}', '{{"directDelivery":{{}}}}');
+        """)
+        for before, after in (("iori-kind", "other-cluster"), ("iori-mvp", "other-installation")):
+            query(statement.replace(before, after), expected_error="invalid native Job activation coordinates")
+        for before, after in ((namespace, "prt-iori"), (namespace, "acc0123456789abcdefh"),
+                              (uid, "00000000-0000-0000-0000-000000000000"), ("run-1", "run-2"),
+                              ("9007199254740993", "9007199254740992"), (definition, targets)):
+            query(statement.replace(before, after), expected_error="exact frozen native Job plan is required")
+        query(statement.replace("NULL, NULL, NULL", "'decision', NULL, NULL"),
+              expected_error="ordinary Job activation conflicts with migration approval")
+        query(statement.replace(creator, "system:anonymous"), expected_error="invalid Kind Job admission identity")
+        self.assertEqual(query("SELECT count(*) FROM iori_job_ledger.pod_admission_activations"), "0")
+        self.assertEqual(query("""
+            SELECT NOT r.rolcanlogin AND NOT r.rolsuper
+               AND NOT has_table_privilege(r.oid, 'iori_job_plan.approved_plans', 'SELECT,INSERT,UPDATE,DELETE')
+               AND NOT has_column_privilege(r.oid, 'iori_job_plan.approved_plans', 'pod_template', 'SELECT')
+               AND has_column_privilege(r.oid, 'iori_job_plan.approved_plans', 'delivery_profile', 'SELECT')
+               AND has_column_privilege(r.oid, 'iori_job_plan.migration_approvals', 'receipt', 'SELECT')
+               AND NOT has_any_column_privilege('iori_job_activation', 'iori_job_plan.approved_plans', 'SELECT,INSERT,UPDATE')
+               AND NOT has_any_column_privilege('iori_job_activation', 'iori_job_plan.migration_approvals', 'SELECT,INSERT,UPDATE')
+               AND NOT has_any_column_privilege('iori_job_ledger', 'iori_job_plan.migration_approvals', 'SELECT,INSERT,UPDATE')
+            FROM pg_roles r WHERE r.rolname = 'iori_job_ledger_owner'
+        """), "t")
         activation = query(statement)
         self.assertRegex(activation, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
         self.assertEqual(query(statement), activation)
-        for before, after in (("iori-kind", "other-cluster"), ("iori-mvp", "other-installation"),
-                              (namespace, "prt-iori"), (creator, "system:anonymous"),
-                              (uid, "00000000-0000-0000-0000-000000000000")):
-            query(statement.replace(before, after), expected_error="invalid Kind Job admission identity")
-        for before, after in ((profile, "sha256:" + "b" * 64), (service_uid, uid),
-                              (namespace, "acc0123456789abcdefh")):
+        for before, after in ((profile, "sha256:" + "d" * 64), (service_uid, uid)):
             query(statement.replace(before, after), expected_error="conflicting Job admission activation")
         for login in ("iori_job_plan", "iori_job_ledger", "iori_job_issuance"):
             query(statement.replace("iori_job_activation", login), expected_error="permission denied")
