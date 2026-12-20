@@ -237,6 +237,12 @@ V75_BUILD_REGISTRY_SHA256 = {
     **V73_BUILD_REGISTRY_SHA256,
     DATABASE_WORKLOAD_TEMPLATE: "b936c5febc6d2b6da5b4e1a02d6b09a55ab23e9258e5bebf7558e891a67487a4",
 }
+V77_BUILD_REGISTRY_SHA256 = {
+    **V75_BUILD_REGISTRY_SHA256,
+    KIND_CNPG_AUDIT_POLICY: "527fa5e1dfcc3498b95919f6c96541eae0e38955bfbadf1a863b5f87559e489f",
+    DATABASE_WORKLOAD_TEMPLATE: "1bee60317133d2a1e3ef31d8838cb878c8b2696c08845390f7203936e3ef4394",
+    KIND_PKI_INVENTORY: "fc0afb64d6e21599784859ff98d07c58e61ce555213ee0468b93a9f196d95d55",
+}
 KIND_BUILD_REGISTRY_SHA256 = {
     59: V59_BUILD_REGISTRY_SHA256,
     60: V59_BUILD_REGISTRY_SHA256,
@@ -256,6 +262,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     74: V73_BUILD_REGISTRY_SHA256,
     75: V75_BUILD_REGISTRY_SHA256,
     76: V75_BUILD_REGISTRY_SHA256,
+    77: V77_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -321,6 +328,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     74: V73_KIND_INSTALL_PLAN_SHA256,
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
+    77: "d690d51e316fd8994a404b7601a3a1144a0b4181a0569d23fe087f61883caba5",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -329,6 +337,7 @@ PLATFORM_INSTALLATIONS_SHA256 = {
     **dict.fromkeys((73, 74), "83bd6f4bb0ff2db8434ce7f3f9b353fd8d6857c8f0552c6241d5e16c32411f46"),
     75: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
     76: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
+    77: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
 }
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
 V60_PLATFORM_CHARTS = {
@@ -443,6 +452,18 @@ V76_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "00f7bfc081c494bb3f15f719991b90dca4646a001774467fcb48f1300d8a7a7b",
     UNIFIED_IORI_CHART: "827435cddce8ddee111491e475900d0dc48002f09807835d8d668ef7175468a2",
 }
+V77_PLATFORM_CHARTS = {
+    **V76_PLATFORM_CHARTS,
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "6ebe94f0ab9472670720ffc7731eb7fea43ca0082e0e9a34c6edd256ffc72a20",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "ab3d3f79478cc510397df0ea3cf74a85daf54c894d37b42577d05eeca742962d",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "2921b32e4c3fc5a1ec37956224e5cdb176b7893162da02fbe6b28bced185259e",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "923e1a8a3903c18b01905ad995374c86c94f44ea3642cad186a7ffc24531f1ec",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b7b4257180963fd9bec378b73b5b4f36e1067a28dbf18ea562bc54cb74572086",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "4e9c49dc5e1458b64e332b72ee22c00f7b156d6982b1bedd997cb2b47a921596",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "5ca23eff68b5ab5ca86f86d4d11f221eefff3c18a0853b8e1b1af6dcafa75c3c",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "1989193b83cc3ece1237155ebacfdae3121d61631468f0edae659bf7ccf56d57",
+    UNIFIED_IORI_CHART: "368a2dce2919c655f60bbf4199e7daf10337dbc710697dc2c25be599d4347763",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
@@ -461,6 +482,7 @@ PLATFORM_CHARTS_SHA256 = {
     74: V74_PLATFORM_CHARTS,
     75: V75_PLATFORM_CHARTS,
     76: V76_PLATFORM_CHARTS,
+    77: V77_PLATFORM_CHARTS,
 }
 V62_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
@@ -475,6 +497,11 @@ DATABASE_ORDER_OPENBAO_GENERATION_SQL = "internal/dborderowner/scope_provider_op
 V74_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     **V67_DATABASE_ORDER_SCOPE_SQL_SHA256,
     "scope_provider_openbao_generation.sql": "92bd9c480a553c0bfdddffe188cf48500c118e4a60ad6bc7cbb79667a0cc8d3f",
+}
+V77_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
+    **V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    "scope_provider.sql": "15a331c8fd1ee3af7ed5a286efbba2633a5cc7222ec65b990b43ffed2a4a65a8",
+    "scope_directory.sql": "eed756aacc7084ee56b82754df4eb075538d00f478c71c5d6e8d887d73074cd9",
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     62: V62_DATABASE_ORDER_SCOPE_SQL_SHA256,
@@ -492,10 +519,16 @@ DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     74: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
     75: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
     76: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    77: V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
 }
 V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
     "effects.sql": "6c6a71482732ed8bb0df5072ca080e3f384f678c42b221fcc9ba124fb2ef6427",
+}
+V77_DATABASE_ORDER_WAL_SQL_SHA256 = {
+    **V63_DATABASE_ORDER_WAL_SQL_SHA256,
+    "schema.sql": "46adb855cf2b094cefc1783f248e79467b683632a5f69270bc25adf37b5caa8f",
+    "qualification.sql": "a4a351792fca0756c5d6ee285c7ec183b5168e150810c74d6cb47345dda3e704",
 }
 OPENBAO_BINDING_LEASE_SQL = "deploy/postgresql/openbao-binding-leases.sql"
 V65_OPENBAO_BINDING_LEASE_SQL_SHA256 = "5c0598873a4aa06a1ab7414369a25013b46e6ebba7bf4d793fe5cddfa180b372"
@@ -513,11 +546,14 @@ OPENBAO_BINDING_LEASE_SQL_SHA256 = {
     74: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     75: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     76: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
+    77: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
 RESERVATION_RECOVERY_MIGRATION = "20261220010000_reservation_recovery.sql"
 RESERVATION_RECOVERY_MIGRATION_SHA256 = "7e541251c6d5b2391220329c887fed597118a0df7473f21640d77f358bee229d"
+ENVIRONMENT_RESERVATION_DELETION_MIGRATION = "20261220020000_environment_reservation_deletion.sql"
+ENVIRONMENT_RESERVATION_DELETION_MIGRATION_SHA256 = "55ce5bbb743b00b555933d8ace4c95c76bd46521ceff2922beac17f7aa146d04"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -613,6 +649,10 @@ def verify_release_migration_tail(names, digest, version):
         missing = "release requires the database order scope provider followed by reservation recovery as the final embedded migrations"
     else:
         missing = "release requires the database order scope provider as the latest embedded migration"
+    if version >= 77:
+        pins += ((ENVIRONMENT_RESERVATION_DELETION_MIGRATION, ENVIRONMENT_RESERVATION_DELETION_MIGRATION_SHA256,
+                  "environment reservation deletion"),)
+        missing = "release requires the scope provider, reservation recovery and environment reservation deletion migrations in order"
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:
@@ -624,10 +664,17 @@ def verify_database_order_sql(root, version):
     """Check the pinned SQL used by the unified chart and standalone installation."""
     pins = DATABASE_ORDER_SCOPE_SQL_SHA256[version].copy()
     description = "database order scope SQL"
+    if version >= 77:
+        for name, digest in pins.items():
+            source = root / "internal/dborderowner" / name
+            with source.open("rb") as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+                    raise ValueError(f"unexpected database order scope SQL source digest: internal/dborderowner/{name}")
     if version >= 63:
-        pins.update(V63_DATABASE_ORDER_WAL_SQL_SHA256)
+        wal = V77_DATABASE_ORDER_WAL_SQL_SHA256 if version >= 77 else V63_DATABASE_ORDER_WAL_SQL_SHA256
+        pins.update(wal)
         description = "database order bootstrap SQL"
-        for name, digest in V63_DATABASE_ORDER_WAL_SQL_SHA256.items():
+        for name, digest in wal.items():
             source = root / "internal/dborderowner" / name
             with source.open("rb") as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() != digest:
@@ -1267,6 +1314,31 @@ def kaname_installation_for_version(version):
     return V37_KANAME_INSTALLATION
 
 
+V77_HELM_ADDITIONS = (
+    "deploy/iori/files/kind/cnpg-material-grants-policy.json",
+    "deploy/iori/files/kind/cnpg-runtime-password-policy.json",
+    "deploy/iori/files/kind/cnpg-writer-fence-policy.json",
+    "deploy/iori/templates/_cnpg-qualification-capture.tpl",
+    "deploy/iori/templates/_database-order-status.tpl",
+    "deploy/iori/templates/_database-qualification.tpl",
+    "deploy/iori/templates/_kind-cnpg-order-audit.tpl",
+    "deploy/iori/templates/_kind-cnpg-qualification-runtime.tpl",
+    "deploy/iori/templates/_kind-cnpg-server-ca.tpl",
+    "deploy/iori/templates/_kind-cnpg-tenant-tls.tpl",
+    "deploy/iori/templates/_kind-native-database.tpl",
+    "deploy/iori/templates/_managed-cnpg-qualification.tpl",
+    "deploy/iori/templates/_openbao-database-v2.tpl",
+    "deploy/iori/templates/cnpg-kind-writer-fence.yaml",
+    "deploy/iori/templates/cnpg-material-grants.yaml",
+    "deploy/iori/templates/cnpg-runtime-password-writer.yaml",
+    "deploy/iori/templates/cnpg-writer-rbac.yaml",
+    "deploy/iori/templates/managed-cnpg-qualification.yaml",
+    "internal/dborderowner/scope_directory.sql",
+    "internal/dborderowner/scope_provider.sql",
+    "internal/dborderowner/scope_enrollment_grants.sql",
+)
+
+
 def helm_assets_for_version(version):
     archive = kaname_installation_for_version(version)
     if version >= 40:
@@ -1317,6 +1389,8 @@ def helm_assets_for_version(version):
         assets += (DATABASE_WORKLOAD_TEMPLATE,)
     if version >= 74:
         assets += (DATABASE_ORDER_OPENBAO_GENERATION_SQL,)
+    if version >= 77:
+        assets += V77_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

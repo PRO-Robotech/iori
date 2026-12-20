@@ -297,23 +297,82 @@ def checked_inputs(previous, expected):
 
 
 @cache
+def v76_inputs():
+    # Recover the installed v76 sources at 03eaead72f035f1133f982fd45a5a8fb89554987.
+    previous = archived_inputs(76, {})
+    return checked_inputs(previous, "7ffd8fefc108849fc854f2289abcf6553938d937e3b17feafa59af26a3ee7f5d")
+
+
+@cache
+def v76_chart_source():
+    # The v77 charts add whole files. Reverse edited inputs and exclude only
+    # the new chart members, then check the archived bytes against the v76 pins.
+    temporary = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    shutil.copytree(SCRIPTS.parent / "deploy", root / "deploy")
+    for path in NAMESPACE_CHARTS["IORI_DATABASE_ORDER_SQL"]:
+        if path.parts[0] == "internal":
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SCRIPTS.parent / path, root / path)
+    for path in HELM_INVENTORY["V77_HELM_ADDITIONS"]:
+        if path.startswith("deploy/iori/"):
+            (root / path).unlink()
+    for path in (
+        "cnpg/files/audit-certificates.yaml",
+        "cnpg/templates/cnpg-capture-clients.yaml",
+        "cnpg/templates/cnpg-item-reader.yaml",
+        "cnpg/templates/cnpg-kind-audit.yaml",
+        "cnpg/templates/cnpg-kind-instances.yaml",
+        "cnpg/templates/cnpg-native-audit.yaml",
+        "cnpg/templates/cnpg-qualification-readback.yaml",
+        "openbao/templates/cnpg-writer-fence.yaml",
+        "openbao/templates/database-native-audit.yaml",
+    ):
+        (root / "deploy/platform" / path).unlink()
+    for path, data in v76_inputs().items():
+        if path.startswith(("deploy/", "internal/dborderowner/")):
+            (root / path).write_bytes(data)
+    return root
+
+
+def v76_chart_members(item):
+    files = NAMESPACE_CHARTS["members"](v76_chart_source(), item)
+    if item.domain == "cnpg":
+        del files["templates/platform/consumer-ca.yaml"]
+    return files
+
+
+@cache
+def v76_charts():
+    result = {}
+    for item in NAMESPACE_CHARTS["installations"](v76_chart_source()):
+        path = "deploy/platform/helm/" + item.archive
+        raw = NAMESPACE_CHARTS["package_members"](item.chart, v76_chart_members(item))
+        if hashlib.sha256(raw).hexdigest() != HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][76][path]:
+            raise ValueError(f"historical namespace chart does not match v76: {path}")
+        result[path] = raw
+    return result
+
+
+@cache
 def v75_inputs():
     # Reverse the exact delta from 8d2da9c60c902499aee0a45be8b41069a445b957.
-    previous = archived_inputs(75, {})
+    previous = archived_inputs(75, v76_inputs())
     return checked_inputs(previous, "df830ed75121ef26c73417e7d1a779d4bd1f2f5177af833e4cd0ea81efe063d6")
 
 
 @cache
 def v74_inputs():
     # Recover 8c4cde42d5b3f9a69966d884dd0f7f0d67926579 from its direct successor.
-    previous = archived_inputs(74, v75_inputs())
+    previous = archived_inputs(74, v76_inputs() | v75_inputs())
     # The receipt-read patch appends to the complete v74 Kaname runtime patch.
     previous[KANAME_RUNTIME_PATCH] = (SCRIPTS.parent / KANAME_RUNTIME_PATCH).read_bytes()[:976488]
     return checked_inputs(previous, "6ecdd6b8bfd29030c1e9b3e158c4d368fe5e2be7d8a3dc7233900c360ec97645")
 
 
 def v74_source_bytes(path):
-    inputs = v75_inputs() | v74_inputs()
+    inputs = v76_inputs() | v75_inputs() | v74_inputs()
     return inputs[path] if path in inputs else (SCRIPTS.parent / path).read_bytes()
 
 
@@ -885,7 +944,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
             item, = (entry for entry in NAMESPACE_CHARTS["installations"](source)
                      if entry.archive == Path(path).name)
             files = (self.archived_kaname_members(item, V59_KANAME_INSTALLATION)
-                     if item.domain == "kaname" else NAMESPACE_CHARTS["members"](source, item))
+                     if item.domain == "kaname" else v76_chart_members(item))
             if path == PLATFORM_OBSERVABILITY_CHART:
                 # v71 through v75 shared the container-timestamp Vector template.
                 member = MANAGED_VECTOR_TEMPLATE.removeprefix("deploy/platform/observability/")
@@ -926,7 +985,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
 
     def archived_kaname_members(self, item, installation):
         previous = self.archived_kaname_installation(item, installation)
-        files = NAMESPACE_CHARTS["members"](SCRIPTS.parent, previous)
+        files = v76_chart_members(previous)
         files.update({name: v74_inputs()[KANAME_PLATFORM_ROOT + name] for name in KANAME_PLATFORM_INPUTS})
         return files
 
@@ -950,7 +1009,30 @@ class ReleaseComponentsFixture(unittest.TestCase):
             self.assertEqual(archive.extractfile("iori-kaname/files/migration-version").read(), migration)
             self.assertEqual(archive.extractfile("iori-kaname/files/kaname/PROVENANCE").read(), provenance)
 
+    def downgrade_to_v76(self):
+        self.assertEqual(self.metadata["version"], 77)
+        self.remove_last_migration(HELM_INVENTORY["ENVIRONMENT_RESERVATION_DELETION_MIGRATION"],
+                                   "environmentReservationDeletionSQL")
+        site = self.metadata["siteAssets"]
+        for path in HELM_INVENTORY["V77_HELM_ADDITIONS"]:
+            (self.bundle / path).unlink()
+            del site[path]
+        previous = v76_inputs()
+        for path in (previous.keys() & site.keys()) - {KIND_RUNBOOK}:
+            self.replace_site_asset(path, previous[path])
+        book = HELM_INVENTORY["kind_runbook"](
+            previous[KIND_RUNBOOK].decode("utf-8"), REVISION, self.metadata["components"], 76,
+        )
+        self.replace_site_asset(KIND_RUNBOOK, book.encode("utf-8"))
+        for path, raw in v76_charts().items():
+            if site[path]["sha256"] != HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][76][path]:
+                self.replace_site_asset(path, raw)
+        self.metadata["version"] = 76
+        self.update_bundle()
+
     def downgrade_to_v75(self):
+        if self.metadata["version"] == 77:
+            self.downgrade_to_v76()
         self.assertEqual(self.metadata["version"], 76)
         previous = v75_inputs()
         for path in previous.keys() & self.metadata["siteAssets"].keys():
@@ -972,7 +1054,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v74(self):
-        if self.metadata["version"] == 76:
+        if self.metadata["version"] in (76, 77):
             self.downgrade_to_v75()
         self.assertEqual(self.metadata["version"], 75)
         previous = v74_inputs()
@@ -6180,6 +6262,10 @@ class ReleaseComponentsV75Test(ReleaseComponentsFixture):
 
 
 class ReleaseComponentsV76Test(ReleaseComponentsFixture):
+    def setUp(self):
+        super().setUp()
+        self.downgrade_to_v76()
+
     def test_managed_access_time_and_controller_enrollment_are_pinned_together(self):
         self.assertEqual(self.metadata["version"], 76)
         versions = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
@@ -6213,6 +6299,58 @@ class ReleaseComponentsV76Test(ReleaseComponentsFixture):
                     self.assertIn(f"unexpected namespace chart digest: {name}", result.stderr)
                     self.replace_site_asset(name, original)
             self.update_bundle()
+
+
+class ReleaseComponentsV77Test(ReleaseComponentsFixture):
+    def test_managed_postgres_install(self):
+        self.assertEqual(self.metadata["version"], 77)
+        versions = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
+        self.assertEqual(versions[77].keys(), versions[76].keys())
+        changed = {Path(name).name for name in versions[77] if versions[77][name] != versions[76][name]}
+        self.assertEqual(changed, {"iori-0.2.0.tgz"} | {f"iori-{domain}-0.2.0.tgz" for domain in
+                         ("cnpg", "envoy", "kaname", "kyverno", "observability", "oci-publish", "openbao", "zot")})
+        evidence = runpy.run_path(str(SCRIPTS / "release-evidence.py"))
+        self.assertEqual(evidence["COMPONENTS"][77], set(self.metadata["components"]))
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220020000")
+        book = (self.bundle / KIND_RUNBOOK).read_text()
+        self.assertEqual(sum(line.startswith("helm install --create-namespace --wait ") for line in book.splitlines()), 11)
+        for flag in ("--set cnpgWriterFence.enabled=true", "--set managedQualification.kindAudit=true",
+                     "--set databaseOrder.nativeRuntime=true", "--set databaseOrder.kindWriterFence=true"):
+            self.assertIn(flag, book)
+        members = self.iori_chart_members()
+        for source in HELM_INVENTORY["V77_HELM_ADDITIONS"]:
+            if source.startswith("deploy/iori/"):
+                self.assertEqual(members[source.removeprefix("deploy/iori/")], (self.bundle / source).read_bytes())
+        for check in (self.verify, self.render):
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_earlier_chart_policy_and_sql_after_rechecksumming(self):
+        for name, raw in (
+            (PLATFORM_IORI_CHART, v76_charts()[PLATFORM_IORI_CHART]),
+            ("deploy/platform/helm/iori-cnpg-0.2.0.tgz", v76_charts()["deploy/platform/helm/iori-cnpg-0.2.0.tgz"]),
+            *((path, v76_inputs()[path]) for path in (HELM_INVENTORY["KIND_CNPG_AUDIT_POLICY"],
+                                                      "internal/dborderowner/qualification.sql",
+                                                      "internal/dborderowner/scope_provider.sql")),
+        ):
+            with self.subTest(path=name):
+                original = (self.bundle / name).read_bytes()
+                self.assertNotEqual(raw, original)
+                self.replace_site_asset(name, raw)
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(name, result.stderr)
+                self.replace_site_asset(name, original)
+                self.update_bundle()
+
+    def test_requires_the_environment_reservation_deletion_migration(self):
+        self.remove_last_migration(HELM_INVENTORY["ENVIRONMENT_RESERVATION_DELETION_MIGRATION"],
+                                   "environmentReservationDeletionSQL")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("environment reservation deletion", result.stderr)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):
