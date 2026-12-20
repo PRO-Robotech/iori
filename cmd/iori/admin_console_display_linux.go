@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
 const adminConsoleVerbs = "help --help -h exit put get describe top account member grant auth app env spec operation status logs deploy rollback promote resume secret config image web project workload audit"
@@ -107,7 +108,12 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 			}
 			grantBindingSeen = true
-		case resource == "" && adminConsoleWord(verb, "account member grant auth app env spec operation secret config image web project workload audit help", false):
+		case verb == "web" && resource == "":
+			if !adminConsoleWord(word, "check", partial) {
+				return offset
+			}
+			resource = word
+		case resource == "" && adminConsoleWord(verb, "account member grant auth app env spec operation secret config image project workload audit help", false):
 			if !adminConsoleWord(word, adminConsoleSubcommands+" "+adminConsoleVerbs, partial) {
 				return offset
 			}
@@ -190,6 +196,14 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if verb == "auth" && subcommand == "status" && name == "account" {
 		return "account-ref", true
 	}
+	if verb == "web" && subcommand == "check" {
+		switch {
+		case adminConsoleWord(flag, "--component", partial):
+			return "component-id", true
+		case adminConsoleWord(flag, "--notes-token-file", partial):
+			return "hidden", true
+		}
+	}
 	if verb == "status" && name == "env" {
 		return "env-ref", true
 	}
@@ -265,6 +279,8 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 		return teamGrantRoleID(word) != ""
 	case "grant-binding":
 		return ids.IsValid(resourceArgument("grant", word), "acb")
+	case "component-id":
+		return spec.ValidComponentID(word) || partial && strings.HasSuffix(word, "-") && spec.ValidComponentID(word+"a")
 	case "controller-id":
 		return ids.IsValid(word, "sva")
 	case "assignment-generation":
