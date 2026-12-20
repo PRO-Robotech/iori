@@ -19,11 +19,13 @@ const (
 	CNPGMigrationStageVaultNamespace = dbordereffect.DatabaseEnrollmentParentNamespace + "/migration"
 	CNPGMigrationStageIssuerRole     = "iori-db-migration-stage-issuer"
 	CNPGMigrationStageIssuerAudience = "iori://kind/" + CNPGMigrationStageIssuerRole
+	CNPGMigrationStageReaderRole     = "iori-db-migration-stage-reader"
+	CNPGMigrationStageReaderAudience = "iori://kind/" + CNPGMigrationStageReaderRole
 )
 
-func cnpgMigrationStageActor() FoundationRole {
+func cnpgMigrationStageActor(name string) FoundationRole {
 	actor := FoundationAuditor()
-	actor.Name = CNPGMigrationStageIssuerRole
+	actor.Name = name
 	return actor
 }
 
@@ -32,7 +34,34 @@ func cnpgMigrationStageActor() FoundationRole {
 func PlanCNPGMigrationStageIssuer() (DatabaseEnrollmentKubernetesRole, error) {
 	const stage = "migration/"
 	const suffix = dbordereffect.CNPGMigrationStageRolePrefix + "*"
-	role := cnpgMigrationStageActor()
+	policy := map[string]databaseEnrollmentACL{
+		stage + "sys/policies/acl/" + suffix: databaseEnrollmentWrite(map[string][]any{
+			"policy": {}, "cas": {"-1"}, "cas_required": {true},
+		}),
+		stage + "auth/token/roles/" + suffix: databaseEnrollmentWrite(map[string][]any{
+			"allowed_policies": {suffix}, "disallowed_policies": {"default"}, "orphan": {true}, "renewable": {false},
+			"token_type": {"service"}, "token_no_default_policy": {true}, "token_num_uses": {"1"}, "token_explicit_max_ttl": {"5s"},
+		}),
+		stage + "auth/token/create/" + suffix: databaseEnrollmentWrite(map[string][]any{
+			"policies": {suffix}, "ttl": {"1s", "2s", "3s", "4s", "5s"}, "explicit_max_ttl": {"1s", "2s", "3s", "4s", "5s"},
+			"type": {"service"}, "num_uses": {"1"}, "renewable": {"false"}, "no_default_policy": {"true"},
+		}, "sudo"),
+	}
+	return planCNPGMigrationStageLogin(CNPGMigrationStageIssuerRole, policy)
+}
+
+// PlanCNPGMigrationStageReader grants readback only inside the migration
+// namespace. An ACL's write parameters apply to reads on the same path.
+func PlanCNPGMigrationStageReader() (DatabaseEnrollmentKubernetesRole, error) {
+	const suffix = dbordereffect.CNPGMigrationStageRolePrefix + "*"
+	return planCNPGMigrationStageLogin(CNPGMigrationStageReaderRole, map[string]databaseEnrollmentACL{
+		"migration/sys/policies/acl/" + suffix: databaseEnrollmentRead(),
+		"migration/auth/token/roles/" + suffix: databaseEnrollmentRead(),
+	})
+}
+
+func planCNPGMigrationStageLogin(roleName string, policy map[string]databaseEnrollmentACL) (DatabaseEnrollmentKubernetesRole, error) {
+	role := cnpgMigrationStageActor(roleName)
 	parameters := databaseEnrollmentKubernetesParameters(role.Name, role.Audience())
 	ttl := min(30*time.Second, databaseOfferReaderTTL).String()
 	parameters["token_ttl"], parameters["token_max_ttl"], parameters["token_explicit_max_ttl"] = ttl, ttl, ttl
@@ -40,19 +69,6 @@ func PlanCNPGMigrationStageIssuer() (DatabaseEnrollmentKubernetesRole, error) {
 	roleBody, err := json.Marshal(parameters)
 	if err != nil {
 		return DatabaseEnrollmentKubernetesRole{}, dborderowner.ErrUnavailable
-	}
-	policy := map[string]databaseEnrollmentACL{
-		stage + "sys/policies/acl/" + suffix: databaseEnrollmentWrite(map[string][]any{
-			"policy": {}, "cas": {"-1"}, "cas_required": {true},
-		}, "read"),
-		stage + "auth/token/roles/" + suffix: databaseEnrollmentWrite(map[string][]any{
-			"allowed_policies": {suffix}, "disallowed_policies": {"default"}, "orphan": {true}, "renewable": {false},
-			"token_type": {"service"}, "token_no_default_policy": {true}, "token_num_uses": {"1"}, "token_explicit_max_ttl": {"5s"},
-		}, "read", "sudo"),
-		stage + "auth/token/create/" + suffix: databaseEnrollmentWrite(map[string][]any{
-			"policies": {suffix}, "ttl": {"1s", "2s", "3s", "4s", "5s"}, "explicit_max_ttl": {"1s", "2s", "3s", "4s", "5s"},
-			"type": {"service"}, "num_uses": {"1"}, "renewable": {"false"}, "no_default_policy": {"true"},
-		}, "sudo"),
 	}
 	document, err := json.Marshal(map[string]any{"path": policy})
 	if err != nil {
@@ -68,11 +84,12 @@ func PlanCNPGMigrationStageIssuer() (DatabaseEnrollmentKubernetesRole, error) {
 }
 
 // CNPGMigrationStagePlatformLogin runs only in openbao-platform-controller.
-// The controller uses two projected Kubernetes tokens pinned to its Pod, plus
+// The controller uses projected Kubernetes tokens pinned to its Pod, plus
 // the installed OpenBao server identity. It authenticates without a stored key.
 type CNPGMigrationStagePlatformLogin struct {
 	InstallationID   string
 	Projection       DatabaseOfferReadConfig
+	ReadTokenFile    string
 	ServerSPKISHA256 [sha256.Size]byte
 }
 
@@ -92,8 +109,17 @@ func (c CNPGMigrationStagePlatformLogin) Credential(ctx context.Context, claim d
 	}
 	ctx, cancel := context.WithTimeout(ctx, databaseOfferReaderTTL)
 	defer cancel()
-	actor := cnpgMigrationStageActor()
-	jwt, uid, projectedUntil, err := c.Projection.projectedReaderFor(ctx, actor.Audience(), actor)
+	projection := c.Projection
+	actor := cnpgMigrationStageActor(CNPGMigrationStageIssuerRole)
+	if method == http.MethodGet {
+		actor = cnpgMigrationStageActor(CNPGMigrationStageReaderRole)
+		projection.OfferTokenFile = c.ReadTokenFile
+	}
+	if !databaseOfferMaterialPaths(projection.OpenBaoCAFile, projection.KubernetesTokenFile, projection.OfferTokenFile) ||
+		c.ReadTokenFile == c.Projection.OfferTokenFile {
+		return empty, dborderowner.ErrDenied
+	}
+	jwt, uid, projectedUntil, err := projection.projectedReaderFor(ctx, actor.Audience(), actor)
 	if err != nil {
 		return empty, dborderowner.ErrUnavailable
 	}
