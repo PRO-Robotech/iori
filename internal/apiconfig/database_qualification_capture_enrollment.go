@@ -69,7 +69,7 @@ func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if !audit.coverage.Armed() || r.Context().Err() != nil {
+		if !audit.armed(r.Context()) || r.Context().Err() != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -166,6 +166,9 @@ func (p databaseQualificationCaptureEnrollment) readConfig(cnpg *AssignmentDatab
 // Use the same native coverage and lifecycle barrier as CREATE cuts, without
 // opening the external CREATE reader to qualification selectors.
 func (a *cnpgAuditCutAuthority) qualificationAudit(path string, key ed25519.PublicKey) dbordereffect.ReadCNPGQualificationAudit {
+	if a.kind != nil {
+		return a.kindQualificationAudit
+	}
 	return func(ctx context.Context, q dbordereffect.CNPGQualificationAuditQuery) (dbordereffect.CNPGQualificationAuditBatch, error) {
 		source, err := dbordereffect.NewCNPGNativeAuditSource(dbordereffect.CNPGNativeAuditSourceConfig{
 			APIServer: a.epoch.APIServer, Namespace: q.Target.NamespaceTarget, Path: path,

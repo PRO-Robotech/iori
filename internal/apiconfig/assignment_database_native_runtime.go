@@ -97,10 +97,13 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 		bao.AuditClockUncertainty.Value() < 0 || bao.AuditClockUncertainty.Value() >= 15*time.Second {
 		return nil, dborderowner.ErrInvalid
 	}
-	files := []string{p.CNPGFile, dir.GuardConfigFile, dir.Listen.CertificateFile, dir.Listen.KeyFile, cfg.DatabaseOrderAudit.AuditFile,
+	files := []string{p.CNPGFile, dir.GuardConfigFile, dir.Listen.CertificateFile, dir.Listen.KeyFile,
 		cfg.DatabaseOrderAudit.ItemReader.TokenFile, bao.Ports.GrantPublicKeyFile, bao.FingerprintKeyFile, bao.IssuanceSeedFile,
 		bao.IssuancePublicKeyFile, bao.EnrollmentLeasePublicKeyFile, kube + "token", kube + "database-offer-token",
 		kube + "database-enrollment-token", kube + "database-audit-token"}
+	if cfg.DatabaseOrderAudit.AuditFile != "" || cfg.DatabaseOrderAudit.KindConfigurationSHA256 == "" {
+		files = append(files, cfg.DatabaseOrderAudit.AuditFile)
+	}
 	if !distinctAssignmentDatabaseFiles(nil, files...) {
 		return nil, dborderowner.ErrInvalid
 	}

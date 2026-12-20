@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -27,10 +28,12 @@ const (
 // stream read-only. The authority certifies the exact prefix for each challenge
 // only after it confirms continuous native coverage on the pinned API server.
 type assignmentDatabaseOrderAudit struct {
-	Owner        ReadOwner                          `json:"owner"`
-	AuditFile    string                             `json:"auditFile"`
-	CutPublicKey string                             `json:"cutPublicKey"`
-	ItemReader   *assignmentDatabaseOrderItemReader `json:"itemReader,omitempty"`
+	Owner                   ReadOwner                          `json:"owner"`
+	AuditFile               string                             `json:"auditFile,omitempty"`
+	KindConfigurationSHA256 string                             `json:"kindConfigurationSha256,omitempty"`
+	KindPeerSPKISHA256      string                             `json:"kindPeerSpkiSha256,omitempty"`
+	CutPublicKey            string                             `json:"cutPublicKey"`
+	ItemReader              *assignmentDatabaseOrderItemReader `json:"itemReader,omitempty"`
 }
 
 type assignmentDatabaseOrderItemReader struct {
@@ -51,18 +54,25 @@ type assignmentDatabaseAuditResponse struct {
 }
 
 type assignmentDatabaseOrderAuditReader struct {
-	path       string
-	key        ed25519.PublicKey
-	client     *ownerhttp.Client
-	itemReader assignmentDatabaseOrderItemReader
-	timeout    time.Duration
+	path              string
+	kindConfiguration [sha256.Size]byte
+	key               ed25519.PublicKey
+	client            *ownerhttp.Client
+	itemReader        assignmentDatabaseOrderItemReader
+	timeout           time.Duration
 }
 
 func (cfg *assignmentDatabaseOrderAudit) open(budget time.Duration, claims *controllerEndpointClaims) (*assignmentDatabaseOrderAuditReader, error) {
 	if cfg == nil {
 		return nil, nil
 	}
-	if !validMaterialPath(cfg.AuditFile) || cfg.AuditFile == cfg.Owner.TLS.CertificateFile || cfg.AuditFile == cfg.Owner.TLS.KeyFile ||
+	var zero [sha256.Size]byte
+	kindConfig, kindPeer := cnpgAuditSHA256(cfg.KindConfigurationSHA256), cnpgAuditSHA256(cfg.KindPeerSPKISHA256)
+	if cfg.KindConfigurationSHA256 != "" || cfg.KindPeerSPKISHA256 != "" {
+		if kindConfig == zero || kindPeer == zero || cfg.AuditFile != "" || cfg.ItemReader == nil {
+			return nil, errors.New("Kind CNPG observation requires its own policy, serving pin and item reader")
+		}
+	} else if !validMaterialPath(cfg.AuditFile) || cfg.AuditFile == cfg.Owner.TLS.CertificateFile || cfg.AuditFile == cfg.Owner.TLS.KeyFile ||
 		cfg.AuditFile == cfg.Owner.TLS.CAFile {
 		return nil, errors.New("database order audit requires a separate protected native audit file")
 	}
@@ -79,7 +89,7 @@ func (cfg *assignmentDatabaseOrderAudit) open(budget time.Duration, claims *cont
 	if err != nil || key.Equal(ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))) {
 		return nil, errors.New("database order audit requires an independent audit-cut signing key")
 	}
-	transport, pin, err := loadControllerEndpoint(cfg.Owner, budget)
+	transport, pin, err := loadV2ControllerEndpoint(cfg.Owner, budget)
 	if err != nil {
 		return nil, errors.New("could not load the database order audit authority transport")
 	}
@@ -90,13 +100,20 @@ func (cfg *assignmentDatabaseOrderAudit) open(budget time.Duration, claims *cont
 	transport.Path = assignmentDatabaseAuditPath
 	transport.RequestLimit = assignmentDatabaseAuditLimit
 	transport.ResponseLimit = assignmentDatabaseAuditLimit
+	if kindConfig != zero {
+		if kindPeer == sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
+			return nil, dborderowner.ErrDenied
+		}
+		transport.PeerSPKISHA256 = kindPeer
+		transport.ResponseLimit = cnpgKindObservationLimit
+	}
 	transport.MinTLSVersion = tls.VersionTLS13
 	transport.CancelDialWithRequest = true
 	client, err := ownerhttp.New(transport)
 	if err != nil {
 		return nil, errors.New("could not open the database order audit authority transport")
 	}
-	return &assignmentDatabaseOrderAuditReader{path: cfg.AuditFile, key: key, client: client, itemReader: itemReader, timeout: budget}, nil
+	return &assignmentDatabaseOrderAuditReader{path: cfg.AuditFile, kindConfiguration: kindConfig, key: key, client: client, itemReader: itemReader, timeout: budget}, nil
 }
 
 func (r *assignmentDatabaseOrderAuditReader) readCut(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery,
@@ -144,12 +161,23 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 	if !cnpg.Guard.CoversWriter(cnpg.Writer, cnpg.Observer.WebhookName) || cnpg.Observer.Namespace != cnpg.Writer.Namespace {
 		return dborderowner.ErrDenied
 	}
-	source, err := dbordereffect.NewCNPGNativeAuditSource(dbordereffect.CNPGNativeAuditSourceConfig{
-		APIServer: cnpg.Guard.APIServer(), Namespace: cnpg.Writer.Namespace, Path: r.path,
-		CutPublicKey: r.key, ReadCut: r.readCut,
-	})
-	if err != nil {
-		return err
+	var read dbordereffect.ReadCNPGCreateAudit
+	if r.kindConfiguration != ([sha256.Size]byte{}) {
+		epoch := dbordereffect.CNPGNativeAuditCoverageEpoch{APIServer: cnpg.Guard.APIServer(), Namespace: cnpg.Writer.Namespace, ConfigurationSHA256: r.kindConfiguration}
+		observation, err := dbordereffect.NewCNPGKindCreateAudit(epoch, r.key, r.readKindObservation)
+		if err != nil {
+			return err
+		}
+		read = observation
+	} else {
+		source, err := dbordereffect.NewCNPGNativeAuditSource(dbordereffect.CNPGNativeAuditSourceConfig{
+			APIServer: cnpg.Guard.APIServer(), Namespace: cnpg.Writer.Namespace, Path: r.path,
+			CutPublicKey: r.key, ReadCut: r.readCut,
+		})
+		if err != nil {
+			return err
+		}
+		read = source.ReadCreateAudit
 	}
 	if r.itemReader != (assignmentDatabaseOrderItemReader{}) {
 		if cnpg.Observer.ReadItem != nil || cnpg.Observer.VerifyNamespace != nil || cnpg.Writer.VerifyNamespace == nil {
@@ -169,7 +197,7 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 	// The guard is already loaded from the enrolled profile. Reuse the same
 	// instance when the owner starts so the writer and its audit share a pin.
 	runtime.GuardConfigFile = ""
-	cnpg.Observer.ReadAudit = bindAssignmentDatabaseRead(lifetime, source.ReadCreateAudit)
+	cnpg.Observer.ReadAudit = bindAssignmentDatabaseRead(lifetime, read)
 	return nil
 }
 

@@ -313,3 +313,14 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	raw = nil
 	return CNPGNativeAuditCut{CoveredFrom: w.start, CoveredThrough: through, ObservedAt: observed, PrefixBytes: w.size, PrefixSHA256: w.digest}, result, nil
 }
+
+// IntakeReady tracks local lifetime only. Reading evidence always requires
+// two fresh samples irrespective of the last successful readiness check.
+func (w *CNPGKindAuditWindow) IntakeReady() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.failed && w.file != nil
+}

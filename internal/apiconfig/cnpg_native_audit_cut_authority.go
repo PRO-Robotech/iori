@@ -60,6 +60,7 @@ type cnpgAuditBarrierRequest struct {
 
 type cnpgAuditCutAuthority struct {
 	coverage    *dbordereffect.CNPGNativeAuditCoverage
+	kind        *dbordereffect.CNPGKindAuditWindow
 	epoch       dbordereffect.CNPGNativeAuditCoverageEpoch
 	webhookName string
 	signingKey  ed25519.PrivateKey
@@ -96,6 +97,10 @@ func (a *cnpgAuditCutAuthority) serveCut(w http.ResponseWriter, r *http.Request)
 	if !readCNPGNativeAuditPacket(w, r, &request) {
 		return
 	}
+	if a.kind != nil {
+		a.serveKindObservation(w, r, request)
+		return
+	}
 	if request.Version != 1 || !jwsv1.ValidJTI(request.Query.Challenge) ||
 		request.Query.Create == (dbordereffect.CNPGCreateAuditQuery{}) ||
 		request.Query.Qualification != (dbordereffect.CNPGQualificationAuditQuery{}) {
@@ -125,7 +130,7 @@ func (a *cnpgAuditCutAuthority) serveArmed(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusBadRequest)
 	case request.Epoch != a.epoch:
 		w.WriteHeader(http.StatusForbidden)
-	case !a.coverage.Armed() || r.Context().Err() != nil:
+	case !a.armed(r.Context()) || r.Context().Err() != nil:
 		w.WriteHeader(http.StatusServiceUnavailable)
 	default:
 		w.WriteHeader(http.StatusNoContent)
@@ -143,7 +148,7 @@ func (a *cnpgAuditCutAuthority) serveOps(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path == "/readyz" && !a.coverage.IntakeReady() {
+	if r.URL.Path == "/readyz" && !a.intakeReady() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
