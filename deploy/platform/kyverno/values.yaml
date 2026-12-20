@@ -41,6 +41,8 @@ kyverno:
       - name: iori-zot-helper
         emptyDir:
           sizeLimit: 128Mi
+      - name: iori-registry-helper-no-api-token
+        emptyDir: {}
       - name: iori-zot-verifier
         projected:
           defaultMode: 288

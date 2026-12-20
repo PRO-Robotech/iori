@@ -11,3 +11,10 @@
                 (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` ($helper.image | default ""))) -}}
   {{- fail "Kyverno requires the pinned Iori registry helper and its install command" -}}
 {{- end -}}
+{{- $isolation := "iori-registry-helper-no-api-token" -}}
+{{- $mounts := list (dict "name" "iori-zot-helper" "mountPath" "/run/iori/registry-helper")
+                    (dict "name" $isolation "mountPath" "/var/run/secrets/kubernetes.io/serviceaccount" "readOnly" true) -}}
+{{- if not (and (deepEqual $helper.volumeMounts $mounts)
+                (has (dict "name" $isolation "emptyDir" (dict)) .Values.kyverno.admissionController.extraVolumes)) -}}
+  {{- fail "Kyverno registry helper requires an empty read-only volume at the Kubernetes token path" -}}
+{{- end -}}

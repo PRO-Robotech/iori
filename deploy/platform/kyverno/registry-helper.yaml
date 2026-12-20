@@ -20,3 +20,6 @@ kyverno:
         volumeMounts:
           - name: iori-zot-helper
             mountPath: /run/iori/registry-helper
+          - name: iori-registry-helper-no-api-token
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
