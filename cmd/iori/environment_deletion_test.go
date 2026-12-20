@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -24,6 +25,7 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 
 	"github.com/PRO-Robotech/iori/internal/ioricred"
+	"github.com/PRO-Robotech/iori/internal/registrationrecovery"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
@@ -115,11 +117,15 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 		permit             = "fixture.intent.proof"
 		withdrawalReceipt  = "fixture.receipt.proof"
 		instant            = "2026-12-20T00:00:00Z"
+		name               = "delete-and-recreate"
+		recreated          = "ien-00000000000000009"
 	)
 	dir := protectedFixtureDir(t)
+	t.Chdir(dir)
+	console := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("XDG_STATE_HOME", dir)
-	t.Setenv("IORI_PROFILE", "fixture")
+	t.Setenv("IORI_PROFILE", "default")
 	if _, present := os.LookupEnv("IORI_TOKEN_FILE"); present {
 		t.Setenv("IORI_TOKEN_FILE", "")
 		if err := os.Unsetenv("IORI_TOKEN_FILE"); err != nil {
@@ -131,7 +137,8 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	opID := ids.NewID("ior")
-	var prepare, complete, reads, withdrawals atomic.Int32
+	firstReservation, secondReservation := ids.NewID("ior"), ids.NewID("ior")
+	var prepare, complete, reads, withdrawals, reservations atomic.Int32
 	coords := fmt.Sprintf(`{"accountId":%q,"projectId":%q,"applicationId":%q,"environmentId":%q}`,
 		account, reservationProject, reservationApp, reservationEnv)
 	done := fmt.Sprintf(`{"id":%q,"done":true,"createdAt":%q,"modifiedAt":%q,"createdBy":%q,"principalType":"user","principalId":%q,`+
@@ -173,6 +180,30 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 			return
 		}
 		var body map[string]string
+		if r.Method == http.MethodPost && r.URL.Path == "/iori/v1/environments" {
+			if r.Header.Get("Idempotency-Key") == "" || json.NewDecoder(r.Body).Decode(&body) != nil ||
+				body["applicationId"] != reservationApp || body["name"] != name ||
+				!registrationrecovery.ValidProfile(body["recoveryProfile"]) {
+				t.Error("admin did not reserve the named environment in the same application")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			id, operation := reservationEnv, firstReservation
+			if reservations.Add(1) > 1 {
+				if complete.Load() != 1 {
+					t.Error("admin released the name before confirmed withdrawal")
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				id, operation = recreated, secondReservation
+			}
+			receipt := reservationOperation("env", operation, reservationProject, reservationApp, subject)
+			receipt = strings.ReplaceAll(receipt, reservationEnv, id)
+			receipt = strings.ReplaceAll(receipt, `"accountId":"account"`, `"accountId":"fixture-account"`)
+			receipt = strings.Replace(receipt, `,"environment":`, fmt.Sprintf(`,"recoveryProfile":%q,"environment":`, body["recoveryProfile"]), 1)
+			fmt.Fprint(w, receipt)
+			return
+		}
 		if r.Method != http.MethodPost || r.Header.Get("Idempotency-Key") == "" ||
 			json.NewDecoder(r.Body).Decode(&body) != nil || body["applicationId"] != reservationApp || body["expectedRevision"] != "2" {
 			t.Error("Iori request changed the application, revision or mutation envelope")
@@ -222,7 +253,7 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(paths, "fixture.json"), raw)
+	writeFixture(t, filepath.Join(paths, "default.json"), raw)
 	writeLogin := func(path string, pathErr error, portal, client, token string) {
 		t.Helper()
 		if pathErr != nil {
@@ -234,15 +265,26 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 			t.Fatal("cannot save test browser credential")
 		}
 	}
-	path, err := credentialPath("fixture")
+	path, err := credentialPath("default")
 	writeLogin(path, err, cfg.PortalURL, primaryClient, primaryBearer)
+
+	reserve := func(intent, environment, operation string) {
+		t.Helper()
+		var out, diag bytes.Buffer
+		args := []string{"env", "create", "--app", "app/" + reservationApp, "--name", name, "--reserve-only", "--intent-file", intent}
+		if code := runAttachedAdminCommand(console, args, &out, &diag); code != 0 ||
+			!strings.Contains(out.String(), environment) || !strings.Contains(out.String(), operation) {
+			t.Fatalf("admin returned %d for reserve: %s", code, &diag)
+		}
+	}
+	reserve("first.intent.json", reservationEnv, firstReservation)
 
 	const env = "env/" + reservationEnv
 	args := []string{"delete", env, "--app", reservationApp, "--if-revision", "2", "--confirm", env}
 	invoke := func(want int) (string, string) {
 		t.Helper()
 		var out, diag bytes.Buffer
-		if got := run(t.Context(), args, &out, &diag); got != want {
+		if got := runAttachedAdminCommand(console, args, &out, &diag); got != want {
 			t.Fatalf("exit %d, want %d: %s", got, want, diag.String())
 		}
 		for _, sensitive := range []string{primaryBearer, registrationBearer, permit, withdrawalReceipt} {
@@ -255,7 +297,7 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 	if out, diag := invoke(3); out != "" || !strings.Contains(diag, "auth login --registration --acr 2") || prepare.Load() != 0 {
 		t.Fatal("missing registration login prepared a deletion")
 	}
-	path, err = registrationCredentialPath("fixture")
+	path, err = registrationCredentialPath("default")
 	writeLogin(path, err, cfg.Registration.PortalURL, registrationClient, registrationBearer)
 	if out, diag := invoke(10); out != "" || !strings.Contains(diag, opID) || complete.Load() != 0 {
 		t.Fatal("lost Kaname reply reported completion or didn't identify the pending operation")
@@ -267,5 +309,11 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 	if !strings.Contains(out, env+" deleted") || !strings.Contains(out, opID) || diag != "" ||
 		prepare.Load() != 3 || complete.Load() != 1 || withdrawals.Load() != 2 || reads.Load() != 1 {
 		t.Fatal("retry did not recover the original durable operation")
+	}
+	reserve("second.intent.json", recreated, secondReservation)
+	out, diag = invoke(0)
+	if !strings.Contains(out, env+" deleted") || !strings.Contains(out, opID) || diag != "" ||
+		reservations.Load() != 2 || withdrawals.Load() != 2 || complete.Load() != 1 {
+		t.Fatal("repeating deletion of the retired ID affected the new name reservation")
 	}
 }
