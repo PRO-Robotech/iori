@@ -63,6 +63,11 @@ func TestNotesRenderArguments(t *testing.T) {
 }
 
 func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
+	// Read the shipped example before the admin session switches to its private directory.
+	template, err := os.ReadFile("../../examples/config-secret-postgres/iori.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("IORI_ADMIN_NOTES_IMAGE", fixtureNotesSource)
 	f := newNotesRenderFixture(t)
 	configured, signIn := f.configureNotes()
@@ -153,8 +158,24 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 				len(declaration.GetComponents()) != 1 {
 				t.Fatal("could not re-read the exact final Notes declaration", err)
 			}
+			example := strings.NewReplacer(
+				"registry.example.com/demo/iori-notes@sha256:REPLACE_WITH_IMAGE_DIGEST", fixtureImportImage,
+				"REPLACE_WITH_CONFIG_ID", notesFixtureConfig, "REPLACE_WITH_CONFIG_VERSION", "2",
+				"REPLACE_WITH_SECRET_ID", notesFixtureSecret, "REPLACE_WITH_SECRET_VERSION", "5",
+				"REPLACE_WITH_DATABASE_SOURCE_ID", f.source, "REPLACE_WITH_DATABASE_VERSION", f.dbVersion,
+			).Replace(string(template))
+			samplePath := t.TempDir() + "/iori.yaml"
+			writeFixture(t, samplePath, []byte(example))
+			shipped, err := readSpec(samplePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonical, err := spec.NormalizeV1(shipped, spec.Version4)
+			if err != nil || !proto.Equal(declaration, canonical.Spec) {
+				t.Fatal("the shipped application differs from spec render notes", err)
+			}
 			component := declaration.GetComponents()[0]
-			if component.GetKind() != "web" || component.GetSuspended() || component.GetImage() != fixtureImportImage ||
+			if component.GetComponentId() != "app" || component.GetRoute() != nil || component.GetKind() != "web" || component.GetSuspended() || component.GetImage() != fixtureImportImage ||
 				component.GetReadinessProbe().GetPath() != "/readyz" || len(component.GetBindings()) != 4 {
 				t.Fatal("rendered Notes failed to preserve its published image or workload shape")
 			}

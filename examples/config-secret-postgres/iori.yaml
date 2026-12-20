@@ -1,11 +1,11 @@
-# Set image and reference IDs/versions for the selected environment.
-# On the first order, omit the two database bindings until the owner returns a version.
+# Application stage after the Notes order, grants and schema migration.
+# Kind assigns HTTPS to the active web component app when route is omitted.
 schemaVersion: "2"
 databaseRequests:
   - id: notes-db
     class: postgres-small
 components:
-  - componentId: web
+  - componentId: app
     kind: web
     image: "registry.example.com/demo/iori-notes@sha256:REPLACE_WITH_IMAGE_DIGEST"
     replicas: 1
@@ -13,9 +13,6 @@ components:
     readinessProbe:
       port: 8080
       path: /readyz
-    route:
-      id: REPLACE_WITH_ROUTE_ID
-      version: "REPLACE_WITH_ROUTE_VERSION"
     bindings:
       - kind: config
         envName: APP_MARKER
