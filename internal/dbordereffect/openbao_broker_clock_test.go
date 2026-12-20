@@ -47,8 +47,12 @@ func TestOpenBaoBrokerAuditWindowGatesPhysicalPOST(t *testing.T) {
 		wantError           error
 	}{
 		{name: "valid bounded send", walDelay: 20 * time.Millisecond, proofLife: 2 * time.Second, wantIssue: 1, wantConsume: 1, wantPOST: 1},
+		{name: "clock proof is the earliest deadline", walDelay: 20 * time.Millisecond, proofLife: 500 * time.Millisecond,
+			wantIssue: 1, wantConsume: 1, wantPOST: 1},
 		{name: "clock proof too short to attempt", proofLife: 220 * time.Millisecond, wantError: dborderowner.ErrUnavailable},
 		{name: "WAL outcome has no safe audited send window", walDelay: 20 * time.Millisecond, proofLife: 400 * time.Millisecond,
+			wantIssue: 1, wantConsume: 1, wantError: ErrOpenBaoBindingUnconfirmed},
+		{name: "WAL acknowledgement arrives after clock expiry", walDelay: 600 * time.Millisecond, proofLife: 500 * time.Millisecond,
 			wantIssue: 1, wantConsume: 1, wantError: ErrOpenBaoBindingUnconfirmed},
 		{name: "WAL acknowledgement arrives at upper boundary", walDelay: 780 * time.Millisecond, proofLife: 2 * time.Second,
 			wantIssue: 1, wantConsume: 1, wantError: ErrOpenBaoBindingUnconfirmed},
@@ -58,19 +62,32 @@ func TestOpenBaoBrokerAuditWindowGatesPhysicalPOST(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg, order := brokerClockFixture()
+				var proofExpiry, requestDeadline time.Time
 				cfg.AttestAuditClock = func(_ context.Context, query OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error) {
 					now := time.Now()
-					return OpenBaoAuditClockProof{Query: query, MeasuredAt: now, ExpiresAt: now.Add(tc.proofLife)}, nil
+					proofExpiry = now.Add(tc.proofLife)
+					return OpenBaoAuditClockProof{Query: query, MeasuredAt: now, ExpiresAt: proofExpiry}, nil
+				}
+				checkDeadline := func(ctx context.Context, expected time.Time) {
+					t.Helper()
+					if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(expected) {
+						t.Fatalf("operation has deadline %v, want %v", deadline, expected)
+					}
 				}
 				var consumedAt time.Time
 				var issues, consumes, sends int
 				issue := cfg.IssueCredential
 				cfg.IssueCredential = func(ctx context.Context, claim OpenBaoBindingClaim, signed SignedOpenBaoBindingPermit) (OpenBaoBindingCredential, error) {
 					issues++
-					return issue(ctx, claim, signed)
+					deadline := earlierOpenBaoTime(signed.Permit.ExpiresAt, proofExpiry)
+					checkDeadline(ctx, deadline)
+					credential, err := issue(ctx, claim, signed)
+					requestDeadline = earlierOpenBaoTime(deadline, credential.ExpiresAt)
+					return credential, err
 				}
-				broker := brokerFixture(t, cfg, order, func(_ context.Context, permit dborderowner.EffectPermit, request dborderowner.EffectRequest, proof []byte) (dborderowner.EffectDispatch, error) {
+				broker := brokerFixture(t, cfg, order, func(ctx context.Context, permit dborderowner.EffectPermit, request dborderowner.EffectRequest, proof []byte) (dborderowner.EffectDispatch, error) {
 					consumes++
+					checkDeadline(ctx, requestDeadline)
 					result := brokerTestDispatch(permit, request, proof)
 					consumedAt = result.ConsumedAt.UTC()
 					result.ConsumedAt = consumedAt
@@ -79,6 +96,7 @@ func TestOpenBaoBrokerAuditWindowGatesPhysicalPOST(t *testing.T) {
 				})
 				broker.client.Transport = auditClockRoundTrip(func(r *http.Request) (*http.Response, error) {
 					sends++
+					checkDeadline(r.Context(), requestDeadline)
 					// Model the earliest native audit timestamp allowed by the
 					// enrolled clocks. Its uncertainty interval starts at P.
 					auditAt := time.Now().Add(-cfg.AuditClock.MaxAuditEarly)

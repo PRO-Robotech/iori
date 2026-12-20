@@ -233,11 +233,10 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	if err != nil {
 		return OpenBaoBindingReceipt{}, err
 	}
+	ctx, cancelClock := context.WithDeadline(ctx, clockDeadline)
+	defer cancelClock()
 	deadline, _ := ctx.Deadline()
-	if clockDeadline.Before(deadline) {
-		deadline = clockDeadline
-	}
-	if !time.Now().Before(b.config.AuditClock.latestSend(deadline)) {
+	if ctx.Err() != nil || !time.Now().Before(b.config.AuditClock.latestSend(deadline)) {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
 	}
 	started := time.Now()
@@ -249,9 +248,7 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	}
 	ctx, cancelCredential := context.WithDeadline(ctx, credential.ExpiresAt)
 	defer cancelCredential()
-	if credential.ExpiresAt.Before(deadline) {
-		deadline = credential.ExpiresAt
-	}
+	deadline, _ = ctx.Deadline()
 	request, err := b.bindingRequest(ctx, claim, credential.Token, body)
 	if err != nil || ctx.Err() != nil || !time.Now().Before(b.config.AuditClock.latestSend(deadline)) {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable

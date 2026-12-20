@@ -16,7 +16,9 @@ import (
 // bound how far the native audit clock and timestamp precision can diverge
 // from the broker's wall sample advanced by monotonic elapsed time.
 // MaxSendToAudit includes the interval from the broker's final window check
-// through creation of the native request audit timestamp.
+// through creation of the native request audit timestamp. It requires an
+// independently enforced bound on that interval. An HTTP client deadline only
+// bounds the client's work.
 type OpenBaoAuditClockPolicy struct {
 	Source                OpenBaoAuditSource
 	AuditClockUncertainty time.Duration
