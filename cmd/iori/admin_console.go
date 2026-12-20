@@ -284,11 +284,21 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				exit = 2
 				continue
 			}
-			if err := adminPut(ctx, stdin, input, filepath.Join(session, args[1]), stderr); err != nil {
-				fmt.Fprintln(stderr, "Could not create the requested private file.")
+			// Only a complete private frame, including the terminating dot,
+			// may return to command mode after a rejected put.
+			switch adminPut(ctx, stdin, input, filepath.Join(session, args[1]), stderr) {
+			case nil:
+				exit = 0
+			case errAdminPutEmpty:
+				fmt.Fprintln(stderr, "No file created. Run put NAME again and enter the contents before the final dot.")
+				exit = 2
+			case errAdminPutExists:
+				fmt.Fprintln(stderr, "The existing file was kept. Run put with a new name and use that name in the next command.")
+				exit = 2
+			default:
+				fmt.Fprintln(stderr, "Could not create the requested private file. Closing the session.")
 				return 3
 			}
-			exit = 0
 		case "audit":
 			if len(args) < 2 || args[1] != "list" {
 				fmt.Fprintln(stderr, "Use audit list --env ID.")
@@ -310,6 +320,11 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 	return 130
 }
 
+var (
+	errAdminPutEmpty  = errors.New("empty private file")
+	errAdminPutExists = errors.New("private file already exists")
+)
+
 func adminPut(ctx context.Context, stdin io.Reader, input *bufio.Reader, path string, stderr io.Writer) (err error) {
 	const maxBytes = 256 << 10
 	guarded, restore, err := protectAdminRegistrationInput(ctx, stdin)
@@ -317,30 +332,44 @@ func adminPut(ctx context.Context, stdin io.Reader, input *bufio.Reader, path st
 		return err
 	}
 	if restore != nil {
-		defer func() { err = errors.Join(err, restore()) }()
+		defer func() {
+			if restoreErr := restore(); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}()
 		input = bufio.NewReaderSize(guarded, 4096)
 	}
 	fmt.Fprintln(stderr, "Enter file contents. Finish with a single dot on its own line.")
 	var data []byte
 	defer func() { clear(data) }()
 	requestInput, _ := ctx.Value(adminConsoleInputKey{}).(func(string) error)
+	continuation := false
 	for ctx.Err() == nil {
-		if requestInput != nil {
+		if requestInput != nil && !continuation {
 			if err := requestInput(adminConsolePrivateFrame); err != nil {
 				return err
 			}
 		}
 		line, err := input.ReadSlice('\n')
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			clear(line)
 			return err
 		}
-		if bytes.Equal(line, []byte(".\n")) || bytes.Equal(line, []byte(".\r\n")) {
+		if !continuation && (bytes.Equal(line, []byte(".\n")) || bytes.Equal(line, []byte(".\r\n"))) {
 			if len(data) == 0 {
-				return io.ErrUnexpectedEOF
+				return errAdminPutEmpty
 			}
-			return trustedfile.CreatePrivate(path, data)
+			if err := trustedfile.CreatePrivate(path, data); err != nil {
+				if err == trustedfile.ErrExists {
+					return errAdminPutExists
+				}
+				return err
+			}
+			return nil
 		}
+		continuation = errors.Is(err, bufio.ErrBufferFull)
 		if len(data)+len(line) > maxBytes {
+			clear(line)
 			return io.ErrShortBuffer
 		}
 		data = append(data, line...)

@@ -144,6 +144,9 @@ func TestAdminSessionErasesCredentialsAndUserFiles(t *testing.T) {
 		status int
 	}{
 		{"put config.json\n{\"v\":\"private-fixture-data\"}\n.\nhelp\nexit\n", 0},
+		{"put config.json\n.\nexit\n", 2},
+		{"put config.json\nprivate-fixture-data\n.\nput config.json\nexit\n.\nexit\n", 2},
+		{"put config.json\n" + strings.Repeat("x", 256<<10) + "\nhelp\n.\nexit\n", 3},
 		{"put config.json\nprivate-fixture-data\n", 3}, {"put ../outside\n", 2}, {"admin pod\n", 2},
 		{"iori admin pod\n", 2}, {"iori get --help\nexit\n", 0},
 	} {
@@ -183,6 +186,31 @@ func TestAdminPutCreatesOnlyPrivateNewFiles(t *testing.T) {
 		if next, err := reader.ReadString('\n'); err != nil || next != "exit\n" {
 			t.Error("input following the file was lost")
 		}
+	}
+}
+
+func TestAdminPutRequiresWholeTerminatorAndPrivateLine(t *testing.T) {
+	path := filepath.Join(protectedFixtureDir(t), "spec.json")
+	// The first dot starts a new buffer, but belongs to the preceding line.
+	data := strings.Repeat("x", 16) + ".\nexit\n"
+	input := strings.NewReader(data + ".\r\nhelp\n")
+	reader := bufio.NewReaderSize(input, 16)
+	var frames []string
+	ctx := context.WithValue(t.Context(), adminConsoleInputKey{}, func(mode string) error {
+		frames = append(frames, mode)
+		return nil
+	})
+	if err := adminPut(ctx, input, reader, path, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 3 || strings.Join(frames, "") != strings.Repeat(adminConsolePrivateFrame, 3) {
+		t.Fatal("expected exactly one private input request per physical line")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != data {
+		t.Fatal("a buffer boundary ended private input before the terminator")
+	}
+	if line, err := reader.ReadString('\n'); err != nil || line != "help\n" {
+		t.Fatal("did not resume at the first command after the terminator")
 	}
 }
 

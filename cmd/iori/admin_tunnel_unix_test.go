@@ -98,9 +98,12 @@ func TestAdminTunnelRegistersOverAPipeThenStartsCleanConsole(t *testing.T) {
 	output.Reset()
 	diagnostics.Reset()
 	args = []string{"--port", port, "console"}
-	input = strings.NewReader("put values.json\n" + privateFile + "\n.\nhelp\nexit\n")
+	input = strings.NewReader("put values.json\n" + privateFile + "\n.\n" +
+		"put values.json\nexit\n" + privateFile + "\n.\nput next.json\n.\r\n" +
+		"put next.json\n" + privateFile + "\n.\nhelp\nexit\n")
 	if exit := runAdminAttach(t.Context(), args, input, &output, &diagnostics); exit != 0 ||
-		!strings.Contains(output.String(), "Enter file contents") || !strings.Contains(output.String(), adminProjectUsage) ||
+		strings.Count(output.String(), "Enter file contents") != 4 || !strings.Contains(output.String(), adminProjectUsage) ||
+		!strings.Contains(output.String(), "existing file was kept") || !strings.Contains(output.String(), "No file created") ||
 		strings.Contains(output.String(), privateFile) || diagnostics.Len() != 0 {
 		t.Fatalf("console did not accept prepared input in the attached stream, exit %d", exit)
 	}
