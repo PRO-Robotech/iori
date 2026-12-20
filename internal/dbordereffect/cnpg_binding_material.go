@@ -150,10 +150,11 @@ func (s CNPGMaterialSecrets) GoString() string { return s.String() }
 // verify the exact leaf fingerprint before authentication and return the
 // fingerprint and chain expiry of the same physical session.
 type CNPGMaterialProbe struct {
-	DSN                 string      `json:"-"`
-	TLS                 *tls.Config `json:"-"`
-	RequireAuth         string
-	ServerLeafDERSHA256 string
+	DSN                  string      `json:"-"`
+	TLS                  *tls.Config `json:"-"`
+	RequireAuth          string
+	ServerLeafDERSHA256  string
+	VerifyApplicationACL bool
 }
 
 func (CNPGMaterialProbe) String() string     { return "[CNPG material probe redacted]" }
@@ -437,7 +438,7 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 		RawQuery: url.Values{"connect_timeout": {"5"}, "sslmode": {"verify-full"}}.Encode(),
 	}
 	values := OpenBaoBindingValues{CA: publicCA, DSN: endpoint.String()}
-	probe := CNPGMaterialProbe{DSN: values.DSN, RequireAuth: "scram-sha-256", ServerLeafDERSHA256: leafDigest,
+	probe := CNPGMaterialProbe{DSN: values.DSN, RequireAuth: "scram-sha-256", ServerLeafDERSHA256: leafDigest, VerifyApplicationACL: accountPKI,
 		TLS: &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}}
 	identity, err := cfg.VerifyPostgres(ctx, probe)
 	if err != nil || ctx.Err() != nil || !identity.Primary || identity.Database != enrolled.Target.Database ||

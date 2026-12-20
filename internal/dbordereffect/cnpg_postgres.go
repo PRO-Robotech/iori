@@ -34,12 +34,6 @@ func VerifyCNPGPostgres(ctx context.Context, probe CNPGMaterialProbe) (CNPGMater
 		defer cancel()
 		_ = connection.Close(cleanup)
 	}()
-	const query = `SELECT current_database(), session_user::text, current_user::text, NOT pg_catalog.pg_is_in_recovery(),
-		NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
-			WHERE pg_catalog.pg_has_role(current_user, role.oid, 'MEMBER')
-			AND (role.rolsuper OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication OR role.rolbypassrls
-				OR role.rolname = 'pg_database_owner' OR role.oid = db.datdba))
-		FROM pg_catalog.pg_database AS db WHERE db.datname = current_database()`
 	var identity CNPGMaterialSQLIdentity
 	if probe.ServerLeafDERSHA256 != "" {
 		peer, ok := connection.PgConn().Conn().(*tls.Conn)
@@ -54,13 +48,41 @@ func VerifyCNPGPostgres(ctx context.Context, probe CNPGMaterialProbe) (CNPGMater
 		identity.ServerLeafDERSHA256 = cnpgCertificateDigest(leaf)
 		identity.ServerTLSValidUntil = earliestCNPGCertificateExpiry(state.VerifiedChains, leaf.NotAfter)
 	}
-	var restricted bool
-	err = connection.QueryRow(ctx, query).Scan(&identity.Database, &identity.SessionUser, &identity.CurrentUser, &identity.Primary, &restricted)
-	if err != nil || ctx.Err() != nil || !identity.Primary || !restricted || identity.Database != config.Database ||
-		identity.SessionUser != config.User || identity.CurrentUser != config.User {
+	if err := readCNPGPostgresIdentity(ctx, connection, config.Database, config.User, probe.VerifyApplicationACL, &identity); err != nil {
 		return CNPGMaterialSQLIdentity{}, ErrUnresolvedCNPGMaterial
 	}
 	return identity, nil
+}
+
+func readCNPGPostgresIdentity(ctx context.Context, connection *pgx.Conn, database, user string, applicationACL bool,
+	identity *CNPGMaterialSQLIdentity,
+) error {
+	const query = `SELECT current_database(), session_user::text, current_user::text, NOT pg_catalog.pg_is_in_recovery(),
+		NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
+			WHERE pg_catalog.pg_has_role(current_user, role.oid, 'MEMBER')
+			AND (role.rolsuper OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication OR role.rolbypassrls
+				OR role.rolname = 'pg_database_owner' OR role.oid = db.datdba OR ($1 AND role.rolname <> current_user)))
+		AND (NOT $1 OR (
+			pg_catalog.pg_get_userbyid(db.datdba) = $2
+			AND pg_catalog.current_setting('transaction_read_only') = 'off'
+			AND pg_catalog.has_database_privilege(current_user, db.oid, 'CONNECT')
+			AND NOT pg_catalog.has_database_privilege(current_user, db.oid, 'CREATE,TEMPORARY')
+			AND EXISTS (SELECT FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = $3
+				AND ns.nspowner = db.datdba
+				AND pg_catalog.has_schema_privilege(current_user, ns.oid, 'USAGE')
+				AND NOT pg_catalog.has_schema_privilege(current_user, ns.oid, 'CREATE'))))
+		FROM pg_catalog.pg_database AS db WHERE db.datname = current_database()`
+	if applicationACL && (database != cnpgApplicationDB || user != cnpgRuntimeUser) {
+		return ErrUnresolvedCNPGMaterial
+	}
+	var restricted bool
+	err := connection.QueryRow(ctx, query, applicationACL, cnpgMigrationUser, cnpgApplicationSchema).
+		Scan(&identity.Database, &identity.SessionUser, &identity.CurrentUser, &identity.Primary, &restricted)
+	if err != nil || ctx.Err() != nil || !identity.Primary || !restricted || identity.Database != database ||
+		identity.SessionUser != user || identity.CurrentUser != user {
+		return ErrUnresolvedCNPGMaterial
+	}
+	return nil
 }
 
 func cnpgPostgresConfig(probe CNPGMaterialProbe) (*pgx.ConnConfig, error) {
