@@ -113,7 +113,7 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	if p.CertManagerUID == "" || p.ProxyUID == "" {
 		return errors.New("OpenBao database publication Kubernetes identities unavailable")
 	}
-	return p.reconcilePublications(ctx, setup, transport, tokens, initial, receipt, keys)
+	return p.reconcilePublications(ctx, setup, transport, enrollmentTransport, tokens, initial, receipt, keys)
 }
 
 func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, setup *DatabaseEnrollmentReconcileConfig,
@@ -147,14 +147,14 @@ func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, set
 	return receipt, nil
 }
 
-func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context, setup DatabaseEnrollmentReconcileConfig, transport ownerhttp.Config,
+func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context, setup DatabaseEnrollmentReconcileConfig, transport, enrollmentTransport ownerhttp.Config,
 	tokens *BaoDatabaseEnrollmentTokenSource, assignment DatabaseEnrollmentConfirmation, enrollment DatabaseEnrollmentReceipt, keys []dborderowner.Key,
 ) error {
 	confirm, err := NewBaoDatabasePublicationConfirmationClient(enrollment.Scope, transport)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
-	activate, err := NewBaoDatabasePublicationActivationClient(enrollment.Scope, transport)
+	activate, err := NewBaoDatabasePublicationActivationClient(enrollment.Scope, enrollmentTransport)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
@@ -239,6 +239,9 @@ func (p baoDatabaseControllerProfile) reconcilePublication(ctx context.Context, 
 		return errors.New("OpenBao database publication enrollment unconfirmed")
 	}
 	if err := activate(ctx, receipt); err != nil {
+		if errors.Is(err, ErrBaoDatabasePublicationActivationPending) {
+			return err
+		}
 		return errors.New("OpenBao database publication activation unconfirmed")
 	}
 	return nil

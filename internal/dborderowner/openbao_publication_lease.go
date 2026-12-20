@@ -147,6 +147,22 @@ type openBaoPublicationLease struct {
 	metadata openBaoLeaseBinding
 }
 
+// ValidateOpenBaoPublicationPins checks the public pair's exact shape before
+// recording an activation intent. The writer still verifies live authority.
+func ValidateOpenBaoPublicationPins(key Key, metadata OpenBaoBindingFenceRequest, data OpenBaoDatabaseDataFenceRequest) error {
+	a := key.Scope.Address
+	source := databaseidentity.SourceID(key.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, key.RequestID)
+	if source == "" || data.Pin.Scope != key.Scope || data.Pin.Enrollment.SourceID != source || data.Challenge != ([sha256.Size]byte{}) ||
+		!data.Pin.Enrollment.PolicyExpiresAt.IsZero() || data.Pin.Enrollment.TokenTTL != OpenBaoDatabaseDataMaxTokenTTL {
+		return ErrDenied
+	}
+	if _, err := sealOpenBaoPublicationLease(metadata, data.Pin); err != nil {
+		return err
+	}
+	_, err := sealOpenBaoDatabaseDataLeasePin(data.Pin)
+	return err
+}
+
 func sealOpenBaoPublicationLease(metadata OpenBaoBindingFenceRequest, data OpenBaoDatabaseDataFencePin) (openBaoPublicationLease, error) {
 	var none openBaoPublicationLease
 	expected := data.Enrollment.Enrollment

@@ -60,15 +60,36 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			return nil, err
 		}
 		if report.EnrollmentVersion == kindidentity.DatabaseEnrollmentKubernetesVersion {
-			reports.readWitness, err = w.openDatabaseEnrollmentWitnessReader(cfg.InstallationID, kubePin, report.PublicPinRecordUID)
+			central, err := w.openDatabaseWriterDirectoryTransport(kubePin, report.PublicPinRecordUID)
 			if err != nil {
 				return nil, err
+			}
+			reports.readWitness = func(ctx context.Context, scope dborderowner.Scope, generation string) (kindidentity.BaoDatabaseFoundationAuditWitness, error) {
+				var none kindidentity.BaoDatabaseFoundationAuditWitness
+				ctx, stop := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
+				defer stop()
+				transport, err := central(ctx)
+				if err != nil {
+					return none, err
+				}
+				read, err := kindidentity.NewDatabaseEnrollmentWitnessClient(cfg.InstallationID, transport)
+				if err != nil {
+					return none, err
+				}
+				return read(ctx, scope, generation)
+			}
+			sessions.activationClient = func(ctx context.Context) (kindidentity.DatabasePublicationActivationPull, kindidentity.DatabasePublicationActivationComplete, error) {
+				transport, err := central(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+				return kindidentity.NewDatabasePublicationActivationWriter(cfg.InstallationID, transport)
 			}
 		}
 	}
 	if profile.PublicationActivation != nil {
-		if profile.PublicationPeer == nil {
-			return nil, dborderowner.ErrInvalid
+		if profile.PublicationPeer == nil || sessions.activationClient == nil {
+			return nil, errors.New("database publication activation requires the installed central writer directory")
 		}
 		sessions.activation, err = profile.PublicationActivation.load()
 		if err != nil {

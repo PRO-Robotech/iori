@@ -6,12 +6,11 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"net/http"
-	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,16 +20,17 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-func TestDatabasePublicationActivationDirectoryMTLS(t *testing.T) {
+func TestDatabasePublicationActivationUnavailableOnOldDirectory(t *testing.T) {
 	f := newNativeProviderSourceFixture(t)
 	sessions, err := newActiveDatabaseWriterSessions(f.session.Scope.InstallationID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sessions.activation = &assignmentDatabasePublicationActivation{}
-	cfg, transport, metadata, _, _ := publicationDirectoryTLS(t, f, sessions)
+	cfg, platform, metadata, _, _ := publicationDirectoryTLS(t, f, sessions)
 	cfg.PublicationPeer.Address = fenceproof.Address{}
 	cfg.PublicationPeer.UseActiveAssignment = true
 	server, err := OpenNativeDatabaseInstallationDirectory(cfg)
@@ -38,25 +38,34 @@ func TestDatabasePublicationActivationDirectoryMTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := assignmentAdmissionProviderTestServe(t, server).URL
-	transport.Origin, metadata.Origin = endpoint, endpoint
-	transport.PeerSPKISHA256 = sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	path := kindidentity.BaoDatabasePublicationActivationPath
-	publisher, wrongPeer := publicationRawClient(t, transport, path), publicationRawClient(t, metadata, path)
-	submit, err := kindidentity.NewBaoDatabasePublicationActivationClient(f.session.Scope, transport)
+	platform.Origin, metadata.Origin = endpoint, endpoint
+	platform.PeerSPKISHA256 = sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
+	for _, test := range []struct {
+		transport ownerhttp.Config
+		status    int
+	}{{platform, http.StatusForbidden}, {metadata, http.StatusNotFound}} {
+		client := publicationRawClient(t, test.transport, kindidentity.BaoDatabasePublicationActivationPath)
+		if _, status, err := client.PostStatus(t.Context(), []byte(`{}`)); err != nil || status != test.status {
+			t.Fatalf("controller still serves publication activation: HTTP %d, %v", status, err)
+		}
+	}
+}
+
+func TestDatabasePublicationActivationReconcilesExactPendingReceipt(t *testing.T) {
+	f := newNativeProviderSourceFixture(t)
+	sessions, err := newActiveDatabaseWriterSessions(f.session.Scope.InstallationID)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	base := publicationDirectoryObservation(f)
-	key := base.Publication.Key
-	var calls atomic.Int32
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	base := publicationDirectoryObservation(f)
+	var executions, results int
 	register := func() func() {
 		t.Helper()
-		release, err := sessions.registerWriter(ctx, f.session, func(_ context.Context, asked dborderowner.Key) (dborderbridge.NativePublicationObservation, error) {
-			if asked != key {
-				return dborderbridge.NativePublicationObservation{}, dborderowner.ErrNotFound
+		release, err := sessions.registerWriter(ctx, f.session, func(_ context.Context, key dborderowner.Key) (dborderbridge.NativePublicationObservation, error) {
+			if key != base.Publication.Key {
+				return dborderbridge.NativePublicationObservation{}, dborderowner.ErrDenied
 			}
 			current := base
 			current.ObservedAt = time.Now().UTC()
@@ -67,7 +76,7 @@ func TestDatabasePublicationActivationDirectoryMTLS(t *testing.T) {
 			if err != nil || current.Publication != base.Publication || current.Assignment.WriterSessionID != receipt.Assignment.WriterSessionID {
 				return dborderowner.ErrUnavailable
 			}
-			calls.Add(1)
+			executions++
 			return nil
 		})
 		if err != nil {
@@ -76,49 +85,46 @@ func TestDatabasePublicationActivationDirectoryMTLS(t *testing.T) {
 		t.Cleanup(release)
 		return release
 	}
-	withdraw := register()
-	current, err := sessions.confirmPublication(ctx, key)
+	release := register()
+	fact, err := sessions.confirmPublication(ctx, base.Publication.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt := publicationActivationWireReceipt(current)
-	packet := kindidentity.BaoDatabasePublicationActivationRequest{Version: 1, Nonce: uuid.NewString(), Receipt: receipt}
-	assertStatus := func(packet kindidentity.BaoDatabasePublicationActivationRequest, want int) {
-		t.Helper()
-		raw, code, err := publisher.PostStatus(ctx, directoryWireJSON(t, packet))
-		if err != nil || code != want || len(raw) != 0 {
-			t.Fatalf("want blank HTTP %d, got %d with %v", want, code, err)
-		}
+	receipt := publicationActivationWireReceipt(t, fact)
+	sessions.activationClient = func(context.Context) (kindidentity.DatabasePublicationActivationPull, kindidentity.DatabasePublicationActivationComplete, error) {
+		return func(_ context.Context, scope dborderowner.Scope, writer string) (*kindidentity.BaoDatabasePublicationReceipt, error) {
+				if scope != receipt.Key.Scope || writer == "" {
+					return nil, dborderowner.ErrDenied
+				}
+				return &receipt, nil
+			}, func(live context.Context, given kindidentity.BaoDatabasePublicationReceipt) error {
+				if deadline, _ := live.Deadline(); given != receipt || deadline.After(receipt.Assignment.ValidUntil) {
+					t.Fatal("writer would complete a different receipt or extend its lifetime")
+				}
+				results++
+				if results == 1 {
+					return dborderowner.ErrUnavailable // Effect committed, result submission lost.
+				}
+				return nil
+			}, nil
 	}
-	raw := directoryWireJSON(t, packet)
-	if _, code, err := wrongPeer.PostStatus(ctx, raw); err != nil || code != http.StatusForbidden {
-		t.Fatalf("metadata peer reached activation: %d, %v", code, err)
+	if err := sessions.reconcilePublicationActivation(ctx, f.session.Scope); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("lost result: %v", err)
 	}
-	extra := append(bytes.Clone(raw[:len(raw)-1]), []byte(`,"extra":true}`)...)
-	if _, code, err := publisher.PostStatus(ctx, extra); err != nil || code != http.StatusBadRequest {
-		t.Fatalf("activation accepted an extra field: %d, %v", code, err)
+	if err := sessions.reconcilePublicationActivation(ctx, f.session.Scope); err != nil || executions != 2 || results != 2 {
+		t.Fatalf("exact retry did not finish: %d executions, %d results, %v", executions, results, err)
 	}
-	foreign := packet
-	foreign.Receipt.Key.Scope.Address.EnvironmentID = "ien-00000000000000099"
-	assertStatus(foreign, http.StatusForbidden)
-	foreign.Receipt.Assignment.Scope = foreign.Receipt.Key.Scope
-	foreign.Receipt.Metadata.Enrollment.Enrollment.Read.Scope = foreign.Receipt.Key.Scope
-	foreign.Receipt.Data.Pin.Scope = foreign.Receipt.Key.Scope
-	assertStatus(foreign, http.StatusServiceUnavailable)
-	if calls.Load() != 0 {
-		t.Fatal("unauthorized request reached the active writer")
+	valid := receipt
+	receipt.Assignment.ObservedAt = time.Now().Add(-2 * time.Second)
+	receipt.Assignment.ValidUntil = time.Now().Add(-time.Nanosecond)
+	if err := sessions.reconcilePublicationActivation(ctx, f.session.Scope); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("expired receipt: %v", err)
 	}
-	for range 2 {
-		if err := submit(ctx, receipt); err != nil {
-			t.Fatalf("exact activation returned %v", err)
-		}
-	}
-	withdraw()
-	assertStatus(packet, http.StatusServiceUnavailable)
+	receipt = valid
+	release()
 	register()
-	assertStatus(packet, http.StatusForbidden)
-	if calls.Load() != 2 {
-		t.Fatal("old writer receipt reached the replacement activation")
+	if err := sessions.reconcilePublicationActivation(ctx, f.session.Scope); !errors.Is(err, dborderowner.ErrDenied) || executions != 2 || results != 2 {
+		t.Fatalf("replacement writer reused the old receipt: %v", err)
 	}
 }
 
@@ -150,9 +156,10 @@ func TestDatabasePublicationActivationCancelsWhileWriterWithdraws(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	receipt := publicationActivationWireReceipt(t, fact)
 	result := make(chan error, 1)
 	go func() {
-		result <- sessions.activatePublication(ctx, publicationActivationWireReceipt(fact), func(context.Context) error {
+		result <- sessions.activatePublication(ctx, receipt, func(context.Context) error {
 			close(acknowledged)
 			return nil
 		})
@@ -178,13 +185,26 @@ func TestDatabasePublicationActivationCancelsWhileWriterWithdraws(t *testing.T) 
 	}
 }
 
-func publicationActivationWireReceipt(current kindidentity.BaoDatabaseDataPKIConfirmation) kindidentity.BaoDatabasePublicationReceipt {
-	key := current.Publication.Key
-	return kindidentity.BaoDatabasePublicationReceipt{Key: key, SourceDigest: current.Publication.SourceDigest, Assignment: current.Assignment,
-		Metadata: dborderowner.OpenBaoBindingFenceRequest{Generation: current.Assignment.EnrollmentGeneration,
-			Enrollment: dborderowner.OpenBaoBindingFenceEnrollment{
-				Enrollment: dborderowner.OpenBaoBindingIssuerEnrollment{Read: dborderowner.OpenBaoBindingRead{Scope: key.Scope}},
-			}},
-		Data: dborderowner.OpenBaoDatabaseDataFenceRequest{Pin: dborderowner.OpenBaoDatabaseDataFencePin{Scope: key.Scope}},
+func publicationActivationWireReceipt(t *testing.T, current kindidentity.BaoDatabaseDataPKIConfirmation) kindidentity.BaoDatabasePublicationReceipt {
+	t.Helper()
+	p := current.Publication
+	source, path := p.Binding.SourceID, p.Binding.Reference.Path
+	read := dborderowner.OpenBaoBindingRead{Scope: p.Key.Scope, Vault: p.Vault,
+		Path: strings.Replace(path, "/data/", "/subkeys/", 1), Version: "1"}
+	metadata, err := kindidentity.BaoDatabaseMetadataPin(read, strings.TrimSuffix(path, "/"+source), p.Enrollment, current.ServerSPKISHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := dborderowner.OpenBaoDatabaseDataRoleName(p.Enrollment.Generation, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kindidentity.BaoDatabasePublicationReceipt{Key: p.Key, SourceDigest: p.SourceDigest, Assignment: current.Assignment, Metadata: metadata,
+		Data: dborderowner.OpenBaoDatabaseDataFenceRequest{Pin: dborderowner.OpenBaoDatabaseDataFencePin{Scope: p.Key.Scope,
+			Vault: p.Vault, Path: path, Role: role, ServerSPKISHA256: current.ServerSPKISHA256,
+			Enrollment: dborderowner.OpenBaoDatabaseDataIssuerEnrollment{SourceID: source, Enrollment: p.Enrollment,
+				AuthMountAccessor: "auth_cert_fixture", EntityID: uuid.NewString() + "." + p.Enrollment.NamespaceID,
+				AliasID: uuid.NewString() + "." + p.Enrollment.NamespaceID, CertificateSHA256: sha256.Sum256([]byte("issued certificate")),
+				TokenTTL: dborderowner.OpenBaoDatabaseDataMaxTokenTTL}}},
 	}
 }

@@ -138,6 +138,12 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	if config.activeWriter == nil {
 		return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
 	}
+	if writer := config.activeWriter; writer.publication && writer.sessions.activation != nil {
+		workers = append(workers, func(running context.Context) error {
+			writer.sessions.reconcilePublicationActivations(running, config.Owner.Registry.Scope)
+			return nil
+		})
+	}
 	return runDatabaseOrderOwnerWorkersWithWriter(ctx, installed, owner.Admission, func(running context.Context) (func(), error) {
 		return config.activeWriter.register(running, owner, config.Owner)
 	}, workers...)

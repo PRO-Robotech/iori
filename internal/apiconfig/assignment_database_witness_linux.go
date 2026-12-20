@@ -15,13 +15,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-func (w *loadedAssignmentInstallationWorkload) openDatabaseEnrollmentWitnessReader(installation string, kubePin [sha256.Size]byte,
+func (w *loadedAssignmentInstallationWorkload) openDatabaseWriterDirectoryTransport(kubePin [sha256.Size]byte,
 	pinRecordUID string,
-) (kindidentity.DatabaseEnrollmentWitnessReadback, error) {
+) (func(context.Context) (ownerhttp.Config, error), error) {
 	if w.effectCredential == nil || !jwsv1.ValidJTI(pinRecordUID) {
-		return nil, errors.New("database enrollment witness needs the installed controller and API certificate pin record")
+		return nil, errors.New("database writer directory needs the installed controller and API certificate pin record")
 	}
 	kube := w.embedded.effect.Kubernetes
 	roots, err := LoadRoots(kube.CAFile)
@@ -42,33 +43,28 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseEnrollmentWitnessRead
 			KeyFile:         mount + "controller-plan-policy.key",
 		},
 	}
-	return func(ctx context.Context, scope dborderowner.Scope, generation string) (kindidentity.BaoDatabaseFoundationAuditWitness, error) {
-		var none kindidentity.BaoDatabaseFoundationAuditWitness
-		if ctx == nil || scope.InstallationID != installation || ctx.Err() != nil {
-			return none, dborderowner.ErrUnavailable
+	return func(ctx context.Context) (ownerhttp.Config, error) {
+		if ctx == nil || ctx.Err() != nil {
+			return ownerhttp.Config{}, dborderowner.ErrUnavailable
 		}
 		ctx, stop := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
 		defer stop()
 		token, err := w.effectCredential(ctx)
 		if err != nil {
-			return none, dborderowner.ErrUnavailable
+			return ownerhttp.Config{}, dborderowner.ErrUnavailable
 		}
 		record, err := readCNPGKindSealedConfigMap(ctx, kubeClient, kube.Origin, token, cnpgKindGuardPinsRecord)
 		if err != nil || record.Metadata.UID != pinRecordUID {
-			return none, dborderowner.ErrUnavailable
+			return ownerhttp.Config{}, dborderowner.ErrUnavailable
 		}
-		transport, _, err := loadControllerEndpoint(api, dborderowner.DatabaseProviderProbeLifetime)
+		transport, _, err := loadV2ControllerEndpoint(api, dborderowner.DatabaseProviderProbeLifetime)
 		if err != nil {
-			return none, dborderowner.ErrUnavailable
+			return ownerhttp.Config{}, dborderowner.ErrUnavailable
 		}
 		transport.PeerSPKISHA256, err = ownerFingerprint(record.Data[kindQualificationTargetServerPin])
 		if err != nil {
-			return none, dborderowner.ErrUnavailable
+			return ownerhttp.Config{}, dborderowner.ErrUnavailable
 		}
-		read, err := kindidentity.NewDatabaseEnrollmentWitnessClient(installation, transport)
-		if err != nil {
-			return none, dborderowner.ErrUnavailable
-		}
-		return read(ctx, scope, generation)
+		return transport, nil
 	}, nil
 }

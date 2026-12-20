@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -18,14 +17,12 @@ import (
 
 	"github.com/PRO-Robotech/corelib/httpbody"
 
-	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
-	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 type databasePublicationDirectory struct {
@@ -81,8 +78,7 @@ func (d databasePublicationDirectory) attach(server *http.Server) error {
 	}
 	other := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.RequestURI == dborderbridge.NativePublicationConfirmationPath || r.RequestURI == kindidentity.BaoDatabasePublicationActivationPath ||
-			r.RequestURI == kindidentity.BaoDatabaseInitialBindingPath ||
+		if r.RequestURI == dborderbridge.NativePublicationConfirmationPath || r.RequestURI == kindidentity.BaoDatabaseInitialBindingPath ||
 			databaseOwnerPeerIdentity(d.peer.PeerURI, d.peer.PeerSPKI, r.TLS) {
 			d.serve(w, r)
 			return
@@ -106,12 +102,6 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 	case dborderbridge.NativePublicationConfirmationPath:
 	case kindidentity.BaoDatabaseInitialBindingPath:
 		limit = kindidentity.BaoDatabaseInitialBindingLimit
-	case kindidentity.BaoDatabasePublicationActivationPath:
-		if d.writers.activation == nil {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		limit = kindidentity.BaoDatabasePublicationActivationLimit
 	default:
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -157,10 +147,6 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 		d.serveInitialBinding(ctx, w, r, raw, started)
 		return
 	}
-	if r.RequestURI == kindidentity.BaoDatabasePublicationActivationPath {
-		d.serveActivation(ctx, w, r, raw)
-		return
-	}
 	var request dborderbridge.NativePublicationConfirmationRequest
 	if !dborderbridge.DecodeNativePublicationPacket(raw, &request) || !request.Valid() {
 		w.WriteHeader(http.StatusBadRequest)
@@ -192,58 +178,6 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 		return response.Flush()
 	})
 	if err != nil && !committed {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}
-}
-
-func (d databasePublicationDirectory) serveActivation(ctx context.Context, w http.ResponseWriter, r *http.Request, raw []byte) {
-	var request kindidentity.BaoDatabasePublicationActivationRequest
-	if !kindidentity.DecodeBaoDatabasePublicationActivationPacket(raw, &request) || request.Version != 1 ||
-		!jwsv1.ValidJTI(request.Nonce) || !databaseidentity.ValidRequestID(request.Receipt.Key.RequestID) ||
-		!workloaddelivery.ValidMaterialDigest(request.Receipt.SourceDigest) {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	receipt := request.Receipt
-	scope := receipt.Key.Scope
-	if !d.allowsScope(scope) || receipt.Assignment.Scope != scope || receipt.Data.Pin.Scope != scope ||
-		receipt.Metadata.Enrollment.Enrollment.Read.Scope != scope {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	reply, err := json.Marshal(kindidentity.BaoDatabasePublicationActivationResponse{
-		Version: request.Version, Nonce: request.Nonce, Key: receipt.Key, SourceDigest: receipt.SourceDigest,
-		WriterSessionID: receipt.Assignment.WriterSessionID,
-	})
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	response := http.NewResponseController(w)
-	committed := false
-	err = d.writers.activatePublication(ctx, receipt, func(live context.Context) error {
-		deadline, _ := live.Deadline()
-		now := time.Now()
-		if !now.Before(deadline) || !providerProbePeer(d.peer, r.TLS, now) || response.SetWriteDeadline(deadline) != nil {
-			return dborderowner.ErrUnavailable
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
-		committed = true
-		if _, err := w.Write(reply); err != nil {
-			return err
-		}
-		return response.Flush()
-	})
-	if err == nil || committed {
-		return
-	}
-	switch {
-	case errors.Is(err, dborderowner.ErrInvalid):
-		w.WriteHeader(http.StatusBadRequest)
-	case errors.Is(err, dborderowner.ErrDenied):
-		w.WriteHeader(http.StatusForbidden)
-	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 }

@@ -55,6 +55,7 @@ type databaseEnrollmentAuthority struct {
 	openBaoSPKI  [sha256.Size]byte
 	submitReport func(context.Context, store.DatabaseEnrollmentWitness) error
 	readWitness  func(context.Context, dborderowner.Scope, string) ([]byte, error)
+	activation   databasePublicationActivationStorage
 }
 
 func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *http.Server, pool *pgxpool.Pool,
@@ -88,6 +89,9 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 	if err := store.CheckDatabaseEnrollmentWitnessReads(ctx, pool); err != nil {
 		return err
 	}
+	if err := store.CheckDatabasePublicationActivationStorage(ctx, pool); err != nil {
+		return err
+	}
 	installation := native.Installation
 	controller := "service_account:" + installation.ControllerSubjectID
 	cursor, err := c.Cursors.NewDatabaseEnrollmentCursor(c.Vault.InstallationID, kindidentity.DatabaseEnrollmentDirectoryClientURI,
@@ -111,6 +115,17 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 			return store.SubmitDatabaseEnrollmentWitness(ctx, pool, wal, witness, func(ctx context.Context, tx pgx.Tx) error {
 				return directory.LockCurrentPair(ctx, tx, scope, witness.EnrollmentGeneration)
 			})
+		},
+		activation: databasePublicationActivationStorage{
+			record: func(ctx context.Context, receipt store.DatabasePublicationActivation, complete bool) (bool, error) {
+				scope := dborderowner.Scope{InstallationID: receipt.InstallationID, Address: receipt.Address}
+				return store.RecordDatabasePublicationActivation(ctx, pool, wal, receipt, complete, func(ctx context.Context, tx pgx.Tx) error {
+					return directory.LockCurrentPair(ctx, tx, scope, receipt.EnrollmentGeneration)
+				})
+			},
+			pull: func(ctx context.Context, scope dborderowner.Scope, writer string) ([]byte, error) {
+				return store.ReadDatabasePublicationActivation(ctx, pool, wal, scope.InstallationID, scope.Address, writer)
+			},
 		},
 		target: func(ctx context.Context, address store.Address) (*ioriv1.ControllerTarget, error) {
 			if address.AccountID == installation.ControllerHomeAccountID {
@@ -147,7 +162,13 @@ func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 
 func isDatabaseEnrollmentDirectoryPath(path string) bool {
 	return path == kindidentity.BaoDatabaseControllerWorkPath || path == kindidentity.BaoDatabaseEnrollmentConfirmationPath ||
-		path == kindidentity.BaoDatabaseEnrollmentReportPath || path == kindidentity.DatabaseEnrollmentWitnessPath
+		path == kindidentity.BaoDatabaseEnrollmentReportPath || path == kindidentity.BaoDatabasePublicationActivationPath ||
+		isDatabaseWriterDirectoryPath(path)
+}
+
+func isDatabaseWriterDirectoryPath(path string) bool {
+	return path == kindidentity.DatabaseEnrollmentWitnessPath || path == kindidentity.DatabasePublicationActivationPullPath ||
+		path == kindidentity.DatabasePublicationActivationDonePath
 }
 
 func enrollmentDirectoryPeer(state *tls.ConnectionState, uri string) bool {
@@ -157,7 +178,7 @@ func enrollmentDirectoryPeer(state *tls.ConnectionState, uri string) bool {
 
 func (a *databaseEnrollmentAuthority) allowed(state *tls.ConnectionState, path string, at time.Time) bool {
 	uri, pin := kindidentity.DatabaseEnrollmentDirectoryClientURI, a.clientSPKI
-	if path == kindidentity.DatabaseEnrollmentWitnessPath {
+	if isDatabaseWriterDirectoryPath(path) {
 		uri, pin = kindidentity.DatabaseWriterDirectoryClientURI, a.writerSPKI
 	}
 	return enrollmentDirectoryPeer(state, uri) && ownerhttp.PeerValidAt(*state, at) &&
@@ -183,6 +204,8 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		limit = kindidentity.BaoDatabaseEnrollmentReportLimit
 	case kindidentity.DatabaseEnrollmentWitnessPath:
 		limit = kindidentity.DatabaseEnrollmentWitnessPacketLimit
+	case kindidentity.BaoDatabasePublicationActivationPath, kindidentity.DatabasePublicationActivationPullPath, kindidentity.DatabasePublicationActivationDonePath:
+		limit = kindidentity.BaoDatabasePublicationActivationLimit
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -249,6 +272,16 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		body, status, witnessUntil = a.witness(ctx, raw)
 		if witnessUntil.Before(deadline) {
 			deadline = witnessUntil
+		}
+	case kindidentity.BaoDatabasePublicationActivationPath, kindidentity.DatabasePublicationActivationDonePath, kindidentity.DatabasePublicationActivationPullPath:
+		var activationUntil time.Time
+		if r.RequestURI == kindidentity.DatabasePublicationActivationPullPath {
+			body, status, activationUntil = a.pullActivation(ctx, raw)
+		} else {
+			body, status, activationUntil = a.recordActivation(ctx, raw, r.RequestURI == kindidentity.DatabasePublicationActivationDonePath)
+		}
+		if activationUntil.Before(deadline) {
+			deadline = activationUntil
 		}
 	}
 	if status != http.StatusOK {

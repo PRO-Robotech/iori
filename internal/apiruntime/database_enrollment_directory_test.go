@@ -372,6 +372,17 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	wantStatus(platform, http.MethodPost, path, badAudience, "", http.StatusBadRequest)
 	foreign := bytes.Replace(body, []byte(wire.InstallationID), []byte("other"), 1)
 	wantStatus(platform, http.MethodPost, path, foreign, "", http.StatusForbidden)
+	freshActivation, err := confirm(t.Context(), scope, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyDatabasePublicationActivationHTTPS(t, authority, freshActivation, transport, writerTransport, &deferScope)
+	for _, path := range []string{kindidentity.DatabasePublicationActivationDonePath, kindidentity.DatabasePublicationActivationPullPath} {
+		wantStatus(platform, http.MethodPost, path, body, "", http.StatusForbidden)
+		wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)
+	}
+	wantStatus(candidate, http.MethodPost, kindidentity.BaoDatabasePublicationActivationPath, body, "", http.StatusForbidden)
+	wantStatus(writer, http.MethodPost, kindidentity.BaoDatabasePublicationActivationPath, body, "", http.StatusForbidden)
 
 	renewed := newEnrollmentTestCertificate(t, &platformCA, kindidentity.DatabaseEnrollmentDirectoryClientURI, 21, platform.PrivateKey.(ed25519.PrivateKey))
 	wantStatus(renewed, http.MethodPost, path, body, "", http.StatusOK)

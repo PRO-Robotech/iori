@@ -22,11 +22,12 @@ import (
 // One slot follows the installation admission's one active writer. A caller
 // that only receives resolve cannot publish or change the active writer.
 type activeDatabaseWriterSessions struct {
-	installationID string
-	activation     *assignmentDatabasePublicationActivation
-	enrollments    *databaseEnrollmentDirectory
-	mu             sync.Mutex
-	current        *activeDatabaseWriterSession
+	installationID   string
+	activation       *assignmentDatabasePublicationActivation
+	activationClient func(context.Context) (kindidentity.DatabasePublicationActivationPull, kindidentity.DatabasePublicationActivationComplete, error)
+	enrollments      *databaseEnrollmentDirectory
+	mu               sync.Mutex
+	current          *activeDatabaseWriterSession
 }
 
 type readInitialDatabaseOrder func(context.Context, dborderowner.Key) (dborderbridge.NativeInitialBindingObservation, error)
