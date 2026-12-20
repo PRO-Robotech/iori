@@ -206,6 +206,75 @@ func TestAssignmentControllerRetriesUnconfirmedJobWithoutOrdinaryEnrollment(t *t
 	}
 }
 
+func TestMigrationJobMayOnlySettleAfterPrepareFails(t *testing.T) {
+	prepareErr := errors.New("migration approval is no longer valid")
+	for _, tc := range []struct {
+		name        string
+		migration   bool
+		started     bool
+		change      func(*jobOutcome)
+		wantOutcome bool
+		wantSettle  bool
+	}{
+		{name: "exact terminal migration", migration: true, started: true, wantOutcome: true, wantSettle: true},
+		{name: "no migration was started", migration: true, wantSettle: true},
+		{name: "foreign definition", migration: true, started: true, wantSettle: true,
+			change: func(outcome *jobOutcome) { outcome.RunDefinitionDigest = testWorkloadDigest("f") }},
+		{name: "foreign image", migration: true, started: true, wantSettle: true,
+			change: func(outcome *jobOutcome) { outcome.ImageDigest = testWorkloadDigest("f") }},
+		{name: "missing execution evidence", migration: true, started: true, wantSettle: true,
+			change: func(outcome *jobOutcome) { outcome.ExecutionEvidenceRef = "" }},
+		{name: "ordinary Job", started: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			jobs := attachOpenJobs(t, f)
+			const runKey = "Run.current"
+			component := &ioriv1.ComponentSpec{ComponentId: "migrate", Kind: "job",
+				Image: "registry.example/migrate@" + testWorkloadDigest("a"), RunKey: proto.String(runKey)}
+			if tc.migration {
+				component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres"}
+			}
+			definition := setOpenJobSnapshot(t, f.live, &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{component}})["migrate"]
+			f.live.Target.Mode = activeMode
+			jobs.owner.open = true
+			jobs.owner.pair = pair{Generation: 1, Revision: 2, Digest: f.live.GetProtectedTargetsDigest()}
+			if tc.started {
+				if outcomes, err := reconcileJobs(t.Context(), f.live, f.enrollment); err != nil || len(outcomes) != 1 {
+					t.Fatalf("fixture Job was not started: %v", err)
+				}
+			} else {
+				jobs.settleStatus = http.StatusConflict
+			}
+			jobs.requests, jobs.changeOutcome = nil, tc.change
+			prepares := 0
+			f.enrollment.Owners[0].PrepareJobPlan = func(context.Context, *ioriv1.ControllerTarget) error {
+				prepares++
+				return prepareErr
+			}
+			outcomes, err := reconcileJobs(t.Context(), f.live, f.enrollment)
+			if tc.wantOutcome {
+				if err != nil || len(outcomes) != 1 || outcomes[0].RunKey != runKey || outcomes[0].RunDefinitionDigest != definition {
+					t.Fatalf("the already-started migration did not report its exact outcome: %v", err)
+				}
+			} else if len(outcomes) != 0 || !errors.Is(err, prepareErr) {
+				t.Fatalf("unconfirmed migration outcome escaped Prepare failure: %v", err)
+			}
+			if prepares != 1 {
+				t.Fatalf("Prepare was retried within settlement: %d calls", prepares)
+			}
+			if tc.wantSettle {
+				if len(jobs.requests) != 1 || jobs.requests[0].Action != "settle" || jobs.requests[0].RunKey != runKey ||
+					jobs.requests[0].Open == nil || !*jobs.requests[0].Open {
+					t.Fatalf("only exact open-run Settle is allowed: %+v", jobs.requests)
+				}
+			} else if len(jobs.requests) != 0 {
+				t.Fatalf("ordinary Job sent an owner request after Prepare failed: %+v", jobs.requests)
+			}
+		})
+	}
+}
+
 func TestAssignmentControllerRejectsDuplicateJobEnrollment(t *testing.T) {
 	f := newFixture(t)
 	attachOpenJobs(t, f)
@@ -232,6 +301,11 @@ func setJobDeclaration(t *testing.T, target *ioriv1.ControllerTarget, runKey str
 	unmanaged := proto.CloneOf(component)
 	unmanaged.ComponentId = "unmanaged-job"
 	input := &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: append([]*ioriv1.ComponentSpec{component, unmanaged}, neighbors...)}
+	return setOpenJobSnapshot(t, target, input)[component.GetComponentId()]
+}
+
+func setOpenJobSnapshot(t *testing.T, target *ioriv1.ControllerTarget, input *ioriv1.ApplicationSpec) map[string]string {
+	t.Helper()
 	normalized, err := spec.NormalizeV1(input, spec.Version3)
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +319,7 @@ func setJobDeclaration(t *testing.T, target *ioriv1.ControllerTarget, runKey str
 			ComponentId: id, Fingerprint: normalized.ComponentFingerprints[id],
 		})
 	}
-	return normalized.ComponentFingerprints[component.GetComponentId()]
+	return normalized.ComponentFingerprints
 }
 
 type openJobTransport struct {

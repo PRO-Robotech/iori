@@ -88,6 +88,16 @@ func reconcileJobs(ctx context.Context, target *ioriv1.ControllerTarget, enrollm
 		}
 		if owner.PrepareJobPlan != nil {
 			if err := owner.PrepareJobPlan(ctx, proto.CloneOf(target)); err != nil {
+				if component.GetDatabaseMigration() != nil {
+					// The owner can settle an existing, exact run after its permit
+					// becomes unusable. A failed Prepare never authorizes Start.
+					outcome, settleErr := owner.settleJob(ctx, p, component.GetRunKey(), normalized.ComponentFingerprints[id], image.Digest)
+					if settleErr == nil {
+						outcomes = append(outcomes, outcome)
+						continue
+					}
+					err = errors.Join(err, settleErr)
+				}
 				failures = append(failures, fmt.Errorf("job %s: %w: %w", id, errJobUnconfirmed, err))
 				continue
 			}
@@ -116,12 +126,14 @@ func (o Owner) reconcileJob(ctx context.Context, p pair, key, definition, image 
 	if entry.State == "fenced" {
 		return JobOutcome{}, errJobUnconfirmed
 	}
+	return o.settleJob(ctx, p, key, definition, image)
+}
+
+func (o Owner) settleJob(ctx context.Context, p pair, key, definition, image string) (JobOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return JobOutcome{}, err
 	}
-
-	// A created entry establishes occupancy of the retained native slot.
-	// Only Settle can return a terminal result with execution evidence.
+	id := o.JobComponentID
 	open := true
 	settle := action("settle", p)
 	settle.ComponentID, settle.RunKey, settle.Open = id, key, &open
