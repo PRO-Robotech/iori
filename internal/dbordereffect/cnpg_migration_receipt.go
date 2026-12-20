@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -17,6 +18,19 @@ import (
 type CNPGMigrationApprovalReceipt struct {
 	Approval  CNPGMigrationApproval
 	Signature []byte
+}
+
+// ValidForLease checks the original human statement and the immutable lease
+// keys. The caller separately confirms the live lease, Job and Pod.
+func (r CNPGMigrationApprovalReceipt) ValidForLease(key ed25519.PublicKey, lease CNPGMigrationLeaseRequest, now time.Time) bool {
+	approval := r.Approval
+	message, err := CNPGMigrationApprovalMessage(approval)
+	if !lease.Valid() || err != nil || len(key) != ed25519.PublicKeySize || now.Before(approval.IssuedAt) ||
+		!now.Before(approval.ExpiresAt) || approval.Target.Database != lease.Key.Database || approval.Target.Job.Key != lease.Job ||
+		approval.DecisionID != lease.Key.DecisionID || !approval.ExpiresAt.Equal(lease.ExpiresAt) || !ed25519.Verify(key, message, r.Signature) {
+		return false
+	}
+	return domainDigest(cnpgMigrationApprovalDomain, message[len(cnpgMigrationApprovalDomain)+1:]) == lease.Key.ApprovalDigest
 }
 
 // EncodeCNPGMigrationApprovalReceipt prepares the public signed permit for

@@ -124,6 +124,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         original = self.render_database_qualification(values)
         original_delivery = self.delivery_config(original)
         self.assertNotIn("nativeJobMigration", original_delivery)
+        no_migration_api = json.loads(original["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertNotIn("migrationObservations", no_migration_api["cnpgKindWriterFence"])
         self.assertNotIn("'batch.kubernetes.io/controller-uid'", original["ValidatingAdmissionPolicy", CNPG_INGRESS]["spec"]["validations"][0]["expression"])
 
         self.install_cnpg_migration(v3_resources)
@@ -148,6 +150,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(cfg["leaseWALPeerSpkiFile"], f"{db_mount}/iori-proxy-server.spki.sha256")
         self.assertNotIn("databaseProof", cfg)
         proof = cfg["centralDatabaseProof"]
+        migration_api = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertIs(migration_api["cnpgKindWriterFence"]["migrationObservations"], True)
         self.assertEqual(proof["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
         self.assertEqual(proof["owner"]["peerUri"], "spiffe://iori-kind.local/owners/iori-api")
         self.assertEqual(proof["owner"]["tls"], cfg["capture"]["owner"]["tls"])

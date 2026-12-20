@@ -49,6 +49,7 @@ type cnpgKindWriterFenceProfile struct {
 	AuditPublicKey          string                 `json:"auditPublicKey"`
 	CapturePublicKey        string                 `json:"capturePublicKey"`
 	QualifierUID            string                 `json:"qualifierUid"`
+	MigrationObservations   bool                   `json:"migrationObservations,omitempty"`
 }
 
 type cnpgKindWriterFenceEpoch struct {
@@ -73,6 +74,7 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 	if c.InstallationID != "iori-mvp" || lifetime == nil || projection == nil || projection.Listener == nil ||
 		c.VaultProjectionAuthority == nil ||
 		projection.NativeWorkloads == nil || projection.NativeWorkloads.QualificationCallerURI != qualificationCaptureTargetURI ||
+		(p.MigrationObservations && (c.Runtime.DatabaseMigration == nil || c.DatabaseEnrollmentDirectory == nil)) ||
 		projection.Listener.Addr != cnpgKindWriterFenceAddress {
 		return dborderowner.ErrInvalid
 	}
@@ -82,7 +84,9 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		if err != nil {
 			return apiruntime.CNPGKindWriterFenceHandlers{}, err
 		}
-		projection.CNPGMigrationReadPeer = authority.migrationReadPeer
+		if p.MigrationObservations {
+			projection.CNPGMigrationReadPeer = authority.migrationReadPeer
+		}
 		files := c.VaultProjectionAuthority.Listen
 		listener.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			pair, err := loadKeyPair(files.CertificateFile, files.KeyFile)

@@ -114,6 +114,7 @@ func cnpgMigrationJournalFixtureSQL(t *testing.T) string {
 		"20261220070000_job_migration_leases.sql",
 		"20261220191000_job_migration_network.sql",
 		"20261220234000_job_migration_api_readback.sql",
+		"20261220234100_job_migration_job_observations.sql",
 	}
 	transaction := regexp.MustCompile(`(?m)^(BEGIN|COMMIT);[ \t]*\r?$`)
 	sql := `BEGIN;
@@ -364,6 +365,9 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	}
 	t.Run("central API can only confirm a complete lease", func(t *testing.T) {
 		checkCNPGMigrationAPILeaseFixture(t, admin, writeCfg, wal, q)
+	})
+	t.Run("central Job witness follows the exact lease and WAL generation", func(t *testing.T) {
+		checkMigrationJobObservationFixture(t, writeCfg, wal, w, request(947))
 	})
 	_, err = w.Reserve(ctx, q)
 	check(err, denied)

@@ -115,6 +115,14 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if err != nil {
 		return nil, nil, err
 	}
+	var jobObservations *cnpgKindMigrationProjection
+	if cfg.CentralDatabaseProof != nil {
+		jobObservations, err = cfg.CentralDatabaseProof.migrationProjection(cnpg, cnpgKindCaptureCaller,
+			baoPin, stagePeer.PeerSPKISHA256, capturePeer.PeerSPKISHA256)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	stage, err := dbordereffect.NewCNPGMigrationOpenBaoStage(dbordereffect.CNPGMigrationOpenBaoStageConfig{
 		Vault: vaultkv.Endpoint{Origin: databaseOpenBaoOrigin, Namespace: kindidentity.CNPGMigrationStageVaultNamespace,
 			KVMount: dbordereffect.CNPGMigrationStagingMount, AuthMode: vaultkv.AuthProtectedOAuth},
@@ -158,6 +166,7 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		release()
 		return nil, nil, err
 	}
+	delivery.jobObservations = jobObservations
 	revocation, err := dbordereffect.NewCNPGMigrationRevoker(readTLS, journal, stage)
 	if err != nil {
 		release()

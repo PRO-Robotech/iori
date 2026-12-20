@@ -12,7 +12,7 @@
       "peerUri" "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" "tls" $verifier)
       "peerSpkiSha256" (get $enrollment.verification "reader-server.spki.sha256") -}}
 {{- $proof := dict -}}
-{{- if include "iori.apiCNPGKindWriterFenceEnabled" $root -}}
+{{- if and (include "iori.apiCNPGKindWriterFenceEnabled" $root) (include "iori.apiDatabaseMigrationEnabled" $root) -}}
   {{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
   {{- $epoch := get $audit.data "authority.json" | mustFromJson -}}
   {{- $_ := set $proof "centralDatabaseProof" (dict "owner" (dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" $root)

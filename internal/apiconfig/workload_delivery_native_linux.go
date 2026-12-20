@@ -172,7 +172,9 @@ func (cfg workloadDeliveryOwnerConfiguration) openJobMigration(ctx context.Conte
 	stop := network.start(ctx, migration.config.Journal.ListNetworkIntents, func(ctx context.Context, intent cnpgMigrationNetworkIntent) error {
 		return confirmJobMigrationNetwork(ctx, observation, migration.ConfirmNetwork, intent)
 	}, migration.RevokeNetworkLease)
+	stopJobObservations := migration.startJobObservations(ctx, observation)
 	return migration, func() {
+		stopJobObservations()
 		stop()
 		release()
 	}, nil

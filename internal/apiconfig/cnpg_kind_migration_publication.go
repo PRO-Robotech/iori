@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -15,8 +16,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
 
 type cnpgKindQualificationEndpoint struct {
@@ -54,6 +57,39 @@ func (a *cnpgKindWriterFenceAuthority) migrationReadPeer(ctx context.Context, st
 func (p cnpgKindQualificationEndpoint) migrationPublicationReader(cnpg *AssignmentDatabaseCNPG, reserved ...[sha256.Size]byte) (
 	dborderbridge.ReadNativeMigrationDatabaseOrder, error,
 ) {
+	projection, err := p.migrationProjection(cnpg, cnpgKindCaptureCaller, reserved...)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, subject string, order dborderowner.EffectOrder, version string) (dborderbridge.NativeMigrationDatabaseObservation, error) {
+		var empty dborderbridge.NativeMigrationDatabaseObservation
+		client, err := projection.open(ctx, kindidentity.DatabaseMigrationPublicationReadPath, kindidentity.DatabasePublicationReadLimit)
+		if err != nil {
+			return empty, err
+		}
+		fact, readErr := kindidentity.ReadDatabaseMigrationPublication(ctx, client, order, subject, version, nil, nil)
+		if readErr != nil && !errors.Is(readErr, dborderowner.ErrDenied) {
+			return empty, readErr
+		}
+		if err := projection.confirm(ctx); err != nil {
+			return empty, err
+		}
+		return fact, readErr
+	}, nil
+}
+
+type cnpgKindMigrationProjection struct {
+	endpoint AssignmentDatabaseQualificationEndpoint
+	caller   string
+	lookup   func(context.Context) (string, error)
+	reserved [][sha256.Size]byte
+	mu       sync.Mutex
+	clients  map[string]*ownerhttp.Client
+}
+
+func (p cnpgKindQualificationEndpoint) migrationProjection(cnpg *AssignmentDatabaseCNPG, caller string, reserved ...[sha256.Size]byte) (
+	*cnpgKindMigrationProjection, error,
+) {
 	if cnpg == nil || !cnpg.file.Kubernetes.ManagedQualification ||
 		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer {
 		return nil, dborderowner.ErrInvalid
@@ -62,47 +98,44 @@ func (p cnpgKindQualificationEndpoint) migrationPublicationReader(cnpg *Assignme
 	if err != nil {
 		return nil, err
 	}
-	var mu sync.Mutex
-	var client *ownerhttp.Client
-	var admitted string
-	open := func(ctx context.Context) (*ownerhttp.Client, string, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if client == nil {
-			pin, err := getPin(ctx)
-			if err != nil {
-				return nil, "", err
-			}
-			digest, err := ownerFingerprint(pin)
-			if err != nil || slices.Contains(reserved, digest) {
-				return nil, "", dborderowner.ErrDenied
-			}
-			next, err := newCNPGKindProjectionClient(AssignmentDatabaseQualificationEndpoint{Owner: p.Owner, PeerSPKISHA256: pin},
-				cnpgKindCaptureCaller, kindidentity.DatabaseMigrationPublicationReadPath, kindidentity.DatabasePublicationReadLimit,
-				kindidentity.DatabasePublicationReadLimit)
-			if err != nil {
-				return nil, "", err
-			}
-			admitted, client = pin, next
-		}
-		return client, admitted, nil
+	return &cnpgKindMigrationProjection{endpoint: AssignmentDatabaseQualificationEndpoint{Owner: p.Owner}, caller: caller,
+		lookup: getPin, reserved: slices.Clone(reserved), clients: make(map[string]*ownerhttp.Client)}, nil
+}
+
+func (p *cnpgKindMigrationProjection) open(ctx context.Context, path string, limit int) (*ownerhttp.Client, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing := p.clients[path]; existing != nil {
+		return existing, nil
 	}
-	return func(ctx context.Context, subject string, order dborderowner.EffectOrder, version string) (dborderbridge.NativeMigrationDatabaseObservation, error) {
-		var empty dborderbridge.NativeMigrationDatabaseObservation
-		client, pin, err := open(ctx)
+	if p.endpoint.PeerSPKISHA256 == "" {
+		pin, err := p.lookup(ctx)
 		if err != nil {
-			return empty, err
+			return nil, err
 		}
-		fact, readErr := kindidentity.ReadDatabaseMigrationPublication(ctx, client, order, subject, version, nil, nil)
-		if readErr != nil && !errors.Is(readErr, dborderowner.ErrDenied) {
-			return empty, readErr
+		digest, err := ownerFingerprint(pin)
+		if err != nil || slices.Contains(p.reserved, digest) {
+			return nil, dborderowner.ErrDenied
 		}
-		current, err := getPin(ctx)
-		if err != nil || current != pin || ctx.Err() != nil {
-			return empty, dborderowner.ErrUnavailable
-		}
-		return fact, readErr
-	}, nil
+		p.endpoint.PeerSPKISHA256 = pin
+	}
+	client, err := newCNPGKindProjectionClient(p.endpoint, p.caller, path, limit, limit)
+	if err != nil {
+		return nil, err
+	}
+	p.clients[path] = client
+	return client, nil
+}
+
+func (p *cnpgKindMigrationProjection) confirm(ctx context.Context) error {
+	p.mu.Lock()
+	pin := p.endpoint.PeerSPKISHA256
+	p.mu.Unlock()
+	current, err := p.lookup(ctx)
+	if err != nil || pin == "" || current != pin || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	return nil
 }
 
 func newCNPGKindHolderMigrationReader(endpoint AssignmentDatabaseQualificationEndpoint, lease dbordereffect.CNPGMigrationLeaseRequest,
@@ -122,4 +155,54 @@ func newCNPGKindHolderMigrationReader(endpoint AssignmentDatabaseQualificationEn
 		}
 		return kindidentity.ReadDatabaseMigrationPublication(ctx, client, order, subject, version, &lease, &receipt)
 	}, nil
+}
+
+// migrationReadbacks supplies the order and Pod witness readers for an exact
+// holder operation. It uses the existing capture identity and public pins.
+func (keys cnpgKindPublicKeys) migrationReadbacks(lease dbordereffect.CNPGMigrationLeaseRecord,
+	receipt dbordereffect.CNPGMigrationApprovalReceipt, handoff workloadfederation.JobMigrationHandoff,
+) (dborderbridge.ReadNativeMigrationDatabaseOrder, dbordereffect.ReadCNPGMigrationJobWitness, error) {
+	if !lease.Valid() || handoff.Witness.Run.Key != lease.Request.Job || handoff.Witness.Pod.PodUID != lease.Request.Key.PodUID {
+		return nil, nil, dborderowner.ErrDenied
+	}
+	receipt.Signature = bytes.Clone(receipt.Signature)
+	endpoint, err := keys.projectionEndpoint()
+	if err != nil {
+		return nil, nil, err
+	}
+	database, err := newCNPGKindHolderMigrationReader(endpoint, lease.Request, receipt)
+	if err != nil {
+		return nil, nil, err
+	}
+	job, err := newCNPGKindProjectionClient(endpoint, qualificationCaptureTargetURI, kindidentity.JobMigrationObservationPath,
+		kindidentity.JobMigrationObservationLimit, kindidentity.JobMigrationObservationLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	confirm := func(ctx context.Context) error {
+		if ctx == nil || ctx.Err() != nil {
+			return dborderowner.ErrUnavailable
+		}
+		current, err := keys.projectionEndpoint()
+		if err != nil || current != endpoint || ctx.Err() != nil {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}
+	return func(ctx context.Context, subject string, order dborderowner.EffectOrder, version string) (dborderbridge.NativeMigrationDatabaseObservation, error) {
+			fact, err := database(ctx, subject, order, version)
+			if verify := confirm(ctx); verify != nil {
+				return dborderbridge.NativeMigrationDatabaseObservation{}, verify
+			}
+			return fact, err
+		}, func(ctx context.Context, key jobledger.Key, pod dbordereffect.CNPGMigrationPod) (dbordereffect.CNPGMigrationJobWitness, error) {
+			if key != lease.Request.Job || pod.Name != handoff.Witness.Pod.PodName || pod.UID != lease.Request.Key.PodUID {
+				return dbordereffect.CNPGMigrationJobWitness{}, dborderowner.ErrDenied
+			}
+			fact, err := kindidentity.ReadMigrationJobObservation(ctx, job, lease, handoff, receipt)
+			if verify := confirm(ctx); verify != nil {
+				return dbordereffect.CNPGMigrationJobWitness{}, verify
+			}
+			return fact, err
+		}, nil
 }

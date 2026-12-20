@@ -60,7 +60,8 @@ func (j cnpgMigrationIssuanceJournal) ConfirmIssued(ctx context.Context, record 
 // AssignmentCNPGJobMigrationDelivery binds existing scoped authorities to the
 // native Job Prepare handler. It has no general secret-read route.
 type AssignmentCNPGJobMigrationDelivery struct {
-	config AssignmentCNPGJobMigrationDeliveryConfig
+	config          AssignmentCNPGJobMigrationDeliveryConfig
+	jobObservations *cnpgKindMigrationProjection
 }
 
 func NewAssignmentCNPGJobMigrationDelivery(cfg AssignmentCNPGJobMigrationDeliveryConfig) (*AssignmentCNPGJobMigrationDelivery, error) {

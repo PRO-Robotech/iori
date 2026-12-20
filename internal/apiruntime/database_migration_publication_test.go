@@ -262,8 +262,8 @@ func testMigrationPublicationPermit(t *testing.T, scope dborderowner.Scope) (dbo
 	a.EnvironmentID = "ien-00000000000000002"
 	target.Job = dbordereffect.CNPGMigrationJob{
 		Key: jobledger.Key{InstallationID: scope.InstallationID, Address: a, ComponentID: "migrate", RunKey: "migration-1"},
-		Gate: jobledger.Gate{Scope: jobledger.Scope{InstallationID: scope.InstallationID, OwnerID: "owner", TargetID: "target", Address: a},
-			ControllerID: "controller", Open: true, Pair: jobledger.Pair{Generation: 1, Revision: 1, TargetsDigest: digest}},
+		Gate: jobledger.Gate{Scope: jobledger.Scope{InstallationID: scope.InstallationID, OwnerID: "native-jobs", TargetID: "native-jobs", Address: a},
+			ControllerID: "sva00000000000000003", Open: true, Pair: jobledger.Pair{Generation: 1, Revision: 1, TargetsDigest: digest}},
 		SpecDigest: digest, DefinitionDigest: digest, ImageDigest: digest,
 	}
 	approval := dbordereffect.CNPGMigrationApproval{Target: target, SubjectID: "user:usr00000000000000001", DecisionID: uuid.NewString(),

@@ -94,18 +94,37 @@ func (b *CNPGMigrationBroker) authorize(ctx context.Context, approval CNPGMigrat
 	// Pin immutable admission observations as well as the approved logical run.
 	// A retry accepts renewal of the observation but never a different audit,
 	// service-account UID or admitted template for this Pod.
+	digest, err := migrationJobWitnessDigest(plan.Digest(), witness)
+	if err != nil {
+		return noPlan, noLease, dborderowner.ErrUnavailable
+	}
+	return plan, CNPGMigrationLeaseKey{Database: approval.Target.Database, DecisionID: approval.DecisionID,
+		ApprovalDigest: plan.Digest(), LeaseDigest: digest, JobUID: run.JobUID, PodUID: pod.UID, Login: plan.Login()}, nil
+}
+
+// MatchesJobWitness checks that the admitted Job and Pod carry the immutable
+// witness recorded at reservation. The calling authority still checks the
+// current Job, WAL receipt and lease state before accepting the witness.
+func (q CNPGMigrationLeaseRequest) MatchesJobWitness(witness CNPGMigrationJobWitness) bool {
+	if !q.Valid() || witness.Run.Key != q.Job || witness.Run.JobUID != q.Key.JobUID || witness.Pod.UID != q.Key.PodUID {
+		return false
+	}
+	digest, err := migrationJobWitnessDigest(q.Key.ApprovalDigest, witness)
+	return err == nil && q.Key.LeaseDigest == digest
+}
+
+func migrationJobWitnessDigest(approval string, witness CNPGMigrationJobWitness) (string, error) {
 	material, err := json.Marshal(struct {
 		ApprovalDigest             string
 		Run                        jobledger.ActiveRunQuery
 		Pod                        CNPGMigrationPod
 		ServiceAccountUID, AuditID string
 		AdmittedTemplateDigest     string
-	}{plan.Digest(), run, pod, witness.ServiceAccountUID, witness.PodAuditID, witness.AdmittedTemplateDigest})
+	}{approval, witness.Run, witness.Pod, witness.ServiceAccountUID, witness.PodAuditID, witness.AdmittedTemplateDigest})
 	if err != nil {
-		return noPlan, noLease, dborderowner.ErrUnavailable
+		return "", err
 	}
-	return plan, CNPGMigrationLeaseKey{Database: approval.Target.Database, DecisionID: approval.DecisionID,
-		ApprovalDigest: plan.Digest(), LeaseDigest: domainDigest(cnpgMigrationLeaseDomain, material), JobUID: run.JobUID, PodUID: pod.UID, Login: plan.Login()}, nil
+	return domainDigest(cnpgMigrationLeaseDomain, material), nil
 }
 
 // Prepare reauthorizes the exact Pod and constructs the lease key before any
