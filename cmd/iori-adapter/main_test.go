@@ -14,6 +14,8 @@ import (
 )
 
 func TestOnlyOneAdapterModeStarts(t *testing.T) {
+	t.Setenv("RELEASE_NAMESPACE", "fixture")
+	t.Setenv("RELEASE_NAME", "fixture")
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +43,10 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"gateway rejects alternate routes", []string{"public-gateway", "endpoint"}, 2, usage},
 		{"gateway preparation requires Kubernetes origin", []string{"prepare-gateway"}, 2, usage},
 		{"gateway OAuth writer retired", []string{"gateway-oauth"}, 2, usage},
+		{"standalone portal enrollment retired", []string{"portal-enroll", "--config", cfg}, 2, usage},
+		{"standalone controller enrollment retired", []string{"controller-enroll", "--config", cfg}, 2, usage},
+		{"Kaname publication receipt claim retired", []string{"kaname-publication-receipt", "claim"}, 2, usage},
+		{"Kaname publication receipt seal retired", []string{"kaname-publication-receipt", "seal"}, 2, usage},
 		{"vault enrollment Job wait retired", []string{"wait-openbao-vault-enrollment"}, 2, usage},
 		{"OpenBao authorization Job writer retired", []string{"openbao-authorization-controller"}, 2, usage},
 		{"gateway consumer check rejects explicit empty origin", []string{"prepare-gateway", ""}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},

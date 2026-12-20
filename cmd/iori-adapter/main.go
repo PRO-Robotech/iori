@@ -28,7 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog> PHASE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -136,7 +136,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "kaname-publication-database" || mode == "kaname-publication-catalog" || mode == "kaname-publication-receipt" {
+	if mode == "kaname-publication-database" || mode == "kaname-publication-catalog" {
 		if len(args) != 2 {
 			fmt.Fprintln(stderr, usage)
 			return 2
@@ -149,8 +149,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = kanamepublication.RunDatabase(attempt, args[1:])
 		case "kaname-publication-catalog":
 			err = kanamepublication.RunCatalog(attempt, args[1:])
-		case "kaname-publication-receipt":
-			err = kanamepublication.RunReceipt(attempt, args[1:])
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -207,7 +205,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			open = proxyOpener(apiconfig.OpenOpenBaoBindingLeaseOwner)
 		case "openbao-audit-projection":
 			open = apiconfig.OpenNativeOpenBaoAuditProjection
-		case "proxy", "cnpg-audit-cut", "portal-enroll", "controller-enroll", "openbao-binding-enrollment":
+		case "proxy", "cnpg-audit-cut", "openbao-binding-enrollment":
 		default:
 			fmt.Fprintln(stderr, usage)
 			return 2
@@ -223,11 +221,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		flags.BoolVar(&walController, "wal-controller", false, "reconcile a standalone Kind WAL installation")
 		flags.BoolVar(&walClients, "wal-clients", false, "reconcile its database client policy")
 		modeUsage += " [--wal-controller [--wal-clients]]"
-	}
-	var receiptFile string
-	if mode == "portal-enroll" {
-		flags.StringVar(&receiptFile, "receipt-file", "", "path to retain the confirmed client ID for readiness")
-		modeUsage += " [--receipt-file PATH]"
 	}
 	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, modeUsage)
@@ -256,24 +249,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		return 0
-	}
-	if mode == "portal-enroll" {
-		attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		defer cancel()
-		if err := apiconfig.EnrollPortalClient(attempt, *path, receiptFile); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		fmt.Fprintln(stdout, "Kaname portal client enrollment verified")
-		return 0
-	}
-	if mode == "controller-enroll" {
-		if err := apiconfig.EnrollControllerCredential(ctx, *path); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		fmt.Fprintln(stdout, "Kaname controller credential enrollment verified")
 		return 0
 	}
 	if mode == "openbao-binding-enrollment" {

@@ -49,6 +49,7 @@ func TestSeparateControllerModesUseTheirOwnConfiguration(t *testing.T) {
 		{"default reconciliation", []string{"--config", path}, 1, "assignment controller configuration has an unknown JSON property"},
 		{"pod admission", []string{"admission", "--config", path}, 1, "launcher admission configuration has an unknown JSON property"},
 		{"admission help", []string{"admission", "--help"}, 0, usage},
+		{"standalone credential enrollment retired", []string{"enroll", "--config", path, "--projection", filepath.Dir(path)}, 2, usage},
 		{"mode is exclusive", []string{"admission", "--config", path, "reconcile"}, 2, usage},
 		{"unknown mode", []string{"serve", "--config", path}, 2, usage},
 	} {

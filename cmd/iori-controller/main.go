@@ -25,7 +25,6 @@ import (
 
 const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH] [--install-readiness-file PATH] [--wal-controller]\n" +
 	"       iori-controller admission --config PATH\n" +
-	"       iori-controller enroll --config PATH --projection PATH\n" +
 	"       iori-controller prepare-state --volume PATH\n" +
 	"       iori-controller readiness --file PATH [--signal discovery|installation] [--max-age DURATION]"
 
@@ -40,8 +39,6 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	admission := false
 	if len(args) > 0 {
 		switch args[0] {
-		case "enroll":
-			return enroll(ctx, args[1:], stdout, stderr)
 		case "prepare-state":
 			return prepareState(args[1:], stdout, stderr)
 		case "readiness":
@@ -86,27 +83,6 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	return 0
-}
-
-func enroll(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	const enrollmentUsage = "usage: iori-controller enroll --config PATH --projection PATH"
-	flags := flag.NewFlagSet("iori-controller enroll", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	path := flags.String("config", "", "path to the protected enrollment configuration")
-	projection := flags.String("projection", "", "directory for the enrolled credential projection")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, enrollmentUsage)
-		return 0
-	} else if err != nil || *path == "" || !validReadinessPath(*projection) || flags.NArg() != 0 {
-		fmt.Fprintln(stderr, enrollmentUsage)
-		return 2
-	}
-	if err := apiconfig.EnrollProjectedControllerCredential(ctx, *path, *projection); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	fmt.Fprintln(stdout, "Kaname controller credential enrollment and projection verified")
 	return 0
 }
 
