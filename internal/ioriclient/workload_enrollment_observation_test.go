@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math/big"
@@ -24,7 +25,9 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/filter"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -82,12 +85,13 @@ func newWorkloadObservationTestFixture(t *testing.T) *workloadObservationTestFix
 			AccountId: federationAccount, ServiceAccountId: federationSVA, KeyId: federationClient,
 		}),
 	}
+	creation.Result = &operation.Operation_Response{Response: observationTestAny(t, account)}
+	issue.Result = &operation.Operation_Response{Response: observationTestAny(t, issued)}
 	return &workloadObservationTestFixture{
 		expected: expected, list: &iamv1.ListServiceAccountsResponse{ServiceAccounts: []*iamv1.ServiceAccount{account}},
 		created: proto.CloneOf(account), live: proto.CloneOf(account), creation: creation,
 		ops: &iamv1.ListServiceAccountOperationsResponse{Operations: []*operation.Operation{
-			{Id: creation.GetId(), PrincipalType: "user", PrincipalId: observationTestUser, CreatedBy: observationTestUser, Metadata: proto.CloneOf(creation.GetMetadata())},
-			{Id: issue.GetId(), PrincipalType: "user", PrincipalId: observationTestUser, CreatedBy: observationTestUser, Metadata: proto.CloneOf(issue.GetMetadata())},
+			proto.CloneOf(creation), proto.CloneOf(issue),
 		}},
 		keys: &iamv1.ListSAKeysResponse{Keys: []*iamv1.ServiceAccountOAuthClient{key}}, issued: issued, issue: issue,
 	}
@@ -106,9 +110,13 @@ func (f *workloadObservationTestFixture) handler(t *testing.T) http.HandlerFunc 
 	t.Helper()
 	if f.creation.GetDone() {
 		f.creation.Result = &operation.Operation_Response{Response: observationTestAny(t, f.created)}
+	} else {
+		f.creation.Result = nil
 	}
 	if f.issue.GetDone() {
 		f.issue.Result = &operation.Operation_Response{Response: observationTestAny(t, f.issued)}
+	} else {
+		f.issue.Result = nil
 	}
 	replies := map[string]struct {
 		query url.Values
@@ -139,6 +147,17 @@ func (f *workloadObservationTestFixture) handler(t *testing.T) http.HandlerFunc 
 
 func TestObserveWorkloadEnrollmentReadsOriginalEventsAtPinnedOrigin(t *testing.T) {
 	fixture := newWorkloadObservationTestFixture(t)
+	// On the wire two operations may share a second in chronological order
+	// even when their IDs sort in the opposite order.
+	second := fixture.creation.GetCreatedAt()
+	fixture.creation.ModifiedAt = second
+	fixture.issue.CreatedAt, fixture.issue.ModifiedAt = second, second
+	fixture.created.CreatedAt, fixture.live.CreatedAt = second, second
+	fixture.list.ServiceAccounts[0].CreatedAt = second
+	fixture.issued.Key.CreatedAt, fixture.keys.Keys[0].CreatedAt = second, second
+	fixture.ops.Operations = []*operation.Operation{proto.CloneOf(fixture.creation), proto.CloneOf(fixture.issue)}
+	fixture.ops.Operations[0].Result = &operation.Operation_Response{Response: observationTestAny(t, fixture.created)}
+	fixture.ops.Operations[1].Result = &operation.Operation_Response{Response: observationTestAny(t, fixture.issued)}
 	handler := fixture.handler(t)
 	var mu sync.Mutex
 	var calls []string
@@ -174,6 +193,214 @@ func TestObserveWorkloadEnrollmentReadsOriginalEventsAtPinnedOrigin(t *testing.T
 	}
 }
 
+type observationServiceAccountList struct {
+	iamv1.UnimplementedServiceAccountServiceServer
+	list func(*iamv1.ListServiceAccountsRequest) *iamv1.ListServiceAccountsResponse
+}
+
+func (s observationServiceAccountList) List(_ context.Context, req *iamv1.ListServiceAccountsRequest) (*iamv1.ListServiceAccountsResponse, error) {
+	return s.list(req), nil
+}
+
+func TestObserveWorkloadEnrollmentKanameListWireContract(t *testing.T) {
+	fixture := newWorkloadObservationTestFixture(t)
+	server := observationServiceAccountList{list: func(req *iamv1.ListServiceAccountsRequest) *iamv1.ListServiceAccountsResponse {
+		ast, err := filter.Parse(req.GetFilter(), []string{"name"})
+		if req.GetAccountId() != federationAccount || req.GetPageSize() != 2 || req.GetPageToken() != "" ||
+			err != nil || ast == nil || ast.Field != "name" || ast.Op != filter.OpEquals || ast.Value != "iori-"+testApp {
+			t.Errorf("Kaname received wrong service account scope: %v, %v", req, err)
+		}
+		return fixture.list
+	}}
+	mux := runtime.NewServeMux()
+	if err := iamv1.RegisterServiceAccountServiceHandlerServer(t.Context(), mux, server); err != nil {
+		t.Fatal(err)
+	}
+	fallback := fixture.handler(t)
+	client := observationTestVerifier(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == createWorkloadServiceAccountPath {
+			mux.ServeHTTP(w, req)
+			return
+		}
+		fallback(w, req)
+	})
+	want := WorkloadServiceAccountTicket{OperationID: federationSAOp, ServiceAccountID: federationSVA}
+	if got, err := client.ObserveWorkloadEnrollment(t.Context(), fixture.expected, nativeBearer); got != want || err != nil {
+		t.Fatalf("account = %+v, err = %v", got, err)
+	}
+}
+
+func TestObserveKnownWorkloadEnrollmentReadsOnlyExactIDs(t *testing.T) {
+	fixture := newWorkloadObservationTestFixture(t)
+	// The reservation retains microseconds. Kaname can project creation and
+	// completion in that same second.
+	second := timestamppb.New(fixture.expected.ReservationCreatedAt.Truncate(time.Second))
+	fixture.creation.CreatedAt, fixture.creation.ModifiedAt = second, second
+	fixture.created.CreatedAt, fixture.live.CreatedAt = second, second
+	fixture.live.Labels["env"] = "production"
+	handler := fixture.handler(t)
+	var mu sync.Mutex
+	var calls []string
+	client := observationTestVerifier(t, func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		calls = append(calls, req.URL.Path)
+		mu.Unlock()
+		if req.URL.Path != nativeKanameOperationsPath+federationSAOp && req.URL.Path != federationPath {
+			t.Errorf("known ticket requested an unexpected path: %s", req.URL.Path)
+			http.NotFound(w, req)
+			return
+		}
+		handler(w, req)
+	})
+	ticket := WorkloadServiceAccountTicket{OperationID: federationSAOp, ServiceAccountID: federationSVA}
+	if got, err := client.ObserveKnownWorkloadEnrollment(t.Context(), fixture.expected, ticket, nativeBearer); got != ticket || err != nil {
+		t.Fatalf("account = %+v, err = %v", got, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	wantCalls := []string{nativeKanameOperationsPath + federationSAOp, federationPath}
+	if !slices.Equal(calls, wantCalls) {
+		t.Fatalf("reads = %v, want %v", calls, wantCalls)
+	}
+}
+
+func TestObserveKnownWorkloadEnrollmentCorroboratesTicket(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*workloadObservationTestFixture, *WorkloadServiceAccountTicket)
+		reads  int
+	}{
+		{"invalid operation ID", func(_ *workloadObservationTestFixture, ticket *WorkloadServiceAccountTicket) {
+			ticket.OperationID = "../" + federationSAOp
+		}, 0},
+		{"invalid service account ID", func(_ *workloadObservationTestFixture, ticket *WorkloadServiceAccountTicket) {
+			ticket.ServiceAccountID = ""
+		}, 0},
+		{"ticket names another service account", func(_ *workloadObservationTestFixture, ticket *WorkloadServiceAccountTicket) {
+			ticket.ServiceAccountID = "sva1123456789abcdefg"
+		}, 1},
+		{"operation ID mismatch", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.creation.Id = federationOp
+		}, 1},
+		{"operation principal is not the registrant", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.creation.PrincipalId = "usr1123456789abcdefg"
+		}, 1},
+		{"legacy createdBy disagrees with the principal", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.creation.CreatedBy = "usr1123456789abcdefg"
+		}, 1},
+		{"pending original operation", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.creation.Done = false
+		}, 1},
+		{"reservation label exists only on live account", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.created.Labels = nil
+		}, 1},
+		{"live account belongs to another tenant", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.live.AccountId = "acc1123456789abcdefg"
+		}, 2},
+		{"live account is disabled", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.live.Enabled = false
+		}, 2},
+		{"live creation timestamp differs", func(f *workloadObservationTestFixture, _ *WorkloadServiceAccountTicket) {
+			f.live.CreatedAt = timestamppb.New(f.created.GetCreatedAt().AsTime().Add(time.Second))
+		}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newWorkloadObservationTestFixture(t)
+			ticket := WorkloadServiceAccountTicket{OperationID: federationSAOp, ServiceAccountID: federationSVA}
+			tc.change(fixture, &ticket)
+			handler := fixture.handler(t)
+			var mu sync.Mutex
+			var reads int
+			client := observationTestVerifier(t, func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				reads++
+				mu.Unlock()
+				handler(w, req)
+			})
+			got, err := client.ObserveKnownWorkloadEnrollment(t.Context(), fixture.expected, ticket, nativeBearer)
+			if !errors.Is(err, ErrNativeWorkloadEnrollmentRejected) || got != (WorkloadServiceAccountTicket{}) {
+				t.Fatalf("account = %+v, err = %v", got, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if reads != tc.reads {
+				t.Fatalf("read %d responses, want %d", reads, tc.reads)
+			}
+		})
+	}
+}
+
+func TestObserveKnownWorkloadEnrollmentRetriesOnlyTransientLiveReads(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		operationStatus int
+		liveStatuses    []int
+		retryAfter      string
+		wantSuccess     bool
+	}{
+		{"read becomes available", http.StatusOK, []int{http.StatusNotFound, http.StatusServiceUnavailable, http.StatusOK}, "", true},
+		{"live forbidden", http.StatusOK, []int{http.StatusForbidden}, "", false},
+		{"foreign operation is hidden", http.StatusNotFound, nil, "", false},
+		{"retry hint exceeds deadline", http.StatusOK, []int{http.StatusServiceUnavailable}, "10", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newWorkloadObservationTestFixture(t)
+			handler := fixture.handler(t)
+			var mu sync.Mutex
+			var operationReads, liveReads int
+			client := observationTestVerifier(t, func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.Header.Get("Authorization") != "Bearer "+nativeBearer {
+					t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var status int
+				switch req.URL.Path {
+				case nativeKanameOperationsPath + federationSAOp:
+					operationReads++
+					status = tc.operationStatus
+				case federationPath:
+					liveReads++
+					if liveReads > len(tc.liveStatuses) {
+						t.Error("unexpected additional read of the service account")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					status = tc.liveStatuses[liveReads-1]
+				default:
+					t.Errorf("unexpected retry path: %s", req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if status != http.StatusOK {
+					w.Header().Set("Retry-After", tc.retryAfter)
+					w.WriteHeader(status)
+					return
+				}
+				handler(w, req)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ticket := WorkloadServiceAccountTicket{OperationID: federationSAOp, ServiceAccountID: federationSVA}
+			got, err := client.ObserveKnownWorkloadEnrollment(ctx, fixture.expected, ticket, nativeBearer)
+			if tc.wantSuccess {
+				if got != ticket || err != nil {
+					t.Fatalf("account = %+v, err = %v", got, err)
+				}
+			} else if got != (WorkloadServiceAccountTicket{}) || err == nil {
+				t.Fatalf("account = %+v, err = %v", got, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if operationReads != 1 || liveReads != len(tc.liveStatuses) {
+				t.Fatalf("operation reads = %d, live reads = %d, want 1 and %d", operationReads, liveReads, len(tc.liveStatuses))
+			}
+		})
+	}
+}
+
 func TestObserveWorkloadEnrollmentRejectsIncompleteOrUncorroboratedAccounts(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -188,6 +415,9 @@ func TestObserveWorkloadEnrollmentRejectsIncompleteOrUncorroboratedAccounts(t *t
 		{"other account in name list", func(f *workloadObservationTestFixture) {
 			f.list.ServiceAccounts[0].AccountId = "acc1123456789abcdefg"
 		}},
+		{"creation timestamp differs in name list", func(f *workloadObservationTestFixture) {
+			f.list.ServiceAccounts[0].CreatedAt = timestamppb.New(f.created.GetCreatedAt().AsTime().Add(time.Second))
+		}},
 		{"mutable marker added later", func(f *workloadObservationTestFixture) { f.created.Labels = nil }},
 		{"operation owned by another human", func(f *workloadObservationTestFixture) {
 			f.ops.Operations[0].PrincipalId, f.ops.Operations[0].CreatedBy = "usr1123456789abcdefg", "usr1123456789abcdefg"
@@ -197,6 +427,9 @@ func TestObserveWorkloadEnrollmentRejectsIncompleteOrUncorroboratedAccounts(t *t
 		}},
 		{"duplicate operation", func(f *workloadObservationTestFixture) {
 			f.ops.Operations = append(f.ops.Operations, proto.CloneOf(f.ops.Operations[0]))
+		}},
+		{"operation list out of order", func(f *workloadObservationTestFixture) {
+			slices.Reverse(f.ops.Operations)
 		}},
 		{"operation ID mismatch", func(f *workloadObservationTestFixture) { f.creation.Id = federationOp }},
 		{"pending creation", func(f *workloadObservationTestFixture) { f.creation.Done = false }},
@@ -281,6 +514,10 @@ func TestObserveWorkloadEnrollmentRejectsUnverifiedCoordinatesBeforeSendingBeare
 		if _, err := client.ObserveWorkloadEnrollment(t.Context(), expected, nativeBearer); !errors.Is(err, ErrNativeWorkloadEnrollmentRejected) {
 			t.Fatal("unverified coordinates were accepted")
 		}
+		ticket := WorkloadServiceAccountTicket{OperationID: federationSAOp, ServiceAccountID: federationSVA}
+		if _, err := client.ObserveKnownWorkloadEnrollment(t.Context(), expected, ticket, nativeBearer); !errors.Is(err, ErrNativeWorkloadEnrollmentRejected) {
+			t.Fatal("unverified coordinates with a known ticket were accepted")
+		}
 	}
 }
 
@@ -352,7 +589,7 @@ func TestObserveWorkloadEnrollmentBoundsOperationPagination(t *testing.T) {
 		lastPage  int
 		wantPages int
 	}{
-		{"candidate on second page", 2, 2},
+		{"history continues after creation", 2, 2},
 		{"incomplete within page budget", 0, workloadObservationMaxPages},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -361,25 +598,48 @@ func TestObserveWorkloadEnrollmentBoundsOperationPagination(t *testing.T) {
 			updating := observationTestAny(t, &iamv1.UpdateServiceAccountMetadata{
 				AccountId: federationAccount, ServiceAccountId: federationSVA,
 			})
-			pages := make(map[string][]byte)
-			for page := 1; page <= tc.wantPages; page++ {
-				var cursor string
-				if page != 1 {
-					cursor = fmt.Sprintf("cursor-%d", page)
+			var response *operation.Operation_Response
+			if tc.lastPage != 0 {
+				updatedAccount := proto.CloneOf(fixture.live)
+				labels := make(map[string]string)
+				for n := range 64 {
+					labels[fmt.Sprintf("label-%02d-%s", n, strings.Repeat("a", 50))] = strings.Repeat("b", 63)
 				}
+				updatedAccount.Labels, updatedAccount.AccessLabels = labels, labels
+				response = &operation.Operation_Response{Response: observationTestAny(t, updatedAccount)}
+			}
+			updatedAt := fixture.created.GetCreatedAt().AsTime().Add(time.Second)
+			pages := make(map[string][]byte)
+			var cursor string
+			for page := 1; page <= tc.wantPages; page++ {
 				list := new(iamv1.ListServiceAccountOperationsResponse)
+				if page == 1 {
+					list.Operations = append(list.Operations, fixture.ops.Operations[0])
+				}
 				if page == tc.lastPage {
-					list = fixture.ops
+					list.Operations = append(list.Operations, fixture.ops.Operations[1])
 				} else {
-					list.NextPageToken = fmt.Sprintf("cursor-%d", page+1)
-					for index := range workloadObservationPageSize {
+					for index := len(list.Operations); index < workloadObservationPageSize; index++ {
 						list.Operations = append(list.Operations, &operation.Operation{
 							Id:            fmt.Sprintf("iop%017d", page*workloadObservationPageSize+index),
 							PrincipalType: "user", PrincipalId: observationTestUser, CreatedBy: observationTestUser, Metadata: updating,
+							CreatedAt: timestamppb.New(updatedAt), ModifiedAt: timestamppb.New(updatedAt),
 						})
+						if response != nil {
+							op := list.Operations[index]
+							op.Done, op.Result = true, response
+						}
 					}
+					last := list.Operations[len(list.Operations)-1]
+					lastCreatedAt := updatedAt.Add(time.Duration(page) * time.Microsecond)
+					list.NextPageToken = base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d:%s", lastCreatedAt.UnixNano(), last.GetId())))
 				}
-				pages[cursor] = federationTestJSON(t, list)
+				body := federationTestJSON(t, list)
+				if page == 1 && response != nil && len(body) <= projectReadLimit {
+					t.Fatal("history fixture must exceed the single-resource limit")
+				}
+				pages[cursor] = body
+				cursor = list.GetNextPageToken()
 			}
 			var mu sync.Mutex
 			var reads int

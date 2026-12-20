@@ -25,6 +25,9 @@ const (
 	workloadObservationPageSize         = 20
 	workloadObservationMaxPages         = 5
 	workloadObservationMaxCursor        = 4096
+	// History pages contain full operation results. A page of updated accounts
+	// with both label maps can exceed the usual single-resource read limit.
+	workloadObservationListLimit = 512 << 10
 )
 
 // NativeWorkloadEnrollmentObservation is the scope of a verified Iori
@@ -56,8 +59,9 @@ type observedWorkloadAccount struct {
 }
 
 // ObserveWorkloadEnrollment recovers the original creation receipt for an
-// enabled service account at the pinned Kaname origin. An error leaves the
-// original mutation outcome unresolved.
+// enabled service account at the pinned Kaname origin. Discovery needs
+// permission to read the service account and list its operations.
+// An error leaves the original mutation outcome unresolved.
 func (c *WorkloadEnrollmentVerifier) ObserveWorkloadEnrollment(ctx context.Context, expected NativeWorkloadEnrollmentObservation, bearer string) (WorkloadServiceAccountTicket, error) {
 	ctx, cancel, err := c.workloadObservationContext(ctx, expected, bearer)
 	if err != nil {
@@ -65,6 +69,22 @@ func (c *WorkloadEnrollmentVerifier) ObserveWorkloadEnrollment(ctx context.Conte
 	}
 	defer cancel()
 	account, err := c.observeWorkloadAccount(ctx, expected, bearer)
+	if err != nil {
+		return WorkloadServiceAccountTicket{}, err
+	}
+	return account.ticket, nil
+}
+
+// ObserveKnownWorkloadEnrollment confirms a creation ticket against the
+// original Kaname operation and the current service account by ID. It needs
+// the original human's operation access and permission to read the service account.
+func (c *WorkloadEnrollmentVerifier) ObserveKnownWorkloadEnrollment(ctx context.Context, expected NativeWorkloadEnrollmentObservation, ticket WorkloadServiceAccountTicket, bearer string) (WorkloadServiceAccountTicket, error) {
+	ctx, cancel, err := c.workloadObservationContext(ctx, expected, bearer)
+	if err != nil {
+		return WorkloadServiceAccountTicket{}, err
+	}
+	defer cancel()
+	account, err := c.readObservedWorkloadAccount(ctx, expected, ticket, bearer)
 	if err != nil {
 		return WorkloadServiceAccountTicket{}, err
 	}
@@ -124,7 +144,7 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadAccount(ctx context.Context,
 		"filter": {`name = "iori-` + expected.ApplicationID + `"`},
 	}
 	var candidates iamv1.ListServiceAccountsResponse
-	if err := c.readWorkloadObservation(ctx, createWorkloadServiceAccountPath, query, bearer, projectReadLimit, &candidates); err != nil {
+	if _, err := c.readWorkloadObservation(ctx, createWorkloadServiceAccountPath, query, bearer, projectReadLimit, &candidates); err != nil {
 		return observedWorkloadAccount{}, err
 	}
 	if len(candidates.GetServiceAccounts()) != 1 || candidates.GetNextPageToken() != "" {
@@ -135,16 +155,33 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadAccount(ctx context.Context,
 		return observedWorkloadAccount{}, ErrNativeWorkloadEnrollmentRejected
 	}
 
-	serviceAccountID := candidate.GetId()
-	createID, issues, err := c.listWorkloadAccountOperations(ctx, expected, serviceAccountID, bearer)
+	createID, issues, err := c.listWorkloadAccountOperations(ctx, expected, candidate.GetId(), bearer)
 	if err != nil {
 		return observedWorkloadAccount{}, err
 	}
-	var creation operation.Operation
-	if err := c.readWorkloadObservation(ctx, nativeKanameOperationsPath+createID, nil, bearer, projectOperationLimit, &creation); err != nil {
+	ticket := WorkloadServiceAccountTicket{OperationID: createID, ServiceAccountID: candidate.GetId()}
+	account, err := c.readObservedWorkloadAccount(ctx, expected, ticket, bearer)
+	if err != nil {
 		return observedWorkloadAccount{}, err
 	}
+	if !candidate.GetCreatedAt().AsTime().Equal(account.createdAt) {
+		return observedWorkloadAccount{}, ErrNativeWorkloadEnrollmentRejected
+	}
+	account.issueOperations = issues
+	return account, nil
+}
+
+func (c *WorkloadEnrollmentVerifier) readObservedWorkloadAccount(ctx context.Context, expected NativeWorkloadEnrollmentObservation, ticket WorkloadServiceAccountTicket, bearer string) (observedWorkloadAccount, error) {
+	createID, serviceAccountID := ticket.OperationID, ticket.ServiceAccountID
+	if !ids.IsValid(createID, "iop") || !ids.IsValid(serviceAccountID, "sva") {
+		return observedWorkloadAccount{}, ErrNativeWorkloadEnrollmentRejected
+	}
+	var creation operation.Operation
+	_, err := c.readWorkloadObservation(ctx, nativeKanameOperationsPath+createID, nil, bearer, projectOperationLimit, &creation)
 	defer clear(creation.GetResponse().GetValue())
+	if err != nil {
+		return observedWorkloadAccount{}, err
+	}
 	var metadata iamv1.CreateServiceAccountMetadata
 	var created iamv1.ServiceAccount
 	if creation.GetId() != createID || !expected.matchesWorkloadOperation(&creation) ||
@@ -158,13 +195,12 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadAccount(ctx context.Context,
 		return observedWorkloadAccount{}, ErrNativeWorkloadEnrollmentRejected
 	}
 	createdAt := created.GetCreatedAt().AsTime()
-	if !createdAt.Equal(candidate.GetCreatedAt().AsTime()) ||
-		createdAt.Before(creation.GetCreatedAt().AsTime()) || createdAt.After(creation.GetModifiedAt().AsTime()) {
+	if createdAt.Before(creation.GetCreatedAt().AsTime()) || createdAt.After(creation.GetModifiedAt().AsTime()) {
 		return observedWorkloadAccount{}, ErrNativeWorkloadEnrollmentRejected
 	}
 
 	var live iamv1.ServiceAccount
-	if err := c.readWorkloadObservation(ctx, nativeKanameServiceAccountsPath+serviceAccountID, nil, bearer, projectReadLimit, &live); err != nil {
+	if err := c.readWorkloadAccountAfterCreation(ctx, serviceAccountID, bearer, &live); err != nil {
 		return observedWorkloadAccount{}, err
 	}
 	if !expected.matchesWorkloadAccount(&live) || live.GetId() != serviceAccountID || !live.GetCreatedAt().AsTime().Equal(createdAt) {
@@ -173,10 +209,30 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadAccount(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return observedWorkloadAccount{}, err
 	}
-	return observedWorkloadAccount{
-		ticket:    WorkloadServiceAccountTicket{OperationID: createID, ServiceAccountID: serviceAccountID},
-		createdAt: createdAt, issueOperations: issues,
-	}, nil
+	return observedWorkloadAccount{ticket: ticket, createdAt: createdAt}, nil
+}
+
+// readWorkloadAccountAfterCreation allows the read relation to become visible
+// after a verified Create. The live GET must still succeed under the caller.
+func (c *WorkloadEnrollmentVerifier) readWorkloadAccountAfterCreation(ctx context.Context, serviceAccountID, bearer string, live *iamv1.ServiceAccount) error {
+	path := nativeKanameServiceAccountsPath + serviceAccountID
+	delays := [...]time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+	for attempt := 0; ; attempt++ {
+		meta, err := c.readWorkloadObservation(ctx, path, nil, bearer, projectReadLimit, live)
+		if err == nil || attempt == len(delays) ||
+			(meta.HTTPStatus != http.StatusNotFound && meta.HTTPStatus != http.StatusServiceUnavailable) {
+			return err
+		}
+		wait := max(delays[attempt], meta.RetryAfter)
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 func (e NativeWorkloadEnrollmentObservation) matchesWorkloadAccount(account *iamv1.ServiceAccount) bool {
@@ -211,9 +267,10 @@ func (c *WorkloadEnrollmentVerifier) listWorkloadAccountOperations(ctx context.C
 	seenTokens := make(map[string]bool)
 	issues := make(map[string]string)
 	var createID string
+	var previousCreatedAt time.Time
 	for range workloadObservationMaxPages {
 		var page iamv1.ListServiceAccountOperationsResponse
-		err := c.readWorkloadObservation(ctx, path, query, bearer, projectReadLimit, &page)
+		_, err := c.readWorkloadObservation(ctx, path, query, bearer, workloadObservationListLimit, &page)
 		for _, op := range page.GetOperations() {
 			// List supplies only candidate IDs and metadata. Read selected
 			// outcomes from their exact owner-scoped Get operation.
@@ -226,11 +283,15 @@ func (c *WorkloadEnrollmentVerifier) listWorkloadAccountOperations(ctx context.C
 			return "", nil, ErrNativeWorkloadEnrollmentRejected
 		}
 		for _, op := range page.GetOperations() {
-			id := op.GetId()
-			if !expected.ownsWorkloadOperation(op) || seenIDs[id] {
+			id, created := op.GetId(), op.GetCreatedAt()
+			// Kaname sorts on the full DB timestamp and ID. Only the
+			// timestamp truncated to seconds is observable in this list.
+			if !expected.ownsWorkloadOperation(op) || seenIDs[id] ||
+				created.CheckValid() != nil || created.AsTime().Before(previousCreatedAt) {
 				return "", nil, ErrNativeWorkloadEnrollmentRejected
 			}
 			seenIDs[id] = true
+			previousCreatedAt = created.AsTime()
 			switch op.GetMetadata().GetTypeUrl() {
 			case workloadAccountCreationMetadataType:
 				var meta iamv1.CreateServiceAccountMetadata
@@ -271,7 +332,7 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadKey(ctx context.Context, exp
 	var previousID string
 	for range workloadObservationMaxPages {
 		var page iamv1.ListSAKeysResponse
-		if err := c.readWorkloadObservation(ctx, path, query, bearer, projectReadLimit, &page); err != nil {
+		if _, err := c.readWorkloadObservation(ctx, path, query, bearer, workloadObservationListLimit, &page); err != nil {
 			return nil, err
 		}
 		if len(page.GetKeys()) > workloadObservationPageSize {
@@ -310,6 +371,7 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadIssue(ctx context.Context, e
 	input := WorkloadFederationInput{
 		AccountID: expected.AccountID, ApplicationID: expected.ApplicationID,
 		ServiceAccountID: account.ticket.ServiceAccountID, VaultAudience: audience,
+		ReservationOperationID: expected.ReservationOperationID,
 	}
 	ticket := WorkloadFederationTicket{OperationID: issueID, ClientID: key.GetId(), SubjectID: expected.SubjectID}
 	raw, err := c.read(ctx, nativeKanameOperationsPath+issueID, bearer)
@@ -322,12 +384,8 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadIssue(ctx context.Context, e
 		return ObservedWorkloadFederationIssuance{}, ErrNativeWorkloadEnrollmentRejected
 	}
 	defer clear(op.GetResponse().GetValue())
-	var historical iamv1.IssueSAKeyResponse
 	if !expected.matchesWorkloadOperation(op) || !op.GetDone() || op.GetError() != nil ||
-		op.GetCreatedAt().AsTime().Before(account.createdAt) ||
-		op.GetResponse().GetTypeUrl() != workloadFederationResponseType ||
-		op.GetResponse().UnmarshalTo(&historical) != nil ||
-		historical.GetKey().GetLabels()[WorkloadReservationLabel] != expected.ReservationOperationID {
+		op.GetCreatedAt().AsTime().Before(account.createdAt) {
 		return ObservedWorkloadFederationIssuance{}, ErrNativeWorkloadEnrollmentRejected
 	}
 	createdAt, expiresAt, err := verifyWorkloadFederationResult(op, input, ticket)
@@ -345,20 +403,20 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadIssue(ctx context.Context, e
 	}, nil
 }
 
-func (c *WorkloadEnrollmentVerifier) readWorkloadObservation(ctx context.Context, path string, query url.Values, bearer string, limit int, into proto.Message) error {
+func (c *WorkloadEnrollmentVerifier) readWorkloadObservation(ctx context.Context, path string, query url.Values, bearer string, limit int, into proto.Message) (ResponseMeta, error) {
 	endpoint := c.origin
 	endpoint.RawQuery = query.Encode()
-	raw, _, err := nativeKanameRequestJSON(ctx, endpoint, c.transport, http.MethodGet, path, nil, bearer, limit)
+	raw, meta, err := nativeKanameRequestJSON(ctx, endpoint, c.transport, http.MethodGet, path, nil, bearer, limit)
 	switch ExitCode(err) {
 	case 3, 4, 5:
-		return ErrNativeWorkloadEnrollmentRejected
+		return meta, ErrNativeWorkloadEnrollmentRejected
 	}
 	if err != nil {
-		return err
+		return meta, err
 	}
 	defer clear(raw)
 	if wireJSON.Unmarshal(raw, into) != nil {
-		return ErrNativeWorkloadEnrollmentRejected
+		return meta, ErrNativeWorkloadEnrollmentRejected
 	}
-	return nil
+	return meta, nil
 }
