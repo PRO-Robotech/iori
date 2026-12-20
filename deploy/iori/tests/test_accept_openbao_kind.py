@@ -1272,6 +1272,21 @@ class AdminStreamTest(unittest.TestCase):
                     stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
                 self.assertEqual(str(error.exception), message)
 
+    def test_registration_diagnostic_is_scoped_and_keeps_kaname_details_private(self):
+        unavailable = dict(status="ACTIVE", bindingId=self.binding_id, databaseVersionStatus="unavailable",
+                           target=dict(type="iori.database", id="db-" + "d" * 64))
+        for updates in ({}, {"status": "REVOKED"}, {"databaseVersion": "initial-1"},
+                        {"bindingId": "acb" + "2" * 17}, {"target": {"type": "iori.secret"}}):
+            with self.subTest(updates=updates):
+                stream, writer = self.stream()
+                writer.write(b"PostgreSQL registration version is unavailable. private diagnostic\n" +
+                             json.dumps(dict(unavailable, **updates)).encode() + b"\niori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
+                expected = ("unrecognized workload binding read reply" if updates else
+                            "Kaname confirmed the database grant but could not verify the registration version")
+                self.assertEqual(str(error.exception), expected)
+
     def test_exact_grant_rejects_extra_output_and_unexpected_notices(self):
         success = b'{"status":"ACTIVE"}\n'
         revoked = b"Kaname revoked the exact workload grant\n"

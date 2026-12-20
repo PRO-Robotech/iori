@@ -1196,7 +1196,7 @@ index e5b44072f072b0890f9327d237d4524c162bbd29..07054c0f714c5fbf0fdc6cc19b710bc4
 +{{- end }}
  {{- end -}}
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5bbf38cf9 100644
+index e2c4ecf08f77d1633978ca812712f68631735ba7..bf18aeaa6c9e0ff7ae77becfea40923e7f1f62c4 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -11,7 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
@@ -1217,7 +1217,23 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
  CLI_REPLY_LIMIT = 256 * 1024
  HTTP_REPLY_LIMIT = 1024 * 1024
  REQUEST_ID_NOTICE = re.compile(rb"Iori request ID [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
-@@ -1134,8 +1136,11 @@ class Browser:
+@@ -464,6 +466,15 @@ def workload_binding_reply_lines(body, binding_id):
+         if lines[0].startswith(b"{") and lines[0].endswith(b"}"):
+             return lines
+         diagnosis = WORKLOAD_BINDING_FAILURES.get(lines[0])
++    elif len(lines) == 2 and lines[0].startswith(b"PostgreSQL registration version is unavailable. "):
++        # The diagnostic from Kaname can include private details. Never echo it.
++        result = console_json_object(lines[1])
++        target = result.get("target")
++        if (result.get("bindingId") == binding_id and result.get("status") == "ACTIVE"
++                and result.get("databaseVersionStatus") == "unavailable" and "databaseVersion" not in result
++                and isinstance(target, dict) and target.get("type") == "iori.database"
++                and catalog_id(target.get("id"), r"db-[0-9a-f]{64}")):
++            diagnosis = "Kaname confirmed the database grant but could not verify the registration version"
+     # The exact read reports the binding ID only on failure during the Kaname check.
+     elif len(lines) == 2 and lines[0] == b"Kaname workload binding " + binding_id.encode():
+         failure = lines[1]
+@@ -1134,8 +1145,11 @@ class Browser:
  WEB_OBSERVATION_PATH = "/observe"
  WEB_OBSERVATION_BODY = b"iori-observation-probe-response"
  WEB_OBSERVATION_STEP = 15
@@ -1231,7 +1247,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
  WEB_OBSERVATION_LOG_LIMIT = 20
  NANOSECONDS_PER_SECOND = 1_000_000_000
 
-@@ -1184,6 +1189,155 @@ def worker_spec(image, *, bindings=None, replicas=1):
+@@ -1184,6 +1198,155 @@ def worker_spec(image, *, bindings=None, replicas=1):
      return {"schemaVersion": "1", "components": [worker]}
 
 
@@ -1387,7 +1403,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
  def web_spec(image, *, updated=False, observation=False):
      marker = "iori-next2" if updated else "iori-ready"
      port = 8081 if updated else 8080
-@@ -1264,6 +1418,10 @@ def web_probe_metrics(receipt, env, start, end, after):
+@@ -1264,6 +1427,10 @@ def web_probe_metrics(receipt, env, start, end, after):
  CERTIFICATE_BINDINGS_SHA256 = "a3ef2094855dde83b53b936e84e015e5610681d77f7d073730a7673596cee0b2"
 
 
@@ -1398,7 +1414,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
  def certificate_bindings_digest(items):
      records = []
      for obj in items:
-@@ -1306,7 +1464,10 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
+@@ -1306,7 +1473,10 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
      "IncorrectIssuer", "SecretMismatch", "InvalidCertificate", "InvalidRequest", "Expired",
  })
  MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
@@ -1410,7 +1426,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
  REVOCATION_OBSERVATION_SECONDS = 8 * 60
  IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
  WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
-@@ -2240,9 +2401,14 @@ def verify_trust_manager_identity(pair):
+@@ -2240,9 +2410,14 @@ def verify_trust_manager_identity(pair):
                      "unexpected trust-manager webhook certificate profile")
 
 
@@ -1426,7 +1442,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
      issuers, references, leaves, outputs = set(), set(), set(), set()
      system, dynamic, trust_manager = [], [], []
      for obj in items:
-@@ -2287,9 +2453,10 @@ def verify_installed_certificates(items, managed=None):
+@@ -2287,9 +2462,10 @@ def verify_installed_certificates(items, managed=None):
              role = "ca"
          require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
      verify_trust_manager_identity(trust_manager)
@@ -1439,7 +1455,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
              "installed certificate identities, signing roles or output names differ from the Kind package")
      if managed:
          verify_managed_https_certificates(dynamic, managed)
-@@ -2363,6 +2530,50 @@ def verify_admission_bundles(configs, root):
+@@ -2363,6 +2539,50 @@ def verify_admission_bundles(configs, root):
          require(not remaining, "missing Iori admission routes")
 
 
@@ -1490,7 +1506,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
  def verify_admission_control_plane(pods, daemonsets):
      require(len(pods) == 1, "expected one Kind API server")
      spec = pods[0]["spec"]
-@@ -2498,6 +2709,7 @@ def verify_admission_transport(runner):
+@@ -2498,6 +2718,7 @@ def verify_admission_transport(runner):
      configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
                 for kind in ADMISSION_PATHS]
      verify_admission_bundles(configs, root)
@@ -1498,7 +1514,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
      # Complete a real HTTP exchange with no client key. GET cannot submit a review.
      context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
      context.minimum_version = ssl.TLSVersion.TLSv1_2
-@@ -2538,6 +2750,7 @@ class Acceptance:
+@@ -2538,6 +2759,7 @@ class Acceptance:
          self.login_expiries = {}
          self.session_portals = PORTALS
          self.confirmed_managed_https_routes = {}
@@ -1506,7 +1522,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
 
      def phase(self, name):
          self.stage = name
-@@ -2760,6 +2973,7 @@ class Acceptance:
+@@ -2760,6 +2982,7 @@ class Acceptance:
      def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
          self.scenario = scenario
          self.confirmed_managed_https_routes.clear()
@@ -1514,7 +1530,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          self.kubectl = ("kubectl", "--context", context)
          self.registry = registry
          self.phase("verify the isolated Kind context")
-@@ -2808,29 +3022,41 @@ class Acceptance:
+@@ -2808,29 +3031,41 @@ class Acceptance:
                      self.phase("run acceptance scenario " + current)
                  if current == "account-replay":
                      self.account_replay(attach, browser_settings)
@@ -1562,7 +1578,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          self.phase("register a fresh user through admin")
          password = secrets.token_urlsafe(26) + "!Qi7"
          with running((*attach, "register", "--test-mailbox")) as process:
-@@ -2841,7 +3067,10 @@ class Acceptance:
+@@ -2841,7 +3076,10 @@ class Acceptance:
              reply = register.expect(VERIFIED_EMAIL, timeout=105)
              email = VERIFIED_EMAIL.search(reply)[1].decode()
              register.wait()
@@ -1573,7 +1589,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          self.phase("sign in on the public Kaname login page")
          browser.login(email, password)
          self.phase("enroll and verify the Kaname second factor at ACR 2")
-@@ -2852,11 +3081,11 @@ class Acceptance:
+@@ -2852,11 +3090,11 @@ class Acceptance:
          browser.verified_email = email
 
      @contextmanager
@@ -1587,7 +1603,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          self.session_portals = portals
          self.browser = browser
          self.login_expiries.clear()
-@@ -2879,11 +3108,166 @@ class Acceptance:
+@@ -2879,11 +3117,166 @@ class Acceptance:
                      console.wait()
 
              with self.checked_cleanup(close_console):
@@ -1754,7 +1770,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
      def deploy_as_fresh_user(self, attach, browser):
          self.register_user(attach, browser)
          with self.open_console(attach, browser) as console:
-@@ -2906,6 +3290,7 @@ class Acceptance:
+@@ -2906,6 +3299,7 @@ class Acceptance:
          require(isinstance(result, ScaledWorker), "missing scaled worker receipt")
          self.phase("reconnect as the original user without any files from the first admin session")
          with self.open_console(attach, browser) as console:
@@ -1762,7 +1778,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
              self.recover_worker(console, result)
              self.verify_audit(console, result.address, result.first)
 
-@@ -3058,7 +3443,11 @@ class Acceptance:
+@@ -3058,7 +3452,11 @@ class Acceptance:
          self.phase("stage the application in the private console")
          web = self.scenario in ("web", "web-update", "account-replay")
          observation = self.scenario == "web"
@@ -1775,7 +1791,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          spec = ("--env", env, "--spec", "spec.yaml")
          valid = self.validate_spec(console, "validate the application specification and image", *spec)
          require(valid["valid"] is True, "invalid application specification")
-@@ -3098,6 +3487,9 @@ class Acceptance:
+@@ -3098,6 +3496,9 @@ class Acceptance:
              self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready", pod)
          elif destination is not None:
              self.promote(console, account, app, env, destination, image, revision)
@@ -1785,7 +1801,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          elif self.scenario == "revocation":
              self.revocation_trial(console, created["initialEnvironment"], image, revision)
          else:
-@@ -3225,6 +3617,13 @@ class Acceptance:
+@@ -3225,6 +3626,13 @@ class Acceptance:
                  and isinstance(entry["specDigest"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", entry["specDigest"])
                  and history == {"revisions": [entry]},
                  "worker revision catalog differed from the exact first revision")
@@ -1799,7 +1815,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
 
      def account_replay(self, attach, browser_settings):
          first_browser = Browser(*browser_settings)
-@@ -3534,9 +3933,10 @@ class Acceptance:
+@@ -3534,9 +3942,10 @@ class Acceptance:
              # catalog read after confirming both history and sibling denial.
              self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
 
@@ -1812,7 +1828,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          app, env = environment["applicationId"], environment["id"]
          address = {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env}
          targets = [{"type": "iori.environment", "id": env}]
-@@ -3558,7 +3958,7 @@ class Acceptance:
+@@ -3558,7 +3967,7 @@ class Acceptance:
                  operator = self.team_grant_change(console, ("create", "--account", account, "--project", project,
                                                   "--user", user, "--role", "iori.operator", "--app", app, "--env", env,
                                                   "--intent-file", "operator.json"), project, user, role=TEAM_OPERATOR_ROLE,
@@ -1821,7 +1837,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
                  self.wait_team_read(console, ("get", "grant/" + operator["bindingId"], "--project", project),
                                      operator, None, TEAM_GRANT_HIDDEN, pending={**operator, "status": "PENDING"})
              with self.open_console(attach, recipient_browser, portals=portals) as console:
-@@ -3574,7 +3974,21 @@ class Acceptance:
+@@ -3574,7 +3983,21 @@ class Acceptance:
                               ("get", "env/" + neighbor), neighbor_history):
                      require(self.team_read(console, args, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
                              "operator accessed resources outside the exact environment")
@@ -1844,7 +1860,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          with self.open_console(attach, recipient_browser, portals=portals) as console:
              deadline = time.monotonic() + TEAM_READ_BUDGET
              self.phase("confirm operator revocation hides the environment and its declaration history again")
-@@ -3583,8 +3997,16 @@ class Acceptance:
+@@ -3583,8 +4006,16 @@ class Acceptance:
                                  deadline=deadline, settling=TEAM_ACTION_FORBIDDEN)
              require(self.team_read(console, neighbor_history, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
                      "neighboring environment history changed visibility after operator revocation")
@@ -1863,7 +1879,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
 
      def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
          self.phase("confirm the recipient's team project visibility")
-@@ -3602,9 +4024,7 @@ class Acceptance:
+@@ -3602,9 +4033,7 @@ class Acceptance:
          require(catalog == {"projects": [shared] if visible else []},
                  "recipient team catalog did not match the exact intended projects")
 
@@ -1874,7 +1890,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          portals = PORTALS[:2]
          name = "iori-accept-team-" + secrets.token_hex(8)
          with self.open_console(attach, owner_browser, portals=portals) as console:
-@@ -3614,8 +4034,7 @@ class Acceptance:
+@@ -3614,8 +4043,7 @@ class Acceptance:
              account, sibling = result.get("accountId"), result.get("defaultProjectId")
              require(set(result) == {"accountId", "defaultProjectId"}
                      and catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}") and catalog_id(sibling, r"prj[0-9a-hjkmnp-tv-z]{17}")
@@ -1884,7 +1900,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
                      "team account receipt did not confirm a new account and default project")
              team = {"accountId": account, "name": name}
              self.wait_team_read(console, ("get", "account", account), team, None, TEAM_ACCOUNT_HIDDEN)
-@@ -3628,7 +4047,7 @@ class Acceptance:
+@@ -3628,7 +4056,7 @@ class Acceptance:
              project, operation = created.get("projectId"), created.get("operationId")
              project_identity = {"accountId": account, "projectId": project, "name": TEAM_PROJECT_NAME}
              require(catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}")
@@ -1893,7 +1909,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
                      and catalog_id(operation, TEAM_OPERATION_ID)
                      and created == {**project_identity, "operationId": operation, "status": "succeeded",
                                      "result": {**project_identity, "accountName": ""}},
-@@ -3645,11 +4064,44 @@ class Acceptance:
+@@ -3645,11 +4073,44 @@ class Acceptance:
                                           {"accountId": account})
              membership = member.get("membershipId")
              require(catalog_id(membership, r"mbr-[0-9a-hjkmnp-tv-z]{17}")
@@ -1940,7 +1956,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
 
          with self.open_console(attach, recipient_browser, portals=portals) as console:
              self.phase("confirm the second user can see the team account before project access")
-@@ -3686,7 +4138,8 @@ class Acceptance:
+@@ -3686,7 +4147,8 @@ class Acceptance:
                          "access denials changed the recipient's project visibility")
              self.verify_team_observer(attach, owner_browser, recipient_browser, shared, sibling, grant, reads,
                                        environment, first.address["environmentId"], application)
@@ -1950,7 +1966,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
 
          with self.open_console(attach, recipient_browser, portals=portals) as console:
              self.verify_team_projects(console, account, shared, sibling, visible=False, converging=True)
-@@ -4136,7 +4589,7 @@ class Acceptance:
+@@ -4136,7 +4598,7 @@ class Acceptance:
          wire = f"GET {WEB_OBSERVATION_PATH} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
          target = "env/" + env
          probes = []
@@ -1959,7 +1975,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
              with ExitStack() as stack:
                  conn = connect(stack, port, min(10, seconds_left(deadline, message)))
                  sent = time.time_ns()
-@@ -4160,6 +4613,9 @@ class Acceptance:
+@@ -4160,6 +4622,9 @@ class Acceptance:
              receipt = self.web_observation_read(console, deadline, "top", target, *window,
                                                  "--step", f"{WEB_OBSERVATION_STEP}s")
              rates = web_probe_metrics(receipt, env, start, end, observed if observed is not None else start)
@@ -1969,7 +1985,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
              if observed is not None and rates:
                  self.phase("verified the HTTPS ingress event, positive request rate and measured zero HTTP 5xx rate")
                  return
-@@ -4200,6 +4656,80 @@ class Acceptance:
+@@ -4200,6 +4665,80 @@ class Acceptance:
                  and snap["spec"]["components"][0]["image"] == image, "historical revision does not match")
          return snap["specDigest"]
 
@@ -2050,7 +2066,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
      def promote(self, console, account, app, source, destination, image, revision):
          digest = self.history_digest(console, source, revision, image)
          status = self.command(console, "verify ready status with watch", "status", "--env", source,
-@@ -4221,11 +4751,12 @@ class Acceptance:
+@@ -4221,11 +4760,12 @@ class Acceptance:
                      and any(c["image"] == image for c in spec["containers"]), "promoted workload is unavailable")
          self.phase("verified two ready deployments with matching content and unchanged source")
 
@@ -2065,7 +2081,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
 
          def record(state):
              # Only validated states and local elapsed time. Never log response bodies or identities.
-@@ -4257,12 +4788,12 @@ class Acceptance:
+@@ -4257,12 +4797,12 @@ class Acceptance:
                  if result == "superseded" and state == "superseded":
                      raise AcceptanceFailure("worker revision was superseded")
                  require(status.get("desiredRevision") == revision, "worker status refers to a different desired revision")
@@ -2082,7 +2098,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
                  require(result == "wait" and state in WAITING_STATES, "unexpected worker revision status")
                  if state != previous_state:
                      print("CHECK worker revision state", state, flush=True)
-@@ -4705,7 +5236,8 @@ class Acceptance:
+@@ -4705,7 +5245,8 @@ class Acceptance:
          spec = ("--env", env, "--spec", "scaled.yaml")
          valid = self.validate_spec(console, "validate the two worker replicas", *spec)
          require(valid["valid"] is True, "invalid scaled specification")
@@ -2092,7 +2108,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
                                       intent="scaled.intent.json", timeout=110)["revision"]
          require(int(scaled) == int(revision) + 1, "scaling did not create a new revision")
          self.observe(console, env, scaled)
-@@ -4720,6 +5252,91 @@ class Acceptance:
+@@ -4720,6 +5261,91 @@ class Acceptance:
          return ScaledWorker(address, image, first, scaled, account_uid,
                              (("secret", secret["ref"]["id"], secret_grant), ("config", config["ref"]["id"], config_grant)))
 
@@ -2184,7 +2200,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
      def recover_worker(self, console, worker):
          address = worker.address
          account, app, env = address["accountId"], address["applicationId"], address["environmentId"]
-@@ -4766,9 +5383,12 @@ class Acceptance:
+@@ -4766,9 +5392,12 @@ class Acceptance:
              return
          raise AcceptanceFailure("exact workload grant GET unexpectedly succeeded after revocation")
 
@@ -2200,7 +2216,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
          pods = self.read_kube("-n", account, "get", "pods")["items"]
          delivered, materials = set(), set()
          for pod in pods:
-@@ -4832,9 +5452,12 @@ class Acceptance:
+@@ -4832,9 +5461,12 @@ class Acceptance:
                      and worker.get("command") == ["/opt/iori-launch-bin/iori-launch"]
                      and (("--value-file" in worker.get("args", [])) == bound),
                      "the launcher must isolate the token projections and wrap the approved application")
@@ -2215,7 +2231,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5
                  logs = output(*self.kubectl, "logs", "-n", account, metadata["name"], "-c", worker["name"], "--tail=8")
                  require(b"iori-bindings-ok" in logs.splitlines(), "worker did not verify version 1 of both bindings")
              uid = metadata.get("uid")
-@@ -4857,8 +5480,8 @@ def arguments():
+@@ -4857,8 +5489,8 @@ def arguments():
      parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
      parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
      parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
@@ -2240,23 +2256,31 @@ index 36b2b793c432fcdff98fe5b325905b663d3d827e..1581b032afb4c50ffc8e16ba001e3548
          selection = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
                       "serviceAccountName": "kacho-iori-controller",
 diff --git a/deploy/iori/tests/cnpg_mtls.py b/deploy/iori/tests/cnpg_mtls.py
-index 10d178d3c2a51319459bb99f66704d1a7adc4551..88e20710afeb9d833b51de40630b9d37b3b11a14 100644
+index 10d178d3c2a51319459bb99f66704d1a7adc4551..10f2aaa2722daa6b74bf45afcf3af395ad6e55c8 100644
 --- a/deploy/iori/tests/cnpg_mtls.py
 +++ b/deploy/iori/tests/cnpg_mtls.py
-@@ -109,8 +109,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+@@ -109,8 +109,17 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
 
          inventory_path = PREREQUISITES / "helm/bao-certificates/files/inventory.yaml"
          inventory = yaml.safe_load(inventory_path.read_text())[fixture.NAMESPACE]["certificates"]
 -        postgres_clients = {item["commonName"] for item in inventory.values()
 -                            if item["authority"] == RELEASE and item["usage"] == "client auth"}
-+        unified_only = {"iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory"}
++        unified_only = {
++            "iori-postgres-db-order-qualification": "iori_database_qualification",
++            "iori-postgres-db-order-qualification-directory": "iori_database_qualification_directory",
++            "iori-postgres-db-order-proxy-qualification": "iori_database_qualification_proxy",
++            "iori-postgres-db-order-proxy-qualification-directory": "iori_database_qualification_proxy_directory",
++        }
++        self.assertEqual({role: (cert["authority"], cert["usage"], cert["commonName"])
++                          for role, cert in inventory.items() if role in unified_only},
++                         {role: (RELEASE, "client auth", subject) for role, subject in unified_only.items()})
 +        postgres_clients = {item["commonName"] for role, item in inventory.items()
 +                            if item["authority"] == RELEASE and item["usage"] == "client auth" and role not in unified_only}
          managed = {role["name"]: role for role in spec["managed"]["roles"]}
          component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
          component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43d8a7b4f6 100644
+index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa413db624c 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -843,6 +843,169 @@ class CarrierReceiptTest(unittest.TestCase):
@@ -2429,7 +2453,29 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
  class WorkerSpecTest(unittest.TestCase):
      def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
          check = acceptance.Acceptance()
-@@ -2893,6 +3056,20 @@ class WebObservationTest(unittest.TestCase):
+@@ -1109,6 +1272,21 @@ class AdminStreamTest(unittest.TestCase):
+                     stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
+                 self.assertEqual(str(error.exception), message)
+
++    def test_registration_diagnostic_is_scoped_and_keeps_kaname_details_private(self):
++        unavailable = dict(status="ACTIVE", bindingId=self.binding_id, databaseVersionStatus="unavailable",
++                           target=dict(type="iori.database", id="db-" + "d" * 64))
++        for updates in ({}, {"status": "REVOKED"}, {"databaseVersion": "initial-1"},
++                        {"bindingId": "acb" + "2" * 17}, {"target": {"type": "iori.secret"}}):
++            with self.subTest(updates=updates):
++                stream, writer = self.stream()
++                writer.write(b"PostgreSQL registration version is unavailable. private diagnostic\n" +
++                             json.dumps(dict(unavailable, **updates)).encode() + b"\niori> ")
++                with self.assertRaises(acceptance.AcceptanceFailure) as error:
++                    stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
++                expected = ("unrecognized workload binding read reply" if updates else
++                            "Kaname confirmed the database grant but could not verify the registration version")
++                self.assertEqual(str(error.exception), expected)
++
+     def test_exact_grant_rejects_extra_output_and_unexpected_notices(self):
+         success = b'{"status":"ACTIVE"}\n'
+         revoked = b"Kaname revoked the exact workload grant\n"
+@@ -2893,6 +3071,20 @@ class WebObservationTest(unittest.TestCase):
                               ("top", *args, "--step", "15s", "-o", "json")])
          self.assertEqual(commands, expected)
 
@@ -2450,7 +2496,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
      def test_ingress_rejects_cri_flush_outside_completed_requests(self):
          frames = []
          for i in range(acceptance.WEB_OBSERVATION_ATTEMPTS):
-@@ -3672,6 +3849,30 @@ class TeamAccessTest(unittest.TestCase):
+@@ -3672,6 +3864,30 @@ class TeamAccessTest(unittest.TestCase):
          self.runner.team_read.assert_called_once_with(console, self.history[:-2], missing=acceptance.TARGET_NOT_FOUND,
                                                         deadline=10, settling=acceptance.TEAM_ACTION_FORBIDDEN)
 
@@ -2481,7 +2527,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
      def test_invitation_must_confirm_existing_active_user_before_any_grant(self):
          for result in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},
                         {**self.member, "email": self.email}):
-@@ -3855,6 +4056,100 @@ class AssignmentTest(unittest.TestCase):
+@@ -3855,6 +4071,100 @@ class AssignmentTest(unittest.TestCase):
                  self.assertEqual(console.command.call_count, calls)
 
 
@@ -2582,7 +2628,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
  class WorkerBindingTrialTest(unittest.TestCase):
      def test_both_exact_grant_reads_refuse_confirmation_before_unbound_rollback(self):
          runner = acceptance.Acceptance()
-@@ -3907,7 +4202,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
+@@ -3907,7 +4217,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
          self.assertEqual(events.mock_calls, [
              call.write(console, ANY, "deploy", "--env", env, "--spec", "bindings.yaml",
                         intent="bound.intent.json", timeout=110),
@@ -2591,7 +2637,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
                         intent="scaled.intent.json", timeout=110),
              *reads, *recovered("grant"), *recovered("revoke"), *recovered("grant"),
              call.write(console, ANY, "rollback", "--env", env, "--to", "1",
-@@ -4512,11 +4807,14 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4512,11 +4822,14 @@ class WorkerExperienceTest(unittest.TestCase):
          self.runner.verify_audit = Mock()
          scaled = acceptance.ScaledWorker({"applicationId": self.app}, "image", "1", "3", "uid", ())
          self.runner.deploy.return_value = scaled
@@ -2607,7 +2653,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
          self.runner.verify_audit.assert_called_once_with(resumed, scaled.address, scaled.first)
          self.runner.deploy.assert_called_once_with(self.console, self.project)
          list_projects = call("get", "projects", "--account", self.account, "-o", "json")
-@@ -4571,7 +4869,7 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4571,7 +4884,7 @@ class WorkerExperienceTest(unittest.TestCase):
                  self.runner.recover_reservation(self.console, reservation)
 
      def test_other_fresh_user_scenarios_use_the_original_default_project(self):
@@ -2616,7 +2662,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
              with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
                  self.runner.scenario = scenario
                  self.runner.deploy.reset_mock()
-@@ -4625,7 +4923,8 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4625,7 +4938,8 @@ class WorkerExperienceTest(unittest.TestCase):
                         "observedAt": self.expires, "components": [{"id": "app", "kind": "worker", "state": "ready"}]}
          entry = {"environmentId": self.env, "revision": self.revision, "createdAt": self.expires,
                   "specDigest": "sha256:" + "1" * 64}
@@ -2626,7 +2672,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
 
      def test_worker_assignment_reads_pin_the_address_generation_and_active_controller(self):
          address = {"accountId": self.account, "projectId": self.project_id, "applicationId": self.app,
-@@ -4716,6 +5015,7 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4716,6 +5030,7 @@ class WorkerExperienceTest(unittest.TestCase):
              call("describe", "env/" + self.env, "-o", "json"),
              call("get", "revisions", "--env", "env/" + self.env, "-o", "json"),
              call("get", "revision/" + self.revision, "--env", "env/" + self.env, "-o", "json"),
@@ -2634,7 +2680,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
          ])
 
      def test_worker_stops_before_reusing_a_malformed_or_unexpected_name(self):
-@@ -4747,6 +5047,8 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4747,6 +5062,8 @@ class WorkerExperienceTest(unittest.TestCase):
              (3, ("revisions",), []), (3, ("revisions", 0, "specDigest"), "sha256:" + "2" * 64),
              (3, ("nextPageToken",), "private-response"), (4, ("revision",), "2"),
              (4, ("environmentId",), "ien-" + "9" * 17), (4, ("spec",), "private-response"),
@@ -2643,7 +2689,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
          ):
              with self.subTest(path=path):
                  frames = self.worker_frames()
-@@ -4873,6 +5175,61 @@ class SignInTest(unittest.TestCase):
+@@ -4873,6 +5190,61 @@ class SignInTest(unittest.TestCase):
                  runner.sign_in(console, *acceptance.PORTALS[0])
              self.assertNotIn("private", str(error.exception))
 
@@ -2705,7 +2751,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
 
  class AcceptanceInputTest(unittest.TestCase):
      @staticmethod
-@@ -4977,7 +5334,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -4977,7 +5349,7 @@ class AcceptanceInputTest(unittest.TestCase):
              call.admin(runner.read_kube, Path("/fixture/bin/iori")),
              call.carrier(runner.read_kube, Path("/fixture")),
              call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
@@ -2714,7 +2760,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
              call.public_gateway(runner),
              call.admission(runner),
              call.issuer_admission(runner),
-@@ -5027,7 +5384,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5027,7 +5399,7 @@ class AcceptanceInputTest(unittest.TestCase):
              with self.assertRaises(acceptance.AcceptanceFailure):
                  acceptance.admission_readiness(runner, baseline)
 
@@ -2723,7 +2769,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
          def address(number):
              suffix = str(number) * 17
              return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
-@@ -5052,6 +5409,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5052,6 +5424,8 @@ class AcceptanceInputTest(unittest.TestCase):
                  runner.confirmed_managed_https_routes[scope] = "verified hostname"
          runner.deploy_as_fresh_user = Mock(side_effect=trial)
          runner.account_replay = Mock(side_effect=trial)
@@ -2732,7 +2778,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
          releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
-@@ -5065,7 +5424,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5065,7 +5439,7 @@ class AcceptanceInputTest(unittest.TestCase):
                patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
              runner.run(*parsed[:4], (prior,))
          self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
@@ -2741,7 +2787,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43
          self.assertEqual(events, [
              ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
              ("scenario", "web"), ("inventory", (prior, web)),
-@@ -5074,7 +5433,57 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5074,7 +5448,57 @@ class AcceptanceInputTest(unittest.TestCase):
              ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
              ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
              ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),

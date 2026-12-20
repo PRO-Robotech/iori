@@ -466,6 +466,15 @@ def workload_binding_reply_lines(body, binding_id):
         if lines[0].startswith(b"{") and lines[0].endswith(b"}"):
             return lines
         diagnosis = WORKLOAD_BINDING_FAILURES.get(lines[0])
+    elif len(lines) == 2 and lines[0].startswith(b"PostgreSQL registration version is unavailable. "):
+        # The diagnostic from Kaname can include private details. Never echo it.
+        result = console_json_object(lines[1])
+        target = result.get("target")
+        if (result.get("bindingId") == binding_id and result.get("status") == "ACTIVE"
+                and result.get("databaseVersionStatus") == "unavailable" and "databaseVersion" not in result
+                and isinstance(target, dict) and target.get("type") == "iori.database"
+                and catalog_id(target.get("id"), r"db-[0-9a-f]{64}")):
+            diagnosis = "Kaname confirmed the database grant but could not verify the registration version"
     # The exact read reports the binding ID only on failure during the Kaname check.
     elif len(lines) == 2 and lines[0] == b"Kaname workload binding " + binding_id.encode():
         failure = lines[1]
