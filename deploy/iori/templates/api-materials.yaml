@@ -6,6 +6,16 @@
 {{- $keyMount := include "iori.openBaoKeysMount" . }}
 {{- $files := deepCopy $api.materialFiles }}
 {{- $config := mustFromJson (get $files "config.json") }}
+{{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
+{{- if $databaseStatus }}
+  {{- $runtime := get $config "runtime" }}
+  {{- if and (hasKey $runtime "databaseOrderStatus") (not (deepEqual $runtime.databaseOrderStatus $databaseStatus.api)) }}
+    {{- fail "the installed database order status transport owns runtime.databaseOrderStatus" }}
+  {{- end }}
+  {{- $_ := set $runtime "databaseOrderStatus" $databaseStatus.api }}
+{{- else if and (include "iori.useProjectedPins" .) (hasKey (get $config "runtime" | default dict) "databaseOrderStatus") }}
+  {{- fail "runtime.databaseOrderStatus requires an installed database order directory and API metadata owner" }}
+{{- end }}
 {{- if and (not $cliLogin) (hasKey $config "cliLogin") }}
   {{- fail "cliLogin in the API configuration requires the api.cliLogin Helm profile" }}
 {{- end }}

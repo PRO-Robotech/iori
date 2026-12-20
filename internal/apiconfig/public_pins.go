@@ -27,6 +27,7 @@ const (
 	publicPinVaultProjectionProof = "vault-projection-proof-signing.ed25519"
 	publicPinDeliveryProof        = "delivery-proof.ed25519"
 	publicPinWorkloadOwner        = "workload-owner.ed25519"
+	publicPinDatabaseProvider     = "iori-controller-database-provider-server.spki.sha256"
 
 	kindDeliveryDomain        = "iori-kind-protected-delivery-v1"
 	kindDeliveryInstallation  = "iori-mvp"
@@ -190,7 +191,18 @@ func countPublicReferences(raw []byte) (int, error) {
 }
 
 func (r publicPinReferences) resolve(raw []byte) error {
-	return r.resolveWithLoader(raw, loadInstalledPublicPinValues)
+	return r.resolveWithLoader(raw, func() (map[string]string, error) {
+		return loadInstalledPublicPinValues(r.pinNames())
+	})
+}
+
+func (r publicPinReferences) pinNames() []string {
+	for _, binding := range r.pins {
+		if binding.name == publicPinDatabaseProvider {
+			return append(installedPublicPinNames[:], publicPinDatabaseProvider)
+		}
+	}
+	return installedPublicPinNames[:]
 }
 
 func (r publicPinReferences) resolveWithLoader(raw []byte, load func() (map[string]string, error)) error {
@@ -205,7 +217,7 @@ func (r publicPinReferences) resolveWithLoader(raw []byte, load func() (map[stri
 		return errInstalledPublicPins
 	}
 	values, err := load()
-	if err != nil || !validInstalledPublicPins(values) {
+	if err != nil || !validInstalledPublicPins(values, r.pinNames()) {
 		return errInstalledPublicPins
 	}
 	for _, profile := range r.profiles {
@@ -222,12 +234,12 @@ func (r publicPinReferences) resolveWithLoader(raw []byte, load func() (map[stri
 	return nil
 }
 
-func validInstalledPublicPins(values map[string]string) bool {
-	if len(values) != len(installedPublicPinNames) {
+func validInstalledPublicPins(values map[string]string, names []string) bool {
+	if len(values) != len(names) {
 		return false
 	}
 	seen := make(map[[sha256.Size]byte]bool, len(values))
-	for _, name := range installedPublicPinNames {
+	for _, name := range names {
 		value, valid := canonicalPublicPin(values[name], strings.HasSuffix(name, ".ed25519"))
 		if !valid || seen[value] {
 			return false

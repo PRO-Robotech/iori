@@ -19,6 +19,7 @@
 {{- include "iori.validateApiPublicFiles" . }}
 {{- if $api.enabled }}
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
+{{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $identity := dict "root" . "cliLogin" $cliLogin }}
 {{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
@@ -240,7 +241,9 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
-        {{- if include "iori.useProjectedPins" . }}
+        {{- if $databaseStatus }}
+        {{- include "iori.databaseOrderStatusPublicPinsVolume" . | nindent 8 }}
+        {{- else if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
         {{- end }}
         {{- $agent.volumes | toYaml | nindent 8 }}

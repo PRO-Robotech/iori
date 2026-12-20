@@ -28,10 +28,10 @@
 {{- $mount := "/var/run/iori/database-workload" -}}
 {{- $name := "iori-database-workload" -}}
 {{- $metaPort := include "iori.databaseMetadataPort" $root | int -}}
-{{- $providerPort := 20443 -}}
+{{- $providerPort := include "iori.databaseProviderPort" $root | int -}}
 {{- $proxyURI := "spiffe://iori-kind.local/owners/iori-proxy" -}}
 {{- $metadataOrigin := include "iori.databaseMetadataOrigin" $root -}}
-{{- $providerOrigin := printf "https://iori-controller-native-create.prt-iori.svc.cluster.local:%d" $providerPort -}}
+{{- $providerOrigin := include "iori.databaseProviderOrigin" $root -}}
 {{- $api := get $root.Values.api.materialFiles "config.json" | mustFromJson -}}
 {{- $authorities := dig "runtime" "kanameAuthorities" (dict) $api -}}
 {{- $pins := include "iori.kanamePublicationPins" (dict "image" $root.Values.api.kanamePublicationImage
@@ -94,7 +94,7 @@
       "guardConfigFile" (printf "%s/config.json" .guard.mount) "kaname" $kaname "iam" $iam
       "modelRevision" $pins.modelRevision "modelDigest" $pins.modelDigest "metadataListen" $metadataListen
       "metadataPeers" $peers "metadataVerifier" (dict "origin" $metadataOrigin "peerUri" $proxyURI "tls" $tls.verifier)
-      "provider" (dict "origin" $providerOrigin "peerUri" "spiffe://iori-kind.local/owners/iori-database-provider" "tls" $tls.provider)
+      "provider" (dict "origin" $providerOrigin "peerUri" (include "iori.databaseProviderURI" $root) "tls" $tls.provider)
       "servingPinsDirectory" $mount "bindingProbeTokenFile" (printf "%s/binding-probe-token" $mount)
       "bindingClientCertificateFile" (printf "%s/binding.crt" $mount) "bindingClientKeyFile" (printf "%s/binding.key" $mount) "data" $data -}}
 {{- $egress := list

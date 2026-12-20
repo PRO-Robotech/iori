@@ -5,6 +5,6 @@
 
 package apiconfig
 
-func loadInstalledPublicPinValues() (map[string]string, error) {
+func loadInstalledPublicPinValues([]string) (map[string]string, error) {
 	return nil, errInstalledPublicPins
 }

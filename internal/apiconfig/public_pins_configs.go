@@ -3,12 +3,21 @@
 
 package apiconfig
 
-import "github.com/PRO-Robotech/iori/internal/walauthority"
+import (
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+)
 
 const (
 	installedVaultProjectionIssuer  = "iori-kind-vault-projection-proof-signing"
 	installedAPIRouteIssuer         = "iori-kind-api-route-proof"
 	installedWorkloadDeliveryIssuer = "iori-kind-workload-delivery"
+	installedDatabaseProviderOrigin = "https://iori-controller-native-create.prt-iori.svc.cluster.local:20443"
+	installedDatabaseProviderURI    = "spiffe://iori-kind.local/owners/iori-database-provider"
+	installedDatabaseMetadataOrigin = "https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443"
+	installedDatabaseMetadataURI    = "spiffe://iori-kind.local/owners/iori-proxy"
+	installedDatabaseStatusCaller   = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy"
 )
 
 func (c *Config) installedPublicReferences() publicPinReferences {
@@ -23,6 +32,13 @@ func (c *Config) installedPublicReferences() publicPinReferences {
 		authority.NativeWorkloads.ComponentID == "app" {
 		r.deliveryProfile(&authority.NativeWorkloads.ProfileDigest, deliveryProfileInputs{})
 	}
+	database := c.Platform.References.Databases
+	if status := c.Runtime.DatabaseOrderStatus; status != nil && status.Origin == installedDatabaseProviderOrigin &&
+		status.PeerURI == installedDatabaseProviderURI && status.CAFile == "/var/run/iori/api/backend-servers-ca.crt" &&
+		status.Timeout.Value() == 2*time.Second && !database.EmptyCatalog && database.Owner != nil &&
+		database.Owner.Origin == installedDatabaseMetadataOrigin && database.Owner.PeerURI == installedDatabaseMetadataURI {
+		r.pin(&status.PeerSPKISHA256, publicPinDatabaseProvider)
+	}
 	return r
 }
 
@@ -31,6 +47,14 @@ func (c *assignmentControllerConfig) installedPublicReferences() publicPinRefere
 	template := c.AccountTemplate
 	if template == nil || template.InstallationWorkload == nil || template.InstallationWorkload.ClusterID != kindDeliveryCluster {
 		return r
+	}
+	if directory := c.DatabaseOrderDirectory; directory != nil && directory.PublicationPeer != nil && directory.StatusPeer != nil &&
+		template.InstallationWorkload.DatabaseOrderRegistry != nil && template.InstallationWorkload.NativeAdmission != nil &&
+		directory.StatusPeer.PeerURI == installedDatabaseStatusCaller && directory.Listen.Address == ":20443" &&
+		directory.Listen.CertificateFile == "/var/run/iori/controller/database-provider.crt" &&
+		directory.Listen.KeyFile == "/var/run/iori/controller/database-provider.key" &&
+		directory.Listen.ClientCAFile == "/var/run/iori/controller/database-provider-client-ca.crt" {
+		r.pin(&directory.StatusPeer.PeerSPKISHA256, publicPinAPICaller)
 	}
 	r.workloadProof(&c.Proofs)
 	for index := range template.Owners {

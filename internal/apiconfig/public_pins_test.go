@@ -29,7 +29,7 @@ func publicPinFixture(discriminator byte) map[string]string {
 
 func TestInstalledPublicPinsRequireExactCanonicalSet(t *testing.T) {
 	valid := publicPinFixture(11)
-	if !validInstalledPublicPins(valid) {
+	if !validInstalledPublicPins(valid, installedPublicPinNames[:]) {
 		t.Fatal("canonical fixture did not validate")
 	}
 	for _, tc := range []struct {
@@ -60,10 +60,84 @@ func TestInstalledPublicPinsRequireExactCanonicalSet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			values := publicPinFixture(11)
 			tc.change(values)
-			if validInstalledPublicPins(values) {
+			if validInstalledPublicPins(values, installedPublicPinNames[:]) {
 				t.Fatal("accepted an invalid public pin set")
 			}
 		})
+	}
+}
+
+func TestInstalledDatabaseStatusPublicPinsAreScoped(t *testing.T) {
+	const apiSource = `{"installationId":"iori-mvp","platform":{"references":{"databases":{"owner":{
+		"origin":"https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443",
+		"peerUri":"spiffe://iori-kind.local/owners/iori-proxy"}}}},
+		"runtime":{"databaseOrderStatus":{
+		"origin":"https://iori-controller-native-create.prt-iori.svc.cluster.local:20443",
+		"peerUri":"spiffe://iori-kind.local/owners/iori-database-provider",
+		"peerSpkiSha256":"@iori-public:iori-controller-database-provider-server.spki.sha256",
+		"caFile":"/var/run/iori/api/backend-servers-ca.crt","timeout":"2s"}}}`
+	const controllerSource = `{"installationId":"iori-mvp","accountTemplate":{"installationWorkload":{
+		"clusterId":"iori-kind","databaseOrderRegistry":{},"nativeAdmission":{}}},"databaseOrderDirectory":{
+		"listen":{"address":":20443","certificateFile":"/var/run/iori/controller/database-provider.crt",
+		"keyFile":"/var/run/iori/controller/database-provider.key",
+		"clientCAFile":"/var/run/iori/controller/database-provider-client-ca.crt"},"publicationPeer":{},
+		"statusPeer":{"peerUri":"spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy",
+		"peerSpkiSha256":"@iori-public:iori-api-to-proxy-client.spki.sha256"}}}`
+	base := publicPinFixture(11)
+	status := publicPinFixture(11)
+	status[publicPinDatabaseProvider] = strings.Repeat("d", 64)
+	var api Config
+	decode := func(raw string) publicPinReferences {
+		t.Helper()
+		if err := decodeStrictJSON([]byte(raw), &api, "API configuration"); err != nil {
+			t.Fatal(err)
+		}
+		return api.installedPublicReferences()
+	}
+	r := decode(apiSource)
+	if err := r.resolveWithLoader([]byte(apiSource), func() (map[string]string, error) { return base, nil }); !errors.Is(err, errInstalledPublicPins) {
+		t.Fatalf("API must require the provider pin: %v", err)
+	}
+	status[publicPinDatabaseProvider] = status[publicPinAPICaller]
+	if err := r.resolveWithLoader([]byte(apiSource), func() (map[string]string, error) { return status, nil }); !errors.Is(err, errInstalledPublicPins) {
+		t.Fatalf("API must reject a reused provider pin: %v", err)
+	}
+	status[publicPinDatabaseProvider] = strings.Repeat("d", 64)
+	if err := r.resolveWithLoader([]byte(apiSource), func() (map[string]string, error) { return status, nil }); err != nil ||
+		api.Runtime.DatabaseOrderStatus.PeerSPKISHA256 != status[publicPinDatabaseProvider] {
+		t.Fatalf("API status provider pin did not resolve: %v", err)
+	}
+	noLoad := func() (map[string]string, error) {
+		t.Fatal("invalid database status reference opened the installed pins")
+		return nil, nil
+	}
+	for _, raw := range []string{
+		strings.Replace(apiSource, "20443", "20444", 1),
+		strings.Replace(apiSource, "19443", "19444", 1),
+		strings.Replace(apiSource, `"timeout":"2s"`, `"timeout":"3s"`, 1),
+		strings.Replace(apiSource, publicPinDatabaseProvider, publicPinAPICaller, 1),
+	} {
+		if err := decode(raw).resolveWithLoader([]byte(raw), noLoad); !errors.Is(err, errInstalledPublicPins) {
+			t.Fatalf("accepted an API status pin for a different endpoint or field: %v", err)
+		}
+	}
+	var controller assignmentControllerConfig
+	readPublicReferenceFixture(t, controllerSource, &controller, controller.installedPublicReferences)
+	if controller.DatabaseOrderDirectory.StatusPeer.PeerSPKISHA256 != base[publicPinAPICaller] {
+		t.Fatal("controller status did not resolve its existing API caller pin")
+	}
+	for _, raw := range []string{
+		strings.Replace(controllerSource, `"publicationPeer":{},`, "", 1),
+		strings.Replace(controllerSource, "iori-api-to-proxy\"", "other-peer\"", 1),
+		strings.Replace(controllerSource, publicPinAPICaller, publicPinDatabaseProvider, 1),
+	} {
+		var invalid assignmentControllerConfig
+		if err := decodeStrictJSON([]byte(raw), &invalid, "controller configuration"); err != nil {
+			t.Fatal(err)
+		}
+		if err := invalid.installedPublicReferences().resolveWithLoader([]byte(raw), noLoad); !errors.Is(err, errInstalledPublicPins) {
+			t.Fatalf("accepted an uninstalled controller status peer: %v", err)
+		}
 	}
 }
 

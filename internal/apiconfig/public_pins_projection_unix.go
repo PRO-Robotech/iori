@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func loadInstalledPublicPinValues() (map[string]string, error) {
+func loadInstalledPublicPinValues(names []string) (map[string]string, error) {
 	mount, err := openProjectedMount(installedPublicPinsMount)
 	if err != nil {
 		return nil, errInstalledPublicPins
@@ -22,32 +22,32 @@ func loadInstalledPublicPinValues() (map[string]string, error) {
 	if !mount.readOnly() {
 		return nil, errInstalledPublicPins
 	}
-	return readPublicPinGeneration(mount)
+	return readPublicPinGeneration(mount, names)
 }
 
 // A generation can disappear during kubelet rotation. Retrying always reads
-// all eight files from a new generation descriptor.
-func readPublicPinGeneration(mount *projectedMount) (map[string]string, error) {
+// the installation's complete set of files from a new generation descriptor.
+func readPublicPinGeneration(mount *projectedMount, names []string) (map[string]string, error) {
 	var snapshot map[string]string
-	err := mount.withGeneration(installedPublicPinNames[:], 3, func(directory int) error {
+	err := mount.withGeneration(names, 3, func(directory int) error {
 		fd, err := unix.Openat(directory, ".", projectedDirFlags, 0)
 		if err != nil {
 			return err
 		}
 		generation := os.NewFile(uintptr(fd), "iori-public-pins-generation")
-		entries, err := generation.ReadDir(len(installedPublicPinNames) + 1)
+		entries, err := generation.ReadDir(len(names) + 1)
 		_ = generation.Close()
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		if len(entries) < len(installedPublicPinNames) {
+		if len(entries) < len(names) {
 			return unix.ENOENT
 		}
-		if len(entries) != len(installedPublicPinNames) {
+		if len(entries) != len(names) {
 			return errInstalledPublicPins
 		}
-		values := make(map[string]string, len(installedPublicPinNames))
-		for _, name := range installedPublicPinNames {
+		values := make(map[string]string, len(names))
+		for _, name := range names {
 			raw, err := readProjectedFile(directory, name, 64, false, nil)
 			if err != nil {
 				return err

@@ -200,6 +200,20 @@
   {{- $_ := set $prepare "databaseKvMounts" (list (include "iori.databaseBindingMount" .)) -}}
 {{- end -}}
 {{- $directory := get $config "databaseOrderDirectory" | default dict -}}
+{{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson -}}
+{{- if $databaseStatus -}}
+  {{- if not (and $databaseOfferReader $nativeCreate) -}}
+    {{- fail "database order status requires the installed controller order registry and native admission" -}}
+  {{- end -}}
+  {{- if and (hasKey $directory "statusPeer") (not (deepEqual $directory.statusPeer $databaseStatus.peer)) -}}
+    {{- fail "the installed database order status transport owns databaseOrderDirectory.statusPeer" -}}
+  {{- end -}}
+  {{- $_ := set $directory "statusPeer" $databaseStatus.peer -}}
+  {{- $_ := set $directory "listen" $databaseStatus.listen -}}
+  {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources (include "iori.databaseOrderStatusControllerSources" . | fromJsonArray)) -}}
+{{- else if and (include "iori.useProjectedPins" .) (hasKey $directory "statusPeer") -}}
+  {{- fail "databaseOrderDirectory.statusPeer requires an installed database order directory and API metadata owner" -}}
+{{- end -}}
 {{- $report := hasKey $directory "enrollmentReport" -}}
 {{- $kubernetesReport := false -}}
 {{- if $report -}}
@@ -356,6 +370,12 @@ spec:
     - from:
         - ipBlock: {cidr: {{ $nativeCreate.apiServerCIDR | quote }}}
       ports: [{protocol: TCP, port: {{ $nativeCreate.port }}}]
+    {{- if $databaseStatus }}
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      ports: [{protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}}]
+    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}
@@ -429,6 +449,9 @@ spec:
   selector: {{ $labels | toYaml | nindent 4 }}
   ports:
     - {name: https, protocol: TCP, port: 443, targetPort: native-create}
+    {{- if $databaseStatus }}
+    - {name: database-order, protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}, targetPort: database-order}
+    {{- end }}
 {{- if $databaseOfferReader }}
 ---
 # A separate registration pins the infrastructure namespace. Never route
@@ -710,6 +733,9 @@ spec:
           {{- if $nativeCreate }}
           ports:
             - {name: native-create, protocol: TCP, containerPort: {{ $nativeCreate.port }}}
+            {{- if $databaseStatus }}
+            - {name: database-order, protocol: TCP, containerPort: {{ include "iori.databaseProviderPort" . }}}
+            {{- end }}
           {{- end }}
           readinessProbe:
             exec:

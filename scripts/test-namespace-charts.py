@@ -1002,10 +1002,10 @@ class NamespaceChartTests(unittest.TestCase):
                 docs[CNPG_NAMESPACE_PATH] = namespace | change
                 self.render("iori", values=values, error="Namespace prt-cnpg")
 
-    def render_database_qualification(self, values):
+    def render_database_qualification(self, values, *, error=None):
         public = install_pki(self.server.documents, self.database_inventory)
         public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
-        return self.render("iori", values=values | {
+        return self.render("iori", error=error, values=values | {
             "certificateProfile": "iori-database", "openBaoBindingLease": {"enabled": True},
         })
 
@@ -1074,6 +1074,116 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(request["path"], "pki-iori-postgres/sign/" + role)
             self.assertEqual(request["auth"]["kubernetes"]["serviceAccountRef"]["name"], issuer)
             self.assertEqual(verified[secret], [{"key": "tls.crt", "path": role + ".crt"}])
+
+    def test_iori_database_order_status_uses_the_installed_directory(self):
+        values = self.iori_inputs() | {"proxy": {"databaseWorkload": {"enabled": True, "componentId": "app"}}}
+        metadata = {
+            "timeout": "2s",
+            "owner": {
+                "origin": "https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443",
+                "peerUri": "spiffe://iori-kind.local/owners/iori-proxy",
+                "tls": {"caFile": "/var/run/iori/api/backend-servers-ca.crt",
+                        "certificateFile": "/var/run/iori/api/api-to-fence.crt", "keyFile": "/var/run/iori/api/api-to-fence.key"},
+            },
+        }
+        directory = {
+            "listen": {"address": ":20443"},
+            "peerUri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
+            "peerSpkiSha256": sha256(b"database directory fixture proxy peer").hexdigest(),
+            "guardConfigFile": "/var/run/iori/controller/cnpg-guard.json",
+            "cnpgWebhookName": "cnpg-create.iori.pro-robotech.io",
+            "kubernetesSpkiSha256": sha256(b"database directory fixture Kubernetes pin").hexdigest(),
+            "publicationPeer": {
+                "peerUri": "spiffe://iori-kind.local/owners/database-publication",
+                "peerSpkiSha256": sha256(b"database directory fixture publication peer").hexdigest(),
+                "useActiveAssignment": True,
+            },
+        }
+        original = charts.members
+        key = "iori-controller-database-provider-server.spki.sha256"
+
+        def render(catalog, backend, error=None):
+            def with_directory(source, item):
+                members = original(source, item)
+                if item.domain == "iori":
+                    if catalog:
+                        path = "files/kind/api.yaml"
+                        cfg = yaml.safe_load(members[path])
+                        cfg["platform"]["references"]["databases"] = catalog
+                        members[path] = yaml.safe_dump(cfg).encode()
+                    if backend:
+                        path = "files/kind/assignment-controller.yaml"
+                        cfg = yaml.safe_load(members[path])
+                        cfg["databaseOrderDirectory"] = backend
+                        members[path] = yaml.safe_dump(cfg).encode()
+                return members
+
+            with patch.object(charts, "members", side_effect=with_directory):
+                return self.render_database_qualification(values, error=error)
+
+        def api_config(rendered):
+            return json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])
+
+        def pin_reads(start):
+            return {name: sum(path.endswith("/" + name) for path in self.server.requests[start:])
+                    for name in ("iori-certificates-public", "iori-d5-certificates-public")}
+
+        service = "Service", "iori-controller-native-create"
+        network = "NetworkPolicy", "iori-controller"
+        for catalog, backend in ((metadata, None), (None, directory)):
+            first_request = len(self.server.requests)
+            inactive = render(catalog, backend)
+            self.assertNotIn("databaseOrderStatus", api_config(inactive)["runtime"])
+            self.assertNotIn(20443, {port["port"] for port in inactive[service]["spec"]["ports"]})
+            self.assertNotIn(20443, {port["port"] for rule in inactive[network]["spec"]["ingress"] for port in rule["ports"]})
+            inactive_reads = pin_reads(first_request)
+
+        first_request = len(self.server.requests)
+        active = render(metadata, directory)
+        # Helm checks ownership of both ConfigMaps after rendering the templates.
+        self.assertEqual(pin_reads(first_request), inactive_reads)
+        api = api_config(active)
+        self.assertEqual(api["platform"]["references"]["databases"], metadata)
+        self.assertEqual(api["runtime"]["databaseOrderStatus"], {
+            "origin": "https://iori-controller-native-create.prt-iori.svc.cluster.local:20443",
+            "peerUri": "spiffe://iori-kind.local/owners/iori-database-provider",
+            "peerSpkiSha256": "@iori-public:" + key, "timeout": "2s", "caFile": "/var/run/iori/api/backend-servers-ca.crt",
+        })
+        pod = active["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        pins, = [volume["projected"]["sources"] for volume in pod["volumes"] if volume["name"] == "iori-public-pins"]
+        self.assertEqual(len(pins), 2)
+        self.assertEqual(pins[0]["configMap"]["name"], "iori-certificates-public")
+        self.assertEqual(pins[1], {"configMap": {"name": "iori-d5-certificates-public", "items": [{"key": key, "path": key}]}})
+
+        installed, = [json.loads(doc["data"]["config.json"])["databaseOrderDirectory"] for (kind, name), doc in active.items()
+                      if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        self.assertEqual(installed["publicationPeer"], directory["publicationPeer"])
+        self.assertEqual(installed["statusPeer"], {
+            "peerUri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy",
+            "peerSpkiSha256": "@iori-public:iori-api-to-proxy-client.spki.sha256",
+        })
+        self.assertEqual(installed["listen"], {
+            "address": ":20443", "clientCAFile": "/var/run/iori/controller/database-provider-client-ca.crt",
+            "certificateFile": "/var/run/iori/controller/database-provider.crt", "keyFile": "/var/run/iori/controller/database-provider.key",
+        })
+        controller = active["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        leaf = "tls-iori-controller-database-provider-server"
+        self.assertEqual(applications.secret_sources(controller, "material")[leaf], [
+            {"key": "tls.crt", "path": "database-provider.crt"}, {"key": "tls.key", "path": "database-provider.key"},
+        ])
+        sources, = [volume["projected"]["sources"] for volume in controller["volumes"] if volume["name"] == "material"]
+        self.assertIn({"configMap": {"name": "trust-proxy-client", "items": [
+            {"key": "ca.crt", "path": "database-provider-client-ca.crt"},
+        ]}}, sources)
+        self.assertEqual(active[service]["spec"]["ports"], [*inactive[service]["spec"]["ports"], {
+            "name": "database-order", "protocol": "TCP", "port": 20443, "targetPort": "database-order",
+        }])
+        self.assertEqual(active[network]["spec"]["ingress"], [*inactive[network]["spec"]["ingress"], {
+            "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}}}],
+            "ports": [{"protocol": "TCP", "port": 20443}],
+        }])
+        wrong = {**metadata, "owner": {**metadata["owner"], "tls": metadata["owner"]["tls"] | {"keyFile": "/tmp/foreign.key"}}}
+        render(wrong, directory, error="requires the installed API database metadata owner's TLS pair")
 
     def assert_database_order_genesis(self, docs):
         cluster = docs["Cluster", "iori-postgres"]["spec"]
