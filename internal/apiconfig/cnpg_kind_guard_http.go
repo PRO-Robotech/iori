@@ -178,7 +178,49 @@ func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardC
 	if err != nil {
 		return nil, err
 	}
+	return boundedCNPGKindLeaseReader(cfg.Timeout, client.Post, prober.Probe), nil
+}
+
+// Database availability probes have a 3s deadline. One evidence collection
+// includes the entire 3s audit clock margin as well as two independent fence
+// reads. Keep only this bounded, dry-run exchange alive for the next caller.
+// The controller still checks the signed lease and current VWC synchronously.
+func boundedCNPGKindLeaseReader(budget time.Duration, post cnpgKindGuardPost, probe cnpgKindGuardProbe) dbordereffect.ReadCNPGWriterGuardLease {
+	type exchange struct {
+		done   chan struct{}
+		signed dbordereffect.CNPGSignedWriterGuardLease
+		err    error
+	}
+	var mu sync.Mutex
+	var running *exchange
 	return func(ctx context.Context) (dbordereffect.CNPGSignedWriterGuardLease, error) {
-		return readCNPGKindLease(ctx, client.Post, prober.Probe)
-	}, nil
+		if ctx == nil || ctx.Err() != nil {
+			return dbordereffect.CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable
+		}
+		mu.Lock()
+		active := running
+		if active == nil {
+			active = &exchange{done: make(chan struct{})}
+			running = active
+			go func() {
+				call, cancel := context.WithTimeout(context.Background(), budget)
+				defer cancel()
+				active.signed, active.err = readCNPGKindLease(call, post, probe)
+				mu.Lock()
+				running = nil
+				close(active.done)
+				mu.Unlock()
+			}()
+		}
+		mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return dbordereffect.CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable
+		case <-active.done:
+			if ctx.Err() != nil {
+				return dbordereffect.CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable
+			}
+			return active.signed, active.err
+		}
+	}
 }

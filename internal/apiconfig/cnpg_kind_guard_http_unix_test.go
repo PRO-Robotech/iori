@@ -94,3 +94,48 @@ func TestKindGuardServiceIsolatedFromExternalAuthority(t *testing.T) {
 	service.mu.Unlock()
 	f.expect(t, f.readerClient, url, begin, http.StatusServiceUnavailable)
 }
+
+func TestCNPGKindGuardCallerTimeoutDoesNotRestartProbeSet(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	reply := auditFixtureJSON(t, cnpgKindGuardResponse{Version: 1, Signed: &dbordereffect.CNPGSignedWriterGuardLease{Signature: []byte("lease")}})
+	first := true
+	post := func(call context.Context, _ []byte) ([]byte, error) {
+		if first {
+			first = false
+			entered <- struct{}{}
+			select {
+			case <-release:
+				close(finished)
+			case <-call.Done():
+				return nil, call.Err()
+			}
+		}
+		return reply, nil
+	}
+	read := boundedCNPGKindLeaseReader(time.Second, post, nil)
+	result := make(chan error, 1)
+	go func() { _, err := read(ctx); result <- err }()
+	<-entered
+	cancel()
+	if err := <-result; err == nil {
+		t.Fatal("timed-out caller obtained a permit")
+	}
+	second, cancelSecond := context.WithCancel(t.Context())
+	cancelSecond()
+	if _, err := read(second); err == nil {
+		t.Fatal("cancelled caller obtained a permit")
+	}
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller lifetime closed independent collection")
+	}
+	if signed, err := read(t.Context()); err != nil || string(signed.Signature) != "lease" {
+		t.Fatalf("next probe did not obtain the completed lease: %v", err)
+	}
+}
