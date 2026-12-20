@@ -15,7 +15,8 @@ func TestCADvisorUsesOnlySamePodCgroupAndLifetime(t *testing.T) {
 	q := Selection{ClusterID: "test-cluster", PodUIDs: []string{uidA}, Start: now.Add(-40 * time.Second), End: now, source: SourceCADvisor}
 	first, last := now.Add(-15*time.Second), now.Add(-5*time.Second)
 	observedAt := fmt.Sprintf("%d,%d", first.UnixMilli(), last.UnixMilli())
-	cgroup := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" + strings.ReplaceAll(uidA, "-", "_") + ".slice"
+	cgroup := "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod" +
+		strings.ReplaceAll(uidA, "-", "_") + ".slice"
 	series := func(kind, values, times string) string {
 		return fmt.Sprintf(`{"metric":{"__name__":%q,"cluster_id":"test-cluster","pod_uid":%q,"node_name":"node-a","kubelet_endpoint":"127.0.0.2:10250","id":%q},"values":[%s],"timestamps":[%s]}`+"\n",
 			kind, uidA, cgroup, values, times)
@@ -44,6 +45,8 @@ func TestCADvisorUsesOnlySamePodCgroupAndLifetime(t *testing.T) {
 		})
 	}
 	for name, input := range map[string]string{
+		"foreign root":     strings.Replace(cpu, "/kubelet.slice/", "/another.slice/", 1),
+		"mismatched QoS":   strings.Replace(cpu, "kubelet-kubepods-burstable-pod", "kubelet-kubepods-besteffort-pod", 1),
 		"child container":  strings.Replace(cpu, cgroup, cgroup+"/cri-containerd-abc.scope", 1),
 		"foreign cluster":  strings.Replace(cpu, "test-cluster", "other-cluster", 1),
 		"foreign Pod UID":  strings.Replace(cpu, uidA, uidB, 1),

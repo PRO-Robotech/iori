@@ -33,7 +33,8 @@ VICTORIA = os.environ.get("VICTORIAMETRICS_BIN")
 SCRAPE = "iori-kubelet-workload-usage"
 UID = "12345678-abcd-4234-abcd-123456789abc"
 OTHER = "12345678-abcd-4234-abcd-123456789abd"
-CGROUP = f"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{UID.replace('-', '_')}.slice"
+CGROUP = ("/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/"
+          f"kubelet-kubepods-burstable-pod{UID.replace('-', '_')}.slice")
 NAMES = ("cpu_usage_seconds_total", "memory_working_set_bytes", "start_time_seconds")
 
 
@@ -204,12 +205,14 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                 count = len(hits)
                 a = f'id="{CGROUP}",container="",pod_uid="{OTHER}",pod="fake-selector",namespace="spoof",image=""'
                 b = f'id="{CGROUP}/cri-containerd-deadbeef.scope",container="app"'
+                foreign = CGROUP.replace("/kubelet.slice/", "/another.slice/", 1)
                 data = (
                     f'container_cpu_usage_seconds_total{{cpu="total",{a}}} {count / 8}\n'
                     f'container_memory_working_set_bytes{{{a}}} 8192\n'
                     f'container_start_time_seconds{{{a}}} 1797700000\n'
                     f'container_cpu_usage_seconds_total{{cpu="cpu00",{a}}} 999\n'
                     f'container_memory_working_set_bytes{{{b}}} 999\n'
+                    f'container_memory_working_set_bytes{{id="{foreign}",container=""}} 999\n'
                     'container_memory_working_set_bytes{id="/",container=""} 999\n'
                 )
                 self.send_payload(data.encode(), "text/plain; version=0.0.4")

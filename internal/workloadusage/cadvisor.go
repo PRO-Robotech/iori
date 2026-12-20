@@ -70,7 +70,10 @@ func (source cadvisorIdentity) valid(uid string) bool {
 	case "/kubepods/pod" + uid, "/kubepods/burstable/pod" + uid, "/kubepods/besteffort/pod" + uid,
 		"/kubepods.slice/kubepods-pod" + sliceUID + ".slice",
 		"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" + sliceUID + ".slice",
-		"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" + sliceUID + ".slice":
+		"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" + sliceUID + ".slice",
+		"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-pod" + sliceUID + ".slice",
+		"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod" + sliceUID + ".slice",
+		"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" + sliceUID + ".slice":
 		return true
 	}
 	return false

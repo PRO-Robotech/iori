@@ -1,7 +1,18 @@
 {{- $parts := list `[0-9a-f]{8}` `[0-9a-f]{4}` `[0-9a-f]{4}` `[0-9a-f]{4}` `[0-9a-f]{12}` -}}
 {{- $uid := join "-" $parts -}}
 {{- $sliceUID := join "_" $parts -}}
-{{- $root := printf `/(kubepods/(burstable/|besteffort/)?pod%s|kubepods\.slice/(kubepods-pod%s\.slice|kubepods-burstable\.slice/kubepods-burstable-pod%s\.slice|kubepods-besteffort\.slice/kubepods-besteffort-pod%s\.slice))` $uid $sliceUID $sliceUID $sliceUID -}}
+{{- $roots := list (printf `/kubepods/(burstable/|besteffort/)?pod%s` $uid) -}}
+{{- range $base := list "kubepods" "kubelet-kubepods" -}}
+  {{- $parent := printf `/%s\.slice` $base -}}
+  {{- if eq $base "kubelet-kubepods" -}}
+    {{- $parent = printf `/kubelet\.slice%s` $parent -}}
+  {{- end -}}
+  {{- $roots = append $roots (printf `%s/%s-pod%s\.slice` $parent $base $sliceUID) -}}
+  {{- range $qos := list "burstable" "besteffort" -}}
+    {{- $slice := printf "%s-%s" $base $qos -}}
+    {{- $roots = append $roots (printf `%s/%s\.slice/%s-pod%s\.slice` $parent $slice $slice $sliceUID) -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMNodeScrape
 metadata:
@@ -33,7 +44,7 @@ spec:
   metricRelabelConfigs:
     # The Pod root is the aggregate. Child containers and per-CPU samples would double count.
     - {action: keep, sourceLabels: [__name__, cpu, container], regex: 'container_cpu_usage_seconds_total;total;|container_memory_working_set_bytes;;|container_start_time_seconds;;'}
-    - {action: keep, sourceLabels: [id], regex: {{ $root | quote }}}
+    - {action: keep, sourceLabels: [id], regex: {{ join "|" $roots | quote }}}
     - sourceLabels: [id]
       regex: '.*pod([0-9a-f]{8})[-_]([0-9a-f]{4})[-_]([0-9a-f]{4})[-_]([0-9a-f]{4})[-_]([0-9a-f]{12})(?:\.slice)?'
       targetLabel: pod_uid
