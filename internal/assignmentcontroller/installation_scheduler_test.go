@@ -598,6 +598,58 @@ func TestInstallationSchedulerAgesOrdinaryWithAnotherOrdinaryInFlight(t *testing
 	t.Fatal("an already-running ordinary operation starved another independent application")
 }
 
+func TestInstallationSchedulerWakesWhenOrdinaryCanUseReservedSlot(t *testing.T) {
+	now := time.Now()
+	scheduler := installationScheduler{
+		targets: make(map[string]*queuedInstallationTarget), apps: make(map[installationApplication]bool),
+	}
+	var candidates []targetCandidate
+	for i := 1; i <= 5; i++ {
+		candidates = append(candidates, targetCandidate{summary: pollTestRow(i, 1)})
+	}
+	if err := scheduler.accept(now, candidates); err != nil {
+		t.Fatal(err)
+	}
+	for _, running := range candidates[:3] {
+		scheduler.start(scheduler.targets[running.address().EnvironmentID], now)
+	}
+	ordinary := scheduler.targets[candidates[3].address().EnvironmentID]
+	ordinary.due = now.Add(-30 * time.Second)
+	refresh := scheduler.targets[candidates[4].address().EnvironmentID]
+	refresh.convergedAt = now.Add(-15 * time.Second)
+	refresh.due = refresh.convergedAt.Add(installationStatusRefresh)
+	selected, wake := scheduler.next(now)
+	if selected != nil || !wake.Equal(now.Add(10*time.Second)) {
+		t.Fatalf("reserved slot did not schedule the first allowed ordinary turn: selected=%v wake=%s", selected != nil, wake.Sub(now))
+	}
+	if selected, _ := scheduler.next(wake); selected != ordinary {
+		t.Fatal("aged ordinary work could not take the slot at the queued wakeup")
+	}
+}
+
+func TestInstallationSchedulerMeasuresRetryDelayIndependentlyOfFreshListing(t *testing.T) {
+	start := time.Now()
+	scheduler := installationScheduler{
+		targets: make(map[string]*queuedInstallationTarget), apps: make(map[installationApplication]bool),
+	}
+	hint := targetCandidate{summary: pollTestRow(1, 1), listedAt: start}
+	if err := scheduler.accept(start, []targetCandidate{hint}); err != nil {
+		t.Fatal(err)
+	}
+	target := scheduler.targets[hint.address().EnvironmentID]
+	scheduler.start(target, start)
+	scheduler.finish(start.Add(time.Second), 5*time.Second, installationAttempt{hint: hint, failed: true})
+	hint.listedAt = start.Add(4 * time.Second)
+	if err := scheduler.accept(start.Add(5*time.Second), []targetCandidate{hint}); err != nil {
+		t.Fatal(err)
+	}
+	timing := target.scheduleTiming(start.Add(9 * time.Second))
+	if !target.hint.listedAt.Equal(hint.listedAt) || !timing.queuedAt.Equal(start.Add(5*time.Second)) ||
+		!timing.scheduledAt.Equal(start.Add(time.Second)) || !timing.due.Equal(start.Add(6*time.Second)) || timing.reason != "retry" {
+		t.Fatalf("follow-up LIST changed the original retry schedule or failed to renew its baseline: %+v", timing)
+	}
+}
+
 func TestInstallationRetryDoesNotUndercutConfiguredPolling(t *testing.T) {
 	for _, interval := range []time.Duration{time.Second, 30 * time.Second, time.Minute} {
 		at := time.Now()

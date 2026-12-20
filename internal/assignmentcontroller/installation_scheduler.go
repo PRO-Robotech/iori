@@ -60,6 +60,8 @@ type installationValidation struct {
 type queuedInstallationTarget struct {
 	hint            targetCandidate
 	sequence        uint64
+	queuedAt        time.Time
+	scheduledAt     time.Time
 	due             time.Time
 	convergedAt     time.Time
 	activationReady bool
@@ -122,7 +124,9 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 					break
 				}
 				hint := target.hint
-				scheduler.start(target, time.Now())
+				selectedAt := time.Now()
+				schedule := target.scheduleTiming(selectedAt)
+				scheduler.start(target, selectedAt)
 				refresh := target.runningRefresh
 				workers.Go(func() {
 					taskCtx, stop := context.WithCancel(ctx)
@@ -133,7 +137,7 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 						case <-ctx.Done():
 						}
 					}
-					result := c.runNativeTarget(taskCtx, interval, hint, refresh, func() {
+					result := c.runNativeTarget(taskCtx, interval, hint, refresh, schedule, func() {
 						if hint.summary.GetMode() == pendingMode {
 							send(installationWorkerEvent{preparedAccount: hint.address().AccountID})
 						}
@@ -229,10 +233,10 @@ func logNativeDiscovery(ctx context.Context, listing installationListing) {
 }
 
 func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration,
-	hint targetCandidate, refresh bool, prepared func(),
+	hint targetCandidate, refresh bool, schedule installationScheduleTiming, prepared func(),
 ) installationCompletion {
 	result := installationCompletion{attempt: installationAttempt{hint: hint}}
-	timing := &installationAttemptTiming{dispatchedAt: time.Now()}
+	timing := &installationAttemptTiming{dispatchedAt: time.Now(), schedule: schedule}
 	enrollment, ready, err := c.enrollCandidate(ctx, hint)
 	timing.enrollment = time.Since(timing.dispatchedAt)
 	prepared()
@@ -565,7 +569,7 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 		target := s.targets[id]
 		if target == nil {
 			s.sequence++
-			target = &queuedInstallationTarget{hint: candidate, sequence: s.sequence, due: now}
+			target = &queuedInstallationTarget{hint: candidate, sequence: s.sequence, queuedAt: now, scheduledAt: now, due: now}
 			s.targets[id] = target
 		} else if candidate.version().advances(target.hint.version()) || candidate.summary.GetMode() != target.hint.summary.GetMode() {
 			// The worker can verify a Ready receipt before this LIST reflects
@@ -573,14 +577,16 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 			// exact activation until the regular refresh is due.
 			if !target.activationReady || !beforeInstallationRefresh(now, target.due, target.convergedAt) ||
 				!installationActivation(target.hint, candidate) {
-				target.due, target.retries = now, 0
+				target.due, target.scheduledAt, target.retries = now, now, 0
 				target.convergedAt = time.Time{}
 			}
 			target.hint, target.activationReady = candidate, false
+			target.queuedAt = now
 		} else if !target.running && now.Before(target.due) {
 			// Once work is due, retain the earliest listing for its wait
 			// measurement. Refresh the baseline between attempts.
 			target.hint.listedAt = candidate.listedAt
+			target.queuedAt = now
 		}
 		target.listed = true
 	}
@@ -595,6 +601,17 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 
 func (t *queuedInstallationTarget) refreshing(now time.Time) bool {
 	return !t.convergedAt.IsZero() && now.Before(t.convergedAt.Add(statusevidence.Freshness))
+}
+
+func (t *queuedInstallationTarget) scheduleTiming(selectedAt time.Time) installationScheduleTiming {
+	reason := "revision"
+	if t.retries > 0 {
+		reason = "retry"
+	} else if !t.convergedAt.IsZero() {
+		reason = "refresh"
+	}
+	return installationScheduleTiming{queuedAt: t.queuedAt, scheduledAt: t.scheduledAt,
+		due: t.due, selectedAt: selectedAt, reason: reason}
 }
 
 func installationActivation(before, after targetCandidate) bool {
@@ -653,6 +670,11 @@ func (s *installationScheduler) next(now time.Time) (*queuedInstallationTarget, 
 	// are already handling new or failed targets. Once a report has expired,
 	// that target joins the ordinary age-ordered queue.
 	if ordinary != nil && !agedOrdinary && len(s.apps) == installationWorkers-1 && !futureRefresh.IsZero() {
+		// Once this work ages into the ordinary turn, it can use the slot
+		// even if the next refresh or LIST has not arrived yet.
+		if agesAt := ordinary.due.Add(installationStatusRefresh); agesAt.Before(next) {
+			next = agesAt
+		}
 		return nil, next
 	}
 	return ordinary, next
@@ -697,7 +719,7 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 	}
 	if !observed.IsZero() {
 		target.convergedAt = observed
-		target.due = refreshDue
+		target.due, target.scheduledAt = refreshDue, now
 		target.activationReady = activationReady && target.hint.summary.GetMode() == pendingMode
 		target.retries = 0
 		return
@@ -713,5 +735,5 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 		}
 	}
 	target.retries = min(target.retries+1, 4)
-	target.due = now.Add(delay)
+	target.due, target.scheduledAt = now.Add(delay), now
 }

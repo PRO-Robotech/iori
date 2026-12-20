@@ -127,6 +127,37 @@ type installationAttemptTiming struct {
 	dispatchedAt, effectsStartedAt, reportStartedAt, reportAcceptedAt time.Time
 	enrollment, effects, observation, reportRPC                       time.Duration
 	reportCount                                                       int
+	schedule                                                          installationScheduleTiming
+	managedHTTPSStartedAt                                             time.Time
+	managedHTTPS                                                      time.Duration
+}
+
+type installationScheduleTiming struct {
+	queuedAt, scheduledAt, due, selectedAt time.Time
+	reason                                 string
+}
+
+func (s installationScheduleTiming) logFields(listedAt, workerStarted time.Time) []any {
+	if s.queuedAt.IsZero() {
+		return nil
+	}
+	scheduledAfterQueue := s.queuedAt
+	if s.scheduledAt.After(scheduledAfterQueue) {
+		scheduledAfterQueue = s.scheduledAt
+	}
+	dueAfterQueue := scheduledAfterQueue
+	if s.due.After(dueAfterQueue) {
+		dueAfterQueue = s.due
+	}
+	return []any{
+		"schedule_reason", s.reason,
+		"listed_to_queue_ms", s.queuedAt.Sub(listedAt).Milliseconds(),
+		"queued_before_schedule_ms", scheduledAfterQueue.Sub(s.queuedAt).Milliseconds(),
+		"schedule_delay_ms", s.due.Sub(s.scheduledAt).Milliseconds(),
+		"queued_until_due_ms", dueAfterQueue.Sub(scheduledAfterQueue).Milliseconds(),
+		"ready_queue_ms", s.selectedAt.Sub(dueAfterQueue).Milliseconds(),
+		"worker_handoff_ms", workerStarted.Sub(s.selectedAt).Milliseconds(),
+	}
 }
 
 func (candidate targetCandidate) version() pair {
@@ -327,6 +358,7 @@ func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, prio
 	if hint.listedAt.IsZero() || ctx.Err() != nil {
 		return
 	}
+	now := time.Now()
 	fields := []any{"environment", hint.address().EnvironmentID,
 		"listed_generation", hint.version().Generation, "listed_revision", hint.version().Revision,
 		"priority", priority, "ready_report_accepted", state == "ready"}
@@ -335,11 +367,12 @@ func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, prio
 	}
 	if !started.IsZero() {
 		fields = append(fields, "listed_to_start_ms", started.Sub(hint.listedAt).Milliseconds(),
-			"reconcile_ms", time.Since(started).Milliseconds())
+			"reconcile_ms", now.Sub(started).Milliseconds())
 	}
 	if timing != nil {
 		fields = append(fields, "listed_to_dispatch_ms", timing.dispatchedAt.Sub(hint.listedAt).Milliseconds(),
 			"enrollment_ms", timing.enrollment.Milliseconds(), "reconcile_started", !started.IsZero(), "failed", failed)
+		fields = append(fields, timing.schedule.logFields(hint.listedAt, timing.dispatchedAt)...)
 		if !timing.effectsStartedAt.IsZero() {
 			fields = append(fields, "pre_effect_checks_ms", timing.effectsStartedAt.Sub(started).Milliseconds(),
 				"effects_ms", timing.effects.Milliseconds(), "observation_ms", timing.observation.Milliseconds())
@@ -349,7 +382,11 @@ func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, prio
 				"report_started_after_dispatch_ms", timing.reportStartedAt.Sub(timing.dispatchedAt).Milliseconds())
 		}
 		if !timing.reportAcceptedAt.IsZero() {
-			fields = append(fields, "report_accepted_after_dispatch_ms", timing.reportAcceptedAt.Sub(timing.dispatchedAt).Milliseconds())
+			fields = append(fields, "report_accepted_after_dispatch_ms", timing.reportAcceptedAt.Sub(timing.dispatchedAt).Milliseconds(),
+				"work_after_report_ms", now.Sub(timing.reportAcceptedAt).Milliseconds())
+		}
+		if !timing.managedHTTPSStartedAt.IsZero() {
+			fields = append(fields, "managed_https_ms", timing.managedHTTPS.Milliseconds())
 		}
 	}
 	slog.InfoContext(ctx, "installation target timing", fields...)

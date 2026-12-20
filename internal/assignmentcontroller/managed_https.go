@@ -74,6 +74,10 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 	if ready == nil || len(enrollment.OrdinaryStatus) != 1 {
 		return errOrdinaryStatusEvidence
 	}
+	if timing := enrollment.installationTiming; timing != nil {
+		timing.managedHTTPSStartedAt = time.Now()
+		defer func() { timing.managedHTTPS = time.Since(timing.managedHTTPSStartedAt) }()
+	}
 	pods, err := ready.PodIdentities()
 	if err != nil || len(pods) != len(observed.GetReadyInstances()) {
 		return errOrdinaryStatusEvidence

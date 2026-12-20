@@ -192,8 +192,10 @@ func TestNativeInstallationTimingIncludesFailedEnrollment(t *testing.T) {
 		}}
 		target := targetCandidate{listedAt: listed, summary: pollTestRow(1, 3), foreign: true}
 		target.summary.Address.AccountId = "other-account"
+		schedule := installationScheduleTiming{queuedAt: listed.Add(time.Second), scheduledAt: listed.Add(2 * time.Second),
+			due: listed.Add(5 * time.Second), selectedAt: listed.Add(6 * time.Second), reason: "retry"}
 		time.Sleep(7 * time.Second)
-		result := controller.runNativeTarget(t.Context(), time.Second, target, false, func() {})
+		result := controller.runNativeTarget(t.Context(), time.Second, target, false, schedule, func() {})
 		if len(result.events) != 1 || !errors.Is(result.events[0].Err, enrollmentErr) {
 			t.Fatal("the failed enrollment did not emit its reconciliation event")
 		}
@@ -208,6 +210,8 @@ func TestNativeInstallationTimingIncludesFailedEnrollment(t *testing.T) {
 		"environment":       pollTestRow(1, 3).GetAddress().GetEnvironmentId(),
 		"listed_generation": float64(1), "listed_revision": float64(3), "priority": false,
 		"listed_to_dispatch_ms": float64(7000), "enrollment_ms": float64(3000),
+		"schedule_reason": "retry", "listed_to_queue_ms": float64(1000), "queued_before_schedule_ms": float64(1000),
+		"schedule_delay_ms": float64(3000), "queued_until_due_ms": float64(3000), "ready_queue_ms": float64(1000), "worker_handoff_ms": float64(1000),
 		"ready_report_accepted": false, "reconcile_started": false, "failed": true,
 	}
 	if !maps.Equal(got, want) {
