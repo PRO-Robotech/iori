@@ -33,8 +33,8 @@ func DecodeProtectedJobProfile(raw []byte, scope statusevidence.Scope, target st
 // EncodeProtectedJobProfile encodes the private delivery data in the
 // approved plan wire format. The durable record binds the exact Job run.
 func EncodeProtectedJobProfile(installation string, plan WorkloadPlan) (json.RawMessage, error) {
-	if _, err := newWireScope(installation, plan.Scope); err != nil || !wireIDPattern.MatchString(installation) ||
-		plan.Target.Kind != "jobs" || !referencePattern.MatchString(plan.Target.TargetID) || !componentIDPattern.MatchString(plan.ComponentID) {
+	if err := ValidateProtectedJobProfileSelection(WorkloadProfileQuery{InstallationID: installation, Scope: plan.Scope,
+		Target: plan.Target, ComponentID: plan.ComponentID, ProfileID: plan.ProfileID}); err != nil {
 		return nil, errMalformedEvidence
 	}
 	raw, err := encodeWorkloadPlanData(plan)
@@ -45,6 +45,17 @@ func EncodeProtectedJobProfile(installation string, plan WorkloadPlan) (json.Raw
 		return nil, errMalformedEvidence
 	}
 	return raw, nil
+}
+
+// ValidateProtectedJobProfileSelection checks a Job profile's immutable
+// coordinates before any profile publication or applied ACL lookup.
+func ValidateProtectedJobProfileSelection(query WorkloadProfileQuery) error {
+	if _, err := newWireScope(query.InstallationID, query.Scope); err != nil || !wireIDPattern.MatchString(query.InstallationID) ||
+		query.Target.Kind != "jobs" || !referencePattern.MatchString(query.Target.TargetID) ||
+		!componentIDPattern.MatchString(query.ComponentID) || (query.ProfileID != "" && !wireIDPattern.MatchString(query.ProfileID)) {
+		return errMalformedEvidence
+	}
+	return nil
 }
 
 // ApprovedWorkloadPlan is an immutable plan and the approval time assigned by

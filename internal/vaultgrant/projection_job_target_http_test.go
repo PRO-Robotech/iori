@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -128,5 +129,55 @@ func TestNativeJobTargetAllowsOnlyExactInstalledRuntimePeer(t *testing.T) {
 		if _, status, err := database.PostStatus(t.Context(), []byte("{}")); err != nil || status != http.StatusForbidden {
 			t.Fatal("Job target selection expanded the proxy's database target permission")
 		}
+	}
+}
+
+func TestNativeJobBindingAuthorityRechecksTheAcceptedDeclaration(t *testing.T) {
+	fixture, input, profile := nativeWorkloadRouteFixture(t)
+	_, target := databaseTargetFixture(t, input)
+	job := target.Current.Spec.Components[0]
+	job.Kind, job.RunKey, job.Replicas, job.Bindings = "job", proto.String("Run.first"), nil, nil
+	for i, binding := range input.Bindings {
+		job.Bindings = append(job.Bindings, &ioriv1.EnvBinding{EnvName: "BINDING_" + strconv.Itoa(i), Kind: binding.Kind,
+			Ref: &ioriv1.ExternalRef{Id: binding.ResourceID, Version: binding.Version}, Key: binding.Key})
+	}
+	target.Current.NormalizationVersion, target.Current.Spec.SchemaVersion, target.Current.Spec.DatabaseRequests = spec.Version3, "1", nil
+	normalizeDatabaseTargetFixture(t, target)
+	_, target.ProtectedTargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "jobs", TargetID: "native-jobs"}})
+	target.ProtectedTargets = []*ioriv1.FenceTarget{{Kind: "jobs", TargetId: "native-jobs"}}
+	input.Scope.AssignmentGeneration = strconv.FormatInt(target.Target.Generation, 10)
+	input.Scope.Revision = strconv.FormatInt(target.Target.GetRevision(), 10)
+	cfg := nativeWorkloadRouteConfig(input)
+	cfg.NativeWorkloads.RuntimeCallerURI = databaseTargetTestPeer
+	cfg.NativeWorkloads.JobTargetID = "native-jobs"
+	cfg.NativeWorkloads.ReadJobTarget = func(context.Context, store.Address) (*ioriv1.ControllerTarget, error) { return target, nil }
+	var reads, withdrawAfter atomic.Int32
+	cfg.NativeWorkloads.ReadJobBindingTarget = func(_ context.Context, identity RuntimeBindingIdentity) (*ioriv1.ControllerTarget, error) {
+		read := reads.Add(1)
+		if identity != input.identity() || (withdrawAfter.Load() != 0 && read > withdrawAfter.Load()) {
+			return nil, nil
+		}
+		return target, nil
+	}
+	handler, err := NewProjectionAuthorityHandler(fixture.authority(t, profile), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewRuntimeBindingClient(roleOwnerTestTLSClient(t, cfg.NativeWorkloads.CallerURI, handler.ServeHTTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allowed, err := client.AuthorizeRuntimeBindings(t.Context(), input); !allowed || err != nil || reads.Load() != 2 {
+		t.Fatalf("exact Job bindings = %t, %v after %d reads", allowed, err, reads.Load())
+	}
+	substituted := input
+	substituted.Bindings = append([]RuntimeBinding(nil), input.Bindings...)
+	substituted.Bindings[0].Key = "substituted-key"
+	if allowed, err := client.AuthorizeRuntimeBindings(t.Context(), substituted); allowed || err != nil || reads.Load() != 3 {
+		t.Fatalf("different Job binding key = %t, %v", allowed, err)
+	}
+	withdrawAfter.Store(4)
+	if allowed, err := client.AuthorizeRuntimeBindings(t.Context(), input); allowed || err != nil || reads.Load() != 5 {
+		t.Fatalf("withdrawn Job declaration = %t, %v", allowed, err)
 	}
 }

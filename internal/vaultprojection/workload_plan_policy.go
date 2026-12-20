@@ -27,7 +27,14 @@ type WorkloadPlanPolicy struct {
 }
 
 func NewWorkloadPlanPolicy(inventory *WorkloadInventory, slot *WorkloadSlot, applied *Reader) (*WorkloadPlanPolicy, error) {
-	if inventory == nil || slot == nil || slot.deploy == nil || applied == nil ||
+	if slot == nil || slot.deploy == nil {
+		return nil, ErrProjectionUnavailable
+	}
+	return newWorkloadPlanPolicy(inventory, slot, applied)
+}
+
+func newWorkloadPlanPolicy(inventory *WorkloadInventory, slot *WorkloadSlot, applied *Reader) (*WorkloadPlanPolicy, error) {
+	if inventory == nil || slot == nil || applied == nil ||
 		!slices.Contains(inventory.slots[slot.key], slot) || applied.config.InstallationID != slot.key.InstallationID ||
 		applied.config.ProfileDigest != slot.key.ProfileDigest || applied.config.Endpoint != slot.config.Endpoint ||
 		applied.config.WorkloadClients[slot.key.SubjectID] != slot.config.WorkloadClients[slot.key.SubjectID] ||
@@ -107,24 +114,32 @@ func (s *WorkloadInventory) ReadManagedPlanPolicy(ctx context.Context, applied *
 	for _, slots := range s.slots {
 		for _, slot := range slots {
 			pin := slot.pin
-			if pin.Address == plan.Scope.Address && pin.ComponentID == plan.ComponentID && pin.TargetID == plan.Target.TargetID &&
+			if slot.managesPlanKind(plan.Target.Kind) && pin.Address == plan.Scope.Address &&
+				pin.ComponentID == plan.ComponentID && pin.TargetID == plan.Target.TargetID &&
 				pin.ClusterID == plan.ClusterID && pin.ProfileID == plan.ProfileID {
-				if selected != nil || slot.deploy == nil || slot.deploy.managedACL == nil {
+				if selected != nil {
 					return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 				}
 				selected = slot
 			}
 		}
 	}
-	policy, err := NewWorkloadPlanPolicy(s, selected, applied)
+	policy, err := newWorkloadPlanPolicy(s, selected, applied)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
 	}
-	candidate, err := selected.projectionForPlan(plan, "workloads")
+	candidate, err := selected.projectionForPlan(plan, plan.Target.Kind)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
+	}
+	if selected.jobACL != nil && len(candidate.database) != 0 {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
 	return policy.readManagedApplied(ctx, candidate, current)
+}
+
+func (s *WorkloadSlot) managesPlanKind(kind string) bool {
+	return kind == "jobs" && s.jobACL != nil || kind == "workloads" && s.deploy != nil && s.deploy.managedACL != nil
 }
 
 // managedPlanSnapshot is private to one proof. Derive the selected slot inside
@@ -153,6 +168,10 @@ func (s *managedPlanSnapshot) ReadDesired(ctx context.Context, key ProjectionKey
 	})
 	reads.Go(func() error {
 		var err error
+		if slot.jobACL != nil {
+			derived, err = slot.managedJob(reading)
+			return err
+		}
 		derived, err = slot.managedDeployment(reading)
 		return err
 	})
@@ -195,7 +214,8 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
 	stage = "launch"
-	if derived.scope != candidate.scope || !slices.Equal(derived.database, candidate.database) {
+	if derived.scope != candidate.scope || !slices.Equal(derived.database, candidate.database) ||
+		(slot.jobACL != nil && !slices.Equal(derived.bindings, candidate.bindings)) {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}
 	desired := Desired{Key: key, WorkloadClientID: slot.pin.ClientID, Rules: candidate.rules}

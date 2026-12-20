@@ -46,14 +46,16 @@ type NativeWorkloadRoutes struct {
 	ApplicationHistory func(context.Context, NativeWorkloadApplication, string) (NativeWorkloadKeyPage, error)
 	// ReadDatabaseTarget verifies the exact installed scope, assignment and
 	// live federation. Only a nil result with no error confirms withdrawal.
-	ReadDatabaseTarget func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
-	JobTargetID        string
-	ReadJobTarget      func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
+	ReadDatabaseTarget   func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
+	JobTargetID          string
+	ReadJobTarget        func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
+	ReadJobBindingTarget func(context.Context, RuntimeBindingIdentity) (*ioriv1.ControllerTarget, error)
 }
 
 type NativeWorkloadCandidate struct {
 	Identity      RuntimeBindingIdentity `json:"identity"`
 	DeploymentUID string                 `json:"deploymentUid"`
+	JobTargetID   string                 `json:"jobTargetId,omitempty"`
 	Generation    int64                  `json:"generation,string"`
 	Revision      int64                  `json:"revision,string"`
 }
@@ -145,13 +147,22 @@ func (p NativeWorkloadPage) valid(afterProjectID string, application *NativeWork
 		if !validNativeRuntimeIdentity(identity) || identity.AccountID != first.AccountID || identity.ProjectID != first.ProjectID ||
 			!application.includes(identity.AccountID, identity.ProjectID, identity.ApplicationID) ||
 			identity.ClusterID != first.ClusterID || identity.NamespaceUID != first.NamespaceUID ||
-			identity.EnvironmentID <= previousEnvironment || !jwsv1.ValidJTI(candidate.DeploymentUID) || duplicate ||
-			candidate.DeploymentUID == identity.NamespaceUID || candidate.DeploymentUID == identity.ServiceAccountUID ||
+			identity.EnvironmentID <= previousEnvironment ||
 			candidate.Generation < 1 || candidate.Revision < 1 {
 			return false
 		}
 		previousEnvironment = identity.EnvironmentID
-		deployments[candidate.DeploymentUID] = struct{}{}
+		if candidate.JobTargetID != "" {
+			if candidate.JobTargetID != "native-jobs" || candidate.Generation != 1 || candidate.DeploymentUID != "" {
+				return false
+			}
+		} else {
+			if !jwsv1.ValidJTI(candidate.DeploymentUID) || duplicate ||
+				candidate.DeploymentUID == identity.NamespaceUID || candidate.DeploymentUID == identity.ServiceAccountUID {
+				return false
+			}
+			deployments[candidate.DeploymentUID] = struct{}{}
+		}
 	}
 	return true
 }

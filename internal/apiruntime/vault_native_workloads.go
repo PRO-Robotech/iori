@@ -86,6 +86,7 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 			return nil, errors.New("native Job projection requires its own installed runtime target")
 		}
 		routes.JobTargetID, routes.ReadJobTarget = r.config.JobTargetID, r.readJobTarget
+		routes.ReadJobBindingTarget = r.readJobBindingTarget
 	}
 	if r.historyStore != nil {
 		routes.History = r.history
@@ -94,7 +95,9 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 }
 
 func (r nativeWorkloadProjection) list(ctx context.Context, after string) (vaultgrant.NativeWorkloadPage, error) {
-	page, err := r.assignments.ListVaultWorkloadCandidates(ctx, r.config.Installation, after)
+	pin := r.config.Installation
+	pin.JobTargetID = r.config.JobTargetID
+	page, err := r.assignments.ListVaultWorkloadCandidates(ctx, pin, after)
 	if err != nil {
 		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
@@ -107,7 +110,9 @@ func (r nativeWorkloadProjection) listApplication(ctx context.Context, scope vau
 	if !valid || !ok || ctx == nil || ctx.Err() != nil {
 		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
-	page, err := reader.ListApplicationVaultWorkloadCandidates(ctx, r.config.Installation, application)
+	pin := r.config.Installation
+	pin.JobTargetID = r.config.JobTargetID
+	page, err := reader.ListApplicationVaultWorkloadCandidates(ctx, pin, application)
 	if err != nil || ctx.Err() != nil || page.NextProjectID != "" || len(page.Candidates) > store.MaxControllerTargets {
 		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
@@ -138,6 +143,9 @@ func (r nativeWorkloadProjection) observePage(ctx context.Context, page service.
 	var readers errgroup.Group
 	readers.SetLimit(4)
 	for i, candidate := range page.Candidates {
+		if candidate.JobComponentID != "" {
+			continue
+		}
 		readers.Go(func() error {
 			result, err := r.observe(ctx, candidate)
 			resolved[i] = result
@@ -147,6 +155,9 @@ func (r nativeWorkloadProjection) observePage(ctx context.Context, page service.
 	}
 	if readers.Wait() != nil || ctx.Err() != nil {
 		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+	}
+	if err := r.observeJobCandidates(ctx, page.Candidates, resolved, unavailable); err != nil {
+		return vaultgrant.NativeWorkloadPage{}, err
 	}
 	result := vaultgrant.NativeWorkloadPage{
 		Candidates: make([]vaultgrant.NativeWorkloadCandidate, 0, len(resolved)), NextProjectID: page.NextProjectID,

@@ -35,7 +35,7 @@ const (
 )
 
 func NewWorkloadReader(slot *WorkloadSlot, applied *Reader) (*WorkloadReader, error) {
-	if slot == nil || applied == nil || (slot.deploy != nil && slot.deploy.managedACL != nil) ||
+	if slot == nil || applied == nil || slot.jobACL != nil || (slot.deploy != nil && slot.deploy.managedACL != nil) ||
 		slot.config.InstallationID != applied.config.InstallationID ||
 		slot.config.ProfileDigest != applied.config.ProfileDigest || slot.config.Endpoint != applied.config.Endpoint ||
 		slot.config.WorkloadClients[slot.key.SubjectID] != applied.config.WorkloadClients[slot.key.SubjectID] ||
@@ -157,7 +157,7 @@ func NewWorkloadInventory(base DesiredSource, slots ...*WorkloadSlot) (*Workload
 		}
 		pin := slot.pin
 		where := coordinate{address: pin.Address, installation: slot.key.InstallationID, cluster: pin.ClusterID,
-			target: pin.TargetID, component: pin.ComponentID, job: slot.job != nil}
+			target: pin.TargetID, component: pin.ComponentID, job: slot.job != nil || slot.jobACL != nil}
 		if _, exists := seen[where]; exists {
 			return nil, ErrProjectionUnavailable
 		}
@@ -209,6 +209,13 @@ func (s *WorkloadInventory) readDesired(ctx context.Context, key ProjectionKey, 
 }
 
 func (s *WorkloadSlot) reconcileRules(ctx context.Context) ([]vaultgrant.ACLProfile, error) {
+	if s.jobACL != nil {
+		current, err := s.managedJob(ctx)
+		if current == nil {
+			return nil, err
+		}
+		return current.rules, err
+	}
 	if s.deploy != nil && s.deploy.managedACL != nil {
 		return s.managedDeploymentRules(ctx)
 	}

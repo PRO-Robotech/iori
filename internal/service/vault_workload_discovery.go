@@ -21,12 +21,14 @@ type VaultWorkloadInstallation struct {
 	ControllerHomeAccountID string
 	ControllerSubjectID     string
 	TargetID                string
+	JobTargetID             string
 }
 
 type VaultWorkloadCandidate struct {
 	Address              store.Address
 	Generation, Revision int64
 	TargetsDigest        string
+	JobComponentID       string
 }
 
 // VaultWorkloadCandidatePage describes a scan of at most one assigned Project.
@@ -44,7 +46,8 @@ type applicationControllerTargetRepository interface {
 var _ applicationControllerTargetRepository = (*store.Store)(nil)
 
 func (pin VaultWorkloadInstallation) valid() bool {
-	return ids.IsValid(pin.ControllerHomeAccountID, "acc") && ids.IsValid(pin.ControllerSubjectID, "sva") && jwsv1.ValidID(pin.TargetID)
+	return ids.IsValid(pin.ControllerHomeAccountID, "acc") && ids.IsValid(pin.ControllerSubjectID, "sva") && jwsv1.ValidID(pin.TargetID) &&
+		(pin.JobTargetID == "" || pin.JobTargetID == "native-jobs" && pin.JobTargetID != pin.TargetID)
 }
 
 func (pin VaultWorkloadInstallation) selects(state store.AssignmentState) (bool, error) {
@@ -174,6 +177,7 @@ func (s *Service) registeredVaultWorkloads(ctx context.Context, pin VaultWorkloa
 	checks, checkCtx := errgroup.WithContext(ctx)
 	checks.SetLimit(controllerListParallelism)
 	registered := make([]bool, len(states))
+	jobs := make([]string, len(states))
 	for i, state := range states {
 		record, mode := currentControllerAssignment(state, pin.ControllerSubjectID)
 		if mode != "active" || assignmentRevision(state) < 1 {
@@ -181,6 +185,19 @@ func (s *Service) registeredVaultWorkloads(ctx context.Context, pin VaultWorkloa
 		}
 		checks.Go(func() error {
 			selected, err := pin.selects(state)
+			if err == nil && !selected && pin.JobTargetID != "" {
+				job := pin
+				job.TargetID = pin.JobTargetID
+				selected, err = job.selectsTarget(state, "jobs")
+				if selected {
+					if state.Latest.Generation != 1 || len(state.Latest.Targets) != 1 ||
+						state.Latest.InitialJobComponent == "" || state.Latest.InitialJobComponent != store.InitialJobComponent(state.Current) ||
+						len(state.RouteRetirements) != 0 || len(state.WorkloadRetirements) != 0 || state.MoreWorkloadRetirements {
+						return nil
+					}
+					jobs[i] = state.Latest.InitialJobComponent
+				}
+			}
 			if err != nil || !selected {
 				return err
 			}
@@ -202,7 +219,8 @@ func (s *Service) registeredVaultWorkloads(ctx context.Context, pin VaultWorkloa
 	for i, state := range states {
 		if registered[i] {
 			candidates = append(candidates, VaultWorkloadCandidate{Address: state.Address,
-				Generation: state.Latest.Generation, Revision: state.Current.Revision, TargetsDigest: state.Latest.TargetsDigest})
+				Generation: state.Latest.Generation, Revision: state.Current.Revision, TargetsDigest: state.Latest.TargetsDigest,
+				JobComponentID: jobs[i]})
 		}
 	}
 	return candidates, nil

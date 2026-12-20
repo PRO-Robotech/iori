@@ -23,6 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
@@ -57,12 +58,18 @@ type workloadPolicyReply struct {
 	ScopedDigest  string `json:"scopedDigest"`
 }
 
-func (p workloadPolicyRequest) valid() bool {
+func (p workloadPolicyRequest) valid(allowNativeJob bool) bool {
 	plan := &p.Plan
 	lookup := effectreadback.WorkloadProfileQuery{InstallationID: p.InstallationID,
 		Scope: plan.Scope, Target: plan.Target, ComponentID: plan.ComponentID, ProfileID: plan.ProfileID}
-	return p.Version == workloadPolicyWireVersion && jwsv1.ValidJTI(p.AttemptID) &&
-		effectreadback.ValidateWorkloadPlanSelection(lookup) == nil && plan.ProfileID != "" &&
+	validPlacement := effectreadback.ValidateWorkloadPlanSelection(lookup) == nil
+	if plan.Target.Kind == "jobs" {
+		validPlacement = allowNativeJob && p.InstallationID == "iori-mvp" && plan.Target.TargetID == "native-jobs" &&
+			plan.ClusterID == "iori-kind" && plan.Scope.AssignmentGeneration == 1 &&
+			effectreadback.ValidateProtectedJobProfileSelection(lookup) == nil &&
+			!slices.ContainsFunc(plan.Bindings, func(binding statusevidence.Binding) bool { return binding.Kind == "database" })
+	}
+	return p.Version == workloadPolicyWireVersion && jwsv1.ValidJTI(p.AttemptID) && validPlacement && plan.ProfileID != "" &&
 		plan.DirectDelivery != nil && plan.DirectDelivery.FederationTokenAudience != "" && plan.VaultRole == "" && plan.VaultAuthMount == "" &&
 		workloaddelivery.ValidConfigMapName(plan.DirectDelivery.ConfigMap) && workloaddelivery.ValidMaterialDigest(plan.DirectDelivery.MaterialDigest) &&
 		workloaddelivery.ValidMaterialDigest(plan.LaunchPlanDigest) && workloaddelivery.ValidMaterialDigest(plan.ProfileDigest) &&
@@ -73,6 +80,25 @@ func (p workloadPolicyRequest) valid() bool {
 // NewWorkloadPlanPolicyHandler verifies only applied ACLs. The caller's
 // certificate and a fresh challenge bind an uncommitted candidate to the reply.
 func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration,
+	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
+) (http.Handler, error) {
+	return newWorkloadPlanPolicyHandler(installation, callers, timeout, "", [sha256.Size]byte{}, read)
+}
+
+// NewInstalledWorkloadPlanPolicyHandler accepts native Job ACL requests from
+// the installed controller on the existing projection proof endpoint.
+func NewInstalledWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration,
+	jobCaller string, jobPeerSPKI [sha256.Size]byte,
+	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
+) (http.Handler, error) {
+	if installation != "iori-mvp" || !ownerhttp.ValidPeerURI(jobCaller) || !slices.Contains(callers, jobCaller) ||
+		jobPeerSPKI == ([sha256.Size]byte{}) {
+		return nil, ErrProjectionUnavailable
+	}
+	return newWorkloadPlanPolicyHandler(installation, callers, timeout, jobCaller, jobPeerSPKI, read)
+}
+
+func newWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration, jobCaller string, jobPeerSPKI [sha256.Size]byte,
 	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
 ) (http.Handler, error) {
 	if !jwsv1.ValidID(installation) || len(callers) == 0 || timeout <= 0 || timeout > WorkloadPlanPolicyTimeout || read == nil {
@@ -124,11 +150,14 @@ func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 			return
 		}
 		var request workloadPolicyRequest
-		if err != nil || !decodeWorkloadPolicyJSON(raw, &request) || !request.valid() {
+		if err != nil || !decodeWorkloadPolicyJSON(raw, &request) || !request.valid(jobCaller != "") {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if request.InstallationID != installation {
+		peer := r.TLS.PeerCertificates[0]
+		if request.InstallationID != installation || (request.Plan.Target.Kind == "jobs" &&
+			(!ownerhttp.PeerValidAt(*r.TLS, time.Now()) || !ownerhttp.MatchesPeerURI(peer, jobCaller) ||
+				sha256.Sum256(peer.RawSubjectPublicKeyInfo) != jobPeerSPKI)) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -155,6 +184,16 @@ func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 type WorkloadPlanPolicyClient struct {
 	installation string
 	owner        *ownerhttp.Client
+	nativeJobs   bool
+}
+
+func NewInstalledWorkloadPlanPolicyClient(transport ownerhttp.Config) (*WorkloadPlanPolicyClient, error) {
+	client, err := NewWorkloadPlanPolicyClient(transport, "iori-mvp")
+	if err != nil {
+		return nil, err
+	}
+	client.nativeJobs = true
+	return client, nil
 }
 
 func NewWorkloadPlanPolicyClient(transport ownerhttp.Config, installationID string) (*WorkloadPlanPolicyClient, error) {
@@ -194,7 +233,7 @@ func (c *WorkloadPlanPolicyClient) ReadAppliedEvidence(ctx context.Context, plan
 	}
 	request := workloadPolicyRequest{Version: workloadPolicyWireVersion,
 		InstallationID: c.installation, AttemptID: attempt.String(), Plan: *plan}
-	if !request.valid() {
+	if !request.valid(c.nativeJobs) {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
 	body, err := json.Marshal(request)

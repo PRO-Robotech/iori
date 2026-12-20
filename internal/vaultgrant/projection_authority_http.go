@@ -197,6 +197,7 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 			return nil, invalid
 		}
 		if (routes.JobTargetID == "") != (routes.ReadJobTarget == nil) ||
+			(routes.ReadJobBindingTarget != nil && routes.JobTargetID != "native-jobs") ||
 			(routes.JobTargetID != "" && (!jwsv1.ValidID(routes.JobTargetID) || routes.JobTargetID == routes.TargetID ||
 				NativeJobTargetPeer(routes.RuntimeCallerURI, routes.ProofCallerURI) == "")) {
 			return nil, invalid
@@ -233,7 +234,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	}
 	native := h.isNativeWorkloadPeer(peer)
 	targetReader := h.isWorkloadTargetReader(peer)
-	jobReader := h.nativeWorkloads != nil && peer == NativeJobTargetPeer(h.nativeWorkloads.RuntimeCallerURI, h.nativeWorkloads.ProofCallerURI)
+	jobReader := h.nativeWorkloads != nil && (peer == NativeJobTargetPeer(h.nativeWorkloads.RuntimeCallerURI, h.nativeWorkloads.ProofCallerURI) ||
+		(native && h.nativeWorkloads.ReadJobBindingTarget != nil))
 	qualification := h.nativeWorkloads != nil && peer == h.nativeWorkloads.QualificationCallerURI
 	if (targetReader && path != WorkloadTargetPath && path != DatabaseTargetPath && path != JobTargetPath) || (qualification && path != DatabaseTargetPath) {
 		projectionAuthorityError(w, http.StatusForbidden)

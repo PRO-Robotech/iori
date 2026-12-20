@@ -62,6 +62,7 @@ type WorkloadSlot struct {
 	bindings RuntimeBindingAuthority
 	database DatabaseBindingAuthority
 	job      *jobProjectionDependencies
+	jobACL   *managedJobACL
 	deploy   *deploymentProjectionDependencies
 }
 
