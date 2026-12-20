@@ -53,10 +53,8 @@ func (r *ProfileIdentityReader) EnsureNativeJobWriter(ctx context.Context, q Pro
 	if err := r.checkProfileIdentity(ctx, credential, q); err != nil {
 		return err
 	}
-	collection := r.origin
-	collection.Path = "/apis/" + nativeJobWriterAPI + "/namespaces/" + q.AccountID + "/rolebindings"
-	endpoint := collection
-	endpoint.Path += "/" + nativeJobWriterBinding
+	endpoint := r.origin
+	endpoint.Path = "/apis/" + nativeJobWriterAPI + "/namespaces/" + q.AccountID + "/rolebindings/" + nativeJobWriterBinding
 	raw, status, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, maxPageBytes, true)
 	if err != nil {
 		return err
@@ -74,13 +72,16 @@ func (r *ProfileIdentityReader) EnsureNativeJobWriter(ctx context.Context, q Pro
 		if err != nil {
 			return ErrInvalidConfig
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, collection.String(), bytes.NewReader(body))
+		// Named apply also authorizes CREATE on this same name when the binding is absent.
+		target := endpoint
+		target.RawQuery = "fieldManager=iori-native-job-writer&fieldValidation=Strict"
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, target.String(), bytes.NewReader(body))
 		if err != nil {
 			return ErrInvalidConfig
 		}
 		req.GetBody = nil
 		req.Header.Set("Authorization", "Bearer "+credential)
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", "application/apply-patch+yaml")
 		req.Header.Set("Accept", "application/json")
 		response, err := r.http.Do(req)
 		if err == nil {
