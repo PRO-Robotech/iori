@@ -98,4 +98,19 @@ spec:
   policyName: {{ $name }}
   validationActions: [Deny]
 {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: iori-cnpg-tenant-tls-reader}
+rules:
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+    resourceNames: [openbao-consumer-cas, iori-cnpg-tenant-certificates, iori-cnpg-tenant-certificaterequests, iori-cnpg-tenant-secrets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: iori-cnpg-tenant-tls-reader}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-cnpg-tenant-tls-reader}
+subjects: [{kind: ServiceAccount, namespace: prt-cnpg, name: iori-cnpg-qualification-capture}]
 {{- end -}}

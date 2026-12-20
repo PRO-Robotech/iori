@@ -6,6 +6,7 @@
 from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -134,6 +135,19 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
             "target-client.spki.sha256": native.pin("capture-target"),
         })
         iori = self.render_database_qualification(iori_values)
+        guards = {"openbao-consumer-cas": openbao,
+                  **{"iori-cnpg-tenant-" + r: iori for r in ("certificates", "certificaterequests", "secrets")}}
+        role = "iori-cnpg-tenant-tls-reader"
+        rule, = iori["ClusterRole", role]["rules"]
+        self.assertEqual(rule, {"apiGroups": ["admissionregistration.k8s.io"], "verbs": ["get"],
+                                "resources": ["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+                                "resourceNames": list(guards)})
+        self.assertEqual(iori["ClusterRoleBinding", role]["subjects"],
+                         [{"kind": "ServiceAccount", "namespace": "prt-cnpg", "name": CAPTURE}])
+        if directory := os.getenv("IORI_TEST_RENDERED_DB_CONFIG_DIR"):
+            objects = [source[kind, name] for name, source in guards.items()
+                       for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")]
+            (Path(directory) / "tenant-guards.json").write_text(json.dumps(objects))
         proxy = iori["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertEqual(proxy["nodeSelector"]["kubernetes.io/hostname"], node)
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in iori.items()
