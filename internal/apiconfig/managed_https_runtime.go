@@ -240,13 +240,13 @@ func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context
 	if err != nil {
 		return kubeobserve.ManagedHTTPSObservation{}, err
 	}
-	if bound.plan.IssuerPlan() != issuerPlan || traffic.Revision != version {
+	if bound.issuer.GetIssuerUid() != issuerUID || bound.plan.IssuerPlan() != issuerPlan || traffic.Revision != version {
 		return kubeobserve.ManagedHTTPSObservation{}, workloadfence.ErrStale
 	}
 	checkCurrent := func(ctx context.Context) error {
 		return runtime.authority.checkCurrent(ctx, scope, component, version, checkReady,
 			func(_ context.Context, current managedHTTPSSelection) error {
-				if current.selection != bound.selection || !proto.Equal(current.policy, bound.policy) {
+				if current.selection != bound.selection || !proto.Equal(current.policy, bound.policy) || !proto.Equal(current.issuer, bound.issuer) {
 					return workloadfence.ErrStale
 				}
 				return nil

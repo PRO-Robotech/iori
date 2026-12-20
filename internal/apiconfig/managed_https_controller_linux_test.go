@@ -17,7 +17,6 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -25,57 +24,53 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-func TestManagedHTTPSControllerFencesIssuerAndRouteSeparately(t *testing.T) {
+func TestManagedHTTPSControllerConsumesOnlyCurrentAPIStatus(t *testing.T) {
 	revoked := errors.New("controller ready revision changed")
 	for _, tc := range []struct {
-		name                string
-		readyChecksAllowed  int
-		advanceDuringIssuer bool
-		changeDuringPlan    func(*managedHTTPSRuntimeFixture)
-		wantIssuerCalls     int
-		wantTargetReads     int
-		want                error
+		name               string
+		readyChecksAllowed int
+		changeBefore       func(*managedHTTPSRuntimeFixture)
+		changeDuringPlan   func(*managedHTTPSRuntimeFixture)
+		wantTargetReads    int
+		want               error
 	}{
-		{name: "revoked before issuer dispatch", readyChecksAllowed: 1, wantTargetReads: 2, want: revoked},
-		{name: "same revision with a different declaration during planning", readyChecksAllowed: 3, wantTargetReads: 4,
+		{name: "revoked before plan", readyChecksAllowed: 1, wantTargetReads: 2, want: revoked},
+		{name: "no issuer status yet", readyChecksAllowed: 2, wantTargetReads: 4, want: kubeobserve.ErrManagedHTTPSPending,
+			changeBefore: func(f *managedHTTPSRuntimeFixture) { f.target.ManagedHttpsIssuer = nil }},
+		{name: "foreign deployment", readyChecksAllowed: 2, wantTargetReads: 3, want: workloadfence.ErrStale,
+			changeBefore: func(f *managedHTTPSRuntimeFixture) { f.target.ManagedHttpsIssuer.DeploymentUid = managedHTTPSFixtureNS }},
+		{name: "previous revision", readyChecksAllowed: 2, wantTargetReads: 3, want: workloadfence.ErrStale,
+			changeBefore: func(f *managedHTTPSRuntimeFixture) { f.target.ManagedHttpsIssuer.Revision-- }},
+		{name: "same revision with a different declaration during planning", readyChecksAllowed: 2, wantTargetReads: 4,
 			changeDuringPlan: func(f *managedHTTPSRuntimeFixture) {
 				f.target.Current.Spec.Components[0].ReadinessProbe.Path = "/another-path"
 			}, want: workloadfence.ErrStale},
-		{name: "workload identity changed before closing the plan", readyChecksAllowed: 3, wantTargetReads: 4,
+		{name: "workload identity changed before closing the plan", readyChecksAllowed: 2, wantTargetReads: 4,
 			changeDuringPlan: func(f *managedHTTPSRuntimeFixture) {
 				f.target.LiveWorkloadIdentity.ClientId = "soc00000000000000002"
 			}, want: workloadfence.ErrStale},
-		{name: "superseded while preparing issuer", readyChecksAllowed: 3, advanceDuringIssuer: true, wantIssuerCalls: 1, wantTargetReads: 5, want: workloadfence.ErrStale},
-		{name: "revoked before Kubernetes route effects", readyChecksAllowed: 3, wantIssuerCalls: 1, wantTargetReads: 8, want: revoked},
+		{name: "issuer withdrawn before closing", readyChecksAllowed: 2, wantTargetReads: 4, want: workloadfence.ErrStale,
+			changeDuringPlan: func(f *managedHTTPSRuntimeFixture) { f.target.ManagedHttpsIssuer = nil }},
+		{name: "issuer identity replaced", readyChecksAllowed: 2, wantTargetReads: 4, want: workloadfence.ErrStale,
+			changeDuringPlan: func(f *managedHTTPSRuntimeFixture) { f.target.ManagedHttpsIssuer.IssuerUid = managedHTTPSFixtureClass }},
+		{name: "revoked before Kubernetes route effects", readyChecksAllowed: 2, wantTargetReads: 6, want: revoked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newManagedHTTPSRuntimeFixture(t)
+			f.target.ManagedHttpsIssuer = &ioriv1.ManagedHTTPSIssuerStatus{
+				ComponentId: "app", ClusterId: f.fence.Object.ClusterID, NamespaceUid: f.fence.Object.NamespaceUID,
+				DeploymentUid: f.fence.Object.UID, ServiceAccountUid: managedHTTPSFixtureApp, IssuerUid: managedHTTPSFixtureCert,
+				Generation: f.version.Generation, Revision: f.version.Revision, SpecDigest: f.target.Current.SpecDigest,
+				ProtectedTargetsDigest: f.version.TargetsDigest,
+			}
+			if tc.changeBefore != nil {
+				tc.changeBefore(f)
+			}
 			if _, err := f.workload.openNativeWorkloadAdmission(f.config, nil); err != nil {
 				t.Fatal(err)
 			}
-			issuerCalls, readyChecks := 0, 0
-			var issuerAuthority func(context.Context) error
-			reconcile := f.workload.reconcileReadyManagedHTTPS(func(ctx context.Context, route *kubeobserve.ManagedHTTPSRoute,
-				check func(context.Context) error,
-			) (string, error) {
-				issuerCalls++
-				if f.reads != 4 {
-					t.Fatalf("issuer dispatch used %d target reads, want 2 for the initial owner and 2 shared by planning and owner confirmation", f.reads)
-				}
-				issuerAuthority = check
-				if issuerPlan := route.IssuerPlan(); issuerPlan.Deployment != f.fence.Object ||
-					issuerPlan.Namespace != f.scope.Address.AccountID || issuerPlan.Hostname == "" {
-					t.Fatalf("issuer received a different lifetime or plan: %+v", issuerPlan)
-				}
-				if tc.advanceDuringIssuer {
-					f.target.Target.Revision = proto.Int64(f.version.Revision + 1)
-					f.target.Current.Revision = f.version.Revision + 1
-				}
-				if err := check(ctx); err != nil {
-					return "", err
-				}
-				return managedHTTPSFixtureAudit, nil
-			})
+			readyChecks := 0
+			reconcile := f.workload.reconcileReadyManagedHTTPS()
 			observation, err := reconcile(t.Context(), assignmentcontroller.ManagedHTTPSWorkload{
 				Scope: f.scope, ComponentID: "app", Revision: f.version,
 				Traffic: kubeobserve.ManagedHTTPSTrafficBasis{
@@ -98,13 +93,8 @@ func TestManagedHTTPSControllerFencesIssuerAndRouteSeparately(t *testing.T) {
 				}
 				return fixtureManagedHTTPSCheck(f, between)(ctx, open)
 			})
-			if observation.Endpoint != "" || !errors.Is(err, tc.want) || issuerCalls != tc.wantIssuerCalls ||
-				f.reads != tc.wantTargetReads {
-				t.Fatalf("wrong managed HTTPS boundaries: observation=%+v error=%v issuer calls=%d target reads=%d",
-					observation, err, issuerCalls, f.reads)
-			}
-			if issuerAuthority != nil && !errors.Is(issuerAuthority(t.Context()), context.Canceled) {
-				t.Fatal("issuer authority outlived the reconciliation")
+			if observation.Endpoint != "" || !errors.Is(err, tc.want) || f.reads != tc.wantTargetReads {
+				t.Fatalf("wrong managed HTTPS boundaries: observation=%+v error=%v target reads=%d", observation, err, f.reads)
 			}
 		})
 	}

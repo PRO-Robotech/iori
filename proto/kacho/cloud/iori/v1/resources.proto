@@ -407,6 +407,24 @@ message ControllerTarget {
   TrustedBuildBarrierActivation active_trusted_build_barrier = 10;
   // Current federation metadata for the authenticated controller's active target.
   LiveWorkloadIdentity live_workload_identity = 11;
+  // Confirmed by the issuer reconciler through the central API. An absent
+  // status means the controller must wait before creating route resources.
+  ManagedHTTPSIssuerStatus managed_https_issuer = 12;
+}
+
+// Private readback bound to one accepted revision and Kubernetes lifetime.
+// This observation is never a command or permission to issue certificates.
+message ManagedHTTPSIssuerStatus {
+  string component_id = 1;
+  string cluster_id = 2;
+  string namespace_uid = 3;
+  string deployment_uid = 4;
+  string service_account_uid = 5;
+  string issuer_uid = 6;
+  int64 generation = 7;
+  int64 revision = 8;
+  string spec_digest = 9;
+  string protected_targets_digest = 10;
 }
 
 // Credential identifiers from the installation's application enrollment.

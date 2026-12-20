@@ -229,10 +229,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 		if w.statusReadback == nil || reporter == nil {
 			return assignmentcontroller.InstallationWorkloadFactory{}, errors.New("managed HTTPS requires ordinary workload observation")
 		}
-		if _, err := cfg.managedIssuerClient(); err != nil {
-			return assignmentcontroller.InstallationWorkloadFactory{}, err
-		}
-		managed = &assignmentcontroller.InstallationManagedHTTPS{Reconcile: w.reconcileReadyManagedHTTPS(cfg.ensureManagedIssuer)}
+		managed = &assignmentcontroller.InstallationManagedHTTPS{Reconcile: w.reconcileReadyManagedHTTPS()}
 		if w.config.NativeAdmission.ManagedHTTPS.ObservationRegistry != nil {
 			managed.Observed = w.publishManagedHTTPSObservation
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -30,6 +31,7 @@ type managedHTTPSSelection struct {
 	selection directDeploymentSelection
 	plan      *kubeobserve.ManagedHTTPSRoute
 	policy    *ioriv1.TrustedBuildState
+	issuer    *ioriv1.ManagedHTTPSIssuerStatus
 }
 
 func (a *managedHTTPSAuthority) admittedRoute(ctx context.Context, attempt kubeobserve.ManagedHTTPSCreateAttempt) (*kubeobserve.ManagedHTTPSRoute, error) {
@@ -193,7 +195,24 @@ func (a *managedHTTPSAuthority) observeOpen(ctx context.Context, request managed
 	}) {
 		return managedHTTPSSelection{}, workloadfence.ErrUnavailable
 	}
-	return managedHTTPSSelection{selection: selected, plan: plan, policy: policy}, nil
+	issuer := target.GetManagedHttpsIssuer()
+	if issuer != nil && !matchesManagedIssuer(issuer, selected, request.pair) {
+		return managedHTTPSSelection{}, workloadfence.ErrStale
+	}
+	return managedHTTPSSelection{selection: selected, plan: plan, policy: policy, issuer: proto.CloneOf(issuer)}, nil
+}
+
+func matchesManagedIssuer(issuer *ioriv1.ManagedHTTPSIssuerStatus, selected directDeploymentSelection, pair workloadfence.Pair) bool {
+	native := selected.native
+	object := native.Object
+	uid := issuer.GetIssuerUid()
+	return issuer != nil && len(issuer.ProtoReflect().GetUnknown()) == 0 && jwsv1.ValidJTI(uid) &&
+		uid != object.UID && uid != object.NamespaceUID && uid != native.ServiceAccountUID &&
+		issuer.GetComponentId() == selected.plan.ComponentID && issuer.GetClusterId() == object.ClusterID &&
+		issuer.GetNamespaceUid() == object.NamespaceUID && issuer.GetDeploymentUid() == object.UID &&
+		issuer.GetServiceAccountUid() == native.ServiceAccountUID && issuer.GetSpecDigest() == selected.specDigest &&
+		issuer.GetGeneration() == pair.Generation && issuer.GetRevision() == pair.Revision &&
+		issuer.GetProtectedTargetsDigest() == pair.TargetsDigest
 }
 
 func (a *managedHTTPSAuthority) confirmSelection(ctx context.Context, request managedHTTPSSelectionRequest,
@@ -204,7 +223,7 @@ func (a *managedHTTPSAuthority) confirmSelection(ctx context.Context, request ma
 		return workloadfence.ErrStale
 	}
 	confirmedPolicy, err := managedHTTPSBasePolicy(target, request.pair)
-	if err != nil || !proto.Equal(confirmedPolicy, bound.policy) {
+	if err != nil || !proto.Equal(confirmedPolicy, bound.policy) || !proto.Equal(target.GetManagedHttpsIssuer(), bound.issuer) {
 		return workloadfence.ErrStale
 	}
 	return ctx.Err()
