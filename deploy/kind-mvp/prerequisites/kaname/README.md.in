@@ -18,7 +18,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 К моменту установки должны быть готовы CNPG, OpenBao, cert-manager, почтовый ретранслятор и релизы `bao-certificates`, `bao-cnpg-profile`, `iori-kind-identity` и `bao-agent-keys` в `prt-kaname`. Последний ждёт создания Deployment перед первой записью ключей. Выполните команду из каталога `deploy/kind-mvp/prerequisites` проверенного пакета. Оба образа передаются по digest.
 
 ```bash
-helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.20.tgz -n prt-kaname \
+helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.21.tgz -n prt-kaname \
   -f kind-kaname.yaml -f helm/kind-identity/kaname-publication.yaml \
   --set-string "kaname.image=$KANAME_IMAGE" \
   --set-string "publication.adapterImage=$IORI_ADAPTER_IMAGE" \

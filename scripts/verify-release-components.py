@@ -467,7 +467,8 @@ def verify_site_assets(root, assets, checksums, version):
         helm_directories = (*helm_directories, HELM_INVENTORY["V60_PLATFORM"])
         for path, digest in HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][version].items():
             require(checksums.get(path) == digest, f"unexpected namespace chart digest: {path}")
-        require(checksums.get("deploy/platform/installations.json") == HELM_INVENTORY["V60_INSTALLATIONS_SHA256"],
+        installations_pin = "V73_INSTALLATIONS_SHA256" if version >= 73 else "V60_INSTALLATIONS_SHA256"
+        require(checksums.get("deploy/platform/installations.json") == HELM_INVENTORY[installations_pin],
                 "unexpected namespace installation plan")
         require(checksums.get("deploy/platform/kyverno/registry-helper.yaml") == HELM_INVENTORY["V60_HELPER_SHA256"],
                 "unexpected Kyverno registry helper values")

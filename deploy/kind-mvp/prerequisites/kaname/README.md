@@ -4,11 +4,11 @@
 
 ## Артефакт чарта
 
-Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.20.tgz` только дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. Упаковщик родительских чартов (`scripts/release_namespace_charts.py`)
+Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.21.tgz` только дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. Упаковщик родительских чартов (`scripts/release_namespace_charts.py`)
 
 В дочерний чарт входят шесть патчей. Два добавляют [CA PostgreSQL](patches/postgres-ca.patch) и [mTLS PostgreSQL](patches/postgres-mtls.patch). Три задают [sidecar миграций](patches/migration-sidecar.patch), [проверку готовности миграций](patches/native-migration.patch) и [стадии публикации](patches/publication-lifecycle.patch). Шестой подключает [Unix-сокет закрытого Agent](patches/private-agent-socket.patch). Отдельный [патч образа Kaname](../kaname-runtime/patches/openbao-private-material.patch) задаёт хранение закрытых материалов через OpenBao.
 
-Файл `README.md.in` сохраняет точные байты инструкции внутри закреплённого архива `kaname-installation-0.1.20.tgz`. Его использует только сборщик. Изменения этой справки не меняют хеш зависимости. Для подготовки архива из локального Git-репозитория выполните команду сборщика. Он фиксирует время в `Chart.lock`, порядок записей tar и время gzip.
+Файл `README.md.in` сохраняет точные байты инструкции внутри закреплённого архива `kaname-installation-0.1.21.tgz`. Его использует только сборщик. Изменения этой справки не меняют хеш зависимости. Для подготовки архива из локального Git-репозитория выполните команду сборщика. Он фиксирует время в `Chart.lock`, порядок записей tar и время gzip.
 
 ```bash
 python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \

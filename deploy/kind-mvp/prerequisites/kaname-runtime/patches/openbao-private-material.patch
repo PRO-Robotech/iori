@@ -18834,3 +18834,238 @@ index caf3acb6ee5196783d5a61286711e3c9c8d95399..c4196d7ec7029e0f560c023a2b292459
 +	got = totpverify.VerifySecret(totpverify.Secret{}, totpverify.NoAcceptedStep(), code, at)
 +	require.Equal(t, totpverify.OutcomeMaterialMissing, got.Outcome)
 +}
+diff --git a/internal/repo/kaname/pg/binding_creation_gen1.go b/internal/repo/kaname/pg/binding_creation_gen1.go
+index 37eca6f..839d7d2 100644
+--- a/internal/repo/kaname/pg/binding_creation_gen1.go
++++ b/internal/repo/kaname/pg/binding_creation_gen1.go
+@@ -70,11 +70,12 @@ func (e *EnrolledBindingCreation) CreateProtectedBinding(ctx context.Context, ac
+ }
+ 
+ type enrolledBindingCreateAttempt struct {
+-	seat          *EnrolledBindingMetadataWriter
+-	validate      func(context.Context, kaname.Reader, domain.Role, domain.AccessBinding) error
+-	commitStarted bool
+-	created       domain.AccessBinding
+-	role          domain.Role
++	seat             *EnrolledBindingMetadataWriter
++	validate         func(context.Context, kaname.Reader, domain.Role, domain.AccessBinding) error
++	commitStarted    bool
++	membershipDenied bool
++	created          domain.AccessBinding
++	role             domain.Role
+ }
+ 
+ func (e *EnrolledBindingCreation) run(ctx context.Context, actor domain.Subject, b domain.AccessBinding,
+@@ -190,6 +191,9 @@ func (e *enrolledBindingCreateAttempt) apply(ctx context.Context, tx pgx.Tx, w k
+ 	if err := protectedBindingCreationGrant.Write.Require(ctx, w, actor, b, role); err != nil {
+ 		return err
+ 	}
++	if e.membershipDenied {
++		return iamerr.ErrPermissionDenied
++	}
+ 	at := w.AuthorityFence().DecisionAt()
+ 	if b.ExpiresAt != nil && !b.ExpiresAt.After(at) {
+ 		return iamerr.Wrapf(iamerr.ErrInvalidArg, "Illegal argument expires_at: binding expired before the decision")
+diff --git a/internal/repo/kaname/pg/binding_decision.go b/internal/repo/kaname/pg/binding_decision.go
+index 0098c0d..a247fba 100644
+--- a/internal/repo/kaname/pg/binding_decision.go
++++ b/internal/repo/kaname/pg/binding_decision.go
+@@ -246,7 +246,11 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
+ 	// лежать вне scope. До полноценного typed target planner выбираем global
+ 	// перед locks, не присваивая им аккаунт якоря по имени.
+ 	protectedCreate := create && (!checkOnly || enrolled != nil) && len(b.AccessLabels) != 0
+-	global := reserved != nil || enrolled != nil || protectedCreate || captured != nil || !create || len(b.Target.Resources) > 0 || len(b.HeldTargets) > 0
++	var ioriOperatorRecipients []string
++	if create && !checkOnly {
++		ioriOperatorRecipients = ioriTeamOperatorRecipients(actor, b, role)
++	}
++	global := reserved != nil || enrolled != nil || protectedCreate || captured != nil || !create || len(b.Target.Resources) > 0 || len(b.HeldTargets) > 0 || len(ioriOperatorRecipients) > 0
+ 	switch string(b.ResourceType) {
+ 	case "account", "project":
+ 		owners = append(owners, kaname.AuthorityOwnerRef{Kind: string(b.ResourceType), ID: b.ResourceID})
+@@ -443,6 +447,14 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
+ 			return err
+ 		}
+ 	}
++	var membershipDenied bool
++	if len(ioriOperatorRecipients) > 0 {
++		stage = "hold-iori-operator-memberships"
++		membershipDenied, err = holdIoriTeamOperatorMemberships(ctx, w, b.ResourceID, ioriOperatorRecipients)
++		if err != nil {
++			return err
++		}
++	}
+ 	// Только точный уже вычисленный emitter set. Новые locks после решения не
+ 	// прячут ожидание обычной folded row до expiry actor authority.
+ 	stage = "hold-relation-facts"
+@@ -543,6 +555,7 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
+ 		}
+ 	}
+ 	semantic := newSemanticAuthorityWriter(w, p.bundle)
++	semantic.bindingCreateMembershipDenied = membershipDenied
+ 	if objectGrant != nil {
+ 		if err = prepareBindingObjectLabelAuthority(ctx, w, b.ID, "require", enrolled != nil); err != nil {
+ 			return err
+@@ -577,6 +590,7 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
+ 			actor: actor, staged: protectedUpdate}
+ 	}
+ 	if enrolled != nil {
++		enrolled.membershipDenied = membershipDenied
+ 		err = enrolled.apply(ctx, w.tx, callback, b, role, actor, checkOnly)
+ 	} else {
+ 		err = apply(ctx, callback, b, role)
+@@ -606,6 +620,50 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
+ 	return w.Commit(ctx)
+ }
+ 
++func ioriTeamOperatorRecipients(actor domain.Subject, b domain.AccessBinding, role domain.Role) []string {
++	if b.ResourceType != "project" || b.DelegationID != "" || role.ID != "role02c272c55c094e54" ||
++		role.OwnerModule != "iori" || !role.IsSystem || role.ClusterID == "" {
++		return nil
++	}
++	// Whole-project grants also cover environments. With an explicit list,
++	// one environment suffices regardless of the other targets or their order.
++	if !b.Target.AllInScope && !b.Target.IsEmpty() && !slices.ContainsFunc(b.Target.Resources, func(ref domain.ResourceRef) bool {
++		return ref.Type == "iori.environment"
++	}) {
++		return nil
++	}
++	var users []string
++	for _, recipient := range b.Subjects {
++		if recipient.Type == domain.SubjectTypeUser && recipient != actor {
++			users = append(users, string(recipient.ID))
++		}
++	}
++	return users
++}
++
++func holdIoriTeamOperatorMemberships(ctx context.Context, w *authorityWriteTx, projectID string, users []string) (denied bool, err error) {
++	if w.fence.mode != kaname.AuthorityFenceGlobal {
++		return false, kaname.ErrInvalidAuthorityFencePlan
++	}
++	if err = chargeNativePolicyBudget(w.producerBudget, len(users), 1); err != nil {
++		return false, err
++	}
++	// Use the current owner account under the same global fence as membership
++	// removal. Hold active rows until commit and decide before the final clock.
++	query := `SELECT count(*) FROM (
++		SELECT ms.user_id FROM kaname.projects p
++		JOIN kaname.memberships ms ON ms.account_id = p.account_id
++		WHERE p.id = $1 AND ms.user_id = ANY($2::text[]) AND ms.state = $3`
++	// The enrolled Gen1 seat has SELECT on memberships. Its grant and the
++	// participating membership writers already share the global fence.
++	if !w.enrolledBindingCreate {
++		query += ` FOR SHARE OF ms`
++	}
++	var matched int
++	err = w.tx.QueryRow(ctx, query+`) active_memberships`, projectID, users, string(domain.MembershipStateActive)).Scan(&matched)
++	return matched != len(users), err
++}
++
+ func requireBindingUpdateMethod(ctx context.Context, w kaname.SemanticAuthorityWriter, actor domain.Subject, id domain.AccessBindingID) error {
+ 	allowed, err := w.SemanticRelationChecker().Check(ctx, subjectPolicyKey(actor), "v_update", "iam_access_binding:"+string(id))
+ 	if err != nil {
+@@ -623,17 +681,22 @@ var _ kaname.DelegatedBindingDecisionRunner = (*GrantPolicyWriters)(nil)
+ // Порт собирается из одного receiver: вставка и повышение версии используют
+ // исходный writer и его транзакцию. Остальные методы сохраняют прежний порт.
+ func (w *semanticAuthorityWriteTx) AccessBindingsW() ab.WriterIface {
+-	return &capabilityBindingWriter{WriterIface: w.authorityWriteTx.AccessBindingsW(), tx: w.tx}
++	return &capabilityBindingWriter{WriterIface: w.authorityWriteTx.AccessBindingsW(), tx: w.tx, membershipDenied: w.bindingCreateMembershipDenied}
+ }
+ 
+ type capabilityBindingWriter struct {
+ 	ab.WriterIface
+-	tx pgx.Tx
++	tx               pgx.Tx
++	membershipDenied bool
+ }
+ 
+ func (w *capabilityBindingWriter) BindingCapabilityVersion() int { return 1 }
+ 
+ func (w *capabilityBindingWriter) Insert(ctx context.Context, b domain.AccessBinding) (domain.AccessBinding, error) {
++	// The callback reaches Insert after checking the grant authority.
++	if w.membershipDenied {
++		return domain.AccessBinding{}, iamerr.ErrPermissionDenied
++	}
+ 	var created domain.AccessBinding
+ 	var err error
+ 	if len(b.AccessLabels) != 0 {
+diff --git a/internal/repo/kaname/pg/binding_iori_operator_test.go b/internal/repo/kaname/pg/binding_iori_operator_test.go
+new file mode 100644
+index 0000000..25a648e
+--- /dev/null
++++ b/internal/repo/kaname/pg/binding_iori_operator_test.go
+@@ -0,0 +1,57 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package pg
++
++import (
++	"testing"
++
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	"github.com/stretchr/testify/require"
++)
++
++func TestIoriTeamOperatorRecipients(t *testing.T) {
++	owner := domain.Subject{Type: domain.SubjectTypeUser, ID: "usrowner"}
++	peer := domain.Subject{Type: domain.SubjectTypeUser, ID: "usrpeer"}
++	second := domain.Subject{Type: domain.SubjectTypeUser, ID: "usrsecond"}
++	automation := domain.Subject{Type: domain.SubjectTypeServiceAccount, ID: "sacautomation"}
++	app := domain.ResourceRef{Type: "iori.application", ID: "application"}
++	env := domain.ResourceRef{Type: "iori.environment", ID: "environment"}
++	operator := domain.Role{ID: "role02c272c55c094e54", OwnerModule: "iori", IsSystem: true, ClusterID: domain.ClusterSingletonID}
++
++	for _, tt := range []struct {
++		name   string
++		change func(*domain.AccessBinding, *domain.Role)
++		want   []string
++	}{
++		{name: "single environment", want: []string{"usrpeer"}},
++		{name: "owner self grant", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Subjects = []domain.Subject{owner} }},
++		{name: "service account grant", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Subjects = []domain.Subject{automation} }},
++		{name: "all peers in a compound grant", change: func(b *domain.AccessBinding, _ *domain.Role) {
++			b.Subjects = []domain.Subject{owner, peer, automation, second}
++			b.Target.Resources = []domain.ResourceRef{app, env}
++		}, want: []string{"usrpeer", "usrsecond"}},
++		{name: "explicit application", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target.Resources = []domain.ResourceRef{app} }},
++		{name: "whole project", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target = domain.AccessTarget{AllInScope: true} }, want: []string{"usrpeer"}},
++		{name: "legacy whole project", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target = domain.AccessTarget{} }, want: []string{"usrpeer"}},
++		{name: "account scope", change: func(b *domain.AccessBinding, _ *domain.Role) { b.ResourceType = "account" }},
++		{name: "delegated grant", change: func(b *domain.AccessBinding, _ *domain.Role) { b.DelegationID = "grdexternal" }},
++		{name: "controller role", change: func(_ *domain.AccessBinding, r *domain.Role) { r.ID = "rol862867c9af78ae1ff" }},
++		{name: "different module", change: func(_ *domain.AccessBinding, r *domain.Role) { r.OwnerModule = "another" }},
++		{name: "custom role", change: func(_ *domain.AccessBinding, r *domain.Role) { r.IsSystem = false }},
++		{name: "role without cluster scope", change: func(_ *domain.AccessBinding, r *domain.Role) { r.ClusterID = "" }},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			b := domain.AccessBinding{
++				ResourceType: "project",
++				Subjects:     []domain.Subject{peer},
++				Target:       domain.AccessTarget{Resources: []domain.ResourceRef{env}},
++			}
++			role := operator
++			if tt.change != nil {
++				tt.change(&b, &role)
++			}
++			require.Equal(t, tt.want, ioriTeamOperatorRecipients(owner, b, role))
++		})
++	}
++}
+diff --git a/internal/repo/kaname/pg/semantic_authority_writer.go b/internal/repo/kaname/pg/semantic_authority_writer.go
+index 391cd41..847dc4c 100644
+--- a/internal/repo/kaname/pg/semantic_authority_writer.go
++++ b/internal/repo/kaname/pg/semantic_authority_writer.go
+@@ -17,8 +17,9 @@ import (
+ 
+ type semanticAuthorityWriteTx struct {
+ 	*authorityWriteTx
+-	bundle  *granteffect.Bundle
+-	checker kaname.RelationChecker
++	bundle                        *granteffect.Bundle
++	checker                       kaname.RelationChecker
++	bindingCreateMembershipDenied bool
+ }
+ 
+ func (w *semanticAuthorityWriteTx) SemanticBundle() *granteffect.Bundle             { return w.bundle }

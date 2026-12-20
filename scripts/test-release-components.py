@@ -7,6 +7,7 @@
 import argparse
 import ast
 import base64
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -40,6 +41,9 @@ V55_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V56_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.19.tgz"
 V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.20.tgz"
+V73_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.21.tgz"
+V72_KANAME_IMAGE_DIGEST = b"2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef"
+KIND_APPLICATION_TEMPLATE = "deploy/iori/templates/_kind-application.tpl"
 PLATFORM_KANAME_CHART = "deploy/platform/helm/iori-kaname-0.2.0.tgz"
 PLATFORM_OBSERVABILITY_CHART = "deploy/platform/helm/iori-observability-0.2.0.tgz"
 PLATFORM_IORI_CHART = HELM_INVENTORY["UNIFIED_IORI_CHART"]
@@ -455,22 +459,25 @@ class HelmAssetInventoryTest(unittest.TestCase):
         assets = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(assets(71), (*assets(70), HELM_INVENTORY["DATABASE_WORKLOAD_TEMPLATE"]))
 
-    def test_v73_repins_only_the_openbao_chart_and_kind_values(self):
-        for name, path in (("PLATFORM_CHARTS_SHA256", PLATFORM_OPENBAO_CHART),
-                           ("KIND_BUILD_REGISTRY_SHA256", OPENBAO_KIND_VALUES)):
+    def test_v73_repins_openbao_and_kaname_inputs(self):
+        for name, changed in (("PLATFORM_CHARTS_SHA256", {PLATFORM_OPENBAO_CHART, PLATFORM_KANAME_CHART, PLATFORM_IORI_CHART}),
+                              ("KIND_BUILD_REGISTRY_SHA256", {OPENBAO_KIND_VALUES})):
             with self.subTest(inventory=name):
                 pins = HELM_INVENTORY[name]
                 self.assertEqual(pins[72].keys(), pins[73].keys())
-                self.assertEqual({key for key, digest in pins[73].items() if digest != pins[72][key]}, {path})
-                self.assertEqual(hashlib.sha256(V72_OPENBAO_FIXTURES[path].read_bytes()).hexdigest(),
-                                 pins[72][path])
-        for name in ("KIND_INSTALL_PLAN_SHA256", "DATABASE_ORDER_SCOPE_SQL_SHA256",
-                     "OPENBAO_BINDING_LEASE_SQL_SHA256"):
+                self.assertEqual({key for key, digest in pins[73].items() if digest != pins[72][key]}, changed)
+                for path in changed & V72_OPENBAO_FIXTURES.keys():
+                    self.assertEqual(hashlib.sha256(V72_OPENBAO_FIXTURES[path].read_bytes()).hexdigest(),
+                                     pins[72][path])
+        plans = HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"]
+        self.assertNotEqual(plans[73], plans[72])
+        for name in ("DATABASE_ORDER_SCOPE_SQL_SHA256", "OPENBAO_BINDING_LEASE_SQL_SHA256"):
             with self.subTest(inventory=name):
                 inventory = HELM_INVENTORY[name]
                 self.assertEqual(inventory[73], inventory[72])
         assets = HELM_INVENTORY["helm_assets_for_version"]
-        self.assertEqual(assets(73), assets(72))
+        self.assertEqual(assets(73), tuple(V73_KANAME_INSTALLATION if asset == V59_KANAME_INSTALLATION else asset
+                                          for asset in assets(72)))
 
     def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
         jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
@@ -767,6 +774,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             source = SCRIPTS.parent
             item, = (entry for entry in NAMESPACE_CHARTS["installations"](source)
                      if entry.archive == Path(path).name)
+            if item.domain == "kaname":
+                item = self.v72_kaname_installation(item)
             files = NAMESPACE_CHARTS["members"](source, item)
             shared = self.v71_iori_chart_members(*V71_SHARED_CHART_MEMBERS)
             for name in files.keys() & shared.keys():
@@ -796,10 +805,34 @@ class ReleaseComponentsTest(unittest.TestCase):
             return {path: archive.extractfile(path.replace("deploy/observability/", "iori-observability/")).read()
                     for path in V70_OBSERVABILITY_TEMPLATES}
 
+    def v72_kaname_installation(self, item):
+        dependencies = {Path(V59_KANAME_INSTALLATION).name:
+                        HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][V59_KANAME_INSTALLATION]}
+        return replace(item, dependencies=dependencies)
+
     def downgrade_to_v72(self):
         self.assertEqual(self.metadata["version"], 73)
         for path, fixture in V72_OPENBAO_FIXTURES.items():
             self.replace_site_asset(path, fixture.read_bytes())
+        source = SCRIPTS.parent
+        installations = {entry.domain: entry for entry in NAMESPACE_CHARTS["installations"](source)}
+        previous = self.v72_kaname_installation(installations["kaname"])
+        self.restore_kaname_chart(V73_KANAME_INSTALLATION, V59_KANAME_INSTALLATION)
+        self.replace_site_asset(PLATFORM_KANAME_CHART, NAMESPACE_CHARTS["package"](source, previous))
+        path = "deploy/platform/installations.json"
+        plan = json.loads((self.bundle / path).read_bytes())
+        kaname, = (entry for entry in plan if entry["namespace"] == previous.namespace)
+        kaname["dependencies"] = previous.dependencies
+        self.replace_site_asset(path, (json.dumps(plan, indent=2) + "\n").encode("utf-8"))
+        for path in (HELM_INVENTORY["KIND_RUNBOOK"], KIND_APPLICATION_TEMPLATE, "deploy/iori/tests/bao_install.py"):
+            original = (self.bundle / path).read_bytes()
+            data, count = re.subn(rb"(?<=/kaname@sha256:)[0-9a-f]{64}", V72_KANAME_IMAGE_DIGEST, original)
+            self.assertEqual(count, 1, path)
+            self.replace_site_asset(path, data)
+        iori = installations["iori"]
+        files = NAMESPACE_CHARTS["members"](source, iori)
+        files[KIND_APPLICATION_TEMPLATE.removeprefix("deploy/iori/")] = (self.bundle / KIND_APPLICATION_TEMPLATE).read_bytes()
+        self.replace_site_asset(PLATFORM_IORI_CHART, NAMESPACE_CHARTS["package_members"](iori.chart, files))
         self.metadata["version"] = 72
         self.update_bundle()
 
@@ -859,11 +892,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v59(self):
+        if self.metadata["version"] >= 73:
+            self.downgrade_to_v72()
         version = self.metadata["version"]
         self.assertGreaterEqual(version, 60)
         self.assertIn(version, HELM_INVENTORY["PLATFORM_CHARTS_SHA256"])
-        if version >= 73:
-            self.replace_site_asset(OPENBAO_KIND_VALUES, V72_OPENBAO_FIXTURES[OPENBAO_KIND_VALUES].read_bytes())
         if version >= 72:
             self.remove_last_migration(RESERVATION_RECOVERY_MIGRATION, "reservationRecoverySQL")
         if version >= 62:
@@ -2447,8 +2480,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         verified = self.verify()
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
-    def test_v57_migration_matches_the_kaname_runtime_and_provenance(self):
-        with tarfile.open(self.bundle / V59_KANAME_INSTALLATION, "r:gz") as archive:
+    def test_v73_migration_matches_the_kaname_runtime_and_provenance(self):
+        with tarfile.open(self.bundle / V73_KANAME_INSTALLATION, "r:gz") as archive:
             migration = archive.extractfile("kaname-installation/files/migration-version").read()
             provenance = archive.extractfile("kaname-installation/PROVENANCE").read().decode("utf-8").splitlines()
         self.assertEqual(migration, b"20261217140000\n")
@@ -2528,7 +2561,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             OPENBAO_KIND_VALUES: "unexpected Kind build registry input digest",
         }
         for version, expected, other in ((73, current, previous), (72, previous, current)):
-            self.metadata["version"] = version
+            if version == 72:
+                self.downgrade_to_v72()
             for path, data in expected.items():
                 self.replace_site_asset(path, data)
             self.update_bundle()
@@ -3251,8 +3285,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             V59_KANAME_INSTALLATION, KANAME_RUNTIME_BUILDER, *HELM_INVENTORY["V54_HELM_ADDITIONS"],
         ))
 
-    def test_v57_rejects_a_rechecksummed_alternate_kaname_chart(self):
-        self.replace_site_asset(V59_KANAME_INSTALLATION, (SCRIPTS.parent / V56_KANAME_INSTALLATION).read_bytes())
+    def test_v73_rejects_a_rechecksummed_alternate_kaname_chart(self):
+        self.replace_site_asset(V73_KANAME_INSTALLATION, (SCRIPTS.parent / V59_KANAME_INSTALLATION).read_bytes())
         self.update_bundle()
         self.assertIn("release requires the pinned Kaname installation chart", self.verify().stderr)
 
