@@ -264,7 +264,9 @@ func TestOpenBaoNativeAuditSourceRefusesUnsafeFile(t *testing.T) {
 			case "hard link":
 				err = os.Link(existing, path)
 			case "permissive mode":
-				err = os.WriteFile(path, nil, 0640)
+				// Creation may mask group-read under a private umask.
+				path = existing
+				err = os.Chmod(path, 0640)
 			case "directory symlink":
 				parent := filepath.Join(dir, "symlink")
 				err = os.Symlink(dir, parent)

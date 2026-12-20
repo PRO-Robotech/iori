@@ -10,8 +10,8 @@ import (
 )
 
 // BindAssignmentDatabaseOpenBaoAudit installs the native audit enrollment
-// reader after the assignment supplies the OpenBao origin and generation. It
-// keeps the independent broker clock attestor under installation control.
+// reader after the assignment supplies the OpenBao origin and generation.
+// The installation binds the independent audit journal reader separately.
 func BindAssignmentDatabaseOpenBaoAudit(owner *dborderbridge.NativeOwnerConfig, file string,
 	credential dbordereffect.OpenBaoBindingAuditCredentialSource,
 ) error {
