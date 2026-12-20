@@ -74,6 +74,7 @@ type projectionOwnerProof struct {
 	RuntimePlanPolicyCaller string                        `json:"runtimePlanPolicyCallerUri,omitempty"`
 	ScopedObservation       *scopedVaultProjectionOwner   `json:"scopedObservation,omitempty"`
 	ProjectionMetadata      *vaultProjectionMetadataOwner `json:"projectionMetadata,omitempty"`
+	NativeJobs              *proxyNativeJobPlanConfig     `json:"nativeJobs,omitempty"`
 }
 
 // OpenVaultProjectionProofOwner opens only the read-only service and its
@@ -108,6 +109,9 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 	server.TLSConfig.MinVersion = tls.VersionTLS13
 	var scoped *installedScopedVaultProjection
 	if proof.ScopedObservation != nil {
+		if proof.NativeJobs != nil {
+			return nil, nil, errors.New("native Job plans require the installed projection proof listener")
+		}
 		scoped, err = cfg.loadScopedProjectionOwner(ctx, server)
 		if err != nil {
 			return nil, nil, err
@@ -190,13 +194,29 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 		}
 		// Reserve time for the mTLS exchange and the failure reply within the
 		// caller's overall deadline. Each upstream keeps c.Timeout.
-		handler, err := vaultprojection.NewWorkloadPlanPolicyHandler(c.InstallationID, planCallers,
-			vaultprojection.WorkloadPlanPolicyTimeout-time.Second, read)
+		const policyBudget = vaultprojection.WorkloadPlanPolicyTimeout - time.Second
+		if proof.NativeJobs != nil {
+			controllerSPKI, err := databaseProjectedPin(proof.NativeJobs.ControllerSPKIFile)
+			if err != nil {
+				return nil, nil, errors.New("native Job plan authority requires the controller public key pin")
+			}
+			handler, err := vaultprojection.NewInstalledWorkloadPlanPolicyHandler(c.InstallationID, planCallers,
+				policyBudget, installationControllerProxyURI, controllerSPKI, read)
+			if err != nil {
+				return nil, nil, err
+			}
+			mux.Handle(vaultprojection.WorkloadPlanPolicyPath, handler)
+			return c.attachNativeJobPlans(ctx, mux, controllerSPKI, read)
+		}
+		handler, err := vaultprojection.NewWorkloadPlanPolicyHandler(c.InstallationID, planCallers, policyBudget, read)
 		if err != nil {
 			return nil, nil, err
 		}
 		mux.Handle(vaultprojection.WorkloadPlanPolicyPath, handler)
 		return mux, func() {}, nil
+	}
+	if proof.NativeJobs != nil {
+		return nil, nil, errors.New("native Job plans require installed policy readback")
 	}
 	if len(proof.WorkloadCallers) == 0 {
 		if c.Runtime != nil {

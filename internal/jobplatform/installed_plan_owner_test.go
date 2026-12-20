@@ -1,0 +1,128 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package jobplatform
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadplans"
+)
+
+func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T) {
+	query, ticket := testQuery(t)
+	address := query.Key.Address
+	address.AccountID, address.ProjectID = "acc00000000000000001", "prj00000000000000001"
+	const controller = "sva00000000000000001"
+	const home = "acc00000000000000002"
+	query.Gate.Scope = jobledger.Scope{InstallationID: "iori-mvp", OwnerID: "native-jobs", TargetID: "native-jobs", Address: address}
+	query.Key.InstallationID, query.Key.Address = "iori-mvp", address
+	query.Gate.ControllerID = controller
+	query.ProtectedTargets, query.Gate.Pair.TargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "jobs", TargetID: "native-jobs"}})
+	query.Gate.Pair.Generation = 1
+	ticket.Key, ticket.Scope, ticket.Pair, ticket.ControllerID = query.Key, query.Gate.Scope, query.Gate.Pair, controller
+	ticket.Slot.ClusterID, ticket.Slot.NamespaceUID = "iori-kind", "954ef1be-be92-43bf-b3e8-01d3c198ac26"
+	ticket.Slot.Namespace, ticket.Slot.Name = address.AccountID, jobledger.JobName(query.Key)
+	ticket, sealed, native := protectedNativeTemplateForTicket(t, ticket)
+	identity := kubeobserve.ProfileIdentityQuery{ClusterID: ticket.Slot.ClusterID, AccountID: address.AccountID,
+		ApplicationID: address.ApplicationID, NamespaceUID: kubeobserve.UID(ticket.Slot.NamespaceUID), ServiceAccountUID: "7d4f1393-8baf-4609-8f1e-11ce17ff8266"}
+	profile := mustJSON(t, map[string]any{
+		"profileId": "once", "profileDigest": jobDigest, "launchPlanDigest": jobDigest, "aclDigest": jobDigest,
+		"clusterId": identity.ClusterID, "namespaceUid": identity.NamespaceUID, "serviceAccountUid": identity.ServiceAccountUID,
+		"directDelivery": effectreadback.DirectDeliveryPlan{ConfigMap: "once-config", MaterialDigest: jobDigest,
+			SubjectTokenAudience: "https://delivery.example/once", FederationTokenAudience: "https://iam.example"},
+		"vaultAudience": "https://vault.example", "render": []effectreadback.WorkloadRenderBinding{}, "bindings": []statusevidence.Binding{},
+	})
+	input, _, ok := makePlanInput(query)
+	if !ok {
+		t.Fatal("invalid Job declaration fixture")
+	}
+	approved := workloadplans.ApprovedJobPlan{Selection: workloadplans.JobPlanSelection{Gate: query.Gate, Key: query.Key},
+		Plan: jobledger.Plan{Slot: ticket.Slot, ImageDigest: jobDigest, PodTemplate: sealed}, ManifestDigest: testManifest,
+		DefinitionDigest: query.DefinitionDigest, SnapshotDigest: input.Snapshot.SnapshotDigest, ChangeDigest: sha256Digest(sealed),
+		DeliveryProfile: profile}
+	var resolves, reads atomic.Int32
+	var withdrawn, replacedServiceAccount atomic.Bool
+	const readerURI = "spiffe://test.example/jobs/read"
+	const publisherURI = "spiffe://test.example/jobs/publish"
+	config := InstalledJobPlanOwnerConfig{
+		ControllerID: controller, ControllerHomeAccountID: home, ReaderURI: readerURI, PublisherURI: publisherURI,
+		DeliveryReaderURIs: []string{"spiffe://test.example/jobs/delivery"}, KubernetesVersion: ProtectedKindJobTemplateKubernetesVersion,
+		Timeout: time.Second, Plans: planOwnerTestStore{record: &approved},
+		Resolve: func(_ context.Context, selection InstalledJobPlanSelection) (InstalledJobPlanScope, error) {
+			resolves.Add(1)
+			if selection.Scope != ticket.Scope || selection.ComponentID != ticket.Key.ComponentID {
+				return InstalledJobPlanScope{}, jobledger.ErrDenied
+			}
+			currentIdentity := identity
+			if replacedServiceAccount.Load() {
+				currentIdentity.ServiceAccountUID = "babacbf3-2f91-4202-be67-48a5ea00a307"
+			}
+			return InstalledJobPlanScope{Identity: currentIdentity, Renderer: new(deploymentrender.JobRenderer),
+				Material: func(context.Context, *effectreadback.WorkloadPlan) (bool, error) { return false, nil },
+				Definitions: planDefinitionFunc(func(_ context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (controllertarget.JobPlanQuery, error) {
+					reads.Add(1)
+					if withdrawn.Load() || gate != query.Gate || key != query.Key || definition != query.DefinitionDigest {
+						return controllertarget.JobPlanQuery{}, jobledger.ErrDenied
+					}
+					return query, nil
+				})}, nil
+		},
+	}
+	wrongVersion := config
+	wrongVersion.KubernetesVersion = ProtectedJobTemplateKubernetesVersion
+	if _, _, err := NewInstalledJobPlanOwner(wrongVersion); !errors.Is(err, jobledger.ErrInvalid) {
+		t.Fatal("installed Job plan owner accepted the legacy Kubernetes profile")
+	}
+	read, _, err := NewInstalledJobPlanOwner(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := authorityHandlerClient(t, ownerPeer, readerURI, ProtectedPlanPath, true, read)
+	result, err := client.ReadJobPlan(t.Context(), query)
+	if err != nil || result == nil || result.Plan.Slot != ticket.Slot || resolves.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("current installed Job plan was unavailable after %d resolutions and %d definition reads: %v", resolves.Load(), reads.Load(), err)
+	}
+	unauthorized := authorityHandlerClient(t, ownerPeer, publisherURI, ProtectedPlanPath, true, read)
+	if _, err := unauthorized.ReadJobPlan(t.Context(), query); !errors.Is(err, jobledger.ErrUnavailable) || resolves.Load() != 1 {
+		t.Fatal("wrong certificate reached installed Job plan resolution")
+	}
+	foreign := query
+	foreign.Key.Address.AccountID, foreign.Gate.Scope.Address.AccountID = home, home
+	if _, err := client.ReadJobPlan(t.Context(), foreign); !errors.Is(err, jobledger.ErrDenied) || resolves.Load() != 1 {
+		t.Fatal("the controller's home Account reached installed foreign Job resolution")
+	}
+	foreign.Key.Address.AccountID, foreign.Gate.Scope.Address.AccountID = address.AccountID, address.AccountID
+	foreign.Key.Address.EnvironmentID, foreign.Gate.Scope.Address.EnvironmentID = "ien-00000000000000002", "ien-00000000000000002"
+	if _, err := client.ReadJobPlan(t.Context(), foreign); !errors.Is(err, jobledger.ErrDenied) || resolves.Load() != 2 || reads.Load() != 2 {
+		t.Fatal("a neighboring Environment reached the original Job plan")
+	}
+	replacedServiceAccount.Store(true)
+	if _, err := client.ReadJobPlan(t.Context(), query); !errors.Is(err, jobledger.ErrDenied) || reads.Load() != 3 {
+		t.Fatal("a recreated ServiceAccount used the prior Job plan")
+	}
+	replacedServiceAccount.Store(false)
+	withdrawn.Store(true)
+	if _, err := client.ReadJobPlan(t.Context(), query); !errors.Is(err, jobledger.ErrDenied) || reads.Load() != 4 {
+		t.Fatal("a withdrawn assignment kept its Job plan access")
+	}
+	withdrawn.Store(false)
+	if err := client.VerifyRunTemplate(t.Context(), ticket, native); err != nil {
+		t.Fatalf("exact installed Job template unavailable: %v", err)
+	}
+	if err := client.VerifyRunTemplate(t.Context(), ticket, bytes.ReplaceAll(native, []byte("literal"), []byte("changed"))); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("the installed plan accepted a changed Job command: %v", err)
+	}
+}

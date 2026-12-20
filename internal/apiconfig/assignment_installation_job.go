@@ -17,8 +17,9 @@ import (
 )
 
 type assignmentInstallationJob struct {
-	TargetID string    `json:"targetId"`
-	Control  ReadOwner `json:"control"`
+	TargetID string                           `json:"targetId"`
+	Control  ReadOwner                        `json:"control,omitempty"`
+	Native   *assignmentInstallationNativeJob `json:"native,omitempty"`
 }
 
 func (j *assignmentInstallationJob) open(cluster string, proofs AssignmentProof, budget time.Duration,
@@ -29,6 +30,12 @@ func (j *assignmentInstallationJob) open(cluster string, proofs AssignmentProof,
 	}
 	if j.TargetID == "" || !proofs.hasDedicatedJobProof(j.TargetID) {
 		return nil, errors.New("installation Job owner requires dedicated proof keys for the exact Job fence")
+	}
+	if j.Native != nil {
+		if j.Control != (ReadOwner{}) || j.TargetID != "native-jobs" || cluster != "iori-kind" {
+			return nil, errors.New("native Job owner requires its exact Kind target and local control")
+		}
+		return nil, nil
 	}
 	trust, pin, err := loadControllerEndpoint(j.Control, budget)
 	if err != nil {

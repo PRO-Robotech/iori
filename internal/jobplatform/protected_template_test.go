@@ -83,6 +83,11 @@ func TestExpectedProtectedJobTemplateDigestRejectsUnsealedAndUnsupportedInputs(t
 func protectedNativeTemplateFixture(t *testing.T) (jobledger.Ticket, json.RawMessage, json.RawMessage) {
 	t.Helper()
 	_, ticket := testQuery(t)
+	return protectedNativeTemplateForTicket(t, ticket)
+}
+
+func protectedNativeTemplateForTicket(t *testing.T, ticket jobledger.Ticket) (jobledger.Ticket, json.RawMessage, json.RawMessage) {
+	t.Helper()
 	app := ticket.Key.Address.ApplicationID
 	image := "registry.example/team/job@" + testManifest
 	carrier := "registry.example/team/carrier@" + jobDigest

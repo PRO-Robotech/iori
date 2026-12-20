@@ -17,7 +17,10 @@ import (
 // ProtectedJobTemplateKubernetesVersion identifies the native Job template
 // defaulting and conversion rules modeled here. The owner pins this version
 // and an installation with no mutating admission on Job templates.
-const ProtectedJobTemplateKubernetesVersion = "v1.34.13+k3s1"
+const (
+	ProtectedJobTemplateKubernetesVersion     = "v1.34.13+k3s1"
+	ProtectedKindJobTemplateKubernetesVersion = "v1.37.0"
+)
 
 // ExpectedProtectedJobTemplateDigest derives the full native batch/v1 Job
 // PodTemplate commitment from the sealed protected renderer output and the
@@ -85,8 +88,8 @@ func protectedJobNativeMetadata(raw json.RawMessage, name, uid string) (json.Raw
 		return nil, false
 	}
 	metadata["labels"] = encoded
-	// K3s v1.34.13+k3s1 omits the zero template creation timestamp via
-	// ObjectMeta's omitzero tag. Only the Job itself is timestamped.
+	// ObjectMeta's omitzero tag omits the template's zero creation timestamp.
+	// Only the Job itself is timestamped.
 	encoded, err = json.Marshal(metadata)
 	return encoded, err == nil
 }

@@ -80,6 +80,14 @@ type loadedAssignmentInstallationWorkload struct {
 	statusObserver          ownerhttp.Config
 	statusReadback          *effectreadback.WorkloadSnapshotClient
 	job                     *assignmentcontroller.InstallationJobOwner
+	closeNativeJobs         func()
+}
+
+func (w *loadedAssignmentInstallationWorkload) close() {
+	if w.closeNativeJobs != nil {
+		w.closeNativeJobs()
+	}
+	w.embedded.close()
 }
 
 func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Context, iori controllerEndpointPin,
@@ -300,6 +308,12 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 		}
 	}
 	job := w.job
+	if w.config.Job != nil && w.config.Job.Native != nil {
+		job, err = w.openInstallationNativeJobs(ctx, cfg, transport, targets, provisioner)
+		if err != nil {
+			return assignmentcontroller.InstallationWorkloadFactory{}, err
+		}
+	}
 	if job != nil {
 		loaded := *job
 		loaded.StatusReporter = reporter

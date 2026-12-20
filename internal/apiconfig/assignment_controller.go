@@ -271,7 +271,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 	var closeInstallationWorkload func()
 	started := false
 	if workload != nil {
-		closeInstallationWorkload = sync.OnceFunc(workload.embedded.close)
+		closeInstallationWorkload = sync.OnceFunc(workload.close)
 		defer func() {
 			if !started {
 				closeInstallationWorkload()

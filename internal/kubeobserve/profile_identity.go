@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 var (
@@ -159,6 +161,40 @@ func (r *ProfileIdentityReader) validIdentityQuery(query ProfileIdentityQuery) b
 		visibleASCII(string(query.ServiceAccountUID), 512)
 }
 
+// ReadInstalledProfileIdentity resolves the current Namespace and workload
+// ServiceAccount for an already authorized installation selection.
+func (r *ProfileIdentityReader) ReadInstalledProfileIdentity(ctx context.Context, account, application string) (ProfileIdentityQuery, error) {
+	var empty ProfileIdentityQuery
+	if r == nil || r.http == nil || ctx == nil || !dnsLabel.MatchString(account) || !jwsv1.ValidApplicationID(application) {
+		return empty, ErrInvalidProfileIdentityQuery
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return empty, err
+	}
+	namespacePath := "/api/v1/namespaces/" + account
+	namespace, _, err := r.readProfileResource(ctx, credential, namespacePath, profileIdentityResource{kind: "Namespace", resource: "namespaces", name: account})
+	if err != nil {
+		return empty, err
+	}
+	serviceAccount, _, err := r.readProfileResource(ctx, credential, namespacePath+"/serviceaccounts/"+application,
+		profileIdentityResource{kind: "ServiceAccount", resource: "serviceaccounts", name: application, namespace: account})
+	if err != nil {
+		return empty, err
+	}
+	identity := ProfileIdentityQuery{ClusterID: r.clusterID, AccountID: account, ApplicationID: application,
+		NamespaceUID: namespace.uid, ServiceAccountUID: serviceAccount.uid}
+	if !jwsv1.ValidJTI(string(namespace.uid)) || !jwsv1.ValidJTI(string(serviceAccount.uid)) || namespace.uid == serviceAccount.uid {
+		return empty, ErrProfileIdentityMismatch
+	}
+	if err := r.checkProfileIdentity(ctx, credential, identity); err != nil {
+		return empty, err
+	}
+	return identity, nil
+}
+
 func (r *ProfileIdentityReader) checkProfileIdentity(ctx context.Context, credential string, query ProfileIdentityQuery) error {
 	namespacePath := "/api/v1/namespaces/" + query.AccountID
 	namespace := profileIdentityResource{
@@ -183,24 +219,35 @@ type profileIdentityResource struct {
 }
 
 func (r *ProfileIdentityReader) checkResource(ctx context.Context, credential, path string, want profileIdentityResource) (int, error) {
+	identity, status, err := r.readProfileResource(ctx, credential, path, want)
+	if err != nil {
+		return status, err
+	}
+	if identity.uid != want.uid {
+		return status, ErrProfileIdentityMismatch
+	}
+	return status, nil
+}
+
+func (r *ProfileIdentityReader) readProfileResource(ctx context.Context, credential, path string, want profileIdentityResource) (coreIdentity, int, error) {
 	endpoint := r.origin
 	endpoint.Path = path
 	raw, status, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, maxPageBytes, true)
 	if err != nil {
-		return status, err
+		return coreIdentity{}, status, err
 	}
 	if ctx.Err() != nil {
-		return status, unavailable(ctx)
+		return coreIdentity{}, status, unavailable(ctx)
 	}
 	if status == http.StatusNotFound {
-		return status, profileNotFound(raw, want)
+		return coreIdentity{}, status, profileNotFound(raw, want)
 	}
 	identity, err := decodeCoreIdentity(raw, want.kind)
 	if err != nil {
-		return status, err
+		return coreIdentity{}, status, err
 	}
 	if identity.name != want.name || identity.namespace != want.namespace {
-		return status, ErrInvalidResponse
+		return coreIdentity{}, status, ErrInvalidResponse
 	}
 	terminating := false
 	if want.kind == "Namespace" {
@@ -209,17 +256,17 @@ func (r *ProfileIdentityReader) checkResource(ctx context.Context, credential, p
 		if readObject(raw, map[string]any{"status": &namespaceStatus}) != nil ||
 			readObject(namespaceStatus, map[string]any{"phase": &phase}) != nil ||
 			(phase != "Active" && phase != "Terminating") {
-			return status, ErrInvalidResponse
+			return coreIdentity{}, status, ErrInvalidResponse
 		}
 		terminating = phase == "Terminating"
 	}
 	if ctx.Err() != nil {
-		return status, unavailable(ctx)
+		return coreIdentity{}, status, unavailable(ctx)
 	}
-	if identity.uid != want.uid || identity.deletionTimestamp != nil || terminating {
-		return status, ErrProfileIdentityMismatch
+	if identity.deletionTimestamp != nil || terminating {
+		return coreIdentity{}, status, ErrProfileIdentityMismatch
 	}
-	return status, nil
+	return identity, status, nil
 }
 
 func profileNotFound(raw []byte, want profileIdentityResource) error {

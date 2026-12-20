@@ -1,0 +1,249 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jobeffectapi"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/jobplatform"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadplans"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+type proxyNativeJobPlanConfig struct {
+	ControllerID            string                        `json:"controllerId"`
+	ControllerHomeAccountID string                        `json:"controllerHomeAccountId"`
+	ProfileID               string                        `json:"profileId"`
+	ProfileDigest           string                        `json:"profileDigest"`
+	KubernetesVersion       string                        `json:"kubernetesVersion"`
+	ControllerSPKIFile      string                        `json:"controllerSpkiFile"`
+	DeliveryReaderSPKIFile  string                        `json:"deliveryReaderSpkiFile"`
+	Target                  ReadOwner                     `json:"target"`
+	Database                Database                      `json:"database"`
+	Material                workloadPlanMaterialAuthority `json:"material"`
+	Registry                registryOwnerUpstream         `json:"registry"`
+	Render                  protectedJobPlanRendering     `json:"render"`
+	Activation              NativeJobActivationConfig     `json:"activation"`
+}
+
+func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fallback http.Handler, controllerSPKI [sha256.Size]byte,
+	readPolicy func(context.Context, *effectreadback.WorkloadPlan) (vaultprojection.WorkloadPlanPolicyEvidence, error),
+) (http.Handler, func(), error) {
+	cfg := c.Proof.NativeJobs
+	budget := c.Timeout.Value()
+	if c.InstallationID != "iori-mvp" || cfg == nil || cfg.KubernetesVersion != jobplatform.ProtectedKindJobTemplateKubernetesVersion ||
+		cfg.Material.ClusterID != "iori-kind" || len(cfg.Material.Subjects) != 0 || cfg.Material.KeyID != "" ||
+		!jwsv1.ValidID(cfg.ProfileID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
+		!validMaterialPath(cfg.ControllerSPKIFile) || !validMaterialPath(cfg.DeliveryReaderSPKIFile) ||
+		cfg.Material.Kubernetes != cfg.Activation.Kubernetes || cfg.Render.PodCreator != kubeobserve.NativeJobPodCreator ||
+		cfg.Render.PodCreatorUID != cfg.Activation.PodCreatorUID || cfg.Database.DSNFile == c.Database.DSNFile ||
+		cfg.Database.DSNFile == cfg.Activation.Database.DSNFile || cfg.Material.VaultNamespace != "" ||
+		cfg.Material.VaultOrigin != c.Vault.Origin || cfg.Material.IoriKVMount != c.Vault.KVMount {
+		return nil, nil, errors.New("native Job plan authority requires separate SQL roles and installed Kubernetes and OpenBao identities")
+	}
+	deliverySPKI, err := databaseProjectedPin(cfg.DeliveryReaderSPKIFile)
+	if err != nil || controllerSPKI == deliverySPKI || readPolicy == nil {
+		return nil, nil, errors.New("native Job plan authority requires a separate delivery public key pin")
+	}
+	transport, err := loadWorkloadOwnerTransport(cfg.Target, budget)
+	if err != nil {
+		return nil, nil, err
+	}
+	targets, err := vaultgrant.NewJobTargetClient(transport, c.InstallationID, c.Vault.ProfileDigest, "native-jobs")
+	if err != nil {
+		return nil, nil, err
+	}
+	native, err := cfg.Material.Kubernetes.load(cfg.Material.ClusterID, budget)
+	if err != nil {
+		return nil, nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if err := native.VerifyServerVersion(startup, cfg.KubernetesVersion); err != nil {
+		return nil, nil, err
+	}
+	materials := []string{cfg.Database.DSNFile, cfg.Activation.Database.DSNFile, c.Database.DSNFile,
+		cfg.Material.Kubernetes.ReadTokenFile, c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile}
+	images, err := cfg.Registry.open(budget, registryMaterialTLS(materials, cfg.Target.TLS, c.WAL.Owner.TLS, cfg.Activation.WAL.Owner.TLS)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanups := []func(){images.Close}
+	keep := false
+	closeAll := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	defer func() {
+		if !keep {
+			closeAll()
+		}
+	}()
+	activation, err := OpenNativeJobActivation(startup, cfg.Activation)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanups = append(cleanups, activation.Close)
+	activationRoute, err := jobeffectapi.NewNativeActivationHandler(jobeffectapi.NativeActivationConfig{
+		InstallationID: c.InstallationID, ClusterID: cfg.Material.ClusterID, OwnerID: "native-jobs", TargetID: "native-jobs",
+		ControllerID: cfg.ControllerID, PeerURI: installationControllerProxyURI, Timeout: budget,
+	}, targets, activation)
+	if err != nil {
+		return nil, nil, err
+	}
+	database, err := cfg.Database.Load()
+	if err != nil {
+		return nil, nil, err
+	}
+	conn := database.ConnConfig
+	if conn.User != "iori_job_plan" || conn.Database != "iori" || conn.Password != "" || len(conn.Fallbacks) != 0 || conn.TLSConfig == nil ||
+		len(conn.TLSConfig.Certificates) != 1 || conn.TLSConfig.Certificates[0].PrivateKey == nil {
+		return nil, nil, errors.New("native Job plan authority requires the dedicated mTLS plan login")
+	}
+	wal, err := c.WAL.load(c.InstallationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	plans, err := workloadplans.OpenJobPostgresStore(startup, database, wal)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanups = append(cleanups, plans.Close)
+	read, publish, err := jobplatform.NewInstalledJobPlanOwner(jobplatform.InstalledJobPlanOwnerConfig{
+		ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
+		ReaderURI: installationControllerProxyURI, PublisherURI: installationControllerProxyURI, DeliveryReaderURIs: []string{installationProxyInternalURI},
+		KubernetesVersion: cfg.KubernetesVersion, Timeout: budget, Plans: plans,
+		Resolve: func(ctx context.Context, selection jobplatform.InstalledJobPlanSelection) (jobplatform.InstalledJobPlanScope, error) {
+			var empty jobplatform.InstalledJobPlanScope
+			scope, component := selection.Scope, selection.ComponentID
+			target, err := targets.ReadJobTarget(ctx, scope.Address)
+			if err != nil {
+				return empty, err
+			}
+			components := target.GetCurrent().GetSpec().GetComponents()
+			federation := target.GetLiveWorkloadIdentity()
+			if len(components) != 1 || components[0].GetComponentId() != component || federation.GetClusterId() != cfg.Material.ClusterID ||
+				!ids.IsValid(federation.GetServiceAccountId(), "sva") || !ids.IsValid(federation.GetClientId(), "soc") {
+				return empty, jobledger.ErrDenied
+			}
+			identity, err := native.ReadInstalledProfileIdentity(ctx, scope.Address.AccountID, scope.Address.ApplicationID)
+			if err != nil {
+				return empty, err
+			}
+			bound := installedJobDefinitionTarget{targets: targets, native: native, identity: identity, federation: federation,
+				address: scope.Address, controller: cfg.ControllerID, home: cfg.ControllerHomeAccountID}
+			definitions, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
+				ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID, InitialJobComponent: component,
+				ClusterID: identity.ClusterID, NamespaceUID: string(identity.NamespaceUID), Targets: bound})
+			if err != nil {
+				return empty, err
+			}
+			material := cfg.Material
+			material.Subjects = map[string]string{scope.Address.AccountID + "/" + scope.Address.ApplicationID: "service_account:" + federation.GetServiceAccountId()}
+			material.KeyID = federation.GetClientId()
+			verify, err := material.load(c.InstallationID, budget)
+			if err != nil {
+				return empty, err
+			}
+			render, err := deploymentrender.NewJobRenderer(deploymentrender.JobRendererConfig{
+				Scope: scope, ComponentID: component, ControllerID: cfg.ControllerID, ClusterID: identity.ClusterID,
+				NamespaceUID: string(identity.NamespaceUID), ServiceAccountUID: string(identity.ServiceAccountUID),
+				PodCreator: cfg.Render.PodCreator, PodCreatorUID: cfg.Render.PodCreatorUID, CarrierImage: cfg.Render.CarrierImage,
+				RuntimeClassName: cfg.Render.RuntimeClassName, RunAsUser: cfg.Render.RunAsUser, RunAsGroup: cfg.Render.RunAsGroup,
+				Labels: map[string]string{assignmentWorkloadEnvironmentLabel: scope.Address.EnvironmentID}, ImageSource: images,
+			})
+			if err != nil {
+				return empty, err
+			}
+			return jobplatform.InstalledJobPlanScope{Identity: identity, Definitions: definitions, Renderer: render,
+				Material: func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
+					if plan == nil || plan.ProfileID != cfg.ProfileID || plan.ProfileDigest != cfg.ProfileDigest ||
+						plan.VaultAudience != federation.GetAudience() {
+						return false, nil
+					}
+					ok, err := verify(ctx, plan)
+					if err != nil || !ok {
+						return false, err
+					}
+					policy, err := readPolicy(ctx, plan)
+					return err == nil && policy.ScopedDigest == plan.ACLDigest && ctx.Err() == nil, err
+				}}, nil
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	keep = true
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.EscapedPath() {
+		case jobplatform.ProtectedPlanPath:
+			servePinnedJobPeer(w, r, controllerSPKI, read)
+		case jobplatform.ProtectedJobDeliveryPath:
+			servePinnedJobPeer(w, r, deliverySPKI, read)
+		case jobplatform.ProtectedPlanPublishPath:
+			servePinnedJobPeer(w, r, controllerSPKI, publish)
+		case jobeffectapi.NativeActivationPath:
+			servePinnedJobPeer(w, r, controllerSPKI, activationRoute)
+		default:
+			fallback.ServeHTTP(w, r)
+		}
+	}), closeAll, nil
+}
+
+func servePinnedJobPeer(w http.ResponseWriter, r *http.Request, pin [sha256.Size]byte, route http.Handler) {
+	if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
+		sha256.Sum256(r.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo) != pin {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	route.ServeHTTP(w, r)
+}
+
+type installedJobDefinitionTarget struct {
+	targets          *vaultgrant.JobTargetClient
+	native           *kubeobserve.ProfileIdentityReader
+	identity         kubeobserve.ProfileIdentityQuery
+	federation       *ioriv1.LiveWorkloadIdentity
+	address          store.Address
+	controller, home string
+}
+
+func (b installedJobDefinitionTarget) BoundController() (string, string) { return b.controller, b.home }
+
+func (b installedJobDefinitionTarget) GetTarget(ctx context.Context, env string) (*ioriv1.ControllerTarget, error) {
+	if env != b.address.EnvironmentID {
+		return nil, jobledger.ErrDenied
+	}
+	target, err := b.targets.ReadJobTarget(ctx, b.address)
+	if err != nil {
+		return nil, err
+	}
+	if !proto.Equal(target.GetLiveWorkloadIdentity(), b.federation) {
+		return nil, jobledger.ErrStale
+	}
+	if err := b.native.Check(ctx, b.identity); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
