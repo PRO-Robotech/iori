@@ -23,7 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH] [--install-readiness-file PATH]\n" +
+const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH] [--install-readiness-file PATH] [--wal-controller]\n" +
 	"       iori-controller admission --config PATH\n" +
 	"       iori-controller enroll --config PATH --projection PATH\n" +
 	"       iori-controller prepare-state --volume PATH\n" +
@@ -57,7 +57,9 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
 	var readinessPath, installationPath string
+	var walController bool
 	if !admission {
+		flags.BoolVar(&walController, "wal-controller", false, "reconcile the Kind WAL admission and database client policy")
 		flags.StringVar(&readinessPath, "readiness-file", "", "write the last successful assignment discovery to this file")
 		flags.StringVar(&installationPath, "install-readiness-file", "", "write a heartbeat from the installed polling loop")
 	}
@@ -73,6 +75,10 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var err error
 	if admission {
 		err = serveAdmission(ctx, *path)
+	} else if walController {
+		err = apiconfig.RunWithKindWALController(ctx, true, func(ctx context.Context) error {
+			return reconcile(ctx, *path, readinessPath, installationPath)
+		})
 	} else {
 		err = reconcile(ctx, *path, readinessPath, installationPath)
 	}

@@ -55,19 +55,20 @@ func (w KindWALGenesisWorkload) Valid() bool {
 // For discovery, set the installation's Namespace, ClusterName, IntakeIdentity
 // and optionally NodeName. Pin the returned Topology and NodeUID on later reads.
 type KindWALGenesisInventoryConfig struct {
-	Origin              string
-	RootCAs             *x509.CertPool
-	Credentials         CredentialProvider
-	Timeout             time.Duration
-	Namespace           string
-	ClusterName         string
-	NodeName            string
-	Topology            walauthority.CNPGTopology
-	IntakeIdentity      string
-	ClusterUID          string
-	UnifiedInstallation bool
-	OwnerWorkload       KindWALGenesisWorkload
-	NodeUID             string
+	Origin               string
+	RootCAs              *x509.CertPool
+	Credentials          CredentialProvider
+	Timeout              time.Duration
+	Namespace            string
+	ClusterName          string
+	NodeName             string
+	Topology             walauthority.CNPGTopology
+	IntakeIdentity       string
+	ClusterUID           string
+	UnifiedInstallation  bool
+	AssignmentController bool
+	OwnerWorkload        KindWALGenesisWorkload
+	NodeUID              string
 }
 
 type KindWALGenesisStorage struct {
@@ -663,6 +664,12 @@ func validGenesisFence(policy genesisObject, c KindWALGenesisInventoryConfig) bo
 		return false
 	}
 	workload := c.OwnerWorkload
+	if c.AssignmentController {
+		if !c.UnifiedInstallation || workload != KindWALGenesisProxy {
+			return false
+		}
+		workload = "iori-controller"
+	}
 	if workload == "" {
 		workload = KindWALGenesisStandalone
 	}

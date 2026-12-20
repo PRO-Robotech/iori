@@ -81,11 +81,19 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             self.assertEqual(closed_policy["metadata"]["annotations"][identity_key], identity)
             api_pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
             self.assertEqual([container["name"] for container in api_pod["initContainers"]],
-                             ["openbao-agent", "wait-database-clients", "iori-migrate"])
+                             ["openbao-agent", "iori-migrate"])
 
         proxy_pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        expected_init = ["genesis", "open-database-clients"] if api else ["genesis"]
-        self.assertEqual([container["name"] for container in proxy_pod["initContainers"]], expected_init)
+        self.assertFalse(proxy_pod.get("initContainers"))
+        bootstrap, = proxy_pod["containers"]
+        self.assertIn("--wal-controller", bootstrap["args"])
+        self.assertEqual("--wal-clients" in bootstrap["args"], api)
+        self.assertEqual("database-clients" in [m["name"] for m in bootstrap["volumeMounts"]], api)
+        if api:
+            migration = api_pod["initContainers"][-1]
+            self.assertIn("--require-wal", migration["args"])
+            self.assertNotIn("restartPolicy", migration)
+            self.assertNotIn("--authorize-clients", migration["args"])
         for volume in proxy_pod["volumes"]:
             sources = volume.get("projected", {}).get("sources", [])
             for source in sources:

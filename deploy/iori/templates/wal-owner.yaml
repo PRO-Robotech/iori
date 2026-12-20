@@ -390,6 +390,10 @@
   "consumerDSNFile" (printf "%s/consumer.dsn" $genesisMount) -}}
 {{- if $unified -}}
   {{- $_ := set $genesisConfig "templateIdentity" $templateIdentity -}}
+  {{- if include "iori.assignmentWALController" . -}}
+    {{- $_ := set $genesisConfig "assignmentController" true -}}
+    {{- $_ := set $config.kindInstallation "waitForController" true -}}
+  {{- end -}}
 {{- end -}}
 {{- if eq $workload "iori-proxy" -}}
   {{- $_ := set $genesisConfig "ownerWorkload" $workload -}}
@@ -419,23 +423,6 @@
           "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes "unifiedInstallation" (not (empty $unified))
           "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources | toJson -}}
-{{- end -}}
-
-{{- define "iori.walGenesisContainer" -}}
-- name: genesis
-  image: {{ .image | quote }}
-  imagePullPolicy: IfNotPresent
-  args: [genesis, --config, {{ printf "%s/config.json" .genesisMount | quote }}]
-  securityContext:
-    allowPrivilegeEscalation: false
-    readOnlyRootFilesystem: true
-    capabilities:
-      drop: [ALL]
-  resources:
-    requests: {cpu: 30m, memory: 32Mi}
-    limits: {cpu: 250m, memory: 96Mi}
-  volumeMounts:
-    - {name: genesis-material, mountPath: {{ .genesisMount }}, readOnly: true}
 {{- end -}}
 
 {{- define "iori.walCertificateDSN" -}}
@@ -506,6 +493,9 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:
   - {kind: ServiceAccount, name: {{ .workload }}, namespace: {{ $namespace }}}
+  {{- if .genesis.assignmentController }}
+  - {kind: ServiceAccount, name: iori-controller, namespace: {{ $namespace }}}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -530,6 +520,9 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
 subjects:
   - {kind: ServiceAccount, name: {{ .workload }}, namespace: {{ $namespace }}}
+  {{- if .genesis.assignmentController }}
+  - {kind: ServiceAccount, name: iori-controller, namespace: {{ $namespace }}}
+  {{- end }}
 {{- end -}}
 
 {{- $owner := .Values.walOwner | default dict -}}
@@ -630,13 +623,11 @@ spec:
       {{- with $profile.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      initContainers:
-        {{- include "iori.walGenesisContainer" $profile | nindent 8 }}
       containers:
         - name: {{ $name }}
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [postgres-wal, --config, {{ printf "%s/config.json" $mount | quote }}]
+          args: [postgres-wal, --config, {{ printf "%s/config.json" $mount | quote }}, --wal-controller]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -650,11 +641,16 @@ spec:
           readinessProbe:
             tcpSocket: {port: https}
             periodSeconds: 5
+          startupProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 3
+            failureThreshold: 120
           livenessProbe:
             tcpSocket: {port: https}
             periodSeconds: 10
           volumeMounts:
             - {name: material, mountPath: {{ $mount }}, readOnly: true}
+            - {name: genesis-material, mountPath: {{ $profile.genesisMount }}, readOnly: true}
       volumes:
         - name: material
           projected:

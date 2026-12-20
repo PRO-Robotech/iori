@@ -165,26 +165,10 @@ spec:
       {{- end }}
       initContainers:
         {{- list $agent.container | toYaml | nindent 8 }}
-        {{- if $singleReleaseKind }}
-        {{- include "iori.databaseClientsContainer" (dict "root" . "open" false) | nindent 8 }}
-        {{- end }}
         - name: iori-migrate
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          restartPolicy: Always
-          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt, --sidecar]
-          ports:
-            - {name: migration-ready, containerPort: 18081, protocol: TCP}
-          startupProbe:
-            httpGet: {port: migration-ready, path: /readyz}
-            periodSeconds: 2
-            timeoutSeconds: 1
-            failureThreshold: 90
-          readinessProbe:
-            httpGet: {port: migration-ready, path: /readyz}
-            periodSeconds: 5
-            timeoutSeconds: 1
-            failureThreshold: 1
+          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt{{ if $singleReleaseKind }}, --require-wal{{ end }}]
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests:
@@ -194,6 +178,9 @@ spec:
               cpu: 500m
               memory: 128Mi
           volumeMounts:
+            {{- if $singleReleaseKind }}
+            - {name: database-clients, mountPath: /var/run/iori/database-clients, readOnly: true}
+            {{- end }}
             - name: migration-material
               mountPath: /var/run/iori/migrate
               readOnly: true

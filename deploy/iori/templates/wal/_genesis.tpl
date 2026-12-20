@@ -9,6 +9,22 @@
 {{- $workload -}}
 {{- end -}}
 
+{{- /* The full installation reuses the assignment controller. Standalone
+      WAL profiles run the same reconciliation loop in their owning process. */ -}}
+{{- define "iori.assignmentWALController" -}}
+{{- if and (include "iori.kindUnifiedWALInstallation" .) (include "iori.singleReleaseKindDatabase" .) (.Values.assignmentController | default dict).enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.walControllerAccount" -}}
+{{- if include "iori.assignmentWALController" . -}}
+iori-controller
+{{- else -}}
+{{- include "iori.walOwnerWorkload" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.walOwnerLabels" -}}
 {{- dict "app.kubernetes.io/name" . "app.kubernetes.io/instance" . | toJson -}}
 {{- end -}}

@@ -467,11 +467,13 @@ class BaoInstallTests(CNPGMutualTLS):
 
         proxy = pod(docs, "Deployment", "iori-proxy")
         self.assert_key_agent(docs, proxy, "iori-proxy-reader")
-        for spec, names in ((proxy, ("genesis", "open-database-clients")), (api, ("wait-database-clients",))):
-            init = {container["name"]: container for container in spec["initContainers"]}
-            for name in names:
-                with self.subTest(wal_stage=name):
-                    self.assertEqual(init[name]["image"], IMAGES["wal"])
+        migration, = [c for c in api["initContainers"] if c["name"] == "iori-migrate"]
+        self.assertEqual(migration["image"], IMAGES["api"])
+        self.assertIn("--require-wal", migration["args"])
+        self.assertNotIn("restartPolicy", migration)
+        self.assertNotIn("database-clients", {m["name"] for c in api["containers"] for m in c["volumeMounts"]})
+        self.assertEqual(proxy["containers"][0]["args"][-2:], ["--wal-controller", "--wal-clients"])
+        self.assertNotIn("database-clients", {m["name"] for c in proxy["initContainers"] for m in c["volumeMounts"]})
         for volume in ("registry", "postgres-wal", "vault-projection-proof", "openbao-user",
                        "openbao-workload", "workload-delivery", "kubernetes", "installation-observation"):
             with self.subTest(volume=volume):
@@ -535,7 +537,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertTrue(all(pod["metadata"]["labels"][key] == value for key, value in service["selector"].items()))
         proxy = pod["spec"]
         self.assertEqual([item["name"] for item in proxy["initContainers"]],
-                         ["openbao-agent", "genesis", "open-database-clients"])
+                         ["openbao-agent"])
         for init in proxy["initContainers"]:
             self.assertNotIn("openbao-user", [mount["name"] for mount in init["volumeMounts"]])
         container, = proxy["containers"]
@@ -667,7 +669,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(login["clientIdFile"], "/var/run/iori/api-oauth-registration/client-id")
         self.assertEqual(login["enrollmentReceipt"], "/var/run/iori/api-oauth-registration-receipt/client-id")
         self.assertEqual([c["name"] for c in pod(docs, "Deployment", "iori-api")["initContainers"]],
-                         ["openbao-agent", "wait-database-clients", "iori-migrate"])
+                         ["openbao-agent", "iori-migrate"])
         self.assertNotIn(("BackendTLSPolicy", "iori-registration-login"), docs)
         self.assertFalse(any("registration" in name and kind in {"Deployment", "StatefulSet", "Pod"} for kind, name in docs))
         self.assertFalse(any(kind == "Gateway" and name != "internal-gw" for kind, name in docs))

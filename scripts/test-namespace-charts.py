@@ -1023,7 +1023,43 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(docs["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
         api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         self.assertEqual([init["name"] for init in api["initContainers"]],
-                         ["openbao-agent", "wait-database-clients", "iori-migrate"])
+                         ["openbao-agent", "iori-migrate"])
+        self.assertNotIn("restartPolicy", api["initContainers"][-1])
+        self.assertIn("--require-wal", api["initContainers"][-1]["args"])
+        self.assertNotIn("--authorize-clients", api["initContainers"][-1]["args"])
+        controller = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        self.assertEqual(controller["containers"][0]["args"].count("--wal-controller"), 1)
+        self.assertNotIn("--wal-controller", proxy["containers"][0]["args"])
+        protected = {"genesis-material", "database-clients"}
+        self.assertTrue(protected <= {m["name"] for m in controller["containers"][0]["volumeMounts"] if m.get("readOnly")})
+        self.assertTrue(protected.isdisjoint({v["name"] for v in proxy["volumes"]}))
+        self.assertTrue(protected.isdisjoint({m["name"] for m in api["containers"][0]["volumeMounts"]}))
+        for spec in (api, controller, proxy):
+            self.assertFalse(spec.get("automountServiceAccountToken", True))
+            for init in spec.get("initContainers", []):
+                self.assertFalse(set(init.get("args", [])) & {"genesis", "database-clients", "--wal-controller", "--wal-clients", "--open"})
+                self.assertNotIn("genesis-material", {m["name"] for m in init.get("volumeMounts", [])})
+        for binding in ("iori-postgres-clients-opener", "iori-wal-admission-publisher", "iori-wal-genesis-intake"):
+            self.assertEqual(docs["RoleBinding", binding]["subjects"],
+                             [{"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
+        for guard in ("iori-kind-database-clients", "iori-kind-wal-genesis", "iori-kind-wal-genesis-intake"):
+            matches = docs["ValidatingAdmissionPolicy", guard]["spec"]["matchConditions"]
+            self.assertIn("request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller'",
+                          [m["expression"] for m in matches])
+        self.assertTrue(all(r["verbs"] == ["get"] for r in docs["Role", "iori-postgres-clients-reader"]["rules"]))
+        self.assertTrue(all(r["verbs"] == ["get"] for r in docs["Role", "iori-wal-admission-reader"]["rules"]))
+        genesis, = [json.loads(cm["data"]["config.json"]) for (kind, name), cm in docs.items()
+                    if kind == "ConfigMap" and name.startswith("iori-wal-genesis-config-")]
+        managed_hook, = [hook for (kind, _), resource in docs.items() if kind == "ValidatingWebhookConfiguration"
+                         for hook in resource["webhooks"] if hook["name"] == "managed-https-create.iori.pro-robotech.io"]
+        acceptance.verify_managed_https_admission_route(managed_hook)
+        transitions = docs["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]["validations"]
+        self.assertIn("!params.spec.active && params.metadata.generation == 3", transitions[0]["expression"])
+        self.assertIn("!has(object.spec.ingress) || size(object.spec.ingress) == 0", transitions[1]["expression"])
+        self.assertTrue(all(v["expression"].startswith("!params.spec.active ||") for v in transitions[2:]))
+        self.assertTrue(genesis["assignmentController"])
+        self.assertEqual(genesis["ownerWorkload"], "iori-proxy")
         self.assertEqual(api["initContainers"][-1]["args"][0], "migrate")
         self.assertEqual(api["initContainers"][-1]["image"], api["containers"][0]["image"])
         self.assertFalse(any("migrat" in name for kind, name in docs if kind == "Job"))

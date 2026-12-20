@@ -87,6 +87,7 @@ func (c genesisConfig) inventoryConfig(admission kubeobserve.WALAdmissionConfig,
 		Origin: c.Origin, RootCAs: admission.RootCAs, Credentials: admission.Credentials, Timeout: genesisKubeBudget,
 		IntakeIdentity: identity, Namespace: c.Namespace, ClusterName: c.Cluster, NodeName: c.NodeName,
 		ClusterUID: intake.ClusterUID, OwnerWorkload: c.OwnerWorkload, UnifiedInstallation: c.TemplateIdentity != "",
+		AssignmentController: c.AssignmentController,
 	}
 }
 
@@ -108,9 +109,10 @@ func (c genesisConfig) verifyPublished(ctx context.Context, cfg kubeobserve.WALA
 }
 
 type walOwnerKindInstallation struct {
-	TemplateIdentity string `json:"templateIdentity"`
-	Cluster          string `json:"cluster"`
-	NodeName         string `json:"nodeName"`
+	WaitForController bool   `json:"waitForController,omitempty"`
+	TemplateIdentity  string `json:"templateIdentity"`
+	Cluster           string `json:"cluster"`
+	NodeName          string `json:"nodeName"`
 }
 
 func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error {

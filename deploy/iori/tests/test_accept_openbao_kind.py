@@ -153,7 +153,8 @@ class AdmissionTransportTest(unittest.TestCase):
             "matchConditions": [{"name": "controller-or-reserved-route-resource", "expression":
                 'request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" || '
                 "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&\n"
-                " object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"}],
+                " object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"},
+                {"name": "separate-wal-client-policy", "expression": acceptance.WAL_CLIENT_POLICY_CONDITION}],
             "rules": [
                 {"operations": ["CREATE", "UPDATE"] if guard_update else ["CREATE"], "apiGroups": [group],
                  "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
@@ -177,6 +178,10 @@ class AdmissionTransportTest(unittest.TestCase):
             lambda hook: hook.update(objectSelector={"matchLabels": {"skip": "true"}}),
             lambda hook: hook["matchConditions"][0].update(expression="true"),
             lambda hook: hook["matchConditions"][0].update(name="unexpected-condition"),
+            lambda hook: hook["matchConditions"].pop(),
+            lambda hook: hook["matchConditions"][1].update(expression="false"),
+            lambda hook: hook["matchConditions"][1].update(expression=acceptance.WAL_CLIENT_POLICY_CONDITION.replace(
+                "request.namespace == 'prt-iori' && ", "")),
             lambda hook: hook["rules"].pop(),
             lambda hook: hook["rules"][0].update(operations=["CREATE"]),
             lambda hook: hook["rules"][4].update(operations=["CREATE", "UPDATE"]),

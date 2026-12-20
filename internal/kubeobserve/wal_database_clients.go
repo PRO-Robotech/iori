@@ -22,7 +22,10 @@ const (
 	maxKindDatabaseClients = 7
 )
 
-var ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is closed")
+var (
+	ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is closed")
+	ErrKindWALWithdrawn      = errors.New("original Kind WAL admission was withdrawn")
+)
 
 // KindDatabaseClientsConfig binds a Helm-owned NetworkPolicy to the original
 // admission, its installed CNPG cluster, and the exact permitted Pod selectors.
@@ -40,16 +43,18 @@ type KindDatabaseClientsConfig struct {
 }
 
 // EnsureKindDatabaseClients verifies the published WAL and the same-release
-// policy. The proxy can open the closed policy using its resourceVersion.
-// Read-only callers wait for that transition before loading SQL credentials.
-func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig, open bool) error {
+// policy. Only the controller reconciles the ingress field, using the observed
+// resourceVersion. An explicit withdrawal closes it even after a restart.
+func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig, controller bool) error {
 	c := cfg.Admission
 	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) ||
 		(cfg.QualificationCapture || cfg.MigrationIssuer) && (cfg.TemplateIdentity == "" || cfg.ClusterName != "iori-postgres" || c.Namespace != "prt-iori") {
 		return ErrInvalidConfig
 	}
-	if err := cfg.verifyPublished(ctx); err != nil {
-		return err
+	admissionErr := cfg.verifyPublished(ctx)
+	withdrawn := errors.Is(admissionErr, ErrKindWALWithdrawn)
+	if admissionErr != nil && !(controller && withdrawn) {
+		return admissionErr
 	}
 	endpoint, client, err := newPinnedKubernetesClient(c.Origin, c.RootCAs, c.Credentials, c.Timeout)
 	if err != nil {
@@ -75,13 +80,17 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 	if err != nil {
 		return err
 	}
-	if sameGenesisJSON(current.spec, string(openSpec)) {
-		return nil
+	desired, previous := openSpec, closedSpec
+	if withdrawn {
+		desired, previous = closedSpec, openSpec
 	}
-	if !sameGenesisJSON(current.spec, string(closedSpec)) {
+	if sameGenesisJSON(current.spec, string(desired)) {
+		return admissionErr
+	}
+	if !sameGenesisJSON(current.spec, string(previous)) {
 		return ErrInvalidResponse
 	}
-	if !open {
+	if !controller {
 		return ErrDatabaseClientsClosed
 	}
 
@@ -89,7 +98,7 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 		APIVersion: genesisNetworkVersion,
 		Kind:       "NetworkPolicy",
 		Metadata:   metadata,
-		Spec:       openSpec,
+		Spec:       desired,
 	})
 	if err != nil || len(body) > maxKindDatabasePolicyBytes {
 		return ErrInvalidResponse
@@ -115,8 +124,11 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 	}
 	if result.uid != current.uid || result.version == current.version ||
 		!maps.Equal(result.annotations, current.annotations) || !maps.Equal(result.labels, current.labels) ||
-		!sameGenesisJSON(result.spec, string(openSpec)) {
+		!sameGenesisJSON(result.spec, string(desired)) {
 		return ErrUnavailable
+	}
+	if withdrawn {
+		return admissionErr
 	}
 	return cfg.verifyPublished(ctx)
 }

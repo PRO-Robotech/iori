@@ -4,6 +4,7 @@
 {{- end -}}
 {{- if $profile.enabled -}}
 {{- $name := "iori-controller" -}}
+{{- $walController := include "iori.assignmentWALController" . -}}
 {{- $mount := "/var/run/iori/controller" -}}
 {{- $state := "/var/lib/iori-controller" -}}
 {{- $ops := "/var/run/iori/controller-ops" -}}
@@ -521,7 +522,7 @@ spec:
     - to:
         - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
       ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
-    {{- if $workloadJournal }}
+    {{- if or $workloadJournal $walController }}
     - to:
         - podSelector:
             matchLabels:
@@ -664,6 +665,16 @@ webhooks:
           request.userInfo.username == {{ $writer | toJson }} ||
           (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
            object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))
+      {{- if $walController }}
+      # The named PostgreSQL policy is validated against WALAdmission by the
+      # apiserver. The HTTPS workload webhook depends on that database.
+      - name: separate-wal-client-policy
+        expression: >-
+          !(request.userInfo.username == {{ $writer | toJson }} &&
+            request.operation == 'UPDATE' && request.resource.group == 'networking.k8s.io' &&
+            request.resource.version == 'v1' && request.resource.resource == 'networkpolicies' &&
+            request.namespace == 'prt-iori' && request.name == 'iori-postgres-clients')
+      {{- end }}
     rules:
       # Match each served version. The webhook admits only the pinned version
       # without CRD version conversion.
@@ -844,6 +855,7 @@ spec:
         - name: {{ $name }}
           image: {{ $profile.image | quote }}
           args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}
+                 {{- if $walController }}, --wal-controller{{- end }}
                  {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
           securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
           {{- if $nativeCreate }}
@@ -906,7 +918,18 @@ spec:
             - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
             {{- end }}
             - {name: ops, mountPath: {{ $ops | quote }}}
+            {{- if $walController }}
+            - {name: genesis-material, mountPath: /var/run/iori/wal-genesis, readOnly: true}
+            - {name: database-clients, mountPath: /var/run/iori/database-clients, readOnly: true}
+            {{- end }}
       volumes:
+        {{- if $walController }}
+        {{- $walProfile := include "iori.kindWALOwnerProfile" . | fromJson }}
+        {{- $genesisName := printf "iori-wal-genesis-config-%s" ($walProfile.genesis | toJson | sha256sum | trunc 16) }}
+        {{- $source := dict "configMap" (dict "name" $genesisName) }}
+        {{- include "iori.walGenesisVolume" (dict "profile" $walProfile "configuration" $source) | fromJson | list | toYaml | nindent 8 }}
+        {{- include "iori.databaseClientsVolume" (dict "root" .) | nindent 8 }}
+        {{- end }}
         {{- if $databaseV2 }}
         {{- include "iori.databaseOpenBaoV2Volume" (dict "root" . "purpose" "broker") | nindent 8 }}
         {{- end }}

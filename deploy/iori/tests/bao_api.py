@@ -27,7 +27,8 @@ class BaoAPI(fixture.ProxyRenderTests):
         agent, migration = pod["initContainers"]
         self.assertEqual(agent["name"], "openbao-agent")
         self.assertEqual(migration["name"], "iori-migrate")
-        self.assertEqual(migration["restartPolicy"], "Always")
+        self.assertNotIn("restartPolicy", migration)
+        self.assertTrue({"startupProbe", "readinessProbe", "ports"}.isdisjoint(migration))
         self.assertNotIn("restartPolicy", agent)
         self.assertEqual(agent["command"], ["/usr/bin/bao"])
         self.assertEqual(agent["args"], ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"])

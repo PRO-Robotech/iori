@@ -21,7 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
-const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help\n       iori-wal-owner genesis --config PATH\n       iori-wal-owner database-clients --config PATH [--open]"
+const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -56,10 +56,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		open, listener = openHistoryOwner, "Kaname registration history owner"
 	case "bootstrap-closed":
 		return bootstrapClosed(ctx, args, stdout, stderr)
-	case "genesis":
-		return runGenesis(ctx, args, stdout, stderr)
-	case "database-clients":
-		return runDatabaseClients(ctx, args, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -69,6 +65,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
 	modeUsage := "usage: iori-wal-owner " + mode + " --config PATH"
+	var walController bool
+	if mode == "postgres-wal" {
+		flags.BoolVar(&walController, "wal-controller", false, "reconcile the standalone Kind WAL installation")
+		modeUsage += " [--wal-controller]"
+	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, modeUsage)
 		return 0
@@ -76,7 +77,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, modeUsage)
 		return 2
 	}
-	if err := serve(ctx, open, *path, listener); err != nil {
+	serveOwner := func(ctx context.Context) error { return serve(ctx, open, *path, listener) }
+	var err error
+	if walController {
+		err = apiconfig.RunWithKindWALController(ctx, false, serveOwner)
+	} else {
+		err = serveOwner(ctx)
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

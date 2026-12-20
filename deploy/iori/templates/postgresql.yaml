@@ -64,7 +64,7 @@
 {{- end }}
 {{- $genesis := dict }}
 {{- if $unified }}
-{{- $genesis = dict "identity" (include "iori.kindUnifiedWALTemplateIdentity" $) "ownerWorkload" "iori-proxy" }}
+{{- $genesis = dict "identity" (include "iori.kindUnifiedWALTemplateIdentity" $) "ownerWorkload" (include "iori.walControllerAccount" $) }}
 {{- else if .walGenesisSQL }}
 {{- $genesis = include "iori.walGenesisIntake" $ | fromJson }}
 {{- end }}

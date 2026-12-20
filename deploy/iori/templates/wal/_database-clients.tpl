@@ -42,22 +42,6 @@ true
 {{- end -}}
 {{- end -}}
 
-{{- define "iori.databaseClientsContainer" -}}
-- name: {{ ternary "open-database-clients" "wait-database-clients" .open }}
-  image: {{ required "walOwner.image is required for the database fence" .root.Values.walOwner.image | quote }}
-  imagePullPolicy: IfNotPresent
-  args: [database-clients, --config, /var/run/iori/database-clients/config.json{{ if .open }}, --open{{ end }}]
-  securityContext:
-    allowPrivilegeEscalation: false
-    readOnlyRootFilesystem: true
-    capabilities: {drop: ["ALL"]}
-  resources:
-    requests: {cpu: 20m, memory: 24Mi}
-    limits: {cpu: 250m, memory: 80Mi}
-  volumeMounts:
-    - {name: database-clients, mountPath: /var/run/iori/database-clients, readOnly: true}
-{{- end -}}
-
 {{- define "iori.databaseClientsVolume" -}}
 {{- $root := . -}}
 {{- if hasKey . "root" -}}

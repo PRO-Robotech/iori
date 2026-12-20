@@ -38,6 +38,7 @@ const (
 var errGenesisPublicationClaimed = errors.New("WAL genesis publication was already claimed on the original SQL intake")
 
 type genesisConfig struct {
+	AssignmentController       bool                               `json:"assignmentController,omitempty"`
 	TemplateIdentity           string                             `json:"templateIdentity,omitempty"`
 	Origin                     string                             `json:"origin"`
 	CAFile                     string                             `json:"caFile"`
@@ -74,17 +75,6 @@ type genesisIntakeData struct {
 type genesisIntake struct {
 	genesisIntakeData
 	Identity string `json:"identity"`
-}
-
-// PublishKindWALGenesis completes the protected one-shot Kind publication.
-func PublishKindWALGenesis(ctx context.Context, path string) (kubeobserve.ResourceVersion, error) {
-	ctx, cancel := context.WithTimeout(ctx, genesisDeadline)
-	defer cancel()
-	config, err := readGenesisJSON[genesisConfig](path)
-	if err != nil {
-		return "", errors.New("WAL genesis configuration is invalid")
-	}
-	return config.publish(ctx)
 }
 
 func readGenesisJSON[T any](path string) (T, error) {
@@ -220,20 +210,26 @@ func (c genesisConfig) databases() (genesisDatabases, error) {
 	return result, nil
 }
 
-func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion, error) {
+func (c genesisConfig) publish(ctx context.Context, pinned *genesisIntake) (kubeobserve.ResourceVersion, error) {
 	admission, err := c.kubernetesAdmission(genesisIntake{})
 	if err != nil {
 		return "", err
 	}
-	intake, err := c.openIntake(ctx, admission, true)
+	intake, err := c.openIntake(ctx, admission, pinned.Identity == "")
 	if err != nil {
 		return "", err
+	}
+	if pinned.Identity == "" {
+		*pinned = intake
+	} else if *pinned != intake {
+		return "", errors.New("WAL controller observed a replacement installation")
 	}
 	admission.UID = intake.AdmissionUID
 	closed, err := kubeobserve.VerifyInitialClosedWALAdmission(ctx, admission)
 	if err != nil || closed != intake.closedAdmission() {
-		if published, readErr := c.verifyPublished(ctx, admission, intake, intake.closedAdmission()); readErr == nil {
-			return published, nil
+		published, readErr := c.verifyPublished(ctx, admission, intake, intake.closedAdmission())
+		if readErr == nil || errors.Is(readErr, kubeobserve.ErrKindWALWithdrawn) {
+			return published, readErr
 		}
 		return "", errors.New("WAL genesis original closed admission is unavailable")
 	}

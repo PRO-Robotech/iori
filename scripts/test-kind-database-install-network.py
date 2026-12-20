@@ -333,6 +333,10 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertTrue(selects({"matchLabels": signer}, labels(iori["Deployment", lease])))
         self.assertFalse(permits_pod(iori["NetworkPolicy", "iori-wal-genesis-fence"], "ingress",
                                     "prt-iori", "prt-iori", signer, 5432))
+        fence = iori["NetworkPolicy", "iori-wal-genesis-fence"]
+        self.assertTrue(permits_pod(fence, "ingress", "prt-iori", "prt-iori", labels(controller), 5432))
+        self.assertFalse(permits_pod(fence, "ingress", "prt-iori", "prt-iori", labels(iori["Deployment", "iori-proxy"]), 5432))
+        self.assertFalse(permits_pod(fence, "ingress", "prt-iori", "prt-iori", labels(iori["Deployment", "iori-api"]), 5432))
         self.assertEqual(client_config["clients"][-1], signer)
         self.assertEqual(client_config["clients"].count(signer), 1)
         self.assertTrue(any(json.dumps(signer, sort_keys=True, separators=(",", ":")) in check["expression"]

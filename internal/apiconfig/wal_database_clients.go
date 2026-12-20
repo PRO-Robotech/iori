@@ -12,6 +12,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
+const kindDatabaseClientsPath = "/var/run/iori/database-clients/config.json"
+
 type databaseClientsConfig struct {
 	TemplateIdentity     string              `json:"templateIdentity,omitempty"`
 	Origin               string              `json:"origin"`
@@ -28,12 +30,16 @@ type databaseClientsConfig struct {
 	MigrationIssuer      bool                `json:"migrationIssuer,omitempty"`
 }
 
-// ConfigureKindDatabaseClients checks or opens the exact installed SQL policy.
-func ConfigureKindDatabaseClients(ctx context.Context, path string, open bool) error {
+// WaitForKindDatabaseClients is the read-only gate used by SQL migrations.
+func WaitForKindDatabaseClients(ctx context.Context) error {
+	return reconcileKindDatabaseClients(ctx, nil)
+}
+
+func reconcileKindDatabaseClients(ctx context.Context, pinned *genesisIntake) error {
 	ctx, cancel := context.WithTimeout(ctx, genesisDeadline)
 	defer cancel()
 
-	config, err := readGenesisJSON[databaseClientsConfig](path)
+	config, err := readGenesisJSON[databaseClientsConfig](kindDatabaseClientsPath)
 	if err != nil {
 		return errors.New("Kind PostgreSQL client policy configuration is invalid")
 	}
@@ -48,13 +54,16 @@ func ConfigureKindDatabaseClients(ctx context.Context, path string, open bool) e
 		return err
 	}
 	var intake genesisIntake
-	if open && config.TemplateIdentity != "" {
+	if pinned != nil && config.TemplateIdentity != "" {
 		intake, err = genesis.openIntake(ctx, admission, false)
 	} else {
 		intake, err = genesis.pinnedIntake()
 	}
 	if err != nil {
 		return err
+	}
+	if pinned != nil && *pinned != intake {
+		return errors.New("PostgreSQL client policy does not match the WAL installation")
 	}
 	admission.UID = intake.AdmissionUID
 	policy := kubeobserve.KindDatabaseClientsConfig{
@@ -64,9 +73,8 @@ func ConfigureKindDatabaseClients(ctx context.Context, path string, open bool) e
 		QualificationCapture: config.QualificationCapture,
 		MigrationIssuer:      config.MigrationIssuer,
 	}
-	// An open attempt issues at most one CAS. If its outcome is uncertain,
-	// Kubernetes restarts the init container and it checks the stored policy.
-	if open {
+	// Only the controller may submit a CAS, once per observed state.
+	if pinned != nil {
 		return kubeobserve.EnsureKindDatabaseClients(ctx, policy, true)
 	}
 	poll := time.NewTicker(genesisRetry)

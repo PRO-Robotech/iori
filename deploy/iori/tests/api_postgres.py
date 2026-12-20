@@ -32,13 +32,14 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
         migration = next(container for container in pod["initContainers"] if container["name"] == "iori-migrate")
         main, = pod["containers"]
         self.assertEqual(main["name"], "iori-api")
-        self.assertEqual(migration["restartPolicy"], "Always")
+        self.assertNotIn("restartPolicy", migration)
+        self.assertTrue({"startupProbe", "readinessProbe", "ports"}.isdisjoint(migration))
         self.assertEqual(migration["args"], [
-            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt", "--sidecar",
+            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt", "--require-wal",
         ])
         self.assertEqual(main["args"], ["--config", "/var/run/iori/api/config.json", "--kubernetes"])
         self.assertEqual([container["name"] for container in pod["initContainers"]],
-                         ["openbao-agent", "wait-database-clients", "iori-migrate"])
+                         ["openbao-agent", "iori-migrate"])
         self.assertFalse({kind for kind, _ in docs} & {"Job", "Pod", "Secret"})
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         for container, volume_name, mount, user, dsn, ca, certificate in (

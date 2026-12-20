@@ -216,10 +216,16 @@ func TestUnifiedWALAdmissionPersistsOriginalPlacementInCAS(t *testing.T) {
 
 func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		change func(genesisFixture)
+		name       string
+		controller bool
+		change     func(genesisFixture)
 	}{
 		{name: "closed then ready"},
+		{name: "controller is the initial database peer", controller: true},
+		{name: "proxy cannot also be the initial controller peer", controller: true, change: func(f genesisFixture) {
+			fence := f.part(testGenesisPolicyURL + "/" + genesisFenceName)
+			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-controller", "iori-proxy"))
+		}},
 		{name: "different SQL reference", change: func(f genesisFixture) {
 			initdb := f.part(testGenesisClusterURL, "spec", "bootstrap", "initdb", "postInitApplicationSQLRefs")
 			initdb["configMapRefs"].([]genesisTestObject)[1]["name"] = "untrusted-script"
@@ -248,7 +254,11 @@ func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t 
 			fence := f.part(testGenesisPolicyURL)["items"].([]genesisTestObject)[0]
 			fence["apiVersion"], fence["kind"] = genesisNetworkVersion, "NetworkPolicy"
 			unifiedFixtureOwnership(fence["metadata"].(genesisTestObject))
-			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-wal-owner", "iori-proxy"))
+			publisher := "iori-proxy"
+			if tc.controller {
+				publisher = "iori-controller"
+			}
+			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-wal-owner", publisher))
 			f.objects[testGenesisPolicyURL+"/"+genesisFenceName] = fence
 			if tc.change != nil {
 				tc.change(f)
@@ -256,6 +266,7 @@ func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t 
 			config := f.config(t)
 			config.UnifiedInstallation = true
 			config.OwnerWorkload = KindWALGenesisProxy
+			config.AssignmentController = tc.controller
 			uid, err := ReadInitialKindWALGenesisCluster(t.Context(), config)
 			if tc.change != nil {
 				if err == nil {

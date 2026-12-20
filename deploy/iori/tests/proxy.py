@@ -940,12 +940,11 @@ class ProxyRenderTests(unittest.TestCase):
         pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "iori-proxy")
         owner, = pod["containers"]
-        start, = pod["initContainers"]
+        self.assertFalse(pod.get("initContainers"))
         self.assertEqual(owner["image"], IMAGE)
-        self.assertEqual(start["image"], values["walOwner"]["image"])
-        self.assertEqual(start["args"], ["genesis", "--config", "/var/run/iori/wal-genesis/config.json"])
-        self.assertEqual([mount["name"] for mount in start["volumeMounts"]], ["genesis-material"])
-        self.assertNotIn("genesis-material", [mount["name"] for mount in owner["volumeMounts"]])
+        self.assertEqual(owner["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller"])
+        self.assertIn({"name": "genesis-material", "mountPath": "/var/run/iori/wal-genesis", "readOnly": True},
+                      owner["volumeMounts"])
         self.assertEqual(pod["nodeSelector"]["kubernetes.io/hostname"], "iori-control-plane")
         volumes = {item["name"]: item for item in pod["volumes"]}
         init_sources = volumes["genesis-material"]["projected"]["sources"]
@@ -1615,14 +1614,18 @@ data:
         self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod"})
         proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
-        self.assertEqual([c["name"] for c in proxy["initContainers"]], ["genesis", "open-database-clients"])
+        self.assertFalse(proxy.get("initContainers"))
         self.assertEqual([c["name"] for c in api["initContainers"]],
-                         ["openbao-agent", "wait-database-clients", "iori-migrate"])
-        self.assertNotIn("--open", api["initContainers"][1]["args"])
-        self.assertIn("--open", proxy["initContainers"][1]["args"])
+                         ["openbao-agent", "iori-migrate"])
+        self.assertIn("--require-wal", api["initContainers"][1]["args"])
+        self.assertNotIn("--authorize-clients", api["initContainers"][1]["args"])
+        self.assertEqual(proxy["containers"][0]["args"][-2:], ["--wal-controller", "--wal-clients"])
+        for stage in (proxy["containers"][0], api["initContainers"][1]):
+            access, = [m for m in stage["volumeMounts"] if m["name"] == "database-clients"]
+            self.assertEqual(access, {"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
+        for container in api["containers"]:
+            self.assertNotIn("database-clients", [m["name"] for m in container["volumeMounts"]])
         for pod in api, proxy:
-            for container in pod["containers"]:
-                self.assertNotIn("database-clients", [m["name"] for m in container["volumeMounts"]])
             sources = next(v for v in pod["volumes"] if v["name"] == "database-clients")["projected"]["sources"]
             self.assertEqual([list(source)[0] for source in sources],
                              ["configMap", "configMap", "configMap", "serviceAccountToken"])
@@ -1691,7 +1694,7 @@ data:
         self.assertEqual(service["type"], "ClusterIP")
         self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "vault-proof", "protocol": "TCP"}])
         self.assertEqual([container["name"] for container in pod["initContainers"]],
-                         ["openbao-agent", "genesis", "open-database-clients"])
+                         ["openbao-agent"])
         container, = pod["containers"]
         self.assertIn({"name": "vault-proof", "containerPort": 12443, "protocol": "TCP"}, container["ports"])
         for init in pod["initContainers"]:

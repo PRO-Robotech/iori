@@ -199,7 +199,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
             self.add_installed_resource(kind, resources[kind, name], RELEASE)
         return resources
 
-    def test_wal_uses_public_dsns_and_confines_genesis_identity_to_init(self):
+    def test_wal_uses_public_dsns_and_confines_genesis_identity_to_controller(self):
         resources = self.install_kind_database()
         self.install_wal_placement(resources["Cluster", RELEASE])
         self.install_wal_trust()
@@ -212,8 +212,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
             },
         })
         pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        self.assertIn("genesis-material", [mount["name"] for mount in pod["initContainers"][0]["volumeMounts"]])
-        self.assertNotIn("genesis-material", [mount["name"] for mount in pod["containers"][0]["volumeMounts"]])
+        self.assertFalse(pod.get("initContainers"))
+        self.assertIn("--wal-controller", pod["containers"][0]["args"])
+        self.assertIn("genesis-material", [mount["name"] for mount in pod["containers"][0]["volumeMounts"]])
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         connections = resources["ConfigMap", "iori-wal-postgres-connections"]
         self.assertTrue(connections["immutable"])

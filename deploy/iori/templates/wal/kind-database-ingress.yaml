@@ -25,22 +25,25 @@
 {{- $ownerRevision := required "Kind Iori API requires the pinned walOwner.sourceRevision" $walOwner.sourceRevision -}}
 {{- $spec := dig "spec" "template" "spec" (dict) $ownerDeployment -}}
 {{- $serving := list -}}
+{{- $expectedArgs := list "postgres-wal" "--config" "/var/run/iori/wal-owner/config.json" "--wal-controller" -}}
+{{- if $isProxy -}}
+  {{- $expectedArgs = list "proxy" "--config" "/var/run/iori/proxy/config.json" "--wal-controller" -}}
+{{- end -}}
 {{- range $spec.containers -}}
-  {{- if and (eq .name $workload) (or (not $isProxy) (deepEqual .args (list "proxy" "--config" "/var/run/iori/proxy/config.json"))) -}}
+  {{- if and (eq .name $workload) (deepEqual .args $expectedArgs) -}}
     {{- $serving = append $serving .image -}}
   {{- end -}}
 {{- end -}}
-{{- $starting := list -}}
 {{- range $spec.initContainers -}}
-  {{- if and (eq .name "genesis") (or (not $isProxy) (deepEqual .args (list "genesis" "--config" "/var/run/iori/wal-genesis/config.json"))) -}}
-    {{- $starting = append $starting .image -}}
+  {{- if or (eq .name "genesis") (has "--wal-controller" (.args | default list)) -}}
+    {{- fail "Kind WAL reconciliation belongs to the controller, never to an init container" -}}
   {{- end -}}
 {{- end -}}
 {{- if not (and $walOwner.enabled
                  (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $ownerImage)
 	                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $servingImage)
                  (regexMatch `^[a-f0-9]{40}$` $ownerRevision)
-	                 (deepEqual $serving (list $servingImage)) (deepEqual $starting (list $ownerImage))
+	                 (deepEqual $serving (list $servingImage))
                  (eq (dig "spec" "template" "metadata" "labels" "app.kubernetes.io/version" "" $ownerDeployment) $ownerRevision)
 	                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) $workload)
                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $ownerMetadata) $namespace)

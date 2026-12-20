@@ -615,9 +615,15 @@ spec:
 {{- if $wal -}}
   {{- $genesis := $wal.genesis | toJson -}}
   {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
+  {{- if not $wal.genesis.assignmentController -}}
   {{- $genesisSource := dict "configMap" (dict "name" $genesisName) -}}
   {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
-  {{- $volumes = append $volumes $genesisVolume }}
+  {{- $volumes = append $volumes $genesisVolume -}}
+  {{- $mounts = append $mounts (dict "name" "genesis-material" "mountPath" $wal.genesisMount "readOnly" true) -}}
+  {{- if include "iori.singleReleaseKindDatabase" . -}}
+    {{- $mounts = append $mounts (dict "name" "database-clients" "mountPath" "/var/run/iori/database-clients" "readOnly" true) -}}
+  {{- end -}}
+  {{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -771,7 +777,7 @@ spec:
       {{- with $pullSecrets }}
       imagePullSecrets: {{ . | uniq | toYaml | nindent 8 }}
       {{- end }}
-      {{- if or $wal $databaseV2Agent }}
+      {{- if or $openBaoAgent $databaseV2Agent }}
       initContainers:
         {{- if $openBaoAgent }}
         {{- list $openBaoAgent.container | toYaml | nindent 8 }}
@@ -779,18 +785,12 @@ spec:
         {{- if $databaseV2Agent }}
         {{- list $databaseV2Agent.container | toYaml | nindent 8 }}
         {{- end }}
-        {{- if $wal }}
-        {{- include "iori.walGenesisContainer" $wal | nindent 8 }}
-        {{- if include "iori.singleReleaseKindDatabase" . }}
-        {{- include "iori.databaseClientsContainer" (dict "root" . "open" true) | nindent 8 }}
-        {{- end }}
-        {{- end }}
       {{- end }}
       containers:
         - name: {{ $name }}
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [proxy, --config, /var/run/iori/proxy/config.json]
+          args: [proxy, --config, /var/run/iori/proxy/config.json{{ if and $wal (not $wal.genesis.assignmentController) }}, --wal-controller{{ if include "iori.singleReleaseKindDatabase" . }}, --wal-clients{{ end }}{{ end }}]
           {{- if (.Values.kindApplication | default dict).enabled }}
           env:
             - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
@@ -808,7 +808,7 @@ spec:
           startupProbe:
             tcpSocket: {port: {{ $readyPort }}}
             periodSeconds: 2
-            failureThreshold: 30
+            failureThreshold: {{ if $wal }}180{{ else }}30{{ end }}
           readinessProbe:
             tcpSocket: {port: {{ $readyPort }}}
             periodSeconds: 5
@@ -833,7 +833,7 @@ spec:
         {{- if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
         {{- end }}
-        {{- if include "iori.singleReleaseKindDatabase" . }}
+        {{- if and (include "iori.singleReleaseKindDatabase" .) (not $wal.genesis.assignmentController) }}
         {{- include "iori.databaseClientsVolume" (dict "root" .) | nindent 8 }}
         {{- end }}
         {{- $volumes | toYaml | nindent 8 }}

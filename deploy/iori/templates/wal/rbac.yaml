@@ -2,6 +2,7 @@
 {{- $wal := .Values.walAdmission | default dict }}
 {{- $name := $wal.name | default "iori-mvp" }}
 {{- $workload := include "iori.walOwnerWorkload" . }}
+{{- $publisher := include "iori.walControllerAccount" . }}
 {{- $unified := include "iori.kindUnifiedWALInstallation" . }}
 {{- $identity := "" }}
 {{- if $unified }}
@@ -24,6 +25,12 @@ rules:
     resources: [waladmissions]
     resourceNames: [{{ $name | quote }}]
     verbs: [get]
+  {{- if $unified }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [iori-wal-genesis-intake]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -77,7 +84,7 @@ spec:
         scope: Namespaced
   matchConditions:
     - name: wal-owner
-      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" .Release.Namespace "workload" $workload) | quote }}
+      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" .Release.Namespace "workload" $publisher) | quote }}
   validations:
     - expression: {{ include "iori.walGenesisTransition" (dict "namespace" .Release.Namespace "admission" $name) | quote }}
       message: The WAL owner can only publish the original Kind admission once.
@@ -129,7 +136,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     namespace: {{ .Release.Namespace | quote }}
-    name: {{ $workload }}
+    name: {{ $publisher }}
 {{- if $unified }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -150,7 +157,7 @@ metadata:
   name: iori-wal-genesis-intake
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-wal-genesis-intake}
 subjects:
-  - {kind: ServiceAccount, namespace: {{ .Release.Namespace | quote }}, name: {{ $workload | quote }}}
+  - {kind: ServiceAccount, namespace: {{ .Release.Namespace | quote }}, name: {{ $publisher | quote }}}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -171,7 +178,7 @@ spec:
         scope: Namespaced
   matchConditions:
     - name: publisher
-      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" .Release.Namespace "workload" $workload) | quote }}
+      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" .Release.Namespace "workload" $publisher) | quote }}
   validations:
     - expression: >-
         request.namespace == {{ .Release.Namespace | toJson }} && request.name == 'iori-wal-genesis-intake' &&

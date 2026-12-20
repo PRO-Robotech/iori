@@ -2488,6 +2488,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
     "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
     "object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"
 )
+WAL_CLIENT_POLICY_CONDITION = (
+    '!(request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" && '
+    "request.operation == 'UPDATE' && request.resource.group == 'networking.k8s.io' && "
+    "request.resource.version == 'v1' && request.resource.resource == 'networkpolicies' && "
+    "request.namespace == 'prt-iori' && request.name == 'iori-postgres-clients')"
+)
 MANAGED_HTTPS_ADMISSION_RULES = [
     {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
      "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
@@ -2511,9 +2517,11 @@ def verify_managed_https_admission_route(hook):
     require(hook.get("name") == "managed-https-create.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
             and hook.get("sideEffects") == "NoneOnDryRun" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
             and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
-            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 1
+            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 2
             and conditions[0].get("name") == "controller-or-reserved-route-resource"
-            and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION,
+            and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION
+            and conditions[1].get("name") == "separate-wal-client-policy"
+            and " ".join(conditions[1].get("expression", "").split()) == WAL_CLIENT_POLICY_CONDITION,
             "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
 
 

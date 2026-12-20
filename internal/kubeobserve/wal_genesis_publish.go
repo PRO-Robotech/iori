@@ -79,6 +79,12 @@ func readPublishedKindWALGenesis(ctx context.Context, cfg WALAdmissionConfig, ex
 	if err != nil {
 		return walGenesisState{}, err
 	}
+	// A real withdrawal retains the installation, admission UID and immutable
+	// intake. Never infer withdrawal from an I/O failure or a replacement.
+	if current.generation == 3 && current.version != expected.ResourceVersion &&
+		!current.admission.Active && current.admission.Generation == 1 && current.admission.GenesisIntakeIdentity == intakeIdentity {
+		return walGenesisState{}, ErrKindWALWithdrawn
+	}
 	if current.generation != 2 || current.version == expected.ResourceVersion ||
 		!current.admission.Active || current.admission.Generation != 1 || current.admission.GenesisIntakeIdentity != intakeIdentity {
 		return walGenesisState{}, ErrUnavailable

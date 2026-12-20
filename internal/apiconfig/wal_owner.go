@@ -84,6 +84,25 @@ type walReplicationClient struct {
 	Serial    string `json:"serial"`
 }
 
+func (c *walOwnerConfiguration) awaitKindWALPlacement(ctx context.Context) error {
+	if !c.KindInstallation.WaitForController {
+		return c.loadKindWALPlacement(ctx)
+	}
+	ctx, cancel := context.WithTimeout(ctx, genesisDeadline)
+	defer cancel()
+	for {
+		err := c.loadKindWALPlacement(ctx)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for WAL controller placement: %w", err)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
 // OpenWALOwner assembles the independent operator's mTLS listener using an
 // exact-key admission reader and read-only PostgreSQL connections.
 func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error, error) {
@@ -118,7 +137,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 		return nil, nil, err
 	}
 	if cfg.KindInstallation != nil {
-		if err := cfg.loadKindWALPlacement(ctx); err != nil {
+		if err := cfg.awaitKindWALPlacement(ctx); err != nil {
 			return nil, nil, err
 		}
 	}

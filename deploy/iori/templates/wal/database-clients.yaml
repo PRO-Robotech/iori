@@ -1,5 +1,6 @@
 {{- if include "iori.singleReleaseKindDatabase" . -}}
 {{- $name := "iori-postgres-clients" -}}
+{{- $publisher := include "iori.walControllerAccount" . -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $owner := include "iori.kindWALOwnerProfile" . | fromJson -}}
 {{- $admission := .Values.walAdmission.name -}}
@@ -85,35 +86,38 @@ spec:
         scope: Namespaced
   matchConditions:
     - name: publisher
-      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" $namespace "workload" "iori-proxy") | quote }}
+      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" $namespace "workload" $publisher) | quote }}
     - name: exact-policy
       expression: {{ printf "request.namespace == %s && request.name == %s" (toJson $namespace) (toJson $name) | quote }}
   validations:
     - expression: >-
         params.spec.installationId == {{ .Values.installationId | toJson }} &&
         params.spec.profile == 'kind-single-node' &&
-        params.spec.generation == '1' && params.spec.active &&
+        ((params.spec.generation == '1' && params.spec.active && params.metadata.generation == 2) ||
+         (params.spec.generation == '1' && !params.spec.active && params.metadata.generation == 3)) &&
         {{- if $unified }}
-        params.metadata.generation == 2 &&
         params.metadata.annotations['iori.pro-robotech.io/wal-genesis-admission-uid'] == params.metadata.uid &&
         params.metadata.annotations[{{ $intakeAnnotation | toJson }}] == {{ $intake.identity | toJson }}
         {{- else }}
         params.metadata.uid == {{ $intake.admissionUid | toJson }} &&
         params.spec.genesisIntakeIdentity == {{ $intake.identity | toJson }}
         {{- end }}
-      message: The original Kind WAL admission must be published.
+      message: Only the original Kind WAL publication or its explicit withdrawal may change the policy.
     - expression: >-
         oldObject.metadata.annotations[{{ $intakeAnnotation | toJson }}] == {{ $intake.identity | toJson }} &&
         object.metadata.annotations == oldObject.metadata.annotations &&
         object.metadata.labels == oldObject.metadata.labels &&
-        (!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0) &&
+        (params.spec.active
+          ? (!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0)
+          : (!has(object.spec.ingress) || size(object.spec.ingress) == 0)) &&
         object.spec.podSelector == oldObject.spec.podSelector &&
         object.spec.podSelector.matchLabels == {{ dict "cnpg.io/cluster" $cluster | toJson }} &&
         (!has(object.spec.podSelector.matchExpressions) || size(object.spec.podSelector.matchExpressions) == 0) &&
         object.spec.policyTypes == ['Ingress'] &&
         (!has(object.spec.egress) || size(object.spec.egress) == 0)
-      message: The database client policy can only transition from closed with its original target.
+      message: Only the original target can open from a closed policy or return to closed after withdrawal.
     - expression: >-
+        !params.spec.active ||
         size(object.spec.ingress) == 1 &&
         size(object.spec.ingress[0].ports) == 1 &&
         object.spec.ingress[0].ports[0].protocol == 'TCP' &&
@@ -124,6 +128,7 @@ spec:
     {{- range $i, $selector := $clientSelectors }}
     {{- $peer := printf "object.spec.ingress[0].from[%d]" $i }}
     - expression: >-
+        !params.spec.active ||
         size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ $peerCount }} &&
         has({{ $peer }}.podSelector) && !has({{ $peer }}.namespaceSelector) && !has({{ $peer }}.ipBlock) &&
         (!has({{ $peer }}.podSelector.matchExpressions) || size({{ $peer }}.podSelector.matchExpressions) == 0) &&
@@ -133,6 +138,7 @@ spec:
     {{- range $index, $externalPeer := $external }}
     {{- $peer := printf "object.spec.ingress[0].from[%d]" (add (len $clientSelectors) $index) }}
     - expression: >-
+        !params.spec.active ||
         size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ $peerCount }} &&
         has({{ $peer }}.namespaceSelector) && has({{ $peer }}.podSelector) && !has({{ $peer }}.ipBlock) &&
         (!has({{ $peer }}.namespaceSelector.matchExpressions) || size({{ $peer }}.namespaceSelector.matchExpressions) == 0) &&
@@ -162,7 +168,7 @@ metadata:
   namespace: {{ $namespace | quote }}
 automountServiceAccountToken: false
 {{- end }}
-{{- range $access := list (dict "name" "reader" "account" $apiAccount "verbs" (list "get")) (dict "name" "opener" "account" "iori-proxy" "verbs" (list "get" "update")) }}
+{{- range $access := list (dict "name" "reader" "account" $apiAccount "verbs" (list "get")) (dict "name" "opener" "account" $publisher "verbs" (list "get" "update")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

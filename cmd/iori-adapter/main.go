@@ -298,6 +298,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
 	modeUsage := "usage: iori-adapter " + mode + " --config PATH"
+	var walController, walClients bool
+	if mode == "proxy" {
+		flags.BoolVar(&walController, "wal-controller", false, "reconcile a standalone Kind WAL installation")
+		flags.BoolVar(&walClients, "wal-clients", false, "reconcile its database client policy")
+		modeUsage += " [--wal-controller [--wal-clients]]"
+	}
 	var receiptFile string
 	if mode == "portal-enroll" {
 		flags.StringVar(&receiptFile, "receipt-file", "", "path to retain the confirmed client ID for readiness")
@@ -306,7 +312,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, modeUsage)
 		return 0
-	} else if err != nil || *path == "" || flags.NArg() != 0 {
+	} else if err != nil || *path == "" || flags.NArg() != 0 || walClients && !walController {
 		fmt.Fprintln(stderr, modeUsage)
 		return 2
 	}
@@ -320,6 +326,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if mode == "proxy" {
 		if err := runWithOpenBaoV2Authority(ctx, kindidentity.DatabaseCurrentBindingValues, func(ctx context.Context) error {
+			if walController {
+				return apiconfig.RunWithKindWALController(ctx, walClients, func(ctx context.Context) error {
+					return runProxy(ctx, *path)
+				})
+			}
 			return runProxy(ctx, *path)
 		}); err != nil {
 			fmt.Fprintln(stderr, err)

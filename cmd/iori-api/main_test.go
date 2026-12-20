@@ -21,7 +21,9 @@ func TestRunAcceptsSeparatedServeAndMigrationFlags(t *testing.T) {
 		{"API flags in migrate mode", []string{"migrate", "--config", "/api"}, 2, "migrate --dsn-file"},
 		{"migration flags in serve mode", []string{"serve", "--dsn-file", "/dsn"}, 2, "serve --config"},
 		{"requires migration credentials", []string{"migrate"}, 1, "a DSN file and a positive timeout are required"},
-		{"sidecar requires migration credentials", []string{"migrate", "--sidecar"}, 1, "a DSN file and a positive timeout are required"},
+		{"migration always terminates", []string{"migrate", "--sidecar"}, 2, "migrate --dsn-file"},
+		{"migration cannot open the client policy", []string{"migrate", "--authorize-clients"}, 2, "migrate --dsn-file"},
+		{"missing WAL before DSN", []string{"migrate", "--require-wal", "--dsn-file", "/nonexistent"}, 1, "Cannot confirm PostgreSQL access"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
