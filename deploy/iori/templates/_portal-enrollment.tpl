@@ -155,26 +155,9 @@
 {{- if $selected -}}
   {{- include "iori.portalEnrollmentAudience" (dict "deployment" $kaname "namespace" $namespace "audience" $audience) -}}
 {{- end -}}
-{{- $mount := "/run/iori/portal-enrollment" -}}
-{{- $tokenMount := "/run/iori/portal-enrollment-kubernetes" -}}
-{{- $receiptMount := .receiptMount | default "/var/run/iori/portal-enrollment-receipt" -}}
-{{- $peerURI := printf "spiffe://%s/ns/%s/sa/kaname" $input.kanameTrustDomain $namespace -}}
-{{- $internal := printf "kaname-internal.%s.svc.cluster.local:9091" $namespace -}}
-{{- $peers := dict -}}
-{{- range $peer := list "mint" "edge" -}}
-  {{- $tls := dict "certificateFile" (printf "%s/%s.crt" $mount $peer) "keyFile" (printf "%s/%s.key" $mount $peer) "caFile" (printf "%s/kaname-ca.pem" $mount) -}}
-  {{- $_ := set $peers $peer (dict "address" $internal "peerUri" $peerURI "tls" $tls) -}}
-{{- end -}}
-{{- $kubernetes := dict "origin" $api.origin "caFile" (printf "%s/ca.crt" $tokenMount) "tokenFile" (printf "%s/token" $tokenMount)
-    "namespace" $root.Release.Namespace "release" $root.Release.Name -}}
-{{- $config := dict "version" 2 "installationId" $root.Values.installationId "clientName" $input.clientName "portalOrigin" $portal.origin
-    "issuer" $portal.kaname.issuer "audience" $audience "bootstrapAudience" $input.bootstrapAudience "selectAudience" $selected
-    "identityUrl" (printf "https://kaname.%s.svc.cluster.local:9098/iam/v1/me" $namespace) "identityCaFile" (printf "%s/kaname-ca.pem" $mount)
-    "mint" $peers.mint "edge" $peers.edge "kubernetes" $kubernetes -}}
-{{- $_ := set $kubernetes "receipt" $destination -}}
-{{- $_ := set $config "openBao" (dict "purpose" $purpose "mode" "install" "agentSocket" "/run/iori/bao-agent/oauth-enrollment.sock") -}}
+{{- $config := dict "installationId" $root.Values.installationId "clientName" $input.clientName "portalOrigin" $portal.origin
+    "issuer" $portal.kaname.issuer "audience" $audience "openBao" (dict "purpose" $purpose) -}}
 {{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
 {{- $kanameEgress := dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091) (dict "protocol" "TCP" "port" 9098)) -}}
-{{- dict "mount" $mount "tokenMount" $tokenMount "receiptMount" $receiptMount "config" ($config | mustToJson)
-    "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
+{{- dict "config" ($config | mustToJson) "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
 {{- end -}}

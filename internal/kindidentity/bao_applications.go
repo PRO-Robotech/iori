@@ -25,8 +25,8 @@ var projectionAccessors = [...]projectionAccess{
 }
 
 func authorizationControllerRole() FoundationRole {
-	const name = "openbao-authorization-controller"
-	return FoundationRole{Name: name, Namespace: openBaoNamespace, ServiceAccount: name}
+	platform := FoundationAuditor()
+	return FoundationRole{Name: "openbao-platform-authorization", Namespace: platform.Namespace, ServiceAccount: platform.ServiceAccount}
 }
 
 func authorizationControllerRules() []foundationACLRule {

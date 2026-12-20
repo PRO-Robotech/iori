@@ -12,6 +12,13 @@
     "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
     "dns" (list "iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
     "uri" "spiffe://iori-kind.local/owners/iori-managed-https-issuer") -}}
+{{- $inventory := .Files.Get "files/platform/inventory.yaml" | fromYaml -}}
+{{- range $role := include "iori.certificates.platformPortalRoles" . | mustFromJson -}}
+  {{- $cert := required (printf "missing Kaname OAuth client role %s" $role) (dig "prt-iori" "certificates" $role (dict) $inventory) -}}
+  {{- $roles = append $roles (dict "name" $role "secret" $cert.certificateName "authority" $cert.authority
+      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
+      "client" true "uri" (first $cert.uris)) -}}
+{{- end -}}
 {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 {{- if $databaseV2 -}}
   {{- $roles = concat $roles (list

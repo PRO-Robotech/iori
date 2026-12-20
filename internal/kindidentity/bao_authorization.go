@@ -4,7 +4,6 @@
 package kindidentity
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +11,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioricred"
@@ -19,20 +20,32 @@ import (
 )
 
 const (
-	authorityDir        = "/var/run/iori/bao-authority/"
-	vaultPortalClient   = "iori-cli-vault"
-	vaultPortalCallback = "https://iori-vault-portal.prt-iori.svc.cluster.local/cli/v1/oauth/callback"
+	authorizationTokenFile = "/var/run/iori/bao-portal-auth/authorization-token"
+	vaultPortalClient      = "iori-cli-vault"
+	vaultPortalCallback    = "https://iori-vault-portal.prt-iori.svc.cluster.local/cli/v1/oauth/callback"
 )
 
-// AuthorizeOpenBaoApps completes the one deferred role after enrollment. The
-// Agent owns all OpenBao credentials. The controller reads only public records.
-func AuthorizeOpenBaoApps(ctx context.Context, origin string) error {
-	api, err := openAuthorizationAPI(origin)
+// ReconcileOpenBaoAuthorization verifies the installed login and projection
+// roles, activates the deferred human role and seals the public profile.
+func ReconcileOpenBaoAuthorization(ctx context.Context, origin string) error {
+	api, err := openPlatformAPIOrigin(origin)
 	if err != nil {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	receipt, err := api.waitForVaultEnrollment(ctx, false)
+	active, err := api.consumerCANamespaceActive(ctx, "prt-iori")
+	if err != nil || !active {
+		return err
+	}
+	target, err := api.readPublicTrust(ctx, projectionProfileMap)
+	if err != nil {
+		return err
+	}
+	if target.Metadata.Labels["iori.pro-robotech.io/installation-id"] != platformInstallationID ||
+		(!target.Immutable && len(target.Data) != 0) {
+		return errors.New("invalid reservation for the OpenBao authorization profile")
+	}
+	receipt, err := api.readVaultEnrollment(ctx)
 	if err != nil {
 		return err
 	}
@@ -41,110 +54,76 @@ func AuthorizeOpenBaoApps(ctx context.Context, origin string) error {
 		return errors.New("missing or invalid immutable projection public keys")
 	}
 	cas := make(map[string]string)
-	for _, name := range []string{"openbao", "kaname-server", "projection-client"} {
-		file := name + ".ca.crt"
-		if name == "openbao" {
-			file = "openbao-ca.crt"
-		}
-		raw, err := readProjected(authorityDir + file)
+	for _, name := range []string{"openbao-server", "kaname-server", "projection-client"} {
+		raw, err := readProjected(filepath.Join(consumerCATrustDir, name+".ca.crt"))
 		if err != nil {
 			return fmt.Errorf("missing public %s trust", name)
 		}
 		cas[name] = string(raw)
 	}
 	clientID := receipt.Data["client-id"]
-	serverSPKI, err := checkPlatformServers(ctx, cas["openbao"], cas["kaname-server"], clientID)
+	serverSPKI, err := checkPlatformServers(ctx, cas["openbao-server"], cas["kaname-server"], clientID)
 	if err != nil {
 		return err
-	}
-	agent := newAuditAgentClient(baoAuditSocket)
-	defer agent.CloseIdleConnections()
-	read := func(ctx context.Context, path string) (map[string]any, error) {
-		return readBaoAudit(ctx, agent, path)
-	}
-	write := func(ctx context.Context, path string, body map[string]any) error {
-		return createHumanRole(ctx, agent, path, body)
 	}
 	_, profile, _, _, err := platformLoginDigests(cas["kaname-server"])
 	if err != nil {
 		return err
 	}
-	if err := activatePlatformLogin(ctx, authorizationAgentReader(read), write, cas["kaname-server"], clientID); err != nil {
+
+	session, close, err := openPlatformPortalSession(ctx, authorizationControllerRole(), authorizationTokenFile)
+	if err != nil {
+		return err
+	}
+	defer close()
+	read, write := authorizationRoleAccess(session, clientID)
+	if err := activatePlatformLogin(ctx, read, write, cas["kaname-server"], clientID); err != nil {
 		return err
 	}
 	raw, err := verifiedProjectionProfile(ctx, read, cas["projection-client"], profile, serverSPKI, clientID, pins.Data)
 	if err != nil {
 		return err
 	}
-	for _, input := range []publishedConfigMap{receipt, pins} {
+	for _, input := range []publishedConfigMap{receipt, pins, target} {
 		current, err := api.readPublicTrust(ctx, input.Metadata.Name)
-		if err != nil || !current.Immutable || current.Metadata.UID != input.Metadata.UID || current.Metadata.ResourceVersion != input.Metadata.ResourceVersion {
+		if err != nil || current.Immutable != input.Immutable || current.Metadata.UID != input.Metadata.UID ||
+			current.Metadata.ResourceVersion != input.Metadata.ResourceVersion {
 			return errors.New("public authorization inputs changed during activation")
 		}
 	}
 	return api.publishPublicTrust(ctx, projectionProfileMap, map[string]string{"profile.json": string(raw)})
 }
 
-// A native sidecar can have a listening socket before its first Kubernetes
-// login. Only the initial read of the existing JWT config may wait for a token.
-// The caller verifies that very response before it can create the human role.
-func authorizationAgentReader(read func(context.Context, string) (map[string]any, error)) func(context.Context, string) (map[string]any, error) {
-	first := true
-	return func(ctx context.Context, path string) (map[string]any, error) {
-		probe := first && path == platformHumanConfigPath
-		first = false
-		if !probe {
-			return read(ctx, path)
+func authorizationRoleAccess(session platformPortalSession, clientID string) (
+	func(context.Context, string) (map[string]any, error), func(context.Context, string, map[string]any) error,
+) {
+	paths := make(map[string]bool)
+	for _, rule := range authorizationControllerRules() {
+		paths[rule.path] = true
+	}
+	read := func(ctx context.Context, path string) (map[string]any, error) {
+		if !paths[path] {
+			return nil, errors.New("unexpected authorization read path")
 		}
-		startup, cancel := context.WithTimeout(ctx, platformAgentStartup)
-		defer cancel()
-		tick := time.NewTicker(platformAgentProbePeriod)
-		defer tick.Stop()
-		var last error
-		for {
-			if err := startup.Err(); err != nil {
-				return nil, errors.Join(err, last)
-			}
-			data, err := read(startup, path)
-			if startup.Err() != nil {
-				return nil, errors.Join(startup.Err(), err)
-			}
-			if !errors.Is(err, errBaoAuditForbidden) && !errors.Is(err, errBaoAuditUnavailable) {
-				return data, err
-			}
-			last = err
-			select {
-			case <-startup.Done():
-				return nil, errors.Join(startup.Err(), last)
-			case <-tick.C:
-			}
+		data, err := session.call(ctx, http.MethodGet, path, nil)
+		if path == platformHumanRolePath && errors.Is(err, errPlatformPortalNotFound) {
+			return nil, errPlatformRoleMissing
 		}
+		return data, err
 	}
-}
-
-func createHumanRole(ctx context.Context, agent *http.Client, path string, body map[string]any) error {
-	if path != platformHumanRolePath {
-		return errors.New("invalid deferred JWT role")
+	write := func(ctx context.Context, path string, body map[string]any) error {
+		expected, err := platformHumanRole(clientID)
+		if err != nil || path != platformHumanRolePath || !reflect.DeepEqual(expected, body) {
+			return errors.New("unexpected human JWT role write")
+		}
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return errors.New("cannot encode the deferred JWT role")
+		}
+		_, err = session.call(ctx, http.MethodPost, path, payload)
+		return err
 	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return errors.New("cannot encode the deferred JWT role")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/"+platformHumanRolePath, bytes.NewReader(payload))
-	if err != nil {
-		return errors.New("invalid deferred JWT role request")
-	}
-	request.Header.Set("X-Vault-Request", "true")
-	request.Header.Set("Content-Type", "application/json")
-	response, err := agent.Do(request)
-	if err != nil {
-		return errors.New("deferred JWT role Agent request failed")
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusOK {
-		return fmt.Errorf("deferred JWT role returned HTTP %d", response.StatusCode)
-	}
-	return nil
+	return read, write
 }
 
 func checkPlatformServers(ctx context.Context, baoCA, kanameCA, clientID string) (string, error) {

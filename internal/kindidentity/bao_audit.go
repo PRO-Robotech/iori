@@ -91,7 +91,7 @@ func baoFoundationAuditRoles(profile kindPKIProfile, nativeJobs bool) []baoAudit
 	for _, role := range foundationConsumerRoles() {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
 	}
-	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), foundationPlatformKeyWriter(), authorizationControllerRole()}
+	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthPublisher(), foundationKanameSigning(), foundationPlatformKeyWriter(), authorizationControllerRole()}
 	if nativeJobs {
 		fixedRoles = append(fixedRoles, nativeJobSigningRole())
 	}

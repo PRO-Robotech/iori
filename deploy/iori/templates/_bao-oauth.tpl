@@ -31,57 +31,25 @@
     {{- end -}}
   {{- end -}}
   {{- $attempt := get $data "attempt" -}}
+  {{- $scope := list "iori.portal-oauth.v2" $config.installationId $namespace $release $name $m.uid
+      $config.openBao.purpose $config.clientName $config.issuer $config.audience (get $annotations "iori.pro-robotech.io/portal-oauth-callback") -}}
+  {{- $prefix := ternary "" "pending-" (default false $current.immutable) -}}
+  {{- $attemptOK := regexMatch `^[0-9a-f]{32}$` $attempt -}}
+  {{- $complete := and (eq (len $data) 4) $attemptOK
+      (eq (get $data (printf "%sbinding" $prefix)) (toJson $scope | sha256sum))
+      (regexMatch `^ic-[0-9abcdefghjkmnpqrstvwxyz]{17}$` (get $data (printf "%sresource-id" $prefix)))
+      (regexMatch `^oic-[0-9abcdefghjkmnpqrstvwxyz]{17}$` (get $data (printf "%sclient-id" $prefix))) -}}
   {{- if $current.immutable -}}
-    {{- $scope := list "iori.portal-oauth.v2" $config.installationId $namespace $release $name $m.uid
-        $config.openBao.purpose $config.clientName $config.issuer $config.audience (get $annotations "iori.pro-robotech.io/portal-oauth-callback") -}}
-    {{- if not (and (eq (len $data) 4) (regexMatch `^[0-9a-f]{32}$` $attempt)
-                     (eq (get $data "binding") (toJson $scope | sha256sum))
-                     (regexMatch `^ic-[0-9abcdefghjkmnpqrstvwxyz]{17}$` (get $data "resource-id"))
-                     (regexMatch `^oic-[0-9abcdefghjkmnpqrstvwxyz]{17}$` (get $data "client-id"))) -}}
+    {{- if not $complete -}}
       {{- fail (printf "ConfigMap %s has an invalid immutable portal OAuth receipt" $name) -}}
     {{- end -}}
     {{- $_ := set $receipt "immutable" true -}}
-  {{- else if and $data (not (and (eq (len $data) 1) (regexMatch `^[0-9a-f]{32}$` $attempt))) -}}
+  {{- else if and $data (not (or $complete (and (eq (len $data) 1) $attemptOK))) -}}
     {{- fail (printf "ConfigMap %s has an invalid portal OAuth enrollment attempt" $name) -}}
   {{- end -}}
   {{- if $data -}}{{- $_ := set $receipt "data" $data -}}{{- end -}}
 {{- end -}}
 {{- $receipt | toJson -}}
-{{- end -}}
-
-{{- define "iori.apiBaoOAuthAgentHCL" -}}
-log_level = "warn"
-
-vault {
-  address = "https://openbao.prt-openbao.svc.cluster.local:8200"
-  ca_cert = "/etc/iori/bao-agent/ca.crt"
-  retry {
-    num_retries = -1
-  }
-}
-
-auto_auth {
-  method "kubernetes" {
-    mount_path = "auth/k8s-kind"
-    config = {
-      role = "iori-oauth-initializer"
-      token_path = "/run/iori/bao-agent-auth/token"
-    }
-  }
-}
-
-api_proxy {
-  use_auto_auth_token = "force"
-}
-
-listener "unix" {
-  address = "/run/iori/bao-agent/oauth-enrollment.sock"
-  socket_mode = "0600"
-  socket_user = "65532"
-  socket_group = "65532"
-  tls_disable = true
-  require_request_header = true
-}
 {{- end -}}
 
 {{- define "iori.projectGrantAccounts" -}}
@@ -99,9 +67,6 @@ listener "unix" {
 {{- $profiles := .profiles -}}
 {{- $namespace := $root.Release.Namespace -}}
 {{- $account := "kacho-iori-gateway" -}}
-{{- $_ := include "iori.openBaoAgentCA" $root -}}
-{{- $configData := dict "agent.hcl" (include "iori.apiBaoOAuthAgentHCL" .) -}}
-{{- $agentConfig := printf "%s-agent-%s" $account (toJson $configData | sha256sum | trunc 12) -}}
 {{- $names := list -}}
 {{- $enrollmentEgress := (get .init $profiles.primary.name).egress -}}
 {{- range $purpose := $profiles.modes -}}
@@ -111,13 +76,10 @@ listener "unix" {
     {{- fail "the OpenBao CLI login profiles must use the same Kubernetes API coordinates" -}}
   {{- end -}}
 {{- end -}}
-{{- $openBao := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
-      "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server")) -}}
 {{- $dns := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "kube-system"))
       "podSelector" (dict "matchLabels" (dict "k8s-app" "kube-dns")) -}}
-{{- $egress := concat $enrollmentEgress (list
-      (dict "to" (list $openBao) "ports" (list (dict "protocol" "TCP" "port" 8200)))
-      (dict "to" (list $dns) "ports" (list (dict "protocol" "UDP" "port" 53) (dict "protocol" "TCP" "port" 53)))) -}}
+{{- $egress := append $enrollmentEgress
+      (dict "to" (list $dns) "ports" (list (dict "protocol" "UDP" "port" 53) (dict "protocol" "TCP" "port" 53))) -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
@@ -126,14 +88,6 @@ metadata:
   name: {{ $account }}
   namespace: {{ $namespace }}
 automountServiceAccountToken: false
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $agentConfig }}
-  namespace: {{ $namespace }}
-immutable: true
-data: {{ $configData | toYaml | nindent 2 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -144,7 +98,7 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     resourceNames: {{ $names | toJson }}
-    verbs: [get, update]
+    verbs: [get]
   - apiGroups: [apps]
     resources: [deployments]
     resourceNames: [iori-api]
@@ -158,38 +112,40 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $account }}}
 subjects:
   - {kind: ServiceAccount, name: {{ $account }}, namespace: {{ $namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-platform-oauth
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: {{ $names | toJson }}
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-platform-oauth
+  namespace: {{ $namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openbao-platform-oauth}
+subjects:
+  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 {{- $gateway := "iori-gateway" -}}
 {{- $tags := dict "app.kubernetes.io/name" $gateway "app.kubernetes.io/instance" $gateway -}}
 {{- $adapter := $profiles.primary.enrollment.image -}}
 {{- $primaryInit := get .init $profiles.primary.name -}}
-{{- $settings := dict -}}
-{{- $install := false -}}
 {{- range $purpose := $profiles.modes }}
 {{- $profile := get $profiles $purpose }}
 {{- $init := get $.init $profile.name }}
 {{- if ne $adapter $profile.enrollment.image }}
   {{- fail "all OAuth profiles must use the same pinned gateway adapter" }}
 {{- end }}
-{{- $config := $init.config | mustFromJson }}
-{{- $receipt := include "iori.apiBaoOAuthReceipt" (dict "root" $root "profile" $profile "config" $config) | fromJson }}
-{{- if $receipt.immutable }}
-  {{- $_ := set $config.openBao "mode" "verify" }}
-{{- else }}
-  {{- $install = true }}
-{{- end }}
-{{- $_ := set $settings (printf "%s.json" $purpose) ($config | mustToJson) }}
+{{- $receipt := include "iori.apiBaoOAuthReceipt" (dict "root" $root "profile" $profile "config" ($init.config | mustFromJson)) | fromJson }}
 ---
 {{ $receipt | toYaml }}
 {{- end }}
-{{- $settingsName := printf "%s-oauth-%s" $gateway (toJson $settings | sha256sum | trunc 12) }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $settingsName }}
-  namespace: {{ $namespace }}
-immutable: true
-data: {{ $settings | toYaml | nindent 2 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -238,8 +194,6 @@ spec:
   selector: {{ $tags | toYaml | nindent 4 }}
   ports: [{name: public, port: 443, targetPort: public, protocol: TCP}]
 ---
-{{- /* OrderedReady prevents concurrent minting on the initial cold start.
-       The durable receipt and KV CAS still fence every replay. */}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -283,23 +237,6 @@ spec:
             limits: {cpu: 250m, memory: 128Mi}
           volumeMounts:
             - {name: kube-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
-            - {name: adapter, mountPath: /var/run/iori/hook}
-        - name: gateway-oauth
-          image: {{ include "iori.openBaoAgentImage" $root | quote }}
-          imagePullPolicy: IfNotPresent
-          command: [/run/iori/hook/iori-adapter]
-          args: [gateway-oauth]
-          securityContext: {{ $security | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 50m, memory: 64Mi}
-            limits: {cpu: 500m, memory: 256Mi}
-          volumeMounts:
-            - {name: adapter, mountPath: /run/iori/hook, readOnly: true}
-            - {name: enrollment, mountPath: {{ $primaryInit.mount | quote }}, readOnly: true}
-            - {name: kube-api, mountPath: {{ $primaryInit.tokenMount | quote }}, readOnly: true}
-            - {name: agent-config, mountPath: /etc/iori/bao-agent, readOnly: true}
-            - {name: agent-auth, mountPath: /run/iori/bao-agent-auth, readOnly: true}
-            - {name: agent-socket, mountPath: /run/iori/bao-agent}
       containers:
         - name: iori-gateway
           image: {{ $adapter | quote }}
@@ -331,8 +268,6 @@ spec:
           volumeMounts:
             - {name: gateway, mountPath: /var/run/iori/gateway, readOnly: true}
       volumes:
-        - name: adapter
-          emptyDir: {sizeLimit: 128Mi}
         - name: gateway
           projected:
             defaultMode: 0440
@@ -352,35 +287,6 @@ spec:
                   optional: true
                   items: [{key: client-id, path: {{ $purpose }}.id}]
               {{- end }}
-        - name: enrollment
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap:
-                  name: {{ $settingsName }}
-              {{- if $install }}
-              {{- include "iori.caIssuerSources" (dict "kaname-ca.pem" "kaname-server") | fromJsonArray | toYaml | nindent 14 }}
-              - secret:
-                  name: {{ include "iori.baoCertificateSecret" "iori-oauth-mint" }}
-                  items: [{key: tls.crt, path: mint.crt}, {key: tls.key, path: mint.key}]
-              - secret:
-                  name: {{ include "iori.baoCertificateSecret" "kaname-internal" }}
-                  items: [{key: tls.crt, path: edge.crt}, {key: tls.key, path: edge.key}]
-              {{- end }}
-        - name: agent-config
-          projected:
-            sources:
-              - configMap:
-                  name: {{ $agentConfig }}
-                  items: [{key: agent.hcl, path: agent.hcl}]
-              {{- include "iori.caIssuerSources" (dict "ca.crt" "openbao-server") | fromJsonArray | toYaml | nindent 14 }}
-        - name: agent-socket
-          emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        - name: agent-auth
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken: {audience: "iori://kind/iori-oauth-initializer", expirationSeconds: 600, path: token}
         - name: kube-api
           projected:
             defaultMode: 0440

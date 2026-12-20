@@ -309,10 +309,6 @@ func (api *kubernetesAPI) requestAt(ctx context.Context, method string, endpoint
 	if response.Request.URL.String() != endpoint.String() {
 		return status, errors.New("the pinned Kubernetes API rejected the Kind identity request")
 	}
-	if method == http.MethodGet && path == vaultAuthorizationReceiptPath &&
-		status == http.StatusForbidden && isAuthorizationReceiptBindingPending(response) {
-		return status, errAuthorizationReceiptBindingPending
-	}
 	if status == http.StatusNotFound && method == http.MethodGet {
 		return status, errKubernetesNotFound
 	}

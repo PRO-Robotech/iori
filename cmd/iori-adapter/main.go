@@ -28,7 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -69,7 +69,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "public-gateway" || mode == "prepare-gateway" || mode == "gateway-oauth" {
+	if mode == "public-gateway" || mode == "prepare-gateway" {
 		if (mode == "prepare-gateway" && len(args) != 2) || (mode != "prepare-gateway" && len(args) != 1) {
 			fmt.Fprintln(stderr, usage)
 			return 2
@@ -81,10 +81,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			defer cancel()
 			err = kindidentity.WaitForPlatformKeyConsumer(attempt, "prt-iori", &args[1])
 			if err == nil {
-				err = adapterstage.Install("/var/run/iori/hook")
+				err = apiconfig.WaitForGatewayOAuthReceipts(attempt, args[1])
 			}
-		case "gateway-oauth":
-			err = apiconfig.BootstrapGatewayClients(ctx)
 		case "public-gateway":
 			err = platformgateway.Run(ctx)
 		}
@@ -122,30 +120,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err := runWithOpenBaoV2Authority(ctx, kindidentity.DatabaseCurrentBindingAudit, func(ctx context.Context) error {
 			return runBaoController(ctx, args[1], stderr)
 		}); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
-	}
-	if mode == "wait-openbao-vault-enrollment" {
-		if len(args) != 2 {
-			fmt.Fprintln(stderr, usage)
-			return 2
-		}
-		if err := kindidentity.WaitOpenBaoVaultEnrollment(ctx, args[1]); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
-	}
-	if mode == "openbao-authorization-controller" {
-		if len(args) != 2 {
-			fmt.Fprintln(stderr, usage)
-			return 2
-		}
-		attempt, cancel := context.WithTimeout(ctx, 9*time.Minute)
-		defer cancel()
-		if err := kindidentity.AuthorizeOpenBaoApps(attempt, args[1]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

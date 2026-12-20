@@ -123,12 +123,52 @@ func (r OAuthEnrollmentCredentials) Valid() bool {
 		kanameauthority.ValidInteractiveClientSecret(string(r.Client.ClientSecret))
 }
 
-// OAuthEnrollmentStore talks only to the dedicated auto-auth Agent for the
-// enrollment Job. Its policy grants read and create on the exact data paths,
-// and read on their metadata paths. No workload mounts this socket.
+// OAuthEnrollmentStore uses the dedicated auto-auth Agent for standalone
+// portal enrollment. The platform controller uses the write-only publisher.
 type OAuthEnrollmentStore struct {
-	agent  agentStore
-	prefix string
+	agent   agentStore
+	prefix  string
+	publish func(context.Context, string, string, []byte) (map[string]any, error)
+}
+
+// OAuthEnrollmentWriter can reserve a claim, persist the one-time credential
+// and check its live metadata. It cannot read a stored client secret.
+type OAuthEnrollmentWriter struct {
+	store OAuthEnrollmentStore
+}
+
+func OpenOAuthEnrollmentWriter(purpose OAuthEnrollmentPurpose,
+	request func(context.Context, string, string, []byte) (map[string]any, error),
+) (*OAuthEnrollmentWriter, error) {
+	if !purpose.Valid() || request == nil {
+		return nil, errors.New("invalid OAuth enrollment publisher")
+	}
+	return &OAuthEnrollmentWriter{store: OAuthEnrollmentStore{
+		prefix: "prt-iori/cli-oauth/" + string(purpose) + "/v1/", publish: request,
+	}}, nil
+}
+
+func (w *OAuthEnrollmentWriter) ReadClaim(ctx context.Context) (OAuthEnrollmentClaim, error) {
+	return w.store.ReadClaim(ctx)
+}
+
+func (w *OAuthEnrollmentWriter) CreateClaim(ctx context.Context, claim OAuthEnrollmentClaim) error {
+	return w.store.CreateClaim(ctx, claim)
+}
+
+func (w *OAuthEnrollmentWriter) CreateCredentials(ctx context.Context, credentials OAuthEnrollmentCredentials) error {
+	return w.store.CreateCredentials(ctx, credentials)
+}
+
+func (w *OAuthEnrollmentWriter) ConfirmCredentials(ctx context.Context) error {
+	absent, err := w.store.metadataAbsent(ctx, "credentials")
+	if err != nil {
+		return err
+	}
+	if absent {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func OpenOAuthEnrollmentStore(purpose OAuthEnrollmentPurpose, socket string) (*OAuthEnrollmentStore, error) {
@@ -307,7 +347,11 @@ func (s *OAuthEnrollmentStore) call(ctx context.Context, section, leaf string, b
 	if body != nil {
 		method = http.MethodPost
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://localhost/v1/"+Mount+"/"+section+"/"+s.prefix+leaf, bytes.NewReader(body))
+	path := Mount + "/" + section + "/" + s.prefix + leaf
+	if s.publish != nil {
+		return s.publish(ctx, method, path, body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, "http://localhost/v1/"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("invalid OAuth enrollment Agent request")
 	}

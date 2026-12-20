@@ -110,11 +110,21 @@ type OpenBaoPortalEnrollmentConfig struct {
 	Mode        platformsecrets.Mode
 }
 
-type PortalEnrollmentKV interface {
+type portalEnrollmentClaims interface {
 	ReadClaim(context.Context) (platformsecrets.OAuthEnrollmentClaim, error)
-	ReadCredentials(context.Context) (platformsecrets.OAuthEnrollmentCredentials, error)
 	CreateClaim(context.Context, platformsecrets.OAuthEnrollmentClaim) error
 	CreateCredentials(context.Context, platformsecrets.OAuthEnrollmentCredentials) error
+}
+
+type PortalEnrollmentKV interface {
+	portalEnrollmentClaims
+	ReadCredentials(context.Context) (platformsecrets.OAuthEnrollmentCredentials, error)
+}
+
+// PortalEnrollmentPublisher cannot read the private credential from OpenBao.
+type PortalEnrollmentPublisher interface {
+	portalEnrollmentClaims
+	ConfirmCredentials(context.Context) error
 }
 
 // PreparePortalClient authenticates the installer without creating a client.
@@ -123,11 +133,13 @@ type PortalEnrollmentKV interface {
 type PreparePortalClient func(context.Context, kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error)
 
 type openBaoPortalEnrollment struct {
-	cfg      OpenBaoPortalEnrollmentConfig
-	endpoint url.URL
-	http     *http.Client
-	store    PortalEnrollmentKV
-	callback string
+	cfg       OpenBaoPortalEnrollmentConfig
+	endpoint  url.URL
+	http      *http.Client
+	claims    portalEnrollmentClaims
+	store     PortalEnrollmentKV
+	publisher PortalEnrollmentPublisher
+	callback  string
 }
 
 type portalPublicReceipt struct {
@@ -144,29 +156,61 @@ type portalPublicReceipt struct {
 // observing a previous claim can publish stored credentials, never invoke
 // Kaname Create. Verify mode requires the completed, immutable receipt.
 func EnsureOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentConfig, store PortalEnrollmentKV, prepare PreparePortalClient) (string, error) {
+	if ctx == nil || store == nil {
+		return "", PortalEnrollmentConfiguration
+	}
+	p, err := openBaoPortalReceipt(cfg)
+	if err != nil {
+		return "", err
+	}
+	defer p.http.CloseIdleConnections()
+	p.claims, p.store = store, store
+	return p.reconcile(ctx, prepare)
+}
+
+// ReconcileOpenBaoPortalClient publishes the authenticated OAuth result
+// through the immutable receipt. The publisher only confirms KV metadata.
+func ReconcileOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentConfig,
+	store PortalEnrollmentPublisher, prepare PreparePortalClient,
+) (string, error) {
+	if ctx == nil || store == nil || cfg.Mode != platformsecrets.ModeBootstrap {
+		return "", PortalEnrollmentConfiguration
+	}
+	p, err := openBaoPortalReceipt(cfg)
+	if err != nil {
+		return "", err
+	}
+	defer p.http.CloseIdleConnections()
+	p.claims, p.publisher = store, store
+	return p.reconcile(ctx, prepare)
+}
+
+func openBaoPortalReceipt(cfg OpenBaoPortalEnrollmentConfig) (openBaoPortalEnrollment, error) {
 	issuer, issuerErr := ioriclient.NormalizeOrigin(cfg.Issuer)
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
 	callback := origin + cliportal.KanameOAuthCallbackPath
-	if ctx == nil || store == nil || cfg.SecretName != "" || !cfg.Purpose.Valid() || !dnsSubdomain(cfg.ReceiptName) ||
+	if cfg.SecretName != "" || !cfg.Purpose.Valid() || !dnsSubdomain(cfg.ReceiptName) ||
 		!dnsLabel.MatchString(cfg.Namespace) || !dnsLabel.MatchString(cfg.ReleaseName) ||
 		!dnsLabel.MatchString(cfg.InstallationID) || !dnsLabel.MatchString(cfg.ClientName) ||
 		issuerErr != nil || issuer != cfg.Issuer || originErr != nil || origin != cfg.PortalOrigin || len(callback) > 512 ||
 		cfg.Audience == "" || len(cfg.Audience) > 512 || !utf8.ValidString(cfg.Audience) || strings.IndexFunc(cfg.Audience, invalidPortalAudienceRune) >= 0 ||
 		(cfg.Mode != platformsecrets.ModeBootstrap && cfg.Mode != platformsecrets.ModeVerify) {
-		return "", PortalEnrollmentConfiguration
+		return openBaoPortalEnrollment{}, PortalEnrollmentConfiguration
 	}
 	endpoint, client, err := newPinnedKubernetesClient(cfg.KubernetesOrigin, cfg.RootCAs, cfg.Credential, cfg.RequestTimeout)
 	if err != nil {
-		return "", PortalEnrollmentConfiguration
+		return openBaoPortalEnrollment{}, PortalEnrollmentConfiguration
 	}
-	defer client.CloseIdleConnections()
 	endpoint.Path = "/api/v1/namespaces/" + cfg.Namespace + "/configmaps/" + cfg.ReceiptName
-	p := openBaoPortalEnrollment{cfg: cfg, endpoint: endpoint, http: client, store: store, callback: callback}
+	return openBaoPortalEnrollment{cfg: cfg, endpoint: endpoint, http: client, callback: callback}, nil
+}
+
+func (p openBaoPortalEnrollment) reconcile(ctx context.Context, prepare PreparePortalClient) (string, error) {
 	marker, metadata, err := p.read(ctx)
 	if err != nil {
 		return "", PortalEnrollmentReceiptRead
 	}
-	if marker.Immutable || len(marker.Data) != 0 || cfg.Mode == platformsecrets.ModeVerify {
+	if marker.Immutable || len(marker.Data) != 0 || p.cfg.Mode == platformsecrets.ModeVerify {
 		return p.resume(ctx, marker, metadata)
 	}
 	return p.install(ctx, marker, metadata, prepare)
@@ -177,10 +221,8 @@ func invalidPortalAudienceRune(r rune) bool {
 }
 
 func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPublicReceipt, metadata portalEnrollmentMetadata, prepare PreparePortalClient) (string, error) {
-	_, claimErr := p.store.ReadClaim(ctx)
-	credential, credentialErr := p.store.ReadCredentials(ctx)
-	clear(credential.Client.ClientSecret)
-	if !errors.Is(claimErr, platformsecrets.ErrNotFound) || !errors.Is(credentialErr, platformsecrets.ErrNotFound) {
+	_, claimErr := p.claims.ReadClaim(ctx)
+	if !errors.Is(claimErr, platformsecrets.ErrNotFound) || !p.credentialsAbsent(ctx) {
 		return "", PortalEnrollmentClaimCheck
 	}
 	if prepare == nil {
@@ -193,7 +235,7 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	claim := platformsecrets.OAuthEnrollmentClaim{Attempt: hex.EncodeToString(nonce[:]), Binding: p.binding(metadata.UID)}
 	// Bootstrap minting can provision a shared service-account key on cold
 	// start. Leave the installation pristine if the principal cannot yet be
-	// confirmed. A later Job attempt can then repeat only preparation.
+	// confirmed. A later reconciliation can then repeat only preparation.
 	create, release, err := prepare(ctx, p.spec(metadata.UID, claim.Attempt))
 	if release != nil {
 		defer release()
@@ -212,8 +254,8 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	}
 	// A lost acknowledgement or an ambiguous write result must be reconciled
 	// by reading the exact matching claim. No second CAS or RPC is attempted.
-	_ = p.store.CreateClaim(ctx, claim)
-	written, err := p.store.ReadClaim(ctx)
+	_ = p.claims.CreateClaim(ctx, claim)
+	written, err := p.claims.ReadClaim(ctx)
 	if err != nil || written != claim {
 		return "", PortalEnrollmentKVClaim
 	}
@@ -239,10 +281,22 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	if !credentials.Valid() {
 		return "", PortalEnrollmentCreateUnconfirmed
 	}
+	if p.publisher != nil {
+		return p.persistPublished(ctx, observed, current, credentials)
+	}
 	if err := p.persistCredentials(ctx, credentials); err != nil {
 		return "", err
 	}
 	return p.publish(ctx, current.UID, credentials)
+}
+
+func (p openBaoPortalEnrollment) credentialsAbsent(ctx context.Context) bool {
+	if p.publisher != nil {
+		return errors.Is(p.publisher.ConfirmCredentials(ctx), platformsecrets.ErrNotFound)
+	}
+	credential, err := p.store.ReadCredentials(ctx)
+	clear(credential.Client.ClientSecret)
+	return errors.Is(err, platformsecrets.ErrNotFound)
 }
 
 func (p openBaoPortalEnrollment) persistCredentials(ctx context.Context, credentials platformsecrets.OAuthEnrollmentCredentials) error {
@@ -265,12 +319,15 @@ func (p openBaoPortalEnrollment) persistCredentials(ctx context.Context, credent
 }
 
 func (p openBaoPortalEnrollment) resume(ctx context.Context, marker portalPublicReceipt, metadata portalEnrollmentMetadata) (string, error) {
+	if p.publisher != nil {
+		return p.resumePublished(ctx, marker, metadata)
+	}
 	attempt := marker.Data[receiptAttemptKey]
 	claim := platformsecrets.OAuthEnrollmentClaim{Attempt: attempt, Binding: p.binding(metadata.UID)}
 	if !claim.Valid() || (!marker.Immutable && (p.cfg.Mode != platformsecrets.ModeBootstrap || !marker.pending(attempt))) {
 		return "", PortalEnrollmentReceiptVerify
 	}
-	storedClaim, err := p.store.ReadClaim(ctx)
+	storedClaim, err := p.claims.ReadClaim(ctx)
 	if err != nil || storedClaim != claim {
 		return "", PortalEnrollmentRecoveryClaim
 	}
@@ -356,7 +413,8 @@ func (p openBaoPortalEnrollment) read(ctx context.Context) (portalPublicReceipt,
 	if _, err := nativecreate.DecodeObject(raw); err != nil || json.Unmarshal(raw, &marker) != nil ||
 		json.Unmarshal(marker.Metadata, &metadata) != nil || marker.APIVersion != "v1" || marker.Kind != "ConfigMap" ||
 		len(marker.BinaryData) != 0 || metadata.Name != p.cfg.ReceiptName || metadata.Namespace != p.cfg.Namespace ||
-		metadata.DeletionTimestamp != nil || !labelName.MatchString(metadata.UID) || !validVersion(metadata.ResourceVersion) ||
+		metadata.DeletionTimestamp != nil || len(metadata.OwnerReferences) != 0 || !labelName.MatchString(metadata.UID) ||
+		!validVersion(metadata.ResourceVersion) || metadata.Annotations["helm.sh/resource-policy"] != "keep" ||
 		metadata.Labels[portalInstallID] != p.cfg.InstallationID || metadata.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
 		metadata.Annotations["meta.helm.sh/release-name"] != p.cfg.ReleaseName || metadata.Annotations["meta.helm.sh/release-namespace"] != p.cfg.Namespace ||
 		metadata.Annotations[portalName] != p.cfg.ClientName || metadata.Annotations[portalIssuer] != p.cfg.Issuer ||

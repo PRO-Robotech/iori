@@ -143,9 +143,9 @@ func foundationRoleWriter() FoundationRole {
 	return FoundationRole{Name: "openbao-platform-role-writer", Namespace: auditor.Namespace, ServiceAccount: auditor.ServiceAccount}
 }
 
-func foundationOAuthInitializer() FoundationRole {
-	const name = "iori-oauth-initializer"
-	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: "kacho-iori-gateway"}
+func foundationOAuthPublisher() FoundationRole {
+	platform := FoundationAuditor()
+	return FoundationRole{Name: "openbao-platform-oauth", Namespace: platform.Namespace, ServiceAccount: platform.ServiceAccount}
 }
 
 func foundationKanameSigning() FoundationRole {
@@ -162,8 +162,8 @@ func foundationD5LeaseSigner() FoundationRole {
 	return FoundationRole{Name: "iori-d5-lease-signer", Namespace: "prt-iori", ServiceAccount: "iori-openbao-binding-lease"}
 }
 
-// The isolated gateway initializer registers each client once. The API can read the
-// result, but cannot reserve an enrollment, inspect metadata or write it.
+// The controller may create each credential once and read its version metadata.
+// Only the API reader receives the stored credentials through its Agent.
 func foundationOAuthRules(initialize bool) []foundationACLRule {
 	var rules []foundationACLRule
 	for _, purpose := range []string{"primary", "registration", "vault"} {
@@ -172,12 +172,12 @@ func foundationOAuthRules(initialize bool) []foundationACLRule {
 			rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + base + "credentials"})
 			continue
 		}
-		for _, suffix := range []string{"claim", "credentials"} {
-			rules = append(rules,
-				foundationACLRule{path: platformsecrets.Mount + "/data/" + base + suffix, capabilities: foundationCreateRead},
-				foundationACLRule{path: platformsecrets.Mount + "/metadata/" + base + suffix},
-			)
-		}
+		rules = append(rules,
+			foundationACLRule{path: platformsecrets.Mount + "/data/" + base + "claim", capabilities: foundationCreateRead},
+			foundationACLRule{path: platformsecrets.Mount + "/metadata/" + base + "claim"},
+			foundationACLRule{path: platformsecrets.Mount + "/data/" + base + "credentials", capabilities: foundationCreate},
+			foundationACLRule{path: platformsecrets.Mount + "/metadata/" + base + "credentials"},
+		)
 	}
 	return rules
 }
@@ -201,6 +201,7 @@ type foundationWrite struct {
 
 const (
 	foundationRead       = `"read"`
+	foundationCreate     = `"create"`
 	foundationCreateRead = `"create", "read"`
 	foundationUpdate     = `"update"`
 )
@@ -265,7 +266,7 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 	}
 	writes = append(writes, foundationRoleWrites(proxy.Role, proxyRules)...)
 	auditRules = append(auditRules, foundationACLRule{path: proxy.Role.Path()})
-	oauth := foundationOAuthInitializer()
+	oauth := foundationOAuthPublisher()
 	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
 	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})
 	// Signing records remain immutable. TOTP generations and operation keys

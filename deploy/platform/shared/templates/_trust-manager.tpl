@@ -14,6 +14,10 @@
 {{- if eq . "kaname-postgres.ca.crt" -}}{{ . }}{{- else -}}ca.crt{{- end -}}
 {{- end -}}
 
+{{- define "iori.certificates.platformPortalRoles" -}}
+{{- list "iori-oauth-mint" "kaname-internal" | toJson -}}
+{{- end -}}
+
 {{- define "iori.certificates.ioriBaseRoles" -}}
 {{- $roles := .root.Files.Get "files/platform/iori-base.yaml" | fromYamlArray -}}
 {{- if or (empty $roles) (ne (len $roles) (len (uniq $roles))) -}}
@@ -24,7 +28,8 @@
     {{- fail (printf "bao-certificates iori-base contains unknown certificate role %v" $role) -}}
   {{- end -}}
 {{- end -}}
-{{- $roles | sortAlpha | mustToJson -}}
+{{- $platformRoles := include "iori.certificates.platformPortalRoles" .root | mustFromJson -}}
+{{- without $roles (first $platformRoles) (last $platformRoles) | sortAlpha | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.certificates.ioriDatabaseRoles" -}}

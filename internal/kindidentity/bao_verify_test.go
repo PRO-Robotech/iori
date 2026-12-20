@@ -361,7 +361,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 		t.Fatal("published the carrier signer's key for application images")
 	}
 	public["kaname-internal.issuer.crt"] = public["iori-gateway-to-kaname-login-client.issuer.crt"]
-	for _, ns := range []string{"prt-iori", "foreign"} {
+	public["iori-gateway-to-kaname-client.issuer.crt"] = public["iori-gateway-to-kaname-login-client.issuer.crt"]
+	for _, ns := range []string{"prt-iori", "prt-openbao", "foreign"} {
 		if _, err := verifiedPublications(ns, "", "", now, read); err == nil {
 			t.Fatalf("wrong boundary accepted for %s", ns)
 		}

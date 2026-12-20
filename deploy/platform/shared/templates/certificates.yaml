@@ -34,6 +34,10 @@
   {{- fail (printf "bao-certificates.certificateProfile=%s requires prt-iori" $selection) -}}
 {{- end -}}
 {{- $roles := keys $profile.certificates | sortAlpha -}}
+{{- if eq $namespace "prt-iori" -}}
+  {{- $platformRoles := include "iori.certificates.platformPortalRoles" . | mustFromJson -}}
+  {{- $roles = without $roles (first $platformRoles) (last $platformRoles) -}}
+{{- end -}}
 {{- if $database -}}
   {{- $roles = include "iori.certificates.ioriDatabaseRoles" (dict "root" . "certificates" $profile.certificates) | mustFromJson -}}
 {{- else if $base -}}

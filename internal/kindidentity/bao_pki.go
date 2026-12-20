@@ -67,7 +67,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-observability-query-server", namespace: "prt-observability", authority: "backend-servers", dns: []string{"iori-observability-query.prt-observability.svc.cluster.local"}},
 	{name: "victoria-webhook", namespace: "prt-observability", authority: "victoria-webhook", dns: []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, operatorRSA: true},
 	{name: "kaname-server", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, uri: "spiffe://kaname.local/ns/prt-kaname/sa/kaname"},
-	{name: "kaname-internal", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"},
+	{name: "kaname-internal", namespace: "prt-openbao", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"},
 	// Kaname's login peer uses a fixed logical URI. The signing role and Secret
 	// belong to the Iori gateway's namespace.
 	{name: "iori-gateway-to-kaname-login-client", namespace: "prt-iori", authority: "kaname-login-edge", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"},
@@ -123,7 +123,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-projection-proof-profile", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-proof-profile"},
 	{name: "iori-projection-reconcile-metadata", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-reconcile-metadata"},
 	{name: "iori-projection-reconcile-profile", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-reconcile-profile"},
-	{name: "iori-oauth-mint", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
+	{name: "iori-oauth-mint", namespace: "prt-openbao", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
 	{name: "iori-api-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"internal-gw.prt-envoy.svc.cluster.local", "iori-api-private.prt-iori.svc.cluster.local", "iori-api-projection.prt-iori.svc.cluster.local", "iori-api.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api"},
 	{name: "iori-gateway-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-gateway.prt-iori.svc.cluster.local"}},
 	{name: "managed-https-issuer-server", namespace: "prt-openbao", authority: "backend-servers", dns: []string{"iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-managed-https-issuer"},
@@ -179,7 +179,6 @@ var ioriBaseCertificateRoles = [...]string{
 	"iori-gateway-server",
 	"iori-gateway-to-kaname-client",
 	"iori-gateway-to-kaname-login-client",
-	"iori-oauth-mint",
 	"iori-postgres-api",
 	"iori-postgres-migrate",
 	"iori-postgres-replication",
@@ -196,7 +195,6 @@ var ioriBaseCertificateRoles = [...]string{
 	"iori-proxy-to-api-client",
 	"iori-proxy-to-kaname-client",
 	"iori-proxy-to-postgres-client",
-	"kaname-internal",
 	"kaname-registration-reader",
 	"native-admission",
 	"vault-projection-proof-signing",

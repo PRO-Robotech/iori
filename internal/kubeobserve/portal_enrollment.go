@@ -83,6 +83,7 @@ type portalEnrollmentMetadata struct {
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp"`
 	Labels            map[string]string `json:"labels"`
 	Annotations       map[string]string `json:"annotations"`
+	OwnerReferences   []json.RawMessage `json:"ownerReferences,omitempty"`
 }
 
 // EnrollPortalClient claims one precreated Secret before calling Kaname. A

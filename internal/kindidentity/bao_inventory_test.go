@@ -42,6 +42,16 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	if err := decoder.Decode(&inventory); err != nil {
 		t.Fatal(err)
 	}
+	// The active OpenBao chart takes ownership of these two existing
+	// profiles. The archived standalone inventory remains its input.
+	for _, name := range []string{"iori-oauth-mint", "kaname-internal"} {
+		cert, ok := inventory["prt-iori"].Certificates[name]
+		if !ok {
+			t.Fatalf("missing profile for the platform portal certificate %s", name)
+		}
+		inventory["prt-openbao"].Certificates[name] = cert
+		delete(inventory["prt-iori"].Certificates, name)
+	}
 	auditFile, err := os.Open("../../deploy/platform/cnpg/files/audit-certificates.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -147,8 +157,9 @@ func TestBaoChartMatchesIoriBaseVerificationRoles(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &names); err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 37 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
-		t.Fatal("expected the same 37 sorted certificate roles in Helm and Go")
+	names = slices.DeleteFunc(names, func(name string) bool { return name == "iori-oauth-mint" || name == "kaname-internal" })
+	if len(names) != 35 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
+		t.Fatal("the active Iori chart and Go must verify the same 35 sorted certificate roles")
 	}
 	checksum := digest([]byte(strings.Join(names, "\n")))
 	if _, err := baoCertificateVerificationRoles("prt-iori", ioriBaseCertificateProfile, checksum); err != nil {

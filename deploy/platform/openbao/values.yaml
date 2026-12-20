@@ -354,10 +354,6 @@ openbao:
             from:
               - podSelector:
                   matchLabels:
-                    app.kubernetes.io/name: openbao-authorization-controller
-                    app.kubernetes.io/instance: openbao
-              - podSelector:
-                  matchLabels:
                     app.kubernetes.io/name: openbao-server-test
                     app.kubernetes.io/instance: openbao
               - namespaceSelector:
@@ -381,13 +377,6 @@ openbao:
                   matchLabels:
                     app.kubernetes.io/name: iori-controller
                     app.kubernetes.io/instance: iori-controller
-              - namespaceSelector:
-                  matchLabels:
-                    kubernetes.io/metadata.name: prt-iori
-                podSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: iori-gateway
-                    app.kubernetes.io/instance: iori-gateway
               - namespaceSelector:
                   matchLabels:
                     kubernetes.io/metadata.name: prt-cert-manager

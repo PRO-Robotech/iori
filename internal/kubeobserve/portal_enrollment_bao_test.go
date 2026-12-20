@@ -34,6 +34,7 @@ type portalOAuthFixture struct {
 	dropReply   bool
 	blockSeal   bool
 	blockClaim  bool
+	blockStage  bool
 	createError error
 	creates     atomic.Int32
 	prepared    atomic.Int32
@@ -41,13 +42,14 @@ type portalOAuthFixture struct {
 }
 
 type portalOAuthFixtureKV struct {
-	mu          sync.Mutex
-	claim       platformsecrets.OAuthEnrollmentClaim
-	credentials platformsecrets.OAuthEnrollmentCredentials
-	claims      int
-	writes      int
-	dropWrite   bool
-	dropClaim   bool
+	mu           sync.Mutex
+	claim        platformsecrets.OAuthEnrollmentClaim
+	credentials  platformsecrets.OAuthEnrollmentCredentials
+	claims       int
+	writes       int
+	privateReads int
+	dropWrite    bool
+	dropClaim    bool
 }
 
 func (s *portalOAuthFixtureKV) ReadClaim(context.Context) (platformsecrets.OAuthEnrollmentClaim, error) {
@@ -62,12 +64,22 @@ func (s *portalOAuthFixtureKV) ReadClaim(context.Context) (platformsecrets.OAuth
 func (s *portalOAuthFixtureKV) ReadCredentials(context.Context) (platformsecrets.OAuthEnrollmentCredentials, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.privateReads++
 	if s.credentials.Claim.Attempt == "" {
 		return s.credentials, platformsecrets.ErrNotFound
 	}
 	result := s.credentials
 	result.Client.ClientSecret = bytes.Clone(result.Client.ClientSecret)
 	return result, nil
+}
+
+func (s *portalOAuthFixtureKV) ConfirmCredentials(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.credentials.Claim.Attempt == "" {
+		return platformsecrets.ErrNotFound
+	}
+	return nil
 }
 
 func (s *portalOAuthFixtureKV) CreateClaim(_ context.Context, claim platformsecrets.OAuthEnrollmentClaim) error {
@@ -138,7 +150,8 @@ func newPortalOAuthFixture(t *testing.T) *portalOAuthFixture {
 		Labels: map[string]string{portalInstallID: f.cfg.InstallationID, "app.kubernetes.io/managed-by": "Helm"},
 		Annotations: map[string]string{
 			"meta.helm.sh/release-name": f.cfg.ReleaseName, "meta.helm.sh/release-namespace": f.cfg.Namespace,
-			portalName: f.cfg.ClientName, portalIssuer: f.cfg.Issuer, portalAudience: f.cfg.Audience,
+			"helm.sh/resource-policy": "keep",
+			portalName:                f.cfg.ClientName, portalIssuer: f.cfg.Issuer, portalAudience: f.cfg.Audience,
 			portalCallback: f.cfg.PortalOrigin + "/cli/v1/oauth/callback", portalPurpose: string(f.cfg.Purpose),
 		},
 	}
@@ -186,6 +199,17 @@ func (f *portalOAuthFixture) serve(t *testing.T, w http.ResponseWriter, r *http.
 				next.Data[portalClientIDKey] != testPortalClientID || next.Data[receiptResourceKey] != testPortalResourceID ||
 				!claim.Valid() {
 				t.Error("sealed receipt contains fields outside the public profile")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		} else if len(next.Data) == 4 && f.marker.pending(next.Data[receiptAttemptKey]) {
+			if f.blockStage {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			p := openBaoPortalEnrollment{cfg: f.cfg, callback: f.cfg.PortalOrigin + "/cli/v1/oauth/callback"}
+			if _, ok := p.publicReceiptData(next, f.metadata); !ok || next.Data[portalClientIDKey] != "" {
+				t.Error("unsealed OAuth data exposed a projected client ID")
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}

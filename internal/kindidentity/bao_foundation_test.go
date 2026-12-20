@@ -70,11 +70,15 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	for _, purpose := range []string{"primary", "registration", "vault"} {
 		for _, record := range []string{"claim", "credentials"} {
 			path := "prt-iori/cli-oauth/" + purpose + "/v1/" + record
-			oauth["platform-secrets/data/"+path] = `"create", "read"`
+			capabilities := `"create", "read"`
+			if record == "credentials" {
+				capabilities = `"create"`
+			}
+			oauth["platform-secrets/data/"+path] = capabilities
 			oauth["platform-secrets/metadata/"+path] = `"read"`
 		}
 	}
-	checkFoundationRole(t, plan[10:12], "iori-oauth-initializer", "prt-iori", "kacho-iori-gateway", oauth)
+	checkFoundationRole(t, plan[10:12], "openbao-platform-oauth", "prt-openbao", "openbao-platform-controller", oauth)
 	checkFoundationRole(t, plan[12:14], "kaname-signing", "prt-kaname", "kaname", map[string]string{
 		"platform-secrets/data/prt-kaname/jwks-encryption/v1":          `"read"`,
 		"platform-secrets/data/prt-kaname/second-factor-encryption/v1": `"read"`,
@@ -103,8 +107,8 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"platform-secrets/metadata/prt-iori/d5-lease-signing-public/v1":    `"read"`,
 		"platform-secrets/data/prt-iori/d5-lease-signing-public/v1":        `"read"`,
 		"auth/k8s-kind/role/kaname-signing":                                `"read"`,
-		"auth/k8s-kind/role/iori-oauth-initializer":                        `"read"`,
-		"auth/k8s-kind/role/openbao-authorization-controller":              `"read"`,
+		"auth/k8s-kind/role/openbao-platform-oauth":                        `"read"`,
+		"auth/k8s-kind/role/openbao-platform-authorization":                `"read"`,
 		"platform-secrets/config":                                          `"read"`,
 		"auth/k8s-kind/role/iori-reader":                                   `"read"`,
 		"auth/k8s-kind/role/envoy-reader":                                  `"read"`,

@@ -312,6 +312,8 @@ spec:
             - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
             - {name: role-writer-auth, mountPath: /var/run/iori/bao-role-writer-auth, readOnly: true}
             - {name: platform-key-auth, mountPath: /var/run/iori/bao-platform-key-auth, readOnly: true}
+            - {name: portal-auth, mountPath: /var/run/iori/bao-portal-auth, readOnly: true}
+            - {name: portal-enrollment, mountPath: /var/run/iori/portal-enrollment, readOnly: true}
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             - {name: kaname-model-reader, mountPath: /var/run/iori/kaname-model-reader, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
@@ -485,6 +487,31 @@ spec:
                   name: openbao-serving-ca
                   optional: true
                   items: [{key: ca.crt, path: serving-issuer.crt}]
+        - name: portal-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: iori://kind/openbao-platform-authorization
+                  expirationSeconds: 600
+                  path: authorization-token
+              - serviceAccountToken:
+                  audience: iori://kind/openbao-platform-oauth
+                  expirationSeconds: 600
+                  path: oauth-token
+        - name: portal-enrollment
+          projected:
+            defaultMode: 0440
+            sources:
+              # Bootstrap starts before the OpenBao-issued clients can exist.
+              - secret:
+                  name: tls-iori-oauth-bootstrap-to-kaname-client
+                  optional: true
+                  items: [{key: tls.crt, path: mint.crt}, {key: tls.key, path: mint.key}]
+              - secret:
+                  name: tls-iori-bootstrap-to-kaname-client
+                  optional: true
+                  items: [{key: tls.crt, path: edge.crt}, {key: tls.key, path: edge.key}]
         - name: role-writer-auth
           projected:
             defaultMode: 0440
@@ -607,6 +634,12 @@ spec:
             matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
       ports: [{protocol: TCP, port: 20443}]
     {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels: {app: kaname}
+      ports: [{protocol: TCP, port: 9091}, {protocol: TCP, port: 9097}, {protocol: TCP, port: 9098}]
     - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}}]
       ports: [{protocol: TCP, port: {{ $apiBackend.port }}}]
     - to:
