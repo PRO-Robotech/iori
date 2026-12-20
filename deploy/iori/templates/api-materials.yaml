@@ -242,11 +242,7 @@
 {{- if $publicationImage }}
   {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
   {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}
-  {{- $input := dict "image" $publicationImage "receipt" $receipt "deployment" $deployment }}
-  {{- if (.Values.kindApplication | default dict).enabled }}
-    {{- $_ := set $input "adapter" .Values.kindApplication.images.adapter }}
-  {{- end }}
-  {{- $pins := include "iori.kanamePublicationPins" $input | fromJson }}
+  {{- $pins := include "iori.kanamePublicationPins" (dict "image" $publicationImage "receipt" $receipt "deployment" $deployment) | fromJson }}
   {{- $registration := dig "runtime" "registration" (dict) $config }}
   {{- if not (and (kindIs "map" $registration) $registration) }}
     {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}

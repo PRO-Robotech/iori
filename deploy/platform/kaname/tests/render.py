@@ -127,11 +127,10 @@ kind: ConfigMap
 metadata:
   name: pinned-publication
 {{- if eq .Values.consumer "application" }}
-{{- $profile := dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment }}
-{{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment "profile" $profile) }}
+{{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment) }}
 {{- else }}
 data:
-  pins: {{ include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment "image" .Values.api.kanamePublicationImage "adapter" .Values.adapterImage) | quote }}
+  pins: {{ include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment "image" .Values.api.kanamePublicationImage) | quote }}
 {{- end }}
 ''')
 
@@ -265,6 +264,13 @@ data:
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         self.assertNotIn("receipt-kube", volumes)
         self.assertNotIn("iori-hook", volumes)
+        self.assertIn({"name": "module-manifests", "mountPath": "/etc/kaname/manifests", "readOnly": True},
+                      model["volumeMounts"])
+        self.assertEqual(volumes["module-manifests"]["projected"]["sources"], [{"configMap": {
+            "name": AUTHORITY_DELIVERY, "optional": False,
+            "items": [{"key": name, "path": name} for name in
+                      ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml")],
+        }}])
         self.assertEqual(volumes["publication-state"]["configMap"]["name"], RECEIPT)
         self.assertEqual(volumes["publication-database"]["configMap"]["name"], MODEL_DATABASE)
         self.assertFalse(pod["automountServiceAccountToken"])
@@ -431,7 +437,7 @@ data:
             return subprocess.run([
                 "helm", "template", "iori", str(self.consumer), "-n", "prt-iori", "--dry-run=server", "--disable-openapi-validation",
                 "--kubeconfig", str(self.kubeconfig), "--set-string", f"consumer={consumer}",
-                "--set-string", f"{setting}={image}", "--set-string", f"adapterImage={fixture.IMAGE}",
+                "--set-string", f"{setting}={image}",
             ], text=True, capture_output=True, timeout=30, check=False)
 
         application = render("application")
@@ -445,6 +451,16 @@ data:
         for consumer in ("application", "api"):
             with self.subTest(consumer=consumer):
                 self.assertIn("differs from its immutable owner descriptor", render(consumer, foreign).stderr)
+
+        def manifest_source(deployment):
+            spec = deployment["spec"]["template"]["spec"]
+            volume = next(volume for volume in spec["volumes"] if volume["name"] == "module-manifests")
+            return volume["projected"]["sources"][0]["configMap"]
+
+        def publish_model(deployment):
+            spec = deployment["spec"]["template"]["spec"]
+            return next(stage for stage in spec["initContainers"] if stage["name"] == "publish-model")
+
         cases = [
             (PUBLIC_PATH + IDENTITY, "owned by the kaname release",
              lambda obj: obj["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"})),
@@ -459,6 +475,17 @@ data:
              lambda obj: obj["metadata"].update({"uid": "10000000-1234-4234-8234-999999999999"})),
             (DEPLOYMENT_PATH, "Kaname Deployment must be ready",
              lambda obj: obj["status"].update({"readyReplicas": 0})),
+            (DEPLOYMENT_PATH, "requires the read-only kaname-authority-delivery manifest projection",
+             lambda obj: manifest_source(obj).update({"name": "foreign"})),
+            (DEPLOYMENT_PATH, "requires the projected manifest iori.iam.yaml",
+             lambda obj: next(item for item in manifest_source(obj)["items"] if item["key"] == "iori.iam.yaml")
+             .update({"path": "different.iam.yaml"})),
+            (DEPLOYMENT_PATH, "requires its pinned native serve, finite Goose, model startup and single private Agent",
+             lambda obj: publish_model(obj).update({"command": ["/var/run/iori/hook/iori-adapter"],
+                                                    "args": ["kaname-publication-catalog", "publish"]})),
+            *[(DEPLOYMENT_PATH, "requires its native kaname-model-installation/v1 Deployment",
+               lambda obj, profile=profile: obj["metadata"]["annotations"].update({PROFILE: profile}))
+              for profile in ("initial-full-pod-v1", "initial-full-pod-v2")],
         ]
         for path, diagnostic, mutate in cases:
             for consumer in ("application", "api"):

@@ -35,7 +35,7 @@
 {{- $api := get $root.Values.api.materialFiles "config.json" | mustFromJson -}}
 {{- $authorities := dig "runtime" "kanameAuthorities" (dict) $api -}}
 {{- $pins := include "iori.kanamePublicationPins" (dict "image" $root.Values.api.kanamePublicationImage
-      "adapter" $root.Values.kindApplication.images.adapter "receipt" (lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt")
+      "receipt" (lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt")
       "deployment" (lookup "apps/v1" "Deployment" "prt-kaname" "kaname")) | mustFromJson -}}
 {{- $leaves := dict "metadata" "iori-proxy-server" "verifier" "iori-proxy-to-database-metadata-client"
       "provider" "iori-proxy-internal-client" "registration" "iori-proxy-to-kaname-registration-client"

@@ -53,31 +53,18 @@
 {{- end -}}
 
 {{- define "iori.kindApplicationPublication" -}}
-{{- $deployment := .deployment -}}
-{{- $profile := .profile -}}
-  {{- if eq $profile "kaname-model-installation/v1" -}}
-    {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" -}}
-    {{- $_ := include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment
-                  "image" .root.Values.kindApplication.kanameImage "Values" .root.Values) -}}
-  {{- else -}}
-    {{- $receipt := include "iori.kindPublicConfig" (dict "name" "kaname-publication-receipt" "release" "kaname") | mustFromJson -}}
-    {{- $static := dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $deployment -}}
-    {{- if not (and (eq $profile "initial-full-pod-v2")
-               (eq (get $receipt "deliveryFingerprint") (include "iori.kanameProjectedPublicationFingerprint" $static))) -}}
-      {{- fail "the active Kaname installation does not seal this Kind identity" -}}
-    {{- end -}}
-  {{- end -}}
+{{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" -}}
+{{- $_ := include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" .deployment
+              "image" .root.Values.kindApplication.kanameImage) -}}
 {{- end -}}
 
 {{- define "iori.kindApplicationBindings" -}}
 {{- $unified := not (empty (include "iori.kindUnifiedWALInstallation" .)) -}}
 {{- $identity := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity" "release" (ternary "kaname" "iori-kind-identity" $unified)) | mustFromJson -}}
 {{- $published := dict -}}
-{{- $profile := "" -}}
 {{- if $unified -}}
   {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" | default dict -}}
-  {{- $profile = dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment -}}
-  {{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment "profile" $profile) -}}
+  {{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment) -}}
 {{- else -}}
   {{- $published = include "iori.kindPublicConfig" (dict "name" "kaname-publication-owner" "release" "kaname") | mustFromJson -}}
 {{- end -}}
@@ -176,7 +163,7 @@
 {{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
 {{- $release := .Values.kindApplication -}}
 {{- $kanameDigest := "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" -}}
-{{- if eq $profile "kaname-model-installation/v1" -}}
+{{- if $unified -}}
   {{- $kanameDigest = "sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979" -}}
 {{- end -}}
 {{- if not (regexMatch (printf "^[^@[:space:]]+/kaname@%s$" $kanameDigest) ($release.kanameImage | default "")) -}}
