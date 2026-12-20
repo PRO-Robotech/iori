@@ -39,6 +39,7 @@ type profile struct {
 type profileSession struct {
 	client             *ioriclient.Client
 	actor              cliintent.Actor
+	activeAccount      string
 	nativeRegistration *nativeRegistrationDriver
 }
 
@@ -87,6 +88,7 @@ func profileClient(ctx context.Context, name string, mode profileMode) (profileS
 			return session, 3, errors.New("Iori credential verification failed")
 		}
 		session.actor = credentialActor(credential)
+		session.activeAccount = credential.ActiveAccount
 		provider = actorProvider(provider, session.actor)
 	}
 	if mode == boundWithRegistration {
@@ -175,6 +177,8 @@ func credentialActor(credential ioriclient.Credential) cliintent.Actor {
 	return cliintent.Actor{SubjectID: credential.SubjectID, ClientID: credential.ClientID}
 }
 
+type specMutationAccountKey struct{}
+
 func actorProvider(provider ioriclient.CredentialProvider, actor cliintent.Actor) ioriclient.CredentialProvider {
 	return func(ctx context.Context) (ioriclient.Credential, error) {
 		credential, err := provider(ctx)
@@ -182,6 +186,9 @@ func actorProvider(provider ioriclient.CredentialProvider, actor cliintent.Actor
 			return ioriclient.Credential{}, err
 		}
 		if credentialActor(credential) != actor {
+			return ioriclient.Credential{}, cliintent.ErrIdentityMismatch
+		}
+		if account, pinned := ctx.Value(specMutationAccountKey{}).(string); pinned && account != credential.ActiveAccount {
 			return ioriclient.Credential{}, cliintent.ErrIdentityMismatch
 		}
 		return credential, nil

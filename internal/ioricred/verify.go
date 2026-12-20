@@ -286,7 +286,7 @@ func (v *Verifier) identity(raw string, claims jsonObject, now time.Time) (Verif
 		return Verified{}, ErrCredential
 	}
 	return Verified{
-		Credential:    ioriclient.Credential{Bearer: raw, SubjectID: kind + ":" + subject, ClientID: client},
+		Credential:    ioriclient.Credential{Bearer: raw, SubjectID: kind + ":" + subject, ClientID: client, ActiveAccount: account},
 		ExpiresAt:     expires,
 		ACR:           acr,
 		ActiveAccount: account,

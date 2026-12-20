@@ -74,7 +74,7 @@ func promote(ctx context.Context, session profileSession, cmd command, targetSpe
 			cancelStaging()
 			if err == nil {
 				defer journal.Close()
-				return applyIntent(ctx, session.client, journal, input, stderr)
+				return applyIntent(ctx, session, journal, input, stderr)
 			}
 			if !errors.Is(err, context.DeadlineExceeded) || sourceCtx.Err() != nil || !confirmed.FreshUntil.Before(sourceDeadline) {
 				return result, err

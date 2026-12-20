@@ -77,10 +77,32 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 	}
 }
 
-// The caller has verified the receipt and recorded it before starting a wait.
-func reportRevisionWaitGuidance(ctx context.Context, stderr io.Writer, operationID, environmentID string, revision int64) {
-	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
-	if !interactive || !ids.IsValid(operationID, "ior") || !jwsv1.ValidEnvironmentID(environmentID) || revision <= 0 {
+func revisionRecoveryInteractive(ctx context.Context, stderr io.Writer) bool {
+	if interactive, specified := ctx.Value(reservationGuidanceKey{}).(bool); specified {
+		return interactive
+	}
+	if file, ok := stderr.(*os.File); ok {
+		info, err := file.Stat()
+		return err == nil && info.Mode()&os.ModeCharDevice != 0
+	}
+	return false
+}
+
+func reportRevisionCandidateGuidance(ctx context.Context, stderr io.Writer, operationID string) error {
+	if !revisionRecoveryInteractive(ctx, stderr) || !ids.IsValid(operationID, "ior") {
+		return nil
+	}
+	if _, err := fmt.Fprintf(stderr, "Iori is about to send the write. Save this operation ID to check the outcome after reconnecting as the same user.\n"+
+		"  operation get --id %s\n"+
+		"A missing operation leaves the outcome unknown while the request may still be running.\n", operationID); err != nil {
+		return errors.New("cannot report the Iori operation ID before sending the write")
+	}
+	return nil
+}
+
+// The caller has verified the server receipt.
+func reportRevisionReceiptGuidance(ctx context.Context, stderr io.Writer, operationID, environmentID string, revision int64) {
+	if !revisionRecoveryInteractive(ctx, stderr) || !ids.IsValid(operationID, "ior") || !jwsv1.ValidEnvironmentID(environmentID) || revision <= 0 {
 		return
 	}
 	fmt.Fprintf(stderr, "Iori accepted operation %s for environment %s at revision %d.\n"+

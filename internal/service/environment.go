@@ -29,6 +29,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/replaceoperation"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -492,10 +493,14 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		return nil, orderErr
 	}
 	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
+	operationID := replaceoperation.ID(env.Address.EnvironmentID, caller.actor.SubjectID, ownerAccount, caller.idempotencyKey)
+	if operationID == "" {
+		operationID = ids.NewID("ior")
+	}
 	receipt, err := s.repo.Replace(ctx, store.ReplaceRequest{
 		Address: env.Address, SubjectID: caller.actor.SubjectID, ClientID: caller.actor.ClientID, SubjectKind: kind,
 		OwnerAccountID: ownerAccount,
-		Key:            caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
+		Key:            caller.idempotencyKey, OperationID: operationID, RequestID: caller.requestID,
 		ExpectedPlatforms: env.Platforms, ExpectedTrustedBuild: env.TrustedBuild,
 		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration, ExpectedTrustedBuildPolicyDigest: env.TrustedBuildPolicyDigest,
 	}, func(current *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {

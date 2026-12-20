@@ -7,17 +7,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/PRO-Robotech/corelib/ids"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/replaceoperation"
 )
 
 func TestRevisionWaitReportsVerifiedReceiptBeforeStatusRead(t *testing.T) {
@@ -48,6 +52,7 @@ func TestRevisionWaitReportsVerifiedReceiptBeforeStatusRead(t *testing.T) {
 
 	var malformed, expectNotice atomic.Bool
 	var posts, receiptReads, statusReads atomic.Int32
+	var announced atomic.Value
 	fixture := configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.RequestURI() {
 		case "GET " + envPath:
@@ -55,8 +60,12 @@ func TestRevisionWaitReportsVerifiedReceiptBeforeStatusRead(t *testing.T) {
 				`"specState":"absent","writePrecondition":%q}`, envID, address, cas)
 		case "POST " + envPath + ":replaceSpec":
 			posts.Add(1)
-			if log.reported.Load() || r.Header.Get("Idempotency-Key") == "" {
-				t.Error("the write must precede the recovery notice and retain its idempotency key")
+			key := r.Header.Get("Idempotency-Key")
+			candidate := replaceoperation.ID(envID, "user:fixture-user", privateAccount, key)
+			announced.Store(candidate)
+			if log.reported.Load() || candidate == "" || candidate == operationID ||
+				!strings.Contains(log.String(), "operation get --id "+candidate) || strings.Contains(log.String(), key) {
+				t.Error("the write must follow the candidate notice and precede the verified receipt notice")
 			}
 			if malformed.Load() {
 				fmt.Fprint(w, strings.Replace(receipt, operationID, remoteURL, 1))
@@ -109,7 +118,7 @@ func TestRevisionWaitReportsVerifiedReceiptBeforeStatusRead(t *testing.T) {
 		{"deploy", interactive, deploy, true, 4},
 		{"resume saved operation", interactive, resumeWait, true, 4},
 		{"noninteractive wait", noninteractive, resumeWait, false, 4},
-		{"no wait", interactive, resume, false, 0},
+		{"no wait", interactive, resume, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out.Reset()
@@ -131,6 +140,10 @@ func TestRevisionWaitReportsVerifiedReceiptBeforeStatusRead(t *testing.T) {
 				}
 			}
 			if initialReceipt == "" {
+				candidate := announced.Load().(string)
+				if strings.Contains(out.String(), candidate) || strings.Contains(diag, "Iori accepted operation "+candidate) {
+					t.Fatal("CLI confirmed its predicted ID in place of the verified server receipt")
+				}
 				initialReceipt = out.String()
 			} else if out.String() != initialReceipt {
 				t.Fatal("the recovery notice changed the JSON receipt")
@@ -153,17 +166,142 @@ func TestRevisionWaitReportsVerifiedReceiptBeforeStatusRead(t *testing.T) {
 	}
 }
 
+func TestDeployFirstResponseLostRecoverWithoutIntent(t *testing.T) {
+	const envID = "ien-0123456789abcdefg"
+	const envPath = "/iori/v1/environments/" + envID
+	const account = "acc00000000000000001"
+	const cas = "private-write-precondition"
+	dir := protectedFixtureDir(t)
+	spec := filepath.Join(dir, "worker.json")
+	intent := filepath.Join(dir, "deploy.intent.json")
+	preconditionFile := filepath.Join(dir, "precondition.json")
+	writeFixture(t, spec, []byte(`{"schemaVersion":"1","components":[{"componentId":"worker","kind":"worker"}]}`))
+	var diag revisionWaitLog
+	var id, key atomic.Value
+	var mutations, reads atomic.Int32
+	var committed atomic.Bool
+	fixture := configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == envPath+":replaceSpec":
+			mutations.Add(1)
+			writeKey := r.Header.Get("Idempotency-Key")
+			candidate := replaceoperation.ID(envID, "user:fixture-user", account, writeKey)
+			if candidate == "" || !strings.Contains(diag.String(), "operation get --id "+candidate) || strings.Contains(diag.String(), "Iori accepted") {
+				t.Error("the operation ID was missing or misreported before the write")
+			}
+			id.Store(candidate)
+			key.Store(writeKey)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error("cannot simulate a lost response")
+				return
+			}
+			_ = conn.Close()
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/operations/"):
+			if candidate, ok := id.Load().(string); !ok || r.URL.Path != "/operations/"+candidate {
+				t.Error("unexpected operation ID")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			reads.Add(1)
+			if r.Header.Get("Idempotency-Key") != "" {
+				t.Error("the operation read carried write credentials")
+			}
+			if !committed.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"code":5,"message":"not found"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"id":%q,"done":true,"createdAt":"2026-11-28T00:00:00Z","modifiedAt":"2026-11-28T00:00:00Z",`+
+				`"response":{"@type":"type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt","committedAt":"2026-11-28T00:00:00Z",`+
+				`"address":{"accountId":%q,"projectId":"project","environmentId":%q,"applicationId":"iap-0123456789abcdefg"},`+
+				`"revision":"7","result":"saved"}}`, id.Load(), account, envID)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	profiles := filepath.Join(dir, "iori", "profiles")
+	if err := os.Rename(filepath.Join(profiles, "fixture.json"), filepath.Join(profiles, "default.json")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IORI_PROFILE", "default")
+	profile, err := loadProfile(filepath.Join(profiles, "default.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, preconditionFile, fmt.Appendf(nil, `{"apiOrigin":%q,"accountId":%q,"environmentId":%q,"writePrecondition":%q}`, profile.APIURL, account, envID, cas))
+	ctx := context.WithValue(t.Context(), reservationGuidanceKey{}, true)
+	initial := context.WithValue(ctx, adminTunnelWorkspaceKey{}, dir)
+	var out bytes.Buffer
+	if code := runAttachedAdminCommand(initial, []string{"deploy", "--env", envID, "--spec", spec, "--intent-file", intent,
+		"--write-precondition-file", preconditionFile}, &out, &diag); code != 10 || out.Len() != 0 || mutations.Load() != 1 {
+		t.Fatalf("lost response returned exit %d, stdout %q, stderr %q", code, &out, &diag)
+	}
+	if !strings.Contains(diag.String(), "outcome unknown") || strings.Contains(diag.String(), key.Load().(string)) ||
+		strings.Contains(diag.String(), cas) || strings.Contains(diag.String(), fixture.token) {
+		t.Fatal("candidate notice missed the ambiguous result or disclosed private data")
+	}
+	if err := os.Remove(intent); err != nil {
+		t.Fatal(err)
+	}
+	fresh := context.WithValue(ctx, adminTunnelWorkspaceKey{}, protectedFixtureDir(t))
+	lookup := []string{"operation", "get", "--id", id.Load().(string), "-o", "json"}
+	if code := runAttachedAdminCommand(fresh, lookup, &out, &diag); code != 5 || out.Len() != 0 {
+		t.Fatalf("an in-flight operation was reported as a result: exit %d, output %q", code, &out)
+	}
+	committed.Store(true)
+	if code := runAttachedAdminCommand(fresh, lookup, &out, &diag); code != 0 || !strings.Contains(out.String(), `"revision":"7"`) ||
+		!strings.Contains(out.String(), id.Load().(string)) || mutations.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("read did not recover the exact revision: exit %d, output %q", code, &out)
+	}
+}
+
+func TestSpecWriteCredentialKeepsVerifiedAccountAndOAuthClient(t *testing.T) {
+	actor := cliintent.Actor{SubjectID: "user:writer", ClientID: "original-client"}
+	credential := ioriclient.Credential{SubjectID: actor.SubjectID, ClientID: actor.ClientID, ActiveAccount: "account"}
+	read := actorProvider(func(context.Context) (ioriclient.Credential, error) { return credential, nil }, actor)
+	ctx := context.WithValue(t.Context(), specMutationAccountKey{}, credential.ActiveAccount)
+	if _, err := read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	credential.ActiveAccount = "other-account"
+	if _, err := read(ctx); !errors.Is(err, cliintent.ErrIdentityMismatch) {
+		t.Fatalf("a changed active account was accepted: %v", err)
+	}
+	credential.ActiveAccount = "account"
+	credential.ClientID = "other-client"
+	if _, err := read(ctx); !errors.Is(err, cliintent.ErrIdentityMismatch) {
+		t.Fatalf("a changed OAuth client was accepted: %v", err)
+	}
+}
+
 type revisionWaitLog struct {
-	bytes.Buffer
+	mu       sync.Mutex
+	buffer   bytes.Buffer
 	commands []byte
 	reported atomic.Bool
 }
 
 func (log *revisionWaitLog) Write(p []byte) (int, error) {
-	if bytes.Contains(p, log.commands) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if len(log.commands) != 0 && bytes.Contains(p, log.commands) {
 		log.reported.Store(true)
 	}
-	return log.Buffer.Write(p)
+	return log.buffer.Write(p)
+}
+
+func (log *revisionWaitLog) String() string {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return log.buffer.String()
+}
+
+func (log *revisionWaitLog) Reset() {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	log.buffer.Reset()
 }
 
 func TestRevisionWaitGuidanceSuppressesInvalidTargets(t *testing.T) {
@@ -183,7 +321,7 @@ func TestRevisionWaitGuidanceSuppressesInvalidTargets(t *testing.T) {
 		{operationID, envID, -1},
 	} {
 		var diag bytes.Buffer
-		reportRevisionWaitGuidance(interactive, &diag, tc.operation, tc.env, tc.revision)
+		reportRevisionReceiptGuidance(interactive, &diag, tc.operation, tc.env, tc.revision)
 		if diag.Len() != 0 {
 			t.Errorf("invalid recovery target produced diagnostics %q", &diag)
 		}

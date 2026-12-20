@@ -12,11 +12,13 @@ import (
 	"strconv"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/replaceoperation"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -88,11 +90,12 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		return code
 	}
 
+	// A validated server receipt remains usable even if local journal saving fails.
+	reportRevisionReceiptGuidance(ctx, stderr, result.operation.GetId(), result.receipt.GetAddress().GetEnvironmentId(), result.receipt.GetRevision())
 	var status *ioriv1.RevisionStatus
 	if err == nil && cmd.wait {
 		address := result.receipt.GetAddress()
 		revision := result.receipt.GetRevision()
-		reportRevisionWaitGuidance(ctx, stderr, result.operation.GetId(), address.GetEnvironmentId(), revision)
 		var previous string
 		waited, waitErr := cliwait.Wait(ctx, session.client, address.GetEnvironmentId(), &revision, cliwait.Options{
 			Timeout: cmd.timeout, ExpectedAddress: address,
@@ -122,12 +125,13 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 	var address *ioriv1.EnvironmentAddress
 	var precondition string
 	if source.PreconditionOnly {
+		var account string
 		var err error
-		precondition, err = loadWritePrecondition(cmd.preconditionFile, session.client.Origin(), cmd.envID)
+		precondition, account, err = loadWritePrecondition(cmd.preconditionFile, session.client.Origin(), cmd.envID)
 		if err != nil {
 			return result, err
 		}
-		address = &ioriv1.EnvironmentAddress{EnvironmentId: cmd.envID}
+		address = &ioriv1.EnvironmentAddress{EnvironmentId: cmd.envID, AccountId: account}
 	} else {
 		view, meta, err := session.client.GetEnvironment(ctx, cmd.envID)
 		result.meta = meta
@@ -150,7 +154,7 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 		return result, err
 	}
 	defer journal.Close()
-	return applyIntent(ctx, session.client, journal, input, stderr)
+	return applyIntent(ctx, session, journal, input, stderr)
 }
 
 func createSpecIntent(ctx context.Context, session profileSession, path string, kind cliintent.Kind,
@@ -244,10 +248,10 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 	if err := record.CheckBody(record.Target, body); err != nil {
 		return result, err
 	}
-	return applyIntent(ctx, session.client, journal, input, stderr)
+	return applyIntent(ctx, session, journal, input, stderr)
 }
 
-func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliintent.Journal,
+func applyIntent(ctx context.Context, session profileSession, journal *cliintent.Journal,
 	input *ioriv1.ReplaceSpecInput, stderr io.Writer,
 ) (mutationResult, error) {
 	if _, err := fmt.Fprintln(stderr, "Iori intent file", journal.Path()); err != nil {
@@ -255,7 +259,16 @@ func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliint
 	}
 	intent := journal.Record().Intent
 	address := intent.Target.Address()
-	op, meta, err := client.ReplaceSpec(ctx, address, input, intent.IdempotencyKey)
+	ownerAccount := session.activeAccount
+	if ownerAccount == "" {
+		ownerAccount = address.GetAccountId()
+	}
+	candidate := replaceoperation.ID(address.GetEnvironmentId(), intent.Actor.SubjectID, ownerAccount, intent.IdempotencyKey)
+	if err := reportRevisionCandidateGuidance(ctx, stderr, candidate); err != nil {
+		return mutationResult{}, err
+	}
+	ctx = context.WithValue(ctx, specMutationAccountKey{}, session.activeAccount)
+	op, meta, err := session.client.ReplaceSpec(ctx, address, input, intent.IdempotencyKey)
 	if err != nil {
 		observeFailedAttempt(journal, meta, err, stderr)
 		return mutationResult{meta: meta}, err
@@ -287,29 +300,32 @@ func saveFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta,
 	return nil
 }
 
-func loadWritePrecondition(path, origin, environment string) (string, error) {
+func loadWritePrecondition(path, origin, environment string) (string, string, error) {
 	raw, err := trustedfile.Read(path, 8<<10, false)
 	if err != nil {
-		return "", errPrecondition
+		return "", "", errPrecondition
 	}
 	data, err := jcs.Transform(raw)
 	if err != nil {
-		return "", errPrecondition
+		return "", "", errPrecondition
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || len(fields) != 3 {
-		return "", errPrecondition
+	if json.Unmarshal(data, &fields) != nil || (len(fields) != 3 && len(fields) != 4) {
+		return "", "", errPrecondition
 	}
-	var fileOrigin, envID, precondition string
+	var fileOrigin, envID, precondition, account string
 	if json.Unmarshal(fields["apiOrigin"], &fileOrigin) != nil || json.Unmarshal(fields["environmentId"], &envID) != nil ||
 		json.Unmarshal(fields["writePrecondition"], &precondition) != nil || envID != environment || precondition == "" {
-		return "", errPrecondition
+		return "", "", errPrecondition
+	}
+	if len(fields) == 4 && (json.Unmarshal(fields["accountId"], &account) != nil || !ids.IsValid(account, "acc")) {
+		return "", "", errPrecondition
 	}
 	canonical, err := ioriclient.NormalizeOrigin(fileOrigin)
 	if err != nil || canonical != origin {
-		return "", errPrecondition
+		return "", "", errPrecondition
 	}
-	return precondition, nil
+	return precondition, account, nil
 }
 
 func mutationExitCode(err error) int {

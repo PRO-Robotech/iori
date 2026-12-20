@@ -46,9 +46,10 @@ var (
 
 // Credential содержит каноническую идентичность и удостоверение после проверки провайдером.
 type Credential struct {
-	Bearer    string
-	SubjectID string
-	ClientID  string
+	Bearer        string
+	SubjectID     string
+	ClientID      string
+	ActiveAccount string
 }
 
 // CredentialProvider предоставляется доверенным профилем проверки Kaname.

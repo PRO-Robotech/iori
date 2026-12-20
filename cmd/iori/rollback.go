@@ -52,7 +52,7 @@ func rollback(ctx context.Context, session profileSession, cmd command, stderr i
 		return result, err
 	}
 	defer journal.Close()
-	return applyIntent(ctx, session.client, journal, input, stderr)
+	return applyIntent(ctx, session, journal, input, stderr)
 }
 
 func resumeRollback(ctx context.Context, client *ioriclient.Client, record cliintent.Record) (*ioriv1.ApplicationSpec, ioriclient.ResponseMeta, error) {

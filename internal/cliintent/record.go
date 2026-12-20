@@ -100,8 +100,9 @@ func (t Target) valid() bool {
 		applicationID.MatchString(t.ApplicationID) && environmentID.MatchString(t.EnvironmentID)
 }
 
-func (t Target) environmentOnly() bool {
-	return environmentID.MatchString(t.EnvironmentID) && t == (Target{EnvironmentID: t.EnvironmentID})
+func (t Target) validPreconditionTarget() bool {
+	return environmentID.MatchString(t.EnvironmentID) && t.ApplicationID == "" && t.ProjectID == "" &&
+		(t.AccountID == "" || ids.IsValid(t.AccountID, "acc"))
 }
 
 type Source struct {
@@ -267,7 +268,7 @@ func (i Intent) valid() bool {
 	}
 	source := i.Source
 	if source.PreconditionOnly {
-		if i.Kind != Deploy || !i.Target.environmentOnly() {
+		if i.Kind != Deploy || !i.Target.validPreconditionTarget() {
 			return false
 		}
 	} else if !i.Target.valid() {
