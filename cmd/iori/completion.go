@@ -36,7 +36,7 @@ func completionWords(attached bool) map[string]string {
 		"operation": "get",
 		"project":   "create status",
 		"secret":    "confirm-registration create delete get list read update",
-		"spec":      "export history show validate",
+		"spec":      "export history render show validate",
 		"top":       "env",
 	}
 	if attached {
@@ -85,6 +85,8 @@ func consoleCompletion(line string) (string, string) {
 				prefix = strings.TrimLeft(example, " \t")
 				words = imageImportNotesExample
 			}
+		case "spec render":
+			words = imageImportNotesExample
 		default:
 			words = ""
 		}
@@ -150,6 +152,8 @@ _iori_complete() {
                choices='` + appCreationFlags + `'
            elif [[ ${COMP_WORDS[1]} == image && ${COMP_WORDS[2]} == import ]]; then
                choices='` + imageImportFlags + `'
+           elif [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render ]]; then
+               choices='` + imageImportNotesExample + `'
            elif [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach ]]; then
                choices='--port auth console register'
            fi ;;

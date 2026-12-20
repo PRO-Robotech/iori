@@ -87,6 +87,8 @@ const usage = `Usage:
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
   iori spec export env/ENV_ID [--revision N] [--out-file FILE]
+  iori spec render notes env/NAME --stage order [-o yaml|json] [--out-file FILE]
+  iori spec render notes env/NAME --stage application --config config/ID --secret secret/ID [--config-version N] [--secret-version N] [-o yaml|json] [--out-file FILE]
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID [-o table|wide|json]
   iori describe app APP_ID [-o table|json]
@@ -158,6 +160,7 @@ type command struct {
 	imageImport                                                              imageImportOptions
 	copy                                                                     copyOptions
 	firstApplyConfirmation                                                   string
+	notesSpec                                                                notesSpecOptions
 	teamAccount, teamGrantRole                                               string
 	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
 	expectedAccount                                                          string
@@ -262,6 +265,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runLogs(ctx, cmd, stdout, stderr)
 	case "spec export":
 		return runSpecExport(ctx, cmd, stdout, stderr)
+	case "spec render":
+		return runNotesSpecRender(ctx, cmd, stdout, stderr)
 	case "image import":
 		return runImageImport(ctx, cmd, stdout, stderr)
 	case "copy":
@@ -450,6 +455,8 @@ func parseCommand(args []string) (command, error) {
 	switch cmd.name {
 	case "top", "copy", "delete", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "auth register", "auth verify-email", "auth recover", "project create", "project status":
 		defaultOutput = "table"
+	case "spec render":
+		defaultOutput = "yaml"
 	case "context use", "context current", "context clear":
 		defaultOutput = "table"
 	}
@@ -468,6 +475,8 @@ func parseCommand(args []string) (command, error) {
 		return parseEnvironmentDeletion(&cmd, flags, args)
 	case "spec export":
 		return parseSpecExport(&cmd, flags, args)
+	case "spec render":
+		return parseNotesSpecRender(cmd, flags, args)
 	case "stop", "start":
 		return parseWorkloadState(&cmd, flags, args)
 	case "grant create", "grant revoke":

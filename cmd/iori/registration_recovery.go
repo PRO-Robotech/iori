@@ -273,21 +273,26 @@ func finishObservedWorkload(ctx context.Context, session profileSession, journal
 }
 
 func verifyRecoveredWorkloadEnrollment(ctx context.Context, session profileSession, address *ioriv1.EnvironmentAddress) error {
+	_, err := readVerifiedWorkloadEnrollment(ctx, session, address)
+	return err
+}
+
+func readVerifiedWorkloadEnrollment(ctx context.Context, session profileSession, address *ioriv1.EnvironmentAddress) (*ioriv1.WorkloadEnrollment, error) {
 	app := &ioriv1.ApplicationAddress{
 		AccountId: address.GetAccountId(), ProjectId: address.GetProjectId(), ApplicationId: address.GetApplicationId(),
 	}
 	subject := session.actor.SubjectID
 	driver := session.nativeRegistration
-	if driver.verifyWorkloadIdentity == nil || driver.workloadIdentity == nil {
-		return cliintent.ErrInvalidRecord
+	if driver == nil || driver.verifyWorkloadIdentity == nil || driver.workloadIdentity == nil {
+		return nil, cliintent.ErrInvalidRecord
 	}
 	enrollment, err := session.client.ReadCurrentWorkloadEnrollment(ctx, app, subject)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	workload := driver.workloadIdentity
 	if enrollment.GetClusterId() != workload.clusterID || enrollment.GetAudience() != workload.trust.VaultAudience {
-		return errors.New("Iori workload enrollment does not match this installation")
+		return nil, errors.New("Iori workload enrollment does not match this installation")
 	}
 	accountOperation := enrollment.GetServiceAccountOperationId()
 	expected := ioriclient.NativeWorkloadEnrollment{
@@ -297,14 +302,14 @@ func verifyRecoveredWorkloadEnrollment(ctx context.Context, session profileSessi
 		Audience: enrollment.GetAudience(), ExpiresAt: enrollment.GetExpiresAt().AsTime(),
 	}
 	if err := driver.verifyWorkloadIdentity(ctx, expected, accountOperation); err != nil {
-		return err
+		return nil, err
 	}
 	current, err := session.client.ReadWorkloadEnrollment(ctx, app, enrollment.GetOperationId(), subject)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !proto.Equal(enrollment, current) {
-		return errors.New("Iori workload enrollment changed during recovery")
+		return nil, errors.New("Iori workload enrollment changed during recovery")
 	}
-	return nil
+	return enrollment, nil
 }

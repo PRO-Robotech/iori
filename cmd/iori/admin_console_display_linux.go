@@ -13,7 +13,7 @@ import (
 )
 
 const adminConsoleVerbs = "version help --help -h exit put get describe wait top account member grant auth context app env copy delete spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
-const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export update delete import grant probe resume read confirm-registration --help -h"
+const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export render update delete import grant probe resume read confirm-registration --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions events database databases db secret secrets config configs"
 
 // Echo known CLI syntax and typed resource IDs. Free-form arguments and
@@ -120,6 +120,11 @@ func adminConsoleVisiblePrefix(line []byte) int {
 			resource = word
 		case verb == "spec" && resource == "" && word == "export":
 			verb = "spec export"
+		case verb == "spec" && resource == "render":
+			if !adminConsoleWord(word, imageImportNotesExample, partial) {
+				return offset
+			}
+			verb, resource = "spec render notes", ""
 		case verb == "context" && resource == "":
 			if !adminConsoleWord(word, "use current clear", partial) {
 				return offset
@@ -149,7 +154,7 @@ func adminConsoleWord(word, choices string, partial bool) bool {
 
 func consoleEnvTarget(verb string) bool {
 	switch verb {
-	case "logs", "top", "status", "apply", "deploy", "start", "stop", "delete", "spec export":
+	case "logs", "top", "status", "apply", "deploy", "start", "stop", "delete", "spec export", "spec render notes":
 		return true
 	}
 	return false
@@ -197,6 +202,22 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	}
 	if verb == "spec export" && adminConsoleWord(flag, "--out-file", partial) {
 		return "hidden", true
+	}
+	if verb == "spec render notes" {
+		switch {
+		case adminConsoleWord(flag, "--stage", partial):
+			return "notes-stage", true
+		case adminConsoleWord(flag, "--config", partial):
+			return "config-ref", true
+		case adminConsoleWord(flag, "--secret", partial):
+			return "secret-ref", true
+		case adminConsoleWord(flag, "--config-version --secret-version", partial):
+			return "number", true
+		case adminConsoleWord(flag, "--out-file", partial):
+			return "hidden", true
+		case adminConsoleWord(flag, "-o --output", partial):
+			return "spec-format", true
+		}
 	}
 	if (verb == "deploy" || verb == "apply") && adminConsoleWord(flag, "--if-empty", partial) {
 		return "", true
@@ -361,9 +382,13 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
 	case "image-example":
 		return adminConsoleWord(word, imageImportNotesExample, partial)
+	case "notes-stage":
+		return adminConsoleWord(word, "order application", partial)
+	case "spec-format":
+		return adminConsoleWord(word, "yaml json", partial)
 	case "", "hidden":
 		return false
-	case "account-ref", "project-ref", "app-ref", "env-ref":
+	case "account-ref", "project-ref", "app-ref", "env-ref", "config-ref", "secret-ref":
 		resource := strings.TrimSuffix(kind, "-ref")
 		prefix := resource + "/"
 		return partial && strings.HasPrefix(prefix, word) ||
