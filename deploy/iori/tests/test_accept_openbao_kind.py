@@ -3166,11 +3166,15 @@ class TeamAccessTest(unittest.TestCase):
     user = "usr" + "2" * 17
     binding = "acb" + "4" * 17
     observer_binding = "acb" + "5" * 17
+    operator_binding = "acb" + "6" * 17
     operation = "iop" + "4" * 17
     app = "iap-" + "5" * 17
     env = "ien-" + "5" * 17
+    neighbor = "ien-" + "6" * 17
     reservation = "ior" + "5" * 17
     registration = "ior" + "6" * 17
+    neighbor_reservation = "ior" + "7" * 17
+    neighbor_registration = "ior" + "8" * 17
     stamp = "2026-01-01T00:00:00.120Z"
     now = 1767225602
     name = "iori-accept-team-" + "5" * 16
@@ -3193,6 +3197,15 @@ class TeamAccessTest(unittest.TestCase):
                        "-o", "json")
     revoke_observer = ("grant", "revoke", observer_binding, "--project", project, "--confirm", observer_binding,
                        "--intent-file", "observe-revoke.json", "-o", "json")
+    get_operator = ("get", "grant/" + operator_binding, "--project", project, "-o", "json")
+    create_operator = ("grant", "create", "--account", account, "--project", project, "--user", user,
+                       "--role", "iori.operator", "--app", app, "--env", env, "--intent-file", "operator.json",
+                       "-o", "json")
+    revoke_operator = ("grant", "revoke", operator_binding, "--account", account, "--project", project,
+                       "--app", app, "--env", env, "--confirm", operator_binding,
+                       "--intent-file", "operator-revoke.json", "-o", "json")
+    history = ("spec", "history", "--env", env, "-o", "json")
+    neighbor_history = ("spec", "history", "--env", neighbor, "-o", "json")
 
     def setUp(self):
         self.runner = acceptance.Acceptance()
@@ -3210,10 +3223,12 @@ class TeamAccessTest(unittest.TestCase):
         self.revoked = {**self.active, "status": "REVOKED"}
         self.app_scope = {"accountId": self.account, "projectId": self.project, "applicationId": self.app}
         self.env_scope = {**self.app_scope, "environmentId": self.env}
+        self.neighbor_scope = {**self.app_scope, "environmentId": self.neighbor}
         self.application = {"id": self.app, "accountId": self.account, "projectId": self.project,
                             "name": "observer-smoke", "registration": "confirmed", "createdAt": self.stamp}
         self.environment = {**self.application, "id": self.env, "name": "staging", "applicationId": self.app}
         self.restricted = {"environment": self.environment, "specState": "restricted"}
+        self.full_view = {"environment": self.environment, "specState": "absent"}
         self.description = {**self.restricted, "environment": {**self.environment, "createdAt": "2026-01-01T00:00:00.12Z"},
                             "state": "spec_absent", "result": "wait", "nextAction": "wait",
                             "hint": "No revision has been deployed. Ask the environment owner to deploy the application."}
@@ -3221,6 +3236,11 @@ class TeamAccessTest(unittest.TestCase):
         self.observer = {**self.active, "bindingId": self.observer_binding, "roleId": "rol3fefd7d72cd8f3a8b",
                          "targets": self.targets}
         self.observer_revoked = {**self.observer, "status": "REVOKED"}
+        self.operator = {**self.active, "bindingId": self.operator_binding, "roleId": acceptance.TEAM_OPERATOR_ROLE,
+                         "targets": self.targets[1:]}
+        self.operator_revoked = {**self.operator, "status": "REVOKED"}
+        self.operator_revoke_command = " ".join(("iori", *self.revoke_operator[:-4]))
+        self.empty_history = {"specRevisions": []}
         self.member = {"accountId": self.account, "userId": self.user, "membershipId": "mbr-" + "6" * 17,
                        "state": "ACTIVE"}
         target = "env/" + self.env
@@ -3260,10 +3280,13 @@ class TeamAccessTest(unittest.TestCase):
     def commands(console):
         return [entry.args for entry in console.command.call_args_list]
 
-    def grant_reply(self, grant):
+    def grant_reply(self, grant, *, revoke_command=None):
         notice = (f"Kaname operation {self.operation}. Check iori get grant/{grant['bindingId']}"
                   f" --project {self.project} --profile default\n").encode()
-        return notice + self.frame({"operationId": self.operation, "grant": grant})
+        receipt = {"operationId": self.operation, "grant": grant}
+        if revoke_command is not None:
+            receipt["revokeCommand"] = revoke_command
+        return notice + self.frame(receipt)
 
     def project_grant_reply(self, rows):
         roles = {name: role for role, name in acceptance.PROJECT_GRANT_ROLES.items()}
@@ -3277,7 +3300,8 @@ class TeamAccessTest(unittest.TestCase):
                             f"Check {role} with get grant/{binding} --project {self.project}\n"))
         return "".join(notices).encode() + self.frame({"grants": grants})
 
-    def setup_journey(self, *, invite=None, viewer_apps=None, current_member=None, observer_env=None):
+    def setup_journey(self, *, invite=None, viewer_apps=None, current_member=None, observer_env=None,
+                      operator_history=None, operator_neighbor=None, neighbor_owner_history=None):
         created = {**self.shared, "accountName": ""}
         project_frame = (b"Iori project creation intent team-project.intent.json\n"
                          b"Check the accepted Kaname operation with iori project status --operation "
@@ -3309,8 +3333,20 @@ class TeamAccessTest(unittest.TestCase):
                             "result": "confirmed"}}}
         status = {"address": self.env_scope, "revision": "0", "desiredRevision": "0", "state": "spec_absent",
                   "result": "wait", "nextAction": "wait"}
+        neighbor_reservation = {"operation": {"id": self.neighbor_reservation, "done": True, "principalType": "user",
+                                "principalId": self.first.principal, "createdBy": self.first.principal, "response": {
+                                    "environment": self.neighbor_scope}}}
+        neighbor_grants = self.project_grant_reply([
+            ("iori.operator", self.first.principal, [{"type": "iori.environment", "id": self.neighbor}]),
+            ("iori.controller", acceptance.KIND_CONTROLLER, [{"type": "iori.environment", "id": self.neighbor}]),
+        ])
+        neighbor_registration = {"operation": {**registration["operation"], "id": self.neighbor_registration,
+                                 "response": {**registration["operation"]["response"], "address": self.neighbor_scope}}}
         grant = self.console(service_grants, reservation, app_grants, registration, registration, self.application,
-                             {"environment": self.environment, "specState": "absent"}, status, self.grant_reply(self.active))
+                             self.full_view, status, neighbor_reservation, neighbor_grants, neighbor_registration,
+                             neighbor_registration, self.empty_history,
+                             self.empty_history if neighbor_owner_history is None else neighbor_owner_history,
+                             self.grant_reply(self.active))
         active = self.console(self.hidden, self.shared, self.hidden, {"projects": [self.shared]},
                               viewer_apps if viewer_apps is not None else {"applications": []}, *self.observer_denials, self.shared)
         give_observer = self.console(self.grant_reply(self.observer), acceptance.TEAM_GRANT_HIDDEN + b"\n",
@@ -3320,17 +3356,30 @@ class TeamAccessTest(unittest.TestCase):
         stop_observer = self.console(self.observer, self.grant_reply(self.observer_revoked), self.observer,
                                      self.observer_revoked)
         after_observer = self.console(self.restricted, *self.observer_denials, {"applications": []},
-                                      self.shared, self.hidden, {"projects": [self.shared]})
+                                      self.shared, self.hidden, {"projects": [self.shared]}, self.target_hidden)
+        give_operator = self.console(self.grant_reply(self.operator, revoke_command=self.operator_revoke_command),
+                                     acceptance.TEAM_GRANT_HIDDEN + b"\n", self.operator)
+        use_operator = self.console(self.target_hidden, self.denied,
+                                    self.empty_history if operator_history is None else operator_history,
+                                    self.full_view, *[self.target_hidden] * 3,
+                                    self.target_hidden if operator_neighbor is None else operator_neighbor, {"applications": []})
+        stop_operator = self.console(self.operator, self.grant_reply(self.operator_revoked), self.operator,
+                                     self.operator_revoked)
+        after_operator = self.console(self.full_view, self.target_hidden, self.empty_history, self.denied,
+                                      self.target_hidden, self.target_hidden, self.shared)
         revoke = self.console(self.active, self.grant_reply(self.revoked),
                               self.active, self.revoked)
         after = self.console(self.shared, self.hidden, self.hidden, {"projects": []}, self.team)
         self.observer_sessions = (give_observer, use_observer, stop_observer, after_observer)
+        self.operator_sessions = (give_operator, use_operator, stop_operator, after_operator)
         # A failed recipient check still enters the grant owner's cleanup session.
         sessions = [setup, baseline, grant, active]
         if viewer_apps is None:
             sessions.extend((give_observer, use_observer, stop_observer))
             if observer_env is None:
-                sessions.append(after_observer)
+                sessions.extend((after_observer, give_operator, use_operator, stop_operator))
+                if operator_history is None and operator_neighbor is None:
+                    sessions.append(after_operator)
         sessions.extend((revoke, after))
         self.runner.open_console = Mock(side_effect=[nullcontext(console) for console in sessions])
         return setup, baseline, grant, active, revoke, after
@@ -3346,9 +3395,10 @@ class TeamAccessTest(unittest.TestCase):
         setup, baseline, grant, active, revoke, after = self.setup_journey()
         self.run_journey()
         give, use, stop, observer_after = self.observer_sessions
+        give_operator, use_operator, stop_operator, operator_after = self.operator_sessions
         self.assertEqual(self.runner.open_console.call_args_list, [
             call(self.attach, browser, **({"portals": acceptance.PORTALS[:2]} if index != 2 else {}))
-            for index, browser in enumerate((self.owner, self.recipient) * 5)
+            for index, browser in enumerate((self.owner, self.recipient) * 7)
         ])
         self.assertEqual(self.commands(setup), [
             ("account", "create", "--name", self.name, "--intent-file", "team-account.intent.json", "-o", "json"),
@@ -3371,7 +3421,11 @@ class TeamAccessTest(unittest.TestCase):
             (*project_grant, "--reservation", self.reservation),
             ("resume", "--intent-file", "team-observer-app.intent.json"),
             ("operation", "get", "--id", self.registration), self.observer_commands[2], self.observer_commands[0],
-            ("status", "--env", self.env, "-o", "json"), self.create_grant,
+            ("status", "--env", self.env, "-o", "json"),
+            ("env", "create", "--app", self.app, "--name", "neighbor", "--reserve-only", "--intent-file", "second.intent.json"),
+            (*project_grant, "--reservation", self.neighbor_reservation, "--app", self.app),
+            ("resume", "--intent-file", "second.intent.json"),
+            ("operation", "get", "--id", self.neighbor_registration), self.history, self.neighbor_history, self.create_grant,
         ])
         self.assertEqual(self.commands(active), [self.get_project, self.get_project, self.get_sibling,
                                                 self.get_catalog, self.get_apps, *self.observer_commands, self.get_project])
@@ -3384,7 +3438,16 @@ class TeamAccessTest(unittest.TestCase):
                                              ("spec", "validate", "--env", self.env, "--spec", "observer-probe.json", "-o", "json"), self.get_apps])
         self.assertEqual(self.commands(stop), [self.get_observer, self.revoke_observer, self.get_observer, self.get_observer])
         self.assertEqual(self.commands(observer_after), [self.observer_commands[0], *self.observer_commands, self.get_apps,
-                                                        self.get_project, self.get_sibling, self.get_catalog])
+                                                        self.get_project, self.get_sibling, self.get_catalog, self.history])
+        self.assertEqual(self.commands(give_operator), [self.create_operator, self.get_operator, self.get_operator])
+        self.assertEqual(self.commands(use_operator), [self.history, self.history, self.history, self.observer_commands[0],
+                                                       self.observer_commands[2], ("get", "envs", "--app", self.app, "-o", "json"),
+                                                       ("get", "env/" + self.neighbor, "-o", "json"), self.neighbor_history,
+                                                       self.get_apps])
+        self.assertEqual(self.commands(stop_operator), [self.get_operator, self.revoke_operator, self.get_operator,
+                                                        self.get_operator])
+        self.assertEqual(self.commands(operator_after), [self.observer_commands[0], self.observer_commands[0], self.history,
+                                                         self.history, self.history, self.neighbor_history, self.get_project])
         self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
         self.assertEqual(self.commands(after), [self.get_project, self.get_project, self.get_sibling,
                                                self.get_catalog, ("get", "account", self.account, "-o", "json")])
@@ -3431,6 +3494,65 @@ class TeamAccessTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure):
                     self.runner.team_grant_change(console, *target, **options)
                 self.assertEqual(self.commands(console), [self.create_observer])
+
+    def test_operator_history_dependency_failure_fails_and_revokes_the_exact_binding(self):
+        for response in (b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n",
+                         self.denied + b"private-test-token\n",
+                         {"specRevisions": [], "nextPageToken": "private-test-token"}):
+            with self.subTest(response=type(response).__name__):
+                _, _, _, _, revoke, after = self.setup_journey(operator_history=response)
+                _, use, stop, operator_after = self.operator_sessions
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    self.run_journey()
+                self.assertNotIn("private-test-token", str(error.exception))
+                self.assertEqual(self.commands(use), [self.history] * 3)
+                self.assertEqual(self.commands(stop), [self.get_operator, self.revoke_operator, self.get_operator,
+                                                        self.get_operator])
+                self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
+                operator_after.command.assert_not_called()
+                after.command.assert_not_called()
+                self.assertEqual(self.runner.stage, "confirm the operator can read declaration history directly by environment ID")
+
+    def test_empty_neighbor_history_is_a_scope_failure(self):
+        self.setup_journey(operator_neighbor=self.empty_history)
+        _, use, stop, operator_after = self.operator_sessions
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "outside the exact environment"):
+            self.run_journey()
+        self.assertEqual(self.commands(use)[-1], self.neighbor_history)
+        self.assertIn(self.revoke_operator, self.commands(stop))
+        operator_after.command.assert_not_called()
+
+    def test_owner_must_confirm_the_neighbor_history_endpoint_before_a_team_grant(self):
+        _, _, grant, active, revoke, _ = self.setup_journey(
+            neighbor_owner_history=b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n")
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            self.run_journey()
+        self.assertEqual(self.commands(grant)[-2:], [self.history, self.neighbor_history])
+        active.command.assert_not_called()
+        revoke.command.assert_not_called()
+
+    def test_operator_receipt_must_target_only_the_environment_and_confirm_the_revoke_command(self):
+        args = (self.create_operator[1:-2], self.project, self.user)
+        options = {"role": acceptance.TEAM_OPERATOR_ROLE, "targets": self.targets[1:],
+                   "different_from": self.binding, "operator_address": self.env_scope}
+        for reply in (self.grant_reply(self.operator),
+                      self.grant_reply(self.operator, revoke_command=self.operator_revoke_command.replace(self.env, self.neighbor)),
+                      self.grant_reply({**self.operator, "targets": self.targets}, revoke_command=self.operator_revoke_command)):
+            with self.subTest():
+                console = self.console(reply)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.team_grant_change(console, *args, **options)
+                self.assertEqual(self.commands(console), [self.create_operator])
+
+    def test_operator_history_convergence_obeys_the_shared_deadline(self):
+        self.runner.team_read = Mock(return_value=acceptance.TEAM_ACTION_FORBIDDEN)
+        console = self.console()
+        with patch.object(acceptance.time, "monotonic", return_value=10):
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "visibility did not converge"):
+                self.runner.wait_team_read(console, self.history[:-2], self.empty_history, None,
+                                           acceptance.TARGET_NOT_FOUND, deadline=10, settling=acceptance.TEAM_ACTION_FORBIDDEN)
+        self.runner.team_read.assert_called_once_with(console, self.history[:-2], missing=acceptance.TARGET_NOT_FOUND,
+                                                       deadline=10, settling=acceptance.TEAM_ACTION_FORBIDDEN)
 
     def test_invitation_must_confirm_existing_active_user_before_any_grant(self):
         for result in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},

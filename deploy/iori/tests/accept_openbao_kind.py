@@ -114,6 +114,7 @@ TEAM_PROJECT_NAME = "shared"
 TEAM_PROJECT_INTENT = "team-project.intent.json"
 TEAM_VIEWER_ROLE = "rol7ad445624b1d0e9a1"
 TEAM_OBSERVER_ROLE = "rol3fefd7d72cd8f3a8b"
+TEAM_OPERATOR_ROLE = "role02c272c55c094e54"
 TEAM_APP_INTENT = "team-observer-app.intent.json"
 APP_REGISTRATION_INTENTS = ("first.intent.json", TEAM_APP_INTENT)
 TEAM_READ_BUDGET = 45
@@ -122,6 +123,7 @@ TEAM_ACCOUNT_HIDDEN = b"Account not found in your catalog. Use iori get accounts
 TEAM_PROJECT_HIDDEN = b"Project not found in your catalog. Use iori get projects."
 TEAM_GRANT_HIDDEN = b"Kaname denied the request"
 TEAM_MEMBER_MISSING = b"Kaname account membership was not found"
+TEAM_ACTION_FORBIDDEN = b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)"
 TEAM_TOP_HIDDEN_HINT = (b"Check the environment with iori get env ENV_ID and confirm that HTTP metrics "
                         b"are enabled on the installation.")
 TEAM_RECOVERABLE_READ = {b"context deadline exceeded", b"Iori request transport is unavailable"}
@@ -722,6 +724,16 @@ def ordered_team_grant(grant):
             and isinstance(targets[0], dict) and targets[0].get("type") == "iori.environment"):
         return {**grant, "targets": targets[::-1]}
     return grant
+
+
+def team_revoke_args(binding, project, operator_address=None):
+    args = ("revoke", binding)
+    if operator_address is not None:
+        args += ("--account", operator_address["accountId"])
+    args += ("--project", project)
+    if operator_address is not None:
+        args += ("--app", operator_address["applicationId"], "--env", operator_address["environmentId"])
+    return (*args, "--confirm", binding)
 
 
 def confirmed_worker_project(receipt, account, default_id):
@@ -3126,31 +3138,34 @@ class Acceptance:
                    "and four cross-account denials")
         self.verify_team_access(attach, first_browser, second_browser, first, second)
 
-    def team_read(self, console, args, *, missing=None, deadline=None):
+    def team_read(self, console, args, *, missing=None, deadline=None, settling=None):
         if deadline is None:
             deadline = time.monotonic() + TEAM_READ_BUDGET
         message = "timed out reading the exact team resource"
         self.ensure_sign_in(console, PORTALS[:2], deadline=deadline)
         console.command(*args, "-o", "json", timeout=min(15, seconds_left(deadline, message)))
         lines = team_reply_lines(console.reply_body(timeout=seconds_left(deadline, message)))
-        if missing is not None and lines[0] == missing:
-            if args[0] == "top" and missing == TARGET_NOT_FOUND:
+        outcome = lines[0]
+        if outcome in (missing, settling):
+            if args[0] == "top" and outcome == TARGET_NOT_FOUND:
                 require(lines[-1] == TEAM_TOP_HIDDEN_HINT, "unexpected guidance after a team metrics denial")
                 lines.pop()
-            require(len(lines) == 1 or (missing == TARGET_NOT_FOUND and len(lines) == 2
+            require(len(lines) == 1 or (outcome in (TARGET_NOT_FOUND, TEAM_ACTION_FORBIDDEN) and len(lines) == 2
                                        and REQUEST_ID_NOTICE.fullmatch(lines[1])),
                     "unexpected output alongside a team access denial")
-            return None
+            return settling if outcome == settling else None
         receipt = team_json(lines)
         return ordered_team_grant(receipt) if args[0] == "get" and args[1].startswith("grant/") else receipt
 
-    def wait_team_read(self, console, args, expected, stale, missing, *, pending=None):
-        deadline = time.monotonic() + TEAM_READ_BUDGET
+    def wait_team_read(self, console, args, expected, stale, missing, *, pending=None, deadline=None, settling=None):
+        if deadline is None:
+            deadline = time.monotonic() + TEAM_READ_BUDGET
         while True:
-            actual = self.team_read(console, args, missing=missing, deadline=deadline)
+            actual = self.team_read(console, args, missing=missing, deadline=deadline, settling=settling)
             if actual == expected:
                 return
-            require(actual == stale or (pending is not None and actual == pending), "team resource returned unexpected state")
+            require(actual == stale or (pending is not None and actual == pending)
+                    or (settling is not None and actual == settling), "team resource returned unexpected state")
             time.sleep(min(1, seconds_left(deadline, "team resource visibility did not converge")))
 
     def team_operation(self, console, kind, args, identity):
@@ -3185,7 +3200,7 @@ class Acceptance:
         return result
 
     def team_grant_change(self, console, args, project, user, *, binding=None, role=TEAM_VIEWER_ROLE, targets=None,
-                          different_from=None):
+                          different_from=None, operator_address=None):
         revoking = binding is not None
         self.ensure_sign_in(console, PORTALS[:2])
         console.command("grant", *args, "-o", "json")
@@ -3199,8 +3214,15 @@ class Acceptance:
         if lines[1] not in recoverable:
             receipt = team_json(lines[1:])
             details = receipt.get("grant")
+            fields = {"operationId", "grant"}
+            if role == TEAM_OPERATOR_ROLE and not revoking:
+                require(operator_address is not None, "team operator creation has no verified address")
+                revoke = team_revoke_args(observed_binding, project, operator_address)
+                require(receipt.get("revokeCommand") == " ".join(("iori", "grant", *revoke)),
+                        "team operator revoke command did not match the binding and address")
+                fields.add("revokeCommand")
             require(receipt.get("operationId") == notice[1].decode("ascii") and isinstance(details, dict)
-                    and set(receipt) == {"operationId", "grant"} and details.get("bindingId") == observed_binding,
+                    and set(receipt) == fields and details.get("bindingId") == observed_binding,
                     "invalid team grant mutation receipt")
             details = ordered_team_grant(details)
         require(catalog_id(observed_binding, r"acb[0-9a-hjkmnp-tv-z]{17}")
@@ -3211,7 +3233,7 @@ class Acceptance:
                   "targets": [{"type": "iam.project", "id": project}] if targets is None else targets,
                   "status": "ACTIVE"}
         expected = {**active, "status": "REVOKED"} if revoking else active
-        pending = {**active, "status": "PENDING"} if not revoking and role == TEAM_OBSERVER_ROLE else None
+        pending = {**active, "status": "PENDING"} if not revoking and role in (TEAM_OBSERVER_ROLE, TEAM_OPERATOR_ROLE) else None
         if details is None or details == pending:
             self.wait_team_read(console, ("get", "grant/" + observed_binding, "--project", project),
                                 expected, active if revoking else None, TEAM_GRANT_HIDDEN if not revoking else None,
@@ -3220,12 +3242,13 @@ class Acceptance:
             require(details == expected, "team grant receipt did not match the exact subject, target and state")
         return expected
 
-    def revoke_team_grant(self, console, grant, intent):
+    def revoke_team_grant(self, console, grant, intent, *, operator_address=None):
         binding, project = grant["bindingId"], grant["projectId"]
         read = ("get", "grant/" + binding, "--project", project)
         self.wait_team_read(console, read, grant, None, TEAM_GRANT_HIDDEN)
-        revoked = self.team_grant_change(console, ("revoke", binding, "--project", project, "--confirm", binding,
-                                         "--intent-file", intent), project, grant["subjectId"], binding=binding,
+        args = team_revoke_args(binding, project, operator_address)
+        revoked = self.team_grant_change(console, (*args, "--intent-file", intent),
+                                         project, grant["subjectId"], binding=binding,
                                          role=grant["roleId"], targets=grant["targets"])
         self.wait_team_read(console, read, revoked, grant, None)
 
@@ -3287,6 +3310,34 @@ class Acceptance:
                 "team status did not confirm a current absent declaration")
         return application, environment
 
+    def create_team_operator_neighbor(self, console, environment, owner):
+        account, project, app = (environment[key] for key in ("accountId", "projectId", "applicationId"))
+        intent = "second.intent.json"
+        reserved = self.command(console, "reserve a neighboring environment in the same team application", "env", "create",
+                                "--app", app, "--name", "neighbor", "--reserve-only", "--intent-file", intent)["operation"]
+        address = (reserved.get("response") or {}).get("environment") or {}
+        neighbor, op = address.get("environmentId"), reserved.get("id")
+        require(reserved.get("done") is True and catalog_id(op, r"ior[0-9a-hjkmnp-tv-z]{17}")
+                and reserved.get("principalType") == "user" and reserved.get("principalId") == reserved.get("createdBy") == owner
+                and catalog_id(neighbor, r"ien-[0-9a-hjkmnp-tv-z]{17}") and neighbor != environment["id"]
+                and address == {"accountId": account, "projectId": project, "applicationId": app, "environmentId": neighbor},
+                "neighbor reservation did not confirm a distinct environment of the same application")
+        grants = self.command(console, "grant the owner and controller the exact neighboring environment", "project", "grant",
+                              "--project", project, "--confirm", project, "--reservation", op, "--app", app)["grants"]
+        require(len(grants) == 2 and {(row["roleId"], row["subjectId"]) for row in grants} == {
+                    (TEAM_OPERATOR_ROLE, owner), ("rol862867c9af78ae1ff", KIND_CONTROLLER)}
+                and all(row["projectId"] == project and row["targets"] == [{"type": "iori.environment", "id": neighbor}]
+                        for row in grants), "neighbor reservation grants did not match the owner and controller")
+        registration = self.register_reservation(console, address, intent)
+        require(registration["operation"]["principalId"] == owner, "neighbor registration did not belong to the owner")
+
+        self.phase("verify the owner can read declaration history on both confirmed team environments")
+        deadline = time.monotonic() + TEAM_READ_BUDGET
+        for env in (environment["id"], neighbor):
+            self.wait_team_read(console, ("spec", "history", "--env", env), {"specRevisions": []}, None, TARGET_NOT_FOUND,
+                                deadline=deadline, settling=TEAM_ACTION_FORBIDDEN)
+        return neighbor
+
     def team_observer_reads(self, application, environment):
         target = "env/" + environment["id"]
         restricted = {"environment": environment, "specState": "restricted"}
@@ -3312,10 +3363,10 @@ class Acceptance:
             (("logs", target, "--source", "ingress", *window, "--limit", "1"), ingress),
         )
 
-    def verify_team_applications(self, console, project, expected):
+    def verify_team_applications(self, console, project, expected, *, deadline=None):
         # A viewer can query a registered project. Each Application is filtered
         # separately. Neither hidden rows nor a continuation token may leak.
-        listing = self.team_read(console, ("get", "apps", "--project", project, "--page-size", "1"))
+        listing = self.team_read(console, ("get", "apps", "--project", project, "--page-size", "1"), deadline=deadline)
         require(listing == {"applications": expected}, "team application catalog exposed or omitted a row or cursor")
 
     def verify_team_observer(self, attach, owner_browser, recipient_browser, shared, sibling, viewer, reads, env,
@@ -3362,6 +3413,61 @@ class Acceptance:
             self.phase("confirm the application is hidden again after observer revocation")
             self.verify_team_applications(console, project, [])
             self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
+            self.phase("confirm history is hidden before the operator grant")
+            require(self.team_read(console, ("spec", "history", "--env", env_id), missing=TARGET_NOT_FOUND) is None,
+                    "history was visible without an operator grant")
+
+    def verify_team_operator(self, attach, owner_browser, recipient_browser, shared, viewer, environment, neighbor):
+        portals = PORTALS[:2]
+        account, project, user = shared["accountId"], shared["projectId"], viewer["subjectId"]
+        app, env = environment["applicationId"], environment["id"]
+        address = {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env}
+        targets = [{"type": "iori.environment", "id": env}]
+        history = ("spec", "history", "--env", env)
+        neighbor_history = ("spec", "history", "--env", neighbor)
+        full_view = {"environment": environment, "specState": "absent"}
+        empty_history = {"specRevisions": []}
+        operator = None
+
+        def revoke(_failed):
+            if operator is not None:
+                with self.open_console(attach, owner_browser, portals=portals) as console:
+                    self.phase("read and revoke only the exact team environment operator binding")
+                    self.revoke_team_grant(console, operator, "operator-revoke.json", operator_address=address)
+
+        with self.checked_cleanup(revoke):
+            with self.open_console(attach, owner_browser, portals=portals) as console:
+                self.phase("grant the recipient operator access to one existing team environment")
+                operator = self.team_grant_change(console, ("create", "--account", account, "--project", project,
+                                                 "--user", user, "--role", "iori.operator", "--app", app, "--env", env,
+                                                 "--intent-file", "operator.json"), project, user, role=TEAM_OPERATOR_ROLE,
+                                                 targets=targets, different_from=viewer["bindingId"], operator_address=address)
+                self.wait_team_read(console, ("get", "grant/" + operator["bindingId"], "--project", project),
+                                    operator, None, TEAM_GRANT_HIDDEN, pending={**operator, "status": "PENDING"})
+            with self.open_console(attach, recipient_browser, portals=portals) as console:
+                deadline = time.monotonic() + TEAM_READ_BUDGET
+                self.phase("confirm the operator can read declaration history directly by environment ID")
+                # ValidateSpec with the managed application image would also require image_user on App.
+                # A successful history read distinguishes the operator from the observer without publishing an image.
+                self.wait_team_read(console, history, empty_history, None, TARGET_NOT_FOUND,
+                                    deadline=deadline, settling=TEAM_ACTION_FORBIDDEN)
+                self.wait_team_read(console, ("get", "env/" + env), full_view, None, TARGET_NOT_FOUND, deadline=deadline)
+                self.phase("confirm operator scope excludes the parent application and the neighboring environment")
+                for args in (("get", "app/" + app), ("get", "envs", "--app", app),
+                             ("get", "env/" + neighbor), neighbor_history):
+                    require(self.team_read(console, args, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
+                            "operator accessed resources outside the exact environment")
+                self.verify_team_applications(console, project, [], deadline=deadline)
+        with self.open_console(attach, recipient_browser, portals=portals) as console:
+            deadline = time.monotonic() + TEAM_READ_BUDGET
+            self.phase("confirm operator revocation hides the environment and its declaration history again")
+            self.wait_team_read(console, ("get", "env/" + env), None, full_view, TARGET_NOT_FOUND, deadline=deadline)
+            self.wait_team_read(console, history, None, empty_history, TARGET_NOT_FOUND,
+                                deadline=deadline, settling=TEAM_ACTION_FORBIDDEN)
+            require(self.team_read(console, neighbor_history, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
+                    "neighboring environment history changed visibility after operator revocation")
+            require(self.team_read(console, ("get", "project", project), deadline=deadline) == shared,
+                    "operator revocation changed the recipient's project visibility")
 
     def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
         self.phase("confirm the recipient's team project visibility")
@@ -3444,6 +3550,7 @@ class Acceptance:
         with self.checked_cleanup(revoke):
             with self.open_console(attach, owner_browser) as console:
                 application, environment = self.create_team_observer_environment(console, account, project, first.principal)
+                neighbor = self.create_team_operator_neighbor(console, environment, first.principal)
                 self.phase("grant the second user one project viewer binding")
                 grant = self.team_grant_change(console, ("create", "--account", account, "--project", project,
                                                "--user", second.principal, "--role", "iam.project.view",
@@ -3462,13 +3569,14 @@ class Acceptance:
                         "access denials changed the recipient's project visibility")
             self.verify_team_observer(attach, owner_browser, recipient_browser, shared, sibling, grant, reads,
                                       environment, first.address["environmentId"], application)
+            self.verify_team_operator(attach, owner_browser, recipient_browser, shared, grant, environment, neighbor)
 
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             self.verify_team_projects(console, account, shared, sibling, visible=False, converging=True)
             self.phase("confirm project revocation preserved team account membership")
             require(self.team_read(console, ("get", "account", account)) == team,
                     "team account membership changed after project grant revocation")
-        self.phase("verified team navigation, scoped observer diagnostics and both independent revocations")
+        self.phase("verified team navigation, scoped observer diagnostics, exact operator history access and their revocations")
 
     def replay_history(self, console, env):
         page = self.command(console, "read the complete declaration history", "spec", "history", "--env", env,
