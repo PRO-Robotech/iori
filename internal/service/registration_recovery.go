@@ -23,6 +23,10 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+type registrationFederationRepository interface {
+	ClaimRegistrationFederation(context.Context, store.Receipt, string, string, string) (bool, error)
+}
+
 type registrationRecoveryRepository interface {
 	ReadNativeRegistrationConfirmation(context.Context, string, string, store.Registration) (*store.Receipt, error)
 	ClaimRegistrationWorkload(context.Context, store.Receipt, string) (bool, error)
@@ -60,6 +64,9 @@ func (a *Applications) RecoverRegistration(ctx context.Context, request *ioriv1.
 			return nil, apierror.NotFound()
 		}
 		workload := s.workloadEnrollment.config
+		if !registrationrecovery.ValidStep(input) {
+			return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/workloadStep", "FORMAT", "invalid workload claim step")
+		}
 		if input.GetClusterId() != workload.ClusterID || input.GetWorkloadAudience() != workload.Audience {
 			return nil, apierror.NotFound()
 		}
@@ -71,7 +78,7 @@ func (a *Applications) RecoverRegistration(ctx context.Context, request *ioriv1.
 		ctx, cancel = context.WithDeadline(ctx, registrationActor.ExpiresAt)
 		defer cancel()
 	} else if bearer != "" || caller.idempotencyKey != "" ||
-		(input != nil && (input.ClusterId != nil || input.WorkloadAudience != nil || input.ClaimProfile != nil)) {
+		(input != nil && (input.ClusterId != nil || input.WorkloadAudience != nil || input.ClaimProfile != nil || !registrationrecovery.ValidStep(input))) {
 		return nil, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "unexpected workload claim coordinates or credentials", "fix_input", false)
 	}
 	id, profile := request.GetOperationId(), input.GetRecoveryProfile()
@@ -109,6 +116,9 @@ func (a *Applications) RecoverRegistration(ctx context.Context, request *ioriv1.
 		}
 		if err := s.authorizeRecoveredWorkloadClaim(ctx, caller, reservation, result, bearer, input); err != nil {
 			return nil, err
+		}
+		if input.WorkloadStep != nil {
+			return s.recoverRegistrationFederation(ctx, caller, reservation, result, bearer, input, registrationActor)
 		}
 		claimed, err := repo.ClaimRegistrationWorkload(ctx, *reservation, caller.idempotencyKey)
 		if err != nil {

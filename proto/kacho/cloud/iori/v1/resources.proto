@@ -153,6 +153,13 @@ message RecoverRegistrationInput {
   optional string cluster_id = 3;
   optional string workload_audience = 4;
   RegistrationRecoveryClaimProfile claim_profile = 5;
+  // Без поля запрашивается право создания ServiceAccount. Этап federation
+  // закрепляет право выпуска после сверки ServiceAccount. Этап issuance
+  // читает подтверждённый результат без права повторной выдачи.
+  optional string workload_step = 6;
+  // Известная пара ограничивает сверку двумя адресными GET Kaname.
+  optional string service_account_id = 7;
+  optional string service_account_operation_id = 8;
 }
 
 // Публичные поля исходного профиля. Iori добавляет обе проверенные OAuth
@@ -174,6 +181,16 @@ message RegistrationRecovery {
   RegistrationRecoveryStage application = 2;
   RegistrationRecoveryStage environment = 3;
   optional bool workload_claimed = 4;
+  RegistrationWorkloadObservation workload_observation = 5;
+}
+
+// Только публичные идентификаторы, подтверждённые через исходные операции
+// и текущее состояние Kaname. Пара выпуска присутствует только на этапе issuance.
+message RegistrationWorkloadObservation {
+  string service_account_id = 1;
+  string service_account_operation_id = 2;
+  optional string client_id = 3;
+  optional string kaname_operation_id = 4;
 }
 
 message RegistrationReceipt {

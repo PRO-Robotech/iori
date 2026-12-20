@@ -159,7 +159,8 @@ func (f *workloadIdentityFixture) PollWorkloadFederation(_ context.Context, inpu
 	if f.failFirstKeyPoll && f.keyPolls == 1 {
 		return nil, ioriclient.ResponseMeta{}, errors.New("temporary Kaname read failure")
 	}
-	return &ioriclient.WorkloadFederationReceipt{ExpiresAt: f.expiresAt}, ioriclient.ResponseMeta{}, nil
+	return &ioriclient.WorkloadFederationReceipt{OperationID: ticket.OperationID, AccountID: f.account, ApplicationID: f.app, ServiceAccountID: f.sva,
+		ClientID: ticket.ClientID, VaultAudience: input.VaultAudience, IntentDigest: digest, ExpiresAt: f.expiresAt}, ioriclient.ResponseMeta{}, nil
 }
 
 func readyIdentityEnrollment(t *testing.T) (*cliintent.Journal, cliintent.Actor, *workloadIdentityFixture, *workloadIdentityRegistration) {
@@ -169,20 +170,16 @@ func readyIdentityEnrollment(t *testing.T) (*cliintent.Journal, cliintent.Actor,
 
 func readyIdentityEnrollmentAt(t *testing.T, origin string) (*cliintent.Journal, cliintent.Actor, *workloadIdentityFixture, *workloadIdentityRegistration) {
 	t.Helper()
+	return readyIdentityWithProfile(t, origin, nil)
+}
+
+func readyIdentityWithProfile(t *testing.T, origin string, recovery *registrationRecoveryProfile) (*cliintent.Journal, cliintent.Actor, *workloadIdentityFixture, *workloadIdentityRegistration) {
+	t.Helper()
 	const app = "iap-00000000000000001"
 	const env = "ien-00000000000000001"
 	dir := protectedFixtureDir(t)
 	actor := cliintent.Actor{SubjectID: "user:" + ids.NewID("usr"), ClientID: "iori-cli"}
 	account, project := ids.NewID("acc"), ids.NewID("prj")
-	write, err := ioriclient.PrepareReservation(ioriclient.ReservationInput{ProjectID: project})
-	if err != nil {
-		t.Fatal(err)
-	}
-	journal, err := cliintent.CreateReservation(t.Context(), filepath.Join(dir, "intent.json"), "https://iori.example", actor, write)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = journal.Close() })
 	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -211,6 +208,22 @@ func readyIdentityEnrollmentAt(t *testing.T, origin string) (*cliintent.Journal,
 			t.Fatal("reserving trust should not call Kaname")
 			return time.Time{}, ioriclient.ResponseMeta{}, nil
 		}}
+	apiOrigin := "https://iori.example"
+	input := ioriclient.ReservationInput{ProjectID: project}
+	if recovery != nil {
+		registration.recoveryProfile = recovery
+		input.RecoveryProfile = registration.recoveryDigest(true)
+		apiOrigin = recovery.api
+	}
+	write, err := ioriclient.PrepareReservation(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal, err := cliintent.CreateReservation(t.Context(), filepath.Join(dir, "intent.json"), apiOrigin, actor, write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
 	if err := bindNativeRegistration(&registration, journal); err != nil {
 		t.Fatal(err)
 	}

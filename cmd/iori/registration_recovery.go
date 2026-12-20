@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -133,36 +134,115 @@ func readRecoveredEnvironment(ctx context.Context, session profileSession, recor
 	return mutationResult{operation: op, meta: meta}, nil
 }
 
-func registrationWorkloadClaim(ctx context.Context, session profileSession, record cliintent.Record) (bool, ioriclient.ResponseMeta, error) {
-	// A known issuance requires at most an idempotent enrollment. This path
-	// cannot submit a new service account or key.
-	if record.NativeRegistration.WorkloadIdentity.ExpiresAt != "" {
+// Each external create needs its own grant. Another session can continue
+// only from an independently verified Kaname receipt.
+func registrationWorkloadClaim(ctx context.Context, session profileSession, journal *cliintent.Journal) (bool, ioriclient.ResponseMeta, error) {
+	record := journal.Record()
+	progress := record.NativeRegistration.WorkloadIdentity
+	if progress.ExpiresAt != "" {
 		return false, ioriclient.ResponseMeta{}, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	address := record.Receipt.ReservationTarget
+	workload := session.nativeRegistration.workloadIdentity
+	account, meta, err := readWorkloadStep(ctx, session, record, "")
+	if err != nil {
+		return false, meta, err
+	}
+	if !account.GetWorkloadClaimed() {
+		err = verifyRecoveredWorkloadEnrollment(ctx, session, address.Address())
+		if err == nil {
+			return true, meta, nil
+		}
+		var status *ioriclient.APIError
+		if account.WorkloadClaimed == nil || !errors.As(err, &status) || status.HTTPStatus != 404 || status.Reason != "TARGET_NOT_FOUND" {
+			return false, meta, fmt.Errorf("Iori could not verify workload enrollment from the previous attempt: %w", err)
+		}
+	} else if !progress.AccountStarted || progress.AccountOperationID != "" {
+		meta, err = workload.registerAccount(ctx, journal, address, session.actor.SubjectID, &progress)
+		if err != nil {
+			return false, meta, err
+		}
+	}
+	federation, meta, err := readWorkloadStep(ctx, session, journal.Record(), registrationrecovery.Federation)
+	if err != nil {
+		return false, meta, err
+	}
+	proof := federation.GetWorkloadObservation()
+	progress.AccountStarted, progress.AccountConfirmed = true, true
+	progress.AccountOperationID = proof.GetServiceAccountOperationId()
+	progress.ServiceAccountID = proof.GetServiceAccountId()
+	if err := journal.SaveWorkloadIdentity(progress); err != nil {
+		return false, meta, err
+	}
+	if federation.GetWorkloadClaimed() && (progress.KeyIntentDigest == "" || progress.KeyOperationID != "") {
+		return false, meta, nil
+	}
+	// Obtain a complete receipt before resuming a key without a local grant.
+	// The regular register path will then skip both external writes.
+	observed, meta, err := readWorkloadStep(ctx, session, record, registrationrecovery.Issuance)
+	if err != nil {
+		return false, meta, err
+	}
+	return finishObservedWorkload(ctx, session, journal, observed.GetWorkloadObservation())
+}
+
+func readWorkloadStep(ctx context.Context, session profileSession, record cliintent.Record, step string) (*ioriv1.RegistrationRecovery, ioriclient.ResponseMeta, error) {
 	address := record.Receipt.ReservationTarget.Address()
 	workload := session.nativeRegistration.workloadIdentity
 	claim := &ioriclient.RegistrationWorkloadClaim{
-		Key: record.IdempotencyKey, Audience: workload.trust.VaultAudience,
+		Step: step, Key: record.IdempotencyKey, Audience: workload.trust.VaultAudience,
 		Profile:     session.nativeRegistration.registrationRecoveryPin(true),
 		Credentials: session.nativeRegistration.registrationCredentials,
+	}
+	progress := record.NativeRegistration.WorkloadIdentity
+	if step == registrationrecovery.Federation && progress.AccountConfirmed {
+		claim.KnownAccount = &ioriclient.WorkloadServiceAccountTicket{OperationID: progress.AccountOperationID, ServiceAccountID: progress.ServiceAccountID}
 	}
 	state, meta, err := session.client.RecoverRegistration(ctx, record.Receipt.OperationID, session.actor.SubjectID,
 		record.Reservation.RecoveryProfile, address, true, claim)
 	if err != nil {
-		return false, meta, err
+		return nil, meta, err
 	}
 	native := record.NativeRegistration
 	if registrationversion.Format(state.GetApplication().GetKanameSourceVersion().AsTime()) != native.Application.Version ||
 		registrationversion.Format(state.GetEnvironment().GetKanameSourceVersion().AsTime()) != native.Environment.Version {
+		return nil, meta, cliintent.ErrInvalidReceipt
+	}
+	return state, meta, nil
+}
+
+func finishObservedWorkload(ctx context.Context, session profileSession, journal *cliintent.Journal, proof *ioriv1.RegistrationWorkloadObservation) (bool, ioriclient.ResponseMeta, error) {
+	record := journal.Record()
+	progress := record.NativeRegistration.WorkloadIdentity
+	if !registrationrecovery.ValidObservation(registrationrecovery.Issuance, proof, false) ||
+		proof.GetServiceAccountId() != progress.ServiceAccountID || proof.GetServiceAccountOperationId() != progress.AccountOperationID {
+		return false, ioriclient.ResponseMeta{}, cliintent.ErrInvalidReceipt
+	}
+	workload := session.nativeRegistration.workloadIdentity
+	input := workload.federationInput(record, progress)
+	digest, err := ioriclient.PrepareWorkloadFederation(input)
+	if err != nil {
+		return false, ioriclient.ResponseMeta{}, err
+	}
+	if progress.KeyIntentDigest != "" && progress.KeyIntentDigest != digest {
+		return false, ioriclient.ResponseMeta{}, cliintent.ErrBodyMismatch
+	}
+	ticket := ioriclient.WorkloadFederationTicket{Origin: record.NativeRegistration.Pin.Origin, SubjectID: session.actor.SubjectID,
+		OperationID: proof.GetKanameOperationId(), ClientID: proof.GetClientId(), IntentDigest: digest}
+	receipt, meta, err := workload.client.PollWorkloadFederation(ctx, input, ticket, session.actor.SubjectID)
+	if err != nil {
+		return false, meta, err
+	}
+	if receipt == nil || receipt.ClientID != ticket.ClientID || receipt.OperationID != ticket.OperationID || receipt.IntentDigest != ticket.IntentDigest ||
+		receipt.ServiceAccountID != progress.ServiceAccountID || receipt.AccountID != input.AccountID || receipt.ApplicationID != input.ApplicationID ||
+		receipt.VaultAudience != input.VaultAudience || !receipt.ExpiresAt.After(time.Now()) {
 		return false, meta, cliintent.ErrInvalidReceipt
 	}
-	if state.GetWorkloadClaimed() {
-		return false, meta, nil
-	}
-	if err := verifyRecoveredWorkloadEnrollment(ctx, session, address); err != nil {
-		return false, meta, fmt.Errorf("Iori could not verify workload enrollment from the previous attempt: %w", err)
-	}
-	return true, meta, nil
+	progress.KeyOperationID, progress.ClientID, progress.KeyIntentDigest = ticket.OperationID, ticket.ClientID, digest
+	progress.ExpiresAt = receipt.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	return false, meta, journal.SaveWorkloadIdentity(progress)
 }
 
 func verifyRecoveredWorkloadEnrollment(ctx context.Context, session profileSession, address *ioriv1.EnvironmentAddress) error {

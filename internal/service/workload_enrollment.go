@@ -29,6 +29,7 @@ type WorkloadEnrollmentConfig struct {
 	Audience     string
 	Authenticate func(context.Context, string) (access.Actor, error)
 	Verify       func(context.Context, store.WorkloadEnrollment, access.Actor, string) error
+	Observe      func(context.Context, store.Receipt, access.Actor, string, WorkloadObservationQuery) (*ioriv1.RegistrationWorkloadObservation, error)
 }
 
 type workloadEnrollmentRepository interface {

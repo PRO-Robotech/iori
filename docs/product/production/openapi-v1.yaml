@@ -2626,6 +2626,14 @@ components:
       type: object
       additionalProperties: false
       required: [recoveryProfile]
+      dependentSchemas:
+        serviceAccountId:
+          required: [serviceAccountOperationId, workloadStep]
+          properties:
+            workloadStep:
+              const: federation
+        serviceAccountOperationId:
+          required: [serviceAccountId]
       if:
         required: [claimWorkload]
         properties:
@@ -2639,6 +2647,7 @@ components:
           - required: [clusterId]
           - required: [workloadAudience]
           - required: [claimProfile]
+          - required: [workloadStep]
       properties:
         recoveryProfile:
           $ref: '#/components/schemas/RegistrationRecoveryProfile'
@@ -2653,6 +2662,16 @@ components:
           maxLength: 512
         claimProfile:
           $ref: '#/components/schemas/RegistrationRecoveryClaimProfile'
+        serviceAccountId:
+          type: string
+          pattern: ^sva[0-9a-hjkmnp-tv-z]{17}$
+        serviceAccountOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
+        workloadStep:
+          type: string
+          enum: [federation, issuance]
+          description: При claimWorkload без этого поля запрашивается создание ServiceAccount. Этап federation отдельно закрепляет выдачу ключа, issuance только подтверждает ранее принятую операцию.
     RegistrationRecoveryClaimProfile:
       type: object
       additionalProperties: false
@@ -2684,7 +2703,30 @@ components:
           $ref: '#/components/schemas/RegistrationRecoveryStage'
         workloadClaimed:
           type: boolean
-          description: true разрешает журналу начать создание workload, false означает отказ. Присутствует при claimWorkload=true и отсутствует при чтении.
+          description: Разрешение только на запрошенный этап. Для issuance всегда false. Присутствует при claimWorkload=true и отсутствует при чтении.
+        workloadObservation:
+          $ref: '#/components/schemas/RegistrationWorkloadObservation'
+    RegistrationWorkloadObservation:
+      type: object
+      additionalProperties: false
+      required: [serviceAccountId, serviceAccountOperationId]
+      dependentRequired:
+        clientId: [kanameOperationId]
+        kanameOperationId: [clientId]
+      description: Идентификаторы подтверждены по исходным операциям пользователя и текущему состоянию Kaname. Пара выпуска возвращается только для issuance.
+      properties:
+        serviceAccountId:
+          type: string
+          pattern: ^sva[0-9a-hjkmnp-tv-z]{17}$
+        serviceAccountOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
+        clientId:
+          type: string
+          pattern: ^soc[0-9a-hjkmnp-tv-z]{17}$
+        kanameOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
     RegistrationRecoveryStage:
       type: object
       additionalProperties: false

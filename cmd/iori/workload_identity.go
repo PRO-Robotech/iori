@@ -68,6 +68,15 @@ func newWorkloadIdentityRegistration(p profile, client workloadIdentityClient) (
 		clusterID: configured.ClusterID, trust: trust}, nil
 }
 
+func (w *workloadIdentityRegistration) federationInput(record cliintent.Record, progress cliintent.WorkloadIdentityProgress) ioriclient.WorkloadFederationInput {
+	address := record.Receipt.ReservationTarget
+	input := w.trust
+	input.AccountID, input.ApplicationID, input.ServiceAccountID = address.AccountID, address.ApplicationID, progress.ServiceAccountID
+	input.ServiceAccountOperationID = progress.AccountOperationID
+	input.ReservationOperationID = record.Receipt.OperationID
+	return input
+}
+
 func (w *workloadIdentityRegistration) register(ctx context.Context, journal *cliintent.Journal,
 	subjectID string,
 ) (ioriclient.ResponseMeta, error) {
@@ -90,10 +99,7 @@ func (w *workloadIdentityRegistration) register(ctx context.Context, journal *cl
 		return meta, err
 	}
 
-	input := w.trust
-	input.AccountID, input.ApplicationID, input.ServiceAccountID = address.AccountID, address.ApplicationID, progress.ServiceAccountID
-	input.ServiceAccountOperationID = progress.AccountOperationID
-	input.ReservationOperationID = record.Receipt.OperationID
+	input := w.federationInput(record, progress)
 	digest, err := ioriclient.PrepareWorkloadFederation(input)
 	if err != nil {
 		return ioriclient.ResponseMeta{}, err

@@ -49,6 +49,9 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 		}
 		fmt.Fprintln(stderr, " ", reservationGrantCommand(receipt.ReservationTarget.ProjectID, receipt.OperationID, app))
 		fmt.Fprintln(stderr, "Wait for the required grants to become active before continuing.")
+	case failure != nil && failure.stage == "workload" && failure.phase == "recover":
+		fmt.Fprintln(stderr, "Iori could not confirm the workload identity or permission to continue. Check both sign-ins and the active account with auth status.")
+		fmt.Fprintln(stderr, "Keep this reservation. A missing Kaname receipt does not authorize a second identity.")
 	case err != nil && (failure == nil || !failure.retry):
 		fmt.Fprintln(stderr, "Resolve the reported error before continuing.")
 	}
@@ -60,10 +63,17 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 	if strings.IndexFunc(path, unicode.IsSpace) >= 0 {
 		path = "PATH"
 	}
-	fmt.Fprintf(stderr, "Use the original intent file with resume --intent-file %s\n", path)
+	fmt.Fprintf(stderr, "In this session, use resume --intent-file %s\n", path)
 	fmt.Fprintln(stderr, "If credentials expire, sign in again with the original user and the same primary and registration OAuth clients.")
 	if receipt != nil && ids.IsValid(receipt.OperationID, "ior") {
-		fmt.Fprintf(stderr, "After reconnecting, use resume --operation %s\n", receipt.OperationID)
+		if failure != nil && failure.stage == "workload" {
+			fmt.Fprintln(stderr, "After reconnecting, run these commands as the original user.")
+			fmt.Fprintln(stderr, "  auth login --acr 2")
+			fmt.Fprintln(stderr, "  auth login --registration --acr 2")
+			fmt.Fprintf(stderr, "  resume --operation %s\n", receipt.OperationID)
+		} else {
+			fmt.Fprintf(stderr, "After reconnecting, use resume --operation %s\n", receipt.OperationID)
+		}
 	}
 }
 

@@ -183,3 +183,25 @@ func TestFirstAssignmentHintUsesOnlyTheConfirmedSessionTarget(t *testing.T) {
 	record.Receipt.ReservationTarget.EnvironmentID = "ien-bad --controller fake"
 	check(interactive, false)
 }
+
+func TestWorkloadRecoveryGuidanceSeparatesSameSessionAndReattach(t *testing.T) {
+	journal, actor, _, _ := readyIdentityEnrollment(t)
+	failure := &nativeRegistrationFailure{stage: "workload", phase: "recover", cause: fmt.Errorf("untrusted marker")}
+	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, filepath.Dir(journal.Path()))
+	var out bytes.Buffer
+	reportReservationGuidance(ctx, &out, journal, failure)
+	if out.Len() != 0 {
+		t.Fatal("interactive instructions reached the machine interface")
+	}
+	reportReservationGuidance(context.WithValue(ctx, reservationGuidanceKey{}, true), &out, journal, failure)
+	for _, want := range []string{"In this session, use resume --intent-file " + filepath.Base(journal.Path()), "auth status", "  auth login --acr 2\n  auth login --registration --acr 2\n  resume --operation " + journal.Record().Receipt.OperationID + "\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing guidance %q in %q", want, out.String())
+		}
+	}
+	for _, blocked := range []string{filepath.Dir(journal.Path()), actor.SubjectID, "untrusted marker", "app create", "grant project"} {
+		if strings.Contains(out.String(), blocked) {
+			t.Errorf("misleading or private recovery output %q", blocked)
+		}
+	}
+}

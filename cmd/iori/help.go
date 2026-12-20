@@ -159,8 +159,13 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "Reattaching starts a new session with a fresh workspace.")
 		}
 		fmt.Fprintln(stdout, "After reconnecting, sign in with the original user and the same primary and registration OAuth clients.")
-		fmt.Fprintln(stdout, "Run resume --operation RESERVATION_OPERATION_ID. The confirmation operation ID cannot resume a reservation.")
-		fmt.Fprintln(stdout, "If a workload identity request has no confirmed outcome, keep the original journal for recovery. Do not issue another identity.")
+		commandPrefix := "iori "
+		if inside {
+			commandPrefix = ""
+		}
+		fmt.Fprintf(stdout, "For workload registration, run %sauth login --acr 2 and %sauth login --registration --acr 2 first.\n", commandPrefix, commandPrefix)
+		fmt.Fprintf(stdout, "Run %sresume --operation RESERVATION_OPERATION_ID. The confirmation operation ID cannot resume a reservation.\n", commandPrefix)
+		fmt.Fprintln(stdout, "Iori checks the original Kaname operations before continuing. If the outcome is unknown, keep the journal and reservation ID. Do not issue another identity.")
 	}
 	return 0
 }

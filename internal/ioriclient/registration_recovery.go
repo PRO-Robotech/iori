@@ -39,6 +39,8 @@ func PrepareReservationRecovery(op *operation.Operation, subject, profile string
 
 type RegistrationWorkloadClaim struct {
 	Key, Audience string
+	Step          string
+	KnownAccount  *WorkloadServiceAccountTicket
 	Profile       registrationrecovery.Profile
 	Credentials   CredentialProvider
 }
@@ -60,8 +62,18 @@ func (c *Client) RecoverRegistration(ctx context.Context, reservationID, subject
 			claim.Credentials == nil || !pin.ValidWorkloadClaim() || pin.Digest() != profile || pin.APIOrigin != c.Origin() {
 			return nil, ResponseMeta{}, inputError("invalid Iori workload recovery coordinates")
 		}
+		if claim.Step != "" {
+			input.WorkloadStep = proto.String(claim.Step)
+		}
+		if claim.KnownAccount != nil {
+			input.ServiceAccountId = proto.String(claim.KnownAccount.ServiceAccountID)
+			input.ServiceAccountOperationId = proto.String(claim.KnownAccount.OperationID)
+		}
 		claimKey = claim.Key
 		input.ClaimWorkload, input.ClusterId, input.WorkloadAudience = true, proto.String(pin.ClusterID), proto.String(claim.Audience)
+		if !registrationrecovery.ValidStep(input) {
+			return nil, ResponseMeta{}, inputError("invalid workload claim step")
+		}
 		input.ClaimProfile = &ioriv1.RegistrationRecoveryClaimProfile{
 			ApiOrigin: pin.APIOrigin, PrimaryPortalOrigin: pin.PrimaryPortalOrigin,
 			RegistrationPortalOrigin: pin.RegistrationPortalOrigin, WorkloadTrustDigest: pin.WorkloadTrustDigest,
@@ -88,7 +100,10 @@ func (c *Client) RecoverRegistration(ctx context.Context, reservationID, subject
 		!validRegistrationRecoveryStage(result.GetEnvironment(), reservationID) ||
 		(result.Application != nil && result.Application.GetOperationId() == result.GetEnvironment().GetOperationId()) ||
 		(claimKey != "" && (result.Application == nil || result.Environment == nil)) ||
-		(claimKey == "" && result.WorkloadClaimed != nil) {
+		(claimKey == "" && result.WorkloadClaimed != nil) ||
+		(input.WorkloadStep != nil && result.WorkloadClaimed == nil) ||
+		!registrationrecovery.MatchesKnownAccount(input, result.GetWorkloadObservation()) ||
+		!registrationrecovery.ValidObservation(input.GetWorkloadStep(), result.GetWorkloadObservation(), result.GetWorkloadClaimed()) {
 		if claimKey != "" {
 			return nil, meta, ambiguousMutation()
 		}

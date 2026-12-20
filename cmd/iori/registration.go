@@ -249,7 +249,7 @@ func finishReservation(ctx context.Context, session profileSession, journal *cli
 		return result, err
 	}
 	if record.Reservation.RecoveryProfile != "" {
-		done, meta, err := registrationWorkloadClaim(ctx, session, journal.Record())
+		done, meta, err := registrationWorkloadClaim(ctx, session, journal)
 		if err != nil {
 			return mutationResult{meta: meta}, &nativeRegistrationFailure{stage: "workload", phase: "recover", cause: err}
 		}

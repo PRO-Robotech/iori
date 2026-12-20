@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 type WorkloadEnrollment struct {
@@ -46,6 +47,45 @@ func (c *WorkloadEnrollment) open(primary access.KanameConfig) (service.Workload
 	}
 	return service.WorkloadEnrollmentConfig{
 		ClusterID: c.ClusterID, Audience: c.VaultAudience, Authenticate: authority.Authenticate,
+		Observe: func(ctx context.Context, reservation store.Receipt, actor access.Actor, bearer string, query service.WorkloadObservationQuery) (*ioriv1.RegistrationWorkloadObservation, error) {
+			expected := ioriclient.NativeWorkloadEnrollmentObservation{
+				AccountID: reservation.Address.AccountID, ApplicationID: reservation.Address.ApplicationID, SubjectID: actor.SubjectID,
+				ReservationOperationID: reservation.ID, ReservationCreatedAt: reservation.CommittedAt,
+			}
+			var observation ioriv1.RegistrationWorkloadObservation
+			err := authority.WithOriginalCredential(ctx, actor, sha256.Sum256([]byte(bearer)), func(context.Context) error { return nil },
+				func(ctx context.Context, original []byte) error {
+					if !query.Issuance {
+						var account ioriclient.WorkloadServiceAccountTicket
+						var err error
+						if query.ServiceAccountID != "" {
+							ticket := ioriclient.WorkloadServiceAccountTicket{OperationID: query.ServiceAccountOperationID, ServiceAccountID: query.ServiceAccountID}
+							account, err = verifier.ObserveKnownWorkloadEnrollment(ctx, expected, ticket, string(original))
+						} else {
+							account, err = verifier.ObserveWorkloadEnrollment(ctx, expected, string(original))
+						}
+						if err != nil {
+							return err
+						}
+						observation.ServiceAccountId, observation.ServiceAccountOperationId = account.ServiceAccountID, account.OperationID
+						return nil
+					}
+					issued, err := verifier.ObserveWorkloadFederationIssuance(ctx, expected, c.VaultAudience, string(original))
+					if err != nil {
+						return err
+					}
+					observation.ServiceAccountId, observation.ServiceAccountOperationId = issued.ServiceAccountID, issued.ServiceAccountOperationID
+					observation.ClientId, observation.KanameOperationId = &issued.ClientID, &issued.OperationID
+					return nil
+				})
+			if errors.Is(err, ioriclient.ErrNativeWorkloadEnrollmentRejected) {
+				return nil, service.ErrWorkloadIssuanceRejected
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &observation, nil
+		},
 		Verify: func(ctx context.Context, enrollment store.WorkloadEnrollment, actor access.Actor, bearer string) error {
 			return authority.WithOriginalCredential(ctx, actor, sha256.Sum256([]byte(bearer)), func(context.Context) error { return nil },
 				func(ctx context.Context, original []byte) error {

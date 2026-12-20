@@ -91,7 +91,33 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 		ExpiresAt: auth.version.Add(time.Hour), ServiceAccountID: ids.NewID("sva"), ClientID: ids.NewID("soc"), KanameOperationID: ids.NewID("iop")}
 	verifications := 0
 	registrationRevoked := false
-	svc, err = svc.WithWorkloadEnrollment(service.WorkloadEnrollmentConfig{ClusterID: cluster, Audience: audience,
+	var observedReservation string
+	var observeMode string
+	observe := func(_ context.Context, receipt store.Receipt, registration access.Actor, raw string, query service.WorkloadObservationQuery) (*ioriv1.RegistrationWorkloadObservation, error) {
+		if receipt.ID != observedReservation || receipt.SubjectID != actor.SubjectID || receipt.Address.AccountID != actor.AccountID ||
+			receipt.Address.ApplicationID != workload.Address.ApplicationID || receipt.CommittedAt.IsZero() ||
+			raw != registrationBearer || registration.SubjectID != actor.SubjectID || registration.ClientID != "registration" || registration.Level != 2 {
+			t.Fatal("observation did not use the original reservation, user and registration credential")
+		}
+		if observeMode == "revoke" {
+			registrationRevoked = true
+		}
+		if observeMode == "missing" {
+			return nil, service.ErrWorkloadIssuanceRejected
+		}
+		if observeMode == "known" && (query.ServiceAccountID != workload.ServiceAccountID ||
+			query.ServiceAccountOperationID != workload.ServiceAccountOperationID || query.Issuance) {
+			t.Fatal("lost known service account or operation")
+		}
+		proof := &ioriv1.RegistrationWorkloadObservation{ServiceAccountId: workload.ServiceAccountID,
+			ServiceAccountOperationId: workload.ServiceAccountOperationID}
+		if query.Issuance || observeMode == "unexpected-issue" {
+			proof.ClientId = proto.String(workload.ClientID)
+			proof.KanameOperationId = proto.String(workload.KanameOperationID)
+		}
+		return proof, nil
+	}
+	svc, err = svc.WithWorkloadEnrollment(service.WorkloadEnrollmentConfig{ClusterID: cluster, Audience: audience, Observe: observe,
 		Authenticate: func(_ context.Context, raw string) (access.Actor, error) {
 			registration := actor
 			registration.ClientID, registration.DirectAudience, registration.Level = "registration", registrationAudience, 2
@@ -245,6 +271,46 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	call(http.MethodPost, recoveryPath, claimRecovery, winner, "account-inferred-registration").decode(t, &replayedClaim)
 	if !replayedClaim.GetWorkloadClaimed() {
 		t.Fatal("the original journal cannot repeat its claim")
+	}
+	// A second admin console can acquire the key grant for an account
+	// created by the first. Neither missing evidence nor a revoked OAuth
+	// session can consume the new grant.
+	observedReservation = op.GetId()
+	stepRequest := func(step, extra, key string) httpResult {
+		body := strings.TrimSuffix(claimRecovery, "}") + fmt.Sprintf(`,"workloadStep":%q%s}`, step, extra)
+		return call(http.MethodPost, recoveryPath, body, key, registrationBearer)
+	}
+	newJournal := ids.NewID("ior")
+	known := fmt.Sprintf(`,"serviceAccountId":%q,"serviceAccountOperationId":%q`, workload.ServiceAccountID, workload.ServiceAccountOperationID)
+	stepRequest("unexpected", "", winner).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+	stepRequest("issuance", known, winner).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+	stepRequest("federation", fmt.Sprintf(`,"serviceAccountId":%q`, workload.ServiceAccountID), winner).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+	for _, mode := range []string{"missing", "unexpected-issue", "revoke"} {
+		observeMode = mode
+		res := stepRequest("federation", "", winner)
+		if mode == "revoke" {
+			res.fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+			registrationRevoked = false
+		} else {
+			res.fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+		}
+	}
+	observeMode = ""
+	stepRequest("federation", strings.Replace(known, workload.ServiceAccountID, ids.NewID("sva"), 1), winner).
+		fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+	var won, replayed, lost, issued ioriv1.RegistrationRecovery
+	stepRequest("federation", "", newJournal).decode(t, &won)
+	observeMode = "known"
+	stepRequest("federation", known, newJournal).decode(t, &replayed)
+	stepRequest("federation", known, winner).decode(t, &lost)
+	observeMode = ""
+	stepRequest("issuance", "", winner).decode(t, &issued)
+	if !won.GetWorkloadClaimed() || !proto.Equal(&won, &replayed) || lost.WorkloadClaimed == nil || lost.GetWorkloadClaimed() ||
+		!proto.Equal(won.WorkloadObservation, lost.WorkloadObservation) || won.WorkloadObservation.GetServiceAccountId() != workload.ServiceAccountID ||
+		won.WorkloadObservation.GetServiceAccountOperationId() != workload.ServiceAccountOperationID || won.WorkloadObservation.ClientId != nil ||
+		issued.WorkloadClaimed == nil || issued.GetWorkloadClaimed() || issued.WorkloadObservation.GetClientId() != workload.ClientID ||
+		issued.WorkloadObservation.GetKanameOperationId() != workload.KanameOperationID {
+		t.Fatal("lost reply changed the original ticket or broadened the journal grant")
 	}
 	auth.actor.Level, auth.actor.AccountID = 1, actor.AccountID
 	input := fmt.Sprintf(`{"clusterId":%q,"serviceAccountId":%q,"clientId":%q,"kanameOperationId":%q,"serviceAccountOperationId":%q,"expiresAt":%q}`,
