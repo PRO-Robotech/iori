@@ -6,6 +6,8 @@ package dbordereffect
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -19,6 +21,50 @@ import (
 type CNPGMigrationNetworkRow struct {
 	DecisionID string
 	Intent     json.RawMessage
+}
+
+// ReadNetworkIntent confirms the live, issued intent for this exact decision.
+func (s *CNPGMigrationLeasePostgres) ReadNetworkIntent(ctx context.Context, decisionID string) (json.RawMessage, error) {
+	if s == nil || s.pool == nil || ctx == nil || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	if !jwsv1.ValidJTI(decisionID) {
+		return nil, dborderowner.ErrDenied
+	}
+	var intent json.RawMessage
+	var expiresAt time.Time
+	err := store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		if err := checkMigrationJournal(ctx, tx, "iori_job_migration"); err != nil {
+			return false, err
+		}
+		const query = `SELECT result.decision_id::text,result.intent,result.expires_at
+            FROM iori_job_migration.network_intent($1::text::uuid) result`
+		rows, err := tx.Query(ctx, query, decisionID)
+		if err != nil {
+			return false, err
+		}
+		var foundDecision string
+		_, err = pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (struct{}, error) {
+			return struct{}{}, row.Scan(&foundDecision, &intent, &expiresAt)
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, dborderowner.ErrDenied
+		}
+		if err != nil || foundDecision != decisionID || len(intent) >= 16384 || !json.Valid(intent) || intent[0] != '{' {
+			return false, dborderowner.ErrUnavailable
+		}
+		return true, nil
+	})
+	if errors.Is(err, dborderowner.ErrDenied) {
+		return nil, dborderowner.ErrDenied
+	}
+	if err != nil || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	if !time.Now().Before(expiresAt) {
+		return nil, dborderowner.ErrDenied
+	}
+	return intent, nil
 }
 
 // ListNetworkIntents supplies one stable cursor page of live issued leases

@@ -252,6 +252,9 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 		}
 	}
 
+	if err := w.configureCNPGIngress(cfg, checks); err != nil {
+		return nil, err
+	}
 	if reports != nil {
 		sessions.enrollments.reports = reports
 	}

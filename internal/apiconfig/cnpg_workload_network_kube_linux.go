@@ -22,7 +22,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 
-	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -30,8 +29,8 @@ import (
 
 const (
 	cnpgNetworkGuardName                = "iori-cnpg-workload-ingress"
-	cnpgNetworkGuardSpecSHA256          = "d5c7f75df74ce810fe3f45ce8659aec63c41dd71fa6074019679fb69a7512924"
-	cnpgMigrationNetworkGuardSpecSHA256 = "78ca2322162dcac4fe21938428f9cdb27581ef3575894489dca91b3dd5835688"
+	cnpgNetworkGuardSpecSHA256          = "9bbad0690a1a13a61545d9c648e81f727cb64403b1e0517c8f90cc07fc4299b9"
+	cnpgMigrationNetworkGuardSpecSHA256 = "db04430a67f916f1049a59022039bab5c8106e05eda7837c23edae868cff66c5"
 	cnpgNetworkObjectLimit              = 128 << 10
 	cnpgNetworkPageLimit                = 4 << 20
 )
@@ -87,24 +86,6 @@ type cnpgNetworkPort struct {
 	Port     int    `json:"port"`
 }
 
-func openCNPGNetworkKubernetes(cnpg *AssignmentDatabaseCNPG) (*cnpgNetworkKubernetes, error) {
-	if cnpg == nil || cnpg.file.Kubernetes.ServerCA == nil || !cnpg.file.Kubernetes.ManagedQualification {
-		return nil, dborderowner.ErrInvalid
-	}
-	cfg := cnpg.file.Kubernetes
-	roots, err := LoadRoots(cfg.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	transport, err := dbordereffect.NewCNPGKubernetesTransport(cfg.CAFile, roots, cnpg.serverPin)
-	if err != nil {
-		return nil, err
-	}
-	return &cnpgNetworkKubernetes{namespaceUID: cfg.NamespaceUID, origin: cfg.Origin, timeout: cfg.Timeout.Value(),
-		credentials: effectTokenFile(cfg.TokenFile, true),
-		client:      &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
-}
-
 func (i cnpgNetworkIntent) policy(open bool) (cnpgNetworkPolicyObject, error) {
 	var empty cnpgNetworkPolicyObject
 	if !i.valid() {
@@ -146,7 +127,7 @@ func (k *cnpgNetworkKubernetes) apply(ctx context.Context, intent cnpgIngressInt
 		return dborderowner.ErrDenied
 	}
 	token, err := k.credentials(ctx)
-	if err != nil || validateCNPGProxyToken(token) != nil {
+	if err != nil || validateCNPGIngressControllerToken(token) != nil {
 		return dborderowner.ErrUnavailable
 	}
 	expected, err := intent.policy(open)
@@ -278,7 +259,7 @@ func listedNetworkPolicyType(version, kind string) bool {
 
 func (k *cnpgNetworkKubernetes) visitPolicies(ctx context.Context, selector string, visit func(json.RawMessage) error) error {
 	token, err := k.credentials(ctx)
-	if err != nil || validateCNPGProxyToken(token) != nil {
+	if err != nil || validateCNPGIngressControllerToken(token) != nil {
 		return dborderowner.ErrUnavailable
 	}
 	options := url.Values{"limit": {"50"}}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"net/http"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -160,22 +161,31 @@ func (cfg workloadDeliveryOwnerConfiguration) openJobMigration(ctx context.Conte
 	if cfg.NativeJobMigration == nil {
 		return nil, func() {}, nil
 	}
-	network, err := openNativeJobMigrationNetwork(cfg.NativeJobMigration.CNPGFile)
+	api := proxyIngressAPI(ctx)
+	if api == nil || api.migrations != nil {
+		return nil, nil, dborderowner.ErrInvalid
+	}
+	cnpg, err := LoadAssignmentDatabaseCNPG(cfg.NativeJobMigration.CNPGFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	migration, release, err := OpenNativeCNPGJobMigrationDelivery(ctx, *cfg.NativeJobMigration, network.wait)
+	migration, release, err := OpenNativeCNPGJobMigrationDelivery(ctx, *cfg.NativeJobMigration, api.wait.migration)
 	if err != nil {
-		network.kube.client.CloseIdleConnections()
 		return nil, nil, err
 	}
-	stop := network.start(ctx, migration.config.Journal.ListNetworkIntents, func(ctx context.Context, intent cnpgMigrationNetworkIntent) error {
-		return confirmJobMigrationNetwork(ctx, observation, migration.ConfirmNetwork, intent)
-	}, migration.RevokeNetworkLease)
+	api.migrations = &cnpgIngressMigrations{
+		namespaceUID: cnpg.file.Kubernetes.NamespaceUID,
+		read:         migration.config.Journal.ListNetworkIntents,
+		lookup:       migration.config.Journal.ReadNetworkIntent,
+		check: func(ctx context.Context, intent cnpgMigrationNetworkIntent) error {
+			return confirmJobMigrationNetwork(ctx, observation, migration.ConfirmNetwork, intent)
+		},
+		revoke:    migration.RevokeNetworkLease,
+		readLease: migration.config.ReadLease,
+	}
 	stopJobObservations := migration.startJobObservations(ctx, observation)
 	return migration, func() {
 		stopJobObservations()
-		stop()
 		release()
 	}, nil
 }

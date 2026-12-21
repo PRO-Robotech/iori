@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jobissuance"
@@ -35,20 +34,7 @@ type cnpgMigrationNetworkIntent struct {
 }
 
 func (i cnpgMigrationNetworkIntent) valid() bool {
-	job, pod, key := i.Witness.Run, i.Witness.Pod, i.Lease.Key
-	account := i.Lease.Job.Address.AccountID
-	return i.Lease.Valid() && i.Lease.Job.InstallationID == "iori-mvp" && key.Database.Namespace.Namespace == cnpgNetworkPolicyNamespace &&
-		key.Database.Namespace.ClusterID == "iori-kind" && ids.IsValid(account, "acc") &&
-		job.Key == i.Lease.Job && job.Gate.Open && job.Gate.Scope.InstallationID == "iori-mvp" &&
-		job.Gate.Scope.OwnerID == "native-jobs" && job.Gate.Scope.TargetID == "native-jobs" && job.Gate.Scope.Address == job.Key.Address &&
-		job.Slot.ClusterID == "iori-kind" && job.Slot.Namespace == account && jwsv1.ValidJTI(job.Slot.NamespaceUID) &&
-		job.JobUID == key.JobUID && pod.PodUID == key.PodUID && workloaddelivery.ValidConfigMapName(pod.PodName) &&
-		jwsv1.ValidID(pod.ProfileID) && workloaddelivery.ValidMaterialDigest(pod.LaunchPlanDigest) &&
-		workloaddelivery.ValidMaterialDigest(pod.MaterialDigest) &&
-		i.Witness.Selection.Valid() && i.Witness.Selection.DecisionID == key.DecisionID && i.Witness.Selection.ApprovalDigest == key.ApprovalDigest &&
-		jwsv1.ValidJTI(i.Witness.ServiceAccountUID) && jwsv1.ValidJTI(i.Witness.AuditID) && jwsv1.ValidJTI(i.AttemptID) &&
-		workloaddelivery.ValidMaterialDigest(i.Witness.SpecDigest) && workloaddelivery.ValidMaterialDigest(i.Witness.ImageDigest) &&
-		workloaddelivery.ValidMaterialDigest(i.Witness.TemplateDigest) &&
+	return validCNPGIngressMigration(i.Lease, i.Witness) && jwsv1.ValidJTI(i.AttemptID) &&
 		workloaddelivery.ValidMaterialDigest(i.Prepare.Digest) && !i.Prepare.RecordedAt.IsZero()
 }
 
@@ -100,21 +86,6 @@ func (i cnpgMigrationNetworkIntent) policy(open bool) (cnpgNetworkPolicyObject, 
 		}}, Ports: []cnpgNetworkPort{{Protocol: "TCP", Port: 5432}}}}
 	}
 	return policy, nil
-}
-
-func openNativeJobMigrationNetwork(cnpgFile string) (*nativeJobMigrationNetwork, error) {
-	if !validMaterialPath(cnpgFile) {
-		return nil, dborderowner.ErrInvalid
-	}
-	cnpg, err := LoadAssignmentDatabaseCNPG(cnpgFile)
-	if err != nil {
-		return nil, err
-	}
-	kube, err := openCNPGNetworkKubernetes(cnpg)
-	if err != nil {
-		return nil, err
-	}
-	return newNativeJobMigrationNetwork(kube), nil
 }
 
 type confirmCNPGMigrationNetwork func(context.Context, *workloadfederation.JobApprovalObserver,

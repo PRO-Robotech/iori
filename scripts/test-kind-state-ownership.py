@@ -57,7 +57,6 @@ CONTROLLERS = {
     ("prt-cnpg", "iori-cnpg-qualification-capture", "audit", "cnpg-audit-cut"),
     ("prt-oci-publish", "application-publisher", "application-publisher", "application-publisher"),
     ("prt-iori", "iori-controller", "iori-controller", "reconcile"),
-    ("prt-iori", "iori-proxy", "iori-proxy", "proxy"),
 }
 UPSTREAM_CONTROLLERS = {
     ("prt-cert-manager", "cert-manager", "cert-manager-controller"),
@@ -552,6 +551,7 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 if native:
                     self.assert_cnpg_canary_ownership(docs)
                 access = RenderedKubernetesAccess(docs)
+                self.assert_proxy_kubernetes_access(access)
                 token_rules = [(binding.namespace, rule) for binding, rule in access.permissions("prt-openbao", "openbao-platform-controller")
                                if {TOKEN_REQUEST, "*", "*/token"}.intersection(rule.get("resources", []))
                                and {"", "*"}.intersection(rule.get("apiGroups", []))
@@ -559,6 +559,20 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 expected = [("prt-openbao", {"apiGroups": [""], "resources": [TOKEN_REQUEST],
                                              "resourceNames": ["openbao-platform-controller"], "verbs": ["create"]})] if native else []
                 self.assertEqual(token_rules, expected)
+
+    def assert_proxy_kubernetes_access(self, access):
+        for binding, rule in access.permissions("prt-iori", "iori-proxy"):
+            self.assertFalse(write_rules(rule), binding.location)
+            groups, resources = set(rule.get("apiGroups", [])), set(rule.get("resources", []))
+            cluster_wide = binding.kind == "ClusterRoleBinding"
+            if cluster_wide or binding.namespace == "prt-cnpg":
+                self.assertFalse(groups & {"networking.k8s.io", "*"} and resources & {"networkpolicies", "*"},
+                                 binding.location)
+            if cluster_wide:
+                names = rule.get("resourceNames", [])
+                self.assertFalse(groups & {"admissionregistration.k8s.io", "*"}
+                                 and resources & {"validatingadmissionpolicies", "validatingadmissionpolicybindings", "*"}
+                                 and (not names or "iori-cnpg-workload-ingress" in names), binding.location)
 
     def assert_cnpg_canary_ownership(self, docs):
         name = "iori-cnpg-writer-fence"

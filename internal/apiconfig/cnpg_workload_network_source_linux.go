@@ -28,7 +28,7 @@ type cnpgNetworkCandidate struct {
 
 type cnpgNetworkSource struct {
 	observation *nativeWorkloadObservation
-	network     *cnpgWorkloadNetwork
+	network     *cnpgNetworkDirectory
 }
 
 func (s cnpgNetworkSource) page(ctx context.Context, after store.Address) ([]cnpgNetworkCandidate, error) {

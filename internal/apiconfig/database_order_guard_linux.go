@@ -30,7 +30,7 @@ type databaseGuard struct {
 	plan    func(context.Context, workloadgrant.Approval) (*effectreadback.WorkloadPlan, error)
 	observe func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
 	read    func(context.Context, dborderowner.OpenBaoDatabaseDataRead) (string, error)
-	network *cnpgWorkloadNetwork
+	network *cnpgNetworkDirectory
 }
 
 func (o *nativeWorkloadObservation) databaseApprovedPlan(ctx context.Context, approval workloadgrant.Approval) (*effectreadback.WorkloadPlan, error) {
@@ -195,7 +195,7 @@ func (g databaseGuard) authorize(ctx context.Context, approval workloadgrant.App
 			return nil, vaultkv.ErrUnavailable
 		}
 		if ingress.ClusterUID != "" {
-			if err := g.network.awaitIngress(ctx, ingress, latestUntil); err != nil {
+			if err := g.network.wait.workload(ctx, ingress, latestUntil); err != nil {
 				clear(values)
 				return nil, vaultkv.ErrUnavailable
 			}

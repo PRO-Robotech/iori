@@ -201,6 +201,20 @@ class AdmissionTransportTest(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
             acceptance.verify_admission_bundles(altered, self.root)
 
+    def test_native_cnpg_ingress_requires_the_exact_webhook_exclusion(self):
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_admission_bundles(self.configs, self.root, native_cnpg_ingress=True)
+        condition = {"name": "separate-cnpg-ingress-policies", "expression": acceptance.CNPG_INGRESS_POLICY_CONDITION}
+        self.managed["matchConditions"].append(condition)
+        acceptance.verify_admission_bundles(self.configs, self.root, native_cnpg_ingress=True)
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_admission_bundles(self.configs, self.root)
+        for missing in ("request.namespace == 'prt-cnpg' && ", "has(request.dryRun) && request.dryRun && "):
+            with self.subTest(missing=missing):
+                condition["expression"] = acceptance.CNPG_INGRESS_POLICY_CONDITION.replace(missing, "")
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_admission_bundles(self.configs, self.root, native_cnpg_ingress=True)
+
     def test_requires_injected_root_and_exact_service_for_each_path(self):
         acceptance.verify_admission_bundles(self.configs, self.root)
         for mutation in (

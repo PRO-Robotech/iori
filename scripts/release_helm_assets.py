@@ -278,7 +278,7 @@ V78_BUILD_REGISTRY_SHA256 = {
     "deploy/postgresql/20261220080000_kind_job_native_issuance.sql": "71372d7cc2a3ecd3ef17713cbe6a8f74c4e03ce73bb34b94939b75c047bf8a2f",
     "deploy/postgresql/20261220090000_kind_job_native_issuance_readback.sql": "c4308cbf5b028b0e9d9b4db1c405b03750888ff8a79be9507d743d9dc2e3edda",
     "deploy/postgresql/20261220070000_job_migration_leases.sql": "2fdecb8867c1cd43812360f50004811011ece3c813b54e51922201532a0afa7b",
-    "deploy/postgresql/20261220191000_job_migration_network.sql": "1881a08af5f817058a0eb7578c971bee0f8fa4e18d4d5c9adf90bef24a87e69c",
+    "deploy/postgresql/20261220191000_job_migration_network.sql": "194952c84b2c5ac377a2d554f0d0cdb7f4aade3858467f52960558b4b69c61e6",
     "deploy/postgresql/20261220234000_job_migration_api_readback.sql": "3dd501fc60f2a79493e662ee6f7be57e7dea4c02a31c70035991c325c4fa062d",
     "deploy/postgresql/20261220234100_job_migration_job_observations.sql": "e386e53e372f8963de83433f7620930b5cd5d1ba6fd77028e82c2a1f9a82d621",
     "deploy/postgresql/20261220234200_job_migration_broker_work.sql": "be78dc5dd4fd53247643e161d9bacc5e30f42c5979cc3b4e544ef228126a6fc2",
@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "5ae2dafc6aabb155ba39840b5943f6a0f09f92be2e7af7b3166792ee02f64b33",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "c11e6231cd19b9e660aa1d9b31483b9cde22bd59ff68320aca3217705346581a",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "e14759cdac0a2dd5c00de1da02b7574447abc6644b7fd6bc9e60e7852fa3bd2c",
-    "deploy/platform/helm/iori-0.2.0.tgz": "c75f326a6eac851787a8f1becc45a90876c982b8c02b0b000c54046244b2904e",
+    "deploy/platform/helm/iori-0.2.0.tgz": "00a979ac0ac1b1d104a7d675893ef185a937bdb618dbf634d4f198ad8ba154e4",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,

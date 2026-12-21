@@ -134,7 +134,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 			PublicCertificate: serverCert, PrivateCertificate: serverCert, ShutdownTimeout: 2 * time.Second,
 		},
 	}
-	owners, wal := runtimeOwners{}, &catalogRuntimeWAL{}
+	owners, wal := runtimeOwners{}, &runtimePoolWAL{}
 	runtime, err := New(ctx, cfg, Authorities{
 		WAL: wal, KanameRegistration: registration, Manifests: owners,
 		Vault: VaultAuthorities{Roles: vault.roleOwner, Exchange: vault},
@@ -147,6 +147,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 		t.Fatal("empty catalog constructed a private Kaname client")
 	}
 	run, stop := context.WithCancel(ctx)
+	opened, confirmed, observed := wal.opened.Load(), wal.confirmed.Load(), wal.observed.Load()
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run(run) }()
 	defer func() {
@@ -161,8 +162,8 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 		}
 	}()
 	waitRuntime(t, done, ports[2])
-	if wal.confirmed.Load() == 0 {
-		t.Fatal("readiness did not confirm the WAL boundary")
+	if wal.observed.Load() <= observed || wal.opened.Load() != opened || wal.confirmed.Load() != confirmed {
+		t.Fatal("readiness must read the WAL publication without opening or confirming a transaction")
 	}
 
 	peer, err := grpc.NewClient(ports[1], grpc.WithTransportCredentials(credentials.NewTLS(peerTLS)))
@@ -191,9 +192,19 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 	public := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: serverRoots}}, Timeout: 2 * time.Second}
 	defer public.CloseIdleConnections()
 	path := "https://" + ports[0] + "/iori/v1/environments/" + runtimeEnv
+	opened, confirmed = wal.opened.Load(), wal.confirmed.Load()
 	code, _ := runtimeRefRequest(t, public, http.MethodGet, path, publicToken, "", "")
 	if code != http.StatusOK || introspections.Load() <= beforeAuth || checks.Load() <= beforeCheck {
 		t.Fatalf("public registered Environment HTTP %d, want authenticated HTTP 200", code)
+	}
+	if wal.opened.Load() <= opened || wal.confirmed.Load() <= confirmed {
+		t.Fatal("public Environment read did not open and confirm its WAL boundary")
+	}
+	wal.refuseConfirmation.Store(true)
+	code, _ = runtimeRefRequest(t, public, http.MethodGet, path, publicToken, "", "")
+	wal.refuseConfirmation.Store(false)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("public Environment read with refused WAL confirmation HTTP %d, want 503", code)
 	}
 	code, _ = runtimeRefRequest(t, public, http.MethodGet, path+"/status", publicToken, "", "")
 	if code != http.StatusForbidden {
@@ -238,14 +249,4 @@ func (a catalogRuntimeIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (
 		return &iamv1.CheckResponse{Allowed: a.allowRevisionStatus.Load()}, nil
 	}
 	return a.runtimeIAM.Check(ctx, req)
-}
-
-type catalogRuntimeWAL struct {
-	runtimeWAL
-	confirmed atomic.Int64
-}
-
-func (w *catalogRuntimeWAL) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
-	w.confirmed.Add(1)
-	return w.runtimeWAL.Confirm(ctx, approval, boundary)
 }

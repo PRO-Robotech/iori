@@ -1,7 +1,7 @@
 {{- if include "iori.kindNativeDatabaseOrders" . -}}
 {{- $q := include "iori.managedCNPGQualification" . | mustFromJson -}}
 {{- $name := "iori-cnpg-workload-ingress" -}}
-{{- $proxy := dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori" -}}
+{{- $controller := dict "kind" "ServiceAccount" "name" "iori-controller" "namespace" "prt-iori" -}}
 {{- $spec := .Files.Get "files/kind/cnpg-workload-ingress-policy.json" | replace "@NAMESPACE_UID@" $q.namespaceUid | mustFromJson -}}
 {{- if (include "iori.kindCNPGMigrationProfile" . | mustFromJson) -}}
   {{- $match := index $spec.matchConditions 0 -}}
@@ -30,7 +30,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: {name: {{ $name }}, namespace: prt-cnpg}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
-subjects: [{{ $proxy | toJson }}]
+subjects: [{{ $controller | toJson }}]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -42,5 +42,5 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata: {name: {{ $name }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
-subjects: [{{ $proxy | toJson }}]
+subjects: [{{ $controller | toJson }}]
 {{- end }}

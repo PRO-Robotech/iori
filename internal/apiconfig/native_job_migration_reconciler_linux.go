@@ -37,7 +37,56 @@ type migrationIngressObservation struct {
 
 type readMigrationNetworkIntents func(context.Context, string, int) ([]dbordereffect.CNPGMigrationNetworkRow, error)
 type checkMigrationNetwork func(context.Context, cnpgMigrationNetworkIntent) error
-type revokeCNPGMigrationNetworkLease func(context.Context, dbordereffect.CNPGMigrationLeaseRequest) error
+type revokeCNPGMigrationNetworkLease func(context.Context, cnpgMigrationNetworkIntent) error
+
+type migrationIngressClosure struct {
+	intent cnpgMigrationNetworkIntent
+	remove bool
+	closed bool
+}
+
+// Each batch serializes work for a decision and lets independent decisions progress.
+type migrationIngressBatch struct {
+	byDecision map[string]int
+	groups     [][]func()
+}
+
+func (b *migrationIngressBatch) add(intent cnpgMigrationNetworkIntent, run func()) {
+	if b.byDecision == nil {
+		b.byDecision = make(map[string]int)
+	}
+	id := intent.Lease.Key.DecisionID
+	index, exists := b.byDecision[id]
+	if !exists {
+		index = len(b.groups)
+		b.byDecision[id] = index
+		b.groups = append(b.groups, nil)
+	}
+	b.groups[index] = append(b.groups[index], run)
+}
+
+func (b *migrationIngressBatch) run(ctx context.Context) {
+	const concurrency = 4
+	slots := make(chan struct{}, concurrency)
+	var running sync.WaitGroup
+	defer running.Wait()
+	for _, group := range b.groups {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		running.Go(func() {
+			defer func() { <-slots }()
+			for _, reconcile := range group {
+				if ctx.Err() != nil {
+					return
+				}
+				reconcile()
+			}
+		})
+	}
+}
 
 func newNativeJobMigrationNetwork(kube *cnpgNetworkKubernetes) *nativeJobMigrationNetwork {
 	return &nativeJobMigrationNetwork{kube: kube, wake: make(chan struct{}, 1), changed: make(chan struct{}),
@@ -45,7 +94,7 @@ func newNativeJobMigrationNetwork(kube *cnpgNetworkKubernetes) *nativeJobMigrati
 }
 
 // wait wakes the controller after the lease and intent have been committed.
-// Prepare can observe the result and verify the installed policy with GETs.
+// Only the controller reads the installed policy before publishing a status.
 // The controller owns both the write and its lifetime, including on restart.
 func (m *nativeJobMigrationNetwork) wait(ctx context.Context, lease dbordereffect.CNPGMigrationLeaseRequest,
 	witness workloadfederation.JobMigrationWitness,
@@ -133,34 +182,40 @@ func (m *nativeJobMigrationNetwork) shutdown(ctx context.Context) {
 	if err != nil {
 		m.collectForWithdrawal(installed, nil)
 	}
+	var pending migrationIngressBatch
 	for _, intent := range installed {
-		if cleanup.Err() != nil {
-			return
-		}
-		_ = m.closeGrant(cleanup, intent, false)
+		pending.add(intent, func() { _ = m.closeGrant(cleanup, intent, false) })
 	}
+	pending.run(cleanup)
 }
 
 func (m *nativeJobMigrationNetwork) sweep(ctx context.Context, read readMigrationNetworkIntents,
 	check checkMigrationNetwork, revoke revokeCNPGMigrationNetworkLease,
 ) {
-	intents, err := m.durableIntents(ctx, read)
 	installed, listErr := m.installedIntents(ctx)
 	if listErr != nil {
-		// A partial view cannot establish isolation. Close known exact
-		// grants even when a following page or the journal is unavailable.
-		m.collectForWithdrawal(installed, intents)
-		for _, intent := range installed {
-			if ctx.Err() != nil {
-				return
-			}
-			started := time.Now()
-			_ = m.closeGrant(ctx, intent, false)
-			m.publish(intent, started, workloadfederation.ErrApprovalUnavailable)
-		}
-		return
+		m.collectForWithdrawal(installed, nil)
 	}
 	now := time.Now()
+	var expired []migrationIngressClosure
+	for _, intent := range installed {
+		if !now.Before(intent.Lease.ExpiresAt) {
+			expired = append(expired, migrationIngressClosure{intent: intent, remove: true})
+		}
+	}
+	// The installed policy carries its own expiry. Start its cleanup before
+	// consulting the journal or the authorization of any live lease.
+	m.closePending(ctx, expired)
+	blockedNames, blockedDecisions := make(map[string]bool), make(map[string]bool)
+	for _, closure := range expired {
+		if closure.closed {
+			delete(installed, closure.intent.name())
+		} else {
+			blockedNames[closure.intent.name()] = true
+			blockedDecisions[closure.intent.Lease.Key.DecisionID] = true
+		}
+	}
+
 	m.mu.Lock()
 	for id, observation := range m.observations {
 		if !now.Before(observation.intent.Lease.ExpiresAt) {
@@ -169,41 +224,97 @@ func (m *nativeJobMigrationNetwork) sweep(ctx context.Context, read readMigratio
 	}
 	m.mu.Unlock()
 
-	for _, intent := range intents {
-		if ctx.Err() != nil {
-			return
-		}
-		started := time.Now()
-		previous, found := installed[intent.name()]
-		delete(installed, intent.name())
-		if found && previous != intent {
-			// Old output may contain a different attempt. It cannot supply the
-			// desired state once a durable intent exists for the same lease.
-			if closeErr := m.closeGrant(ctx, previous, true); closeErr != nil {
+	intents, sourceErr := m.durableIntents(ctx, read)
+	if listErr != nil || sourceErr != nil {
+		// A partial view can contribute exact objects for closure only.
+		m.collectForWithdrawal(installed, intents)
+		var closeKnown migrationIngressBatch
+		for _, intent := range installed {
+			closeKnown.add(intent, func() {
+				started := time.Now()
+				_ = m.closeGrant(ctx, intent, false)
 				m.publish(intent, started, workloadfederation.ErrApprovalUnavailable)
-				continue
-			}
+			})
 		}
-		m.publish(intent, started, m.reconcile(ctx, intent, check, revoke))
+		closeKnown.run(ctx)
+		return
 	}
-	for _, intent := range installed {
-		if ctx.Err() != nil {
-			return
+
+	wantedNames := make(map[string]cnpgMigrationNetworkIntent, len(intents))
+	wantedDecisions := make(map[string]bool, len(intents))
+	for _, intent := range intents {
+		if previous, exists := wantedNames[intent.name()]; exists && previous != intent {
+			blockedNames[intent.name()] = true
 		}
-		started := time.Now()
-		if !started.Before(intent.Lease.ExpiresAt) {
-			_ = m.closeGrant(ctx, intent, true)
+		wantedNames[intent.name()] = intent
+		wantedDecisions[intent.Lease.Key.DecisionID] = true
+	}
+	var stale []migrationIngressClosure
+	for name, intent := range installed {
+		wanted, sameName := wantedNames[name]
+		expired := !time.Now().Before(intent.Lease.ExpiresAt)
+		if sameName && wanted == intent && !expired && !blockedNames[name] {
 			continue
 		}
-		withdrawn := false
-		if err == nil {
-			bounded, cancel := context.WithTimeout(ctx, workloaddelivery.MaxPrepareDuration)
-			withdrawn = migrationNetworkWithdrawal(bounded, check(bounded, intent))
-			cancel()
-		}
-		m.withdraw(ctx, intent, withdrawn, revoke)
-		m.publish(intent, started, workloadfederation.ErrApprovalUnavailable)
+		superseded := sameName || wantedDecisions[intent.Lease.Key.DecisionID]
+		stale = append(stale, migrationIngressClosure{intent: intent, remove: superseded || expired})
 	}
+	// Close absent and superseded policies before the potentially slow live
+	// authorization checks. A closed orphan retains its exact SQL fence input.
+	m.closePending(ctx, stale)
+
+	var pending migrationIngressBatch
+	for _, closure := range stale {
+		intent := closure.intent
+		if closure.remove {
+			if !closure.closed {
+				blockedNames[intent.name()] = true
+				blockedDecisions[intent.Lease.Key.DecisionID] = true
+			}
+			continue
+		}
+		m.publish(intent, time.Now(), workloadfederation.ErrApprovalUnavailable)
+		if !closure.closed || revoke == nil {
+			continue
+		}
+		pending.add(intent, func() {
+			remaining := time.Until(intent.Lease.ExpiresAt)
+			if remaining <= 0 {
+				_ = m.closeGrant(ctx, intent, true)
+				return
+			}
+			bounded, cancel := context.WithTimeout(ctx, min(remaining, workloaddelivery.MaxPrepareDuration))
+			defer cancel()
+			if migrationNetworkWithdrawal(bounded, check(bounded, intent)) {
+				m.revokeClosed(ctx, intent, revoke)
+			}
+		})
+	}
+	for _, intent := range intents {
+		pending.add(intent, func() {
+			started := time.Now()
+			if blockedNames[intent.name()] || blockedDecisions[intent.Lease.Key.DecisionID] {
+				m.publish(intent, started, workloadfederation.ErrApprovalUnavailable)
+				return
+			}
+			m.publish(intent, started, m.reconcile(ctx, intent, check, revoke))
+		})
+	}
+	pending.run(ctx)
+}
+
+func (m *nativeJobMigrationNetwork) closePending(ctx context.Context, closures []migrationIngressClosure) {
+	var pending migrationIngressBatch
+	for i := range closures {
+		closure := &closures[i]
+		pending.add(closure.intent, func() {
+			closure.closed = m.closeGrant(ctx, closure.intent, closure.remove) == nil
+			if !closure.closed && closure.remove && ctx.Err() == nil {
+				_ = m.closeGrant(ctx, closure.intent, false)
+			}
+		})
+	}
+	pending.run(ctx)
 }
 
 func (m *nativeJobMigrationNetwork) durableIntents(ctx context.Context,
@@ -215,13 +326,14 @@ func (m *nativeJobMigrationNetwork) durableIntents(ctx context.Context,
 	for ctx.Err() == nil {
 		bounded, cancel := context.WithTimeout(ctx, m.kube.timeout)
 		rows, err := read(bounded, after, size)
+		readErr := bounded.Err()
 		cancel()
-		if err != nil || len(rows) > size {
-			return nil, dborderowner.ErrUnavailable
+		if err != nil || readErr != nil || len(rows) > size {
+			return intents, dborderowner.ErrUnavailable
 		}
 		for _, row := range rows {
 			if row.DecisionID <= after {
-				return nil, dborderowner.ErrUnavailable
+				return intents, dborderowner.ErrUnavailable
 			}
 			after = row.DecisionID
 			var intent cnpgMigrationNetworkIntent
@@ -236,7 +348,7 @@ func (m *nativeJobMigrationNetwork) durableIntents(ctx context.Context,
 			return intents, nil
 		}
 	}
-	return nil, ctx.Err()
+	return intents, ctx.Err()
 }
 
 func (m *nativeJobMigrationNetwork) collectForWithdrawal(installed map[string]cnpgMigrationNetworkIntent, durable []cnpgMigrationNetworkIntent) {
@@ -323,7 +435,7 @@ func (m *nativeJobMigrationNetwork) readPublishedIngress(ctx context.Context, in
 	bounded, cancel := context.WithTimeout(ctx, m.kube.timeout)
 	defer cancel()
 	token, err := m.kube.credentials(bounded)
-	if err != nil || validateCNPGProxyToken(token) != nil {
+	if err != nil || validateCNPGIngressControllerToken(token) != nil {
 		return false, dborderowner.ErrUnavailable
 	}
 	if err := m.kube.readGuard(bounded, token, true); err != nil {
@@ -350,9 +462,13 @@ func (m *nativeJobMigrationNetwork) withdraw(ctx context.Context, intent cnpgMig
 	if err := m.closeGrant(ctx, intent, false); err != nil || !confirmed || revoke == nil {
 		return
 	}
+	m.revokeClosed(ctx, intent, revoke)
+}
+
+func (m *nativeJobMigrationNetwork) revokeClosed(ctx context.Context, intent cnpgMigrationNetworkIntent, revoke revokeCNPGMigrationNetworkLease) {
 	bounded, cancel := context.WithTimeout(ctx, workloaddelivery.MaxPrepareDuration)
 	defer cancel()
-	if err := revoke(bounded, intent.Lease); err != nil {
+	if err := revoke(bounded, intent); err != nil {
 		// A closed policy retains the exact request for retrying the SQL fence.
 		return
 	}

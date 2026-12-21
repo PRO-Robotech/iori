@@ -253,6 +253,30 @@ index 83e8d0daa14f82e5d864c1422e084a25989b248e..92647cd945f40795505023d7ae62d838
        "reason": "Forbidden",
        "message": "Iori CNPG material grant denied",
        "messageExpression": "'Iori CNPG material grant denied ' + (has(dyn(request.options).fieldManager) ? dyn(request.options).fieldManager : '')"
+diff --git a/deploy/iori/files/kind/cnpg-workload-ingress-policy.json b/deploy/iori/files/kind/cnpg-workload-ingress-policy.json
+index 164abf19f51a44390c48eefa410dde9d56277f3b..06eacc10eb2ecbca401cbba41540294d5d44bb3d 100644
+--- a/deploy/iori/files/kind/cnpg-workload-ingress-policy.json
++++ b/deploy/iori/files/kind/cnpg-workload-ingress-policy.json
+@@ -26,8 +26,8 @@
+   },
+   "matchConditions": [
+     {
+-      "name": "proxy-or-reserved-policy",
+-      "expression": "request.namespace == 'prt-cnpg' && (request.userInfo.username == 'system:serviceaccount:prt-iori:iori-proxy' || (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name).matches('^iori-cnpg-workload-[0-9a-f]{40}$'))"
++      "name": "controller-or-reserved-policy",
++      "expression": "request.namespace == 'prt-cnpg' && (request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller' || (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name).matches('^iori-cnpg-workload-[0-9a-f]{40}$'))"
+     }
+   ],
+   "variables": [
+@@ -38,7 +38,7 @@
+   ],
+   "validations": [
+     {
+-      "expression": "(request.namespace == 'prt-cnpg' && namespaceObject != null && dyn(namespaceObject.metadata).uid == '@NAMESPACE_UID@') && variables.grant.metadata.name.matches('^iori-cnpg-workload-[0-9a-f]{40}$') && (((request.userInfo.username == 'system:serviceaccount:prt-iori:iori-proxy' && has(request.userInfo.uid)) && (request.operation == 'DELETE' || (namespaceObject.status.phase == 'Active' && !has(namespaceObject.metadata.deletionTimestamp)))) || (request.operation == 'DELETE' && request.userInfo.username in ['system:kube-controller-manager','system:serviceaccount:kube-system:generic-garbage-collector','system:serviceaccount:kube-system:namespace-controller'])) && (request.operation != 'UPDATE' || (object.spec.podSelector == oldObject.spec.podSelector && object.metadata.labels == oldObject.metadata.labels && object.metadata.annotations == oldObject.metadata.annotations && object.metadata.ownerReferences == oldObject.metadata.ownerReferences && object.metadata.uid == oldObject.metadata.uid)) && [variables.grant].all(g, has(g.metadata.labels) && g.metadata.labels == {'iori.pro-robotech.io/cnpg-workload-ingress':'true'} && has(g.metadata.annotations) && size(g.metadata.annotations) == 4 && 'iori.pro-robotech.io/database-network-intent' in g.metadata.annotations && size(g.metadata.annotations['iori.pro-robotech.io/database-network-intent']) > 0 && size(g.metadata.annotations['iori.pro-robotech.io/database-network-intent']) <= 65536 && 'iori.pro-robotech.io/database-network-account' in g.metadata.annotations && g.metadata.annotations['iori.pro-robotech.io/database-network-account'].matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && 'iori.pro-robotech.io/database-network-environment' in g.metadata.annotations && g.metadata.annotations['iori.pro-robotech.io/database-network-environment'].matches('^ien-[0-9a-hjkmnp-tv-z]{17}$') && 'iori.pro-robotech.io/database-network-label' in g.metadata.annotations && g.metadata.annotations['iori.pro-robotech.io/database-network-label'].matches('^[0-9a-f]{48}$') && (!has(g.metadata.finalizers) || size(g.metadata.finalizers) == 0) && has(g.metadata.ownerReferences) && size(g.metadata.ownerReferences) == 1 && g.metadata.ownerReferences.all(r, r.apiVersion == 'postgresql.cnpg.io/v1' && r.kind == 'Cluster' && r.name.matches('^iori-[a-f0-9]{24}-pg$') && r.uid.matches('^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$') && !has(r.controller) && !has(r.blockOwnerDeletion)) && g.spec.policyTypes == ['Ingress'] && !has(g.spec.egress) && has(g.spec.podSelector.matchLabels) && size(g.spec.podSelector.matchLabels) == 3 && 'cnpg.io/cluster' in g.spec.podSelector.matchLabels && g.spec.podSelector.matchLabels['cnpg.io/cluster'] == g.metadata.ownerReferences[0].name && 'cnpg.io/podRole' in g.spec.podSelector.matchLabels && g.spec.podSelector.matchLabels['cnpg.io/podRole'] == 'instance' && 'cnpg.io/instanceRole' in g.spec.podSelector.matchLabels && g.spec.podSelector.matchLabels['cnpg.io/instanceRole'] == 'primary' && (!has(g.spec.podSelector.matchExpressions) || size(g.spec.podSelector.matchExpressions) == 0) && (!has(g.spec.ingress) || size(g.spec.ingress) == 0 || (size(g.spec.ingress) == 1 && g.spec.ingress.all(i, has(i.from) && size(i.from) == 1 && i.from.all(p, has(p.namespaceSelector) && has(p.namespaceSelector.matchLabels) && size(p.namespaceSelector.matchLabels) == 1 && 'kubernetes.io/metadata.name' in p.namespaceSelector.matchLabels && p.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] == g.metadata.annotations['iori.pro-robotech.io/database-network-account'] && (!has(p.namespaceSelector.matchExpressions) || size(p.namespaceSelector.matchExpressions) == 0) && has(p.podSelector) && has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) == 2 && 'iori.pro-robotech.io/environment-id' in p.podSelector.matchLabels && p.podSelector.matchLabels['iori.pro-robotech.io/environment-id'] == g.metadata.annotations['iori.pro-robotech.io/database-network-environment'] && 'iori.pro-robotech.io/database-network' in p.podSelector.matchLabels && p.podSelector.matchLabels['iori.pro-robotech.io/database-network'] == g.metadata.annotations['iori.pro-robotech.io/database-network-label'] && (!has(p.podSelector.matchExpressions) || size(p.podSelector.matchExpressions) == 0) && !has(p.ipBlock)) && has(i.ports) && size(i.ports) == 1 && i.ports.all(p, p.port == 5432 && p.protocol == 'TCP' && !has(p.endPort))))))",
++      "expression": "(request.namespace == 'prt-cnpg' && namespaceObject != null && dyn(namespaceObject.metadata).uid == '@NAMESPACE_UID@') && variables.grant.metadata.name.matches('^iori-cnpg-workload-[0-9a-f]{40}$') && (((request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller' && has(request.userInfo.uid)) && (request.operation == 'DELETE' || (namespaceObject.status.phase == 'Active' && !has(namespaceObject.metadata.deletionTimestamp)))) || (request.operation == 'DELETE' && request.userInfo.username in ['system:kube-controller-manager','system:serviceaccount:kube-system:generic-garbage-collector','system:serviceaccount:kube-system:namespace-controller'])) && (request.operation != 'UPDATE' || (object.spec.podSelector == oldObject.spec.podSelector && object.metadata.labels == oldObject.metadata.labels && object.metadata.annotations == oldObject.metadata.annotations && object.metadata.ownerReferences == oldObject.metadata.ownerReferences && object.metadata.uid == oldObject.metadata.uid)) && [variables.grant].all(g, has(g.metadata.labels) && g.metadata.labels == {'iori.pro-robotech.io/cnpg-workload-ingress':'true'} && has(g.metadata.annotations) && size(g.metadata.annotations) == 4 && 'iori.pro-robotech.io/database-network-intent' in g.metadata.annotations && size(g.metadata.annotations['iori.pro-robotech.io/database-network-intent']) > 0 && size(g.metadata.annotations['iori.pro-robotech.io/database-network-intent']) <= 65536 && 'iori.pro-robotech.io/database-network-account' in g.metadata.annotations && g.metadata.annotations['iori.pro-robotech.io/database-network-account'].matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && 'iori.pro-robotech.io/database-network-environment' in g.metadata.annotations && g.metadata.annotations['iori.pro-robotech.io/database-network-environment'].matches('^ien-[0-9a-hjkmnp-tv-z]{17}$') && 'iori.pro-robotech.io/database-network-label' in g.metadata.annotations && g.metadata.annotations['iori.pro-robotech.io/database-network-label'].matches('^[0-9a-f]{48}$') && (!has(g.metadata.finalizers) || size(g.metadata.finalizers) == 0) && has(g.metadata.ownerReferences) && size(g.metadata.ownerReferences) == 1 && g.metadata.ownerReferences.all(r, r.apiVersion == 'postgresql.cnpg.io/v1' && r.kind == 'Cluster' && r.name.matches('^iori-[a-f0-9]{24}-pg$') && r.uid.matches('^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$') && !has(r.controller) && !has(r.blockOwnerDeletion)) && g.spec.policyTypes == ['Ingress'] && !has(g.spec.egress) && has(g.spec.podSelector.matchLabels) && size(g.spec.podSelector.matchLabels) == 3 && 'cnpg.io/cluster' in g.spec.podSelector.matchLabels && g.spec.podSelector.matchLabels['cnpg.io/cluster'] == g.metadata.ownerReferences[0].name && 'cnpg.io/podRole' in g.spec.podSelector.matchLabels && g.spec.podSelector.matchLabels['cnpg.io/podRole'] == 'instance' && 'cnpg.io/instanceRole' in g.spec.podSelector.matchLabels && g.spec.podSelector.matchLabels['cnpg.io/instanceRole'] == 'primary' && (!has(g.spec.podSelector.matchExpressions) || size(g.spec.podSelector.matchExpressions) == 0) && (!has(g.spec.ingress) || size(g.spec.ingress) == 0 || (size(g.spec.ingress) == 1 && g.spec.ingress.all(i, has(i.from) && size(i.from) == 1 && i.from.all(p, has(p.namespaceSelector) && has(p.namespaceSelector.matchLabels) && size(p.namespaceSelector.matchLabels) == 1 && 'kubernetes.io/metadata.name' in p.namespaceSelector.matchLabels && p.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] == g.metadata.annotations['iori.pro-robotech.io/database-network-account'] && (!has(p.namespaceSelector.matchExpressions) || size(p.namespaceSelector.matchExpressions) == 0) && has(p.podSelector) && has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) == 2 && 'iori.pro-robotech.io/environment-id' in p.podSelector.matchLabels && p.podSelector.matchLabels['iori.pro-robotech.io/environment-id'] == g.metadata.annotations['iori.pro-robotech.io/database-network-environment'] && 'iori.pro-robotech.io/database-network' in p.podSelector.matchLabels && p.podSelector.matchLabels['iori.pro-robotech.io/database-network'] == g.metadata.annotations['iori.pro-robotech.io/database-network-label'] && (!has(p.podSelector.matchExpressions) || size(p.podSelector.matchExpressions) == 0) && !has(p.ipBlock)) && has(i.ports) && size(i.ports) == 1 && i.ports.all(p, p.port == 5432 && p.protocol == 'TCP' && !has(p.endPort))))))",
+       "reason": "Forbidden",
+       "message": "Iori CNPG workload ingress denied",
+       "messageExpression": "'Iori CNPG workload ingress denied ' + (has(dyn(request.options).fieldManager) ? dyn(request.options).fieldManager : '')"
 diff --git a/deploy/iori/templates/_api-postgres.tpl b/deploy/iori/templates/_api-postgres.tpl
 index b8009e78d93add752d8c2d7b811725b1b3d096e1..00b08b4badcc9facc96200ad15706f1f300ba0d6 100644
 --- a/deploy/iori/templates/_api-postgres.tpl
@@ -2089,7 +2113,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
  {{- end }}
  {{- end }}
 diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
-index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b31e900e20 100644
+index 309311be205fcca91f3805fba5220f61f6db4436..8228059ea28fc49806aa64ea45e8507d7ccc8f93 100644
 --- a/deploy/iori/templates/assignment-controller.yaml
 +++ b/deploy/iori/templates/assignment-controller.yaml
 @@ -4,6 +4,7 @@
@@ -2326,7 +2350,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
      - to:
          - podSelector:
              matchLabels:
-@@ -650,6 +744,16 @@ webhooks:
+@@ -650,6 +744,28 @@ webhooks:
            request.userInfo.username == {{ $writer | toJson }} ||
            (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
             object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))
@@ -2340,10 +2364,22 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
 +            request.resource.version == 'v1' && request.resource.resource == 'networkpolicies' &&
 +            request.namespace == 'prt-iori' && request.name == 'iori-postgres-clients')
 +      {{- end }}
++      {{- if include "iori.kindNativeDatabaseOrders" . }}
++      # The apiserver's CNPG ingress policy covers these writes and the dry-run canary.
++      - name: separate-cnpg-ingress-policies
++        expression: >-
++          !(request.userInfo.username == {{ $writer | toJson }} &&
++            request.resource.group == 'networking.k8s.io' && request.resource.version == 'v1' &&
++            request.resource.resource == 'networkpolicies' && request.namespace == 'prt-cnpg' &&
++            ((request.operation in ['CREATE', 'UPDATE'] &&
++              object.metadata.name.matches('^iori-cnpg-(workload|migration)-[0-9a-f]{40}$')) ||
++             (request.operation == 'CREATE' && has(request.dryRun) && request.dryRun &&
++              object.metadata.name.matches('^iori-cnpg-net-canary-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))))
++      {{- end }}
      rules:
        # Match each served version. The webhook admits only the pinned version
        # without CRD version conversion.
-@@ -705,6 +809,9 @@ webhooks:
+@@ -705,6 +821,9 @@ webhooks:
      rules:
        - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
        - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}
@@ -2353,7 +2389,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
  ---
  apiVersion: admissionregistration.k8s.io/v1
  kind: MutatingWebhookConfiguration
-@@ -732,6 +839,9 @@ webhooks:
+@@ -732,6 +851,9 @@ webhooks:
          expression: {{ printf $deploymentPod "object" | quote }}
      rules:
        - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
@@ -2363,7 +2399,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
    {{- end }}
  ---
  apiVersion: rbac.authorization.k8s.io/v1
-@@ -748,6 +858,10 @@ rules:
+@@ -748,6 +870,10 @@ rules:
    - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
    - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
    {{- end }}
@@ -2374,7 +2410,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
    {{- if $managedHTTPS }}
    - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
    - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
-@@ -776,6 +890,10 @@ subjects:
+@@ -776,6 +902,10 @@ subjects:
    - kind: ServiceAccount
      name: {{ $name }}
      namespace: {{ .Release.Namespace | quote }}
@@ -2385,7 +2421,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
  {{- end }}
  ---
  apiVersion: apps/v1
-@@ -809,27 +927,15 @@ spec:
+@@ -809,27 +939,15 @@ spec:
        {{- with $profile.imagePullSecrets }}
        imagePullSecrets: {{ toYaml . | nindent 8 }}
        {{- end }}
@@ -2416,7 +2452,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
                   {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
            securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
            {{- if $nativeCreate }}
-@@ -865,6 +971,9 @@ spec:
+@@ -865,6 +983,9 @@ spec:
              - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
              {{- if $workloadJournal }}
              - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
@@ -2426,7 +2462,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
              {{- if $localWorkloadPlan }}
              - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
              {{- end }}
-@@ -872,7 +981,9 @@ spec:
+@@ -872,7 +993,9 @@ spec:
              - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
              {{- if $databaseV2 }}
              - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
@@ -2437,7 +2473,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
              {{- end }}
              {{- if $qualificationSQL }}
              - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
-@@ -884,13 +995,26 @@ spec:
+@@ -884,13 +1007,26 @@ spec:
              - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
              {{- end }}
              {{- if not $coldStart }}
@@ -2466,7 +2502,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
          {{- end }}
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
-@@ -914,6 +1038,9 @@ spec:
+@@ -914,6 +1050,9 @@ spec:
                {{- $baoMaterials.sources | toYaml | nindent 14 }}
          {{- if $workloadJournal }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
@@ -2476,7 +2512,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..1ee938fcb862dfdbb59e395588c4a2b3
          {{- if $localWorkloadPlan }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
          {{- end }}
-@@ -1408,22 +1535,7 @@ spec:
+@@ -1408,22 +1547,7 @@ spec:
              (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
      {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
    {{- end -}}
@@ -2762,12 +2798,15 @@ index 9835941e4ace769023f632584f5f923ddf23ae0b..ffd05c91f009442c9a35421fd134ad15
  apiVersion: rbac.authorization.k8s.io/v1
  kind: RoleBinding
 diff --git a/deploy/iori/templates/cnpg-workload-ingress.yaml b/deploy/iori/templates/cnpg-workload-ingress.yaml
-index 37cec2ec30071387588014d917c94c54590be7a5..59bcec35d1c9416744ef5c3ffd523a17827e4121 100644
+index 37cec2ec30071387588014d917c94c54590be7a5..7a07f60fff63c0dd414927848c9f5ac8e70af305 100644
 --- a/deploy/iori/templates/cnpg-workload-ingress.yaml
 +++ b/deploy/iori/templates/cnpg-workload-ingress.yaml
-@@ -3,6 +3,13 @@
+@@ -1,8 +1,15 @@
+ {{- if include "iori.kindNativeDatabaseOrders" . -}}
+ {{- $q := include "iori.managedCNPGQualification" . | mustFromJson -}}
  {{- $name := "iori-cnpg-workload-ingress" -}}
- {{- $proxy := dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori" -}}
+-{{- $proxy := dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori" -}}
++{{- $controller := dict "kind" "ServiceAccount" "name" "iori-controller" "namespace" "prt-iori" -}}
  {{- $spec := .Files.Get "files/kind/cnpg-workload-ingress-policy.json" | replace "@NAMESPACE_UID@" $q.namespaceUid | mustFromJson -}}
 +{{- if (include "iori.kindCNPGMigrationProfile" . | mustFromJson) -}}
 +  {{- $match := index $spec.matchConditions 0 -}}
@@ -2779,6 +2818,22 @@ index 37cec2ec30071387588014d917c94c54590be7a5..59bcec35d1c9416744ef5c3ffd523a17
  apiVersion: admissionregistration.k8s.io/v1
  kind: ValidatingAdmissionPolicy
  metadata: {name: {{ $name }}}
+@@ -23,7 +30,7 @@ apiVersion: rbac.authorization.k8s.io/v1
+ kind: RoleBinding
+ metadata: {name: {{ $name }}, namespace: prt-cnpg}
+ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+-subjects: [{{ $proxy | toJson }}]
++subjects: [{{ $controller | toJson }}]
+ ---
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: ClusterRole
+@@ -35,5 +42,5 @@ apiVersion: rbac.authorization.k8s.io/v1
+ kind: ClusterRoleBinding
+ metadata: {name: {{ $name }}}
+ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
+-subjects: [{{ $proxy | toJson }}]
++subjects: [{{ $controller | toJson }}]
+ {{- end }}
 diff --git a/deploy/iori/templates/database-order-bootstrap.yaml b/deploy/iori/templates/database-order-bootstrap.yaml
 index 40d77ed63c4c17825c8dad5b7fe2c17ed07629a2..e2fb5b2efbbed5acc105c87db0544304f3dedb92 100644
 --- a/deploy/iori/templates/database-order-bootstrap.yaml
@@ -4725,7 +4780,7 @@ index ec0f995165fffcc3036ee3d52a80df386ee57a92..b082c961aa56df7a8b28e7216f46dd3a
      - expression: >-
          request.namespace == {{ .Release.Namespace | toJson }} && request.name == 'iori-wal-genesis-intake' &&
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b8058b2d3a27 100644
+index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..9721cbfb09fd046ee112b4ee87018c6444eb1c7d 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -50,20 +50,13 @@ RELEASES = {
@@ -5264,7 +5319,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
              }
              require(expected.get(name) == (ref["name"], spec["secretName"]), "unexpected observability server identity")
          usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
-@@ -2480,6 +2772,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
+@@ -2480,6 +2772,21 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
      "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
      "object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"
  )
@@ -5274,10 +5329,19 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
 +    "request.resource.version == 'v1' && request.resource.resource == 'networkpolicies' && "
 +    "request.namespace == 'prt-iori' && request.name == 'iori-postgres-clients')"
 +)
++CNPG_INGRESS_POLICY_CONDITION = (
++    '!(request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" && '
++    "request.resource.group == 'networking.k8s.io' && request.resource.version == 'v1' && "
++    "request.resource.resource == 'networkpolicies' && request.namespace == 'prt-cnpg' && "
++    "((request.operation in ['CREATE', 'UPDATE'] && "
++    "object.metadata.name.matches('^iori-cnpg-(workload|migration)-[0-9a-f]{40}$')) || "
++    "(request.operation == 'CREATE' && has(request.dryRun) && request.dryRun && "
++    "object.metadata.name.matches('^iori-cnpg-net-canary-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))))"
++)
  MANAGED_HTTPS_ADMISSION_RULES = [
      {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
       "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
-@@ -2490,10 +2788,10 @@ MANAGED_HTTPS_ADMISSION_RULES = [
+@@ -2490,26 +2797,28 @@ MANAGED_HTTPS_ADMISSION_RULES = [
      )
  ]
  ADMISSION_PATHS = {
@@ -5290,21 +5354,61 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
      },
  }
 
-@@ -2503,9 +2801,11 @@ def verify_managed_https_admission_route(hook):
+
+-def verify_managed_https_admission_route(hook):
+-    conditions = hook.get("matchConditions", [])
++def verify_managed_https_admission_route(hook, *, native_cnpg_ingress=False):
++    conditions = [(item.get("name"), " ".join(item.get("expression", "").split())) for item in hook.get("matchConditions", [])]
++    expected = [("controller-or-reserved-route-resource", MANAGED_HTTPS_ADMISSION_CONDITION),
++                ("separate-wal-client-policy", WAL_CLIENT_POLICY_CONDITION)]
++    if native_cnpg_ingress:
++        expected.append(("separate-cnpg-ingress-policies", CNPG_INGRESS_POLICY_CONDITION))
      require(hook.get("name") == "managed-https-create.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
              and hook.get("sideEffects") == "NoneOnDryRun" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
              and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
 -            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 1
-+            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 2
-             and conditions[0].get("name") == "controller-or-reserved-route-resource"
+-            and conditions[0].get("name") == "controller-or-reserved-route-resource"
 -            and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION,
-+            and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION
-+            and conditions[1].get("name") == "separate-wal-client-policy"
-+            and " ".join(conditions[1].get("expression", "").split()) == WAL_CLIENT_POLICY_CONDITION,
++            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and conditions == expected,
              "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
 
 
-@@ -2954,30 +3254,12 @@ class Acceptance:
+-def verify_admission_bundles(configs, root):
++def verify_admission_bundles(configs, root, *, native_cnpg_ingress=False):
+     require(len(configs) == 2 and {c["kind"] for c in configs} == set(ADMISSION_PATHS),
+             "both Iori webhook registrations are required")
+     for config in configs:
+@@ -2529,7 +2838,7 @@ def verify_admission_bundles(configs, root):
+                     service.get("port") == 443 and path in remaining, "unexpected Iori webhook route or failure policy")
+             remaining.remove(path)
+             if path == MANAGED_HTTPS_ADMISSION_PATH:
+-                verify_managed_https_admission_route(hook)
++                verify_managed_https_admission_route(hook, native_cnpg_ingress=native_cnpg_ingress)
+             try:
+                 bundle = base64.b64decode(client.get("caBundle", ""), validate=True)
+             except (TypeError, ValueError) as error:
+@@ -2543,6 +2852,11 @@ CNPG_ADMISSION_REGISTRATION = "iori-controller-cnpg-create"
+ CNPG_DRY_RUN_CONDITION_SHA256 = "0087350a2703fe0203c39b9828f92e5600d8db12f2f9eab4c60c7ac08319e6b6"
+
+
++def installed_cnpg_ingress_policy(read):
++    return bool(read("validatingadmissionpolicies.admissionregistration.k8s.io",
++                     "--field-selector=metadata.name=iori-cnpg-workload-ingress")["items"])
++
++
+ def verify_cnpg_admission(read, root):
+     namespace = read("namespace", "prt-cnpg")
+     actor = read("serviceaccount", "iori-cnpg-qualification-capture", "-n", "prt-cnpg")
+@@ -2717,7 +3031,7 @@ def verify_admission_transport(runner):
+     root = read_bundle_ca(lambda *args: read("get", *args), "prt-iori", "trust-openbao-root", "root.crt")
+     configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
+                for kind in ADMISSION_PATHS]
+-    verify_admission_bundles(configs, root)
++    verify_admission_bundles(configs, root, native_cnpg_ingress=installed_cnpg_ingress_policy(lambda *args: read("get", *args)))
+     verify_cnpg_admission(lambda *args: read("get", *args), root)
+     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
+     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+@@ -2954,30 +3268,12 @@ class Acceptance:
                                               "environmentId": env}, "assignment changed scope")
          return result
 
@@ -5341,7 +5445,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
 
      def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
          self.scenario = scenario
-@@ -2994,10 +3276,12 @@ class Acceptance:
+@@ -2994,10 +3290,12 @@ class Acceptance:
          actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
          require(len(releases) == len(RELEASES) == 11 and actual == expected, "expected release inventory is not deployed")
          require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
@@ -5357,7 +5461,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
          print("CHECK verified installed admin source", revision, flush=True)
          self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
          self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
-@@ -3058,6 +3342,8 @@ class Acceptance:
+@@ -3058,6 +3356,8 @@ class Acceptance:
                         and obj["metadata"].get("name") == cluster + "-server-tls"]
              require(len(matches) == 1, "missing or ambiguous tenant PostgreSQL certificate")
              verify_database_certificate(cluster, uid, live, matches[0])
@@ -5366,7 +5470,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
              certificates.remove(matches[0])
          if managed_https_routes:
              managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
-@@ -4693,6 +4979,32 @@ class Acceptance:
+@@ -4693,6 +4993,32 @@ class Acceptance:
                  return
              time.sleep(min(10, seconds_left(deadline, message)))
 
@@ -5399,7 +5503,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
      def database_trial(self, console, address, image, first):
          env, app = address["environmentId"], address["applicationId"]
          request, source = POSTGRES_ORDER["id"], database_source_id(address)
-@@ -4738,6 +5050,17 @@ class Acceptance:
+@@ -4738,6 +5064,17 @@ class Acceptance:
                  "database access changed the workload service account")
          self.verify_database_delivery(address, revision, image, grant, uid)
          self.verify_live_usage(console, address, revision)
@@ -5417,7 +5521,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..66bd9b411e45bbe2aee57efdeff7b805
 
      def promote(self, console, account, app, source, destination, image, revision):
          digest = self.history_digest(console, source, revision, image)
-@@ -5238,6 +5561,7 @@ class Acceptance:
+@@ -5238,6 +5575,7 @@ class Acceptance:
          require(int(revision) == int(first) + 1, "the bound revision was not committed")
          self.observe(console, env, revision)
          original = self.verify_delivery(account, app, env, revision, image)
@@ -7106,7 +7210,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..30474da81e6a4d1e842ed72a0b832aed
               "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
              {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030f4f4c7f8 100644
+index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..1251eadc55117eeead5785f2d21db330b0e8e3a6 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -52,7 +52,8 @@ def installed_profile():
@@ -7152,7 +7256,28 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              lambda hook: hook["rules"].pop(),
              lambda hook: hook["rules"][0].update(operations=["CREATE"]),
              lambda hook: hook["rules"][4].update(operations=["CREATE", "UPDATE"]),
-@@ -315,18 +322,42 @@ class CertificateInventoryTest(unittest.TestCase):
+@@ -194,6 +201,20 @@ class AdmissionTransportTest(unittest.TestCase):
+         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
+             acceptance.verify_admission_bundles(altered, self.root)
+
++    def test_native_cnpg_ingress_requires_the_exact_webhook_exclusion(self):
++        with self.assertRaises(acceptance.AcceptanceFailure):
++            acceptance.verify_admission_bundles(self.configs, self.root, native_cnpg_ingress=True)
++        condition = {"name": "separate-cnpg-ingress-policies", "expression": acceptance.CNPG_INGRESS_POLICY_CONDITION}
++        self.managed["matchConditions"].append(condition)
++        acceptance.verify_admission_bundles(self.configs, self.root, native_cnpg_ingress=True)
++        with self.assertRaises(acceptance.AcceptanceFailure):
++            acceptance.verify_admission_bundles(self.configs, self.root)
++        for missing in ("request.namespace == 'prt-cnpg' && ", "has(request.dryRun) && request.dryRun && "):
++            with self.subTest(missing=missing):
++                condition["expression"] = acceptance.CNPG_INGRESS_POLICY_CONDITION.replace(missing, "")
++                with self.assertRaises(acceptance.AcceptanceFailure):
++                    acceptance.verify_admission_bundles(self.configs, self.root, native_cnpg_ingress=True)
++
+     def test_requires_injected_root_and_exact_service_for_each_path(self):
+         acceptance.verify_admission_bundles(self.configs, self.root)
+         for mutation in (
+@@ -315,18 +336,42 @@ class CertificateInventoryTest(unittest.TestCase):
      def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
          system = acceptance.verify_installed_certificates(self.items)
          leaves = [obj for obj in system if obj["kind"] == "Certificate"]
@@ -7202,7 +7327,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
      def test_gateway_roles_are_issued_in_prt_iori(self):
          installed = {(obj["kind"], obj["metadata"]["namespace"], obj["metadata"]["name"]): obj["spec"]
                       for obj in acceptance.verify_installed_certificates(self.items)}
-@@ -492,6 +523,59 @@ class CertificateInventoryTest(unittest.TestCase):
+@@ -492,6 +537,59 @@ class CertificateInventoryTest(unittest.TestCase):
              spec[field] = old
 
 
@@ -7262,7 +7387,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
  class PublicGatewayTest(unittest.TestCase):
      group = "gateway.networking.k8s.io"
      version = group + "/v1"
-@@ -537,20 +621,6 @@ class PublicGatewayTest(unittest.TestCase):
+@@ -537,20 +635,6 @@ class PublicGatewayTest(unittest.TestCase):
          for replica in range(2):
              pod = self.resource("Pod", f"iori-gateway-{replica}", "prt-iori", "iori", replica + 3, {
                  "serviceAccountName": "kacho-iori-gateway", "automountServiceAccountToken": False,
@@ -7283,7 +7408,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
                  "containers": [{"name": "iori-gateway", "args": ["public-gateway"],
                                  "env": [
                                      {"name": "IORI_GATEWAY_READER_ID", "value": "svadb6b252c4ed0dc58f"},
-@@ -574,8 +644,6 @@ class PublicGatewayTest(unittest.TestCase):
+@@ -574,8 +658,6 @@ class PublicGatewayTest(unittest.TestCase):
                  {"kind": "StatefulSet", "apiVersion": "apps/v1", "name": "iori-gateway", "uid": sts["metadata"]["uid"], "controller": True}
              ]
              pod["status"] = {"phase": "Running", "conditions": [{"type": kind, "status": "True"} for kind in ("Ready", "Initialized")],
@@ -7292,7 +7417,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
                               "containerStatuses": [{"name": "iori-gateway", "state": {"running": {}}, "ready": True}]}
              pods.append(pod)
          selector = "app.kubernetes.io/name=iori-gateway,app.kubernetes.io/instance=iori-gateway"
-@@ -659,11 +727,15 @@ class PublicGatewayTest(unittest.TestCase):
+@@ -659,11 +741,15 @@ class PublicGatewayTest(unittest.TestCase):
          self.assertEqual(len(self.runner.read_kube.mock_calls), len(self.documents))
          self.assertEqual({c.args for c in self.runner.read_kube.mock_calls}, set(self.documents))
 
@@ -7310,7 +7435,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              (lambda: self.pods[1]["spec"].update(automountServiceAccountToken=True), "exposes installation credentials"),
              (lambda: self.pods[0]["spec"]["containers"][0]["volumeMounts"].append({"name": "agent-auth"}), "unexpected volume access"),
              (lambda: self.pods[0]["spec"]["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {}}), "unexpected credentials"),
-@@ -740,9 +812,13 @@ class ConsoleCandidateTest(unittest.TestCase):
+@@ -740,9 +826,13 @@ class ConsoleCandidateTest(unittest.TestCase):
          digest = "sha256:" + "b" * 64
          self.revision = "a" * 40
          self.image = "docker.io/prorobotech/iori-admin@" + digest
@@ -7324,7 +7449,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          }}).encode()
          (package / "release.json").write_bytes(raw)
          (package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
-@@ -750,7 +826,7 @@ class ConsoleCandidateTest(unittest.TestCase):
+@@ -750,7 +840,7 @@ class ConsoleCandidateTest(unittest.TestCase):
          template = {"metadata": {"labels": {"app.kubernetes.io/version": self.revision}},
                      "spec": {"serviceAccountName": "iori-admin", "automountServiceAccountToken": False,
                               "initContainers": [{"name": "prepare-user-workspace", "image": self.image}],
@@ -7333,7 +7458,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          self.sts = {"apiVersion": "apps/v1", "kind": "StatefulSet", "spec": {"template": deepcopy(template)},
                      "metadata": {"name": "iori-admin", "namespace": "prt-iori", "uid": uid,
                                   "labels": {"app.kubernetes.io/managed-by": "Helm"},
-@@ -766,7 +842,7 @@ class ConsoleCandidateTest(unittest.TestCase):
+@@ -766,7 +856,7 @@ class ConsoleCandidateTest(unittest.TestCase):
 
      def test_cli_template_init_and_running_image_must_agree(self):
          read = Mock(side_effect=[self.sts, self.pod])
@@ -7342,7 +7467,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          self.assertEqual(read.call_args_list, [call("-n", "prt-iori", "get", "statefulset.apps", "iori-admin"),
                                                 call("-n", "prt-iori", "get", "pod", "iori-admin-0")])
          for path, value in (
-@@ -775,6 +851,11 @@ class ConsoleCandidateTest(unittest.TestCase):
+@@ -775,6 +865,11 @@ class ConsoleCandidateTest(unittest.TestCase):
              (("metadata", "ownerReferences", 0, "uid"), "30b87d35-e524-4018-8174-56563cc5a17f"),
              (("spec", "automountServiceAccountToken"), True),
              (("spec", "initContainers", 0, "image"), self.image + "0"),
@@ -7354,7 +7479,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              (("status", "containerStatuses", 0, "imageID"), self.image.replace("admin", "api")),
              (("status", "initContainerStatuses", 0, "ready"), False),
              (("status", "conditions", 0, "status"), "False"),
-@@ -786,13 +867,13 @@ class ConsoleCandidateTest(unittest.TestCase):
+@@ -786,13 +881,13 @@ class ConsoleCandidateTest(unittest.TestCase):
                      obj = obj[name]
                  obj[path[-1]] = value
                  with self.assertRaises(acceptance.AcceptanceFailure):
@@ -7370,7 +7495,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          read.assert_not_called()
 
 
-@@ -808,13 +889,12 @@ class CarrierReceiptTest(unittest.TestCase):
+@@ -808,13 +903,12 @@ class CarrierReceiptTest(unittest.TestCase):
          (self.package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
          self.objects = {}
          for name, data in [
@@ -7386,7 +7511,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
                  "labels": {"app.kubernetes.io/managed-by": "Helm"},
                  "annotations": {"meta.helm.sh/release-name": "zot", "meta.helm.sh/release-namespace": "prt-zot"}},
                  "immutable": True, "data": data}
-@@ -826,6 +906,8 @@ class CarrierReceiptTest(unittest.TestCase):
+@@ -826,6 +920,8 @@ class CarrierReceiptTest(unittest.TestCase):
      def test_publication_requires_the_local_input_and_exact_receipt(self):
          self.assertEqual(acceptance.verify_carrier_publication(self.read, self.package), self.image)
          for name, change in [
@@ -7395,7 +7520,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              ("iori-launch-publisher-config", lambda v: v["data"].update({"source-ca.crt": "unexpected"})),
              ("iori-launch-publisher-config", lambda v: v["data"].update({"publish.json": '{"source":"remote"}'})),
              ("iori-launch-publisher-config", lambda v: v["metadata"]["annotations"].update({"meta.helm.sh/release-name": "other"})),
-@@ -865,8 +947,12 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+@@ -865,8 +961,12 @@ class DatabaseAcceptanceTest(unittest.TestCase):
          self.runner.service_account_uid = Mock(return_value="expected-uid")
          self.runner.validate_spec = Mock(return_value={"valid": True})
          self.runner.write_revision = Mock(return_value={"revision": "2"})
@@ -7408,7 +7533,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
 
      def test_order_precedes_grant_and_both_keys_share_the_confirmed_version(self):
          order = acceptance.database_probe_spec("image")
-@@ -877,7 +963,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+@@ -877,7 +977,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
          for key in ("observedAt", "freshUntil"):
              pending.pop(key)
          self.runner.command = Mock(side_effect=[self.catalog, pending, self.status,
@@ -7418,7 +7543,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          with patch.object(acceptance.time, "sleep"):
              self.runner.database_trial(self.console, self.address, "image", "1")
          env = self.address["environmentId"]
-@@ -888,6 +975,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+@@ -888,6 +989,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
          self.assertEqual(commands[3], ("workload", "grant", "--app", "app/" + self.address["applicationId"],
                                         "--env", "env/" + env, "--database", "database/" + self.source))
          self.assertEqual(commands[4], (*commands[3], "--binding", self.grant["bindingId"]))
@@ -7427,7 +7552,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          name, spec = self.console.put.call_args.args
          self.assertEqual(name, "bound.yaml")
          self.assertEqual(spec["databaseRequests"], order["databaseRequests"])
-@@ -903,6 +992,49 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+@@ -903,6 +1006,49 @@ class DatabaseAcceptanceTest(unittest.TestCase):
          self.runner.verify_database_delivery.assert_called_once_with(self.address, "2", "image",
                                                                        dict(self.grant, operationId="iop" + "7" * 17), "expected-uid")
          self.runner.verify_live_usage.assert_called_once_with(self.console, self.address, "2")
@@ -7477,7 +7602,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
 
      def test_database_ingress_pins_logical_version_owner_and_port(self):
          prefix = "iori.pro-robotech.io/"
-@@ -962,6 +1094,26 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+@@ -962,6 +1108,26 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                  acceptance.verify_database_certificate(cluster, uid, live, dict(cert, spec=dict(cert["spec"], **change)))
          with self.assertRaises(acceptance.AcceptanceFailure):
              acceptance.verify_database_certificate(cluster, "other", live, cert)
@@ -7504,7 +7629,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
 
      def test_mismatched_grant_readback_cannot_publish_references(self):
          for changed in (dict(databaseVersion="initial-2"), dict(serviceAccountId="sva" + "7" * 17),
-@@ -4167,6 +4319,25 @@ class WorkerLifecycleTest(unittest.TestCase):
+@@ -4167,6 +4333,25 @@ class WorkerLifecycleTest(unittest.TestCase):
 
 
  class WorkerBindingTrialTest(unittest.TestCase):
@@ -7530,7 +7655,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
      def test_both_exact_grant_reads_refuse_confirmation_before_unbound_rollback(self):
          runner = acceptance.Acceptance()
          console = Mock(spec=acceptance.AdminStream)
-@@ -4175,6 +4346,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
+@@ -4175,6 +4360,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
          runner.validate_spec = Mock(return_value={"valid": True})
          runner.write_revision = Mock(side_effect=[{"revision": value} for value in ("2", "3", "4")])
          runner.observe = Mock()
@@ -7538,7 +7663,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          runner.verify_delivery = Mock(side_effect=[set(), {"bound-pod"}, {"scaled-1", "scaled-2"}, set()])
          runner.service_account_uid = Mock(return_value="initial-sa-uid")
          account, app, env, image = "account", "app", "environment", "image"
-@@ -4207,6 +4379,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
+@@ -4207,6 +4393,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
          with redirect_stdout(io.StringIO()):
              address = {"accountId": account, "applicationId": app, "environmentId": env}
              saved = runner.bindings_trial(console, address, image, "1")
@@ -7546,7 +7671,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              self.assertNotIn("first.intent.json", repr(saved))
              runner.recover_worker(console, saved)
 
-@@ -5249,57 +5422,148 @@ print(json.dumps({"status": "verified", "next": "synthetic next command"}), flus
+@@ -5249,57 +5436,148 @@ print(json.dumps({"status": "verified", "next": "synthetic next command"}), flus
 
  class AcceptanceInputTest(unittest.TestCase):
      @staticmethod
@@ -7743,7 +7868,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
 
      def test_context_mismatch_stops_before_helm_or_port_forward(self):
          with (
-@@ -5323,14 +5587,16 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5323,14 +5601,16 @@ class AcceptanceInputTest(unittest.TestCase):
          releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                      for ns, names in acceptance.RELEASES.items() for name in names]
          checks = Mock()
@@ -7762,7 +7887,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              patch.object(acceptance, "verify_console_candidate", checks.admin),
              patch.object(acceptance, "verify_carrier_publication", checks.carrier),
              patch.object(acceptance, "verify_installed_certificates", checks.certificates),
-@@ -5345,9 +5611,9 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5345,9 +5625,9 @@ class AcceptanceInputTest(unittest.TestCase):
          self.assertEqual(checks.mock_calls, [
              call.output("kubectl", "config", "current-context"),
              call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
@@ -7775,7 +7900,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
              call.carrier(runner.read_kube, Path("/fixture")),
              call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
              call.certificates([], database=True),
-@@ -5414,7 +5680,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5414,7 +5694,7 @@ class AcceptanceInputTest(unittest.TestCase):
              parsed = acceptance.arguments()
          self.assertEqual(parsed[3:], ("all", (prior, web)))
          runner = acceptance.Acceptance()
@@ -7784,7 +7909,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
          events = []
          runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(("inventory", targets)))
-@@ -5431,7 +5697,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5431,7 +5711,8 @@ class AcceptanceInputTest(unittest.TestCase):
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
                patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
@@ -7794,7 +7919,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
                patch.object(acceptance, "verify_carrier_publication"),
                patch.object(acceptance, "verify_public_gateway"),
                patch.object(acceptance, "verify_admission_transport") as admission,
-@@ -5480,7 +5747,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5480,7 +5761,7 @@ class AcceptanceInputTest(unittest.TestCase):
              parsed = acceptance.arguments()
          self.assertEqual(parsed[3:], ("admin-auth-context", ()))
          runner = acceptance.Acceptance()
@@ -7803,7 +7928,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          runner.verify_certificate_inventory = Mock()
          runner.admin_auth_context = Mock()
          runner.deploy_as_fresh_user = Mock()
-@@ -5489,7 +5756,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5489,7 +5770,8 @@ class AcceptanceInputTest(unittest.TestCase):
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
                patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
@@ -7813,7 +7938,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
                patch.object(acceptance, "verify_carrier_publication"),
                patch.object(acceptance, "read_bundle_ca", return_value=b"public-ca"),
                patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
-@@ -5511,7 +5779,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5511,7 +5793,7 @@ class AcceptanceInputTest(unittest.TestCase):
              parsed = acceptance.arguments()
          self.assertEqual(parsed[3:], ("revocation", routes))
          runner = acceptance.Acceptance()
@@ -7822,7 +7947,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..29e11b54cca0b5172191842b6cdd2030
          runner.verify_certificate_inventory = Mock()
          runner.deploy_as_fresh_user = Mock()
          runner.account_replay = Mock()
-@@ -5519,7 +5787,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5519,7 +5801,8 @@ class AcceptanceInputTest(unittest.TestCase):
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
                patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
@@ -24381,10 +24506,10 @@ index 93f7571a89e0d5a1d7edbc81756c17f0230bb3b1..1adf7928946fbc2a93e77b12bfff860a
  Для проверки отпечатка настройте действующую политику аудита на уровень `Metadata` со стадией `ResponseComplete` для CREATE Pod в управляемых namespace. Для штатно запланированного Pod найдите в доверенном аудите событие успешного CREATE с `validate.launcher.iori.example/iori-structural-pod-shape-v1`. Вебхук возвращает отпечаток, API server добавляет префикс имени webhook. При dry-run отметка отсутствует. Владелец площадки сопоставляет её с независимым чтением точного UID и отдельно проверяет выбранный узел. Если в `objectRef` аудитора нет UID, неизменность UID проверяется в отпечатке независимо прочитанного объекта. [Аудит Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.34.13/staging/src/k8s.io/api/admission/v1/types.go#L127-L132) · [Привязка к сохранённому Pod](../product/production/platform-adapters.md#общая-точка-наблюдения-и-бюджет)
 
 diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
-index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f825568491 100644
+index 421ecf13e9561a191f133195b1e7a773af49eae8..9877aaecc2543aafcc3e28bdd1af90ae3606de3e 100644
 --- a/docs/deployment/openbao-bootstrap-calls.md
 +++ b/docs/deployment/openbao-bootstrap-calls.md
-@@ -1,25 +1,53 @@
+@@ -1,25 +1,60 @@
  # Кто вызывает API при установке Iori на Kind
 
 -Команды Helm приведены в [инструкции установки](openbao-kind.md). Здесь описаны вызовы, предусмотренные текущими шаблонами Kind и кодом адаптера для OpenBao 2.7.3. Измерения раннего прогона вынесены отдельно. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
@@ -24402,17 +24527,24 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 +
 +## Кто разрешает доступ к пользовательской базе
 +
-+Для базы самой Iori действует `WALAdmission` из предыдущего раздела. Для приложений и миграций правила в `prt-cnpg` поддерживает отдельный цикл уже работающего `iori-proxy`. Эти правила относятся к конкретной базе пользователя.
++Для собственной базы Iori действует `WALAdmission` из предыдущего раздела. Для PostgreSQL пользовательских приложений и миграций [`iori-controller`](../../internal/apiconfig/cnpg_ingress_controller_linux.go) управляет `NetworkPolicy` в `prt-cnpg`. Только он получает права на чтение и изменение этих правил и чтение политик допуска CNPG ingress. Для этой задачи не создаются дополнительные Pod, Job и служебные учётные записи.
 +
-+| Событие | Что может сделать обработчик | Что сверяет контроллер |
++| Событие | Что хранит или получает центральный API | Что делает `iori-controller` |
 +|---|---|---|
-+| Запрос приложения на чтение DSN | Проверить полномочия в Kaname, сверить полученные параметры с заказом, передать адрес окружения для ускорения проверки, дождаться точного результата через GET | [Подписанное свидетельство допуска Deployment](../../internal/apiconfig/cnpg_workload_network_source_linux.go), действующую ревизию и назначение, открытый барьер запуска, применённую политику OpenBao, все привязки и UID кластера |
-+| Подготовка миграции | В одной транзакции с подтверждением аренды зафиксировать исходную квитанцию `Prepare` и координаты доступа в PostgreSQL. Дождаться результата, затем через GET перепроверить защиту и сеть | [Журнал подтверждённых намерений](../../internal/apiconfig/native_job_migration_reconciler_linux.go), независимое подтверждение выдачи, точные Job и Pod, активную аренду и изоляцию трафика |
-+| Запуск или перезапуск прокси | Повторный запрос пользователя не требуется | Оба цикла читают подтверждённые данные из PostgreSQL и сравнивают их с установленными политиками. Правило, удалённое во время простоя, восстанавливается только после свежей проверки полномочий |
++| Приложение запрашивает подключение | Проверяет полномочия в Kaname и соответствие параметров заказу. Передаёт публичные координаты привязки и ждёт свежего результата | Получает [действующее назначение](../../internal/apiconfig/cnpg_workload_network_source_linux.go), сверяет кластер, ревизию и привязки, подтверждает правило и его защиту в Kubernetes |
++| Готовится миграция | Сохраняет квитанцию `Prepare` и координаты доступа в одной транзакции с выдачей аренды. Возвращает параметры только при действующей аренде и подтверждённом доступе | Получает [записи журнала](../../internal/apiconfig/cnpg_ingress_migration_api_linux.go), проверяет точную аренду, конкретный запуск Job и изоляцию трафика, включая другие разрешающие правила |
++| Полномочия отозваны | Повторно сверяет сохранённое намерение и причину отказа перед переводом аренды в закрытие | Сначала закрывает точное правило и подтверждает результат. После подтверждения отзыва аренды удаляет закрытое правило |
++| Контроллер перезапустился | Сохраняет подтверждённые данные в PostgreSQL. Повторное действие пользователя для восстановления правил не требуется | Читает фактические правила, заново получает желаемое состояние, закрывает устаревшие разрешения и восстанавливает недостающие после проверки полномочий |
 +
-+Для обычного приложения у реплик с одной федеративной учётной записью общий доступ в пределах разрешённой ревизии. Разрешение распространяется на порт PostgreSQL основного экземпляра. Для миграции действуют более узкие ограничения по конкретному запуску и сроку аренды. Содержимое DSN, пароли и токены не попадают в аннотации, очередь уведомлений или данные сетевой политики.
++Для обычного приложения реплики с одной федеративной учётной записью используют общий доступ в пределах разрешённой ревизии. Для миграции действуют ограничения по запуску и сроку аренды. Значения DSN, пароли и токены не включаются в аннотации, сетевые политики и сообщения о состоянии.
 +
-+[Обработчик чтения](../../internal/apiconfig/cnpg_workload_network_read_linux.go) сверяет тело правила, UID и `resourceVersion` с последним подтверждением контроллера. Если результата нет или срок проверки вышел, выдача прекращается. [Контроллер приложения](../../internal/apiconfig/cnpg_workload_network_reconcile_linux.go) не открывает заменяющее правило до подтверждения отзыва старого. При неполном LIST он пытается закрыть известные правила точечными запросами. Когда API полностью недоступен, Kubernetes продолжает применять последнюю принятую политику. После восстановления связи контроллер повторяет сверку. Ручное редактирование политики в этот процесс не входит.
++Контроллер обращается к [приватному API](../../internal/apiconfig/cnpg_ingress_api_linux.go) на существующем слушателе метаданных `iori-proxy`, порт `19443`, путь `/internal/iori/v1/database-ingress`. Для запросов требуется сертификат контроллера с ролью provisioner, точным URI и закреплённым открытым ключом. Через `workloads.list`, `workloads.desired` и `workloads.confirm` контроллер получает адреса, желаемые привязки и срок подтверждения. Для миграций используются `migrations.list`, `migrations.confirm` и `migrations.closed`. Чтение статуса не меняет аренду. При расхождении решения с записью в PostgreSQL отзыв через `migrations.closed` запрещён.
++
++Через `status.pending` контроллер получает [одноразовый идентификатор ожидания](../../internal/apiconfig/cnpg_ingress_wait_linux.go). После новой сверки он публикует результат через `status.observed`. Прокси получает статус сетевого правила без собственного обращения к Kubernetes и без обратного вызова к сетевому контроллеру за этим статусом. Ответ от прежнего запроса или уже истёкшее подтверждение не открывают доступ. В профиле Kind очередь ожидания принадлежит единственной реплике прокси. При потере сообщения контроллер может повторно получить запрос в пределах исходного срока. Каждая попытка имеет собственный идентификатор. При потере процесса незавершённая операция выдачи прерывается, а журнал и цикл сверки продолжают определять доступ независимо от очереди.
++
++После окончательного отказа при выдаче параметров сама операция `Prepare` сразу блокирует повторную выдачу в SQL, в том числе если сетевое правило ещё открыто. Контроллер при сверке закрывает доступ. Для сетевого отзыва через `migrations.closed` порядок обратный. Контроллер сначала подтверждает закрытие правила. Неполный ответ зависимостей прекращает выдачу параметров и не считается доказательством отзыва.
++
++[Контроллер](../../internal/apiconfig/cnpg_workload_network_reconcile_linux.go) не открывает заменяющее правило до подтверждения отзыва старого. При неполном `LIST` он пытается закрыть известные правила точечными запросами. Если Kubernetes API недоступен целиком, в кластере продолжает действовать последняя принятая политика. При восстановлении связи контроллер повторяет сверку.
 +
 +## Кто публикует исходное состояние аудита CNPG
 +
@@ -24451,7 +24583,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 
  Для каждого CA OpenBao подготавливает один блок PEM с переносами LF между строками. Сразу после `-----END CERTIFICATE-----` данные заканчиваются. Это формат, который trust-manager 0.26.0 выдаёт для одиночного CA. До публикации и первой настройки JWT используется одинаковое представление. Контроллер проверяет SHA-256 точных байтов и цепочку каждого сертификата. Дополнительный перевод строки, повторный PEM-блок или несовпадение дайджеста останавливают выдачу публичных CA потребителям. При действительной ошибке формата исправьте исходную поставку и повторите установку на чистом стенде. Правка ConfigMap вручную нарушит проверку.
 
-@@ -31,21 +59,17 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
+@@ -31,21 +66,17 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
 
  ### Какие CA распространяет trust-manager
 
@@ -24477,7 +24609,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 
  | Namespace | Имя Secret | Поле `data` |
  |---|---|---|
-@@ -57,147 +81,104 @@ CloudNativePG и вебхуки Kyverno ожидают доверенный CA 
+@@ -57,147 +88,104 @@ CloudNativePG и вебхуки Kyverno ожидают доверенный CA 
 
  Для `openbao-serving-ca` контроллер ждёт успешной проверки настроек платформы. Когда именованный GET возвращает 404, контроллер устанавливает новое TLS-соединение с `openbao.prt-openbao.svc.cluster.local:8200`. Единственный доверенный издатель взят из `trust-openbao-server`. Для публикации требуется успешный `GET /v1/sys/health` без токена и перенаправлений с HTTP 200 и подтверждением, что узел инициализирован, распечатан и активен. При ошибке начальная цепочка доверия не используется. Существующий Secret с тем же CA сохраняется. [Проверка TLS](../../internal/kindidentity/consumer_ca_serving.go).
 
@@ -24545,40 +24677,32 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 -| `/validate/native-material-create` | Проверяет создание ConfigMap с материалами доставки. |
 -| [`/validate/managed-https-create`](../../internal/nativeadmission/managed_https_admission.go) | Сверяет создание Service, NetworkPolicy, Certificate, EnvoyProxy, Gateway и HTTPRoute с планом HTTPS конкретного компонента. Для Service, NetworkPolicy и HTTPRoute также проверяет UPDATE. |
 -| `/mutate`, `/validate` | Подготавливает и проверяет управляемый Pod. Для реального разрешённого Pod Deployment связывает UID с проверенным планом и существующей идентичностью приложения. |
+-
+-[Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.
+-
+-## Как работают системные Job
+-
+-В каждом из трёх доменов один [Job `bao-agent-keys`](../../deploy/platform/shared/templates/initialize-keys.yaml) отвечает за первичное создание ключей. В сборке с единым чартом на namespace Job входит в свой родительский релиз. Имя Job одинаковое. Kubernetes разделяет ServiceAccount и состояние по namespace. Ключи относятся к сервису, а все его реплики используют одну версию. Перезапуск Pod приложения не запускает Job.
 +| Есть актуальное назначение | От имени `iori-managed-https-issuer-reader` контроллер читает CA и политики, затем выполняет `GET` ролей по `pki-managed-https/roles/<namespace>-<sa>` и `auth/k8s-managed-https/role/bao-<sa>`. |
 +| Роль отсутствует, получен HTTP 404 | После повторной проверки назначения контроллер входит с ролью `iori-managed-https-issuer-owner`, выполняет `POST` на точный путь и сверяет результат через `GET`. При потере ответа состояние проверяется до повторной записи. |
 +| Обе роли уже совпадают | Запись и новый вход с правами записи не требуются. Контроллер проверяет объекты Kubernetes и сообщает UID Issuer в Iori API. Получение сертификата выполняет cert-manager. |
 +| Значения расходятся, чтение запрещено или API недоступен | Контроллер останавливает изменение. При HTTP 401 или 403 он сбрасывает только отклонённый токен. Следующий цикл заново проверяет состояние и полномочия. |
 +| Iori API подтвердил отзыв прежнего назначения | Контроллер проверяет владельца и идентичность удаляемых объектов, отзывает доступ и выполняет `DELETE` только для собственных совпадающих ролей. Уже отсутствующая роль не требует записи. |
 
--[Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.
+-### Кто имеет доступ
 +Раздельные роли нужны для правил OpenBao. На версии 2.7.3 обязательные параметры записи на общем токене блокируют обычный GET этих же путей. Две роли одного контроллера сохраняют ограничения на запись без отдельных контейнеров. [Политики](../../internal/kindidentity/bao_route_issuer_policy.go) · [Проверка ролей и отзыва на OpenBao](../../internal/kindidentity/bao_route_issuer_integration_test.go) · [Kubernetes Auth](https://openbao.org/docs/auth/kubernetes/)
 
--## Как работают системные Job
-+## Регистрация пользовательской базы
-
--В каждом из трёх доменов один [Job `bao-agent-keys`](../../deploy/platform/shared/templates/initialize-keys.yaml) отвечает за первичное создание ключей. В сборке с единым чартом на namespace Job входит в свой родительский релиз. Имя Job одинаковое. Kubernetes разделяет ServiceAccount и состояние по namespace. Ключи относятся к сервису, а все его реплики используют одну версию. Перезапуск Pod приложения не запускает Job.
-+В профиле `iori-database` контроллер платформы OpenBao обращается к `iori-api-projection.prt-iori.svc.cluster.local:11443`. API проверяет назначение клиентского сертификата, его SPIFFE URI и закреплённый открытый ключ. Удостоверение, с которым контроллер CNPG запрашивает состояние проверки записи на этом же порту, не даёт доступа к методам регистрации.
-
--### Кто имеет доступ
--
 -| Namespace | Проверяемый Deployment | ServiceAccount Job | Роль записи в OpenBao | Роль чтения приложения |
 -|---|---|---|---|---|
 -| `prt-envoy` | `envoy-gateway` | `envoy-gateway-initializer` | `envoy-initializer` | `envoy-reader` |
 -| `prt-kaname` | `kaname` | `kaname-initializer` | `kaname-initializer` | `kaname-reader`, `kaname-signing` для почтовых кодов |
 -| `prt-iori` | `iori-api` | `iori-api-initializer` | `iori-initializer` | `iori-reader`, у прокси отдельная `iori-proxy-reader` |
--
++## Регистрация пользовательской базы
+
 -При первом запуске [обработчик postStart OpenBao](../../internal/kindidentity/shamir.go) включает KV v2, обязывает клиентов указывать ожидаемую версию при записи и устанавливает [политики доступа](../../internal/kindidentity/bao_foundation.go). [Контроллер платформы](../../internal/kindidentity/bao_audit.go) проверяет эту настройку и параметры ролей Kubernetes Auth. Из шести ролей для трёх пар «инициализатор и читатель» он создаёт лишь отсутствующие. Если параметры существующей роли отличаются, контроллер сообщает об ошибке и остаётся неготовым.
--
++В профиле `iori-database` контроллер платформы OpenBao обращается к `iori-api-projection.prt-iori.svc.cluster.local:11443`. API проверяет назначение клиентского сертификата, его SPIFFE URI и закреплённый открытый ключ. Удостоверение, с которым контроллер CNPG запрашивает состояние проверки записи на этом же порту, не даёт доступа к методам регистрации.
+
 -В опубликованной последовательности Helm дожидается готовности релиза OpenBao до установки потребителей. Сам Job не опрашивает контроллер платформы. Здесь `R` обозначает конкретное имя роли из таблицы.
--
--| Кто вызывает | Запрос к OpenBao | Назначение |
--|---|---|---|
--| Обработчик postStart | `POST /v1/sys/auth/k8s-kind`, `POST /v1/auth/k8s-kind/config` | Включает вход по JWT Kubernetes и настраивает доверие к API кластера. |
--| Обработчик postStart | `POST /v1/sys/mounts/platform-secrets`, `GET` и при необходимости `POST /v1/platform-secrets/config` | Включает KV v2 и проверяет обязательность указания версии при записи. |
--| Обработчик postStart | `POST /v1/sys/policies/acl/R` | Привязывает разрешения к нужным путям KV в политике с именем роли. |
--| Контроллер, Agent аудитора | `GET /v1/platform-secrets/config`, `GET /v1/auth/k8s-kind/role/R` | Проверяет защиту записи, имена ServiceAccount и namespace, аудиторию, срок токена и политики. |
--| Контроллер, [Agent создания ролей](../../internal/kindidentity/bao_reconcile.go) | `POST /v1/auth/k8s-kind/role/R` | Создаёт отсутствующую роль только после подтверждённого 404. Аудитор повторно читает результат и проверяет его целиком. |
 +| Запрос к Iori API | Что означает успешный ответ |
 +|---|---|
 +| `POST /internal/iori/v1/database-controller-work` | Получена ограниченная страница кандидатов для сверки. Курсор привязан к установке, клиенту и цели. |
@@ -24593,11 +24717,20 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 +| `POST /internal/iori/v1/database-publication-activation-pull` | Исполнитель получил ожидающую квитанцию для своей сессии и области действия либо подтверждение отсутствия работы. |
 +| `POST /internal/iori/v1/database-publication-activation-complete` | Исполнитель подтвердил обработку той же квитанции. API повторно сверил действующее назначение. |
 
--Инициализатор получает `create` и `read` для точных путей данных и `read` для их метаданных. Ему недоступны обновление существующей записи, перечисление чужих путей, уничтожение версий и изменение самих политик. Kubernetes RBAC разрешает ему читать один Deployment и читать и менять одну ConfigMap в своём namespace. Закрывает возможность первичного создания в алгоритме Job неизменяемая отметка. Сама по себе отметка не удаляет роль в OpenBao.
+-| Кто вызывает | Запрос к OpenBao | Назначение |
+-|---|---|---|
+-| Обработчик postStart | `POST /v1/sys/auth/k8s-kind`, `POST /v1/auth/k8s-kind/config` | Включает вход по JWT Kubernetes и настраивает доверие к API кластера. |
+-| Обработчик postStart | `POST /v1/sys/mounts/platform-secrets`, `GET` и при необходимости `POST /v1/platform-secrets/config` | Включает KV v2 и проверяет обязательность указания версии при записи. |
+-| Обработчик postStart | `POST /v1/sys/policies/acl/R` | Привязывает разрешения к нужным путям KV в политике с именем роли. |
+-| Контроллер, Agent аудитора | `GET /v1/platform-secrets/config`, `GET /v1/auth/k8s-kind/role/R` | Проверяет защиту записи, имена ServiceAccount и namespace, аудиторию, срок токена и политики. |
+-| Контроллер, [Agent создания ролей](../../internal/kindidentity/bao_reconcile.go) | `POST /v1/auth/k8s-kind/role/R` | Создаёт отсутствующую роль только после подтверждённого 404. Аудитор повторно читает результат и проверяет его целиком. |
 +Для чтения перед записью и после неё контроллер OpenBao обращается к [центральному API](../../internal/apiruntime/database_publication_reads.go). Тот сохраняет запрос с уникальным nonce не более чем на три секунды действия и принимает результат только от занявшей запрос сессии писателя. Перед ответом он заново сверяет назначение, ревизию, поколение WAL и отзыв регистрации. В журнале нет паролей, токенов или DSN. Прямого доступа от контроллера OpenBao к порту 20443 контроллера Iori нет.
 
--### Какие вызовы выполняются и зачем
+-Инициализатор получает `create` и `read` для точных путей данных и `read` для их метаданных. Ему недоступны обновление существующей записи, перечисление чужих путей, уничтожение версий и изменение самих политик. Kubernetes RBAC разрешает ему читать один Deployment и читать и менять одну ConfigMap в своём namespace. Закрывает возможность первичного создания в алгоритме Job неизменяемая отметка. Сама по себе отметка не удаляет роль в OpenBao.
 +[Исполнитель активации](../../internal/apiconfig/assignment_database_publication_activation.go) работает в текущей сессии контроллера Iori. Он проверяет публикацию через закреплённые имя и OID читателя окружения. Отдельный клиент PostgreSQL получает в схеме аренды только EXECUTE на `activate_publication`. [Проверка полномочий](../../internal/dborderowner/openbao_publication_activator.go) выполняется при подключении и перед записью. Изменение разрешений, устаревшее решение и конфликт поколения останавливают активацию. После потери подтверждения WAL повтор сверяет ту же пару. Отдельный релиз и Job для активации удалены.
+
+-### Какие вызовы выполняются и зачем
++[Обработчик активации](../../internal/apiruntime/database_publication_activations.go) связывает квитанцию с поколениями регистрации, назначения и WAL, сессией записи и сроком действия. Повторная отправка совпадающей квитанции возвращает актуальный статус. При конфликте API возвращает HTTP 409. Если ответ потерялся, контроллер повторяет сверку с тем же запросом. Изменение прав или назначенной пары ролей закрывает доступ и к ранее зафиксированному результату.
 
 -1. Init-контейнер `wait-for-consumer` вызывает `GET /apis/apps/v1/namespaces/{namespace}/deployments/{deployment}`. Он проверяет владельца Helm, ServiceAccount, образ и команду Agent, наличие реплики актуального поколения. Envoy дополнительно требует закреплённого образа и тома HMAC в памяти. Готовность приложения здесь ещё не требуется, поскольку его собственный Agent ждёт ключи.
 -2. Контейнер `openbao-agent` получает отдельный JWT с аудиторией `iori://kind/{роль}` на 600 секунд. Kubernetes выдаёт его через projected volume. В OpenBao 2.7.3 [метод входа](https://github.com/openbao/openbao/blob/v2.7.3/internal/command/agentproxyshared/auth/kubernetes/kubernetes.go#L72-L84) передаёт имя роли и JWT. [Agent](https://github.com/openbao/openbao/blob/v2.7.3/internal/command/agentproxyshared/auth/auth.go#L284) вызывает [WriteWithContext](https://github.com/openbao/openbao/blob/v2.7.3/api/logical.go#L311), который отправляет `PUT /v1/auth/k8s-kind/login`. В [справке Kubernetes Auth](https://openbao.org/docs/api/auth/kubernetes/) эта операция приведена с методом `POST`. OpenBao проверяет JWT через Kubernetes `POST /apis/authentication.k8s.io/v1/tokenreviews` и сверяет namespace, ServiceAccount и аудиторию с ролью. Срок токена OpenBao ограничен 300 секундами.
@@ -24607,16 +24740,16 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 -6. `POST /v1/platform-secrets/data/K` передаёт `options.cas=0` и `data.value`. [KV v2](https://openbao.org/docs/api/secret/kv/kv-v2/) принимает запись только при отсутствии ключа. После успешного ответа Job сверяет записанное значение с созданным. При гонке или потере ответа он перечитывает фактическую запись. Существующая корректная версия 1 переиспользуется. Если после ответа 404 на запрос метаданных уже видны данные версии 1, Job повторно читает метаданные. Так он учитывает запись в промежутке между чтениями. Удаление, уничтожение, другая версия или неподтверждённое расхождение останавливают проверку.
 -7. После полного проверочного чтения Job вызывает `PATCH` той же ConfigMap с проверкой `uid` и `resourceVersion`, устанавливает `immutable=true`, `data.phase=ready`, `data.format=1` и подтверждает результат через `GET`. Здесь находятся только две служебные строки. Во время начальной записи Job также сверяет, что Kubernetes не заменил Deployment или саму ConfigMap.
 -8. Job имеет `completions: 2`, `parallelism: 1`. Второй Pod заново входит в OpenBao и выполняет проверку без создания записей. Значение `2/2` означает два успешных завершения. Отдельно проверьте число неудачных попыток. Agent приложения может начать чтение, как только в томе появится поле `phase` после первого успешного прохода.
-+[Обработчик активации](../../internal/apiruntime/database_publication_activations.go) связывает квитанцию с поколениями регистрации, назначения и WAL, сессией записи и сроком действия. Повторная отправка совпадающей квитанции возвращает актуальный статус. При конфликте API возвращает HTTP 409. Если ответ потерялся, контроллер повторяет сверку с тем же запросом. Изменение прав или назначенной пары ролей закрывает доступ и к ранее зафиксированному результату.
-
--Родительские чарты поддерживают установку через `helm install`. Если отметка уже существует, общий шаблон Job проверяет, что сохранённая ConfigMap принадлежит этому релизу, неизменяема и содержит только `phase=ready` и `format=1`. Аннотацию `helm.sh/resource-policy: keep` чарт задаёт сам. Если первый Pod завершился с ошибкой до отметки, повторная попытка проверит уже созданные записи и создаст только недостающие. При запуске по сохранённой отметке каждый Pod только проверяет существующие записи, выполняя два GET на ключ без POST в KV и без PATCH ConfigMap. Завершившийся Job не следит за хранилищем и не ротирует ключи. Если ключ исчезнет, следующее проверочное чтение завершится ошибкой. В отметке отсутствует отпечаток ключа, поэтому она не доказывает тождество байтов после внешней замены записи другой корректной версией 1. Для восстановления сессий и зашифрованных данных нужен исходный ключ.
 +До записи отчёта API проверяет срок действия, поколение и привязку к серверу OpenBao. При смене назначения прежнее подтверждение использовать нельзя. Получение `pending` само по себе не открывает доступ к базе. При расхождении проверьте состояние WALAdmission, поколение назначения и срок действия сертификатов. Токены OpenBao, секреты базы и закрытые ключи в журнал отчёта не входят.
 
--### Где искать вызовы в коде
+-Родительские чарты поддерживают установку через `helm install`. Если отметка уже существует, общий шаблон Job проверяет, что сохранённая ConfigMap принадлежит этому релизу, неизменяема и содержит только `phase=ready` и `format=1`. Аннотацию `helm.sh/resource-policy: keep` чарт задаёт сам. Если первый Pod завершился с ошибкой до отметки, повторная попытка проверит уже созданные записи и создаст только недостающие. При запуске по сохранённой отметке каждый Pod только проверяет существующие записи, выполняя два GET на ключ без POST в KV и без PATCH ConfigMap. Завершившийся Job не следит за хранилищем и не ротирует ключи. Если ключ исчезнет, следующее проверочное чтение завершится ошибкой. В отметке отсутствует отпечаток ключа, поэтому она не доказывает тождество байтов после внешней замены записи другой корректной версией 1. Для восстановления сессий и зашифрованных данных нужен исходный ключ.
 +[Обработчик API](../../internal/apiruntime/database_enrollment_submission.go) · [Чтение и повторная проверка](../../internal/apiconfig/database_enrollment_reports.go) · [Блокировка поколения](../../internal/dborderowner/scope_directory_enrollment_witness.sql)
 
--В [шаблоне Job](../../deploy/platform/shared/templates/initialize-keys.yaml) есть три контейнера. Две команды [`iori-adapter`](../../cmd/iori-adapter/main.go) получают только имя namespace. Соответствие namespace, ролей и ключей фиксирует [`FoundationConsumers()`](../../internal/kindidentity/bao_foundation.go). Произвольный путь KV в команду передать нельзя.
+-### Где искать вызовы в коде
 +## Как Kubernetes вызывает вебхук
+
+-В [шаблоне Job](../../deploy/platform/shared/templates/initialize-keys.yaml) есть три контейнера. Две команды [`iori-adapter`](../../cmd/iori-adapter/main.go) получают только имя namespace. Соответствие namespace, ролей и ключей фиксирует [`FoundationConsumers()`](../../internal/kindidentity/bao_foundation.go). Произвольный путь KV в команду передать нельзя.
++Вебхук работает в `iori-controller` на порту Pod `9444` через порт Service `443` по обычному серверному TLS. Он предъявляет пару `tls-iori-controller-admission-server`.
 
 -| Этап | Метод | Проверяемый результат |
 -|---|---|---|
@@ -24626,8 +24759,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 -| Проверка записи | [`EnsureWithAgent`](../../internal/platformsecrets/agent.go) → [`Ensure`](../../internal/platformsecrets/ensure.go) → `readCurrent` | `agentStore.Metadata` и `agentStore.Read` проверяют единственную действующую версию и формат 32 байт. При `ModeVerify` отказ заканчивается без записи. |
 -| Первое создание | `Ensure` с `ModeBootstrap` → `crypto/rand.Read` → `agentStore.Create` → `readCurrent` | Перед вызовом ещё раз сверяются UID Deployment и состояние ConfigMap. Создаётся только подтверждённо отсутствующий ключ. При сбое записи следующий шаг — контрольное чтение. |
 -| Завершение | `confirmPlatformKeyState` → `readPlatformKeyState` | После изменения состояние должно быть неизменяемым, с прежним UID и новой `resourceVersion`. Так разрешается и ситуация, когда Kubernetes сохранил отметку, а клиент потерял ответ. |
-+Вебхук работает в `iori-controller` на порту Pod `9444` через порт Service `443` по обычному серверному TLS. Он предъявляет пару `tls-iori-controller-admission-server`.
-
+-
 -Обе команды адаптера ограничены четырьмя минутами каждая. Внутри инициализации на ожидание Agent отведена минута. На одно обращение к локальному прокси отведено до десяти секунд, из них до трёх секунд на подключение к сокету. У Job общий предел 600 секунд и `backoffLimit: 2`.
 +| Направление | Что проверяется |
 +|---|---|
@@ -24689,7 +24821,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 
  ### Для чего нужны девять записей
 
-@@ -213,13 +194,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
+@@ -213,13 +201,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
  | `prt-iori/cli-session/v1` | [Защита сессий CLI](../../internal/cliportal/session_seal.go) позволяет разным репликам API расшифровать одну сессию. |
  | `prt-iori/vault-route-body/v1` | API и прокси сверяют HMAC тела запроса к хранилищу. Из этих девяти записей роль прокси читает только эту. |
 
@@ -24697,21 +24829,21 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 +Ключ подписи аренды БД создаётся отдельно при подготовке профиля БД. В `prt-iori/iori-d5-lease-key` хранится только открытый ключ Ed25519 с привязкой к установке. Контроллер подтверждает исходную запись в OpenBao и не заменяет её при утрате.
 +
 +## Как Kaname публикует модель
-
--Для проверки достаточно `kubectl -n prt-iori get job bao-agent-keys` и `kubectl -n prt-iori get configmap bao-agent-keys-state -o jsonpath='{.immutable} {.data.phase} {.data.format}'`. Ожидаются `2/2` и `true ready 1`. Повторите чтение в `prt-envoy` и `prt-kaname`. Содержимое ключей, JWT и файлы Agent для такой проверки не требуются.
++
 +Helm передаёт три манифеста через `kaname-authority-delivery`. В Pod Kaname работают OpenBao Agent, конечный init-контейнер Goose, нативный мигратор модели и основной процесс. Бинарников Iori в этом Pod нет.
 
--## Как `iori-gateway` регистрирует три OAuth-клиента Kaname
+-Для проверки достаточно `kubectl -n prt-iori get job bao-agent-keys` и `kubectl -n prt-iori get configmap bao-agent-keys-state -o jsonpath='{.immutable} {.data.phase} {.data.format}'`. Ожидаются `2/2` и `true ready 1`. Повторите чтение в `prt-envoy` и `prt-kaname`. Содержимое ключей, JWT и файлы Agent для такой проверки не требуются.
 +[Контроллер платформы](../../internal/kindidentity/kaname_model.go) проверяет UID и состояние `kaname-postgres`. Клиентский сертификат допускает роль `kaname_publication_reader`, которая читает только идентификаторы базы и публичное подтверждение установки через две SQL-функции. До запуска миграций контроллер фиксирует UID Cluster, system identifier и OID базы в `kaname-model-database`. После применения модельный мигратор ждёт подтверждения. Контроллер сверяет три манифеста, миграцию, привязку федерации и исходную ревизию модели и запечатывает `kaname-publication-receipt`. Лишь затем мигратор завершает работу. При повторном запуске проверяется сохранённое происхождение модели.
 
--Регистрация выполняется при запуске двух реплик StatefulSet `prt-iori/iori-gateway` с политикой `OrderedReady`. Прежние три Job `iori-api-oauth-primary`, `iori-api-oauth-registration` и `iori-api-oauth-vault` удалены. Их имена сохранились в ConfigMap квитанций с суффиксом `-receipt`. Каждый клиент получает собственный адрес возврата и профиль аудитории. [Шаблон StatefulSet](../../deploy/iori/templates/_bao-oauth.tpl).
+-## Как `iori-gateway` регистрирует три OAuth-клиента Kaname
 +## Регистрация трёх клиентов CLI
-+
+
+-Регистрация выполняется при запуске двух реплик StatefulSet `prt-iori/iori-gateway` с политикой `OrderedReady`. Прежние три Job `iori-api-oauth-primary`, `iori-api-oauth-registration` и `iori-api-oauth-vault` удалены. Их имена сохранились в ConfigMap квитанций с суффиксом `-receipt`. Каждый клиент получает собственный адрес возврата и профиль аудитории. [Шаблон StatefulSet](../../deploy/iori/templates/_bao-oauth.tpl).
 +[Контроллер OpenBao](../../internal/apiconfig/gateway_bootstrap.go) регистрирует три клиента Kaname. Проверка модели и выдача клиентских TLS-сертификатов разрешают служебный вызов. Для пользовательского входа нужны отдельные адреса возврата, аудитории и реквизиты зарегистрированных клиентов.
 
  | Назначение | Клиент в Kaname | Origin портала для `/cli/v1/oauth/callback` | Ожидаемый `aud` |
  |---|---|---|---|
-@@ -227,21 +212,14 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
+@@ -227,21 +219,14 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
  | `registration` | `iori-cli-registration` | `https://iori-registration-login.prt-iori.svc.cluster.local` | `https://kaname.prt-kaname.svc.cluster.local:9096` |
  | `vault` | `iori-cli-vault` | `https://iori-vault-portal.prt-iori.svc.cluster.local` | `https://openbao.prt-openbao.svc.cluster.local:8200` |
 
@@ -24737,15 +24869,15 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..e4795f5a1ef2359735da877df38340f8
 
  ### Куда направляет запросы готовый gateway
 
-@@ -261,15 +239,11 @@ Envoy передаёт эти публичные маршруты в `Service/io
+@@ -261,15 +246,11 @@ Envoy передаёт эти публичные маршруты в `Service/io
 
  ## Как активируется вход пользователей в OpenBao
 
 -[openbao-authorization-controller](../../internal/kindidentity/bao_authorization.go) — установочный Job в `prt-openbao`. Вход для workload и параметры двух JWT-методов создаются раньше при инициализации OpenBao. Для пользовательской роли нужен ID зарегистрированного клиента `vault`.
--
--До запуска Agent init-контейнер `wait-vault-enrollment` запрашивает `GET /api/v1/namespaces/prt-iori/configmaps/iori-api-oauth-vault-receipt`. Релиз OpenBao устанавливается раньше Iori. До появления доступа допустим только ожидаемый ответ Kubernetes для этого ServiceAccount, глагола и объекта. После первого 404 или успешного чтения ответ 403 прерывает запуск. С момента получения UID квитанции её исчезновение или замена также прерывают запуск. Пока квитанция не завершена, Job продолжает ждать с обновляемым токеном Kubernetes. В это время он не получает токен OpenBao.
 +[Второй цикл того же контроллера](../../internal/kindidentity/bao_authorization.go) работает независимо от регистрации клиентов. Для него предусмотрена собственная аудитория Kubernetes Auth. Контроллер перепроверяет UID и версии исходных записей перед публикацией `profile.json`.
 
+-До запуска Agent init-контейнер `wait-vault-enrollment` запрашивает `GET /api/v1/namespaces/prt-iori/configmaps/iori-api-oauth-vault-receipt`. Релиз OpenBao устанавливается раньше Iori. До появления доступа допустим только ожидаемый ответ Kubernetes для этого ServiceAccount, глагола и объекта. После первого 404 или успешного чтения ответ 403 прерывает запуск. С момента получения UID квитанции её исчезновение или замена также прерывают запуск. Пока квитанция не завершена, Job продолжает ждать с обновляемым токеном Kubernetes. В это время он не получает токен OpenBao.
+-
 -1. Job читает через Kubernetes GET две ConfigMap в `prt-iori` — `iori-api-oauth-vault-receipt` и `iori-projection-public`. Проверяет привязку квитанции и открытые отпечатки ключей.
 +1. Контроллер читает через Kubernetes GET две ConfigMap в `prt-iori` — `iori-api-oauth-vault-receipt` и `iori-projection-public`. Проверяет привязку квитанции и открытые отпечатки ключей.
  2. Через HTTPS проверяет OpenBao `GET /v1/sys/health` и Kaname `GET https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json`.
@@ -26216,7 +26348,7 @@ index a81c1e45d9c70d829ffa1b83b779d8ca9b422f5a..610728ab7100c54ee3cf600ab3964544
          parser.exit(1, f"{parser.prog}: {error}\n")
      print(f"{digest}  {output}")
 diff --git a/scripts/verify-kind-pki.py b/scripts/verify-kind-pki.py
-index 9597d410a9e1ff79b82452b570b75bddefed74f2..3c6c0a3752ece87b3b66cf3d8d3bcd888c744da4 100644
+index 9597d410a9e1ff79b82452b570b75bddefed74f2..50becf3ddbd3594e220cf8e2dd0a4f360ab6eec2 100644
 --- a/scripts/verify-kind-pki.py
 +++ b/scripts/verify-kind-pki.py
 @@ -12,2 +12,3 @@ import http.client
@@ -26579,7 +26711,13 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..3c6c0a3752ece87b3b66cf3d8d3bcd88
 +    require(cnpg_metrics_targets(read) == targets, "CNPG changed during the metrics check")
 +    print(f"PASS {len(targets)} CNPG HTTPS exporters, fresh vmagent scrapes and primary/replica metrics in VMSingle")
 
-@@ -705,4 +932,5 @@ def main():
+@@ -642,3 +869,4 @@ def verify_native_admission_bundles(read, root):
+     configs = [read(kind.lower() + "s.admissionregistration.k8s.io", service) for kind in KIND["ADMISSION_PATHS"]]
+-    KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"))
++    KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"),
++                                     native_cnpg_ingress=KIND["installed_cnpg_ingress_policy"](read))
+     KIND["verify_cnpg_admission"](read, root.public_bytes(Encoding.PEM).decode("ascii"))
+@@ -705,4 +933,5 @@ def main():
      verify_native_admission_bundles(read, root)
 -    verify_managed_issuer_listener(kube, read, leaves, root)
 -    verify_observation_listener(kube, read, leaves, root)
@@ -26587,7 +26725,7 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..3c6c0a3752ece87b3b66cf3d8d3bcd88
 +    verify_victoria_services(kube, read, leaves, public)
 +    verify_cnpg_metrics(kube, read, leaves, public)
 
-@@ -712,3 +940,3 @@ if __name__ == "__main__":
+@@ -712,3 +941,3 @@ if __name__ == "__main__":
          main()
 -    except (KIND["AcceptanceFailure"], KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
 +    except (KIND["AcceptanceFailure"], KeyError, ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError) as error:

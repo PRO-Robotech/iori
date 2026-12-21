@@ -31,11 +31,12 @@ var (
 )
 
 type databaseInstallationChecks struct {
-	registry        func(context.Context) error
-	bao             func(context.Context) (time.Time, error)
-	offerProjection kindidentity.DatabaseOfferReadConfig
-	reconcileOffer  func(context.Context)
-	running         atomic.Bool
+	registry         func(context.Context) error
+	bao              func(context.Context) (time.Time, error)
+	offerProjection  kindidentity.DatabaseOfferReadConfig
+	reconcileOffer   func(context.Context)
+	reconcileIngress func(context.Context)
+	running          atomic.Bool
 }
 
 // Always load the projected controller client certificate from disk. The
@@ -138,10 +139,16 @@ func (c *databaseInstallationChecks) gate(run AssignmentControllerPoll, interval
 			return errDatabaseInstallationRunning
 		}
 		defer c.running.Store(false)
-		if observe == nil && c.reconcileOffer == nil {
+		if observe == nil && c.reconcileOffer == nil && c.reconcileIngress == nil {
 			return run(ctx, emit, nil)
 		}
 		checkCtx, cancel := context.WithCancel(ctx)
+		// Revocation is independent of installation readiness. In particular,
+		// a missing database or proxy must not leave a previously open rule.
+		var ingress sync.WaitGroup
+		if c.reconcileIngress != nil {
+			ingress.Go(func() { c.reconcileIngress(checkCtx) })
+		}
 		done := make(chan struct{})
 		// Discovery and the initial SQL/OpenBao checks are independent. If
 		// discovery wins, publish success while that observation is still
@@ -194,6 +201,7 @@ func (c *databaseInstallationChecks) gate(run AssignmentControllerPoll, interval
 		defer func() {
 			cancel()
 			<-done
+			ingress.Wait()
 		}()
 		if observe == nil {
 			publish = nil

@@ -1,6 +1,6 @@
 request.namespace == 'prt-cnpg' && namespaceObject != null && dyn(namespaceObject.metadata).uid == '@NAMESPACE_UID@' &&
 variables.grant.metadata.name.matches('^iori-cnpg-migration-[0-9a-f]{40}$') &&
-((request.userInfo.username == 'system:serviceaccount:prt-iori:iori-proxy' && has(request.userInfo.uid) &&
+((request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller' && has(request.userInfo.uid) &&
   (request.operation == 'DELETE' || (namespaceObject.status.phase == 'Active' && !has(namespaceObject.metadata.deletionTimestamp)))) ||
  (request.operation == 'DELETE' && request.userInfo.username in ['system:kube-controller-manager',
    'system:serviceaccount:kube-system:generic-garbage-collector', 'system:serviceaccount:kube-system:namespace-controller'])) &&

@@ -90,13 +90,15 @@ func TestNativeJobInstalledWriterAndMigrationIngressCEL(t *testing.T) {
 	const proxy = "system:serviceaccount:prt-iori:iori-proxy"
 	t.Run("exact migration ingress", func(t *testing.T) {
 		p := compiled(t, "migration-ingress")
-		check(t, p, "prt-cnpg", proxy, "CREATE", migration, "", "allow")
-		check(t, p, "prt-cnpg", proxy, "DELETE", "", migration, "allow")
-		check(t, p, "prt-cnpg", controller, "CREATE", migration, "", "deny")
+		check(t, p, "prt-cnpg", controller, "CREATE", migration, "", "allow")
+		check(t, p, "prt-cnpg", controller, "DELETE", "", migration, "allow")
+		check(t, p, "prt-cnpg", proxy, "CREATE", migration, "", "deny")
+		check(t, p, "prt-cnpg", proxy, "DELETE", "", migration, "deny")
 		closed := migration[:strings.Index(migration, `,"ingress"`)] + `}}`
-		check(t, p, "prt-cnpg", proxy, "UPDATE", closed, migration, "allow")
+		check(t, p, "prt-cnpg", controller, "UPDATE", closed, migration, "allow")
+		check(t, p, "prt-cnpg", proxy, "UPDATE", closed, migration, "deny")
 		updated := strings.Replace(migration, `"port":5432`, `"port":5433`, 1)
-		check(t, p, "prt-cnpg", proxy, "UPDATE", updated, migration, "deny")
+		check(t, p, "prt-cnpg", controller, "UPDATE", updated, migration, "deny")
 		for _, change := range []struct{ from, to string }{
 			{`"batch.kubernetes.io/controller-uid":"12345678-0000-4000-8000-000000000002"`, `"batch.kubernetes.io/controller-uid":"12345678-0000-4000-8000-000000000006"`},
 			{`"kubernetes.io/metadata.name":"` + account + `"`, `"kubernetes.io/metadata.name":"other"`},
@@ -107,7 +109,21 @@ func TestNativeJobInstalledWriterAndMigrationIngressCEL(t *testing.T) {
 			if malformed == migration {
 				t.Fatalf("invalid fixture change %s", change.from)
 			}
-			check(t, p, "prt-cnpg", proxy, "CREATE", malformed, "", "deny")
+			check(t, p, "prt-cnpg", controller, "CREATE", malformed, "", "deny")
 		}
+	})
+	t.Run("workload ingress and CNPG canary", func(t *testing.T) {
+		p := compiled(t, "workload-ingress")
+		workload := strings.NewReplacer(
+			"iori-cnpg-migration-", "iori-cnpg-workload-",
+			"cnpg-migration-ingress", "cnpg-workload-ingress",
+			"batch.kubernetes.io/controller-uid", "iori.pro-robotech.io/database-network",
+			"12345678-0000-4000-8000-000000000002", "0123456789abcdef0123456789abcdef0123456789abcdef",
+		).Replace(migration)
+		check(t, p, "prt-cnpg", controller, "CREATE", workload, "", "allow")
+		check(t, p, "prt-cnpg", proxy, "CREATE", workload, "", "deny")
+		check(t, p, "prt-cnpg", controller, "CREATE", migration, "", "deny")
+		check(t, p, "prt-cnpg", controller, "CREATE",
+			`{"metadata":{"name":"iori-cnpg-net-canary-12345678-0000-4000-8000-000000000001"}}`, "", "deny")
 	})
 }

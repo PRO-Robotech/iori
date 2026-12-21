@@ -217,6 +217,45 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(certificate["privateKey"], {"algorithm": "Ed25519", "encoding": "PKCS8", "rotationPolicy": "Never"})
         self.assertEqual(certificate["issuerRef"]["name"], "bao-iori-cnpg-operator-fence-signing")
 
+    def assert_cnpg_ingress_ownership(self, rendered, *, migration=False):
+        name = "iori-cnpg-workload-ingress"
+        namespace = "prt-cnpg"
+        controller = {"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}
+        self.assertEqual(rendered["Role", name]["metadata"], {"name": name, "namespace": namespace})
+        self.assertEqual(rendered["Role", name]["rules"], [
+            {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
+             "verbs": ["get", "list", "create", "update", "delete"]},
+        ])
+        binding = rendered["RoleBinding", name]
+        self.assertEqual(binding["metadata"], {"name": name, "namespace": namespace})
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name})
+        self.assertEqual(binding["subjects"], [controller])
+        self.assertEqual(rendered["ClusterRole", name]["rules"], [
+            {"apiGroups": ["admissionregistration.k8s.io"],
+             "resources": ["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+             "resourceNames": [name], "verbs": ["get"]},
+        ])
+        binding = rendered["ClusterRoleBinding", name]
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name})
+        self.assertEqual(binding["subjects"], [controller])
+
+        policy = rendered["ValidatingAdmissionPolicy", name]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertEqual(rendered["ValidatingAdmissionPolicyBinding", name]["spec"],
+                         {"policyName": name, "validationActions": ["Deny"]})
+        writer = "request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller'"
+        family = "(workload|migration)" if migration else "workload"
+        self.assertEqual(policy["matchConditions"], [{
+            "name": "controller-or-reserved-policy",
+            "expression": f"request.namespace == '{namespace}' && ({writer} || "
+                          "(request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)"
+                          f".matches('^iori-cnpg-{family}-[0-9a-f]{{40}}$'))",
+        }])
+        expression = policy["validations"][0]["expression"]
+        self.assertEqual(expression.count(writer + " && has(request.userInfo.uid)"), 2 if migration else 1)
+        self.assertNotIn("system:serviceaccount:prt-iori:iori-proxy", expression)
+        self.assertIn(fixture.CNPG_NAMESPACE_UID, expression)
+
     def test_kind_native_database_owner_profiles(self):
         capture_key = "ConfigMap", "iori-cnpg-qualification-runtime"
         values = self.iori_inputs()
@@ -240,20 +279,13 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         proxy, = [doc["data"] for (kind, name), doc in active.items()
                   if kind == "ConfigMap" and name.startswith("iori-database-workload-material-")]
         controller_config, proxy_config = json.loads(controller), json.loads(proxy["config.json"])
-        ingress = "iori-cnpg-workload-ingress"
-        self.assertFalse(any(name == ingress for _, name in inactive))
+        self.assertFalse(any(name.startswith("iori-cnpg-workload-ingress") for _, name in inactive))
         self.assertIs(proxy_config["networkAccess"], True)
         self.assertIs(controller_config["accountTemplate"]["owners"][0]["embeddedWorkload"]["render"]["databaseNetworkAccess"], True)
-        self.assertEqual(active["Role", ingress]["rules"], [
-            {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
-             "verbs": ["get", "list", "create", "update", "delete"]},
-        ])
-        self.assertEqual(active["RoleBinding", ingress]["subjects"], [
-            {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": "prt-iori"},
-        ])
-        self.assertEqual(active["ValidatingAdmissionPolicyBinding", ingress]["spec"],
-                         {"policyName": ingress, "validationActions": ["Deny"]})
-        self.assertIn(fixture.CNPG_NAMESPACE_UID, active["ValidatingAdmissionPolicy", ingress]["spec"]["validations"][0]["expression"])
+        self.assert_cnpg_ingress_ownership(active)
+        managed_hook, = [hook for hook in active["ValidatingWebhookConfiguration", "iori-controller-native-create"]["webhooks"]
+                         if hook["name"] == "managed-https-create.iori.pro-robotech.io"]
+        fixture.acceptance.verify_managed_https_admission_route(managed_hook, native_cnpg_ingress=True)
         native = controller_config["databaseOrderRuntime"]
         self.assertNotIn("publishedBindingProof", native)
         platform_runtime = active["ConfigMap", "openbao-database-v2-runtime"]["data"]

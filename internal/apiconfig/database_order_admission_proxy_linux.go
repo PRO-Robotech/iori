@@ -33,6 +33,7 @@ type databaseAdmissionProfile struct {
 }
 
 type installedDatabaseAdmission struct {
+	ingress                          *cnpgIngressAPI
 	registry                         dborderbridge.InstallationRegistry
 	directory                        databaseMetadataDirectory
 	pin                              dborderproof.VerificationKey
@@ -161,13 +162,18 @@ func (a installedDatabaseAdmission) mount(s *http.Server, peers []referencemeta.
 	}
 	base, issue := s.Handler, scopedDatabaseOrderAdmissionHandler(a.permits, a)
 	s.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != databaseOrderAdmissionPath {
+		network := a.ingress != nil && r.URL.Path == cnpgIngressAPIPath
+		if r.URL.Path != databaseOrderAdmissionPath && !network {
 			base.ServeHTTP(w, r)
 			return
 		}
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || !databaseOwnerPeerIdentity(caller.URI, caller.SPKISHA256, r.TLS) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if network {
+			a.ingress.ServeHTTP(w, r)
 			return
 		}
 		issue.ServeHTTP(w, r)

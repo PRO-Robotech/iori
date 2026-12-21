@@ -24,7 +24,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = runpy.run_path(str(ROOT / "scripts/test-managed-vector.py"))
-RENDER = FIXTURE["ManagedObservationCollectorTests"]
+RENDER = FIXTURE["ManagedVectorTests"]
 VECTOR = FIXTURE["VECTOR"]
 VLOGS = os.environ.get("VICTORIALOGS_BIN")
 NAME = FIXTURE["NAME"]

@@ -867,7 +867,8 @@ def verify_cnpg_metrics(kube, read, leaves, public):
 def verify_native_admission_bundles(read, root):
     service = KIND["ADMISSION_SERVICE"]
     configs = [read(kind.lower() + "s.admissionregistration.k8s.io", service) for kind in KIND["ADMISSION_PATHS"]]
-    KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"))
+    KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"),
+                                     native_cnpg_ingress=KIND["installed_cnpg_ingress_policy"](read))
     KIND["verify_cnpg_admission"](read, root.public_bytes(Encoding.PEM).decode("ascii"))
     print("PASS OpenBao CA injected into all seven Iori admission routes")
 

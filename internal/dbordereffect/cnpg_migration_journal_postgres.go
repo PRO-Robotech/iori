@@ -100,7 +100,7 @@ func checkMigrationJournal(ctx context.Context, conn interface {
         AND NOT has_table_privilege(login.oid,tab.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
         AND NOT has_any_column_privilege(login.oid,tab.oid,'SELECT,INSERT,UPDATE,REFERENCES')
         AND has_function_privilege(login.oid,'pg_catalog.pg_control_system()','EXECUTE')
-		AND (SELECT count(*)=5 AND bool_and(
+		AND (SELECT count(*)=6 AND bool_and(
             p.proowner=owner.oid AND p.prosecdef AND p.proisstrict AND p.prokind='f'
             AND has_function_privilege(login.oid,p.oid,'EXECUTE')=(acl.allowed=expected.oid)
             AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
@@ -126,6 +126,10 @@ func checkMigrationJournal(ctx context.Context, conn interface {
                     p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
                     AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql')
                     AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='7ffd0c1e8287f1e7d07ac2139575390df9efc3d84d161adb4f7c1f922fb9d042'
+                WHEN 'iori_job_migration.network_intent(uuid)'::regprocedure THEN
+                    p.proconfig=ARRAY['search_path=pg_catalog, pg_temp','TimeZone=UTC']
+                    AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql') AND p.provolatile='s' AND p.proretset
+                    AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='f60ac7ffe43138987ba4c5cd3e646244f689d613c6434a317f1ab3e288c03c8a'
                 ELSE false END) IS TRUE)
             FROM pg_proc p CROSS JOIN LATERAL (SELECT CASE WHEN p.oid='iori_job_migration.read_lease(jsonb)'::regprocedure
                             THEN reader.oid ELSE writer.oid END AS allowed) acl WHERE p.pronamespace=schema.oid)

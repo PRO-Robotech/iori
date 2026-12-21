@@ -14,6 +14,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
+func WithProxyIngressAPI(ctx context.Context) context.Context { return ctx }
+
 func OpenConfiguredDatabaseWorkload(context.Context, string) (*http.Server, *http.Server, func(), error) {
 	return nil, nil, nil, errors.New("native database workload delivery requires Linux")
 }

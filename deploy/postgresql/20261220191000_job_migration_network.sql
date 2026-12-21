@@ -65,8 +65,20 @@ AS $intents$
     ORDER BY l.decision_id LIMIT greatest(0, least(batch_size, 32))
 $intents$;
 
+CREATE FUNCTION iori_job_migration.network_intent(lookup_decision uuid)
+RETURNS TABLE(decision_id uuid, intent jsonb, expires_at timestamptz)
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET timezone = 'UTC'
+AS $intent$
+    SELECT l.decision_id, l.network_intent, l.expires_at FROM iori_job_migration.leases l
+    WHERE l.decision_id = lookup_decision AND l.phase = 'issued' AND l.expires_at > statement_timestamp()
+        AND NOT pg_catalog.pg_is_in_recovery()
+        AND jsonb_typeof(l.network_intent) = 'object' AND l.network_intent->'Lease' = l.request
+        AND l.request #>> '{Key,DecisionID}' = lookup_decision::text
+        AND l.expires_at = (l.request->>'ExpiresAt')::timestamptz
+$intent$;
+
 REVOKE ALL ON FUNCTION iori_job_migration.remember_network(jsonb,jsonb,bigint,bigint),
-    iori_job_migration.network_intents(uuid,integer) FROM PUBLIC;
+    iori_job_migration.network_intents(uuid,integer), iori_job_migration.network_intent(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION iori_job_migration.remember_network(jsonb,jsonb,bigint,bigint),
-    iori_job_migration.network_intents(uuid,integer) TO iori_job_migration_runtime;
+    iori_job_migration.network_intents(uuid,integer), iori_job_migration.network_intent(uuid) TO iori_job_migration_runtime;
 COMMIT;

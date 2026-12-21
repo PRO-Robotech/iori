@@ -2110,7 +2110,8 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(query("""
                 SELECT bool_and(has_function_privilege(r.oid, p.oid, 'EXECUTE') =
                                 ((p.proname = 'read_lease') = (r.rolname = 'iori_job_migration_reader')))
-                    AND count(*) = 10 AND count(*) FILTER (WHERE p.proname IN ('remember_network', 'network_intents')) = 4
+                    AND count(*) = 12
+                    AND count(*) FILTER (WHERE p.proname IN ('remember_network', 'network_intents', 'network_intent')) = 6
                     AND NOT bool_or(has_table_privilege(r.oid, 'iori_job_migration.leases', 'SELECT,INSERT,UPDATE,DELETE'))
                     AND NOT bool_or(has_column_privilege(r.oid, 'iori_job_migration.leases', 'network_intent', 'SELECT,INSERT,UPDATE'))
                 FROM pg_roles r CROSS JOIN pg_proc p

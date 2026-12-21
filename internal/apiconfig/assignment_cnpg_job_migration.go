@@ -36,6 +36,7 @@ type WaitCNPGMigrationNetwork func(context.Context, dbordereffect.CNPGMigrationL
 type cnpgMigrationNetworkJournal interface {
 	dbordereffect.CNPGMigrationLeaseJournal
 	ConfirmIssuedWithNetworkIntent(context.Context, dbordereffect.CNPGMigrationLeaseRecord, uint32, json.RawMessage) (dbordereffect.CNPGMigrationLeaseRecord, error)
+	ReadNetworkIntent(context.Context, string) (json.RawMessage, error)
 	ListNetworkIntents(context.Context, string, int) ([]dbordereffect.CNPGMigrationNetworkRow, error)
 }
 
@@ -151,7 +152,9 @@ func (d *AssignmentCNPGJobMigrationDelivery) ConfirmNetwork(ctx context.Context,
 	if err := d.readIssuedMigration(ctx, lease); err != nil {
 		return err
 	}
-	return d.revokeDeniedMigration(ctx, lease, d.confirmNetworkLease(ctx, broker, receipt, pod, lease))
+	// The API call is read-only. Only an exact closure notification from the
+	// authenticated controller can request the subsequent SQL transition.
+	return d.confirmNetworkLease(ctx, broker, receipt, pod, lease)
 }
 
 // RevokeNetworkLease fences a lease after the network reconciler has

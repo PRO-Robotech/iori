@@ -302,7 +302,7 @@ func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkI
 		}
 		if current.uid == previous.uid && current.version == previous.version {
 			token, err := m.kube.credentials(live)
-			if err != nil || validateCNPGProxyToken(token) != nil || m.kube.probeGuard(live, token) != nil || live.Err() != nil {
+			if err != nil || validateCNPGIngressControllerToken(token) != nil || m.kube.probeGuard(live, token) != nil || live.Err() != nil {
 				m.withdraw(ctx, intent, false)
 				return
 			}
@@ -341,7 +341,7 @@ func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkI
 func (k *cnpgNetworkKubernetes) readIngress(ctx context.Context, intent cnpgNetworkIntent) (cnpgIngressObservation, error) {
 	var none cnpgIngressObservation
 	token, err := k.credentials(ctx)
-	if err != nil || validateCNPGProxyToken(token) != nil {
+	if err != nil || validateCNPGIngressControllerToken(token) != nil {
 		return none, dborderowner.ErrUnavailable
 	}
 	if err := k.readGuard(ctx, token, false); err != nil {

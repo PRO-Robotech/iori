@@ -94,9 +94,16 @@ type cnpgWorkloadNetworkTarget struct {
 	clusterName, clusterUID, namespaceUID, database, runtime string
 }
 
-type cnpgWorkloadNetwork struct {
+// The central service sees application metadata and publishes desired grants.
+// It has no network policy credentials, K8s reader or reconciliation loop.
+type cnpgNetworkDirectory struct {
+	wait         *cnpgIngressWaitQueue
 	directory    databaseMetadataDirectory
 	observe      func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
+	namespaceUID string
+}
+
+type cnpgWorkloadNetwork struct {
 	namespaceUID string
 	kube         *cnpgNetworkKubernetes
 	page         func(context.Context, store.Address) ([]cnpgNetworkCandidate, error)
@@ -112,41 +119,29 @@ type cnpgWorkloadNetwork struct {
 	wake         chan store.Address
 	stopping     <-chan struct{}
 	done         chan struct{}
-	stop         func()
 }
 
-func openCNPGWorkloadNetwork(ctx context.Context, runtime DatabaseWorkloadRuntime, directory databaseMetadataDirectory,
+func openCNPGNetworkDirectory(ctx context.Context, runtime DatabaseWorkloadRuntime, directory databaseMetadataDirectory,
 	metadata *referencemeta.DatabaseWorkloadClient, observation *nativeWorkloadObservation,
-) (*cnpgWorkloadNetwork, error) {
+) (*cnpgNetworkDirectory, error) {
 	if !runtime.networkAccess {
 		return nil, nil
 	}
-	if runtime.qualificationIssuer == nil || runtime.orderAdmission == nil || observation == nil || observation.plans == nil || metadata == nil {
+	api := proxyIngressAPI(ctx)
+	if api == nil || api.source != nil || runtime.qualificationIssuer == nil || runtime.orderAdmission == nil || observation == nil || observation.plans == nil || metadata == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(runtime.qualificationIssuer.CNPGFile)
 	if err != nil {
 		return nil, err
 	}
-	kube, err := openCNPGNetworkKubernetes(cnpg)
-	if err != nil {
-		return nil, err
-	}
-	live, cancel := context.WithCancel(ctx)
-	manager := &cnpgWorkloadNetwork{directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry,
-		namespaceUID: kube.namespaceUID, kube: kube, wake: make(chan store.Address, 64), stopping: live.Done(), done: make(chan struct{}),
-		changed: make(chan struct{}), observed: make(map[string]cnpgIngressObservation)}
-	source := cnpgNetworkSource{observation: observation, network: manager}
-	manager.page, manager.desired, manager.verify = source.page, source.desired, manager.check
-	manager.stop = sync.OnceFunc(func() {
-		cancel()
-		<-manager.done
-	})
-	go manager.run(live)
-	return manager, nil
+	source := &cnpgNetworkDirectory{directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry,
+		namespaceUID: cnpg.file.Kubernetes.NamespaceUID, wait: api.wait}
+	api.source = &cnpgNetworkSource{observation: observation, network: source}
+	return source, nil
 }
 
-func (m *cnpgWorkloadNetwork) prepare(ctx context.Context, approval workloadgrant.Approval, slots []databaseGuardSlot,
+func (m *cnpgNetworkDirectory) prepare(ctx context.Context, approval workloadgrant.Approval, slots []databaseGuardSlot,
 	dsn referencemeta.DatabaseWorkloadBinding, value string,
 ) (cnpgNetworkIntent, error) {
 	var none cnpgNetworkIntent
@@ -181,7 +176,7 @@ func cnpgIntentForTarget(scope workloaddelivery.Scope, account, client string, s
 	return intent, nil
 }
 
-func (m *cnpgWorkloadNetwork) target(ctx context.Context, scope workloaddelivery.Scope,
+func (m *cnpgNetworkDirectory) target(ctx context.Context, scope workloaddelivery.Scope,
 	binding referencemeta.DatabaseWorkloadBinding,
 ) (cnpgWorkloadNetworkTarget, error) {
 	var none cnpgWorkloadNetworkTarget
@@ -224,7 +219,7 @@ func (m *cnpgWorkloadNetwork) target(ctx context.Context, scope workloaddelivery
 		namespaceUID: namespace.NamespaceUID, database: target.Database, runtime: target.RuntimeRole}, nil
 }
 
-func (m *cnpgWorkloadNetwork) check(ctx context.Context, intent cnpgNetworkIntent) (time.Time, error) {
+func (m *cnpgNetworkDirectory) check(ctx context.Context, intent cnpgNetworkIntent) (time.Time, error) {
 	if !intent.valid() || intent.NamespaceUID != m.namespaceUID || intent.Scope.ClusterID != m.directory.cluster ||
 		intent.Scope.ComponentID != m.directory.component {
 		return time.Time{}, dborderowner.ErrDenied
@@ -265,9 +260,9 @@ func (m *cnpgWorkloadNetwork) check(ctx context.Context, intent cnpgNetworkInten
 	return until, nil
 }
 
-func validateCNPGProxyToken(token string) error {
+func validateCNPGIngressControllerToken(token string) error {
 	identity, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
-	if err != nil || identity.Username != "system:serviceaccount:prt-iori:iori-proxy" || !jwsv1.ValidJTI(identity.UID) {
+	if err != nil || identity.Username != "system:serviceaccount:prt-iori:iori-controller" || !jwsv1.ValidJTI(identity.UID) {
 		return dborderowner.ErrDenied
 	}
 	return nil

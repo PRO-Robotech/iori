@@ -754,6 +754,18 @@ webhooks:
             request.resource.version == 'v1' && request.resource.resource == 'networkpolicies' &&
             request.namespace == 'prt-iori' && request.name == 'iori-postgres-clients')
       {{- end }}
+      {{- if include "iori.kindNativeDatabaseOrders" . }}
+      # The apiserver's CNPG ingress policy covers these writes and the dry-run canary.
+      - name: separate-cnpg-ingress-policies
+        expression: >-
+          !(request.userInfo.username == {{ $writer | toJson }} &&
+            request.resource.group == 'networking.k8s.io' && request.resource.version == 'v1' &&
+            request.resource.resource == 'networkpolicies' && request.namespace == 'prt-cnpg' &&
+            ((request.operation in ['CREATE', 'UPDATE'] &&
+              object.metadata.name.matches('^iori-cnpg-(workload|migration)-[0-9a-f]{40}$')) ||
+             (request.operation == 'CREATE' && has(request.dryRun) && request.dryRun &&
+              object.metadata.name.matches('^iori-cnpg-net-canary-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))))
+      {{- end }}
     rules:
       # Match each served version. The webhook admits only the pinned version
       # without CRD version conversion.

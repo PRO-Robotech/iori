@@ -400,7 +400,7 @@ class VictoriaServicesTest(unittest.TestCase):
 class NativeAdmissionBundleTest(unittest.TestCase):
     def test_checks_all_three_live_registrations_against_the_verified_root(self):
         configurations = [object(), object()]
-        read = mock.Mock(side_effect=configurations)
+        read = mock.Mock(side_effect=[*configurations, {"items": [{"metadata": {"name": "iori-cnpg-workload-ingress"}}]}])
         root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
         verify = mock.Mock()
         verify_cnpg = mock.Mock()
@@ -409,8 +409,10 @@ class NativeAdmissionBundleTest(unittest.TestCase):
         self.assertEqual(read.call_args_list, [
             mock.call("mutatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-native-create"),
             mock.call("validatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-native-create"),
+            mock.call("validatingadmissionpolicies.admissionregistration.k8s.io",
+                      "--field-selector=metadata.name=iori-cnpg-workload-ingress"),
         ])
-        verify.assert_called_once_with(configurations, "root-pem")
+        verify.assert_called_once_with(configurations, "root-pem", native_cnpg_ingress=True)
         verify_cnpg.assert_called_once_with(read, "root-pem")
         self.assertIn("all seven Iori admission routes", log.getvalue())
 

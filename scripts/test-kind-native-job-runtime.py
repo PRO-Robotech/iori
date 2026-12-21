@@ -154,15 +154,15 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
 
         self.install_cnpg_migration(v3_resources)
         rendered = self.render_database_qualification(values)
+        self.assert_cnpg_ingress_ownership(original)
+        self.assert_cnpg_ingress_ownership(rendered, migration=True)
         policy = rendered["ValidatingAdmissionPolicy", CNPG_INGRESS]
-        binding = rendered["ValidatingAdmissionPolicyBinding", CNPG_INGRESS]
-        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
-        self.assertEqual(binding["spec"], {"policyName": CNPG_INGRESS, "validationActions": ["Deny"]})
         expression = policy["spec"]["validations"][0]["expression"]
         self.assertIn("'batch.kubernetes.io/controller-uid'", expression)
         self.assertIn("'iori.pro-robotech.io/database-network'", expression)
-        self.assertEqual(original["Role", CNPG_INGRESS]["rules"], rendered["Role", CNPG_INGRESS]["rules"])
-        self.export("IORI_TEST_NATIVE_JOB_POLICY_DIR", {"migration-ingress": policy})
+        self.export("IORI_TEST_NATIVE_JOB_POLICY_DIR", {
+            "workload-ingress": original["ValidatingAdmissionPolicy", CNPG_INGRESS], "migration-ingress": policy,
+        })
 
         delivery = self.delivery_config(rendered)
         cfg = delivery["nativeJobMigration"]
@@ -310,7 +310,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 hook.setdefault("namespaceSelector", {})
                 hook.setdefault("objectSelector", {})
             configs.append(config)
-        profiles.acceptance.verify_admission_bundles(configs, "root")
+        profiles.acceptance.verify_admission_bundles(configs, "root", native_cnpg_ingress=True)
 
     def assert_migration_key_projections(self, original, rendered):
         self.assertNotIn(("Certificate", APPROVAL_SECRET), original)

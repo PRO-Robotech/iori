@@ -421,7 +421,7 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 
 	t.Run("network intent and SQL issue are an exact atomic handoff", func(t *testing.T) {
 		q := request(310)
-		build := func(attempt, podUID string) json.RawMessage {
+		build := func(q CNPGMigrationLeaseRequest, attempt, podUID string) json.RawMessage {
 			raw, err := json.Marshal(map[string]any{
 				"Lease": q, "AttemptID": attempt, "Witness": map[string]any{
 					"Run": map[string]string{"JobUID": q.Key.JobUID}, "Pod": map[string]string{"pod_uid": podUID},
@@ -433,9 +433,27 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 			}
 			return raw
 		}
+		checkIntent := func(journal *CNPGMigrationLeasePostgres, decision, attempt string, want error) {
+			t.Helper()
+			got, err := journal.ReadNetworkIntent(ctx, decision)
+			if want != nil {
+				if got != nil || !errors.Is(err, want) {
+					t.Fatalf("read intent %s returned %d bytes and %v, want nil and %v", decision, len(got), err, want)
+				}
+				return
+			}
+			var saved struct {
+				Lease     CNPGMigrationLeaseRequest
+				AttemptID string
+			}
+			if err != nil || json.Unmarshal(got, &saved) != nil || saved.Lease.Key.DecisionID != decision || saved.AttemptID != attempt {
+				t.Fatalf("read intent %s did not return its exact durable receipt: %v", decision, err)
+			}
+		}
 		reserved, err := w.Reserve(ctx, q)
 		check(err, nil)
-		_, err = w.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(uid(311), uid(312)))
+		checkIntent(w, q.Key.DecisionID, "", denied)
+		_, err = w.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(q, uid(311), uid(312)))
 		check(err, denied)
 		if got, err := r.ReadLease(ctx, q); err != nil || got != reserved {
 			t.Fatal("a substituted Pod committed the issued phase", err)
@@ -445,15 +463,16 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 		}
 		first := uid(313)
 		wal.reject.Store(true)
-		_, err = w.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(first, q.Key.PodUID))
+		_, err = w.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(q, first, q.Key.PodUID))
 		check(err, unavailable)
 		_, err = w.ListNetworkIntents(ctx, "", 1)
 		check(err, unavailable)
+		checkIntent(w, q.Key.DecisionID, "", unavailable)
 		wal.reject.Store(false)
 		reopened, err := OpenCNPGMigrationLeasePostgres(ctx, writeCfg, wal)
 		check(err, nil)
 		defer reopened.Close()
-		issued, err := reopened.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(uid(314), q.Key.PodUID))
+		issued, err := reopened.ConfirmIssuedWithNetworkIntent(ctx, reserved, 73, build(q, uid(314), q.Key.PodUID))
 		check(err, nil)
 		if issued.Phase != CNPGMigrationIssued || issued.Version != 2 || issued.LoginOID != 73 {
 			t.Fatal("exact retry failed to recover issuance")
@@ -469,14 +488,44 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 		if rows, err := reopened.ListNetworkIntents(ctx, q.Key.DecisionID, 1); err != nil || len(rows) != 0 {
 			t.Fatal("an exclusive cursor repeated the issued lease", err)
 		}
+		checkIntent(reopened, q.Key.DecisionID, first, nil)
+		checkIntent(reopened, uid(315), "", denied)
+		const readIntent = `SELECT intent FROM iori_job_migration.network_intent($1::text::uuid)`
+		const readTable = `SELECT network_intent FROM iori_job_migration.leases WHERE decision_id=$1::text::uuid`
+		for _, failure := range []struct {
+			pool  *pgxpool.Pool
+			query string
+		}{{r.journal.pool, readIntent}, {reopened.pool, readTable}} {
+			var accessDenied *pgconn.PgError
+			if err := failure.pool.QueryRow(ctx, failure.query, q.Key.DecisionID).Scan(new(json.RawMessage)); !errors.As(err, &accessDenied) || accessDenied.Code != "42501" {
+				t.Fatalf("expected an insufficient privilege error: %v", err)
+			}
+		}
+		other := request(316)
+		otherReserved, err := reopened.Reserve(ctx, other)
+		check(err, nil)
+		otherIssued, err := reopened.ConfirmIssued(ctx, otherReserved, 74)
+		check(err, nil)
+		checkIntent(reopened, other.Key.DecisionID, "", denied)
+		otherAttempt := uid(317)
+		_, err = reopened.ConfirmIssuedWithNetworkIntent(ctx, otherIssued, 74, build(other, otherAttempt, other.Key.PodUID))
+		check(err, nil)
+		checkIntent(reopened, other.Key.DecisionID, otherAttempt, nil)
+		checkIntent(reopened, q.Key.DecisionID, first, nil)
+		otherClosed, err := reopened.BeginRevoke(ctx, other)
+		check(err, nil)
+		check(reopened.FinishRevoke(ctx, otherClosed), nil)
+
 		closed, err := reopened.BeginRevoke(ctx, q)
 		check(err, nil)
-		_, err = reopened.ConfirmIssuedWithNetworkIntent(ctx, issued, 73, build(first, q.Key.PodUID))
+		_, err = reopened.ConfirmIssuedWithNetworkIntent(ctx, issued, 73, build(q, first, q.Key.PodUID))
 		check(err, denied)
+		checkIntent(reopened, q.Key.DecisionID, "", denied)
 		if rows, err := reopened.ListNetworkIntents(ctx, "", 1); err != nil || len(rows) != 0 {
 			t.Fatal("a closed lease remained available for network reconciliation", err)
 		}
 		check(reopened.FinishRevoke(ctx, closed), nil)
+		checkIntent(reopened, q.Key.DecisionID, "", denied)
 	})
 
 	t.Run("row lock cannot extend expiry", func(t *testing.T) {

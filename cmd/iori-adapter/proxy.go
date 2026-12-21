@@ -134,6 +134,7 @@ func runProxy(ctx context.Context, path string) error {
 }
 
 func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode func(string) proxyOpenProfile) (err error) {
+	ctx = apiconfig.WithProxyIngressAPI(ctx)
 	openers := make([]proxyOpenProfile, len(profiles))
 	for i, profile := range profiles {
 		openers[i] = mode(profile.Mode)

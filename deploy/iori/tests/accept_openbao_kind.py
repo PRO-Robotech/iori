@@ -2778,6 +2778,15 @@ WAL_CLIENT_POLICY_CONDITION = (
     "request.resource.version == 'v1' && request.resource.resource == 'networkpolicies' && "
     "request.namespace == 'prt-iori' && request.name == 'iori-postgres-clients')"
 )
+CNPG_INGRESS_POLICY_CONDITION = (
+    '!(request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" && '
+    "request.resource.group == 'networking.k8s.io' && request.resource.version == 'v1' && "
+    "request.resource.resource == 'networkpolicies' && request.namespace == 'prt-cnpg' && "
+    "((request.operation in ['CREATE', 'UPDATE'] && "
+    "object.metadata.name.matches('^iori-cnpg-(workload|migration)-[0-9a-f]{40}$')) || "
+    "(request.operation == 'CREATE' && has(request.dryRun) && request.dryRun && "
+    "object.metadata.name.matches('^iori-cnpg-net-canary-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))))"
+)
 MANAGED_HTTPS_ADMISSION_RULES = [
     {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
      "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
@@ -2796,20 +2805,20 @@ ADMISSION_PATHS = {
 }
 
 
-def verify_managed_https_admission_route(hook):
-    conditions = hook.get("matchConditions", [])
+def verify_managed_https_admission_route(hook, *, native_cnpg_ingress=False):
+    conditions = [(item.get("name"), " ".join(item.get("expression", "").split())) for item in hook.get("matchConditions", [])]
+    expected = [("controller-or-reserved-route-resource", MANAGED_HTTPS_ADMISSION_CONDITION),
+                ("separate-wal-client-policy", WAL_CLIENT_POLICY_CONDITION)]
+    if native_cnpg_ingress:
+        expected.append(("separate-cnpg-ingress-policies", CNPG_INGRESS_POLICY_CONDITION))
     require(hook.get("name") == "managed-https-create.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
             and hook.get("sideEffects") == "NoneOnDryRun" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
             and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
-            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 2
-            and conditions[0].get("name") == "controller-or-reserved-route-resource"
-            and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION
-            and conditions[1].get("name") == "separate-wal-client-policy"
-            and " ".join(conditions[1].get("expression", "").split()) == WAL_CLIENT_POLICY_CONDITION,
+            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and conditions == expected,
             "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
 
 
-def verify_admission_bundles(configs, root):
+def verify_admission_bundles(configs, root, *, native_cnpg_ingress=False):
     require(len(configs) == 2 and {c["kind"] for c in configs} == set(ADMISSION_PATHS),
             "both Iori webhook registrations are required")
     for config in configs:
@@ -2829,7 +2838,7 @@ def verify_admission_bundles(configs, root):
                     service.get("port") == 443 and path in remaining, "unexpected Iori webhook route or failure policy")
             remaining.remove(path)
             if path == MANAGED_HTTPS_ADMISSION_PATH:
-                verify_managed_https_admission_route(hook)
+                verify_managed_https_admission_route(hook, native_cnpg_ingress=native_cnpg_ingress)
             try:
                 bundle = base64.b64decode(client.get("caBundle", ""), validate=True)
             except (TypeError, ValueError) as error:
@@ -2841,6 +2850,11 @@ def verify_admission_bundles(configs, root):
 
 CNPG_ADMISSION_REGISTRATION = "iori-controller-cnpg-create"
 CNPG_DRY_RUN_CONDITION_SHA256 = "0087350a2703fe0203c39b9828f92e5600d8db12f2f9eab4c60c7ac08319e6b6"
+
+
+def installed_cnpg_ingress_policy(read):
+    return bool(read("validatingadmissionpolicies.admissionregistration.k8s.io",
+                     "--field-selector=metadata.name=iori-cnpg-workload-ingress")["items"])
 
 
 def verify_cnpg_admission(read, root):
@@ -3017,7 +3031,7 @@ def verify_admission_transport(runner):
     root = read_bundle_ca(lambda *args: read("get", *args), "prt-iori", "trust-openbao-root", "root.crt")
     configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
                for kind in ADMISSION_PATHS]
-    verify_admission_bundles(configs, root)
+    verify_admission_bundles(configs, root, native_cnpg_ingress=installed_cnpg_ingress_policy(lambda *args: read("get", *args)))
     verify_cnpg_admission(lambda *args: read("get", *args), root)
     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

@@ -12,11 +12,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
@@ -135,17 +137,22 @@ func migrationNetworkKubeFixture(t *testing.T, intent cnpgMigrationNetworkIntent
 	return api, fake
 }
 
-func migrationNetworkJournalFixture(t *testing.T, intent cnpgMigrationNetworkIntent) readMigrationNetworkIntents {
+// Callers supply intents in decision cursor order.
+func migrationNetworkJournalFixture(t *testing.T, intents ...cnpgMigrationNetworkIntent) readMigrationNetworkIntents {
 	t.Helper()
-	raw, err := json.Marshal(intent)
-	if err != nil {
-		t.Fatal(err)
+	rows := make([]dbordereffect.CNPGMigrationNetworkRow, 0, len(intents))
+	for _, intent := range intents {
+		raw, err := json.Marshal(intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, dbordereffect.CNPGMigrationNetworkRow{DecisionID: intent.Lease.Key.DecisionID, Intent: raw})
 	}
 	return func(_ context.Context, after string, _ int) ([]dbordereffect.CNPGMigrationNetworkRow, error) {
 		if after != "" {
 			return nil, nil
 		}
-		return []dbordereffect.CNPGMigrationNetworkRow{{DecisionID: intent.Lease.Key.DecisionID, Intent: raw}}, nil
+		return rows, nil
 	}
 }
 
@@ -186,8 +193,8 @@ func TestNativeJobMigrationIngressProtectsTheExactLease(t *testing.T) {
 		t.Fatal("the stored lease was granted more than once")
 	}
 	var revocations int
-	revoke := func(_ context.Context, lease dbordereffect.CNPGMigrationLeaseRequest) error {
-		if lease != intent.Lease || fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
+	revoke := func(_ context.Context, confirmed cnpgMigrationNetworkIntent) error {
+		if confirmed != intent || fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
 			t.Fatal("revocation did not follow closing the exact network policy")
 		}
 		revocations++
@@ -376,4 +383,193 @@ func TestNativeJobMigrationNetworkClosesKnownGrantAfterFailedList(t *testing.T) 
 	if len(fake.object.Spec.Ingress) != 1 {
 		t.Fatal("failed to recover from journal after list recovery")
 	}
+	network.sweep(t.Context(), unavailable, check, nil)
+	if len(fake.object.Spec.Ingress) != 0 {
+		t.Fatal("a complete list kept ingress open without a current journal")
+	}
+}
+
+func TestNativeJobMigrationNetworkClosesExpiredBeforeReadingJournal(t *testing.T) {
+	intent, _ := migrationNetworkFixture(t, 0)
+	intent.Lease.ExpiresAt = time.Now().UTC().Add(-time.Second).Truncate(time.Microsecond)
+	api, fake := migrationNetworkKubeFixture(t, intent)
+	if err := api.apply(t.Context(), intent, true, false); err != nil {
+		t.Fatal(err)
+	}
+	network := newNativeJobMigrationNetwork(api)
+	read := func(context.Context, string, int) ([]dbordereffect.CNPGMigrationNetworkRow, error) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if fake.object != nil {
+			t.Error("an expired policy stayed installed while the journal was queried")
+		}
+		return nil, dborderowner.ErrUnavailable
+	}
+	network.sweep(t.Context(), read, nil, nil)
+	if !reflect.DeepEqual(fake.mutations, []string{"POST", "DELETE"}) {
+		t.Fatalf("expired policy mutations: %v", fake.mutations)
+	}
+}
+
+func TestNativeJobMigrationNetworkClosesOrphanBeforeCheckingRevocation(t *testing.T) {
+	intent, _ := migrationNetworkFixture(t, 0)
+	api, fake := migrationNetworkKubeFixture(t, intent)
+	if err := api.apply(t.Context(), intent, true, false); err != nil {
+		t.Fatal(err)
+	}
+	network := newNativeJobMigrationNetwork(api)
+	assertClosed := func(got cnpgMigrationNetworkIntent) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if got != intent || fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
+			t.Error("SQL withdrawal did not follow the exact closed policy")
+		}
+	}
+	checks, revocations := 0, 0
+	check := func(_ context.Context, got cnpgMigrationNetworkIntent) error {
+		assertClosed(got)
+		checks++
+		return workloadfederation.ErrApprovalDenied
+	}
+	revoke := func(_ context.Context, got cnpgMigrationNetworkIntent) error {
+		assertClosed(got)
+		revocations++
+		if revocations == 1 {
+			return workloadfederation.ErrApprovalUnavailable
+		}
+		return nil
+	}
+	read := migrationNetworkJournalFixture(t)
+	network.sweep(t.Context(), read, check, revoke)
+	if fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
+		t.Fatal("lost the closed policy while SQL revocation was unavailable")
+	}
+	network.sweep(t.Context(), read, check, revoke)
+	if checks != 2 || revocations != 2 || fake.object != nil || !reflect.DeepEqual(fake.mutations, []string{"POST", "PUT", "DELETE"}) {
+		t.Fatalf("withdrawal did not recover: checks=%d, revocations=%d, mutations=%v", checks, revocations, fake.mutations)
+	}
+}
+
+func TestNativeJobMigrationNetworkConfirmsRemovalBeforeReplacement(t *testing.T) {
+	previous, _ := migrationNetworkFixture(t, 0)
+	wanted := previous
+	wanted.AttemptID = "a3000000-0000-4000-8000-000000000053"
+	api, fake := migrationNetworkKubeFixture(t, previous)
+	fake.additional = []json.RawMessage{migrationCNPGInstances}
+	if err := api.apply(t.Context(), previous, true, false); err != nil {
+		t.Fatal(err)
+	}
+	transport := &cnpgNetworkObserverTransport{next: fake, failDelete: true}
+	api.client.Transport = transport
+	network := newNativeJobMigrationNetwork(api)
+	read := migrationNetworkJournalFixture(t, wanted)
+	checks := 0
+	check := func(_ context.Context, got cnpgMigrationNetworkIntent) error {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		checks++
+		if got != wanted || (checks == 1 && fake.object != nil) {
+			t.Error("replacement authorization raced removal of the previous receipt")
+		}
+		return nil
+	}
+	network.sweep(t.Context(), read, check, nil)
+	if checks != 0 || fake.object == nil || len(fake.object.Spec.Ingress) != 0 {
+		t.Fatal("a failed deletion allowed replacement or left the old ingress open")
+	}
+	transport.failDelete = false
+	network.sweep(t.Context(), read, check, nil)
+	if checks != 2 || fake.object == nil || len(fake.object.Spec.Ingress) != 1 ||
+		!reflect.DeepEqual(fake.mutations, []string{"POST", "PUT", "DELETE", "POST"}) {
+		t.Fatalf("replacement did not recover: checks=%d, mutations=%v", checks, fake.mutations)
+	}
+}
+
+func TestNativeJobMigrationNetworkReconcilesWhileAnotherDecisionWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow, _ := migrationNetworkFixture(t, 0)
+		fast, _ := migrationNetworkFixture(t, 20)
+		api, fake := migrationNetworkKubeFixture(t, fast)
+		fake.additional = []json.RawMessage{migrationCNPGInstances}
+		api.client.Transport = kindControlPlaneRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == cnpgNetworkPolicyPath+"/"+slow.name() {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader("{}")), ContentLength: 2}, nil
+			}
+			return fake.RoundTrip(r)
+		})
+		network := newNativeJobMigrationNetwork(api)
+		read := migrationNetworkJournalFixture(t, slow, fast)
+		ctx, cancel := context.WithCancel(t.Context())
+		done, slowStarted := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			network.sweep(ctx, read, func(ctx context.Context, intent cnpgMigrationNetworkIntent) error {
+				if intent == slow {
+					close(slowStarted)
+					<-ctx.Done()
+					return workloadfederation.ErrApprovalUnavailable
+				}
+				return nil
+			}, nil)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		select {
+		case <-slowStarted:
+		default:
+			t.Fatal("the slow authorization did not start")
+		}
+		fake.mu.Lock()
+		open := fake.object != nil && len(fake.object.Spec.Ingress) == 1
+		fake.mu.Unlock()
+		if !open {
+			t.Fatal("the fast decision waited for the slow authorization")
+		}
+	})
+}
+
+func TestNativeJobMigrationIngressBatchBoundsAndSerializesWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var batch migrationIngressBatch
+		started := make(chan int, 7)
+		for index := range 6 {
+			var intent cnpgMigrationNetworkIntent
+			intent.Lease.Key.DecisionID = fmt.Sprint(index)
+			batch.add(intent, func() {
+				started <- index
+				<-ctx.Done()
+			})
+			if index == 0 {
+				batch.add(intent, func() { started <- 6 })
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			batch.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		if len(started) != 4 {
+			t.Fatalf("expected four active decisions, got %d", len(started))
+		}
+		for range 4 {
+			if index := <-started; index >= 4 {
+				t.Fatalf("unrelated pending work or a duplicate decision ran early: %d", index)
+			}
+		}
+		cancel()
+		<-done
+		if len(started) != 0 {
+			t.Fatal("new work started after cancellation")
+		}
+	})
 }

@@ -136,16 +136,10 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	if err != nil {
 		return nil, err
 	}
-	network, err := openCNPGWorkloadNetwork(ctx, runtime, directory, metadata, o)
+	network, err := openCNPGNetworkDirectory(ctx, runtime, directory, metadata, o)
 	if err != nil {
 		return nil, err
 	}
-	var keepNetwork bool
-	defer func() {
-		if !keepNetwork && network != nil {
-			network.stop()
-		}
-	}()
 	gate := databaseGuard{primary: o.endpoint, mount: db.KVMount, plan: o.databaseApprovedPlan,
 		observe: metadata.ReadWorkloadBindingsWithExpiry, read: data.Read, network: network}
 	// The logical routes share the sender identity and mTLS listener. There
@@ -178,6 +172,9 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	if c := runtime.orderAdmission; c != nil {
 		admission, err := c.open(o, directory, runtime.qualificationIssuer, runtime.leasePublicKeyFile)
 		if err == nil {
+			if network != nil {
+				admission.ingress = proxyIngressAPI(ctx)
+			}
 			err = admission.mount(p.server, runtime.MetadataPeers)
 		}
 		if err != nil {
@@ -185,14 +182,6 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 			p.release = nil
 			return nil, err
 		}
-	}
-	if network != nil {
-		release := p.release
-		p.release = sync.OnceFunc(func() {
-			network.stop()
-			release()
-		})
-		keepNetwork = true
 	}
 	observe, stop := context.WithCancel(ctx)
 	done := make(chan struct{})

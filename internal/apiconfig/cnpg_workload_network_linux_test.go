@@ -123,9 +123,9 @@ func newNetworkKubeFixture(t *testing.T, intent cnpgIngressIntent) (*cnpgNetwork
 	}
 	uid := intent.targetNamespaceUID()
 	f := &cnpgNetworkKubeFixture{t: t, name: expected.Metadata.Name, policy: json.RawMessage(strings.ReplaceAll(string(policy), "@NAMESPACE_UID@", uid))}
-	tokenData, err := json.Marshal(map[string]any{"sub": "system:serviceaccount:prt-iori:iori-proxy", "kubernetes.io": map[string]any{
-		"namespace": "prt-iori", "serviceaccount": map[string]string{"name": "iori-proxy", "uid": "46000000-0000-4000-8000-000000000006"},
-		"pod": map[string]string{"name": "iori-proxy", "uid": "47000000-0000-4000-8000-000000000007"},
+	tokenData, err := json.Marshal(map[string]any{"sub": "system:serviceaccount:prt-iori:iori-controller", "kubernetes.io": map[string]any{
+		"namespace": "prt-iori", "serviceaccount": map[string]string{"name": "iori-controller", "uid": "46000000-0000-4000-8000-000000000006"},
+		"pod": map[string]string{"name": "iori-controller", "uid": "47000000-0000-4000-8000-000000000007"},
 	}})
 	if err != nil {
 		t.Fatal(err)
