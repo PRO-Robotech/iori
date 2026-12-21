@@ -26,6 +26,7 @@ var ErrUnavailable = errors.New("application metrics backend unavailable")
 
 type Client struct {
 	transport *observabilityhttp.Client
+	victoria  *victoriaLogsConfig
 }
 
 // New connects to an installed HTTPS query endpoint using a dedicated mTLS identity.
@@ -49,8 +50,12 @@ func newClient(config observabilityhttp.Config) (*Client, error) {
 
 // Read performs one bounded range query and projects its single unlabeled aggregate.
 func (c *Client) Read(ctx context.Context, address store.Address, query Query) ([]Sample, error) {
-	if !observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) {
+	if c == nil || c.transport == nil || ctx == nil || ctx.Err() != nil ||
+		!observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) {
 		return nil, ErrUnavailable
+	}
+	if c.victoria != nil {
+		return c.readVictoriaLogs(ctx, address, query)
 	}
 	selectExpr, ok := expression(query, address)
 	if !ok {
@@ -72,30 +77,47 @@ func queryForm(query Query, expression string) url.Values {
 }
 
 func project(raw []byte, query Query) ([]Sample, error) {
+	result, err := decodeMatrix(raw, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(result) == 0 {
+		return []Sample{}, nil
+	}
+	series := result[0]
+	if series.Metric == nil || len(*series.Metric) != 0 {
+		return nil, ErrUnavailable
+	}
+	return projectValues(series.Values, query)
+}
+
+type matrixSeries struct {
+	Metric *map[string]string
+	Values *[][]json.RawMessage
+}
+
+func decodeMatrix(raw []byte, maximum int) ([]matrixSeries, error) {
 	var response struct {
 		Status    string
 		IsPartial bool
 		Data      struct {
 			ResultType string
-			Result     *[]struct {
-				Metric *map[string]string
-				Values *[][]json.RawMessage
-			}
+			Result     *[]matrixSeries
 		}
 	}
 	if err := json.Unmarshal(raw, &response); err != nil || response.Status != "success" || response.IsPartial ||
-		response.Data.ResultType != "matrix" || response.Data.Result == nil || len(*response.Data.Result) > 1 {
+		response.Data.ResultType != "matrix" || response.Data.Result == nil || len(*response.Data.Result) > maximum {
 		return nil, ErrUnavailable
 	}
-	if len(*response.Data.Result) == 0 {
-		return []Sample{}, nil
-	}
-	series := (*response.Data.Result)[0]
-	if series.Metric == nil || len(*series.Metric) != 0 || series.Values == nil || int64(len(*series.Values)) > query.PointCount() {
+	return *response.Data.Result, nil
+}
+
+func projectValues(values *[][]json.RawMessage, query Query) ([]Sample, error) {
+	if values == nil || int64(len(*values)) > query.PointCount() {
 		return nil, ErrUnavailable
 	}
-	samples := make([]Sample, 0, len(*series.Values))
-	for _, pair := range *series.Values {
+	samples := make([]Sample, 0, len(*values))
+	for _, pair := range *values {
 		if len(pair) != 2 {
 			return nil, ErrUnavailable
 		}
