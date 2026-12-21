@@ -6,37 +6,27 @@ package apiconfig
 import (
 	"crypto/tls"
 	"errors"
-	"net/http"
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
-	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 type routedWorkloadSamplerConfig struct {
-	Version          int                      `json:"version"`
-	InstallationID   string                   `json:"installationId"`
-	WorkloadOwnerID  string                   `json:"workloadOwnerId"`
-	SlotTargetID     string                   `json:"slotTargetId"`
-	EvidenceTargetID string                   `json:"evidenceTargetId"`
-	RouteTargetID    string                   `json:"routeTargetId"`
-	RouteID          string                   `json:"routeId"`
-	RouteVersion     string                   `json:"routeVersion"`
-	Slot             effectSlot               `json:"slot"`
-	Kubernetes       samplerKubernetes        `json:"kubernetes"`
-	Timeout          Duration                 `json:"timeout"`
-	Listener         workloadReadbackListener `json:"listener"`
-	RouteOwner       ReadOwner                `json:"routeOwner"`
-	PlanOwner        ReadOwner                `json:"planOwner"`
-	RuntimeReader    ReadOwner                `json:"runtimeReader"`
-	Publisher        ReadOwner                `json:"publisher"`
+	Version       int                     `json:"version"`
+	Binding       routeObservationBinding `json:"binding"`
+	Kubernetes    samplerKubernetes       `json:"kubernetes"`
+	RouteOwner    ReadOwner               `json:"routeOwner"`
+	PlanOwner     ReadOwner               `json:"planOwner"`
+	RuntimeReader ReadOwner               `json:"runtimeReader"`
+	Publisher     ReadOwner               `json:"publisher"`
 }
 
 type samplerKubernetes struct {
@@ -45,105 +35,83 @@ type samplerKubernetes struct {
 	TokenFile string `json:"tokenFile"`
 }
 
-// OpenRoutedWorkloadSampler prepares the controller-triggered observation
-// listener. The installed client identities are distinct across all four
-// dependencies. Only the publisher can write the final evidence journal.
-func OpenRoutedWorkloadSampler(path string) (*http.Server, error) {
+// The controller holds the read and publication identities. It never binds
+// a network listener and consumes only work for its own physical slot.
+func openRoutedObservationController(path string) (controlpull.Handler, func(), error) {
 	data, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
-		return nil, errors.New("could not read trusted workload sampler configuration")
+		return nil, nil, errors.New("could not read trusted route observation controller configuration")
 	}
 	defer clear(data)
 	var cfg routedWorkloadSamplerConfig
-	if err := decodeStrictJSON(data, &cfg, "routed workload sampler configuration"); err != nil {
-		return nil, err
+	if err := decodeStrictJSON(data, &cfg, "route observation controller configuration"); err != nil {
+		return nil, nil, err
 	}
-	budget := cfg.Timeout.Value()
-	if cfg.Version != 1 || budget <= 0 || budget > 3*time.Second || !validMaterialPath(cfg.Kubernetes.TokenFile) {
-		return nil, errors.New("workload sampler requires version 1, a timeout up to 3s and a Kubernetes token file")
+	b := cfg.Binding
+	scope, pin, err := b.compile()
+	if cfg.Version != 1 || err != nil || b.Native || !validMaterialPath(cfg.Kubernetes.TokenFile) {
+		return nil, nil, errors.New("route observation controller requires a pinned slot, version 1 and a Kubernetes credential")
 	}
-
-	server, err := ownerListener(cfg.Listener.Listen, "routed workload sampler", budget)
+	budget := b.Timeout.Value()
+	transports, err := cfg.transports(budget)
 	if err != nil {
-		return nil, err
-	}
-	server.TLSConfig.MinVersion = tls.VersionTLS13
-	serverCertificate := server.TLSConfig.Certificates[0].Leaf
-	if serverCertificate == nil || len(serverCertificate.URIs) != 1 ||
-		!ownerhttp.ValidPeerURI(cfg.Listener.CallerURI) ||
-		!ownerhttp.MatchesPeerURI(serverCertificate, serverCertificate.URIs[0].String()) ||
-		serverCertificate.URIs[0].String() == cfg.Listener.CallerURI {
-		return nil, errors.New("workload sampler requires distinct exact listener and controller identities")
-	}
-	transports, err := cfg.transports(budget, serverCertificate.URIs[0].String())
-	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	applied, err := rolloutbridge.NewAppliedClient(transports[0])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	plans, err := effectreadback.NewWorkloadPlanClient(effectreadback.WorkloadPlanConfig{
-		InstallationID: cfg.InstallationID, Target: store.FenceTarget{Kind: "workloads", TargetID: cfg.SlotTargetID}, Owner: transports[1],
+		InstallationID: b.InstallationID, Target: store.FenceTarget{Kind: "workloads", TargetID: b.SlotTargetID}, Owner: transports[1],
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	runtime, err := effectreadback.NewWorkloadSnapshotClient(cfg.InstallationID, cfg.EvidenceTargetID, transports[2])
+	runtime, err := effectreadback.NewWorkloadSnapshotClient(b.InstallationID, b.EvidenceTargetID, transports[2])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	publish := transports[3]
 	publisher, err := effectreadback.NewWorkloadPublishClient(effectreadback.WorkloadPublishClientConfig{
-		InstallationID: cfg.InstallationID, Origin: publish.Origin, PeerURI: publish.PeerURI,
+		InstallationID: b.InstallationID, Origin: publish.Origin, PeerURI: publish.PeerURI,
 		ClientCertificate: publish.ClientCertificate, RootCAs: publish.RootCAs, Timeout: budget, MinTLSVersion: publish.MinTLSVersion,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	slot := cfg.Slot
+	slot := b.Slot
 	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	deployment, err := kubeobserve.NewRoutedDeploymentReader(kubeobserve.RoutedDeploymentConfig{
 		ClusterID: slot.ClusterID, ContainerName: "app",
-		PodProvenanceConfig: kubeobserve.PodProvenanceConfig{
-			Config: kubeobserve.Config{Origin: cfg.Kubernetes.Origin, RootCAs: roots, Namespace: slot.AccountID,
-				MatchLabels: slot.SelectorLabels, Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: budget},
-			NamespaceUID: kubeobserve.UID(slot.NamespaceUID),
-			Deployment: &kubeobserve.DeploymentProvenancePin{Name: slot.DeploymentName, UID: kubeobserve.UID(slot.DeploymentUID),
-				ServiceAccountName: slot.ApplicationID, ServiceAccountUID: kubeobserve.UID(slot.ServiceAccountUID)},
-		},
+		PodProvenanceConfig: slot.podProvenance(cfg.Kubernetes.Origin, roots, cfg.Kubernetes.TokenFile, budget),
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	address := store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}
-	scope := routeledger.Scope{InstallationID: cfg.InstallationID, TargetID: cfg.RouteTargetID, RouteID: cfg.RouteID,
-		RouteVersion: cfg.RouteVersion, Address: address}
 	sampler, err := rolloutsampler.New(rolloutsampler.Config{
-		Route: scope, Workload: workloadfence.Key{InstallationID: cfg.InstallationID, OwnerID: cfg.WorkloadOwnerID, Address: address, TargetID: cfg.SlotTargetID},
-		Deployment: workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
-			Name: slot.DeploymentName, UID: slot.DeploymentUID},
-		EvidenceTargetID: cfg.EvidenceTargetID, ServiceAccountUID: slot.ServiceAccountUID, ComponentID: slot.ComponentID, Timeout: budget,
+		Route: scope.Route, Workload: workloadfence.Key{InstallationID: b.InstallationID, OwnerID: b.WorkloadOwnerID, Address: scope.Route.Address, TargetID: b.SlotTargetID},
+		Deployment:       workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID, Name: slot.DeploymentName, UID: slot.DeploymentUID},
+		EvidenceTargetID: b.EvidenceTargetID, ServiceAccountUID: slot.ServiceAccountUID, ComponentID: slot.ComponentID, Timeout: budget,
 	}, applied, plans, deployment, runtime, publisher)
 	if err != nil {
-		return nil, err
+		deployment.CloseIdleConnections()
+		return nil, nil, err
 	}
-	server.Handler, err = rolloutbridge.NewSampleHandler(rolloutbridge.HandlerConfig{
-		Scope: scope, TargetID: cfg.SlotTargetID, PeerURI: cfg.Listener.CallerURI, Timeout: budget,
-	}, sampler)
+	handler, err := rolloutbridge.NewSlotObservationReconciler(scope, pin, sampler)
 	if err != nil {
-		return nil, err
+		deployment.CloseIdleConnections()
+		return nil, nil, err
 	}
-	return server, nil
+	return handler, deployment.CloseIdleConnections, nil
 }
 
-func (cfg routedWorkloadSamplerConfig) transports(budget time.Duration, listenerURI string) ([4]ownerhttp.Config, error) {
+func (cfg routedWorkloadSamplerConfig) transports(budget time.Duration) ([4]ownerhttp.Config, error) {
 	upstreams := [4]ReadOwner{cfg.RouteOwner, cfg.PlanOwner, cfg.RuntimeReader, cfg.Publisher}
-	reserved := []string{cfg.Listener.CallerURI, listenerURI}
+	reserved := []string{cfg.Binding.CallerURI, cfg.Binding.ListenerURI}
 	for _, upstream := range upstreams {
 		if slices.Contains(reserved, upstream.PeerURI) {
 			return [4]ownerhttp.Config{}, errors.New("workload sampler requires separate upstream server identities")
@@ -159,9 +127,13 @@ func (cfg routedWorkloadSamplerConfig) transports(budget time.Duration, listener
 		if err != nil {
 			return [4]ownerhttp.Config{}, err
 		}
+		client := transport.ClientCertificate.Leaf.URIs[0].String()
+		if slices.Contains(reserved, client) {
+			return [4]ownerhttp.Config{}, errors.New("workload sampler requires separate upstream client identities")
+		}
 		transport.MinTLSVersion = tls.VersionTLS13
 		result[i] = transport
-		reserved = append(reserved, transport.ClientCertificate.Leaf.URIs[0].String())
+		reserved = append(reserved, client)
 	}
 	return result, nil
 }

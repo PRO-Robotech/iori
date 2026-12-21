@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobadmission"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
@@ -50,16 +51,21 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 		t.Fatal(err)
 	}
 	var kubeCalls atomic.Int32
+	var namespaceReplaced atomic.Bool
 	kube := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		kubeCalls.Add(1)
-		if r.Method != "GET" || r.URL.Path != "/api/v1/namespaces/"+effectTestAccount ||
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/"+effectTestAccount ||
 			r.Header.Get("Authorization") != "Bearer fixture-writer" {
-			t.Errorf("unexpected Kubernetes startup call: %s %s", r.Method, r.URL.Path)
+			t.Errorf("unexpected Kubernetes admission call: %s %s", r.Method, r.URL.Path)
 			http.Error(w, "bad fixture request", 400)
 			return
 		}
+		if !namespaceReplaced.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"namespace-a","resourceVersion":"17"},"status":{"phase":"Active"}}`, effectTestAccount)
+		fmt.Fprintf(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"replacement-namespace","resourceVersion":"17"},"status":{"phase":"Active"}}`, effectTestAccount)
 	}))
 	kube.TLS = serverTLS
 	kube.StartTLS()
@@ -125,8 +131,8 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(release)
-	if kubeCalls.Load() != 1 {
-		t.Fatalf("startup made %d Kubernetes requests for the pinned namespace", kubeCalls.Load())
+	if kubeCalls.Load() != 0 {
+		t.Fatalf("startup made %d Kubernetes requests", kubeCalls.Load())
 	}
 	effectTestServe(t, control, controlListener)
 	effectTestServe(t, reader, readListener)
@@ -137,20 +143,46 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 	}
 	deleteNamespace := fmt.Sprintf(`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"test-review","kind":{"version":"v1","kind":"Namespace"},"resource":{"version":"v1","resource":"namespaces"},"name":%q,"namespace":%q,"operation":"DELETE","userInfo":{"username":"system:admin"},"oldObject":{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"namespace-a"},"status":{"phase":"Active"}}}}`,
 		effectTestAccount, effectTestAccount, effectTestAccount)
+	createJob := fmt.Sprintf(`{
+		"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview",
+		"request":{
+			"uid":"job-review","operation":"CREATE","name":%[1]q,"namespace":%[2]q,
+			"kind":{"group":"batch","version":"v1","kind":"Job"},
+			"resource":{"group":"batch","version":"v1","resource":"jobs"},
+			"userInfo":{"username":"system:serviceaccount:system:job-writer"},
+			"object":{"apiVersion":"batch/v1","kind":"Job",
+				"metadata":{"name":%[1]q,"namespace":%[2]q,"uid":"job-a","generation":1,"labels":{"iori":"managed"},
+					"finalizers":[%[4]q],"annotations":{%[5]q:%[3]q,%[6]q:"run",%[7]q:"namespace-a"}},
+				"spec":{"suspend":false,"parallelism":1,"completions":1,"backoffLimit":0,
+					"completionMode":"NonIndexed","manualSelector":false,"podReplacementPolicy":"Failed",
+					"selector":{"matchLabels":{"batch.kubernetes.io/controller-uid":"job-a"}},
+					"template":{"metadata":{"labels":{"batch.kubernetes.io/controller-uid":"job-a","controller-uid":"job-a",
+						"batch.kubernetes.io/job-name":%[1]q,"job-name":%[1]q}},
+						"spec":{"restartPolicy":"Never","serviceAccountName":%[8]q,"automountServiceAccountToken":false,
+							"containers":[{"name":"app","image":%[9]q}]}}},
+				"status":{}}
+		}
+	}`, "iori-job-"+strings.Repeat("a", 52), effectTestAccount, "run-"+strings.Repeat("b", 64),
+		kubeobserve.JobRetentionFinalizer, kubeobserve.JobCommandAnnotation, kubeobserve.JobKindAnnotation,
+		kubeobserve.JobNamespaceUIDAnnotation, effectTestApplication, "registry.test/job@sha256:"+strings.Repeat("1", 64))
 	for _, probe := range []struct {
 		name, address, path, body, match string
 		client                           MTLS
 		status                           int
+		replaceNamespace                 bool
 	}{
-		{"control accepts controller", control.Addr, "/v1/control", "{}", "invalid job effect request", controlCert, 400},
-		{"control denies readback at TLS", control.Addr, "/v1/control", "{}", "", readCert, 0},
-		{"reader accepts Iori", reader.Addr, "/v1/readback", "{}", "invalid job readback request", readCert, 400},
-		{"reader denies controller at TLS", reader.Addr, "/v1/readback", "{}", "", controlCert, 0},
-		{"webhook protects pinned namespace", webhook.Addr, "/v1/admission", deleteNamespace, `"allowed":false`, apiServerCert, 200},
-		{"webhook denies Iori at TLS", webhook.Addr, "/v1/admission", deleteNamespace, "", readCert, 0},
-		{"webhook requires kube-apiserver certificate", webhook.Addr, "/v1/admission", deleteNamespace, "", MTLS{}, 0},
+		{"control accepts controller", control.Addr, "/v1/control", "{}", "invalid job effect request", controlCert, 400, false},
+		{"control denies readback at TLS", control.Addr, "/v1/control", "{}", "", readCert, 0, false},
+		{"reader accepts Iori", reader.Addr, "/v1/readback", "{}", "invalid job readback request", readCert, 400, false},
+		{"reader denies controller at TLS", reader.Addr, "/v1/readback", "{}", "", controlCert, 0, false},
+		{"webhook protects pinned namespace", webhook.Addr, "/v1/admission", deleteNamespace, `"allowed":false`, apiServerCert, 200, false},
+		{"webhook denies Iori at TLS", webhook.Addr, "/v1/admission", deleteNamespace, "", readCert, 0, false},
+		{"webhook requires kube-apiserver certificate", webhook.Addr, "/v1/admission", deleteNamespace, "", MTLS{}, 0, false},
+		{"webhook checks unavailable namespace during admission", webhook.Addr, "/v1/admission", createJob, "the active arbitration namespace unavailable", apiServerCert, 200, false},
+		{"webhook rejects replaced namespace during admission", webhook.Addr, "/v1/admission", createJob, "the active arbitration namespace did not match", apiServerCert, 200, true},
 	} {
 		t.Run(probe.name, func(t *testing.T) {
+			namespaceReplaced.Store(probe.replaceNamespace)
 			config := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 			if probe.client.CertificateFile != "" {
 				config, err = probe.client.Load()
@@ -175,6 +207,9 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 			}
 		})
 	}
+	if kubeCalls.Load() != 2 {
+		t.Fatalf("the two protected Job admission requests made %d Kubernetes reads", kubeCalls.Load())
+	}
 	delete(config, "webhook")
 	control, reader, webhook, secondRelease, err := OpenJobEffectOwner(t.Context(), profile("job-owner-shared-webhook.json"))
 	if secondRelease != nil {
@@ -183,13 +218,7 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 	if err != nil || control == nil || reader == nil || webhook != nil {
 		t.Fatalf("environment using the established namespace webhook: %v", err)
 	}
-	slot.NamespaceUID = "wrong-namespace"
-	config["slot"] = slot
-	control, reader, webhook, cleanup, err := OpenJobEffectOwner(t.Context(), profile("job-owner-wrong-namespace.json"))
-	if cleanup != nil {
-		cleanup()
-	}
-	if err == nil || control != nil || reader != nil || webhook != nil || !strings.Contains(err.Error(), "namespace identity") {
-		t.Fatalf("misbound Job namespace allowed startup: %v", err)
+	if kubeCalls.Load() != 2 {
+		t.Fatalf("shared webhook owner startup made %d Kubernetes requests", kubeCalls.Load()-2)
 	}
 }

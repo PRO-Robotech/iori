@@ -55,7 +55,7 @@ RETIRED_INSTALL_JOBS = (
     "iori-kind-key-projection", "iori-kind-identity", "iori-kind-admission-client", "iori-api-oauth-",
     "openbao-authorization-controller", "iori-launch-publisher",
 )
-KANAME_NATIVE_DIGEST = "sha256:9b9b6b80c182f04408736eae1702de23a036e2d8650cd4612d378f25b38e10b2"
+KANAME_NATIVE_DIGEST = "sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464"
 OPENBAO_AGENT_DIGEST = "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
@@ -2299,6 +2299,22 @@ def verify_kaname_publication(read, registry):
             and init[2].get("command") == ["/usr/local/bin/kaname-migrator"]
             and init[2].get("args", [])[:2] == ["model", "startup"]
             and main[0].get("command") == ["/usr/local/bin/kaname", "serve"], "unready or foreign Kaname Pod template")
+    gates = {"publish-model": ("IORI_MODEL_INSTALLATION_STATE", "state.json"),
+             "kaname": ("IORI_MODEL_PUBLICATION_RECEIPT", "receipt.json")}
+    source = "kaname-publication-receipt"
+    for container in [*init, *main]:
+        gate = gates.get(container["name"])
+        require(all(v.get("configMapRef", {}).get("name") != source for v in container.get("envFrom", [])),
+                "Kaname publication requires individual ConfigMap keys")
+        found = []
+        for var in container.get("env", []):
+            ref = var.get("valueFrom", {}).get("configMapKeyRef", {})
+            if var.get("name") in {g[0] for g in gates.values()} or ref.get("name") == source:
+                require(not var.get("value") and set(var.get("valueFrom", {})) == {"configMapKeyRef"}
+                        and ref.get("optional", False) is False and ref.get("name") == source,
+                        "Kaname publication key must be mandatory")
+                found.append((var["name"], ref.get("key")))
+        require(found == ([gate] if gate else []), "Kaname publication key assigned to the wrong stage")
 
 
 def verify_kaname_federation(read):

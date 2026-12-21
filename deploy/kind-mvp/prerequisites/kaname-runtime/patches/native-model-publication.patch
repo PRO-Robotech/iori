@@ -12,10 +12,10 @@ index 036a1bc71627e2b0889e4ad170238ccf48d17b6c..925e6d2a771e4d3e1a89111bebdd09bd
  	// не будет. Перечень команд читает оператор — значит он тоже поверхность.
 diff --git a/cmd/migrator/model.go b/cmd/migrator/model.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce00664605ceeb24ff58ea85db73d6bb32045432
+index 0000000000000000000000000000000000000000..b258bb8759fc7369762f2c8d4e525cace8a9dbdb
 --- /dev/null
 +++ b/cmd/migrator/model.go
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,137 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -116,19 +116,13 @@ index 0000000000000000000000000000000000000000..ce00664605ceeb24ff58ea85db73d6bb
 +		return err
 +	}
 +	defer owner.Close()
-+	if err := awaitModelSchema(ctx, owner, versions); err != nil {
++	if err := verifyModelSchema(ctx, owner, versions); err != nil {
 +		return err
 +	}
 +
 +	if apply {
 +		if err := applyModelInstallation(ctx, owner, input); err != nil {
 +			return err
-+		}
-+		if mode == "startup" {
-+			external, err = awaitExternalModelReceipt(ctx, selected.installationStateFile, input)
-+			if err != nil {
-+				return fmt.Errorf("wait for the externally sealed model receipt: %w", err)
-+			}
 +		}
 +	}
 +	receipt, err := verifyModelInstallation(ctx, owner, input, versions[len(versions)-1])
@@ -161,10 +155,10 @@ index 0000000000000000000000000000000000000000..ce00664605ceeb24ff58ea85db73d6bb
 +}
 diff --git a/cmd/migrator/model_database.go b/cmd/migrator/model_database.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..12bba39530a9e32087fa09ecb18a509f6370233a
+index 0000000000000000000000000000000000000000..0c00e7af823153f0738430cae231164dfbe4fbb2
 --- /dev/null
 +++ b/cmd/migrator/model_database.go
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,320 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -183,11 +177,9 @@ index 0000000000000000000000000000000000000000..12bba39530a9e32087fa09ecb18a509f
 +	"strings"
 +	"time"
 +
-+	"github.com/PRO-Robotech/corelib/dbready"
 +	"github.com/PRO-Robotech/kaname/internal/granteffect"
 +	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
 +	"github.com/jackc/pgx/v5"
-+	"github.com/jackc/pgx/v5/pgconn"
 +	"github.com/jackc/pgx/v5/pgxpool"
 +)
 +
@@ -288,9 +280,7 @@ index 0000000000000000000000000000000000000000..12bba39530a9e32087fa09ecb18a509f
 +	return versions, nil
 +}
 +
-+func awaitModelSchema(ctx context.Context, owner *pgxpool.Pool, versions []int64) error {
-+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
-+	defer cancel()
++func verifyModelSchema(ctx context.Context, owner *pgxpool.Pool, versions []int64) error {
 +	const query = `
 +WITH applied AS (
 +    SELECT DISTINCT ON (version_id) version_id, is_applied
@@ -304,35 +294,21 @@ index 0000000000000000000000000000000000000000..12bba39530a9e32087fa09ecb18a509f
 +            WHERE r.rolname IN ('kaname_runtime','kaname_role_writer') AND r.rolcanlogin
 +              AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls OR r.rolinherit)
 +              AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid))=2`
-+	for {
-+		var applied []int64
-+		var ready bool
-+		err := owner.QueryRow(ctx, query).Scan(&applied, &ready)
-+		if err == nil {
-+			if ready && slices.Equal(applied, versions) {
-+				return nil
-+			}
-+			if len(applied) > len(versions) || !slices.Equal(applied, versions[:len(applied)]) {
-+				return errors.New("PostgreSQL Goose ledger differs from the embedded model migration chain")
-+			}
-+		} else {
-+			var state *pgconn.PgError
-+			missingSchema := errors.As(err, &state) && state.Code == "42P01"
-+			if !missingSchema && !dbready.IsNotReady(err) {
-+				if errors.Is(err, errModelDatabasePin) {
-+					return errModelDatabasePin
-+				}
-+				return modelDatabaseError("could not verify PostgreSQL for model installation", err)
-+			}
++	var applied []int64
++	var ready bool
++	if err := owner.QueryRow(ctx, query).Scan(&applied, &ready); err != nil {
++		if errors.Is(err, errModelDatabasePin) {
++			return errModelDatabasePin
 +		}
-+		timer := time.NewTimer(2 * time.Second)
-+		select {
-+		case <-timer.C:
-+		case <-ctx.Done():
-+			timer.Stop()
-+			return modelDatabaseError("PostgreSQL Goose schema or model LOGINs are not ready", ctx.Err())
-+		}
++		return modelDatabaseError("could not verify PostgreSQL for model installation", err)
 +	}
++	if !slices.Equal(applied, versions) {
++		return errors.New("PostgreSQL Goose ledger differs from the embedded model migration chain")
++	}
++	if !ready {
++		return errors.New("PostgreSQL model installation tables or required LOGIN settings are missing")
++	}
++	return nil
 +}
 +
 +// modelClaim reads the durable binding. The caller decides whether a missing
@@ -950,10 +926,10 @@ index 0000000000000000000000000000000000000000..d59b588f3823d5617f9c85c5c1e1543e
 +}
 diff --git a/cmd/migrator/model_startup.go b/cmd/migrator/model_startup.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f8f9233fe60ba47a5924e33622a58277615ea5a
+index 0000000000000000000000000000000000000000..d3d661d11febf5dde57903edfb7b0af39a0bfe39
 --- /dev/null
 +++ b/cmd/migrator/model_startup.go
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,120 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -961,40 +937,14 @@ index 0000000000000000000000000000000000000000..6f8f9233fe60ba47a5924e33622a5827
 +
 +import (
 +	"bytes"
-+	"context"
 +	"encoding/json"
 +	"errors"
 +	"io"
 +	"io/fs"
++	"os"
 +	"path/filepath"
 +	"strings"
-+	"time"
 +)
-+
-+var errInitialModelHasReceipt = errors.New("initial model state requires an absent receipt.json")
-+
-+func awaitExternalModelReceipt(ctx context.Context, stateFile string, input modelInput) (*modelReceipt, error) {
-+	ticker := time.NewTicker(time.Second)
-+	defer ticker.Stop()
-+	for {
-+		if err := ctx.Err(); err != nil {
-+			return nil, err
-+		}
-+		_, receipt, err := readModelStartupState(stateFile, input)
-+		// Projection can change generations between the two reads.
-+		if err != nil && !errors.Is(err, errInitialModelHasReceipt) {
-+			return nil, err
-+		}
-+		if receipt != nil {
-+			return receipt, nil
-+		}
-+		select {
-+		case <-ctx.Done():
-+			return nil, ctx.Err()
-+		case <-ticker.C:
-+		}
-+	}
-+}
 +
 +func readModelStartupState(stateFile string, input modelInput) (bool, *modelReceipt, error) {
 +	raw, err := readModelFile(stateFile, 1024)
@@ -1019,8 +969,8 @@ index 0000000000000000000000000000000000000000..6f8f9233fe60ba47a5924e33622a5827
 +	receiptFile := filepath.Join(filepath.Dir(stateFile), "receipt.json")
 +	switch state.Phase {
 +	case "initial":
-+		if _, err := readModelFile(receiptFile, 4096); !errors.Is(err, fs.ErrNotExist) {
-+			return false, nil, errInitialModelHasReceipt
++		if _, err := os.Lstat(receiptFile); !errors.Is(err, fs.ErrNotExist) {
++			return false, nil, errors.New("initial model state requires an absent receipt.json")
 +		}
 +		return true, nil, nil
 +	case "sealed":
@@ -1102,10 +1052,10 @@ index 0000000000000000000000000000000000000000..6f8f9233fe60ba47a5924e33622a5827
 +}
 diff --git a/cmd/migrator/model_test.go b/cmd/migrator/model_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f318924d7fa2bf1906d13537c75c3aa2802d013e
+index 0000000000000000000000000000000000000000..c236805606fcb94b20b8b9f94901486dcab5afca
 --- /dev/null
 +++ b/cmd/migrator/model_test.go
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,130 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1199,6 +1149,12 @@ index 0000000000000000000000000000000000000000..f318924d7fa2bf1906d13537c75c3aa2
 +	require.True(t, apply)
 +	require.Nil(t, receipt)
 +
++	// A dangling projection entry is still evidence that the path is present.
++	require.NoError(t, os.Symlink(filepath.Join(dir, "missing-receipt.json"), receiptFile))
++	_, _, err = readModelStartupState(stateFile, input)
++	require.ErrorContains(t, err, "absent receipt.json")
++	require.NoError(t, os.Remove(receiptFile))
++
 +	want := modelReceipt{
 +		Profile: modelInstallationProfile, Database: input.pin, Delivery: input.delivery,
 +		DeliveryDigest: input.digest, MigrationHead: 20261220130000,
@@ -1223,6 +1179,12 @@ index 0000000000000000000000000000000000000000..f318924d7fa2bf1906d13537c75c3aa2
 +	require.ErrorContains(t, confirmExternalModelReceipt(advanced, want), "disagrees")
 +	advanced.Origin.CatalogID = strings.Repeat("e", 64)
 +	require.ErrorContains(t, confirmExternalModelReceipt(want, advanced), "disagrees")
++
++	require.NoError(t, os.Remove(receiptFile))
++	apply, receipt, err = readModelStartupState(stateFile, input)
++	require.ErrorContains(t, err, "sealed model state requires a readable receipt.json")
++	require.False(t, apply)
++	require.Nil(t, receipt)
 +}
 diff --git a/cmd/migrator/module_roles_gen1.go b/cmd/migrator/module_roles_gen1.go
 index 56cfb5aa1c66e75821c6edf4f6b3e2231b37bc54..efd0296255b0f2c864b0007e2ab364da6ce4cca0 100644

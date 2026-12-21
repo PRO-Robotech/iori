@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"time"
@@ -168,6 +169,18 @@ type fixedDeploymentReader struct {
 
 type fixedDeploymentReaders map[[sha256.Size]byte]fixedDeploymentReader
 
+func (slot effectSlot) podProvenance(origin string, roots *x509.CertPool, tokenFile string, budget time.Duration) kubeobserve.PodProvenanceConfig {
+	return kubeobserve.PodProvenanceConfig{
+		Config: kubeobserve.Config{Origin: origin, RootCAs: roots, Namespace: slot.AccountID,
+			MatchLabels: slot.SelectorLabels, Credentials: effectTokenFile(tokenFile, true), Timeout: budget},
+		NamespaceUID: kubeobserve.UID(slot.NamespaceUID),
+		Deployment: &kubeobserve.DeploymentProvenancePin{
+			Name: slot.DeploymentName, UID: kubeobserve.UID(slot.DeploymentUID),
+			ServiceAccountName: slot.ApplicationID, ServiceAccountUID: kubeobserve.UID(slot.ServiceAccountUID),
+		},
+	}
+}
+
 func (c Config) openFixedDeployments(origin, caFile, tokenFile string) (fixedDeploymentReaders, func(), error) {
 	bindings, err := c.fixedDeploymentBindings()
 	if err != nil || len(bindings) == 0 {
@@ -188,17 +201,7 @@ func (c Config) openFixedDeployments(origin, caFile, tokenFile string) (fixedDep
 		slot := b.cfg.Slot
 		reader, err := kubeobserve.NewRoutedDeploymentReader(kubeobserve.RoutedDeploymentConfig{
 			ClusterID: slot.ClusterID, ContainerName: "app",
-			PodProvenanceConfig: kubeobserve.PodProvenanceConfig{
-				Config: kubeobserve.Config{
-					Origin: origin, RootCAs: roots, Namespace: slot.AccountID,
-					MatchLabels: slot.SelectorLabels, Credentials: effectTokenFile(tokenFile, true), Timeout: b.cfg.Timeout.Value(),
-				},
-				NamespaceUID: kubeobserve.UID(slot.NamespaceUID),
-				Deployment: &kubeobserve.DeploymentProvenancePin{
-					Name: slot.DeploymentName, UID: kubeobserve.UID(slot.DeploymentUID),
-					ServiceAccountName: slot.ApplicationID, ServiceAccountUID: kubeobserve.UID(slot.ServiceAccountUID),
-				},
-			},
+			PodProvenanceConfig: slot.podProvenance(origin, roots, tokenFile, b.cfg.Timeout.Value()),
 		})
 		if err != nil {
 			closeAll()

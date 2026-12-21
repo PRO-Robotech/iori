@@ -8,6 +8,9 @@
 {{- end -}}
 
 {{- define "iori.kaname.publicationPins" -}}
+- name: IORI_MODEL_INSTALLATION_STATE
+  valueFrom:
+    configMapKeyRef: {name: kaname-publication-receipt, key: state.json, optional: false}
 - name: BOOTSTRAP_PUBLIC_KEY_SHA256
   valueFrom:
     configMapKeyRef:

@@ -294,12 +294,6 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	if err != nil {
 		return nil, err
 	}
-	// VerifyNamespace only reads the pinned Namespace. Name completes the slot
-	// identity input without a Job read.
-	if err := backend.VerifyNamespace(startup, jobledger.Slot{ClusterID: slot.ClusterID,
-		Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID, Name: slot.AccountID}); err != nil {
-		return nil, errors.New("Job arbitration namespace identity could not be verified")
-	}
 	authority, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
 		ControllerID: cfg.Controller.ID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID,
 		ControllerHomeAccountID: slot.ControllerHomeAccountID, InitialJobComponent: slot.InitialJobComponent,

@@ -7,9 +7,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"net/http"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
@@ -132,28 +132,45 @@ func wholeMillisecond(at time.Time) bool {
 	return at.Unix() > 0 && at.Year() <= 9999 && at.Nanosecond()%int(time.Millisecond) == 0
 }
 
-// NewSampleHandler lets the installed controller request a confirmed Ready
-// instance set within the declared replica count. Sampling gathers evidence
-// for the separate route owner operation. The request cannot supply runtime
-// claims or epochs.
-func NewSampleHandler(config HandlerConfig, sampler slotSampler) (http.Handler, error) {
-	return newBoundedHandler(config, SamplePath, maxSampleBytes, sampler, func(ctx context.Context, raw []byte) (any, error) {
-		var input sampleRequest
-		if !decodeWire(raw, &input) || !input.valid() {
-			return nil, routeledger.ErrInvalid
-		}
-		if input.Scope.scope() != config.Scope || input.TargetID != config.TargetID {
-			return nil, errForbidden
-		}
-		reply, err := input.sample(ctx, sampler)
+func slotObservationOperation(scope NativeSampleScope, pin [32]byte) observationOperation[sampleRequest, sampleResponse] {
+	return observationOperation[sampleRequest, sampleResponse]{mode: slotObservation, scope: scope, pin: pin,
+		validate: validateSlotObservation, matches: sampleRequest.matches}
+}
+
+func validateSlotObservation(request *sampleRequest, scope NativeSampleScope) (observationInstruction, error) {
+	if !request.valid() {
+		return observationInstruction{}, routeledger.ErrInvalid
+	}
+	if request.Scope.scope() != scope.Route || request.TargetID != scope.SlotTargetID ||
+		request.Fence.ControllerID != scope.ControllerID {
+		return observationInstruction{}, errForbidden
+	}
+	targets, ok := observationTargets(request.ProtectedTargets, request.Fence, scope.Route.TargetID,
+		scope.SlotTargetID, scope.EvidenceTargetID)
+	if !ok {
+		return observationInstruction{}, routeledger.ErrInvalid
+	}
+	request.ProtectedTargets = targets
+	action := request.Action
+	if action == "" {
+		action = immediateSample
+	}
+	return observationInstruction{action: action}, nil
+}
+
+// NewSlotObservationReconciler observes and publishes slot state for jobs
+// pulled by the installed controller. The sampler owns its observation windows.
+func NewSlotObservationReconciler(scope NativeSampleScope, pin [32]byte, sampler slotSampler) (controlpull.Handler, error) {
+	if !validObservationProfile(scope, pin) || nilOwner(sampler) {
+		return nil, routeledger.ErrInvalid
+	}
+	return slotObservationOperation(scope, pin).reconciler(func(ctx context.Context, request sampleRequest) (sampleResponse, error) {
+		reply, err := request.sample(ctx, sampler)
 		if errors.Is(err, rolloutsampler.ErrInvalid) {
-			return nil, routeledger.ErrInvalid
+			return sampleResponse{}, routeledger.ErrInvalid
 		}
-		if err != nil || !input.matches(reply) {
-			return nil, routeledger.ErrUnavailable
-		}
-		return reply, nil
-	})
+		return reply, err
+	}), nil
 }
 
 func (r sampleRequest) sample(ctx context.Context, sampler slotSampler) (sampleResponse, error) {

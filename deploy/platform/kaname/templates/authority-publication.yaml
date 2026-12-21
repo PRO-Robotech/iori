@@ -87,4 +87,19 @@ subjects:
     "manifestSHA256" $manifestSHA "kindIdentity" true "environmentWithdrawal" true -}}
 {{- $subchart := required "the Kaname chart dependency is required" .Subcharts.kaname -}}
 {{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
-{{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}
+{{- $deployment := include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | fromYaml -}}
+{{- if or (hasKey $deployment "Error") (ne $deployment.kind "Deployment") (ne (len $deployment.spec.template.spec.containers) 1) -}}
+  {{- fail "Kaname publication requires the pinned single-server Deployment" -}}
+{{- end -}}
+{{- $server := first $deployment.spec.template.spec.containers -}}
+{{- if ne $server.name "kaname" -}}{{- fail "Kaname publication requires the kaname server" -}}{{- end -}}
+{{- range $env := $server.env -}}
+  {{- if has $env.name (list "IORI_MODEL_PUBLICATION_RECEIPT" "IORI_MODEL_INSTALLATION_STATE") -}}
+    {{- fail "Kaname publication inputs are reserved by the parent chart" -}}
+  {{- end -}}
+{{- end -}}
+{{- /* A required volume key here would also block the SQL init container that produces the receipt. */ -}}
+{{- $receipt := dict "name" "kaname-publication-receipt" "key" "receipt.json" "optional" false -}}
+{{- $gate := dict "name" "IORI_MODEL_PUBLICATION_RECEIPT" "valueFrom" (dict "configMapKeyRef" $receipt) -}}
+{{- $_ := set $server "env" (append $server.env $gate) -}}
+{{ $deployment | toYaml | nindent 0 }}

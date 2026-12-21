@@ -24,6 +24,10 @@ const (
 	kanameModelFiles            = "kaname-authority-delivery"
 	kanameModelDB               = "kaname-model-database"
 	kanameModelRecord           = "kaname-publication-receipt"
+	kanameModelReceiptEnv       = "IORI_MODEL_PUBLICATION_RECEIPT"
+	kanameModelStateEnv         = "IORI_MODEL_INSTALLATION_STATE"
+	kanameModelReceiptKey       = "receipt.json"
+	kanameModelStateKey         = "state.json"
 	kanameConfigPath            = "/api/v1/namespaces/" + Namespace + "/configmaps/"
 	kanameClusterPath           = "/apis/postgresql.cnpg.io/v1/namespaces/" + Namespace + "/clusters/kaname-postgres"
 	kanameDeploymentPath        = "/apis/apps/v1/namespaces/" + Namespace + "/deployments/kaname"
@@ -153,9 +157,56 @@ func (api *kubernetesAPI) kanameModelInputs(ctx context.Context) (kanameModelSel
 }
 
 type kanameModelContainer struct {
-	Name          string `json:"name"`
-	Image         string `json:"image"`
-	RestartPolicy string `json:"restartPolicy"`
+	Name          string               `json:"name"`
+	Image         string               `json:"image"`
+	RestartPolicy string               `json:"restartPolicy,omitempty"`
+	Env           []kanameModelEnv     `json:"env,omitempty"`
+	EnvFrom       []kanameModelEnvFrom `json:"envFrom,omitempty"`
+}
+
+type kanameModelEnv struct {
+	Name      string                     `json:"name"`
+	Value     string                     `json:"value,omitempty"`
+	ValueFrom map[string]json.RawMessage `json:"valueFrom,omitempty"`
+}
+
+type kanameModelEnvFrom struct {
+	ConfigMapRef struct {
+		Name string `json:"name"`
+	} `json:"configMapRef"`
+}
+
+type kanameModelConfigMapKeyRef struct {
+	Name     string `json:"name"`
+	Key      string `json:"key"`
+	Optional bool   `json:"optional"`
+}
+
+// An empty name and key identify a container with no publication gate.
+func (c kanameModelContainer) matchesPublicationEnv(name, key string) bool {
+	for _, source := range c.EnvFrom {
+		if source.ConfigMapRef.Name == kanameModelRecord {
+			return false
+		}
+	}
+	found := false
+	for _, env := range c.Env {
+		var ref kanameModelConfigMapKeyRef
+		if raw, ok := env.ValueFrom["configMapKeyRef"]; ok && json.Unmarshal(raw, &ref) != nil {
+			return false
+		}
+		gateName := env.Name == kanameModelReceiptEnv || env.Name == kanameModelStateEnv
+		gateKey := ref.Name == kanameModelRecord && (ref.Key == kanameModelReceiptKey || ref.Key == kanameModelStateKey)
+		if !gateName && !gateKey {
+			continue
+		}
+		if found || env.Name != name || env.Value != "" || len(env.ValueFrom) != 1 ||
+			ref.Name != kanameModelRecord || ref.Key != key || ref.Optional {
+			return false
+		}
+		found = true
+	}
+	return found == (name != "")
 }
 
 func (api *kubernetesAPI) kanameModelDeployment(ctx context.Context, image, fingerprint string) (string, error) {
@@ -183,8 +234,14 @@ func (api *kubernetesAPI) kanameModelDeployment(ctx context.Context, image, fing
 		pod.SA != kanameRelease || len(pod.Containers) != 1 || pod.Containers[0].Name != kanameRelease || pod.Containers[0].Image != image ||
 		len(pod.Init) != 3 || pod.Init[0].Name != "openbao-private-agent" || pod.Init[0].RestartPolicy != "Always" ||
 		!kanameImageReference.MatchString(pod.Init[0].Image) ||
-		pod.Init[1] != (kanameModelContainer{Name: "migrate", Image: image}) || pod.Init[2] != (kanameModelContainer{Name: "publish-model", Image: image}) {
+		pod.Init[1].Name != "migrate" || pod.Init[1].Image != image || pod.Init[1].RestartPolicy != "" ||
+		pod.Init[2].Name != "publish-model" || pod.Init[2].Image != image || pod.Init[2].RestartPolicy != "" {
 		return "", errors.New("Kaname deployment does not match the model installation delivery")
+	}
+	if !pod.Containers[0].matchesPublicationEnv(kanameModelReceiptEnv, kanameModelReceiptKey) ||
+		!pod.Init[0].matchesPublicationEnv("", "") || !pod.Init[1].matchesPublicationEnv("", "") ||
+		!pod.Init[2].matchesPublicationEnv(kanameModelStateEnv, kanameModelStateKey) {
+		return "", errors.New("Kaname deployment does not match the model publication environment")
 	}
 	return deployment.Metadata.UID, nil
 }

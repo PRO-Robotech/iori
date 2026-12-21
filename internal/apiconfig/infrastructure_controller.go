@@ -94,6 +94,9 @@ func (c Config) needsKindInfrastructure() bool {
 // RunInfrastructureController opens no public listener or SQL connection.
 // Only this container receives the Kubernetes token and D5 probe identity.
 func RunInfrastructureController(ctx context.Context, path string) error {
+	if path == routeObservationInput || path == nativeRouteObservationInput {
+		return runRouteObservationController(ctx, path)
+	}
 	if path != infrastructureInput+"config.json" {
 		return dborderowner.ErrInvalid
 	}

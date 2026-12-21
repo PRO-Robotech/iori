@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -32,10 +33,21 @@ func TestNativeSampleTransportPinsScopeFenceAndPeers(t *testing.T) {
 		}
 		return nativeReceiptFixture(scope, request, at), nil
 	}
-	handler, err := newNativeSampleHandler(scope, controller, 0, func(context.Context) (nativeSampleBracket, error) {
+	reconcile := newNativeObservationReconciler(scope, observationTestPin, func(context.Context) (nativeSampleBracket, error) {
 		begins.Add(1)
 		return bracket, nil
 	})
+	otherController := newNativeObservationReconciler(scope, observationTestPin, func(context.Context) (nativeSampleBracket, error) {
+		return bracket, nil
+	})
+	var selectOther atomic.Bool
+	tasks := startObservationQueue(t, func(ctx context.Context, raw []byte, confirm controlpull.Confirm) ([]byte, error) {
+		if selectOther.Load() {
+			return otherController(ctx, raw, confirm)
+		}
+		return reconcile(ctx, raw, confirm)
+	})
+	handler, err := NewObservationAPI(scope, controller, 0, true, observationTestPin, tasks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +137,12 @@ func TestNativeSampleTransportPinsScopeFenceAndPeers(t *testing.T) {
 	if status := post(finish, material.controller); status != http.StatusServiceUnavailable || finishes.Load() != 0 {
 		t.Fatalf("changed finish fence reached publication: HTTP %d, calls %d", status, finishes.Load())
 	}
+	selectOther.Store(true)
+	if _, err := client.FinishSample(t.Context(), scope.Route, scope.SlotTargetID, request, window, at); err != routeledger.ErrUnavailable ||
+		finishes.Load() != 0 {
+		t.Fatalf("another reconciler finished the first one's window: %v, calls %d", err, finishes.Load())
+	}
+	selectOther.Store(false)
 	if result, err := client.FinishSample(t.Context(), scope.Route, scope.SlotTargetID, request, window, at); err != nil ||
 		result.SnapshotID != "native-snapshot" || !result.Selection.ObservedAt.Equal(at) ||
 		!slices.Equal(result.Selection.InstanceIDs, bracket.instanceIDs) {
@@ -152,7 +170,7 @@ func TestNativeSampleWindowRejectsExpiryAndConsumesFailedPublishReceipt(t *testi
 		receipt.InstanceIDs = []string{"foreign-pod"}
 		return receipt, nil
 	}
-	handler := &nativeSampleHandler{windows: make(map[string]*nativeSampleEntry),
+	handler := &nativeObservationReconciler{windows: make(map[string]*nativeSampleEntry),
 		begin: func(context.Context) (nativeSampleBracket, error) { return bracket, nil }}
 	reply, err := handler.openWindow(t.Context(), wire)
 	if err != nil {

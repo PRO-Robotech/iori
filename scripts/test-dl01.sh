@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [test pattern | --controller-startup | --database-orders]" >&2
+    echo "Usage: $0 [test pattern | --controller-startup | --effect-startup | --database-orders]" >&2
     exit 2
 fi
 if [[ -n ${IORI_API_TEST_BINARY:-} && $# -ne 0 ]]; then
@@ -44,15 +44,13 @@ trap cleanup EXIT
     --auth-local=trust --auth-host=reject --no-instructions >/dev/null
 port=5432
 listen_addresses=
-if [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup || $pattern == --database-orders ]]; then
+if [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup || $pattern == --effect-startup || $pattern == --database-orders ]]; then
     if [[ -n ${IORI_API_TEST_BINARY:-} && ( $IORI_API_TEST_BINARY != /* || ! -x $IORI_API_TEST_BINARY ) ]]; then
         echo 'IORI_API_TEST_BINARY requires an absolute path to an executable iori-api.' >&2
         exit 1
     fi
     port=$(python3 -c 'import socket; sock = socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1])')
     listen_addresses=127.0.0.1
-fi
-if [[ $pattern == --database-orders || $pattern == --controller-startup || -n ${IORI_API_TEST_BINARY:-} ]]; then
     # A disposable CA inside the private fixture exercises PostgreSQL cert auth.
     # The SQL installer and replication tests still use the private Unix socket.
     (
@@ -65,6 +63,8 @@ if [[ $pattern == --database-orders || $pattern == --controller-startup || -n ${
             clients=(iori_db_order_scope_registrar iori_scope_writer_first iori_scope_reader_first qualification writer)
         elif [[ $pattern == --controller-startup ]]; then
             clients=(iori_workload_plan)
+        elif [[ $pattern == --effect-startup ]]; then
+            clients=(iori_job_effect_startup_login iori_effect_startup_login)
         else
             clients=(iori_api)
         fi
@@ -102,6 +102,12 @@ HBA
 local all all trust
 hostssl iori iori_workload_plan 127.0.0.1/32 cert
 HBA
+    elif [[ $pattern == --effect-startup ]]; then
+        cat > "$scratch/data/pg_hba.conf" <<'HBA'
+local all iori_dl01_admin trust
+hostssl iori_job_effect_startup_test iori_job_effect_startup_login 127.0.0.1/32 cert
+hostssl iori_workload_effect_startup_test iori_effect_startup_login 127.0.0.1/32 cert
+HBA
     else
         cat > "$scratch/data/pg_hba.conf" <<'HBA'
 local all iori_dl01_admin trust
@@ -136,10 +142,14 @@ if [[ $pattern == --database-orders ]]; then
         -run "$database_order_tests"
     exit
 fi
-if [[ $pattern == --controller-startup ]]; then
+if [[ $pattern == --controller-startup || $pattern == --effect-startup ]]; then
+    startup_tests='^TestAssignmentControllerStartsWithLocalPlanPostgres$'
+    if [[ $pattern == --effect-startup ]]; then
+        startup_tests='^Test(OpenJobEffectOwnerIsolatesItsThreeTLSListeners|OpenWorkloadEffectOwnerTLS)$'
+    fi
     IORI_DL01_SOCKET="$scratch" IORI_EFFECT_OWNER_PG_CA="$scratch/ca.crt" IORI_EFFECT_OWNER_PG_PORT="$port" \
         IORI_WORKLOAD_PLAN_PG_TLS_DIR="$scratch" \
-        go test -mod=readonly -count=1 -v ./internal/apiconfig -run '^TestAssignmentControllerStartsWithLocalPlanPostgres$'
+        go test -mod=readonly -count=1 -v ./internal/apiconfig -run "$startup_tests"
     exit
 fi
 if [[ -n ${IORI_API_TEST_BINARY:-} ]]; then

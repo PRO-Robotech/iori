@@ -31,7 +31,7 @@ OWNER = "kaname-publication-owner"
 MODEL_DATABASE = "kaname-model-database"
 AUTHORITY_DELIVERY = "kaname-authority-delivery"
 MODEL_PROFILE = "kaname-model-installation/v1"
-KANAME_IMAGE = "fixture.test/kaname@sha256:9b9b6b80c182f04408736eae1702de23a036e2d8650cd4612d378f25b38e10b2"
+KANAME_IMAGE = "fixture.test/kaname@sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464"
 PROFILE = "kaname.cloud/publication-profile"
 FINGERPRINT = "kaname.cloud/publication-delivery-fingerprint"
 PUBLIC_PATH = f"/api/v1/namespaces/{NAMESPACE}/configmaps/"
@@ -271,7 +271,16 @@ data:
             "items": [{"key": name, "path": name} for name in
                       ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml")],
         }}])
-        self.assertEqual(volumes["publication-state"]["configMap"]["name"], RECEIPT)
+        self.assertEqual(volumes["publication-state"]["configMap"], {"name": RECEIPT, "defaultMode": 0o440})
+        for container in [*stages.values(), *pod["containers"]]:
+            expected = {"kaname": ("IORI_MODEL_PUBLICATION_RECEIPT", "receipt.json"),
+                        "publish-model": ("IORI_MODEL_INSTALLATION_STATE", "state.json")}.get(container["name"])
+            refs = [var for var in container.get("env", [])
+                    if var.get("valueFrom", {}).get("configMapKeyRef", {}).get("name") == RECEIPT
+                    or var["name"].startswith("IORI_MODEL_")]
+            self.assertEqual(refs, [] if not expected else [
+                {"name": expected[0], "valueFrom": {"configMapKeyRef": {
+                    "name": RECEIPT, "key": expected[1], "optional": False}}}])
         self.assertEqual(volumes["publication-database"]["configMap"]["name"], MODEL_DATABASE)
         self.assertFalse(pod["automountServiceAccountToken"])
         self.assertEqual(pod["containers"][0]["command"], ["/usr/local/bin/kaname", "serve"])
@@ -504,6 +513,13 @@ data:
                  "active": {**receipt["active"], "projectorVersion": "granteffect/v1"}})})),
             (CLUSTER_PATH, "independent primary database pin",
              lambda obj: obj["metadata"].update({"uid": "10000000-1234-4234-8234-999999999999"})),
+            (DEPLOYMENT_PATH, "publication key must be mandatory",
+             lambda obj: next(e for e in obj["spec"]["template"]["spec"]["containers"][0]["env"]
+                              if e["name"] == "IORI_MODEL_PUBLICATION_RECEIPT")["valueFrom"]["configMapKeyRef"]
+             .update({"optional": True})),
+            (DEPLOYMENT_PATH, "publication keys do not match stage publish-model",
+             lambda obj: next(e for e in publish_model(obj)["env"] if e["name"] == "IORI_MODEL_INSTALLATION_STATE")
+             ["valueFrom"]["configMapKeyRef"].update({"key": "receipt.json"})),
             (DEPLOYMENT_PATH, "Kaname Deployment must be ready",
              lambda obj: obj["status"].update({"readyReplicas": 0})),
             (DEPLOYMENT_PATH, "requires the read-only kaname-authority-delivery manifest projection",

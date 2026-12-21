@@ -471,8 +471,11 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 		return nil, nil, nil, err
 	}
 	closeSteps = append(closeSteps, journal.Close)
-	if _, err := backend.Read(startup); err != nil {
-		return nil, nil, nil, errors.New("workload Deployment slot identity could not be verified")
+	if initial != nil {
+		// Binding the embedded owner admits an exact operation against a provisioned slot.
+		if _, err := backend.Read(startup); err != nil {
+			return nil, nil, nil, errors.New("workload Deployment slot identity could not be verified")
+		}
 	}
 	var owner *workloadfence.Owner
 	if managedRoute == nil {

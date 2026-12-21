@@ -784,7 +784,8 @@ class NamespaceChartTests(unittest.TestCase):
         cases = originals
         acceptance.verify_kaname_publication(read, "registry.kind")
         for fault in ("uid", "system", "database-oid", "unsealed", "owner", "admin", "manifest", "digest",
-                      "agent", "app", "extra-init", "stale", "active", "origin", "migration", "bootstrap"):
+                      "agent", "app", "extra-init", "stale", "active", "origin", "migration", "bootstrap",
+                      "optional-receipt", "no-state", "early-receipt", "bulk-receipt"):
             with self.subTest(fault=fault):
                 cases = deepcopy(originals)
                 publish = cases[prefix + "kaname-publication-receipt"]
@@ -812,6 +813,17 @@ class NamespaceChartTests(unittest.TestCase):
                     pod["containers"][0]["image"] = IMAGE
                 elif fault == "extra-init":
                     pod["initContainers"].append({"name": "postprocessing"})
+                elif fault == "optional-receipt":
+                    gate = next(v for v in pod["containers"][0]["env"] if v["name"] == "IORI_MODEL_PUBLICATION_RECEIPT")
+                    gate["valueFrom"]["configMapKeyRef"]["optional"] = True
+                elif fault == "no-state":
+                    model = pod["initContainers"][2]
+                    model["env"] = [v for v in model["env"] if v["name"] != "IORI_MODEL_INSTALLATION_STATE"]
+                elif fault == "early-receipt":
+                    gate = next(v for v in pod["containers"][0]["env"] if v["name"] == "IORI_MODEL_PUBLICATION_RECEIPT")
+                    pod["initContainers"][1]["env"].append(deepcopy(gate))
+                elif fault == "bulk-receipt":
+                    pod["initContainers"][0]["envFrom"] = [{"configMapRef": {"name": "kaname-publication-receipt"}}]
                 elif fault == "stale":
                     cases[deployment]["status"]["observedGeneration"] = 0
                 elif fault == "active":

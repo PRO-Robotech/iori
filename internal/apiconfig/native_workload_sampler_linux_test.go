@@ -4,19 +4,15 @@
 package apiconfig
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 )
 
-func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
+func TestOpenNativeRouteObservationController(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	ca, _ := writeInstallationCertificate(t, dir)
 	owner := func(role, endpoint, peer string) ReadOwner {
@@ -52,13 +48,14 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 		"kubernetes":       workloadKubernetesReader{Origin: kubernetes.Origin, CAFile: ca, ReadTokenFile: kubernetes.TokenFile},
 		"directProjection": projection,
 	}
-	const listenerURI = "spiffe://installed.test/server/native-sampler"
-	cert, key := writeProfilePlanIdentity(t, listenerURI)
-	listener := workloadReadbackListener{CallerURI: "spiffe://installed.test/client/trigger-native",
-		Listen: ControllerListener{Address: "127.0.0.1:14443", CertificateFile: cert, KeyFile: key, ClientCAFile: ca}}
+	const (
+		callerURI   = "spiffe://installed.test/client/trigger-native"
+		listenerURI = "spiffe://installed.test/server/native-sampler"
+	)
 	config := map[string]any{
-		"listener": listener, "managedRoute": nativeWorkloadRoute{TargetID: "route-target", RouteID: "route-a", RouteVersion: "version-a"},
-		"version": 1, "installationId": scope.InstallationID, "workloadOwnerId": "workload-owner", "slotTargetId": "slot-a",
+		"callerUri": callerURI, "listenerUri": listenerURI,
+		"managedRoute": nativeWorkloadRoute{TargetID: "route-target", RouteID: "route-a", RouteVersion: "version-a"},
+		"version":      1, "installationId": scope.InstallationID, "workloadOwnerId": "workload-owner", "slotTargetId": "slot-a",
 		"evidenceTargetId": "evidence-a", "timeout": "2s", "slot": slot,
 		"render": effectRendering{CarrierImage: "registry.test/images/launcher@sha256:" + hash,
 			RuntimeClassName: "observed", ReadOnlyRootFilesystem: true, RunAsUser: 1000, RunAsGroup: 1000},
@@ -80,7 +77,7 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sampler, client, closeSampler, err := cfg.open(listener.CallerURI, listenerURI)
+	sampler, client, closeSampler, err := cfg.open()
 	if err != nil || sampler == nil || client == nil || closeSampler == nil {
 		t.Fatalf("open native sampler: %v", err)
 	}
@@ -96,47 +93,60 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 	}
 	closeSampler()
 
-	t.Run("protected managed route listener", func(t *testing.T) {
-		server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, config))
+	t.Run("managed route reconciler", func(t *testing.T) {
+		handler, release, err := openNativeRouteObservationController(writeConfig(t, config))
 		if release != nil {
 			defer release()
 		}
-		if err != nil || server == nil || server.Handler == nil || release == nil || server.Addr != listener.Listen.Address ||
-			server.TLSConfig.MinVersion != tls.VersionTLS13 || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert {
-			t.Fatalf("open native mTLS listener = %v", err)
-		}
-		for _, tc := range []struct {
-			method, path string
-			status       int
-		}{
-			{http.MethodGet, rolloutbridge.NativeSamplePath, http.StatusMethodNotAllowed},
-			{http.MethodPost, rolloutbridge.NativeSamplePath, http.StatusForbidden},
-			{http.MethodPost, rolloutbridge.OrdinarySamplePath, http.StatusNotFound},
-		} {
-			response := httptest.NewRecorder()
-			server.Handler.ServeHTTP(response, httptest.NewRequest(tc.method, tc.path, nil))
-			if response.Code != tc.status {
-				t.Errorf("%s %s returned %d, want %d", tc.method, tc.path, response.Code, tc.status)
-			}
-		}
-
-		changed := maps.Clone(config)
-		sharedListener := listener
-		sharedListener.CallerURI = publisher.PeerURI
-		changed["listener"] = sharedListener
-		if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil {
-			release()
-			t.Fatal("native listener accepted the publisher server identity as its caller")
+		if err != nil || handler == nil || release == nil {
+			t.Fatalf("open native observation controller: %v", err)
 		}
 	})
 
-	t.Run("requires a listener and route in the strict config", func(t *testing.T) {
-		for _, missing := range []string{"listener", "managedRoute"} {
+	t.Run("reserves either binding identity against upstreams", func(t *testing.T) {
+		for _, identity := range []string{"callerUri", "listenerUri"} {
+			for _, upstream := range []struct {
+				role string
+				peer string
+			}{
+				{"target", controller.Connection.PeerURI},
+				{"approved-plan", approvedPlan.PeerURI},
+				{"live-profile", profile["planOwner"].(ReadOwner).PeerURI},
+				{"publish", publisher.PeerURI},
+				{"manifest-exec", runtime.BirthOwner.PeerURI},
+				{"projection-read", projection.Owner.PeerURI},
+			} {
+				for _, reserved := range []string{upstream.peer, "spiffe://installed.test/client/" + upstream.role} {
+					changed := maps.Clone(config)
+					changed[identity] = reserved
+					if handler, release, err := openNativeRouteObservationController(writeConfig(t, changed)); err == nil || handler != nil || release != nil {
+						t.Errorf("accepted %s aliasing %s", identity, reserved)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("requires both identities and a managed route", func(t *testing.T) {
+		for _, missing := range []string{"callerUri", "listenerUri", "managedRoute"} {
 			changed := maps.Clone(config)
 			delete(changed, missing)
-			if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil || release != nil {
-				t.Fatalf("native server accepted a configuration without %s", missing)
+			if handler, release, err := openNativeRouteObservationController(writeConfig(t, changed)); err == nil || handler != nil || release != nil {
+				t.Fatalf("native controller accepted a configuration without %s", missing)
 			}
+		}
+	})
+
+	t.Run("rejects the retired native listener profile", func(t *testing.T) {
+		changed := maps.Clone(config)
+		delete(changed, "callerUri")
+		delete(changed, "listenerUri")
+		cert, key := writeProfilePlanIdentity(t, listenerURI)
+		changed["listener"] = workloadReadbackListener{CallerURI: callerURI,
+			Listen: ControllerListener{Address: "127.0.0.1:14443", CertificateFile: cert, KeyFile: key, ClientCAFile: ca}}
+		handler, release, err := openNativeRouteObservationController(writeConfig(t, changed))
+		if err == nil || !strings.Contains(err.Error(), "unknown JSON property") || handler != nil || release != nil {
+			t.Fatalf("obsolete native listener configuration was accepted: %v", err)
 		}
 	})
 
@@ -149,12 +159,12 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 		render.RuntimeClassName = ""
 		changed["render"] = render
 		changed["ordinaryCommandOwner"] = owner("ordinary", "standalone", "standalone")
-		server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
+		handler, release, err := openNativeRouteObservationController(writeConfig(t, changed))
 		if release != nil {
 			defer release()
 		}
-		if err == nil || !strings.Contains(err.Error(), "unknown JSON property") || server != nil || release != nil {
-			t.Fatalf("obsolete standalone configuration reached the native server: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "unknown JSON property") || handler != nil || release != nil {
+			t.Fatalf("obsolete standalone configuration reached the native controller: %v", err)
 		}
 	})
 
@@ -166,7 +176,7 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 			shared := projection
 			shared.Owner.TLS = role.TLS
 			direct["directProjection"] = shared
-			_, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
+			_, release, err := openNativeRouteObservationController(writeConfig(t, changed))
 			if release != nil {
 				release()
 			}
@@ -187,7 +197,7 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 			if !withDirect {
 				delete(legacy, "directProjection")
 			}
-			if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil || release != nil {
+			if _, release, err := openNativeRouteObservationController(writeConfig(t, changed)); err == nil || release != nil {
 				t.Fatal("accepted a legacy Vault Injector profile")
 			}
 		}
@@ -200,7 +210,7 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sampler, _, release, err := cfg.open(listener.CallerURI, listenerURI)
+		sampler, _, release, err := cfg.open()
 		if release != nil {
 			defer release()
 		}
@@ -224,12 +234,18 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 	invalidProjectionNamespace.Namespace = "../other"
 	profileWithoutProjection := maps.Clone(profile)
 	delete(profileWithoutProjection, "directProjection")
+	sharedControlPeer := controller
+	sharedControlPeer.ControlPeerURI = listenerURI
 	for _, tc := range []struct {
 		name  string
 		field string
 		value any
 	}{
 		{"reject unknown field", "nodeReport", "not installed"},
+		{"reject invalid caller SPIFFE URI", "callerUri", "https://installed.test/trigger-native"},
+		{"reject invalid listener SPIFFE URI", "listenerUri", listenerURI + "?other=true"},
+		{"reject equal caller and listener SPIFFE URIs", "callerUri", listenerURI},
+		{"reject shared controller control peer", "controller", sharedControlPeer},
 		{"reject version", "version", 2},
 		{"reject timeout", "timeout", "4s"},
 		{"reject unknown Pod resourceVersion mode", "podResourceVersions", "native-etcd"},
@@ -245,11 +261,11 @@ func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := maps.Clone(config)
 			changed[tc.field] = tc.value
-			server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
+			handler, release, err := openNativeRouteObservationController(writeConfig(t, changed))
 			if release != nil {
 				defer release()
 			}
-			if err == nil || server != nil || release != nil {
+			if err == nil || handler != nil || release != nil {
 				t.Fatalf("invalid native sampler configuration accepted: %v", err)
 			}
 		})

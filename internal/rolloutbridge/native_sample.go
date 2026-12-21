@@ -6,7 +6,6 @@ package rolloutbridge
 import (
 	"context"
 	"crypto/tls"
-	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -78,11 +77,9 @@ func (r *nativeSampleRequest) validate() bool {
 		r.Replicas < 1 || r.Replicas > routeledger.MaxPoolInstances {
 		return false
 	}
-	targets, digest, ok := store.CanonicalFenceTargets(r.ProtectedTargets)
-	if !ok || digest != r.Binding.Fence.TargetsDigest ||
-		!slices.Contains(targets, store.FenceTarget{Kind: "routes", TargetID: r.Binding.Route.TargetID}) ||
-		!slices.Contains(targets, store.FenceTarget{Kind: "workloads", TargetID: r.Binding.SlotTargetID}) ||
-		!slices.Contains(targets, store.FenceTarget{Kind: "workloads", TargetID: r.Binding.EvidenceTargetID}) {
+	targets, ok := observationTargets(r.ProtectedTargets, r.Binding.Fence, r.Binding.Route.TargetID,
+		r.Binding.SlotTargetID, r.Binding.EvidenceTargetID)
+	if !ok {
 		return false
 	}
 	r.ProtectedTargets = targets
@@ -94,6 +91,32 @@ func (r *nativeSampleRequest) validate() bool {
 	default:
 		return false
 	}
+}
+
+func nativeObservationOperation(scope NativeSampleScope, pin [32]byte) observationOperation[nativeSampleRequest, nativeSampleResponse] {
+	return observationOperation[nativeSampleRequest, nativeSampleResponse]{mode: nativeObservation, scope: scope, pin: pin,
+		validate: validateNativeObservation, matches: func(request nativeSampleRequest, reply nativeSampleResponse) bool {
+			return request.matches(reply, time.Now())
+		}}
+}
+
+func validateNativeObservation(request *nativeSampleRequest, scope NativeSampleScope) (observationInstruction, error) {
+	if !request.validate() {
+		return observationInstruction{}, routeledger.ErrInvalid
+	}
+	if request.Binding.scope() != scope {
+		return observationInstruction{}, errForbidden
+	}
+	instruction := observationInstruction{action: request.Action}
+	if request.Action == finishSample {
+		window := request.Window.window()
+		now := time.Now()
+		if !validNativeSampleWindow(window, now) || !validNativeSamplePoint(window, parseSampleTime(request.ObservedAt), now) {
+			return observationInstruction{}, routeledger.ErrUnavailable
+		}
+		instruction.deadline = window.ExpiresAt
+	}
+	return instruction, nil
 }
 
 type nativeSampleResponse struct {

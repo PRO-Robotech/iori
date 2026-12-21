@@ -5,13 +5,13 @@ package rolloutbridge
 
 import (
 	"context"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
@@ -21,19 +21,20 @@ import (
 
 const maxNativeSamples = 8
 
-// NewNativeSampleHandler installs TLS-authenticated coordination for the
-// configured native observer and its protected evidence publisher.
-func NewNativeSampleHandler(scope NativeSampleScope, callerURI string, timeout time.Duration,
+// NewNativeObservationReconciler samples native state and publishes its
+// evidence using the installed controller’s observation dependencies.
+func NewNativeObservationReconciler(scope NativeSampleScope, pin [32]byte,
 	sampler *workloadobservation.SnapshotSampler, publisher *effectreadback.WorkloadPublishClient,
-) (http.Handler, error) {
-	if sampler == nil || publisher == nil || sampler.Key.InstallationID != scope.Route.InstallationID ||
+) (controlpull.Handler, error) {
+	if !validObservationProfile(scope, pin) || sampler == nil || publisher == nil || sampler.OrdinaryDeployment != nil ||
+		sampler.Key.InstallationID != scope.Route.InstallationID ||
 		sampler.Key.Address != scope.Route.Address || sampler.Key.TargetID != scope.SlotTargetID ||
 		sampler.ComponentID != scope.ComponentID || sampler.EvidenceTarget != scope.EvidenceTargetID {
 		return nil, routeledger.ErrInvalid
 	}
-	return newNativeSampleHandler(scope, callerURI, timeout, func(ctx context.Context) (nativeSampleBracket, error) {
+	return newNativeObservationReconciler(scope, pin, func(ctx context.Context) (nativeSampleBracket, error) {
 		return beginSnapshotBracket(ctx, sampler, publisher)
-	})
+	}), nil
 }
 
 func beginSnapshotBracket(ctx context.Context, sampler *workloadobservation.SnapshotSampler,
@@ -63,37 +64,26 @@ type nativeSampleEntry struct {
 	timer   *time.Timer
 }
 
-type nativeSampleHandler struct {
+type nativeObservationReconciler struct {
 	begin      func(context.Context) (nativeSampleBracket, error)
 	mu         sync.Mutex
 	inProgress int
 	windows    map[string]*nativeSampleEntry
 }
 
-func newNativeSampleHandler(scope NativeSampleScope, callerURI string, timeout time.Duration,
+func newNativeObservationReconciler(scope NativeSampleScope, pin [32]byte,
 	begin func(context.Context) (nativeSampleBracket, error),
-) (http.Handler, error) {
-	if !scope.valid() || begin == nil {
-		return nil, routeledger.ErrInvalid
-	}
-	sampler := &nativeSampleHandler{begin: begin, windows: make(map[string]*nativeSampleEntry)}
-	return newBoundedHandler(HandlerConfig{Scope: scope.Route, TargetID: scope.SlotTargetID, PeerURI: callerURI, Timeout: timeout},
-		NativeSamplePath, maxSampleBytes, sampler, func(ctx context.Context, raw []byte) (any, error) {
-			var request nativeSampleRequest
-			if !decodeWire(raw, &request) || !request.validate() {
-				return nil, routeledger.ErrInvalid
-			}
-			if request.Binding.scope() != scope {
-				return nil, errForbidden
-			}
-			if request.Action == beginSample {
-				return sampler.openWindow(ctx, request)
-			}
-			return sampler.finishWindow(ctx, request)
-		})
+) controlpull.Handler {
+	sampler := &nativeObservationReconciler{begin: begin, windows: make(map[string]*nativeSampleEntry)}
+	return nativeObservationOperation(scope, pin).reconciler(func(ctx context.Context, request nativeSampleRequest) (nativeSampleResponse, error) {
+		if request.Action == beginSample {
+			return sampler.openWindow(ctx, request)
+		}
+		return sampler.finishWindow(ctx, request)
+	})
 }
 
-func (h *nativeSampleHandler) openWindow(ctx context.Context, request nativeSampleRequest) (nativeSampleResponse, error) {
+func (h *nativeObservationReconciler) openWindow(ctx context.Context, request nativeSampleRequest) (nativeSampleResponse, error) {
 	h.mu.Lock()
 	if h.inProgress+len(h.windows) >= maxNativeSamples {
 		h.mu.Unlock()
@@ -133,7 +123,7 @@ func (h *nativeSampleHandler) openWindow(ctx context.Context, request nativeSamp
 	return nativeSampleResponse{Version: wireVersion, Binding: request.Binding, Window: entry.window}, nil
 }
 
-func (h *nativeSampleHandler) takeWindow(ctx context.Context, request nativeSampleRequest, at time.Time) *nativeSampleEntry {
+func (h *nativeObservationReconciler) takeWindow(ctx context.Context, request nativeSampleRequest, at time.Time) *nativeSampleEntry {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	window := h.windows[request.Window.ID]
@@ -150,7 +140,7 @@ func (h *nativeSampleHandler) takeWindow(ctx context.Context, request nativeSamp
 	return window
 }
 
-func (h *nativeSampleHandler) finishWindow(ctx context.Context, request nativeSampleRequest) (nativeSampleResponse, error) {
+func (h *nativeObservationReconciler) finishWindow(ctx context.Context, request nativeSampleRequest) (nativeSampleResponse, error) {
 	at := parseSampleTime(request.ObservedAt)
 	entry := h.takeWindow(ctx, request, at)
 	if entry == nil {
@@ -175,7 +165,7 @@ func (h *nativeSampleHandler) finishWindow(ctx context.Context, request nativeSa
 	return reply, nil
 }
 
-func (h *nativeSampleHandler) complete() {
+func (h *nativeObservationReconciler) complete() {
 	h.mu.Lock()
 	h.inProgress--
 	h.mu.Unlock()

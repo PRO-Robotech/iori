@@ -959,7 +959,7 @@ class KanameNativeReleaseAssetsTest(unittest.TestCase):
         assets = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](77), V75_KANAME_INSTALLATION)
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](78), V78_KANAME_INSTALLATION)
-        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.25.tgz"))
+        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.26.tgz"))
         for version in range(37, 78):
             self.assertTrue(set(self.native_assets).isdisjoint(assets(version)), version)
         self.assertLessEqual(set(self.native_assets), set(assets(78)))

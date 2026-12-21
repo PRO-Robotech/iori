@@ -1,3 +1,5 @@
+//go:build linux
+
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
@@ -20,16 +22,15 @@ import (
 )
 
 func TestSamplerTransportPinsControllerFenceAndPhysicalTarget(t *testing.T) {
-	scope, edit := testEdit()
+	binding, request := nativeSampleFixture()
+	scope, target := binding.Route, binding.SlotTargetID
 	material := testCredentials(t)
-	targets := []store.FenceTarget{{Kind: "workloads", TargetID: edit.Slot.TargetID}}
-	request := rolloutsampler.Request{Fence: edit.Fence, Replicas: 2, ProtectedTargets: targets}
 	var calls atomic.Int32
-	handler, err := NewSampleHandler(HandlerConfig{Scope: scope, TargetID: edit.Slot.TargetID, PeerURI: controller},
+	handler := startSlotObservationAPI(t, binding,
 		testSampler(func(_ context.Context, got rolloutsampler.Request) (rolloutsampler.Observation, error) {
 			calls.Add(1)
 			if got.Fence != request.Fence || got.Replicas != request.Replicas ||
-				len(got.ProtectedTargets) != 1 || got.ProtectedTargets[0] != targets[0] {
+				!slices.Equal(got.ProtectedTargets, request.ProtectedTargets) {
 				t.Error("sampler received a different fence or target inventory")
 			}
 			return rolloutsampler.Observation{
@@ -37,31 +38,40 @@ func TestSamplerTransportPinsControllerFenceAndPhysicalTarget(t *testing.T) {
 				Selection:  routeledger.PoolSelection{ObservedAt: time.Now().UTC().Truncate(time.Millisecond), InstanceIDs: []string{"pod"}},
 			}, nil
 		}))
-	if err != nil {
-		t.Fatal(err)
-	}
 	server := material.serve(t, material.observer, handler, 0)
 	client, err := NewSampleClient(material.config(server, observerPeer, material.controller))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result, err := client.Sample(t.Context(), scope, edit.Slot.TargetID, request); err != nil ||
+	if result, err := client.Sample(t.Context(), scope, target, request); err != nil ||
 		result.SnapshotID != "slot-snapshot" || !slices.Equal(result.Selection.InstanceIDs, []string{"pod"}) {
 		t.Fatalf("sample = %+v, %v", result, err)
 	}
 	wrongScope := scope
 	wrongScope.Address.ProjectID = "another-project"
-	if _, err := client.Sample(t.Context(), wrongScope, edit.Slot.TargetID, request); err == nil {
+	if _, err := client.Sample(t.Context(), wrongScope, target, request); err == nil {
 		t.Fatal("accepted another project's scope")
 	}
 	if _, err := client.Sample(t.Context(), scope, "another-target", request); err == nil {
 		t.Fatal("accepted another physical target")
 	}
+	wrongController := request
+	wrongController.Fence.ControllerID = "foreign-controller"
+	if _, err := client.Sample(t.Context(), scope, target, wrongController); err == nil {
+		t.Fatal("accepted another controller")
+	}
+	withoutEvidence := request
+	withoutEvidence.ProtectedTargets, withoutEvidence.Fence.TargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{
+		{Kind: "routes", TargetID: scope.TargetID}, {Kind: "workloads", TargetID: target},
+	})
+	if _, err := client.Sample(t.Context(), scope, target, withoutEvidence); err == nil {
+		t.Fatal("accepted an inventory without the installed evidence target")
+	}
 	wrongClient, err := NewSampleClient(material.config(server, observerPeer, material.workload))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wrongClient.Sample(t.Context(), scope, edit.Slot.TargetID, request); err == nil {
+	if _, err := wrongClient.Sample(t.Context(), scope, target, request); err == nil {
 		t.Fatal("accepted the workload writer's client certificate")
 	}
 	if calls.Load() != 1 {
@@ -82,10 +92,9 @@ func TestSamplerSelectionUsesTheExactRouteObservationTime(t *testing.T) {
 }
 
 func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
-	scope, edit := testEdit()
+	binding, request := nativeSampleFixture()
+	scope, target := binding.Route, binding.SlotTargetID
 	material := testCredentials(t)
-	request := rolloutsampler.Request{Fence: edit.Fence, Replicas: 2,
-		ProtectedTargets: []store.FenceTarget{{Kind: "workloads", TargetID: edit.Slot.TargetID}}}
 	before := time.Now().UTC().Truncate(time.Millisecond).Add(-10 * time.Millisecond)
 	window := rolloutsampler.Window{ID: "window-1", NotBefore: before, ExpiresAt: before.Add(rolloutsampler.WindowLifetime)}
 	at := before.Add(time.Millisecond)
@@ -111,25 +120,22 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 				ObservedAt: point, InstanceIDs: []string{"pod"}}}, nil
 		},
 	}
-	handler, err := NewSampleHandler(HandlerConfig{Scope: scope, TargetID: edit.Slot.TargetID, PeerURI: controller}, sampler)
-	if err != nil {
-		t.Fatal(err)
-	}
+	handler := startSlotObservationAPI(t, binding, sampler)
 	server := material.serve(t, material.observer, handler, 0)
 	client, err := NewSampleClient(material.config(server, observerPeer, material.controller))
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := client.BeginSample(t.Context(), scope, edit.Slot.TargetID, request)
+	got, err := client.BeginSample(t.Context(), scope, target, request)
 	if err != nil || got.ID != window.ID || !got.NotBefore.Equal(window.NotBefore) || !got.ExpiresAt.Equal(window.ExpiresAt) {
 		t.Fatalf("begin sample = %+v, %v", got, err)
 	}
-	if result, err := client.FinishSample(t.Context(), scope, edit.Slot.TargetID, request, got, at); err != nil ||
+	if result, err := client.FinishSample(t.Context(), scope, target, request, got, at); err != nil ||
 		result.SnapshotID != "bound-snapshot" || !result.Selection.ObservedAt.Equal(at) ||
 		!slices.Equal(result.Selection.InstanceIDs, []string{"pod"}) {
 		t.Fatalf("finish sample = %+v, %v", result, err)
 	}
-	input := wireSample(scope, edit.Slot.TargetID, request)
+	input := wireSample(scope, target, request)
 	input.Action, input.WindowID = beginSample, window.ID
 	malformed, err := json.Marshal(input)
 	if err != nil {
@@ -142,37 +148,34 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wrongPeer.FinishSample(t.Context(), scope, edit.Slot.TargetID, request, window, at); err == nil {
+	if _, err := wrongPeer.FinishSample(t.Context(), scope, target, request, window, at); err == nil {
 		t.Fatal("workload writer could use the controller's observation window")
 	}
 	if begins.Load() != 1 || finishes.Load() != 1 {
 		t.Fatalf("unexpected sampler calls: begins %d, finishes %d", begins.Load(), finishes.Load())
 	}
 	exactSampler := testExactSourceSampler{testWindowSampler: sampler}
-	exactHandler, err := NewSampleHandler(HandlerConfig{Scope: scope, TargetID: edit.Slot.TargetID, PeerURI: controller}, exactSampler)
-	if err != nil {
-		t.Fatal(err)
-	}
+	exactHandler := startSlotObservationAPI(t, binding, exactSampler)
 	exactServer := material.serve(t, material.observer, exactHandler, 0)
 	exact, err := NewSampleClient(material.config(exactServer, observerPeer, material.controller))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result, err := exact.FinishSampleFrom(t.Context(), scope, edit.Slot.TargetID, request, window, at, "native-snapshot"); err != nil || result.SnapshotID != "bound-snapshot" || finishes.Load() != 2 {
+	if result, err := exact.FinishSampleFrom(t.Context(), scope, target, request, window, at, "native-snapshot"); err != nil || result.SnapshotID != "bound-snapshot" || finishes.Load() != 2 {
 		t.Fatalf("bound sampler did not receive the exact native ID: %+v, %v", result, err)
 	}
-	if _, err := exact.FinishSampleFrom(t.Context(), scope, edit.Slot.TargetID, request, window, at, "another-snapshot"); err == nil {
+	if _, err := exact.FinishSampleFrom(t.Context(), scope, target, request, window, at, "another-snapshot"); err == nil {
 		t.Fatal("bound sampler accepted another native snapshot")
 	}
 
-	reply := sampleResponse{Version: wireVersion, Scope: wireScope(scope), Fence: wireFence(edit.Fence), TargetID: edit.Slot.TargetID,
+	reply := sampleResponse{Version: wireVersion, Scope: wireScope(scope), Fence: wireFence(request.Fence), TargetID: target,
 		WindowID: window.ID, ObservedAt: before.Format(routeledger.ObservationTimeLayout), InstanceIDs: []string{"pod"}, SnapshotID: "unbound"}
 	wrongTimeServer := material.serve(t, material.observer, jsonReply(t, reply), 0)
 	wrongTime, err := NewSampleClient(material.config(wrongTimeServer, observerPeer, material.controller))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wrongTime.FinishSample(t.Context(), scope, edit.Slot.TargetID, request, window, at); err == nil {
+	if _, err := wrongTime.FinishSample(t.Context(), scope, target, request, window, at); err == nil {
 		t.Fatal("accepted a different observation point from an authenticated peer")
 	}
 	reply.ObservedAt = at.Format(routeledger.ObservationTimeLayout)
@@ -182,7 +185,7 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wrongSource.FinishSampleFrom(t.Context(), scope, edit.Slot.TargetID, request, window, at, "native-snapshot"); err == nil {
+	if _, err := wrongSource.FinishSampleFrom(t.Context(), scope, target, request, window, at, "native-snapshot"); err == nil {
 		t.Fatal("accepted another source ID from an authenticated peer")
 	}
 }

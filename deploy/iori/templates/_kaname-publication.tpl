@@ -167,6 +167,27 @@
   {{- fail "Kaname requires its pinned native serve, finite Goose, model startup and single private Agent" -}}
 {{- end -}}
 {{- include "iori.kanameCheckProjectedPublicationEnv" $model -}}
+{{- $gates := dict "publish-model" (list "IORI_MODEL_INSTALLATION_STATE" "state.json") "kaname" (list "IORI_MODEL_PUBLICATION_RECEIPT" "receipt.json") -}}
+{{- range $stage := list $agent $goose $model $serve -}}
+  {{- $found := list -}}
+  {{- range $source := $stage.envFrom | default list -}}
+    {{- if eq (dig "configMapRef" "name" "" $source) "kaname-publication-receipt" -}}
+      {{- fail "Kaname publication requires individual ConfigMap keys" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $env := $stage.env | default list -}}
+    {{- $ref := dig "valueFrom" "configMapKeyRef" (dict) $env -}}
+    {{- if or (has $env.name (list "IORI_MODEL_INSTALLATION_STATE" "IORI_MODEL_PUBLICATION_RECEIPT")) (eq $ref.name "kaname-publication-receipt") -}}
+      {{- if or $ref.optional (ne $ref.name "kaname-publication-receipt") (not (empty $env.value)) -}}
+        {{- fail "Kaname publication key must be mandatory" -}}
+      {{- end -}}
+      {{- $found = append (append $found $env.name) $ref.key -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (deepEqual $found (get $gates $stage.name | default list)) -}}
+    {{- fail (printf "Kaname publication keys do not match stage %s" $stage.name) -}}
+  {{- end -}}
+{{- end -}}
 {{- $volumes := dict -}}
 {{- $mounts := dict -}}
 {{- range $volume := get $spec "volumes" | default list -}}
