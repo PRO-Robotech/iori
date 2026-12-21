@@ -30,28 +30,19 @@ type ordinaryDeploymentReadback struct {
 }
 
 func (cfg kubernetesStatusReadbackConfig) openOrdinary(scope deploymentReadbackScope, key workloadfence.Key,
-	object workloadfence.Object) (ordinaryDeploymentReadback, error) {
+	object workloadfence.Object, kubernetes deploymentReadbackClient) (ordinaryDeploymentReadback, error) {
 	owner := *cfg.WorkloadCommandOwner
 	if cfg.RouteTargetID != "" || cfg.RouteID != "" || cfg.RouteVersion != "" || cfg.RouteOwner != (ReadOwner{}) ||
-		owner.PeerURI == cfg.KubernetesOwner.PeerURI {
+		kubernetes == nil {
 		return ordinaryDeploymentReadback{}, errors.New("ordinary Kubernetes status readback requires a dedicated workload command owner and no route")
 	}
 	budget := cfg.Timeout.Value()
-	kubeTransport, err := loadWorkloadOwnerTransport(cfg.KubernetesOwner, budget, cfg.KubernetesOwner.PeerURI, owner.PeerURI)
-	if err != nil {
-		return ordinaryDeploymentReadback{}, err
-	}
-	commandTransport, err := loadWorkloadOwnerTransport(owner, budget, cfg.KubernetesOwner.PeerURI, owner.PeerURI,
-		kubeTransport.ClientCertificate.Leaf.URIs[0].String())
+	commandTransport, err := loadWorkloadOwnerTransport(owner, budget, owner.PeerURI)
 	if err != nil {
 		return ordinaryDeploymentReadback{}, err
 	}
 	command, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{InstallationID: key.InstallationID,
 		Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}, Owner: commandTransport})
-	if err != nil {
-		return ordinaryDeploymentReadback{}, err
-	}
-	kubernetes, err := newDeploymentReadbackClient(kubeTransport)
 	if err != nil {
 		return ordinaryDeploymentReadback{}, err
 	}

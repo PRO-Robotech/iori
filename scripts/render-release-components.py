@@ -1379,6 +1379,8 @@ def main():
     if args.release_version >= 78:
         if args.operation in ("vault-projection-proof", "vault-projection-reconcile"):
             parser.error("standalone Vault projection is retired, install the Iori chart with proxy and ACL controller")
+        if args.operation == "kubernetes-readback":
+            parser.error("standalone Kubernetes readback is retired, use the Iori chart with controller observations")
         if args.operation == "ordinary-workload-sampler":
             parser.error("standalone ordinary sampler is retired, use the Iori chart with controller observations")
     if args.operation == "workload-profile-owner":

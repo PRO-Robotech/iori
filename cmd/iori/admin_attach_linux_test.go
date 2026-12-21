@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -45,17 +46,24 @@ type adminAttachTestPrompt struct{ prompt, line string }
 
 func checkAdminAttachPrivateTerminal(t *testing.T, args []string, header string, prompts []adminAttachTestPrompt) {
 	t.Helper()
+	master, terminal := openAdminRegistrationTestPTY(t)
+	original := adminRegistrationTestTermios(t, terminal)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
 	serverDone := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-serverDone
+	})
 	go func() {
 		defer close(serverDone)
 		conn, err := listener.Accept()
 		if err != nil {
-			t.Error(err)
+			if !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
 			return
 		}
 		defer conn.Close()
@@ -77,15 +85,9 @@ func checkAdminAttachPrivateTerminal(t *testing.T, args []string, header string,
 		_, _ = io.WriteString(conn, "Private input complete\n")
 		writeAdminTunnelExit(conn, 0)
 	}()
-	master, terminal := openAdminRegistrationTestPTY(t)
-	original := adminRegistrationTestTermios(t, terminal)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	finished := make(chan int, 1)
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	go func() {
-		finished <- runAdminAttach(ctx, append([]string{"--port", port}, args...), terminal, terminal, terminal)
-	}()
+	finished := startAdminAttachTestPTY(t, ctx, cancel, append([]string{"--port", port}, args...), terminal, terminal)
 	var transcript bytes.Buffer
 	for _, step := range prompts {
 		readAdminRegistrationTestPTY(t, master, &transcript, step.prompt)
@@ -111,6 +113,20 @@ func checkAdminAttachPrivateTerminal(t *testing.T, args []string, header string,
 	if strings.Contains(transcript.String(), registerTestEmail) {
 		t.Fatal("attach displayed a private email address")
 	}
+}
+
+func startAdminAttachTestPTY(t *testing.T, ctx context.Context, cancel context.CancelFunc, args []string, terminal *os.File, stdout io.Writer) <-chan int {
+	t.Helper()
+	result, done := make(chan int, 1), make(chan struct{})
+	go func() {
+		defer close(done)
+		result <- runAdminAttach(ctx, args, terminal, stdout, terminal)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return result
 }
 
 func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.T) {
@@ -140,12 +156,8 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	}
 	original := adminRegistrationTestTermios(t, terminal)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
 	var stdout bytes.Buffer
-	finished := make(chan int, 1)
-	go func() {
-		finished <- runAdminAttach(ctx, []string{"--port", port, "console"}, terminal, &stdout, terminal)
-	}()
+	finished := startAdminAttachTestPTY(t, ctx, cancel, []string{"--port", port, "console"}, terminal, &stdout)
 	var output bytes.Buffer
 	var transcript bytes.Buffer
 	readAdminRegistrationTestPTY(t, master, &output, "iori> ")
@@ -434,22 +446,19 @@ func TestAdminAttachConsoleTerminalRestoresOnFailure(t *testing.T) {
 		}, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer listener.Close()
+			_ = listener.SetDeadline(time.Now().Add(5 * time.Second))
 			master, terminal := openAdminRegistrationTestPTY(t)
 			original := adminRegistrationTestTermios(t, terminal)
 			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
-			defer cancel()
-			finished := make(chan int, 1)
-			port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 			var stdout bytes.Buffer
-			go func() {
-				finished <- runAdminAttach(ctx, []string{"--port", port, "console"}, terminal, &stdout, terminal)
-			}()
-			conn, err := listener.Accept()
+			port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+			finished := startAdminAttachTestPTY(t, ctx, cancel, []string{"--port", port, "console"}, terminal, &stdout)
+			conn, err := listener.AcceptTCP()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -520,8 +529,16 @@ func TestAdminAttachConsoleTerminalInterrupt(t *testing.T) {
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	finished := make(chan error, 1)
-	go func() { finished <- child.Wait() }()
+	var childErr error
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		childErr = child.Wait()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
 	conn, err := listener.AcceptTCP()
 	if err != nil {
 		t.Fatal(err)
@@ -541,9 +558,9 @@ func TestAdminAttachConsoleTerminalInterrupt(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-finished:
-		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 130 {
-			t.Fatalf("Ctrl-C did not cancel the terminal console with exit 130: %v", err)
+	case <-finished:
+		if exit, ok := childErr.(*exec.ExitError); !ok || exit.ExitCode() != 130 {
+			t.Fatalf("Ctrl-C did not cancel the terminal console with exit 130: %v", childErr)
 		}
 	case <-ctx.Done():
 		t.Fatal("the terminal console did not react to Ctrl-C")

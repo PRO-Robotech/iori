@@ -73,11 +73,7 @@ func TestAdminRegisterTerminalHidesInputAndRestoresSettings(t *testing.T) {
 			}()
 			t.Cleanup(func() {
 				cancel()
-				select {
-				case <-finished:
-				case <-time.After(5 * time.Second):
-					t.Error("terminal registration did not stop on cancellation")
-				}
+				<-finished
 			})
 			readAdminRegistrationTestPTY(t, master, &transcript, "password required")
 			assertAdminRegistrationTestEchoDisabled(t, terminal)
@@ -143,9 +139,9 @@ func readAdminRegistrationTestPTY(t *testing.T, master *os.File, transcript *byt
 	deadline := time.Now().Add(5 * time.Second)
 	var data [1024]byte
 	fds := []unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}
-	for time.Now().Before(deadline) {
-		if bytes.Contains(transcript.Bytes(), []byte(expected)) {
-			return
+	for !bytes.Contains(transcript.Bytes(), []byte(expected)) {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("did not see terminal output containing %q", expected)
 		}
 		ready, err := unix.Poll(fds, 100)
 		if errors.Is(err, unix.EINTR) || err == nil && ready == 0 {
@@ -163,7 +159,6 @@ func readAdminRegistrationTestPTY(t *testing.T, master *os.File, transcript *byt
 		}
 		_, _ = transcript.Write(data[:n])
 	}
-	t.Fatalf("did not see terminal output containing %q", expected)
 }
 
 func assertAdminRegistrationTestEchoDisabled(t *testing.T, terminal *os.File) {

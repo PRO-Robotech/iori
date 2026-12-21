@@ -252,7 +252,7 @@ Helm закрепляет Deployment, Service, NetworkPolicy, ServiceAccount и 
 
 ### Владелец метаданных OCI
 
-Для чтения фактического Deployment предусмотрен режим `iori-adapter kubernetes` с отдельной установкой. [Конфигурация Kubernetes readback](kubernetes-readback.md)
+Фактическое состояние закреплённого Deployment читает `iori-infrastructure-controller`. [Привязка слотов к установленному контроллеру](kubernetes-readback.md#наблюдение-закреплённого-deployment)
 
 Для базового профиля D4 оператор реестра может запустить `iori-adapter registry`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 

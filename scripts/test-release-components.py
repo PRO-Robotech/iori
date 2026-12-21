@@ -6737,6 +6737,11 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         for operation, options, reason in (
             ("vault-projection-proof", (), "standalone Vault projection is retired"),
             ("vault-projection-reconcile", ("--attempt", "pass-07"), "standalone Vault projection is retired"),
+            ("kubernetes-readback", (
+                "--name", "readback-a", "--workload-namespace", "account-a",
+                "--workload-service-account", "application-a", "--workload-deployment", "web-a",
+                "--kubernetes-token-audience", "kube-api", "--peer", "platform:app=iori-api",
+            ), "standalone Kubernetes readback is retired"),
             ("ordinary-workload-sampler", (
                 "--name", "ordinary-web", "--workload-namespace", "account-a", "--workload-service-account", "application-a",
                 "--workload-deployment", "web-a", "--workload-node", "node-a",

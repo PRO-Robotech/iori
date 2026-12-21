@@ -29,8 +29,18 @@ func (f appliedRolloutReaderFunc) ReadAppliedSlot(ctx context.Context, scope rou
 
 type deploymentReadbackClientFunc func(context.Context, []byte) ([]byte, error)
 
-func (f deploymentReadbackClientFunc) Post(ctx context.Context, request []byte) ([]byte, error) {
-	return f(ctx, request)
+func (f deploymentReadbackClientFunc) Observe(ctx context.Context, request deploymentReadbackRequest) (deploymentReadbackResponse, error) {
+	var out deploymentReadbackResponse
+	raw, err := json.Marshal(request)
+	if err != nil {
+		return out, err
+	}
+	reply, err := f(ctx, raw)
+	if err != nil {
+		return out, err
+	}
+	err = decodeStrictJSON(reply, &out, "test readback response")
+	return out, err
 }
 
 func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) {

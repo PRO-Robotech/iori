@@ -71,13 +71,26 @@
 {{- end }}
 {{- $imageImports := (.Values.kindApplication | default dict).enabled }}
 {{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
+{{- $fixedSlotNamespaces := include "iori.apiFixedSlotKubernetesReadback" (dict "root" . "workloadObservations" $workloadObservationNode "cnpgWriterFence" $cnpgWriterFence) | mustFromJson }}
+{{- $kubernetesObservationToken := and (or $imageImports $fixedSlotNamespaces) (not $cnpgWriterFence) }}
+{{- $fixedSlotRBACName := "iori-fixed-slot-readback" }}
+{{- if and $fixedSlotNamespaces (not $workloadObservationNode) }}
+  {{- range .Values.components }}
+    {{- $ns := .metadata.namespace | default $.Release.Namespace }}
+    {{- if or (and (has .kind (list "ClusterRole" "ClusterRoleBinding")) (eq .metadata.name $fixedSlotRBACName))
+              (and (has .kind (list "Role" "RoleBinding")) (hasKey $fixedSlotNamespaces $ns)
+                   (eq .metadata.name (printf "%s-%s" $fixedSlotRBACName $ns))) }}
+      {{- fail "fixed-slot Kubernetes readback RBAC cannot also be configured through components" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 {{- $controllerProof := dict }}
 {{- $controllerProofMaterial := dict }}
 {{- if include "iori.vaultProjectionProofInProxy" . }}
   {{- $controllerProof = (include "iori.vaultProjectionProfiles" . | fromJson).controllerProof }}
   {{- $controllerProofMaterial = include "iori.privateAdapterMaterial" $controllerProof | fromJson }}
 {{- end }}
-{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof }}
+{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof $fixedSlotNamespaces }}
 {{- if and $observationReaders.podAudit (not $infrastructureController) }}
   {{- fail "api.workloadPodAudit requires the installed infrastructure controller" }}
 {{- end }}
@@ -172,6 +185,9 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-fence-observations}
 subjects:
   - {kind: ServiceAccount, name: {{ $serviceAccount | quote }}, namespace: {{ .Release.Namespace | quote }}}
+{{- else if $fixedSlotNamespaces }}
+---
+{{ include "iori.apiFixedSlotKubernetesRBAC" (dict "name" $fixedSlotRBACName "root" . "namespaces" $fixedSlotNamespaces "serviceAccount" $serviceAccount) }}
 {{- end }}
 {{- if $controllerProof }}
 ---
@@ -330,7 +346,7 @@ spec:
             {{- end }}
             {{- if $cnpgWriterFence }}
             - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
-            {{- else if $imageImports }}
+            {{- else if $kubernetesObservationToken }}
             - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
             {{- end }}
         {{- end }}
@@ -371,7 +387,7 @@ spec:
         - name: controller-pod-audit
           persistentVolumeClaim: {claimName: {{ $observationReaders.podAudit.claimName | quote }}, readOnly: true}
         {{- end }}
-        {{- if and $imageImports (not $cnpgWriterFence) }}
+        {{- if $kubernetesObservationToken }}
         - name: observations
           projected:
             defaultMode: 0440

@@ -2752,7 +2752,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..012fb5d318f7c67771fc013af9e49e28
    {{- if not (and (kindIs "map" $registration) $registration) }}
      {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
 diff --git a/deploy/iori/templates/api.yaml b/deploy/iori/templates/api.yaml
-index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286b76ddcc3 100644
+index 5475589b61a721e69c4207d21eaef72dd6d9c906..4966909c43cac6f70e2c0bb416a3a33a43f755af 100644
 --- a/deploy/iori/templates/api.yaml
 +++ b/deploy/iori/templates/api.yaml
 @@ -11,15 +11,17 @@
@@ -2777,19 +2777,32 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
  {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
  {{- $identity := dict "root" . "cliLogin" $cliLogin }}
  {{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
-@@ -67,6 +69,25 @@
+@@ -67,6 +69,38 @@
  {{- if .Values.admin.enabled }}
    {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
  {{- end }}
 +{{- $imageImports := (.Values.kindApplication | default dict).enabled }}
 +{{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
++{{- $fixedSlotNamespaces := include "iori.apiFixedSlotKubernetesReadback" (dict "root" . "workloadObservations" $workloadObservationNode "cnpgWriterFence" $cnpgWriterFence) | mustFromJson }}
++{{- $kubernetesObservationToken := and (or $imageImports $fixedSlotNamespaces) (not $cnpgWriterFence) }}
++{{- $fixedSlotRBACName := "iori-fixed-slot-readback" }}
++{{- if and $fixedSlotNamespaces (not $workloadObservationNode) }}
++  {{- range .Values.components }}
++    {{- $ns := .metadata.namespace | default $.Release.Namespace }}
++    {{- if or (and (has .kind (list "ClusterRole" "ClusterRoleBinding")) (eq .metadata.name $fixedSlotRBACName))
++              (and (has .kind (list "Role" "RoleBinding")) (hasKey $fixedSlotNamespaces $ns)
++                   (eq .metadata.name (printf "%s-%s" $fixedSlotRBACName $ns))) }}
++      {{- fail "fixed-slot Kubernetes readback RBAC cannot also be configured through components" }}
++    {{- end }}
++  {{- end }}
++{{- end }}
 +{{- $controllerProof := dict }}
 +{{- $controllerProofMaterial := dict }}
 +{{- if include "iori.vaultProjectionProofInProxy" . }}
 +  {{- $controllerProof = (include "iori.vaultProjectionProfiles" . | fromJson).controllerProof }}
 +  {{- $controllerProofMaterial = include "iori.privateAdapterMaterial" $controllerProof | fromJson }}
 +{{- end }}
-+{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof }}
++{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof $fixedSlotNamespaces }}
 +{{- if and $observationReaders.podAudit (not $infrastructureController) }}
 +  {{- fail "api.workloadPodAudit requires the installed infrastructure controller" }}
 +{{- end }}
@@ -2803,7 +2816,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
  {{- $ingress := list }}
  {{- range $lanes }}
    {{- $sources := list }}
-@@ -77,6 +98,7 @@
+@@ -77,6 +111,7 @@
      {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" (dict "matchLabels" .podLabels)) }}
    {{- end }}
    {{- if and (eq .name "projection") $.Values.vaultProjection.enabled }}
@@ -2811,7 +2824,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
      {{- range list "proof" "reconcile" }}
        {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" .) | fromJson }}
        {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}
-@@ -87,6 +109,28 @@
+@@ -87,6 +122,28 @@
      {{- if include "iori.kindNativeDatabaseOrders" $ }}
        {{- $sources = append $sources (include "iori.cnpgQualificationCapturePeer" $ | mustFromJson) }}
      {{- end }}
@@ -2840,7 +2853,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
    {{- end }}
    {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
      {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}
-@@ -108,6 +152,31 @@ metadata:
+@@ -108,6 +165,34 @@ metadata:
    name: {{ $serviceAccount | quote }}
    namespace: {{ .Release.Namespace | quote }}
  automountServiceAccountToken: false
@@ -2864,6 +2877,9 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
 +roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-fence-observations}
 +subjects:
 +  - {kind: ServiceAccount, name: {{ $serviceAccount | quote }}, namespace: {{ .Release.Namespace | quote }}}
++{{- else if $fixedSlotNamespaces }}
++---
++{{ include "iori.apiFixedSlotKubernetesRBAC" (dict "name" $fixedSlotRBACName "root" . "namespaces" $fixedSlotNamespaces "serviceAccount" $serviceAccount) }}
 +{{- end }}
 +{{- if $controllerProof }}
 +---
@@ -2872,7 +2888,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
  ---
  apiVersion: networking.k8s.io/v1
  kind: NetworkPolicy
-@@ -165,26 +234,10 @@ spec:
+@@ -165,26 +250,10 @@ spec:
        {{- end }}
        initContainers:
          {{- list $agent.container | toYaml | nindent 8 }}
@@ -2900,7 +2916,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
            securityContext: {{ $security | toYaml | nindent 12 }}
            resources:
              requests:
-@@ -211,6 +264,12 @@ spec:
+@@ -211,6 +280,12 @@ spec:
              - name: material
                mountPath: /var/run/iori/api
                readOnly: true
@@ -2913,7 +2929,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
              {{- list $agent.mount | toYaml | nindent 12 }}
              {{- if $cliLogin }}
              {{- range $mode := $cliLogin.modes }}
-@@ -243,16 +302,99 @@ spec:
+@@ -243,16 +318,99 @@ spec:
              periodSeconds: 5
              timeoutSeconds: 2
              failureThreshold: 2
@@ -2945,7 +2961,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
 +            {{- end }}
 +            {{- if $cnpgWriterFence }}
 +            - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
-+            {{- else if $imageImports }}
++            {{- else if $kubernetesObservationToken }}
 +            - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
 +            {{- end }}
 +        {{- end }}
@@ -2987,7 +3003,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
 +        - name: controller-pod-audit
 +          persistentVolumeClaim: {claimName: {{ $observationReaders.podAudit.claimName | quote }}, readOnly: true}
 +        {{- end }}
-+        {{- if and $imageImports (not $cnpgWriterFence) }}
++        {{- if $kubernetesObservationToken }}
 +        - name: observations
 +          projected:
 +            defaultMode: 0440
@@ -3017,7 +3033,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
          {{- if $cliLogin }}
          {{- range $mode := $cliLogin.modes }}
          {{- $profile := get $cliLogin $mode }}
-@@ -282,6 +424,7 @@ spec:
+@@ -282,6 +440,7 @@ spec:
              sources:
                {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
  {{- range $lanes }}
@@ -3025,7 +3041,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..d4d5e5ef8d02d489955cde86d604e286
  ---
  apiVersion: v1
  kind: Service
-@@ -297,5 +440,9 @@ spec:
+@@ -297,5 +456,9 @@ spec:
        port: {{ .servicePort }}
        targetPort: {{ .name }}
        protocol: TCP
@@ -29320,7 +29336,7 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..3f33d9666c3ec0a53ee0afe9fd9ce3f8
 -Для пакета, у которого SHA-256 файла `SHA256SUMS` равен `bf771b4a1815349958156ddb7294e163542a2067f830ffee3792b0594138d9a3`, ранее проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. В том прогоне было 59 сертификатов и 17 слушателей API и proxy.
 +Инвентарь закрепляет роль каждого сертификата, ожидаемый SAN и выходной Secret. Сертификатам двух издателей образов задано назначение `CodeSigning`. Для подписей API, контроллера, proxy и Kaname действуют отдельные проверки подписи и открытого ключа. Для TLS компоненты сверяют CA и ожидаемое имя или URI. [Профили выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml)
 diff --git a/docs/deployment/kubernetes-readback.md b/docs/deployment/kubernetes-readback.md
-index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..de133f7b2596a74058147f1fc70b54de5d50a802 100644
+index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..9ef40c0594f67e642f5396a2876b1654bde6e7b4 100644
 --- a/docs/deployment/kubernetes-readback.md
 +++ b/docs/deployment/kubernetes-readback.md
 @@ -1,17 +1,114 @@
@@ -29441,18 +29457,21 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..de133f7b2596a74058147f1fc70b54de
  ### Обнаружение приложений для ACL-контроллера
 
  Для динамического профиля укажите `vaultProjectionAuthority.nativeWorkloads` в конфигурации API. Закрепите `callerUri` выделенного клиента ACL-контроллера, `controllerSubjectId` выделенной учётки Kaname и профиль доставки. В `fence` укажите TLS-материалы читателя API с URI из `proxy.fence.readers.api` и ожидаемый URI сервера прокси.
-@@ -26,27 +123,13 @@ ACL-контроллер собирает окружения одного при
+@@ -24,70 +121,31 @@ ACL-контроллер собирает окружения одного при
 
- `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
+ ## Наблюдение закреплённого Deployment
+
+-`iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
++Для заранее выделенных слотов задайте массив `platform.evidence.kubernetesReadback` в `api.materialFiles["config.json"]`. Чарт Iori включает существующий `iori-infrastructure-controller` в Pod API. Кластерные учётные данные для этого чтения получает только контейнер контроллера. Выпуск v78 исключает отдельное развёртывание `kubernetes-readback`, его сетевой порт и клиентские сертификаты. Старые настройки `kubernetesOwner`, `slot` и `kubernetes` в конфигурации бывшего адаптера не используются. Загрузка старого профиля завершается ошибкой.
 
 -Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. В `slot` укажите точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приклада равно ID приложения. В качестве Kubernetes-учётных данных адаптера используйте отдельный проецируемый токен с аудиторией kube-apiserver. Выдайте адаптеру `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
-+Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. `slot` содержит точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приложения равно ID приложения. Профиль RBAC ограничивает отдельный проецируемый токен правами `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
++Для каждой записи укажите `evidenceTargetId`, `workloadTargetId`, `workloadOwnerId` и `timeout` до `3s`. Внутри `slot` укажите `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и непустой `selectorLabels`. Имя namespace совпадает с аккаунтом, имя ServiceAccount приложения совпадает с ID приложения. Профиль обслуживает один установленный кластер. Для обычного динамического размещения в Kind этот массив не требуется.
 
 -## Установка из пакета v32
-+## Контракт отдельного адаптера
++Если контроллер уже наблюдает все назначения в Kind, чарт использует существующие права. В профиле только с фиксированными слотами он выдаёт `get` на перечисленные Namespace, ServiceAccount и Deployment по имени и `list` для ReplicaSet и Pod в соответствующих namespace. Kubernetes RBAC не ограничивает `list` по селектору. Контроллер сам выбирает метки из закреплённого профиля, проверяет владельцев и физические UID. При приёмке отдельно проверьте отсутствие прав на Secret и доступ только к нужным namespace.
 
 -Опубликуйте OCI-образ `iori-adapter` из проверенного пакета с сохранением digest. В `config.json` задайте адрес listener `0.0.0.0:8443`, путь `/var/run/iori/kubernetes-identity/token` для `kubernetes.tokenFile` и пути к доверенным материалам под `/var/run/iori/kubernetes`. Укажите DNS-имя Service в SAN сертификата адаптера. Включите в сертификат отдельный URI удостоверения. Параметр `--peer` указывает точный namespace и метку Pod Iori API для входящей NetworkPolicy. Подставьте те же имена Namespace, ServiceAccount и Deployment, которые закреплены в конфигурации слота.
-+Отдельный процесс требует собственной поставки площадки через Helm или непрерывную сверку. Её входы включают закреплённый digest `iori-adapter`, отдельный ServiceAccount, Service, NetworkPolicy и привязки RBAC для одного физического слота. `config.json` использует `0.0.0.0:8443`, путь проецируемого токена `/var/run/iori/kubernetes-identity/token` и материалы под `/var/run/iori/kubernetes`. Сертификат содержит DNS SAN Service и отдельный URI. Входящая NetworkPolicy ограничена точным namespace и метками Pod Iori API.
++API запрашивает свежий результат через локальную очередь. Каждый запрос содержит отпечаток установленной записи, одноразовый идентификатор, срок действия и параметры команды. Контроллер самостоятельно находит запись в смонтированной конфигурации и обращается к `https://kubernetes.default.svc`. Через очередь нельзя передать URL, файл токена или новый селектор. Несовпадение профиля, истёкший срок или отсутствие контроллера прерывают подтверждение статуса.
 
 -```bash
 -kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_READBACK_SECRET" \
@@ -29467,13 +29486,27 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..de133f7b2596a74058147f1fc70b54de
 -kubectl apply -f kubernetes-readback-k8s.json
 -kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --timeout=2m
 -```
--
++Контроллер сверяет UID Namespace, ServiceAccount, Deployment и ReplicaSet, наблюдаемое поколение, принадлежность Pod и метки утверждённого плана. Для каждого Ready Pod он сверяет образ шаблона, статус контейнера и точную ссылку на манифест в `imageID`. Подпись и происхождение проверяются в Kyverno при admission, а ссылку выбранной платформы подтверждает Registry. Результат содержит отпечаток запроса, время наблюдения, UID, `resourceVersion` и признаки Ready.
+
 -Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, Deployment и пары RBAC. Используйте операторский namespace, где право создавать Pod принадлежит администрации площадки. Задайте отдельное имя адаптера для каждого физического слота. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт создайте новую установку адаптера. После переключения удалите прежние привязки и ServiceAccount, чтобы отозвать выданные права.
-+В namespace аккаунта адаптер отбирает Pod и ReplicaSet по меткам и владельцу. Приёмка проверяет отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт поставка закрепляет новую идентичность и отзывает прежние привязки после переключения.
+-
+-Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
+-
+-Адаптер проверяет UID Namespace, ServiceAccount, Deployment и ReplicaSet, актуальность наблюдаемой Kubernetes-генерации, принадлежность Pod и метки утверждённого плана. Для каждого Ready Pod он сверяет образ шаблона, статус контейнера и точную ссылку на манифест в `imageID`. Неоднозначный `imageID`, например одиночный SHA образа из runtime, оставляет наблюдение неподтверждённым. Подпись и происхождение проверяются в Kyverno при admission, а ссылку выбранной платформы подтверждает Registry. Ответ содержит время наблюдения, UID, `resourceVersion` и признаки Ready. Недоступность, несовпадение или изменение когорты при повторном чтении возвращает 503.
+-
+-Для действующего окна маршрута настройте `platform.evidence.kubernetesReadback` в Iori API. Каждая запись связывает отдельный `evidenceTargetId` с физическими `workloadTargetId`, `workloadOwnerId`, `routeTargetId`, `routeId` и `routeVersion`. В `slot` закрепите ту же установочную область и UID Deployment. Для `kubernetesOwner` и `routeOwner` укажите отдельные mTLS-подключения. В конфигурации владельца маршрута задайте URI сертификата API как `rollout.slots[].statusPeerUri` для нужного физического слота. Удостоверение читает только применённую команду этого слота, а удостоверение Kubernetes-адаптера сверяет тот же Deployment.
++Для маршрутизируемого приложения задайте `routeTargetId`, `routeId`, `routeVersion` и mTLS-подключение `routeOwner`. Владелец маршрута разрешает удостоверению API чтение применённой команды по `rollout.slots[].statusPeerUri`. Заранее включите в конфигурацию обе физические записи маршрута. У них могут совпадать `evidenceTargetId` и версия маршрута. Каждому слоту соответствуют собственные `workloadTargetId`, Deployment, UID и селектор.
 
- Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
+ Для основного контейнера обычного Deployment без маршрута containerd может указать в `status.imageID` имя первого репозитория из локального кэша. Два пользователя могут опубликовать один manifest в разных репозиториях. В этом случае после проверки утверждённого шаблона и фактического Pod наблюдатель сверяет оба полных имени репозиториев Iori, адрес и порт одного registry, точный digest manifest и digest конфигурации из `status.image`. Конфигурацию сверяют по разрешённому образу исходного приложения. Адрес из статуса не используется для получения данных или выдачи прав. Для init-контейнеров и маршрутизируемых приложений сохраняется требование точной ссылки. Отдельный digest без репозитория в `imageID` недостаточен.
 
-@@ -64,30 +147,9 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
+-Для Deployment компонента `web` или `worker` без маршрута используйте в той же настройке `workloadCommandOwner` с mTLS-подключением к читающему listener владельца workload. Поля `routeTargetId`, `routeId`, `routeVersion` и `routeOwner` оставьте пустыми. В конфигурации владельца workload добавьте URI отдельного удостоверения API в `installedDeploymentReaders` и закрепите `scopes` за аккаунтом, проектом и `workloadTargetId`. Владельцу нужен тот же физический слот. Это удостоверение читает только маркер и номер записи установленной команды этого Deployment. Для подключения к Kubernetes-адаптеру используется отдельное удостоверение API.
++Для Deployment компонента `web` или `worker` без маршрута используйте в той же настройке `workloadCommandOwner` с mTLS-подключением к читающему listener владельца workload. Поля `routeTargetId`, `routeId`, `routeVersion` и `routeOwner` оставьте пустыми. В конфигурации владельца workload добавьте URI отдельного удостоверения API в `installedDeploymentReaders` и закрепите `scopes` за аккаунтом, проектом и `workloadTargetId`. Владельцу нужен тот же физический слот. Это удостоверение читает только маркер и номер записи установленной команды этого Deployment.
+
+-После включения этой настройки точная привязка требуется для каждого Deployment, который претендует на текущую готовность. Несколько приложений, компонентов или физических слотов могут использовать один `evidenceTargetId`. API выбирает адаптер по области, компоненту, кластеру и UID Namespace и Deployment из подтверждённого наблюдения. Для компонента с маршрутом API дополнительно связывает привязку с ID и версией маршрута. Перед переключением слота добавьте его привязку.
++После включения этой настройки точная привязка требуется для каждого Deployment, который претендует на текущую готовность. Несколько приложений, компонентов или физических слотов могут использовать один `evidenceTargetId`. API выбирает запись по области, компоненту, кластеру и UID Namespace и Deployment из подтверждённого наблюдения. Для компонента с маршрутом API дополнительно связывает привязку с ID и версией маршрута. Конфигурация Pod неизменяема. Замену физического слота с другим UID учитывайте при подготовке следующей установки.
+
+-При обработке `ReportStatus` API сначала подтверждает сохранённое наблюдение на его исходное время, сведения о профиле и, при наличии, HTTPS-маршрут. Для компонента с маршрутом маркер определяется по применённой записи владельца маршрута. Для обычного Deployment маркер берётся из журнала владельца workload и должен относиться к текущему поколению, ревизии и шаблону. API сверяет команду до и после запроса к адаптеру и сопоставляет ответ с исходной когортой Ready Pod. При подтверждённом изменении когорты отчёт отклоняется. Ошибка чтения или отсутствие точной привязки сохраняет возможность повторить исходный отчёт с тем же ключом. [Целевая цепочка](../product/production/implementation.md#целевая-цепочка)
++При обработке `ReportStatus` API сначала подтверждает сохранённое наблюдение на его исходное время, сведения о профиле и, при наличии, HTTPS-маршрут. Для компонента с маршрутом маркер определяется по применённой записи владельца маршрута. Для обычного Deployment маркер берётся из журнала владельца workload и должен относиться к текущему поколению, ревизии и шаблону. API сверяет команду до и после получения наблюдения контроллера и сопоставляет ответ с исходной когортой Ready Pod. При подтверждённом изменении когорты отчёт отклоняется. Ошибка чтения или отсутствие точной привязки сохраняет возможность повторить исходный отчёт с тем же ключом. [Целевая цепочка](../product/production/implementation.md#целевая-цепочка)
 
  ## Источник статуса Deployment без маршрута
 
@@ -30364,7 +30397,7 @@ index 59cec32fda10feb5416c28f6fe886cb654f9f717..e739673f3f128b19f91996073294f799
 
  Новая редакция владельца читает прежнюю политику без `retiredRoutes`. При такой политике работают планирование и разрешение `route`, а точечное чтение `retired_route` требует опубликованной записи. Прежние бинарники отвергают незнакомое поле. При переходе на точное чтение направляйте запросы через Service только к экземплярам новой редакции с опубликованной политикой. Уже запущенный процесс продолжает обслуживать загруженную редакцию профиля после появления новой записи в журнале.
 diff --git a/docs/deployment/platform.md b/docs/deployment/platform.md
-index 89b1e6b33000aacfa62a56806b03f8a497e97399..9d95a232fdc34f0219868c5f0d7b2682c5d12d63 100644
+index 89b1e6b33000aacfa62a56806b03f8a497e97399..de4ed6ded032c961af823cc33cfb78216a72c35c 100644
 --- a/docs/deployment/platform.md
 +++ b/docs/deployment/platform.md
 @@ -1,8 +1,8 @@
@@ -30473,7 +30506,7 @@ index 89b1e6b33000aacfa62a56806b03f8a497e97399..9d95a232fdc34f0219868c5f0d7b2682
 
  Задайте непересекающиеся профили токенов Kaname для публичного входа и контроллера. Сборка API закрепляет обе аудитории и отклоняет один токен, содержащий их одновременно. Приватный вход дополнительно сверяет URI сертификата с установленной парой субъекта и клиента для Account.
 
-@@ -267,51 +227,28 @@ skopeo copy --preserve-digests \
+@@ -267,77 +227,36 @@ skopeo copy --preserve-digests \
 
  При приёмке переключите активный узел между выдачей JWT Kaname и прямым чтением. На лабораторном профиле проверьте переключение между JWT login и чтением. Отдельно проверьте переключение между потерей ответа на `CAS=0` и проверкой маркера `subkeys`. Сверьте отсутствие подтверждённого результата в период неопределённости и одну сохранённую версию с исходной квитанцией после восстановления. Для read-back владельца роли подтвердите тот же первичный кластер. [Статусы Vault](https://developer.hashicorp.com/vault/api-docs/system/health) · [Маршрутизация в Vault HA](https://developer.hashicorp.com/vault/docs/concepts/ha)
 
@@ -30532,7 +30565,8 @@ index 89b1e6b33000aacfa62a56806b03f8a497e97399..9d95a232fdc34f0219868c5f0d7b2682
 
  ### Владелец метаданных OCI
 
-@@ -319,25 +256,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner
+-Для чтения фактического Deployment предусмотрен режим `iori-adapter kubernetes` с отдельной установкой. [Конфигурация Kubernetes readback](kubernetes-readback.md)
++Фактическое состояние закреплённого Deployment читает `iori-infrastructure-controller`. [Привязка слотов к установленному контроллеру](kubernetes-readback.md#наблюдение-закреплённого-deployment)
 
  Для базового профиля D4 оператор реестра может запустить `iori-adapter registry`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 

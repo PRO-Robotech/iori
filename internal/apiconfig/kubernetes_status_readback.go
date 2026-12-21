@@ -5,14 +5,12 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -29,7 +27,6 @@ type kubernetesStatusReadbackConfig struct {
 	RouteID              string     `json:"routeId,omitempty"`
 	RouteVersion         string     `json:"routeVersion,omitempty"`
 	Slot                 effectSlot `json:"slot"`
-	KubernetesOwner      ReadOwner  `json:"kubernetesOwner"`
 	RouteOwner           ReadOwner  `json:"routeOwner,omitempty"`
 	WorkloadCommandOwner *ReadOwner `json:"workloadCommandOwner,omitempty"`
 	Timeout              Duration   `json:"timeout"`
@@ -56,7 +53,7 @@ type appliedRolloutReader interface {
 }
 
 type deploymentReadbackClient interface {
-	Post(context.Context, []byte) ([]byte, error)
+	Observe(context.Context, deploymentReadbackRequest) (deploymentReadbackResponse, error)
 }
 
 type routedDeploymentReadback struct {
@@ -74,47 +71,28 @@ var (
 	errUnavailableDeploymentObservation                                        = errors.New("current Kubernetes workload could not be verified")
 )
 
-func (c Config) loadKubernetesStatusReadback(evidence statusevidence.Authority) (statusevidence.Authority, error) {
-	settings := c.Platform.Evidence
-	if len(settings.KubernetesReadback) == 0 {
-		return evidence, nil
+func (c Config) loadKubernetesStatusReadback(evidence statusevidence.Authority, tasks *controlpull.Queue) (statusevidence.Authority, error) {
+	bindings, err := c.fixedDeploymentBindings()
+	if err != nil || len(bindings) == 0 {
+		return evidence, err
 	}
-	targets := make(map[store.FenceTarget]bool, len(settings.Targets))
-	for _, item := range settings.Targets {
-		targets[store.FenceTarget{Kind: item.Kind, TargetID: item.TargetID}] = true
+	if tasks == nil {
+		return nil, errUnavailableDeploymentObservation
 	}
 	verifier := &kubernetesStatusEvidence{
-		Authority: evidence, slots: make(map[kubernetesStatusSlot]deploymentStatusVerifier, len(settings.KubernetesReadback)),
+		Authority: evidence, slots: make(map[kubernetesStatusSlot]deploymentStatusVerifier, len(bindings)),
 	}
-	for _, cfg := range settings.KubernetesReadback {
-		target := store.FenceTarget{Kind: "workloads", TargetID: cfg.EvidenceTargetID}
-		workload := store.FenceTarget{Kind: "workloads", TargetID: cfg.WorkloadTargetID}
-		route := store.FenceTarget{Kind: "routes", TargetID: cfg.RouteTargetID}
-		if !targets[target] || !targets[workload] || (cfg.WorkloadCommandOwner == nil && !targets[route]) {
-			return nil, errors.New("Kubernetes readback requires the installed protected targets for its slot")
-		}
-		scope, key, object, err := cfg.deploymentPin(c.InstallationID)
-		if err != nil {
-			return nil, err
-		}
+	for _, b := range bindings {
 		var reader deploymentStatusVerifier
-		if cfg.WorkloadCommandOwner != nil {
-			reader, err = cfg.openOrdinary(scope, key, object)
+		if b.cfg.WorkloadCommandOwner != nil {
+			reader, err = b.cfg.openOrdinary(b.scope, b.key, b.object, b.client(tasks))
 		} else {
-			reader, err = cfg.openRouted(scope, key, object)
+			reader, err = b.cfg.openRouted(b.scope, b.key, b.object, b.client(tasks))
 		}
 		if err != nil {
 			return nil, err
 		}
-		slot := kubernetesStatusSlot{
-			target: target, address: key.Address, componentID: scope.ComponentID,
-			routeID: cfg.RouteID, routeVersion: cfg.RouteVersion,
-			clusterID: object.ClusterID, namespaceUID: object.NamespaceUID, deploymentUID: object.UID,
-		}
-		if _, duplicate := verifier.slots[slot]; duplicate {
-			return nil, errors.New("duplicate Kubernetes readback binding for one Deployment")
-		}
-		verifier.slots[slot] = reader
+		verifier.slots[b.slot] = reader
 	}
 	return verifier, nil
 }
@@ -129,6 +107,7 @@ func (cfg kubernetesStatusReadbackConfig) deploymentPin(installation string) (de
 	}
 	budget := cfg.Timeout.Value()
 	if !scope.valid() || !jwsv1.ValidID(cfg.WorkloadOwnerID) || !jwsv1.ValidID(slot.DeploymentUID) ||
+		!jwsv1.ValidID(slot.ServiceAccountUID) || len(slot.SelectorLabels) == 0 ||
 		!jwsv1.ValidID(slot.NamespaceUID) || !jwsv1.ValidID(slot.DeploymentName) || budget <= 0 || budget > 3*time.Second {
 		return deploymentReadbackScope{}, workloadfence.Key{}, workloadfence.Object{},
 			errors.New("Kubernetes status readback requires an exact pinned Deployment slot and timeout up to 3s")
@@ -140,23 +119,14 @@ func (cfg kubernetesStatusReadbackConfig) deploymentPin(installation string) (de
 }
 
 func (cfg kubernetesStatusReadbackConfig) openRouted(scope deploymentReadbackScope, key workloadfence.Key,
-	object workloadfence.Object) (routedDeploymentReadback, error) {
+	object workloadfence.Object, kubernetes deploymentReadbackClient) (routedDeploymentReadback, error) {
 	route := routeledger.Scope{InstallationID: key.InstallationID, TargetID: cfg.RouteTargetID,
 		RouteID: cfg.RouteID, RouteVersion: cfg.RouteVersion, Address: key.Address}
-	if !route.Valid() || cfg.KubernetesOwner.PeerURI == cfg.RouteOwner.PeerURI {
-		return routedDeploymentReadback{}, errors.New("Kubernetes status readback requires a pinned Deployment slot, a route and distinct owner peers")
+	if !route.Valid() || kubernetes == nil {
+		return routedDeploymentReadback{}, errors.New("Kubernetes status readback requires a pinned Deployment slot and route")
 	}
 	budget := cfg.Timeout.Value()
-	kubeTransport, err := loadWorkloadOwnerTransport(cfg.KubernetesOwner, budget, cfg.KubernetesOwner.PeerURI, cfg.RouteOwner.PeerURI)
-	if err != nil {
-		return routedDeploymentReadback{}, err
-	}
-	routeTransport, err := loadWorkloadOwnerTransport(cfg.RouteOwner, budget, cfg.KubernetesOwner.PeerURI, cfg.RouteOwner.PeerURI,
-		kubeTransport.ClientCertificate.Leaf.URIs[0].String())
-	if err != nil {
-		return routedDeploymentReadback{}, err
-	}
-	kubernetes, err := newDeploymentReadbackClient(kubeTransport)
+	routeTransport, err := loadWorkloadOwnerTransport(cfg.RouteOwner, budget, cfg.RouteOwner.PeerURI)
 	if err != nil {
 		return routedDeploymentReadback{}, err
 	}
@@ -168,13 +138,6 @@ func (cfg kubernetesStatusReadbackConfig) openRouted(scope deploymentReadbackSco
 		scope: scope, route: route, timeout: budget, applied: applied, kubernetes: kubernetes,
 		workload: key, object: object,
 	}, nil
-}
-
-func newDeploymentReadbackClient(transport ownerhttp.Config) (*ownerhttp.Client, error) {
-	transport.Path = deploymentReadbackPath
-	transport.RequestLimit, transport.ResponseLimit = 8<<10, 64<<10
-	transport.MinTLSVersion = tls.VersionTLS13
-	return ownerhttp.New(transport)
 }
 
 func (e *kubernetesStatusEvidence) VerifyCurrentWorkload(ctx context.Context, query statusevidence.CurrentWorkload) error {
@@ -271,14 +234,9 @@ func prepareDeploymentReadback(query statusevidence.CurrentWorkload, scope deplo
 
 func observeDeployment(ctx context.Context, kubernetes deploymentReadbackClient, object workloadfence.Object,
 	request deploymentReadbackRequest) ([]deploymentReadbackPod, error) {
-	rawRequest, err := json.Marshal(request)
-	if err != nil {
-		return nil, errUnavailableDeploymentObservation
-	}
 	started := time.Now()
-	raw, err := kubernetes.Post(ctx, rawRequest)
-	var response deploymentReadbackResponse
-	if err != nil || decodeStrictJSON(raw, &response, "deployment readback response") != nil || ctx.Err() != nil {
+	response, err := kubernetes.Observe(ctx, request)
+	if err != nil || ctx.Err() != nil {
 		return nil, errUnavailableDeploymentObservation
 	}
 	observedAt, err := time.Parse(time.RFC3339Nano, response.ObservedAt)

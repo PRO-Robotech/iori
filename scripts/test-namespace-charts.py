@@ -41,6 +41,7 @@ import proxy as fixture
 import trust_manager_fixture as trust
 import bao_install as applications
 import accept_openbao_kind as acceptance
+from cold_install_values import install_api_runtime_fixture, install_openbao_ca
 
 kaname_spec = spec_from_file_location("kaname_release_fixture", SOURCE / "deploy/platform/kaname/tests/render.py")
 kaname_fixture = module_from_spec(kaname_spec)
@@ -62,6 +63,7 @@ TRUST_MANAGER_SUBJECT = {"kind": "ServiceAccount", "name": "trust-manager", "nam
 PUBLIC_CNPG_OWNERS = {"iori": "iori_migrate", "kaname": "kaname_migrator"}
 CERTIFICATE_VERIFY_RELEASES = {"iori", "kaname", "oci-publish"}
 KANAME_POSTGRES_CA = "kaname-postgres.ca.crt"
+FIXED_SLOT_RBAC = "iori-fixed-slot-readback"
 INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
     "d5-lease-client", "owner-control-client", "plan-owner-client",
 )}
@@ -96,6 +98,66 @@ def publication(namespace, release, name, data):
             "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": namespace},
         },
     }
+
+
+def fixed_slot_readback_entries(cluster="fixture-cluster"):
+    entries = []
+    for index in (1, 2):
+        scope = {
+            "accountId": f"acc0000000000000000{index}",
+            "projectId": f"prj0000000000000000{index}",
+            "applicationId": f"iap-0000000000000000{index}",
+            "environmentId": f"ien-0000000000000000{index}",
+            "clusterId": cluster, "componentId": "app", "deploymentName": f"deployment-{index}",
+            "namespaceUid": f"13651b25-4f9a-4735-bfd2-c5bd0e12e56{index}",
+            "serviceAccountUid": f"23651b25-4f9a-4735-bfd2-c5bd0e12e56{index}",
+            "deploymentUid": f"33651b25-4f9a-4735-bfd2-c5bd0e12e56{index}",
+            "selectorLabels": {"app.kubernetes.io/name": f"deployment-{index}"},
+        }
+        entries.append({"evidenceTargetId": "workload-evidence", "workloadTargetId": "workload",
+                        "workloadOwnerId": "deployment-owner", "timeout": "2s", "slot": scope,
+                        "workloadCommandOwner": {
+                            "origin": "https://workload-owner.prt-iori.svc",
+                            "peerUri": "spiffe://iori.test/owner/workloads",
+                            "tls": {"caFile": "/var/run/iori/api/backend-servers-ca.crt",
+                                    "certificateFile": "/var/run/iori/api/api-to-fence.crt",
+                                    "keyFile": "/var/run/iori/api/api-to-fence.key"},
+                        }})
+    return entries
+
+
+def install_fixed_slot_api_prerequisites(test):
+    standalone = fixture.ProxyRenderTests()
+    standalone.server = test.server
+    standalone.work = test.work
+    standalone.kubeconfig = test.kubeconfig
+    values = install_api_runtime_fixture(standalone)
+    install_openbao_ca(standalone)
+    return values | {"kindApplication": {"enabled": False, "unifiedInstallation": False}}
+
+
+def fixed_slot_api_inputs(values, evidence, *, runtime=None):
+    config = {"version": 1, "installationId": "iori-mvp", "platform": {"evidence": evidence}}
+    if runtime is not None:
+        config["runtime"] = runtime
+    return values | {"api": values["api"] | {"materialFiles": {"config.json": json.dumps(config)}}}
+
+
+@contextmanager
+def kind_fixed_slot_readback(entries):
+    original = charts.members
+
+    def with_readback(source, item, **options):
+        members = original(source, item, **options)
+        if item.domain == "iori":
+            path = "files/kind/api.yaml"
+            config = yaml.safe_load(members[path])
+            config["platform"]["evidence"]["kubernetesReadback"] = entries
+            members[path] = yaml.safe_dump(config).encode()
+        return members
+
+    with patch.object(charts, "members", side_effect=with_readback):
+        yield
 
 
 def service(namespace, name, vip, port, port_name, target):
@@ -449,6 +511,8 @@ class NamespaceChartTests(unittest.TestCase):
                     actors = ["iori-controller"]
                     self.assertEqual(doc["subjects"], [{"kind": "ServiceAccount", "name": name, "namespace": "prt-iori"}
                                                        for name in actors])
+            elif domain == "iori" and key[0] in {"Role", "RoleBinding"} and key[1].startswith(FIXED_SLOT_RBAC + "-"):
+                self.assertEqual(meta.get("namespace"), key[1].removeprefix(FIXED_SLOT_RBAC + "-"))
             elif fence and meta.get("namespace") == "prt-cnpg" and key in {
                 ("ConfigMap", "iori-cnpg-writer-fence-canary"), ("Role", "iori-cnpg-writer-fence"),
                 ("RoleBinding", "iori-cnpg-writer-fence"),
@@ -1219,6 +1283,82 @@ class NamespaceChartTests(unittest.TestCase):
             with self.subTest(caller=caller), patch.object(charts, "members", side_effect=members_with_collision):
                 self.render("iori", values=values,
                             error="runtime readers require identities separate from existing API projection callers")
+
+    def test_fixed_slot_readback_installs_only_scoped_kubernetes_access(self):
+        entries = fixed_slot_readback_entries()
+        base = install_fixed_slot_api_prerequisites(self)
+        without_readback = self.render("iori", values=fixed_slot_api_inputs(base, {}))
+        empty = self.render("iori", values=fixed_slot_api_inputs(base, {"kubernetesReadback": []}))
+        self.assertEqual(empty.keys(), without_readback.keys())
+        for label, docs in (("absent", without_readback), ("empty", empty)):
+            with self.subTest(profile=label):
+                pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+                self.assertEqual([c["name"] for c in pod["containers"]], ["iori-api"])
+                self.assertNotIn("observations", {v["name"] for v in pod["volumes"]})
+                self.assertFalse(any(name.startswith(FIXED_SLOT_RBAC) for _, name in docs))
+
+        values = fixed_slot_api_inputs(base, {"kubernetesReadback": entries})
+        docs = self.render("iori", values=values)
+        config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertEqual(config["platform"]["evidence"]["kubernetesReadback"], entries)
+        self.assertEqual(set(docs) - {
+            ("ClusterRole", FIXED_SLOT_RBAC), ("ClusterRoleBinding", FIXED_SLOT_RBAC),
+            *((kind, f"{FIXED_SLOT_RBAC}-{entry['slot']['accountId']}")
+              for kind in ("Role", "RoleBinding") for entry in entries),
+        }, without_readback.keys())
+        role = docs["ClusterRole", FIXED_SLOT_RBAC]
+        self.assertEqual(role["rules"], [{
+            "apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
+            "resourceNames": [entry["slot"]["accountId"] for entry in entries],
+        }])
+        bindings = [("ClusterRoleBinding", FIXED_SLOT_RBAC, "ClusterRole")]
+        for entry in entries:
+            slot = entry["slot"]
+            name = f"{FIXED_SLOT_RBAC}-{slot['accountId']}"
+            bindings.append(("RoleBinding", name, "Role"))
+            role = docs["Role", name]
+            self.assertEqual(role["metadata"]["namespace"], slot["accountId"])
+            self.assertEqual(role["rules"], [
+                {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get"],
+                 "resourceNames": [slot["applicationId"]]},
+                {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"],
+                 "resourceNames": [slot["deploymentName"]]},
+                {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+                {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
+            ])
+        for kind, name, role_kind in bindings:
+            binding = docs[kind, name]
+            self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": role_kind, "name": name})
+            self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])
+        duplicate = {"components": [docs["ClusterRole", FIXED_SLOT_RBAC]]}
+        self.render("iori", values=values | duplicate, error="fixed-slot Kubernetes readback RBAC cannot also be configured through components")
+
+    def test_fixed_slot_readback_requires_the_installed_cluster(self):
+        entries = fixed_slot_readback_entries()
+        mixed = [entries[0], fixed_slot_readback_entries("different-cluster")[1]]
+        base = install_fixed_slot_api_prerequisites(self)
+        self.render("iori", values=fixed_slot_api_inputs(base, {"kubernetesReadback": mixed}),
+                    error="requires all slots to use a single installed Kubernetes clusterId")
+        self.render("iori", values=fixed_slot_api_inputs(base, {"kubernetesReadback": entries},
+                                                        runtime={"victoria": {"clusterId": "different-cluster"}}),
+                    error="clusterId must match the installed cluster profiles")
+
+    def test_fixed_slot_readback_reuses_current_kind_observation_permissions(self):
+        values = self.iori_inputs()
+        base = self.render("iori", values=values)
+        full = fixed_slot_readback_entries("iori-kind")
+        for entries in (full, full[:1]):
+            with self.subTest(slots=len(entries)), kind_fixed_slot_readback(entries):
+                docs = self.render("iori", values=values)
+                self.assertEqual(docs.keys(), base.keys())
+                self.assertEqual(docs["Deployment", "iori-api"], base["Deployment", "iori-api"])
+                for kind in ("ClusterRole", "ClusterRoleBinding"):
+                    key = kind, "iori-workload-fence-observations"
+                    self.assertEqual(docs[key], base[key])
+                config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+                self.assertEqual(config["platform"]["evidence"]["kubernetesReadback"], entries)
+        with kind_fixed_slot_readback(fixed_slot_readback_entries("different-cluster")):
+            self.render("iori", values=values, error="requires clusterId iori-kind with workload observations")
 
     def test_iori(self):
         docs = self.render("iori", values=self.iori_inputs())

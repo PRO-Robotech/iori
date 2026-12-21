@@ -397,11 +397,6 @@ func TestWorkloadObservationProfileSeparatesDirectAndPublishedReads(t *testing.T
 		name   string
 		change func(*deploymentReadbackConfiguration)
 	}{
-		{"direct credential", func(p *deploymentReadbackConfiguration) {
-			p.Kubernetes = &samplerKubernetes{TokenFile: "/run/kube-token"}
-		}},
-		{"empty direct profile", func(p *deploymentReadbackConfiguration) { p.Kubernetes = &samplerKubernetes{} }},
-		{"fixed slot", func(p *deploymentReadbackConfiguration) { p.Slot = &effectSlot{} }},
 		{"wrong origin", func(p *deploymentReadbackConfiguration) {
 			p.ControllerObservations.Owner.Origin = "https://kubernetes.default.svc"
 		}},

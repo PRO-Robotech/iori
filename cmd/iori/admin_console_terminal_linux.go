@@ -106,14 +106,24 @@ func (t *adminConsoleTerminal) inputQueueEmpty() bool {
 	}
 	// A PTY write can still be on its way to the line discipline when
 	// TIOCINQ reports zero. Poll first so pending input is accounted for.
-	// Never consume typeahead here or enable display on a poll error.
+	// Retry interrupted checks. Other errors keep input hidden.
 	fd := int(t.input.Fd())
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	if n, err := unix.Poll(fds, 0); err != nil || n != 0 {
-		return false
+	for t.ctx.Err() == nil {
+		n, err := unix.Poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n != 0 {
+			return false
+		}
+		queued, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err == nil && queued == 0
 	}
-	queued, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
-	return err == nil && queued == 0
+	return false
 }
 
 func (t *adminConsoleTerminal) ReadLine(mode string) ([]byte, error) {

@@ -191,7 +191,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 			return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 		}
 		planner = plans
-		statusEvidence, err = config.loadKubernetesStatusReadback(evidence)
+		statusEvidence, err = config.loadKubernetesStatusReadback(evidence, tasks)
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure Kubernetes status readback: %w", err)
 		}

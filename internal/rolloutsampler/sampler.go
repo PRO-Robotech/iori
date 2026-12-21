@@ -171,7 +171,7 @@ func (s *Sampler) beginObservation(ctx context.Context, request Request) (observ
 			deploymentrender.LaunchPlanAnnotation:    plan.LaunchPlanDigest,
 		},
 	}
-	first, err := s.deployment.Observe(ctx, kubeQuery)
+	first, err := s.observeDeployment(ctx, kubeQuery)
 	ready := len(first.Pods)
 	if err != nil || first.ClusterID != cfg.Deployment.ClusterID || string(first.NamespaceUID) != cfg.Deployment.NamespaceUID ||
 		string(first.DeploymentUID) != cfg.Deployment.UID || len(first.Cohort) != int(request.Replicas) ||
@@ -196,7 +196,7 @@ func (s *Sampler) beginObservation(ctx context.Context, request Request) (observ
 }
 
 func (s *Sampler) finishObservation(ctx context.Context, bracket observationBracket, at, expiresAt time.Time, sourceID string) (Observation, error) {
-	if at.Before(bracket.notBefore) || at.After(time.Now()) {
+	if at.Before(bracket.notBefore) || !at.After(bracket.first.ObservedAt) || at.After(time.Now()) {
 		return Observation{}, ErrUnavailable
 	}
 	query := effectreadback.WorkloadSnapshotQuery{WorkloadSelection: bracket.selection, ObservedAt: at}
@@ -207,8 +207,8 @@ func (s *Sampler) finishObservation(ctx context.Context, bracket observationBrac
 	if sourceID != "" && source.SnapshotID != sourceID {
 		return Observation{}, ErrUnavailable
 	}
-	last, err := s.deployment.Observe(ctx, bracket.kubeQuery)
-	if err != nil || !reflect.DeepEqual(bracket.first, last) {
+	last, err := s.observeDeployment(ctx, bracket.kubeQuery)
+	if err != nil || last.ObservedAt.Before(at) || !sameDeploymentFacts(bracket.first, last) {
 		return Observation{}, ErrUnavailable
 	}
 	confirmed, err := s.applied.ReadAppliedSlot(ctx, s.config.Route, bracket.edit.Fence, s.config.Workload.TargetID)
@@ -224,6 +224,25 @@ func (s *Sampler) finishObservation(ctx context.Context, bracket observationBrac
 		return Observation{}, ErrUnavailable
 	}
 	return Observation{Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: slices.Clone(bracket.selection.InstanceIDs)}, SnapshotID: snapshot.SnapshotID}, nil
+}
+
+func (s *Sampler) observeDeployment(ctx context.Context, query kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
+	startedAt := time.Now()
+	observation, err := s.deployment.Observe(ctx, query)
+	if err != nil || observation.ObservedAt.Before(startedAt) || observation.ObservedAt.After(time.Now()) ||
+		observation.OpeningPodListVersion == "" || observation.ClosingPodListVersion == "" {
+		return kubeobserve.RoutedDeploymentObservation{}, ErrUnavailable
+	}
+	return observation, nil
+}
+
+func sameDeploymentFacts(first, last kubeobserve.RoutedDeploymentObservation) bool {
+	// These fields describe the reads and collection snapshots. Compare
+	// the exact object versions and all other facts about the workload.
+	first.ObservedAt, last.ObservedAt = time.Time{}, time.Time{}
+	first.OpeningPodListVersion, last.OpeningPodListVersion = "", ""
+	first.ClosingPodListVersion, last.ClosingPodListVersion = "", ""
+	return reflect.DeepEqual(first, last)
 }
 
 func (s *Sampler) readRuntime(ctx context.Context, query effectreadback.WorkloadSnapshotQuery) (*effectreadback.WorkloadSnapshot, error) {

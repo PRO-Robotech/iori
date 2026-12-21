@@ -74,7 +74,7 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"standalone consumer check retired", []string{"wait-platform-key-consumer", "prt-iori"}, 2, "usage: iori-adapter"},
 		{"proxy", []string{"proxy", "--config", cfg}, 1, "proxy configuration has an unknown JSON property"},
 		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},
-		{"kubernetes", []string{"kubernetes", "--config", cfg}, 1, "Kubernetes readback configuration has an unknown JSON property"},
+		{"standalone Kubernetes readback retired", []string{"kubernetes", "--config", cfg}, 2, usage},
 		{"retired database declaration listener", []string{"database-reference", "--config", cfg}, 2, usage},
 		{"retired route listener", []string{"route-reference", "--config", cfg}, 2, "usage: iori-adapter"},
 		{"route reference controller", []string{"route-reference-controller", "--config", cfg}, 1, "route reference configuration has an unknown JSON property"},

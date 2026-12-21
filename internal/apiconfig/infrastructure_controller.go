@@ -31,6 +31,7 @@ const (
 	controlFence         = "writer-fence"
 	controlTenant        = "log-tenant"
 	controlWorkload      = "workload-observation"
+	controlDeployment    = "fixed-deployment"
 	controlDelivery      = "delivery-observation"
 	controlDatabaseLogin = "database-data-login"
 	controlVaultProof    = "vault-projection-proof"
@@ -39,6 +40,7 @@ const (
 // The controller derives endpoints, Kubernetes objects and credentials from
 // its own mounts. Incoming tasks cannot select another object or address.
 type infrastructureRequest struct {
+	Deployment                    *fixedDeploymentTask     `json:",omitempty"`
 	Delivery                      *deliveryObservationTask `json:",omitempty"`
 	VaultProof                    *vaultProofRequest       `json:",omitempty"`
 	DatabaseLogin                 *databaseLoginIntent     `json:",omitempty"`
@@ -52,10 +54,11 @@ type infrastructureRequest struct {
 }
 
 type infrastructureResult struct {
-	Delivery                          *deliveryObservationResult `json:",omitempty"`
-	VaultProof                        *vaultProofResult          `json:",omitempty"`
-	Workload                          *workloadFactPublication   `json:",omitempty"`
-	Profile                           *cnpgProfilePublication    `json:",omitempty"`
+	Deployment                        *fixedDeploymentPublication `json:",omitempty"`
+	Delivery                          *deliveryObservationResult  `json:",omitempty"`
+	VaultProof                        *vaultProofResult           `json:",omitempty"`
+	Workload                          *workloadFactPublication    `json:",omitempty"`
+	Profile                           *cnpgProfilePublication     `json:",omitempty"`
 	Operation                         string
 	Serving, Reader, Verifier, Target [sha256.Size]byte
 	Epoch                             *cnpgKindWriterFenceEpoch
@@ -65,6 +68,7 @@ type infrastructureResult struct {
 }
 
 type infrastructureReconciler struct {
+	deployments fixedDeploymentReaders
 	podReaders  scopedPodReaders
 	readers     deliveryReaderGrants
 	proof       *vaultProofController
@@ -80,6 +84,10 @@ func (c Config) usesControllerProof() bool {
 }
 
 func (c Config) needsInfrastructureController() bool {
+	return len(c.Platform.Evidence.KubernetesReadback) > 0 || c.needsKindInfrastructure()
+}
+
+func (c Config) needsKindInfrastructure() bool {
 	return c.CNPGKindWriterFence != nil || c.Runtime.Victoria != nil || c.WorkloadObservations != nil || c.usesControllerProof()
 }
 
@@ -96,7 +104,8 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 	defer clear(raw)
 	var cfg Config
 	// Do not resolve the server's key or credential references in this process.
-	if decodeConfig(raw, &cfg) != nil || cfg.Version != 1 || cfg.InstallationID != "iori-mvp" ||
+	if decodeConfig(raw, &cfg) != nil || cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) ||
+		(cfg.needsKindInfrastructure() && cfg.InstallationID != "iori-mvp") ||
 		!cfg.needsInfrastructureController() {
 		return dborderowner.ErrInvalid
 	}
@@ -123,6 +132,14 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 			return err
 		}
 		defer controller.fence.stop()
+	}
+	if len(cfg.Platform.Evidence.KubernetesReadback) > 0 {
+		deployments, closeReaders, err := cfg.openFixedDeployments("https://kubernetes.default.svc", mount+"kube-ca.crt", mount+"token")
+		if err != nil {
+			return err
+		}
+		defer closeReaders()
+		controller.deployments = deployments
 	}
 	if cfg.usesControllerProof() {
 		controller.proof = newVaultProofController(cfg.InstallationID)
@@ -191,11 +208,24 @@ func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, co
 		(q.DatabaseLogin != nil) != (q.Operation == controlDatabaseLogin) ||
 		(q.VaultProof != nil) != (q.Operation == controlVaultProof) ||
 		(q.Delivery != nil) != (q.Operation == controlDelivery) ||
+		(q.Deployment != nil) != (q.Operation == controlDeployment) ||
 		(q.Workload != nil) != (q.Operation == controlWorkload) || (confirm != nil) != (q.Operation == controlFence || q.Operation == controlDatabaseLogin) {
 		return nil, dborderowner.ErrDenied
 	}
 	result := infrastructureResult{Operation: q.Operation}
 	var empty [sha256.Size]byte
+	if q.Operation == controlDeployment {
+		if q.ServingPin != empty || q.PeerPin != empty || q.Query != nil || q.RegistryUID != "" ||
+			q.Account != "" || q.Project != "" || q.Application != "" {
+			return nil, dborderowner.ErrDenied
+		}
+		publication, err := c.deployments.observe(ctx, *q.Deployment)
+		if err != nil {
+			return nil, err
+		}
+		result.Deployment = &publication
+		return json.Marshal(result)
+	}
 	if q.Operation == controlVaultProof {
 		if c.proof == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
 			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {

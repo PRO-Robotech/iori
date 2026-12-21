@@ -31,7 +31,9 @@ func publishedInfrastructure(ctx context.Context, tasks *controlpull.Queue, q in
 	}
 	reply, err := tasks.Exchange(ctx, raw, confirm)
 	if err != nil || ctx.Err() != nil || !decodeDatabaseOwnerPacket(reply, &result) ||
-		result.Operation != q.Operation || result.Serving != q.ServingPin {
+		result.Operation != q.Operation || result.Serving != q.ServingPin ||
+		(result.Deployment != nil) != (q.Operation == controlDeployment) ||
+		(result.Deployment != nil && result != (infrastructureResult{Operation: controlDeployment, Deployment: result.Deployment})) {
 		return infrastructureResult{}, dborderowner.ErrUnavailable
 	}
 	return result, nil

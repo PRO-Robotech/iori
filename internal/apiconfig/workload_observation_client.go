@@ -36,7 +36,7 @@ type workloadObservationClient struct {
 
 func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope, error) {
 	p, f := cfg.ControllerObservations, cfg.Fence
-	if p == nil || f == nil || cfg.Kubernetes != nil || cfg.Slot != nil {
+	if p == nil || f == nil {
 		return workloadFactScope{}, workloadfence.ErrInvalid
 	}
 	s := workloadFactScope{Local: p.LocalController, Installation: cfg.InstallationID, Target: cfg.TargetID, JobTarget: p.JobTargetID, Controller: f.ControllerID,

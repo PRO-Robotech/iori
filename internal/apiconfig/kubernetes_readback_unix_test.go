@@ -6,11 +6,11 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -18,8 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 type deploymentObserverFunc func(context.Context, kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error)
@@ -28,53 +30,66 @@ func (f deploymentObserverFunc) Observe(ctx context.Context, query kubeobserve.R
 	return f(ctx, query)
 }
 
-func TestKubernetesReadbackRestrictsDirectReadsToStandaloneSlot(t *testing.T) {
+func TestKubernetesReadbackRejectsDirectCredentialsInAllModes(t *testing.T) {
+	const peer = "spiffe://test/iori/api"
 	dir := protectedFixtureDir(t)
-	caFile, caKey := writeTLSFiles(t, dir)
-	listener := effectTestCertificate(t, dir, caFile, caKey, "slot-server", "spiffe://test/iori/slot", x509.ExtKeyUsageServerAuth, 2)
-	cfg := map[string]any{
-		"version": 1, "installationId": "installation", "targetId": "target", "timeout": "1s",
-		"listener": workloadReadbackListener{
-			CallerURI: "spiffe://test/iori/api",
-			Listen: ControllerListener{
-				Address: ":443", ClientCAFile: caFile, CertificateFile: listener.CertificateFile, KeyFile: listener.KeyFile,
-			},
-		},
-		"kubernetes": samplerKubernetes{
-			Origin: "https://kubernetes.default.svc", CAFile: caFile, TokenFile: dir + "/kube-token",
-		},
-		"slot": effectSlot{
-			AccountID: "account", ProjectID: "project", ApplicationID: "app", EnvironmentID: "environment",
-			ComponentID: "component", ClusterID: "cluster", NamespaceUID: "namespace", ServiceAccountUID: "service-account",
-			DeploymentName: "environment", DeploymentUID: "deployment", SelectorLabels: map[string]string{"app": "app"},
-		},
-	}
-	write := func(name string) string {
+	write := func(t *testing.T, endpoint *workloadObservationEndpoint, extra map[string]any) string {
 		t.Helper()
-		raw, err := json.Marshal(cfg)
+		data := map[string]any{"version": 1, "installationId": "iori-mvp", "targetId": "initial-workload", "timeout": "3s"}
+		if endpoint != nil {
+			data["controllerObservations"] = endpoint
+			data["fence"] = map[string]any{"controllerId": "svaf64f2e840c05dbaf8",
+				"install": installationFenceReadback{ClusterID: kindDeliveryCluster, SystemAccountID: "acc1a18042d81fb438d6", ReaderURIs: []string{peer}}}
+		} else {
+			data["listener"] = workloadReadbackListener{CallerURI: peer}
+		}
+		for k, v := range extra {
+			data[k] = v
+		}
+		raw, err := json.Marshal(data)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return writeFile(t, dir, name, raw, 0400)
+		return writeFile(t, dir, strings.ReplaceAll(t.Name(), "/", "-")+".json", raw, 0400)
 	}
-
-	path := write("slot.json")
-	server, release, err := OpenKubernetesReadback(t.Context(), path)
-	if err != nil || server == nil || server.Handler == nil || release == nil {
-		t.Fatalf("standalone readback could not open: %v", err)
-	}
-	release()
-	if _, _, err := OpenKubernetesReadback(WithProxyAPIs(t.Context()), path); err == nil || !strings.Contains(err.Error(), "standalone adapter") {
-		t.Fatalf("proxy did not reject fixed-slot readback: %v", err)
-	}
-
-	delete(cfg, "slot")
-	cfg["fence"] = map[string]any{"controllerId": "controller", "install": map[string]any{
-		"clusterId": "cluster", "systemAccountId": "system",
+	remote := &workloadObservationEndpoint{NodeName: "iori-rollout-control-plane", Owner: ReadOwner{
+		Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer,
+		TLS: MTLS{CAFile: "/run/ca.crt", CertificateFile: "/run/client.crt", KeyFile: "/run/client.key"},
 	}}
-	if _, err := loadKubernetesReadbackConfiguration(write("legacy-fence.json")); err == nil ||
-		!strings.Contains(err.Error(), "requires controller observations") {
-		t.Fatalf("installation fence did not reject direct readback: %v", err)
+	local := &workloadObservationEndpoint{LocalController: true, NodeName: "iori-rollout-control-plane"}
+	for _, source := range []struct {
+		name     string
+		endpoint *workloadObservationEndpoint
+	}{
+		{name: "published observations", endpoint: remote},
+		{name: "partial Kind local controller", endpoint: local},
+		{name: "retired direct profile"},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			if source.endpoint != nil {
+				got, err := loadKubernetesReadbackConfiguration(write(t, source.endpoint, nil))
+				if err != nil || got.ControllerObservations == nil || *got.ControllerObservations != *source.endpoint {
+					t.Fatalf("controller observation profile rejected: %v", err)
+				}
+			}
+			jwt := map[string]any{"origin": "https://kubernetes.default.svc", "tokenFile": "/run/kube-token"}
+			for name, fields := range map[string]map[string]any{
+				"fixed slot":                    {"slot": map[string]any{}},
+				"Kubernetes JWT":                {"kubernetes": jwt},
+				"empty direct profile":          {"kubernetes": map[string]any{}},
+				"fixed slot and Kubernetes JWT": {"slot": map[string]any{}, "kubernetes": jwt},
+			} {
+				t.Run(name, func(t *testing.T) {
+					path := write(t, source.endpoint, fields)
+					for _, ctx := range []context.Context{t.Context(), WithProxyAPIs(t.Context())} {
+						if server, release, err := OpenKubernetesReadback(ctx, path); err == nil ||
+							!strings.Contains(err.Error(), "unknown JSON property") || server != nil || release != nil {
+							t.Fatalf("direct Kubernetes profile reached listener initialization: %v", err)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -89,7 +104,6 @@ func TestInstallationFenceReadbackPreservesReaderPins(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		count  int
-		slot   *effectSlot
 		caller string
 		allow  bool
 	}{
@@ -98,14 +112,13 @@ func TestInstallationFenceReadbackPreservesReaderPins(t *testing.T) {
 		{name: "four installed readers", count: 4, allow: true},
 		{name: "no readers"},
 		{name: "extra reader", count: 5},
-		{name: "static slot", count: 4, slot: &effectSlot{}},
 		{name: "static caller", count: 4, caller: peers[0]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pins := peers[:tc.count]
 			cfg := deploymentReadbackConfiguration{
-				Slot: tc.slot, Listener: workloadReadbackListener{CallerURI: tc.caller},
-				Fence: &deploymentFenceReadback{Install: installationFenceReadback{ReaderURIs: pins}},
+				Listener: workloadReadbackListener{CallerURI: tc.caller},
+				Fence:    &deploymentFenceReadback{Install: installationFenceReadback{ReaderURIs: pins}},
 			}
 			got, err := cfg.readerURIs()
 			if tc.allow {
@@ -119,8 +132,52 @@ func TestInstallationFenceReadbackPreservesReaderPins(t *testing.T) {
 	}
 }
 
-func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
+type retiredDeploymentReadbackJournal struct{}
+
+func (retiredDeploymentReadbackJournal) Read(context.Context, workloadfence.Key, string) (workloadfence.Snapshot, error) {
+	return workloadfence.Snapshot{}, workloadfence.ErrUnavailable
+}
+
+func TestInstallationFenceReadbackRejectsRetiredDeploymentEndpoint(t *testing.T) {
 	const peer = "spiffe://test/iori/api"
+	reader, err := workloadfence.NewInstallationOpenFenceReader("installation", "target", "controller", "cluster",
+		"acc00000000000000001", retiredDeploymentReadbackJournal{},
+		func(context.Context, workloadfence.Key, workloadfence.Object) (workloadfence.ObjectState, error) {
+			t.Fatal("retired endpoint contacted the infrastructure controller")
+			return workloadfence.ObjectState{}, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := effectreadback.NewInstallationOpenWorkloadFenceHandler([]string{peer}, reader, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := launchAdmissionTestPeer(t, peer, time.Now().Add(time.Hour))
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{path: "/v1/kubernetes/deployment:observe", want: http.StatusNotFound},
+		{path: "/v1/readback", want: http.StatusBadRequest},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			req.TLS = &tls.ConnectionState{
+				HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}},
+			}
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != tc.want {
+				t.Fatalf("response %d, want %d: %s", res.Code, tc.want, res.Body)
+			}
+		})
+	}
+}
+
+func TestObserveFixedDeploymentBindsScopeAndImage(t *testing.T) {
 	now := time.Now().UTC()
 	scope := deploymentReadbackScope{
 		InstallationID: "installation", TargetID: "target", AccountID: "account", ProjectID: "project",
@@ -132,34 +189,48 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 		CommandMarker: "cmd-" + strings.Repeat("a", 64), ManifestReference: "registry.example/app@" + digest,
 		LaunchPlanDigest: digest, ProfileDigest: "sha256:" + strings.Repeat("b", 64),
 	}
-	api := launchAdmissionTestPeer(t, peer, now.Add(time.Hour))
-	controller := launchAdmissionTestPeer(t, "spiffe://test/iori/controller", now.Add(time.Hour))
-	expired := launchAdmissionTestPeer(t, peer, now.Add(-time.Minute))
 	for _, tc := range []struct {
-		name, method, path string
-		leaf               *x509.Certificate
-		change             func(*deploymentReadbackRequest)
-		want               int
+		name           string
+		change         func(*deploymentReadbackRequest)
+		foreignCluster bool
+		observeErr     error
+		cancel         bool
+		want           error
+		calls          int
 	}{
-		{"sealed report", http.MethodPost, deploymentReadbackPath, api, nil, 200},
-		{"ordinary zero Ready", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Ordinary = true }, 200},
-		{"wrong identity", http.MethodPost, deploymentReadbackPath, controller, nil, 403},
-		{"wrong ordinary identity", http.MethodPost, deploymentReadbackPath, controller, func(r *deploymentReadbackRequest) { r.Ordinary = true }, 403},
-		{"expired identity", http.MethodPost, deploymentReadbackPath, expired, nil, 403},
-		{"other environment", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Scope.EnvironmentID = "other" }, 403},
-		{"tag instead of manifest", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.ManifestReference = "registry.example/app:latest" }, 400},
-		{"replica count cannot wrap", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Replicas = 1<<32 + 2 }, 400},
-		{"get is disabled", http.MethodGet, deploymentReadbackPath, api, nil, 405},
-		{"query is not a selector", http.MethodPost, deploymentReadbackPath + "?namespace=other", api, nil, 404},
+		{name: "sealed report", calls: 1},
+		{name: "ordinary zero Ready", change: func(r *deploymentReadbackRequest) { r.Ordinary = true }, calls: 1},
+		{name: "unsupported version", change: func(r *deploymentReadbackRequest) { r.Version++ }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "other environment", change: func(r *deploymentReadbackRequest) { r.Scope.EnvironmentID = "other" }, want: workloadfence.ErrDenied},
+		{name: "tag instead of manifest", change: func(r *deploymentReadbackRequest) { r.ManifestReference = "registry.example/app:latest" }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "replica count cannot wrap", change: func(r *deploymentReadbackRequest) { r.Replicas = 1<<32 + 2 }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "invalid generation", change: func(r *deploymentReadbackRequest) { r.Generation = 0 }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "invalid revision", change: func(r *deploymentReadbackRequest) { r.Revision = 0 }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "invalid plan digest", change: func(r *deploymentReadbackRequest) { r.LaunchPlanDigest = "invalid" }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "invalid profile digest", change: func(r *deploymentReadbackRequest) { r.ProfileDigest = "invalid" }, want: kubeobserve.ErrInvalidRoutedDeploymentQuery},
+		{name: "observer rejects command marker", observeErr: kubeobserve.ErrInvalidRoutedDeploymentQuery, want: kubeobserve.ErrInvalidRoutedDeploymentQuery, calls: 1},
+		{name: "observer unavailable", observeErr: errors.New("observer failed"), want: workloadfence.ErrUnavailable, calls: 1},
+		{name: "foreign cluster observation", foreignCluster: true, want: workloadfence.ErrUnavailable, calls: 1},
+		{name: "canceled before observation", cancel: true, want: context.Canceled},
+		{name: "canceled during observation", cancel: true, want: context.Canceled, calls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := request
 			if tc.change != nil {
 				tc.change(&input)
 			}
-			called := false
-			observer := deploymentObserverFunc(func(_ context.Context, q kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
-				called = true
+			deadline := time.Now().Add(time.Second)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			if tc.cancel && tc.calls == 0 {
+				cancel()
+			}
+			calls := 0
+			observer := deploymentObserverFunc(func(ctx context.Context, q kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
+				calls++
+				if got, ok := ctx.Deadline(); !ok || !got.Equal(deadline) {
+					t.Fatalf("observer lost controller deadline: %v", got)
+				}
 				if q.CommandMarker != request.CommandMarker || q.ManifestReference != request.ManifestReference ||
 					q.Replicas != 2 || q.AllowZeroReady != input.Ordinary || q.Annotations[launchadmission.GenerationAnnotation] != "2" ||
 					q.Annotations[launchadmission.RevisionAnnotation] != "3" ||
@@ -167,38 +238,38 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 					q.Annotations[launchadmission.LaunchPlanAnnotation] != request.LaunchPlanDigest {
 					t.Fatalf("unexpected query: %+v", q)
 				}
+				cluster := scope.ClusterID
+				if tc.foreignCluster {
+					cluster = "foreign"
+				}
+				if tc.cancel {
+					cancel()
+				}
 				return kubeobserve.RoutedDeploymentObservation{
-					ObservedAt: now, ClusterID: "cluster", NamespaceUID: "namespace", DeploymentUID: "deployment",
+					ObservedAt: now, ClusterID: cluster, NamespaceUID: "namespace", ServiceAccountUID: "service-account", DeploymentUID: "deployment",
 					DeploymentResourceVersion: "deploy-version", ReplicaSetUID: "set", ReplicaSetResourceVersion: "set-version",
 					Cohort: []kubeobserve.RoutedDeploymentPodVersion{
 						{Name: "private-pod-name", UID: "pod-a", ResourceVersion: "version-a", Ready: !input.Ordinary},
 						{UID: "pod-b", ResourceVersion: "version-b"},
 					},
-				}, nil
+				}, tc.observeErr
 			})
-			raw, err := json.Marshal(input)
-			if err != nil {
-				t.Fatal(err)
+			reply, err := observeFixedDeployment(ctx, scope, input, observer)
+			if !errors.Is(err, tc.want) || calls != tc.calls {
+				t.Fatalf("observe returned %v with %d calls, want %v with %d calls", err, calls, tc.want, tc.calls)
 			}
-			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(raw))
-			req.Header.Set("Content-Type", "application/json")
-			req.TLS = &tls.ConnectionState{
-				HandshakeComplete: true, PeerCertificates: []*x509.Certificate{tc.leaf}, VerifiedChains: [][]*x509.Certificate{{tc.leaf}},
-			}
-			res := httptest.NewRecorder()
-			deploymentReadbackHandler(scope, peer, observer).ServeHTTP(res, req)
-			if res.Code != tc.want || called != (tc.want == http.StatusOK) || res.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("response: %d %s, contacted observer: %v", res.Code, res.Body, called)
-			}
-			if called {
-				var reply deploymentReadbackResponse
-				err := json.Unmarshal(res.Body.Bytes(), &reply)
-				if err != nil || reply.Scope != scope || reply.Ordinary != input.Ordinary ||
-					reply.ObservedAt != now.Format(time.RFC3339Nano) || reply.DeploymentUID != "deployment" ||
-					len(reply.Pods) != 2 || reply.Pods[0].Ready == input.Ordinary || reply.Pods[1].Ready ||
-					strings.Contains(res.Body.String(), "private-pod-name") {
-					t.Fatalf("invalid deployment observation: %s (%v)", res.Body, err)
+			if tc.want != nil {
+				if reply.Version != 0 || reply.Pods != nil {
+					t.Fatalf("failed observation returned facts: %+v", reply)
 				}
+				return
+			}
+			raw, err := json.Marshal(reply)
+			if err != nil || reply.Scope != scope || reply.Ordinary != input.Ordinary ||
+				reply.ObservedAt != now.Format(time.RFC3339Nano) || reply.DeploymentUID != "deployment" || reply.ServiceAccountUID != "service-account" ||
+				len(reply.Pods) != 2 || reply.Pods[0].Ready == input.Ordinary || reply.Pods[1].Ready ||
+				strings.Contains(string(raw), "private-pod-name") {
+				t.Fatalf("invalid Deployment observation: %+v (%v)", reply, err)
 			}
 		})
 	}

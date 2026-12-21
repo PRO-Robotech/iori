@@ -9,6 +9,7 @@ workloads, credentials and RBAC before container or admission execution.
 """
 
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -610,13 +611,53 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 main["args"] = ["server"]
                 self.assertTrue(any("unapproved infrastructure access" in reason for reason in ownership_violations([product])))
 
+    def test_fixed_slot_kubernetes_credentials_belong_to_the_controller(self):
+        entries = FIXTURE["fixed_slot_readback_entries"]()
+        base = FIXTURE["install_fixed_slot_api_prerequisites"](self)
+        values = FIXTURE["fixed_slot_api_inputs"](base, {"kubernetesReadback": entries})
+        self.render("iori", values=values)
+        docs = self.last_render
+        self.assertFalse(violations := ownership_violations(docs), "\n" + "\n".join(violations))
+        self.assert_fixed_slot_kube_projection(docs, "observations")
+        api, = [doc for doc in docs if doc.key == ("Deployment", "prt-iori", "iori-api")]
+        pod = pod_template(api)["spec"]
+        app = next(c for c in pod["containers"] if c["name"] == "iori-api")
+        app["volumeMounts"].append({"name": "observations", "mountPath": "/var/run/iori/observations", "readOnly": True})
+        self.assertTrue(any("containers/iori-api receives Kubernetes credentials for application startup" in problem
+                            for problem in ownership_violations(docs)))
+
+    def assert_fixed_slot_kube_projection(self, docs, volume):
+        api, = [doc for doc in docs if doc.key == ("Deployment", "prt-iori", "iori-api")]
+        pod = pod_template(api)["spec"]
+        access = RenderedKubernetesAccess(docs)
+        for stage in ("initContainers", "containers", "ephemeralContainers"):
+            for container in pod.get(stage, []):
+                controller = (stage, container["name"]) == ("containers", "iori-infrastructure-controller")
+                mounts = [m for m in container.get("volumeMounts", []) if m["name"] == volume]
+                self.assertEqual(mounts, [{"name": volume, "mountPath": f"/var/run/iori/{volume}", "readOnly": True}]
+                                 if controller else [])
+                self.assertEqual(access.credentials(api, pod, container), controller)
+        projection, = [v["projected"] for v in pod["volumes"] if v["name"] == volume]
+        self.assertEqual(projection["defaultMode"], 0o440)
+        self.assertIn({"serviceAccountToken": {"path": "token", "expirationSeconds": 600}}, projection["sources"])
+        self.assertIn({"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
+                      projection["sources"])
+
     def test_active_release_ownership(self):
         for native in (False, True):
             with self.subTest(profile="iori-database" if native else "iori-base"):
-                docs = list(self.render_releases(native))
+                entries = FIXTURE["fixed_slot_readback_entries"]("iori-kind")
+                readback = FIXTURE["kind_fixed_slot_readback"](entries) if native else nullcontext()
+                with readback:
+                    docs = list(self.render_releases(native))
                 self.assertEqual({doc.domain for doc in docs}, RELEASES)
                 self.assertFalse(violations := ownership_violations(docs), "\n" + "\n".join(violations))
                 if native:
+                    self.assert_fixed_slot_kube_projection(docs, "cnpg-writer-fence")
+                    config, = [doc for doc in docs if doc.key == ("ConfigMap", "prt-iori", "iori-api-config")]
+                    evidence = json.loads(config.data["data"]["config.json"])["platform"]["evidence"]
+                    self.assertEqual(evidence["kubernetesReadback"], entries)
+                    self.assertFalse(any(doc.name.startswith(FIXTURE["FIXED_SLOT_RBAC"]) for doc in docs))
                     platform, = [doc for doc in docs if doc.key == ("Deployment", "prt-openbao", "openbao-platform-controller")]
                     pod = pod_template(platform)["spec"]
                     controller, = pod["initContainers"]
@@ -727,7 +768,8 @@ def load_tests(loader, tests, pattern):
     names = ["test_active_release_ownership", "test_kyverno_registry_helper_isolates_the_api_token",
              "test_no_setup_interpreters_or_cli_in_any_stage",
              "test_application_startup_cannot_receive_a_read_only_kubernetes_token",
-             "test_infrastructure_read_access_is_not_inherited_by_a_product"]
+             "test_infrastructure_read_access_is_not_inherited_by_a_product",
+             "test_fixed_slot_kubernetes_credentials_belong_to_the_controller"]
     return unittest.TestSuite(KindStateOwnershipTests(name) for name in names)
 
 

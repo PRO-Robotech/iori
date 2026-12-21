@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
-	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
 const (
@@ -99,62 +98,17 @@ func TestProxyServesTypedListenersSeparately(t *testing.T) {
 	}
 }
 
-func TestStandaloneKubernetesReadbackServesOnlyItsScope(t *testing.T) {
+func TestProxyRejectsDirectKubernetesReadbackBeforeOpeningUpstream(t *testing.T) {
 	dir := proxyFixtureDir(t)
-	kubeSocket := reserveProxySocket(t)
-	kubeAddress := kubeSocket.Addr().String()
-	listen, kubeTLS := proxyTLSFixture(t, dir, kubeAddress, "readback")
-	path := proxyKubernetesFixture(t, dir, listen, listen.ClientCAFile)
-	server, release, err := apiconfig.OpenKubernetesReadback(t.Context(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(release)
-	kubernetes := proxyHTTPClient(t, kubeTLS)
-	startProxyFixture(t, kubernetes, kubeAddress+proxyReadbackPath, func(ctx context.Context) error {
-		return apiserver.ServeBoundOwner(ctx, kubeSocket, server, "standalone Kubernetes readback")
-	})
-
-	for _, path := range []string{proxyRegistryPath, "/api/v1/namespaces"} {
-		response, err := kubernetes.Get("https://" + kubeAddress + path)
-		proxyRequireStatus(t, response, err, http.StatusNotFound)
-	}
-	_, foreignTLS := proxyTLSFixture(t, dir, kubeAddress, "foreign")
-	wrongIdentity := kubeTLS.Clone()
-	wrongIdentity.Certificates = foreignTLS.Certificates
-	noIdentity := kubeTLS.Clone()
-	noIdentity.Certificates = nil
-	obsoleteTLS := kubeTLS.Clone()
-	obsoleteTLS.MaxVersion = tls.VersionTLS12
-	readbackURL := "https://" + kubeAddress + proxyReadbackPath
-	proxyRejectsTLS(t, readbackURL, wrongIdentity, noIdentity, obsoleteTLS)
-
-	// An otherwise identical request reaches query validation only in the pinned account.
-	for _, check := range []struct {
-		account string
-		want    int
-	}{{"other", http.StatusForbidden}, {"account", http.StatusBadRequest}} {
-		body := fmt.Sprintf(`{"version":1,"scope":{"installationId":"iori","targetId":"target","accountId":%q,
-			"projectId":"project","applicationId":"application","environmentId":"environment",
-			"componentId":"component","clusterId":"cluster"}}`, check.account)
-		response, err := kubernetes.Post(readbackURL, "application/json", strings.NewReader(body))
-		proxyRequireStatus(t, response, err, check.want)
-	}
-}
-
-func TestProxyRejectsStandaloneKubernetesSlotBeforeOpeningUpstream(t *testing.T) {
-	dir := proxyFixtureDir(t)
-	occupied := reserveProxySocket(t)
-	listen, _ := proxyTLSFixture(t, dir, occupied.Addr().String(), "readback")
-	// A valid slot schema with unavailable upstream trust must fail at the proxy role check.
+	listen, _ := proxyTLSFixture(t, dir, ":443", "readback")
 	kubePath := proxyKubernetesFixture(t, dir, listen, filepath.Join(dir, "missing-kube-ca.crt"))
 	path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
 		Name: "readback", Mode: "kubernetes", ConfigFile: kubePath,
 	})
 	err := runProxy(t.Context(), path)
-	const want = `open proxy listener "readback": fixed-slot Kubernetes readback requires a standalone adapter`
+	const want = `open proxy listener "readback": Kubernetes readback configuration has an unknown JSON property`
 	if err == nil || err.Error() != want {
-		t.Fatalf("proxy opened a standalone Kubernetes provider before rejecting it: %v", err)
+		t.Fatalf("proxy opened a Kubernetes provider before rejecting its credentials: %v", err)
 	}
 }
 

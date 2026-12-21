@@ -51,7 +51,7 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 	api := readNativeJobRenderedProfile[Config](t, dir, "fence-infrastructure", nil)
 	apiScope, apiErr := api.workloadObservationScope()
 	fenceScope, fenceErr := fence.observationScope()
-	if apiErr != nil || fenceErr != nil || apiScope != fenceScope || fence.Kubernetes != nil ||
+	if apiErr != nil || fenceErr != nil || apiScope != fenceScope || fence.ControllerObservations == nil ||
 		fenceScope.Installation != controller.InstallationID || fenceScope.Controller != controller.Iori.ControllerID ||
 		fenceScope.SystemAccount != controller.Iori.AccountID {
 		t.Fatalf("inconsistent infrastructure workload observation scope: %v, %v", apiErr, fenceErr)

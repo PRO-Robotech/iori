@@ -29,8 +29,6 @@ func proxyMode(mode string) proxyOpenListener {
 	switch mode {
 	case "registry":
 		return proxyOpener(openRegistry)
-	case "kubernetes":
-		return proxyOpener(apiconfig.OpenKubernetesReadback)
 	case "openbao-user":
 		return proxyOpener(apiconfig.OpenVaultRoute)
 	case apiconfig.ProxyVaultWorkloadMode:
@@ -55,6 +53,8 @@ func proxyOpener(open openListener) proxyOpenListener {
 
 func proxyProfileMode(mode string) proxyOpenProfile {
 	switch mode {
+	case "kubernetes":
+		return singleProxyOpener(proxyOpener(apiconfig.OpenKubernetesReadback))
 	case "postgres-wal":
 		return singleProxyOpener(apiconfig.OpenWALPublication)
 	case apiconfig.ProxyDatabaseWorkloadMode:

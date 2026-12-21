@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "a1fc8f8b43be0b268ff405b0ec1150e02554794d1bbc37db74ff560048ae09f4",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "6afe910a55a3779c4a94c2d9764241f6e3c80deaab149e5fcb9106703cc8ad7b",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "725e3bb70df64592b1143eded2a8eb4eafa969a2d614683c0f9b713c4402e6d0",
-    "deploy/platform/helm/iori-0.2.0.tgz": "c38a5fe272bc4d88bcf07b6760baa5179548b57d45e92844c0619dee08549a30",
+    "deploy/platform/helm/iori-0.2.0.tgz": "a576403b4d13f547e15867fb2664279e3704e7530f2bcde94dfc91c6a092307a",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1668,6 +1668,7 @@ V78_HELM_ADDITIONS = (
     "deploy/iori/files/kind/sql/publication-activator.sql",
     "deploy/iori/templates/_api-cnpg-writer-fence.tpl",
     "deploy/iori/templates/_api-database-migration.tpl",
+    "deploy/iori/templates/_api-fixed-slot-readback.tpl",
     "deploy/iori/templates/_job-storage.tpl",
     "deploy/iori/templates/_kind-cnpg-migration-proof.tpl",
     "deploy/iori/templates/_kind-cnpg-migration.tpl",

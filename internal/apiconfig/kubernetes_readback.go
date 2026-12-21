@@ -8,9 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
-	"mime"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -24,8 +22,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
-
-const deploymentReadbackPath = "/v1/kubernetes/deployment:observe"
 
 var deploymentReadbackDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
@@ -50,8 +46,6 @@ type deploymentReadbackConfiguration struct {
 	Version                int                          `json:"version"`
 	InstallationID         string                       `json:"installationId"`
 	TargetID               string                       `json:"targetId"`
-	Slot                   *effectSlot                  `json:"slot,omitempty"`
-	Kubernetes             *samplerKubernetes           `json:"kubernetes,omitempty"`
 	ControllerObservations *workloadObservationEndpoint `json:"controllerObservations,omitempty"`
 	Timeout                Duration                     `json:"timeout"`
 	Listener               workloadReadbackListener     `json:"listener"`
@@ -115,6 +109,7 @@ type deploymentReadbackResponse struct {
 	ProfileDigest             string                      `json:"profileDigest"`
 	ObservedAt                string                      `json:"observedAt"`
 	NamespaceUID              kubeobserve.UID             `json:"namespaceUid"`
+	ServiceAccountUID         kubeobserve.UID             `json:"serviceAccountUid"`
 	DeploymentUID             kubeobserve.UID             `json:"deploymentUid"`
 	DeploymentResourceVersion kubeobserve.ResourceVersion `json:"deploymentResourceVersion"`
 	ReplicaSetUID             kubeobserve.UID             `json:"replicaSetUid"`
@@ -126,15 +121,11 @@ type deploymentObserver interface {
 	Observe(context.Context, kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error)
 }
 
-// OpenKubernetesReadback serves the installation fence through controller
-// observations, or a fixed Deployment slot in the standalone adapter.
+// OpenKubernetesReadback serves the installed workload fence through controller observations.
 func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, func(), error) {
 	cfg, err := loadKubernetesReadbackConfiguration(path)
 	if err != nil {
 		return nil, nil, err
-	}
-	if cfg.Slot != nil && proxyWorkloadRegistry(ctx) != nil {
-		return nil, nil, errors.New("fixed-slot Kubernetes readback requires a standalone adapter")
 	}
 	timeout := cfg.Timeout.Value()
 	readerURIs, err := cfg.readerURIs()
@@ -165,46 +156,12 @@ func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, fun
 		}
 		return nil
 	}
-	if cfg.Fence != nil {
-		handler, release, err := cfg.openInstallationFence(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		server.Handler = handler
-		return server, release, nil
-	}
-	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
+	handler, release, err := cfg.openInstallationFence(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	slot := cfg.Slot
-	scope := deploymentReadbackScope{
-		InstallationID: cfg.InstallationID, TargetID: cfg.TargetID, AccountID: slot.AccountID,
-		ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID,
-		ComponentID: slot.ComponentID, ClusterID: slot.ClusterID,
-	}
-	if !scope.valid() {
-		return nil, nil, errors.New("Kubernetes readback requires an exact workload slot")
-	}
-	reader, err := kubeobserve.NewRoutedDeploymentReader(kubeobserve.RoutedDeploymentConfig{
-		ClusterID: slot.ClusterID, ContainerName: "app",
-		PodProvenanceConfig: kubeobserve.PodProvenanceConfig{
-			Config: kubeobserve.Config{
-				Origin: cfg.Kubernetes.Origin, RootCAs: roots, Namespace: slot.AccountID,
-				MatchLabels: slot.SelectorLabels, Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: timeout,
-			},
-			NamespaceUID: kubeobserve.UID(slot.NamespaceUID),
-			Deployment: &kubeobserve.DeploymentProvenancePin{
-				Name: slot.DeploymentName, UID: kubeobserve.UID(slot.DeploymentUID),
-				ServiceAccountName: slot.ApplicationID, ServiceAccountUID: kubeobserve.UID(slot.ServiceAccountUID),
-			},
-		},
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	server.Handler = deploymentReadbackHandler(scope, cfg.Listener.CallerURI, reader)
-	return server, reader.CloseIdleConnections, nil
+	server.Handler = handler
+	return server, release, nil
 }
 
 func loadKubernetesReadbackConfiguration(path string) (deploymentReadbackConfiguration, error) {
@@ -222,30 +179,19 @@ func loadKubernetesReadbackConfiguration(path string) (deploymentReadbackConfigu
 		timeout <= 0 || timeout > 3*time.Second {
 		return cfg, errors.New("Kubernetes readback requires version 1, installation, target and a timeout up to 3s")
 	}
-	if cfg.Fence != nil {
-		if _, err := cfg.observationScope(); err != nil {
-			return cfg, errors.New("installed fence readback requires controller observations and their exact placement")
-		}
-	} else if cfg.Slot == nil || cfg.ControllerObservations != nil ||
-		cfg.Kubernetes == nil || !validMaterialPath(cfg.Kubernetes.TokenFile) {
-		return cfg, errors.New("standalone Kubernetes readback requires a fixed workload slot and a token file")
+	if _, err := cfg.observationScope(); err != nil {
+		return cfg, errors.New("installed fence readback requires controller observations and their exact placement")
 	}
 	return cfg, nil
 }
 
 func (cfg deploymentReadbackConfiguration) readerURIs() ([]string, error) {
-	if cfg.Fence != nil {
-		// The Helm installation pins API, ACL, projection proof and workload guard readers.
-		if cfg.Slot != nil || cfg.Listener.CallerURI != "" ||
-			len(cfg.Fence.Install.ReaderURIs) == 0 || len(cfg.Fence.Install.ReaderURIs) > 4 {
-			return nil, errors.New("installation fence readback requires one to four installed peers with no static workload slot")
-		}
-		return cfg.Fence.Install.ReaderURIs, nil
+	// The Helm installation pins API, ACL, projection proof and workload guard readers.
+	if cfg.Fence == nil || cfg.Listener.CallerURI != "" ||
+		len(cfg.Fence.Install.ReaderURIs) == 0 || len(cfg.Fence.Install.ReaderURIs) > 4 {
+		return nil, errors.New("installation fence readback requires one to four installed peers with no static workload slot")
 	}
-	if cfg.Slot == nil || !ownerhttp.ValidPeerURI(cfg.Listener.CallerURI) {
-		return nil, errors.New("Kubernetes readback requires an installed workload slot and API reader")
-	}
-	return []string{cfg.Listener.CallerURI}, nil
+	return cfg.Fence.Install.ReaderURIs, nil
 }
 
 func (cfg deploymentReadbackConfiguration) openFenceJournal(ctx context.Context) (*workloadfence.PostgresReader, error) {
@@ -300,76 +246,59 @@ func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx conte
 	return reader, facts, journal.Close, nil
 }
 
-func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, reader deploymentObserver) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.EscapedPath() != deploymentReadbackPath || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.Opaque != "" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
-			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], peerURI) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || media != "application/json" {
-			http.Error(w, "expected JSON", http.StatusUnsupportedMediaType)
-			return
-		}
-		var request deploymentReadbackRequest
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<10))
-		if err != nil || decodeStrictJSON(raw, &request, "deployment readback request") != nil || request.Version != 1 {
-			http.Error(w, "invalid deployment readback request", http.StatusBadRequest)
-			return
-		}
-		if request.Scope != scope {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		if _, err := spec.ParseImage(request.ManifestReference); err != nil ||
-			request.Generation < 1 || request.Revision < 1 ||
-			request.Replicas < 1 || request.Replicas > math.MaxInt32 ||
-			!deploymentReadbackDigest.MatchString(request.LaunchPlanDigest) ||
-			!deploymentReadbackDigest.MatchString(request.ProfileDigest) {
-			http.Error(w, "invalid deployment readback query", http.StatusBadRequest)
-			return
-		}
-		got, err := reader.Observe(r.Context(), kubeobserve.RoutedDeploymentQuery{
-			CommandMarker: request.CommandMarker, Replicas: int32(request.Replicas), ManifestReference: request.ManifestReference,
-			AllowZeroReady: request.Ordinary,
-			Annotations: map[string]string{
-				launchadmission.GenerationAnnotation:    strconv.FormatInt(request.Generation, 10),
-				launchadmission.RevisionAnnotation:      strconv.FormatInt(request.Revision, 10),
-				launchadmission.LaunchPlanAnnotation:    request.LaunchPlanDigest,
-				launchadmission.ProfileDigestAnnotation: request.ProfileDigest,
-			},
-		})
-		if errors.Is(err, kubeobserve.ErrInvalidRoutedDeploymentQuery) {
-			http.Error(w, "invalid deployment readback query", http.StatusBadRequest)
-			return
-		}
-		if err != nil || got.ClusterID != scope.ClusterID || r.Context().Err() != nil {
-			http.Error(w, "Kubernetes deployment observation unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		pods := make([]deploymentReadbackPod, 0, len(got.Cohort))
-		for _, pod := range got.Cohort {
-			pods = append(pods, deploymentReadbackPod{UID: pod.UID, ResourceVersion: pod.ResourceVersion, Ready: pod.Ready})
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(deploymentReadbackResponse{
-			Version: 1, Scope: scope, Ordinary: request.Ordinary, Generation: request.Generation, Revision: request.Revision,
-			CommandMarker:     request.CommandMarker,
-			ManifestReference: request.ManifestReference, LaunchPlanDigest: request.LaunchPlanDigest, ProfileDigest: request.ProfileDigest,
-			ObservedAt: got.ObservedAt.Format(time.RFC3339Nano), NamespaceUID: got.NamespaceUID, DeploymentUID: got.DeploymentUID,
-			DeploymentResourceVersion: got.DeploymentResourceVersion, ReplicaSetUID: got.ReplicaSetUID,
-			ReplicaSetResourceVersion: got.ReplicaSetResourceVersion, Pods: pods,
-		})
+// observeFixedDeployment reads the exact workload slot with the infrastructure controller's observer.
+func observeFixedDeployment(ctx context.Context, scope deploymentReadbackScope, request deploymentReadbackRequest,
+	reader deploymentObserver,
+) (deploymentReadbackResponse, error) {
+	if request.Version != 1 {
+		return deploymentReadbackResponse{}, kubeobserve.ErrInvalidRoutedDeploymentQuery
+	}
+	if request.Scope != scope || !scope.valid() {
+		return deploymentReadbackResponse{}, workloadfence.ErrDenied
+	}
+	if _, err := spec.ParseImage(request.ManifestReference); err != nil ||
+		request.Generation < 1 || request.Revision < 1 ||
+		request.Replicas < 1 || request.Replicas > math.MaxInt32 ||
+		!deploymentReadbackDigest.MatchString(request.LaunchPlanDigest) ||
+		!deploymentReadbackDigest.MatchString(request.ProfileDigest) {
+		return deploymentReadbackResponse{}, kubeobserve.ErrInvalidRoutedDeploymentQuery
+	}
+	if err := ctx.Err(); err != nil {
+		return deploymentReadbackResponse{}, err
+	}
+	if reader == nil {
+		return deploymentReadbackResponse{}, workloadfence.ErrUnavailable
+	}
+	got, err := reader.Observe(ctx, kubeobserve.RoutedDeploymentQuery{
+		CommandMarker: request.CommandMarker, Replicas: int32(request.Replicas), ManifestReference: request.ManifestReference,
+		AllowZeroReady: request.Ordinary,
+		Annotations: map[string]string{
+			launchadmission.GenerationAnnotation:    strconv.FormatInt(request.Generation, 10),
+			launchadmission.RevisionAnnotation:      strconv.FormatInt(request.Revision, 10),
+			launchadmission.LaunchPlanAnnotation:    request.LaunchPlanDigest,
+			launchadmission.ProfileDigestAnnotation: request.ProfileDigest,
+		},
 	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return deploymentReadbackResponse{}, ctxErr
+	}
+	if errors.Is(err, kubeobserve.ErrInvalidRoutedDeploymentQuery) {
+		return deploymentReadbackResponse{}, kubeobserve.ErrInvalidRoutedDeploymentQuery
+	}
+	if err != nil || got.ClusterID != scope.ClusterID {
+		return deploymentReadbackResponse{}, workloadfence.ErrUnavailable
+	}
+	pods := make([]deploymentReadbackPod, 0, len(got.Cohort))
+	for _, pod := range got.Cohort {
+		pods = append(pods, deploymentReadbackPod{UID: pod.UID, ResourceVersion: pod.ResourceVersion, Ready: pod.Ready})
+	}
+	return deploymentReadbackResponse{
+		Version: 1, Scope: scope, Ordinary: request.Ordinary, Generation: request.Generation, Revision: request.Revision,
+		CommandMarker:     request.CommandMarker,
+		ManifestReference: request.ManifestReference, LaunchPlanDigest: request.LaunchPlanDigest, ProfileDigest: request.ProfileDigest,
+		ObservedAt: got.ObservedAt.Format(time.RFC3339Nano), NamespaceUID: got.NamespaceUID,
+		ServiceAccountUID: got.ServiceAccountUID, DeploymentUID: got.DeploymentUID,
+		DeploymentResourceVersion: got.DeploymentResourceVersion, ReplicaSetUID: got.ReplicaSetUID,
+		ReplicaSetResourceVersion: got.ReplicaSetResourceVersion, Pods: pods,
+	}, nil
 }

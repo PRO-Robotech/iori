@@ -30,6 +30,14 @@ func TestSamplerPublishesOnlyAStablePhysicalAndRuntimeJoin(t *testing.T) {
 	}{
 		{name: "independent authority pending once", wantPublish: true},
 		{name: "one Ready instance in a stable cohort of three", replicas: 3, wantPublish: true},
+		{name: "different collection versions with identical objects", wantPublish: true, mutate: func(f *sampleFixture) {
+			f.mutateObservation = func(read int, result *kubeobserve.RoutedDeploymentObservation) {
+				if read == 2 {
+					result.OpeningPodListVersion = "list-open-next"
+					result.ClosingPodListVersion = "list-close-next"
+				}
+			}
+		}},
 		{name: "a nonready Pod changed during observation", replicas: 3, mutate: func(f *sampleFixture) { f.unstableNonReadyPod = true }},
 		{name: "same UID restarted before publication", mutate: func(f *sampleFixture) { f.unstablePod = true }},
 		{name: "new applied epoch", mutate: func(f *sampleFixture) { f.unstableEpoch = true }},
@@ -61,12 +69,68 @@ func TestSamplerPublishesOnlyAStablePhysicalAndRuntimeJoin(t *testing.T) {
 				t.Fatalf("sample=%+v, err=%v, calls runtime=%d slot=%d pod=%d", got, err, fixture.runtimeCalls, fixture.slotCalls, fixture.podCalls)
 			}
 			snapshot := fixture.published
+			if !fixture.firstObservedAt.Before(got.Selection.ObservedAt) || fixture.lastObservedAt.Before(got.Selection.ObservedAt) {
+				t.Fatalf("selected point %s outside Kubernetes observations %s and %s",
+					got.Selection.ObservedAt, fixture.firstObservedAt, fixture.lastObservedAt)
+			}
 			if got.SnapshotID != snapshot.SnapshotID || got.SnapshotID == "runtime-1" || !snapshot.ValidFrom.Equal(got.Selection.ObservedAt) ||
 				!snapshot.ValidThrough.Equal(got.Selection.ObservedAt) || got.Selection.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 ||
 				!snapshot.MeasuredAt.After(snapshot.ValidThrough) || len(got.Selection.InstanceIDs) != 1 || got.Selection.InstanceIDs[0] != "pod-a" ||
 				!strings.Contains(string(snapshot.Data), `"slotEpoch":"2"`) ||
 				!strings.Contains(string(snapshot.Data), `"runtimeStateVersion":"runtime-rv"`) {
 				t.Fatalf("unexpected published snapshot: %+v (%s)", snapshot, snapshot.Data)
+			}
+		})
+	}
+}
+
+func TestSamplerRejectsInvalidDeploymentObservations(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		read   int
+		mutate func(*kubeobserve.RoutedDeploymentObservation)
+	}{
+		{"missing opening time", 1, func(o *kubeobserve.RoutedDeploymentObservation) { o.ObservedAt = time.Time{} }},
+		{"stale opening time", 1, func(o *kubeobserve.RoutedDeploymentObservation) { o.ObservedAt = o.ObservedAt.Add(-time.Second) }},
+		{"future opening time", 1, func(o *kubeobserve.RoutedDeploymentObservation) { o.ObservedAt = o.ObservedAt.Add(time.Hour) }},
+		{"missing closing time", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ObservedAt = time.Time{} }},
+		{"stale closing time", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ObservedAt = o.ObservedAt.Add(-time.Second) }},
+		{"future closing time", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ObservedAt = o.ObservedAt.Add(time.Hour) }},
+		{"different ServiceAccount UID", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ServiceAccountUID = "sa-next" }},
+		{"different Deployment version", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.DeploymentResourceVersion = "deploy-next" }},
+		{"different ReplicaSet UID", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ReplicaSetUID = "rs-next" }},
+		{"different ReplicaSet version", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ReplicaSetResourceVersion = "rs-next" }},
+		{"missing opening Pod list version on first read", 1, func(o *kubeobserve.RoutedDeploymentObservation) { o.OpeningPodListVersion = "" }},
+		{"missing closing Pod list version on first read", 1, func(o *kubeobserve.RoutedDeploymentObservation) { o.ClosingPodListVersion = "" }},
+		{"missing opening Pod list version on second read", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.OpeningPodListVersion = "" }},
+		{"missing closing Pod list version on second read", 2, func(o *kubeobserve.RoutedDeploymentObservation) { o.ClosingPodListVersion = "" }},
+		{"different Ready Pod version", 2, func(o *kubeobserve.RoutedDeploymentObservation) {
+			o.Cohort[0].ResourceVersion = "rv-next"
+			o.Pods[0].ResourceVersion = "rv-next"
+		}},
+		{"different Ready Pod UID", 2, func(o *kubeobserve.RoutedDeploymentObservation) {
+			o.Cohort[0].UID = "pod-next"
+			o.Pods[0].UID = "pod-next"
+		}},
+		{"different container", 2, func(o *kubeobserve.RoutedDeploymentObservation) {
+			o.Pods[0].Container.ContainerID = "containerd://next"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, config, request := newSampleFixture(t)
+			fixture.mutateObservation = func(read int, result *kubeobserve.RoutedDeploymentObservation) {
+				if read == test.read {
+					test.mutate(result)
+				}
+			}
+			sampler, err := New(config, fixture, fixture, fixture, fixture, fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sampler.Sample(t.Context(), request); !errors.Is(err, ErrUnavailable) ||
+				fixture.podCalls != test.read || fixture.published != nil {
+				t.Fatalf("invalid Kubernetes observation reached publication: reads=%d, published=%v, err=%v",
+					fixture.podCalls, fixture.published != nil, err)
 			}
 		})
 	}
@@ -212,6 +276,8 @@ type sampleFixture struct {
 	slotCalls, podCalls, runtimeCalls                                                    int
 	unstablePod, unstableEpoch, wrongContainer, oldSnapshot, assertedEpoch, wrongBinding bool
 	unstableNonReadyPod                                                                  bool
+	firstObservedAt, lastObservedAt                                                      time.Time
+	mutateObservation                                                                    func(int, *kubeobserve.RoutedDeploymentObservation)
 	replicas                                                                             int32
 	published                                                                            *effectreadback.WorkloadSnapshot
 }
@@ -279,9 +345,18 @@ func (f *sampleFixture) Observe(_ context.Context, query kubeobserve.RoutedDeplo
 			cohort[1].ResourceVersion = "rv-2"
 		}
 	}
-	return kubeobserve.RoutedDeploymentObservation{ClusterID: "cluster", NamespaceUID: "ns", DeploymentUID: "deploy-b",
+	observation := kubeobserve.RoutedDeploymentObservation{ClusterID: "cluster", NamespaceUID: "ns", ServiceAccountUID: "sa", DeploymentUID: "deploy-b",
 		DeploymentResourceVersion: "deploy-rv", ReplicaSetUID: "rs", ReplicaSetResourceVersion: "rs-rv",
-		Cohort: cohort, Pods: []kubeobserve.RoutedDeploymentPod{pod}}, nil
+		OpeningPodListVersion: "list-open", ClosingPodListVersion: "list-close",
+		Cohort: cohort, Pods: []kubeobserve.RoutedDeploymentPod{pod}, ObservedAt: time.Now().UTC()}
+	if f.mutateObservation != nil {
+		f.mutateObservation(f.podCalls, &observation)
+	}
+	if f.podCalls == 1 {
+		f.firstObservedAt = observation.ObservedAt
+	}
+	f.lastObservedAt = observation.ObservedAt
+	return observation, nil
 }
 
 func (f *sampleFixture) ReadWorkloadSnapshot(_ context.Context, query effectreadback.WorkloadSnapshotQuery) (*effectreadback.WorkloadSnapshot, error) {
