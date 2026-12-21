@@ -96,10 +96,20 @@ func proxyRelease(release func()) func() error {
 }
 
 func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server) error {
-	if server == nil || server.Handler == nil || server.TLSConfig == nil || len(server.TLSConfig.Certificates) == 0 {
+	if server == nil || server.Handler == nil || server.TLSConfig == nil {
 		return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
 	}
 	config := server.TLSConfig
+	if len(config.Certificates) == 0 {
+		if profile.Mode != "vault-projection-proof" || config.GetCertificate == nil || config.GetConfigForClient != nil ||
+			config.MinVersion != tls.VersionTLS13 || !config.SessionTicketsDisabled {
+			return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
+		}
+		cert, err := config.GetCertificate(nil)
+		if err != nil || cert == nil || cert.Leaf == nil || cert.PrivateKey == nil || len(cert.Certificate) == 0 {
+			return fmt.Errorf("proxy listener %q requires its projected server certificate", profile.Name)
+		}
+	}
 	if profile.Mode == workloadDeliveryMode {
 		// This mode uses the delivery owner's bound Pod tokens at /v1/prepare.
 		if config.ClientAuth != tls.NoClientCert || config.ClientCAs != nil ||
@@ -134,7 +144,6 @@ func runProxy(ctx context.Context, path string) error {
 }
 
 func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode func(string) proxyOpenProfile) (err error) {
-	ctx = apiconfig.WithProxyIngressAPI(ctx)
 	openers := make([]proxyOpenProfile, len(profiles))
 	for i, profile := range profiles {
 		openers[i] = mode(profile.Mode)
@@ -143,8 +152,14 @@ func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode fu
 		}
 	}
 
+	// A listener failure must cancel all outstanding observation streams
+	// before Shutdown waits for idle HTTP/2 requests. Bind failures must
+	// also stop background readers before releasing their shared clients.
+	group, serving := errgroup.WithContext(ctx)
+	ctx, stop := context.WithCancel(apiconfig.WithProxyAPIs(serving))
 	listeners := make([]proxyListener, 0, len(profiles))
 	defer func() {
+		stop()
 		for i := len(listeners) - 1; i >= 0; i-- {
 			if listeners[i].socket != nil {
 				_ = listeners[i].socket.Close()
@@ -177,6 +192,9 @@ func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode fu
 		}
 	}
 
+	if err := apiconfig.ValidateProxyAPIs(ctx); err != nil {
+		return err
+	}
 	// Prepare every provider and bind every socket before serving any requests.
 	var listen net.ListenConfig
 	for i := range listeners {
@@ -187,7 +205,6 @@ func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode fu
 		}
 	}
 
-	group, serving := errgroup.WithContext(ctx)
 	for i := range listeners {
 		item := &listeners[i]
 		socket := item.socket

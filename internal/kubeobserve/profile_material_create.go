@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
-	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -170,11 +169,7 @@ func validDeliveryMaterialSize(config, ownerCA []byte) bool {
 }
 
 func matchesDeliveryMaterialName(name, digest string) bool {
-	if !workloaddelivery.ValidMaterialDigest(digest) {
-		return false
-	}
-	hexDigest := strings.TrimPrefix(digest, "sha256:")
-	return name == "iori-delivery."+hexDigest[:32]+"."+hexDigest[32:]
+	return name != "" && name == workloaddelivery.MaterialConfigMapName(digest)
 }
 
 func publicDeliveryOwnerCA(raw []byte) bool {

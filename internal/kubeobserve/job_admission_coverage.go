@@ -6,9 +6,7 @@ package kubeobserve
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -59,7 +57,7 @@ func NewNativeJobAdmissionCoverage(cfg NativeJobAdmissionCoverageConfig) (*Nativ
 	if err != nil {
 		return nil, err
 	}
-	cfg.CABundle = bytes.Clone(cfg.CABundle)
+	cfg.CABundle = bytes.Clone(canonicalJobAdmissionCABundle(cfg.CABundle))
 	return &NativeJobAdmissionCoverage{config: cfg, reader: reader}, nil
 }
 
@@ -115,9 +113,8 @@ func (c *NativeJobAdmissionCoverage) Confirm(ctx context.Context, namespace stri
 	if before != after || ctx.Err() != nil {
 		return empty, ErrProfileIdentityMismatch
 	}
-	digestData := "iori/job-admission-profile/v1\x00" + before.validating.digest + "\x00" + before.mutating.digest
 	return JobAdmissionSnapshot{revision: before, JobAdmissionActivation: JobAdmissionActivation{InstallationID: c.config.InstallationID, ClusterID: r.clusterID,
-		Namespace: namespace, NamespaceUID: string(namespaceUID), ProfileDigest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(digestData))),
+		Namespace: namespace, NamespaceUID: string(namespaceUID), ProfileDigest: jobAdmissionProfileDigest(before.validating.digest, before.mutating.digest),
 		CreatorName: NativeJobPodCreator, CreatorUID: string(c.config.CreatorUID)}}, nil
 }
 

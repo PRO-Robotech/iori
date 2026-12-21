@@ -11,8 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
@@ -38,6 +41,17 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	}
 
 	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	if controller.DatabaseOrderDirectory.GuardConfigFile != "/var/run/iori/cnpg-native/guard.json" {
+		t.Fatal("controller must use the installed writer guard")
+	}
+	var guard nativeCNPGWriterGuardFile
+	readRenderedDatabaseProfile(t, profiles, "guard.json", &guard)
+	if guard.Kind == nil || guard.Version != 3 || !dbordereffect.ValidCNPGInstallationPlanSettings(guard.Kind.Profile.plan()) || guard.Kind.Reader.TLS != controller.DatabaseOrderAudit.Owner.TLS ||
+		guard.ReadTokenFile != "/var/run/iori/cnpg-native/webhook-inventory.token" {
+		t.Fatal("controller and writer guard enrollment differ")
+	}
+	controller.DatabaseOrderDirectory.GuardConfigFile = filepath.Join(profiles, "guard.json")
 	qualifiedProfiles := map[string]*AssignmentDatabaseCNPG{}
 	for _, name := range []string{"controller-cnpg.json", "proxy-cnpg.json", "capture-cnpg.json"} {
 		var wire assignmentDatabaseCNPGFile
@@ -47,6 +61,14 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		material["approvalPublicKeyFile"], _ = json.Marshal(filepath.Join(profiles, filepath.Base(wire.ApprovalPublicKeyFile)))
+		if name == "controller-cnpg.json" {
+			var kube map[string]json.RawMessage
+			if json.Unmarshal(material["kubernetes"], &kube) != nil || string(kube["caFile"]) != `"/var/run/iori/kubernetes/ca.crt"` {
+				t.Fatal("controller must use its installed Kubernetes trust")
+			}
+			kube["caFile"], _ = json.Marshal(ca)
+			material["kubernetes"], _ = json.Marshal(kube)
+		}
 		raw, err := json.Marshal(material)
 		if err != nil {
 			t.Fatal(err)
@@ -65,7 +87,6 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 		t.Fatal("the loaded qualification authorities do not share the enrolled Kubernetes and approval pins")
 	}
 
-	ca, caKey := writeTLSFiles(t, dir)
 	var api Config
 	readRenderedDatabaseProfile(t, profiles, "api.json", &api)
 	var captureProfile databaseQualificationCaptureEnrollment
@@ -136,9 +157,13 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 		audit.Owner.TLS.CAFile != "/var/run/iori/controller/backend-servers-ca.crt" || ownedCNPG.file.Kubernetes.ServerCA == nil {
 		t.Fatal("the controller and proxy require separate clients pinned to the same CNPG authority")
 	}
-	audit.Owner.TLS = effectTestCertificate(t, dir, ca, caKey, "reader", cnpgKindReaderURI, x509.ExtKeyUsageClientAuth, 103)
+	auditTLS := effectTestCertificate(t, dir, ca, caKey, "reader", cnpgKindReaderURI, x509.ExtKeyUsageClientAuth, 103)
 	native.CNPGFile = filepath.Join(dir, "controller-cnpg.json")
 	native.CapturePublicKeyFile = filepath.Join(profiles, filepath.Base(native.CapturePublicKeyFile))
+	captureKey, err := loadD5LeasePublicKey(native.CapturePublicKeyFile)
+	if err != nil || captureKey.Equal(ownedCNPG.approvalKey) {
+		t.Fatalf("capture and approval require separate enrolled keys: %v", err)
+	}
 	admission := &native.Admission
 	admission.Owner.TLS = controllerTLS
 	admission.Proof.PublicKeyFile = filepath.Join(profiles, filepath.Base(admission.Proof.PublicKeyFile))
@@ -161,7 +186,13 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	}
 	claims := &controllerEndpointClaims{installed: true, databaseProvisioner: true, origins: map[string]bool{peer.Origin: true},
 		identities: map[string]bool{}, proxyLeaf: admissionTransport.ClientCertificate.Leaf.Raw, proxyRoots: admissionTransport.RootCAs}
-	loaded, err := controller.openDatabaseRuntime(claims)
+	loaded, err := controller.openDatabaseRuntimeWithTransport(claims, func(endpoint AssignmentDatabaseQualificationEndpoint, timeout time.Duration) (ownerhttp.Config, error) {
+		if endpoint.Owner != audit.Owner || endpoint.PeerSPKISHA256 != audit.KindPeerSPKISHA256 {
+			t.Fatal("qualification endpoint mismatch")
+		}
+		endpoint.Owner.TLS = auditTLS
+		return endpoint.load(timeout)
+	})
 	if err != nil || loaded == nil || loaded.cnpg.serverCertificate == nil || !claims.databaseAdmission {
 		t.Fatalf("could not open the rendered controller runtime: %v", err)
 	}

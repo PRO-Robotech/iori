@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
@@ -14,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 // The installation enrolls the authorities. A declaration can select neither a
@@ -86,6 +88,14 @@ func (cfg assignmentControllerConfig) validateDatabaseRuntime(external bool) err
 }
 
 func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndpointClaims) (*loadedAssignmentDatabaseNative, error) {
+	return cfg.openDatabaseRuntimeWithTransport(claims, AssignmentDatabaseQualificationEndpoint.load)
+}
+
+// Keep the enrolled paths intact while opening the qualification transport.
+// The Kind guard independently binds those same paths to the reader.
+func (cfg assignmentControllerConfig) openDatabaseRuntimeWithTransport(claims *controllerEndpointClaims,
+	load func(AssignmentDatabaseQualificationEndpoint, time.Duration) (ownerhttp.Config, error),
+) (*loadedAssignmentDatabaseNative, error) {
 	profile := cfg.DatabaseOrderRuntime
 	if profile == nil {
 		return nil, nil
@@ -115,20 +125,23 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load controller CNPG profile: %w", err)
 	}
 	_, api, err := dir.pins()
-	if err != nil || cnpg.serverPin != api || cnpg.file.WebhookName != dir.CNPGWebhookName {
-		return nil, dborderowner.ErrDenied
+	if err != nil {
+		return nil, fmt.Errorf("load database directory pins: %v: %w", err, dborderowner.ErrDenied)
+	}
+	if cnpg.serverPin != api || cnpg.file.WebhookName != dir.CNPGWebhookName {
+		return nil, fmt.Errorf("database directory does not match CNPG server or webhook: %w", dborderowner.ErrDenied)
 	}
 	if cnpg.file.Kubernetes.ServerCA == nil {
 		return nil, errors.New("installed database order runtime requires the account server CA and material reader")
 	}
 	audit := cfg.DatabaseOrderAudit
 	endpoint := AssignmentDatabaseQualificationEndpoint{Owner: audit.Owner, PeerSPKISHA256: audit.KindPeerSPKISHA256}
-	transport, err := endpoint.load(p.ReconcileTimeout.Value())
+	transport, err := load(endpoint, p.ReconcileTimeout.Value())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open qualification capture transport: %w", err)
 	}
 	var evidence cnpgKindControllerEvidenceReaders
 	if audit.KindConfigurationSHA256 != "" {
@@ -137,20 +150,20 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 		err = cnpg.bindRemoteCertificateMetadata(transport)
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("bind controller CNPG evidence: %w", err)
 	}
 	auditKey, err := decodeProofKey(audit.CutPublicKey)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load CNPG audit cut key: %w", err)
 	}
 	material, err := newAssignmentCNPGMaterialClient(transport, auditKey)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open CNPG material reader: %w", err)
 	}
 	material.readKindEvidence = evidence.material
 	if p.PublishedBindingProof {
 		if evidence.published == nil || cnpg.file.Migration == nil {
-			return nil, dborderowner.ErrDenied
+			return nil, fmt.Errorf("published binding needs a migration profile and evidence: %w", dborderowner.ErrDenied)
 		}
 		material.confirmPublished = evidence.published
 	}
@@ -160,7 +173,7 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	files = append(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile)
 	admission, err := p.Admission.open(cfg.Timeout.Value(), claims, files...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open database admission: %w", err)
 	}
 	files = append(files, p.Admission.Proof.PublicKeyFile, p.Admission.servingMaterial(),
 		p.Admission.Owner.TLS.CertificateFile, p.Admission.Owner.TLS.KeyFile)
@@ -169,7 +182,7 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	}
 	ports, err := NewAssignmentDatabaseOpenBaoV2Ports(bao.Ports)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open database OpenBao ports: %w", err)
 	}
 	return &loadedAssignmentDatabaseNative{profile: p, cnpg: cnpg, admission: admission, ports: ports, material: material, reserved: files}, nil
 }

@@ -24,6 +24,8 @@ NATIVE = runpy.run_path(str(HERE / "test-kind-native-database-render.py"))
 FIXTURE = runpy.run_path(str(HERE / "test-namespace-charts.py"))
 CREATOR_UID = "b3a67545-10b7-4d84-a84b-49e2bac2df82"
 CREATOR_PATH = "/api/v1/namespaces/kube-system/serviceaccounts/job-controller"
+JOB_WEBHOOK = "iori-controller-native-create"
+JOB_WEBHOOK_RESOURCES = ("validatingwebhookconfigurations", "mutatingwebhookconfigurations")
 JOB_WRITER = "iori-native-job-writer"
 CNPG_INGRESS = "iori-cnpg-workload-ingress"
 CNPG_BOOTSTRAP = "iori-cnpg-migration-bootstrap-v1"
@@ -63,16 +65,25 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
 
     def test_native_job_profiles_and_named_writer(self):
         self.pki = FIXTURE["install_pki"](self.server.documents, self.inventory)
-        values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
+        values = self.iori_inputs()
+        disabled = self.render("iori", values=values | {"nativeJobs": {"enabled": False}})
+        self.verify_job_observer_rbac(disabled, enabled=False)
+        for workload in ("iori-controller", "iori-proxy"):
+            self.assertEqual(self.admission_ca_sources(disabled, workload), [])
         self.publish_native_job_key()
-        rendered = self.render("iori", values=values)
+        rendered = self.render("iori", values=values | {"nativeJobs": {"enabled": True}})
+        self.verify_job_observer_rbac(rendered, enabled=True)
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in rendered.items()
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         owner = controller["accountTemplate"]["installationWorkload"]["job"]
         self.assertEqual(owner["native"]["podCreatorUid"], self.server.documents[CREATOR_PATH]["metadata"]["uid"])
         self.assertEqual(owner["native"]["planOwnerCertificateFile"], "/var/run/iori/controller/job-proxy.crt")
+        self.assertEqual(owner["native"]["admissionCaFile"], "/var/run/iori/controller/job-admission-ca.crt")
+        self.assertEqual(owner["native"]["kubernetesVersion"], "v1.37.0")
+        policy_owner = controller["accountTemplate"]["owners"][0]["embeddedWorkload"]["localPlan"]["preparation"]["policyOwner"]
+        self.assertEqual(owner["native"]["planOwner"], policy_owner)
         expected = {"native-job.iori.pro-robotech.io", "native-job-pod.iori.pro-robotech.io"}
-        hooks = rendered["ValidatingWebhookConfiguration", "iori-controller-native-create"]["webhooks"]
+        hooks = rendered["ValidatingWebhookConfiguration", JOB_WEBHOOK]["webhooks"]
         job_hooks = {h["name"]: h for h in hooks if h["name"] in expected}
         self.assertEqual(set(job_hooks), expected)
         self.assertTrue(all(h["failurePolicy"] == "Fail" for h in job_hooks.values()))
@@ -97,21 +108,74 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
             if cfg.get("nativeObservation", {}).get("job"):
                 profiles["delivery" if cfg.get("jobIssuance") else "guard"] = cfg
         self.assertEqual(set(profiles), {"controller", "proof", "guard", "delivery"})
+        proxy_job = profiles["proof"]["proof"]["nativeJobs"]
+        activation = proxy_job["activation"]
+        self.assertEqual(proxy_job["kubernetesVersion"], owner["native"]["kubernetesVersion"])
+        self.assertNotIn("kubernetes", activation)
+        self.assertEqual(set(proxy_job["material"]), {"clusterId", "kanameOrigin", "protectedOwnerOrigin"})
         self.export("IORI_TEST_NATIVE_JOB_PROFILE_DIR", profiles)
         self.export("IORI_TEST_NATIVE_JOB_POLICY_DIR", {"job-writer": rendered["ValidatingAdmissionPolicy", JOB_WRITER]})
-        self.verify_admission_coverage(rendered, profiles["proof"]["proof"]["nativeJobs"]["activation"])
+        self.verify_admission_coverage(rendered, activation, owner["native"]["admissionCaFile"])
 
-    def verify_admission_coverage(self, rendered, activation):
-        projected_ca = {"key": "ca.crt", "path": Path(activation["admissionCaFile"]).name}
-        volumes = rendered["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["volumes"]
-        ca_secret, = [source["secret"]["name"] for volume in volumes
-                      for source in volume.get("projected", {}).get("sources", [])
-                      if projected_ca in source.get("secret", {}).get("items", [])]
+    @staticmethod
+    def admission_ca_sources(rendered, workload):
+        pod = rendered["Deployment", workload]["spec"]["template"]["spec"]
+        mounts = {mount["name"]: mount for container in pod["containers"] if container["name"] == workload
+                  for mount in container["volumeMounts"]}
+        return [(str(Path(mounts[volume["name"]]["mountPath"]) / item["path"]), source_type, source["name"],
+                 item["key"], mounts[volume["name"]].get("readOnly"))
+                for volume in pod["volumes"] if volume["name"] in mounts
+                for entry in volume.get("projected", {}).get("sources", [])
+                for source_type, source in entry.items()
+                for item in source.get("items", []) if item["path"] == "job-admission-ca.crt"]
+
+    def verify_job_observer_rbac(self, rendered, *, enabled):
+        def cluster_rules(account):
+            subject = {"kind": "ServiceAccount", "name": account, "namespace": "prt-iori"}
+            return [rule for (kind, _), obj in rendered.items() if kind == "ClusterRoleBinding"
+                    and subject in obj.get("subjects", [])
+                    for rule in rendered["ClusterRole", obj["roleRef"]["name"]]["rules"]]
+
+        def can_access(rule, group, resource, verb, name=""):
+            return all(value in options or "*" in options for value, options in (
+                (group, rule.get("apiGroups", [])), (resource, rule.get("resources", [])), (verb, rule["verbs"]))) and (
+                not rule.get("resourceNames") or name in rule["resourceNames"])
+
+        proxy = cluster_rules("iori-proxy")
+        controller = cluster_rules("iori-controller")
+        for resource in JOB_WEBHOOK_RESOURCES:
+            self.assertFalse(any(can_access(rule, "admissionregistration.k8s.io", resource, "get", JOB_WEBHOOK)
+                                 for rule in proxy))
+            self.assertFalse(any(can_access(rule, "admissionregistration.k8s.io", resource, verb, name)
+                                 for rule in proxy for verb in ("list", "watch") for name in ("", JOB_WEBHOOK)))
+            self.assertEqual([rule for rule in controller
+                              if can_access(rule, "admissionregistration.k8s.io", resource, "get", JOB_WEBHOOK)], [{
+                "apiGroups": ["admissionregistration.k8s.io"], "resources": list(JOB_WEBHOOK_RESOURCES),
+                "resourceNames": [JOB_WEBHOOK], "verbs": ["get"],
+            }] if enabled else [])
+        for resource, name in (("namespaces", "acc0123456789abcdefg"),
+                               ("serviceaccounts", "iap-0123456789abcdefg"), ("serviceaccounts", "job-controller")):
+            for rules in (proxy, controller):
+                self.assertTrue(any(can_access(rule, "", resource, "get", name) for rule in rules))
+        self.assertTrue(any(can_access(rule, "authentication.k8s.io", "tokenreviews", "create") for rule in proxy))
+
+    def verify_admission_coverage(self, rendered, activation, controller_ca_file):
+        self.assertNotIn("admissionCaFile", activation)
+        self.assertEqual(self.admission_ca_sources(rendered, "iori-proxy"), [])
+        self.assertEqual(self.admission_ca_sources(rendered, "iori-controller"), [
+            (controller_ca_file, "configMap", "trust-native-admission-server", "ca.crt", True),
+        ])
+        certificate = rendered["Certificate", "tls-iori-controller-admission-server"]
+        self.assertEqual(certificate["spec"]["issuerRef"]["name"], "bao-native-admission")
+        issuer = rendered["Issuer", "bao-native-admission"]
+        self.assertEqual(issuer["spec"]["vault"]["path"], "pki-native-admission-server/sign/native-admission")
         fixture = {"activation": activation, "creator": self.server.documents[CREATOR_PATH]}
         for mode in ("validating", "mutating"):
-            document = rendered[f"{mode.capitalize()}WebhookConfiguration", "iori-controller-native-create"]
-            self.assertEqual(document["metadata"]["annotations"]["cert-manager.io/inject-ca-from"], f"prt-iori/{ca_secret}")
+            document = rendered[f"{mode.capitalize()}WebhookConfiguration", JOB_WEBHOOK]
+            self.assertEqual(document["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                             f"prt-iori/{certificate['metadata']['name']}")
             fixture[mode] = document
+        self.export("IORI_TEST_NATIVE_JOB_PROFILE_DIR", {"native-job-admission": fixture})
         path = Path(self.work.name) / "native-job-admission.json"
         path.write_text(json.dumps(fixture))
         result = subprocess.run([
@@ -146,6 +210,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         install_d5_admission_guards(self.server.documents)
         values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
         original = self.render_database_qualification(values)
+        self.verify_job_observer_rbac(original, enabled=True)
         original_delivery = self.delivery_config(original)
         self.assertNotIn("nativeJobMigration", original_delivery)
         no_migration_api = json.loads(original["ConfigMap", "iori-api-config"]["data"]["config.json"])

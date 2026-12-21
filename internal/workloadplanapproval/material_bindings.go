@@ -15,7 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
-func (f *MaterialFactory) materialBindings(plan *effectreadback.WorkloadPlan) ([]workloaddelivery.Binding, error) {
+func (pins DeliveryMaterialPins) materialBindings(plan *effectreadback.WorkloadPlan) ([]workloaddelivery.Binding, error) {
 	if plan.Bindings == nil || plan.Render == nil || len(plan.Bindings) != len(plan.Render) || len(plan.Bindings) > 32 {
 		return nil, workloadfence.ErrInvalid
 	}
@@ -43,11 +43,11 @@ func (f *MaterialFactory) materialBindings(plan *effectreadback.WorkloadPlan) ([
 		}
 		if binding.Kind == "database" {
 			mount, _, _ := strings.Cut(file.Path, "/data/")
-			if !slices.Contains(f.config.DatabaseMounts, mount) {
+			if !slices.Contains(pins.DatabaseMounts, mount) {
 				return nil, workloadfence.ErrDenied
 			}
 		} else {
-			path, err := deploymentrender.ManagedBindingPath(f.config.Key.Address, f.config.Vault, binding)
+			path, err := deploymentrender.ManagedBindingPath(pins.Address, pins.Vault, binding)
 			if err != nil || path != file.Path {
 				return nil, workloadfence.ErrDenied
 			}

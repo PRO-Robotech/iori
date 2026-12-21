@@ -26,6 +26,14 @@
 {{- dict "dsnFile" (printf "%s/%s.dsn" $mount .) "caFile" (printf "%s/postgres-ca.crt" $mount) | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.nativeJobAdmissionConfig" -}}
+{{- dict "admissionCaFile" (printf "%s/job-admission-ca.crt" .) "kubernetesVersion" "v1.37.0" | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.nativeJobAdmissionSources" -}}
+{{- include "iori.caIssuerSources" (dict "job-admission-ca.crt" "native-admission-server") -}}
+{{- end -}}
+
 {{- define "iori.nativeJobPlanOwner" -}}
 {{- $root := .root -}}
 {{- $mount := .mount -}}
@@ -38,19 +46,16 @@
     (eq $projection.proof.runtimePlanPolicyCallerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal")) -}}
   {{- fail "nativeJobs requires the installed protected delivery and pinned runtime ACL reader" -}}
 {{- end -}}
-{{- $kubeMount := "/var/run/iori/vault-workload-route" -}}
-{{- $server := include "iori.kubernetesAPI" $root.Values.proxy.fence.kubernetes | mustFromJson -}}
-{{- $kube := dict "origin" $server.origin "caFile" (printf "%s/kube-ca.crt" $kubeMount)
-                  "readTokenFile" (printf "%s/kube-token" $kubeMount) -}}
 {{- $render := merge (dict "podCreator" "system:serviceaccount:kube-system:job-controller"
     "podCreatorUid" $coordinates.podCreatorUid) (pick $native.render "carrierImage" "runtimeClassName" "runAsUser" "runAsGroup") -}}
-{{- $material := dict "clusterId" "iori-kind" "kubernetes" $kube "ioriKvMount" $projection.vault.kvMount
-    "kanameOrigin" $guard.kanameIssuer "issuer" $guard.kanameIssuer "vaultOrigin" $projection.vault.origin "vaultNamespace" ""
+{{- $material := dict "clusterId" "iori-kind" "kanameOrigin" $guard.kanameIssuer
     "protectedOwnerOrigin" (include "iori.workloadDeliveryOrigin" $root) -}}
-{{- $activation := dict "installationId" "iori-mvp" "clusterId" "iori-kind" "kubernetes" $kube
-    "admissionCaFile" (printf "%s/job-admission-ca.crt" $mount) "podCreatorUid" $coordinates.podCreatorUid
+{{- $admission := include "iori.nativeJobAdmissionConfig" $mount | mustFromJson -}}
+{{- $activation := dict "installationId" "iori-mvp" "clusterId" "iori-kind"
+    "podCreatorUid" $coordinates.podCreatorUid
     "database" (include "iori.nativeJobDatabase" "activation" | mustFromJson) "wal" $projection.wal "timeout" "3s" -}}
-{{- merge (omit $coordinates "podCreatorUid") (dict "profileId" $guard.proof.profileId "profileDigest" $guard.proof.profileDigest "kubernetesVersion" "v1.37.0"
+{{- merge (omit $coordinates "podCreatorUid") (dict "profileId" $guard.proof.profileId "profileDigest" $guard.proof.profileDigest
+    "kubernetesVersion" $admission.kubernetesVersion
     "controllerSpkiFile" (printf "%s/iori-controller-to-proxy-client.spki.sha256" $mount)
     "deliveryReaderSpkiFile" (printf "%s/iori-proxy-internal-client.spki.sha256" $mount)
     "deliveryCaFile" (printf "%s/backend-servers-ca.crt" $mount)
@@ -59,10 +64,8 @@
 {{- end -}}
 
 {{- define "iori.nativeJobPlanPublicSources" -}}
-{{- list
-  (dict "configMap" (dict "name" "iori-certificates-public" "items" (list
+{{- $pins := dict "configMap" (dict "name" "iori-certificates-public" "items" (list
     (dict "key" "iori-controller-to-proxy-client.spki.sha256" "path" "iori-controller-to-proxy-client.spki.sha256")
-    (dict "key" "iori-proxy-internal-client.spki.sha256" "path" "iori-proxy-internal-client.spki.sha256"))))
-  (dict "secret" (dict "name" (include "iori.baoCertificateSecret" "native-admission") "items" (list
-    (dict "key" "ca.crt" "path" "job-admission-ca.crt")))) | mustToJson -}}
+    (dict "key" "iori-proxy-internal-client.spki.sha256" "path" "iori-proxy-internal-client.spki.sha256"))) -}}
+{{- list $pins | mustToJson -}}
 {{- end -}}

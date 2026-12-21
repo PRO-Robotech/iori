@@ -23,6 +23,33 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+func TestJobActivationDoesNotObserveBeforePlacementAdmission(t *testing.T) {
+	publisher := JobActivationPostgres{timeout: time.Second,
+		coverage: func(context.Context, string, kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error) {
+			t.Fatal("denied placement reached the admission observer")
+			return kubeobserve.JobAdmissionSnapshot{}, ErrUnavailable
+		},
+	}
+	confirm := func(context.Context, kubeobserve.JobAdmissionActivation) (JobActivationPlan, error) {
+		t.Fatal("denied placement reached activation authorization")
+		return JobActivationPlan{}, ErrUnavailable
+	}
+	admissions := 0
+	admit := func(context.Context) error {
+		admissions++
+		return ErrDenied
+	}
+	const namespace, uid = "acc0123456789abcdefg", "10000000-0000-4000-8000-000000000001"
+	got, err := publisher.Activate(t.Context(), namespace, uid, admit, confirm)
+	if got != (JobActivationReceipt{}) || !errors.Is(err, ErrDenied) || admissions != 1 {
+		t.Fatalf("activation passed a denied placement: receipt=%+v admissions=%d err=%v", got, admissions, err)
+	}
+	got, err = publisher.Activate(t.Context(), namespace, uid, nil, confirm)
+	if got != (JobActivationReceipt{}) || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("activation accepted a missing placement check: receipt=%+v err=%v", got, err)
+	}
+}
+
 func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 	const activationFile = "20261220060000_kind_job_activation.sql"
 	socket := os.Getenv("IORI_DL01_SOCKET")

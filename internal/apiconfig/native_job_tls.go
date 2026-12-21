@@ -13,6 +13,7 @@ import (
 	"errors"
 	"net/url"
 	"slices"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
@@ -69,4 +70,41 @@ func nativeJobServerPin(path string, owner ownerhttp.Config) ([sha256.Size]byte,
 		return empty, invalid
 	}
 	return sha256.Sum256(chain[0].RawSubjectPublicKeyInfo), nil
+}
+
+// The plan server and its clients pin the key, not the serial number. Read
+// the leaf and key from one mounted generation on every new handshake. With
+// no static fallback, a non-SNI client cannot select the startup certificate.
+func refreshJobPlanServer(config *tls.Config, files ControllerListener) error {
+	invalid := errors.New("native Job plan server requires its current projected TLS identity")
+	if config == nil || len(config.Certificates) != 1 || config.Certificates[0].Leaf == nil ||
+		config.GetConfigForClient != nil || config.GetCertificate != nil ||
+		config.MinVersion != tls.VersionTLS13 || config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil {
+		return invalid
+	}
+	pin := sha256.Sum256(config.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
+	origin, err := url.Parse(installationProxyPolicyOrigin)
+	if err != nil {
+		return invalid
+	}
+	load := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		pair, err := loadAdmissionKeyPair(files.CertificateFile, files.KeyFile)
+		if err != nil {
+			return nil, invalid
+		}
+		leaf, now := pair.Leaf, time.Now()
+		if leaf == nil || leaf.IsCA || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) ||
+			!ownerhttp.MatchesPeerURI(leaf, installationProxyServerURI) || leaf.VerifyHostname(origin.Hostname()) != nil ||
+			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != pin {
+			return nil, invalid
+		}
+		return &pair, nil
+	}
+	if _, err := load(nil); err != nil {
+		return err
+	}
+	config.GetCertificate = load
+	config.Certificates = nil
+	config.SessionTicketsDisabled = true
+	return nil
 }

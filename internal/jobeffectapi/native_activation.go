@@ -37,7 +37,7 @@ type NativeActivationConfig struct {
 }
 
 type NativeActivationPublisher interface {
-	Activate(context.Context, string, kubeobserve.UID, jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error)
+	Activate(context.Context, string, kubeobserve.UID, jobledger.AdmitJobActivation, jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error)
 }
 
 type NativeJobTargetReader interface {
@@ -143,6 +143,18 @@ func NewNativeActivationHandler(cfg NativeActivationConfig, targets NativeJobTar
 			fail(w, jobledger.ErrDenied)
 			return
 		}
+		query := request.query()
+		readTarget := func(ctx context.Context) (*ioriv1.ControllerTarget, error) {
+			target, err := targets.ReadJobTarget(ctx, query.Key.Address)
+			if err != nil || ctx.Err() != nil || !matchesNativeActivationTarget(target, request) {
+				return nil, jobledger.ErrDenied
+			}
+			return target, nil
+		}
+		admit := func(ctx context.Context) error {
+			_, err := readTarget(ctx)
+			return err
+		}
 		confirm := func(ctx context.Context, coverage kubeobserve.JobAdmissionActivation) (jobledger.JobActivationPlan, error) {
 			var empty jobledger.JobActivationPlan
 			if coverage.InstallationID != cfg.InstallationID || coverage.ClusterID != cfg.ClusterID || coverage.Namespace != request.Key.Address.AccountID ||
@@ -150,11 +162,10 @@ func NewNativeActivationHandler(cfg NativeActivationConfig, targets NativeJobTar
 				coverage.CreatorName != kubeobserve.NativeJobPodCreator || !jwsv1.ValidJTI(coverage.CreatorUID) {
 				return empty, jobledger.ErrDenied
 			}
-			target, err := targets.ReadJobTarget(ctx, store.Address(request.Key.Address))
-			if err != nil || ctx.Err() != nil || !matchesNativeActivationTarget(target, request) {
-				return empty, jobledger.ErrDenied
+			target, err := readTarget(ctx)
+			if err != nil {
+				return empty, err
 			}
-			query := request.query()
 			plan := jobledger.JobActivationPlan{Gate: query.Gate, Key: query.Key, DefinitionDigest: query.DefinitionDigest}
 			declared := target.GetCurrent().GetSpec().GetComponents()[0].GetDatabaseMigration()
 			if declared == nil {
@@ -173,7 +184,7 @@ func NewNativeActivationHandler(cfg NativeActivationConfig, targets NativeJobTar
 			plan.DecisionID, plan.ApprovalDigest, plan.ExpiresAt = query.MigrationApproval.DecisionID, query.MigrationApproval.ApprovalDigest, expires.UTC()
 			return plan, nil
 		}
-		result, err := publisher.Activate(ctx, request.Key.Address.AccountID, kubeobserve.UID(request.NamespaceUID), confirm)
+		result, err := publisher.Activate(ctx, request.Key.Address.AccountID, kubeobserve.UID(request.NamespaceUID), admit, confirm)
 		if err != nil || ctx.Err() != nil || !jwsv1.ValidJTI(result.ID) || !nativeActivationPeer(r, cfg.PeerURI) {
 			fail(w, jobledger.ErrUnavailable)
 			return

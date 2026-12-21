@@ -28,10 +28,32 @@ type nativeCNPGWriterGuardFile struct {
 	LeasePublicKey string                   `json:"leasePublicKey"`
 }
 
+// Only installation sizing and pinned images belong in guard.json. Namespace,
+// writer, admission and tenant PKI are resolved by the controller at runtime.
+// The keys are the exact public installation-profile.json names used by CNPG.
+type cnpgInstallationSettings struct {
+	OperatorImage    string `json:"OperatorImage"`
+	PostgresImage    string `json:"PostgresImage"`
+	StorageClass     string `json:"StorageClass"`
+	StorageGiB       uint32 `json:"StorageGiB"`
+	CPURequestMilli  uint32 `json:"CPURequestMilli"`
+	CPULimitMilli    uint32 `json:"CPULimitMilli"`
+	MemoryRequestMiB uint32 `json:"MemoryRequestMiB"`
+	MemoryLimitMiB   uint32 `json:"MemoryLimitMiB"`
+}
+
+func (p cnpgInstallationSettings) plan() dbordereffect.CNPGOrderPlanProfile {
+	return dbordereffect.CNPGOrderPlanProfile{
+		OperatorImage: p.OperatorImage, PostgresImage: p.PostgresImage,
+		StorageClass: p.StorageClass, StorageGiB: p.StorageGiB, CPURequestMilli: p.CPURequestMilli,
+		CPULimitMilli: p.CPULimitMilli, MemoryRequestMiB: p.MemoryRequestMiB, MemoryLimitMiB: p.MemoryLimitMiB,
+	}
+}
+
 type cnpgKindGuardEnrollment struct {
-	Reader        ReadOwner                          `json:"reader"`
-	ClientPinsUID string                             `json:"clientPinsUid"`
-	Profile       dbordereffect.CNPGOrderPlanProfile `json:"profile"`
+	Reader        ReadOwner                `json:"reader"`
+	ClientPinsUID string                   `json:"clientPinsUid"`
+	Profile       cnpgInstallationSettings `json:"profile"`
 }
 
 type nativeCNPGGuardEndpoint struct {
@@ -92,7 +114,7 @@ func loadNativeCNPGWriterGuardWithReader(path string, cnpg dborderbridge.NativeC
 			cfg.VWCName != "iori-controller-cnpg-create" || cnpg.Observer.WebhookName != "cnpg-create.iori.pro-robotech.io" ||
 			cnpg.Writer.Namespace.Namespace != "prt-cnpg" || cnpg.Writer.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" ||
 			cfg.Qualifier.Username != "system:serviceaccount:prt-cnpg:iori-cnpg-qualification-capture" ||
-			!dbordereffect.ValidCNPGInstallationPlanSettings(cfg.Kind.Profile) {
+			!dbordereffect.ValidCNPGInstallationPlanSettings(cfg.Kind.Profile.plan()) {
 			return nil, dborderowner.ErrInvalid
 		}
 		const dir = "/var/run/iori/database-qualification/"

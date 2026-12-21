@@ -143,6 +143,26 @@ func TestProxyRollsBackFailedBind(t *testing.T) {
 	rebound.Close()
 }
 
+func TestProxyCancelsObserversBeforeStartupRollback(t *testing.T) {
+	profile := apiconfig.ProxyListener{Name: "plans", Mode: "test"}
+	fail := errors.New("next listener failed")
+	released := false
+	err := serveProxy(t.Context(), []apiconfig.ProxyListener{profile}, func(string) proxyOpenProfile {
+		return func(ctx context.Context, p apiconfig.ProxyListener) ([]proxyListener, error) {
+			return []proxyListener{{name: p.Name, release: func() error {
+				if ctx.Err() == nil {
+					t.Error("active observations during listener cleanup")
+				}
+				released = true
+				return nil
+			}}}, fail
+		}
+	})
+	if !errors.Is(err, fail) || !released {
+		t.Fatalf("rollback: released=%v, err=%v", released, err)
+	}
+}
+
 func TestProxyRejectsNonServingModesBeforeOpeningAnyProvider(t *testing.T) {
 	dir := proxyFixtureDir(t)
 	for _, mode := range []string{"portal-enroll", "controller-enroll", "openbao-binding-lease", "openbao-binding-enrollment", "proxy"} {

@@ -38,6 +38,8 @@ import (
 )
 
 type assignmentInstallationNativeJob struct {
+	AdmissionCAFile      string    `json:"admissionCaFile"`
+	KubernetesVersion    string    `json:"kubernetesVersion"`
 	Database             Database  `json:"database"`
 	PlanOwner            ReadOwner `json:"planOwner"`
 	PlanOwnerCertificate string    `json:"planOwnerCertificateFile"`
@@ -165,6 +167,11 @@ func (w *loadedAssignmentInstallationWorkload) openInstallationNativeJobs(ctx co
 		provisioner: provisioner, kubernetes: kubernetes, materialWriter: writer, rendererImageSource: registry,
 		readPlans: readClient, publishPlans: writeClient, policy: policy, activation: activation, ledger: ledger, planOwner: planOwner,
 		barrier: barrier, signer: signing, budget: cfg.Timeout.Value(), creatorUID: job.PodCreatorUID}
+	stopObserving, err := job.startObserving(ctx, planOwner, w.identity, kubernetes)
+	if err != nil {
+		return nil, err
+	}
+	cleanups = append(cleanups, stopObserving)
 	keep = true
 	w.closeNativeJobs = closeAll
 	w.nativeJobRuntime = &runtime

@@ -114,19 +114,33 @@ func (cfg InstalledJobPlanOwnerConfig) readRetainedPlan(ctx context.Context, raw
 	if err != nil || !cfg.authorizesPlanScope(installed) {
 		return nil, jobledger.ErrDenied
 	}
-	scope := installed.Scope.ledgerScope()
-	identity, err := cfg.ReadRetainedIdentity(ctx, scope.Address.AccountID, scope.Address.ApplicationID)
-	if err != nil || !matchesRetainedPlanIdentity(input, scope, identity) {
-		return nil, jobledger.ErrUnavailable
-	}
-	store := installedJobPlans{plans: cfg.Plans, identity: identity}
-	record, err := store.FindApprovedJobPlan(ctx, input.selection())
+	record, err := cfg.Plans.FindApprovedJobPlan(ctx, input.selection())
 	if err != nil {
 		return nil, err
 	}
 	if !input.matches(record) || !sha256Pattern.MatchString(record.SnapshotDigest) ||
 		record.ApprovedAt.IsZero() || record.ReadAt.Before(record.ApprovedAt) {
 		return nil, jobledger.ErrDenied
+	}
+	if ctx.Err() != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	if cfg.VerifyKubernetesVersion != nil {
+		if err := cfg.VerifyKubernetesVersion(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	scope := installed.Scope.ledgerScope()
+	identity, err := cfg.ReadRetainedIdentity(ctx, scope.Address.AccountID, scope.Address.ApplicationID)
+	if err != nil || ctx.Err() != nil || !matchesRetainedPlanIdentity(input, scope, identity) {
+		return nil, jobledger.ErrUnavailable
+	}
+	boundPlans := installedJobPlans{identity: identity}
+	if err := boundPlans.confirm(*record); err != nil {
+		return nil, err
 	}
 	current, err := cfg.ReadRetainedIdentity(ctx, scope.Address.AccountID, scope.Address.ApplicationID)
 	if err != nil || current != identity || ctx.Err() != nil {

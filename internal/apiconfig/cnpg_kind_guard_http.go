@@ -140,7 +140,7 @@ func (p *cnpgKindGuardEnrollment) guardExchange(cfg dbordereffect.CNPGWriterGuar
 		return nil, nil, err
 	}
 	token := effectTokenFile(databaseControllerMount+"effect-token", true)
-	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile, caFile, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
+	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile.plan(), caFile, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
 		if namespace != cfg.Namespace || writer != cfg.Writer {
 			return "", dborderowner.ErrDenied
 		}

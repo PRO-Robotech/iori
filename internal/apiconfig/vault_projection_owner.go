@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -157,6 +158,13 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		closeOwner()
 		return nil, nil, err
 	}
+	if proof.NativeJobs != nil {
+		if err := refreshJobPlanServer(server.TLSConfig, proof.Listen); err != nil {
+			closeUpstreams()
+			closeOwner()
+			return nil, nil, err
+		}
+	}
 	server.Handler = handler
 	return server, func() { closeUpstreams(); closeOwner() }, nil
 }
@@ -211,7 +219,10 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 				return nil, nil, err
 			}
 			mux.Handle(vaultprojection.WorkloadPlanPolicyPath, handler)
-			return c.attachNativeJobPlans(ctx, mux, controllerSPKI, read)
+			if listener == nil || listener.Leaf == nil || !ownerhttp.MatchesPeerURI(listener.Leaf, installationProxyServerURI) {
+				return nil, nil, errors.New("native Job observations require the installed proxy listener")
+			}
+			return c.attachNativeJobPlans(ctx, mux, controllerSPKI, sha256.Sum256(listener.Leaf.RawSubjectPublicKeyInfo), read)
 		}
 		handler, err := vaultprojection.NewWorkloadPlanPolicyHandler(c.InstallationID, planCallers, policyBudget, read)
 		if err != nil {

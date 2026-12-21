@@ -183,9 +183,9 @@ func (o *protectedPlanOwner) handler(path string, peers []string, limit int64, o
 			http.Error(w, "invalid operation", http.StatusBadRequest)
 			return
 		}
-		// Every plan operation requires the controller’s current version publication.
+		// The retained plan read checks the version after authenticating the saved plan.
 		var data json.RawMessage
-		if o.config.VerifyKubernetesVersion != nil {
+		if o.config.VerifyKubernetesVersion != nil && packet.Operation != readRetainedJobPlan {
 			err = o.config.VerifyKubernetesVersion(ctx)
 		}
 		if err == nil {

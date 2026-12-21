@@ -126,7 +126,13 @@ func TestPrepareNativeJobChecksRunMaterialAndPolicyBeforeDispatch(t *testing.T) 
 func jobMaterialFixture(t *testing.T) (*materialKubernetesFixture, *MaterialFactory, *deploymentrender.JobRenderer, controllertarget.JobPlanQuery) {
 	t.Helper()
 	kube, deployment, target := materialFixture(t)
-	cfg := deployment.config
+	material, renderer, query := jobMaterialFactoryFixture(t, deployment.config, target)
+	return kube, material, renderer, query
+}
+
+func jobMaterialFactoryFixture(t *testing.T, cfg MaterialConfig, target *ioriv1.ControllerTarget,
+) (*MaterialFactory, *deploymentrender.JobRenderer, controllertarget.JobPlanQuery) {
+	t.Helper()
 	cfg.Renderer, cfg.DatabaseMounts = nil, nil
 	job := target.Current.Spec.Components[0]
 	job.Kind, job.RunKey, job.Replicas = "job", proto.String("Run.first"), nil
@@ -164,7 +170,7 @@ func jobMaterialFixture(t *testing.T) (*materialKubernetesFixture, *MaterialFact
 	if err != nil {
 		t.Fatal(err)
 	}
-	return kube, material, renderer, query
+	return material, renderer, query
 }
 
 type testJobDefinitions func(context.Context, jobledger.Gate, jobledger.Key, string) (controllertarget.JobPlanQuery, error)

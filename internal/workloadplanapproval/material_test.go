@@ -294,10 +294,7 @@ func (s materialImageSource) ReadLaunchImage(context.Context, string, string) (r
 
 func materialFixture(t *testing.T) (*materialKubernetesFixture, *MaterialFactory, *ioriv1.ControllerTarget) {
 	t.Helper()
-	address := store.Address{AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg",
-		ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}
-	identity := kubeobserve.ProfileIdentityQuery{ClusterID: "cluster", AccountID: address.AccountID, ApplicationID: address.ApplicationID,
-		NamespaceUID: "5109bf52-d02b-4af5-be60-bf6cefe901b3", ServiceAccountUID: "5109bf52-d02b-4af5-be60-bf6cefe901b4"}
+	address, identity := materialFixtureIdentity()
 	f := &materialKubernetesFixture{identity: identity}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.serve(t, w, r) }))
 	t.Cleanup(server.Close)
@@ -309,6 +306,21 @@ func materialFixture(t *testing.T) (*materialKubernetesFixture, *MaterialFactory
 	if err != nil {
 		t.Fatal(err)
 	}
+	factory, target := materialFactoryFixture(t, address, identity, reader, ca)
+	return f, factory, target
+}
+
+func materialFixtureIdentity() (store.Address, kubeobserve.ProfileIdentityQuery) {
+	address := store.Address{AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg",
+		ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}
+	return address, kubeobserve.ProfileIdentityQuery{ClusterID: "cluster", AccountID: address.AccountID, ApplicationID: address.ApplicationID,
+		NamespaceUID: "5109bf52-d02b-4af5-be60-bf6cefe901b3", ServiceAccountUID: "5109bf52-d02b-4af5-be60-bf6cefe901b4"}
+}
+
+func materialFactoryFixture(t *testing.T, address store.Address, identity kubeobserve.ProfileIdentityQuery,
+	reader *kubeobserve.ProfileIdentityReader, ca []byte,
+) (*MaterialFactory, *ioriv1.ControllerTarget) {
+	t.Helper()
 	image := registry.LaunchImage{Reference: "registry.test/apps/worker@" + materialDigest("2"),
 		ManifestDigest: materialDigest("2"), Platform: "linux/amd64", Config: []byte(`{"config":{"Entrypoint":["/app"]}}`)}
 	image.ConfigDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(image.Config))
@@ -349,7 +361,7 @@ func materialFixture(t *testing.T) (*materialKubernetesFixture, *MaterialFactory
 	_, target.ProtectedTargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{factory.target})
 	materialSpecDigest(t, target)
 	var _ effectreadback.WorkloadProfileVerifier = factory.Verify
-	return f, factory, target
+	return factory, target
 }
 
 func materialSpecDigest(t *testing.T, target *ioriv1.ControllerTarget) {

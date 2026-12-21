@@ -164,10 +164,11 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 		config.ReaderURI = installedJobPlanControllerURI
 		approved.ApprovedAt = time.Now().UTC().Add(-time.Hour)
 		approved.ReadAt = time.Now().UTC()
-		var identityReads atomic.Int32
+		var identityReads, versionReads atomic.Int32
 		var changeAt atomic.Int32
 		var versionMismatch atomic.Bool
 		config.VerifyKubernetesVersion = func(context.Context) error {
+			versionReads.Add(1)
 			if versionMismatch.Load() {
 				return jobledger.ErrDenied
 			}
@@ -195,20 +196,20 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 		plan, err := client.ReadRetainedJobPlan(t.Context(), ticket)
 		if err != nil || plan == nil || !bytes.Equal(plan.Plan.PodTemplate, sealed) ||
 			!bytes.Equal(plan.DeliveryProfile, profile) || plan.Selection != approved.Selection ||
-			plan.SnapshotDigest != approved.SnapshotDigest || !plan.ApprovedAt.Equal(approved.ApprovedAt) || identityReads.Load() != 2 {
+			plan.SnapshotDigest != approved.SnapshotDigest || !plan.ApprovedAt.Equal(approved.ApprovedAt) || identityReads.Load() != 2 || versionReads.Load() != 1 {
 			t.Fatalf("retained read returned the wrong plan or lacked the identity bracket: %v", err)
 		}
 
 		versionMismatch.Store(true)
 		if got, err := client.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||
-			!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 {
+			!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 || versionReads.Load() != 2 {
 			t.Fatalf("historical read survived a Kubernetes version mismatch: %v", err)
 		}
 		versionMismatch.Store(false)
 
 		foreignPeer := authorityHandlerClient(t, ownerPeer, deliveryURI, ProtectedPlanPath, true, reader)
 		if got, err := foreignPeer.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||
-			!errors.Is(err, jobledger.ErrUnavailable) || identityReads.Load() != 2 {
+			!errors.Is(err, jobledger.ErrUnavailable) || identityReads.Load() != 2 || versionReads.Load() != 2 {
 			t.Fatalf("delivery peer could read historical plans: %v", err)
 		}
 		for _, edit := range []func(*jobledger.Ticket){
@@ -221,7 +222,7 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 			wrong := ticket
 			edit(&wrong)
 			if got, err := client.ReadRetainedJobPlan(t.Context(), wrong); got != nil ||
-				!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 {
+				!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 || versionReads.Load() != 2 {
 				t.Fatalf("foreign authority read a retained plan: %v", err)
 			}
 		}
@@ -229,6 +230,7 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 			func(ticket *jobledger.Ticket) { ticket.DefinitionDigest = testManifest },
 			func(ticket *jobledger.Ticket) { ticket.ChangeDigest = jobDigest },
 			func(ticket *jobledger.Ticket) { ticket.ImageDigest = testManifest },
+			func(ticket *jobledger.Ticket) { ticket.Slot.NamespaceUID = "c267ceb0-26af-4882-bc46-c6aa3ccfe7cf" },
 			func(ticket *jobledger.Ticket) { ticket.Pair.Revision++ },
 			func(ticket *jobledger.Ticket) {
 				ticket.Key.RunKey = "different"
@@ -237,13 +239,20 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 		} {
 			wrong := ticket
 			edit(&wrong)
-			if got, err := client.ReadRetainedJobPlan(t.Context(), wrong); got != nil || !errors.Is(err, jobledger.ErrDenied) {
-				t.Fatalf("different coordinates recovered the original sealed plan: %v", err)
+			if got, err := client.ReadRetainedJobPlan(t.Context(), wrong); got != nil ||
+				!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 || versionReads.Load() != 2 {
+				t.Fatalf("different coordinates reached controller observations or recovered the original sealed plan: %v", err)
 			}
 		}
 		changeAt.Store(identityReads.Load() + 2)
-		if got, err := client.ReadRetainedJobPlan(t.Context(), ticket); got != nil || !errors.Is(err, jobledger.ErrUnavailable) {
+		if got, err := client.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||
+			!errors.Is(err, jobledger.ErrUnavailable) || identityReads.Load() != 4 || versionReads.Load() != 3 {
 			t.Fatalf("historical read survived a ServiceAccount replacement: %v", err)
+		}
+		changeAt.Store(identityReads.Load() + 1)
+		if got, err := client.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||
+			!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 5 || versionReads.Load() != 4 {
+			t.Fatalf("historical read accepted an identity unequal to its saved profile: %v", err)
 		}
 	})
 }

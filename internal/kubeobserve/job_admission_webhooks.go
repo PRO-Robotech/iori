@@ -122,6 +122,7 @@ func confirmNativeJobWebhookRules(hooks []json.RawMessage, expected []nativeJobW
 			return "", ErrProfileIdentityMismatch
 		}
 		hook.NamespaceSelector, hook.ObjectSelector = nil, nil
+		hook.Client.CABundle = canonicalJobAdmissionCABundle(hook.Client.CABundle)
 		for i := range hook.MatchConditions {
 			hook.MatchConditions[i].Expression = strings.Join(strings.Fields(hook.MatchConditions[i].Expression), " ")
 		}
@@ -141,6 +142,23 @@ func confirmNativeJobWebhookRules(hooks []json.RawMessage, expected []nativeJobW
 		return "", ErrUnavailable
 	}
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(append([]byte("iori/job-pod-admission/v1\x00"), encoded...))), nil
+}
+
+// trust-manager may omit the LF that cainjector preserves after the final PEM
+// footer. Keep all other bytes, including other trailing whitespace, exact.
+func canonicalJobAdmissionCABundle(bundle []byte) []byte {
+	if !bytes.HasSuffix(bundle, []byte("-----END CERTIFICATE-----")) {
+		return bundle
+	}
+	canonical := make([]byte, len(bundle)+1)
+	copy(canonical, bundle)
+	canonical[len(bundle)] = '\n'
+	return canonical
+}
+
+func jobAdmissionProfileDigest(validating, mutating string) string {
+	digestData := "iori/job-admission-profile/v1\x00" + validating + "\x00" + mutating
+	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(digestData)))
 }
 
 func emptyNativeJobSelector(raw json.RawMessage) bool {

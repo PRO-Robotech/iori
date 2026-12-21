@@ -53,6 +53,8 @@ type JobActivationPlan struct {
 	ExpiresAt        time.Time
 }
 
+type AdmitJobActivation func(context.Context) error
+
 type AuthorizeJobActivation func(context.Context, kubeobserve.JobAdmissionActivation) (JobActivationPlan, error)
 
 func (p JobActivationPlan) valid(namespace string) bool {
@@ -97,18 +99,20 @@ func OpenJobActivationPostgres(ctx context.Context, cfg *pgxpool.Config, wal sto
 
 func (p *JobActivationPostgres) Close() { p.pool.Close() }
 
-// Activate brackets the PostgreSQL receipt with exact Kubernetes readback and
-// current authorized placement. The caller provides its independent scope
-// check in-process. No authority comes from the namespace name alone.
+// Activate checks the placement before requesting each Kubernetes observation.
+// The exact readback, placement and current approval bracket the WAL receipt.
 func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, namespaceUID kubeobserve.UID,
-	authorize AuthorizeJobActivation,
+	admit AdmitJobActivation, authorize AuthorizeJobActivation,
 ) (JobActivationReceipt, error) {
 	var empty JobActivationReceipt
-	if p == nil || ctx == nil || ctx.Err() != nil || authorize == nil {
+	if p == nil || ctx == nil || ctx.Err() != nil || admit == nil || authorize == nil {
 		return empty, ErrInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+	if err := admit(ctx); err != nil || ctx.Err() != nil {
+		return empty, ErrDenied
+	}
 	before, err := p.coverage(ctx, namespace, namespaceUID)
 	if err != nil || !before.Matches(namespace, namespaceUID) || before.InstallationID != "iori-mvp" || before.ClusterID != "iori-kind" || ctx.Err() != nil {
 		return empty, ErrDenied
@@ -136,6 +140,9 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 	})
 	if err != nil {
 		return empty, ErrUnavailable
+	}
+	if err := admit(ctx); err != nil || ctx.Err() != nil {
+		return empty, ErrDenied
 	}
 	after, err := p.coverage(ctx, namespace, namespaceUID)
 	if err != nil || before != after || ctx.Err() != nil {

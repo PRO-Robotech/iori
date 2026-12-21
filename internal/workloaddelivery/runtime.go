@@ -12,6 +12,16 @@ import (
 
 var configMapName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 
+// MaterialConfigMapName derives the only permitted native ConfigMap name
+// from a full material digest. A malformed digest has no object name.
+func MaterialConfigMapName(digest string) string {
+	if !ValidMaterialDigest(digest) {
+		return ""
+	}
+	hex := digest[len("sha256:"):]
+	return "iori-delivery." + hex[:32] + "." + hex[32:]
+}
+
 func ValidConfigMapName(value string) bool {
 	return len(value) <= 253 && configMapName.MatchString(value)
 }

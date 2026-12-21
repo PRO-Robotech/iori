@@ -210,6 +210,39 @@ func TestJobInstallationVersionIsPublishedIndependentlyOfRPCs(t *testing.T) {
 	})
 }
 
+func TestJobInstallationCancelsPassWithoutSubscribers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	o, stop := startJobInstallationController(t.Context(), func(context.Context) error { return nil },
+		func(pass context.Context, _ string, _ kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error) {
+			close(started)
+			<-pass.Done()
+			close(stopped)
+			return kubeobserve.JobAdmissionSnapshot{}, pass.Err()
+		}, nil)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := o.admission(ctx, "acc0123456789abcdefg", "10000000-0000-4000-8000-000000000004")
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("pass did not start")
+	}
+	cancel()
+	if !errors.Is(<-done, jobledger.ErrUnavailable) {
+		t.Fatal("cancelled read returned a result")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("orphan pass still running")
+	}
+}
+
 func TestJobInstallationIdentityRejectsServiceAccountReplacement(t *testing.T) {
 	q := kubeobserve.ProfileIdentityQuery{ClusterID: "iori-kind", AccountID: "account", ApplicationID: "app",
 		NamespaceUID: "namespace", ServiceAccountUID: "first"}
@@ -227,7 +260,7 @@ func TestJobInstallationIdentityRejectsServiceAccountReplacement(t *testing.T) {
 	if err != nil || installed != q {
 		t.Fatalf("missing identity: %v", err)
 	}
-	if err := o.Check(t.Context(), installed); !errors.Is(err, jobledger.ErrStale) {
+	if current, err := o.identity(t.Context(), q.AccountID, q.ApplicationID); err != nil || current.ServiceAccountUID == installed.ServiceAccountUID {
 		t.Fatal("identity survived ServiceAccount replacement", err)
 	}
 	if _, err := o.identity(t.Context(), "another-account", q.ApplicationID); !errors.Is(err, jobledger.ErrDenied) {

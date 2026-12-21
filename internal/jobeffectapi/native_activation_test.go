@@ -40,8 +40,9 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 		Key: activeRunKey{InstallationID: cfg.InstallationID, Address: address, ComponentID: "task", RunKey: "Run.first"}}
 	witness := kubeobserve.JobAdmissionActivation{InstallationID: cfg.InstallationID, ClusterID: cfg.ClusterID, Namespace: address.AccountID,
 		NamespaceUID: namespaceUID, ProfileDigest: digest, CreatorName: kubeobserve.NativeJobPodCreator, CreatorUID: creatorUID}
-	var reads, writes, approvalReads int
-	var staleAfter, declaredMigration bool
+	var reads, observations, writes, approvalReads int
+	var staleOnRead int
+	var declaredMigration bool
 	migration := workloaddelivery.JobMigrationSelection{DecisionID: "10000000-0000-4000-8000-000000000005", ApprovalDigest: digest}
 	expires := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
 	cfg.ReadMigrationApproval = func(_ context.Context, q NativeActivationQuery) (time.Time, error) {
@@ -57,7 +58,7 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 			t.Fatal("activation read another Environment")
 		}
 		runKey := request.Key.RunKey
-		if staleAfter && reads%2 == 0 {
+		if reads == staleOnRead {
 			runKey = "Run.other"
 		}
 		component := &ioriv1.ComponentSpec{Kind: "job", ComponentId: request.Key.ComponentID, RunKey: &runKey}
@@ -74,10 +75,16 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 			LiveWorkloadIdentity: &ioriv1.LiveWorkloadIdentity{ClusterId: cfg.ClusterID, ExpiresAt: timestamppb.New(time.Now().Add(time.Minute))},
 		}, nil
 	})
-	publisher := nativeActivationPublisherFunc(func(ctx context.Context, namespace string, uid kubeobserve.UID, confirm jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error) {
+	publisher := nativeActivationPublisherFunc(func(ctx context.Context, namespace string, uid kubeobserve.UID,
+		admit jobledger.AdmitJobActivation, confirm jobledger.AuthorizeJobActivation,
+	) (jobledger.JobActivationReceipt, error) {
 		if namespace != address.AccountID || string(uid) != namespaceUID {
 			t.Fatal("activation writer received another namespace lifetime")
 		}
+		if err := admit(ctx); err != nil {
+			return jobledger.JobActivationReceipt{}, err
+		}
+		observations++
 		plan, err := confirm(ctx, witness)
 		if err != nil {
 			return jobledger.JobActivationReceipt{}, err
@@ -89,6 +96,10 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 			t.Fatal("ordinary Job inherited a migration selection")
 		}
 		writes++
+		if err := admit(ctx); err != nil {
+			return jobledger.JobActivationReceipt{}, err
+		}
+		observations++
 		if _, err := confirm(ctx, witness); err != nil {
 			return jobledger.JobActivationReceipt{}, err
 		}
@@ -115,40 +126,48 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 		h.ServeHTTP(out, req)
 		return out
 	}
-	if out := post(request, "spiffe://iori.test/owners/other"); out.Code != http.StatusForbidden || reads != 0 || writes != 0 {
+	if out := post(request, "spiffe://iori.test/owners/other"); out.Code != http.StatusForbidden || reads != 0 || observations != 0 || writes != 0 {
 		t.Fatal("unauthorized certificate reached the activation SQL authority")
 	}
 	changed := request
 	changed.DefinitionDigest = "sha256:" + strings.Repeat("e", 64)
-	if out := post(changed, peer); out.Code == http.StatusOK || reads != 1 || writes != 0 {
-		t.Fatal("unaccepted run reached the activation SQL authority")
+	if out := post(changed, peer); out.Code != http.StatusServiceUnavailable || reads != 1 || observations != 0 || writes != 0 {
+		t.Fatal("unaccepted run reached coverage or SQL")
 	}
-	reads = 0
+	staleOnRead = reads + 2
+	if out := post(request, peer); out.Code != http.StatusServiceUnavailable || reads != staleOnRead || observations != 1 || writes != 0 {
+		t.Fatal("a target change during coverage reached SQL")
+	}
+	staleOnRead = reads + 3
+	if out := post(request, peer); out.Code != http.StatusServiceUnavailable || reads != staleOnRead || observations != 2 || writes != 1 {
+		t.Fatal("a target change during SQL reached post-commit coverage")
+	}
+	staleOnRead = reads + 4
+	if out := post(request, peer); out.Code != http.StatusServiceUnavailable || reads != staleOnRead || observations != 4 || writes != 2 || strings.Contains(out.Body.String(), activationID) {
+		t.Fatal("a target change during post-commit coverage returned a receipt")
+	}
+	reads, observations, writes = 0, 0, 0
+	staleOnRead = 0
 	out := post(request, peer)
 	var reply nativeActivationReply
 	if out.Code != http.StatusOK || !jwsv1.DecodeCanonical(out.Body.Bytes(), &reply) || reply.RequestID != request.RequestID ||
-		reply.ActivationID != activationID || reply.ProfileDigest != digest || reads != 2 || writes != 1 {
+		reply.ActivationID != activationID || reply.ProfileDigest != digest || reads != 4 || observations != 2 || writes != 1 {
 		t.Fatal("current Job admission was not bracketed by live authority")
 	}
-	staleAfter = true
-	if out := post(request, peer); out.Code == http.StatusOK || reads != 4 || writes != 2 || strings.Contains(out.Body.String(), activationID) {
-		t.Fatal("changed Job returned an activation receipt")
-	}
-	staleAfter = false
 	withPermit := request
 	withPermit.MigrationApproval = migration
-	if out := post(withPermit, peer); out.Code == http.StatusOK || approvalReads != 0 || writes != 2 {
+	if out := post(withPermit, peer); out.Code == http.StatusOK || approvalReads != 0 || writes != 1 {
 		t.Fatal("the caller could select the migration branch for an ordinary Job")
 	}
 	declaredMigration = true
-	if out := post(request, peer); out.Code == http.StatusOK || approvalReads != 0 || writes != 2 {
+	if out := post(request, peer); out.Code == http.StatusOK || approvalReads != 0 || writes != 1 {
 		t.Fatal("omitting the permit turned a migration Job into an ordinary Job")
 	}
-	if out := post(withPermit, peer); out.Code != http.StatusOK || approvalReads != 2 || writes != 3 {
+	if out := post(withPermit, peer); out.Code != http.StatusOK || approvalReads != 2 || writes != 2 {
 		t.Fatal("the current migration permit was not bound on both sides of activation")
 	}
 	expires = time.Now().UTC().Add(-time.Second)
-	if out := post(withPermit, peer); out.Code == http.StatusOK || approvalReads != 3 || writes != 3 {
+	if out := post(withPermit, peer); out.Code == http.StatusOK || approvalReads != 3 || writes != 2 {
 		t.Fatal("an expired migration approval reached the activation write")
 	}
 }
@@ -159,10 +178,10 @@ func (f nativeActivationTargetsFunc) ReadJobTarget(ctx context.Context, address 
 	return f(ctx, address)
 }
 
-type nativeActivationPublisherFunc func(context.Context, string, kubeobserve.UID, jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error)
+type nativeActivationPublisherFunc func(context.Context, string, kubeobserve.UID, jobledger.AdmitJobActivation, jobledger.AuthorizeJobActivation) (jobledger.JobActivationReceipt, error)
 
 func (f nativeActivationPublisherFunc) Activate(ctx context.Context, namespace string, uid kubeobserve.UID,
-	confirm jobledger.AuthorizeJobActivation,
+	admit jobledger.AdmitJobActivation, confirm jobledger.AuthorizeJobActivation,
 ) (jobledger.JobActivationReceipt, error) {
-	return f(ctx, namespace, uid, confirm)
+	return f(ctx, namespace, uid, admit, confirm)
 }

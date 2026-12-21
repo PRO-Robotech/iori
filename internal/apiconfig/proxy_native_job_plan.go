@@ -27,27 +27,37 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadplanapproval"
 	"github.com/PRO-Robotech/iori/internal/workloadplans"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+// The plan service receives typed facts from the controller. The schema
+// deliberately has no fields for a Kubernetes origin, CA or access token.
+type proxyJobMaterial struct {
+	ClusterID            string `json:"clusterId"`
+	KanameOrigin         string `json:"kanameOrigin"`
+	ProtectedOwnerOrigin string `json:"protectedOwnerOrigin"`
+}
+
 type proxyNativeJobPlanConfig struct {
-	ControllerID            string                        `json:"controllerId"`
-	ControllerHomeAccountID string                        `json:"controllerHomeAccountId"`
-	ProfileID               string                        `json:"profileId"`
-	ProfileDigest           string                        `json:"profileDigest"`
-	KubernetesVersion       string                        `json:"kubernetesVersion"`
-	ControllerSPKIFile      string                        `json:"controllerSpkiFile"`
-	DeliveryReaderSPKIFile  string                        `json:"deliveryReaderSpkiFile"`
-	Target                  ReadOwner                     `json:"target"`
-	Database                Database                      `json:"database"`
-	Material                workloadPlanMaterialAuthority `json:"material"`
-	Registry                registryOwnerUpstream         `json:"registry"`
-	Render                  protectedJobPlanRendering     `json:"render"`
-	Activation              NativeJobActivationConfig     `json:"activation"`
-	DeliveryCAFile          string                        `json:"deliveryCaFile"`
+	ControllerID            string                    `json:"controllerId"`
+	ControllerHomeAccountID string                    `json:"controllerHomeAccountId"`
+	ProfileID               string                    `json:"profileId"`
+	ProfileDigest           string                    `json:"profileDigest"`
+	KubernetesVersion       string                    `json:"kubernetesVersion"`
+	ControllerSPKIFile      string                    `json:"controllerSpkiFile"`
+	DeliveryReaderSPKIFile  string                    `json:"deliveryReaderSpkiFile"`
+	Target                  ReadOwner                 `json:"target"`
+	Database                Database                  `json:"database"`
+	Material                proxyJobMaterial          `json:"material"`
+	Registry                registryOwnerUpstream     `json:"registry"`
+	Render                  protectedJobPlanRendering `json:"render"`
+	Activation              NativeJobActivationConfig `json:"activation"`
+	DeliveryCAFile          string                    `json:"deliveryCaFile"`
 }
 
 func (c *vaultProjectionOwnerConfig) installedJobProfileReferences() publicPinReferences {
@@ -60,20 +70,20 @@ func (c *vaultProjectionOwnerConfig) installedJobProfileReferences() publicPinRe
 	return r
 }
 
-func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fallback http.Handler, controllerSPKI [sha256.Size]byte,
+func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fallback http.Handler, controllerSPKI, serverSPKI [sha256.Size]byte,
 	readPolicy func(context.Context, *effectreadback.WorkloadPlan) (vaultprojection.WorkloadPlanPolicyEvidence, error),
 ) (http.Handler, func(), error) {
 	cfg := c.Proof.NativeJobs
 	budget := c.Timeout.Value()
 	if c.InstallationID != "iori-mvp" || cfg == nil || cfg.KubernetesVersion != jobplatform.ProtectedKindJobTemplateKubernetesVersion ||
-		cfg.Material.ClusterID != "iori-kind" || len(cfg.Material.Subjects) != 0 || cfg.Material.KeyID != "" ||
+		cfg.Material.ClusterID != kindDeliveryCluster || c.NativeWorkloads == nil || c.NativeWorkloads.ClusterID != cfg.Material.ClusterID ||
+		c.NativeWorkloads.SubjectTokenAudience != kindDeliveryAudience || !workloaddelivery.ValidSubjectTokenAudience(cfg.Material.KanameOrigin) ||
 		!jwsv1.ValidID(cfg.ProfileID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
 		!validMaterialPath(cfg.ControllerSPKIFile) || !validMaterialPath(cfg.DeliveryReaderSPKIFile) || !validMaterialPath(cfg.DeliveryCAFile) ||
-		cfg.Material.Kubernetes != cfg.Activation.Kubernetes || cfg.Render.PodCreator != kubeobserve.NativeJobPodCreator ||
+		cfg.Render.PodCreator != kubeobserve.NativeJobPodCreator ||
 		cfg.Render.PodCreatorUID != cfg.Activation.PodCreatorUID || cfg.Database.DSNFile == c.Database.DSNFile ||
-		cfg.Database.DSNFile == cfg.Activation.Database.DSNFile || cfg.Material.VaultNamespace != "" ||
-		cfg.Material.VaultOrigin != c.Vault.Origin || cfg.Material.IoriKVMount != c.Vault.KVMount ||
-		cfg.Material.ProtectedOwnerCADigest != "" || cfg.Material.ProtectedOwnerOrigin != "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local" {
+		cfg.Database.DSNFile == cfg.Activation.Database.DSNFile ||
+		cfg.Material.ProtectedOwnerOrigin != "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local" {
 		return nil, nil, errors.New("native Job plan authority requires separate SQL roles and installed Kubernetes and OpenBao identities")
 	}
 	deliverySPKI, err := databaseProjectedPin(cfg.DeliveryReaderSPKIFile)
@@ -100,14 +110,10 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	if err != nil {
 		return nil, nil, err
 	}
-	native, err := cfg.Material.Kubernetes.load(cfg.Material.ClusterID, budget)
-	if err != nil {
-		return nil, nil, err
-	}
 	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	materials := []string{cfg.Database.DSNFile, cfg.Activation.Database.DSNFile, c.Database.DSNFile,
-		cfg.Material.Kubernetes.ReadTokenFile, c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile}
+		cfg.DeliveryCAFile, c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile}
 	images, err := cfg.Registry.open(budget, registryMaterialTLS(materials, cfg.Target.TLS, c.WAL.Owner.TLS, cfg.Activation.WAL.Owner.TLS)...)
 	if err != nil {
 		return nil, nil, err
@@ -124,12 +130,13 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 			closeAll()
 		}
 	}()
-	coverage, err := cfg.Activation.admissionReader()
+	observations, observationHandler, err := cfg.Activation.observationAPI(ctx, controllerSPKI)
 	if err != nil {
 		return nil, nil, err
 	}
-	observations, stopObserving := startJobInstallationController(ctx, jobPlanVersionVerifier(native, cfg.KubernetesVersion), coverage.Confirm, native.ReadInstalledProfileIdentity)
-	cleanups = append(cleanups, stopObserving)
+	if _, err := bindProxyJobFacts(ctx, cfg.Activation.PodCreatorUID, serverSPKI, observations); err != nil {
+		return nil, nil, err
+	}
 	activation, err := cfg.Activation.open(startup, observations.admission)
 	if err != nil {
 		return nil, nil, err
@@ -194,13 +201,14 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 			if err != nil {
 				return empty, err
 			}
-			material := cfg.Material
-			material.ProtectedOwnerCADigest = deliveryCADigest
-			material.Subjects = map[string]string{scope.Address.AccountID + "/" + scope.Address.ApplicationID: "service_account:" + federation.GetServiceAccountId()}
-			material.KeyID = federation.GetClientId()
-			verify, err := material.load(c.InstallationID, budget)
-			if err != nil {
-				return empty, err
+			pins := workloadplanapproval.DeliveryMaterialPins{
+				InstallationID: c.InstallationID, Address: scope.Address, Target: store.FenceTarget{Kind: "jobs", TargetID: scope.TargetID},
+				Identity: identity, ComponentID: component, ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest,
+				SubjectID: "service_account:" + federation.GetServiceAccountId(), ClientID: federation.GetClientId(),
+				KanameOrigin: cfg.Material.KanameOrigin, FederationTokenAudience: cfg.Material.KanameOrigin,
+				SubjectTokenAudience: c.NativeWorkloads.SubjectTokenAudience, VaultAudience: federation.GetAudience(),
+				Vault:       vaultkv.Endpoint{Origin: c.Vault.Origin, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth},
+				OwnerOrigin: cfg.Material.ProtectedOwnerOrigin, OwnerCADigest: deliveryCADigest, OwnerCA: deliveryCA,
 			}
 			render, err := deploymentrender.NewJobRenderer(deploymentrender.JobRendererConfig{
 				Scope: scope, ComponentID: component, ControllerID: cfg.ControllerID, ClusterID: identity.ClusterID,
@@ -218,7 +226,14 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 						plan.VaultAudience != federation.GetAudience() {
 						return false, nil
 					}
-					ok, err := verify(ctx, plan)
+					if _, valid := workloadPlanPaths(plan, c.Vault.KVMount); !valid {
+						return false, nil
+					}
+					_, direct, err := workloadplanapproval.RebuildDeliveryMaterial(pins, plan)
+					if err != nil {
+						return false, nil
+					}
+					ok, err := observations.material(ctx, identity, direct.MaterialDigest)
 					if err != nil || !ok {
 						return false, err
 					}
@@ -232,7 +247,14 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	}
 	keep = true
 	pins := nativeJobPlanPeerPins{controller: controllerSPKI, delivery: deliverySPKI, api: apiSPKI}
-	return pins.handler(fallback, read, publish, activationRoute), closeAll, nil
+	operations := pins.handler(fallback, read, publish, activationRoute)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == jobObservationPath {
+			observationHandler.ServeHTTP(w, r)
+			return
+		}
+		operations.ServeHTTP(w, r)
+	}), closeAll, nil
 }
 
 func readNativeJobActivationApproval(ctx context.Context, read installedJobMigrationApprovalReader,

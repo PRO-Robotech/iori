@@ -6,19 +6,11 @@ package workloadplanapproval
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
-	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
-	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -61,47 +53,24 @@ func NewMaterialFactory(cfg MaterialConfig) (*MaterialFactory, error) {
 }
 
 func newMaterialFactory(cfg MaterialConfig, kind string) (*MaterialFactory, error) {
-	key, identity := cfg.Key, cfg.Identity
-	owner, ownerErr := ioriclient.NormalizeOrigin(cfg.OwnerOrigin)
-	kaname, kanameErr := ioriclient.NormalizeOrigin(cfg.KanameOrigin)
-	if cfg.Reader == nil || !jwsv1.ValidID(key.InstallationID) || !jwsv1.ValidID(key.OwnerID) ||
-		!jwsv1.ValidID(key.TargetID) || !jwsv1.ValidID(key.Address.AccountID) || !jwsv1.ValidID(key.Address.ProjectID) ||
-		!jwsv1.ValidApplicationID(key.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(key.Address.EnvironmentID) ||
-		identity.AccountID != key.Address.AccountID || identity.ApplicationID != key.Address.ApplicationID ||
-		!jwsv1.ValidID(identity.ClusterID) || !jwsv1.ValidJTI(string(identity.NamespaceUID)) || !jwsv1.ValidJTI(string(identity.ServiceAccountUID)) ||
-		!jwsv1.ValidID(cfg.ComponentID) || !jwsv1.ValidID(cfg.ProfileID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
-		!workloaddelivery.ValidSubjectID(cfg.SubjectID) || !jwsv1.ValidID(cfg.ClientID) ||
-		!workloaddelivery.ValidFederatedAudiences(cfg.SubjectTokenAudience, cfg.FederationTokenAudience, cfg.VaultAudience) ||
-		cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Vault.Validate() != nil || !workloaddelivery.ValidDatabaseMounts(cfg.Vault, cfg.DatabaseMounts) ||
-		kanameErr != nil || kaname != cfg.KanameOrigin || ownerErr != nil || owner != cfg.OwnerOrigin || owner == kaname || owner == cfg.Vault.Origin ||
-		!publicCertificateBundle(cfg.OwnerCA) || fmt.Sprintf("sha256:%x", sha256.Sum256(cfg.OwnerCA)) != cfg.OwnerCADigest {
+	target := store.FenceTarget{Kind: kind, TargetID: cfg.Key.TargetID}
+	if cfg.Reader == nil || !jwsv1.ValidID(cfg.Key.OwnerID) || !cfg.deliveryPins(target).valid() {
 		return nil, workloadfence.ErrInvalid
 	}
 	cfg.OwnerCA = bytes.Clone(cfg.OwnerCA)
 	cfg.DatabaseMounts = slices.Clone(cfg.DatabaseMounts)
-	return &MaterialFactory{config: cfg, target: store.FenceTarget{Kind: kind, TargetID: key.TargetID}}, nil
+	return &MaterialFactory{config: cfg, target: target}, nil
 }
 
-func publicCertificateBundle(raw []byte) bool {
-	// A ConfigMap carries public trust bytes. Keep their exact encoding for
-	// the separately pinned digest.
-	remaining := bytes.TrimSpace(raw)
-	if len(remaining) == 0 || len(raw) > 1<<20 {
-		return false
+func (cfg MaterialConfig) deliveryPins(target store.FenceTarget) DeliveryMaterialPins {
+	return DeliveryMaterialPins{
+		InstallationID: cfg.Key.InstallationID, Address: cfg.Key.Address, Target: target, Identity: cfg.Identity,
+		ComponentID: cfg.ComponentID, ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest,
+		SubjectID: cfg.SubjectID, ClientID: cfg.ClientID, KanameOrigin: cfg.KanameOrigin,
+		SubjectTokenAudience: cfg.SubjectTokenAudience, FederationTokenAudience: cfg.FederationTokenAudience,
+		VaultAudience: cfg.VaultAudience, Vault: cfg.Vault, DatabaseMounts: cfg.DatabaseMounts,
+		OwnerOrigin: cfg.OwnerOrigin, OwnerCADigest: cfg.OwnerCADigest, OwnerCA: cfg.OwnerCA,
 	}
-	for len(remaining) != 0 {
-		block, next := pem.Decode(remaining)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
-			!bytes.HasPrefix(remaining, []byte("-----BEGIN CERTIFICATE-----")) ||
-			bytes.Count(remaining[:len(remaining)-len(next)], []byte("-----BEGIN ")) != 1 {
-			return false
-		}
-		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return false
-		}
-		remaining = bytes.TrimSpace(next)
-	}
-	return true
 }
 
 // DeliveryConfigMap is the immutable object an authorized provisioner can
@@ -129,7 +98,7 @@ func (f *MaterialFactory) Prepare(ctx context.Context, target *ioriv1.Controller
 	plan := f.newPlan()
 	var err error
 	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(cfg.Key.Address, cfg.ComponentID, cfg.Vault, cfg.DatabaseMounts, target, database,
-		f.deliveryScope(target.GetTarget().GetGeneration(), target.GetCurrent().GetRevision(), ""))
+		cfg.deliveryPins(f.target).deliveryScope(target.GetTarget().GetGeneration(), target.GetCurrent().GetRevision(), ""))
 	if err != nil {
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}
@@ -190,53 +159,9 @@ func (f *MaterialFactory) Verify(ctx context.Context, plan *effectreadback.Workl
 }
 
 func (f *MaterialFactory) material(plan *effectreadback.WorkloadPlan) ([]byte, effectreadback.DirectDeliveryPlan, error) {
-	cfg := f.config
-	if plan == nil || plan.Scope.Address != cfg.Key.Address || plan.Target != f.target || plan.ComponentID != cfg.ComponentID ||
-		plan.ProfileID != cfg.ProfileID || plan.ProfileDigest != cfg.ProfileDigest || plan.ClusterID != cfg.Identity.ClusterID ||
-		plan.NamespaceUID != string(cfg.Identity.NamespaceUID) || plan.ServiceAccountUID != string(cfg.Identity.ServiceAccountUID) ||
-		plan.VaultAudience != cfg.VaultAudience || plan.VaultAuthMount != "" || plan.VaultRole != "" ||
-		!workloaddelivery.ValidMaterialDigest(plan.Scope.ProtectedTargetsDigest) {
-		return nil, effectreadback.DirectDeliveryPlan{}, workloadfence.ErrDenied
-	}
-	bindings, err := f.materialBindings(plan)
-	if err != nil {
-		return nil, effectreadback.DirectDeliveryPlan{}, err
-	}
 	migration := f.migrationSelection()
-	if !migration.IsZero() && (plan.Target.Kind != "jobs" || f.jobRenderer == nil) {
+	if !migration.IsZero() && f.jobRenderer == nil {
 		return nil, effectreadback.DirectDeliveryPlan{}, workloadfence.ErrDenied
 	}
-	file := workloaddelivery.FileConfig{
-		Delivery: workloaddelivery.Config{
-			JobMigration: migration,
-			Version:      1,
-			Scope:        f.deliveryScope(plan.Scope.AssignmentGeneration, plan.Scope.SpecRevision, plan.LaunchPlanDigest),
-			KanameOrigin: cfg.KanameOrigin, VaultOrigin: cfg.Vault.Origin, SubjectTokenAudience: cfg.SubjectTokenAudience,
-			VaultAudience: cfg.VaultAudience, Issuer: cfg.FederationTokenAudience, SubjectID: cfg.SubjectID, KeyID: cfg.ClientID, Bindings: bindings,
-		},
-		PodUIDFile:    workloaddelivery.InputMount + "/" + workloaddelivery.PodUIDFileName,
-		AssertionFile: workloaddelivery.InputMount + "/" + workloaddelivery.TokenFileName,
-		Protected:     &workloaddelivery.ProtectedOwner{Origin: cfg.OwnerOrigin, FederationTokenAudience: cfg.FederationTokenAudience},
-	}
-	raw, err := json.Marshal(file)
-	if err != nil || len(raw) > workloaddelivery.MaxFileConfigBytes || len(raw)+len(cfg.OwnerCA) > 1<<20 ||
-		!file.ApprovedPaths() || file.Delivery.Validate() != nil {
-		return nil, effectreadback.DirectDeliveryPlan{}, workloadfence.ErrInvalid
-	}
-	digest := workloaddelivery.ProtectedMaterialDigest(raw, cfg.OwnerCA)
-	name := strings.TrimPrefix(digest, "sha256:")
-	return raw, effectreadback.DirectDeliveryPlan{ConfigMap: "iori-delivery." + name[:32] + "." + name[32:], MaterialDigest: digest,
-		SubjectTokenAudience: cfg.SubjectTokenAudience, FederationTokenAudience: cfg.FederationTokenAudience, JobMigration: migration}, nil
-}
-
-func (f *MaterialFactory) deliveryScope(generation, revision int64, launchDigest string) workloaddelivery.Scope {
-	cfg := f.config
-	address := cfg.Key.Address
-	return workloaddelivery.Scope{
-		InstallationID: cfg.Key.InstallationID, ClusterID: cfg.Identity.ClusterID, AccountID: address.AccountID,
-		ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, ComponentID: cfg.ComponentID,
-		NamespaceUID: string(cfg.Identity.NamespaceUID), ServiceAccountUID: string(cfg.Identity.ServiceAccountUID),
-		ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, LaunchPlanDigest: launchDigest, VaultNamespace: cfg.Vault.Namespace,
-		AssignmentGeneration: strconv.FormatInt(generation, 10), Revision: strconv.FormatInt(revision, 10),
-	}
+	return f.config.deliveryPins(f.target).build(plan, migration)
 }

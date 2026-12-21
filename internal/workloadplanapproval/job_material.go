@@ -18,7 +18,7 @@ import (
 // reuses the independent ConfigMap readback. A Job has its own renderer and
 // accepts only normal config and secret bindings in this profile.
 func NewJobMaterialFactory(cfg MaterialConfig, renderer *deploymentrender.JobRenderer) (*MaterialFactory, error) {
-	if renderer == nil || cfg.Renderer != nil || len(cfg.DatabaseMounts) != 0 {
+	if renderer == nil || cfg.Renderer != nil {
 		return nil, jobledger.ErrInvalid
 	}
 	factory, err := newMaterialFactory(cfg, "jobs")
@@ -59,7 +59,7 @@ func (f *MaterialFactory) PrepareJob(ctx context.Context, query controllertarget
 		SpecRevision: gate.Pair.Revision, ProtectedTargetsDigest: gate.Pair.TargetsDigest}
 	var err error
 	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(key.Address, cfg.ComponentID, cfg.Vault, nil,
-		target, nil, f.deliveryScope(gate.Pair.Generation, gate.Pair.Revision, ""))
+		target, nil, cfg.deliveryPins(f.target).deliveryScope(gate.Pair.Generation, gate.Pair.Revision, ""))
 	if err != nil {
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}

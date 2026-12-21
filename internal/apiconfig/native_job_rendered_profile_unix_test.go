@@ -38,7 +38,7 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 	plan := proof.Proof.NativeJobs
 	if plan.ControllerID != controller.Iori.ControllerID || plan.ControllerHomeAccountID != controller.Iori.AccountID ||
 		plan.KubernetesVersion != jobplatform.ProtectedKindJobTemplateKubernetesVersion ||
-		plan.Target != *proof.Runtime || plan.Material.Kubernetes != plan.Activation.Kubernetes ||
+		plan.Target != *proof.Runtime || plan.KubernetesVersion != assignment.Native.KubernetesVersion || !validMaterialPath(assignment.Native.AdmissionCAFile) ||
 		plan.Activation.PodCreatorUID != assignment.Native.PodCreatorUID || plan.Render.PodCreatorUID != assignment.Native.PodCreatorUID ||
 		proof.NativeWorkloads.Job.PodCreatorUID != assignment.Native.PodCreatorUID {
 		t.Fatal("controller and independent proxy proof selected different installed identities")
@@ -57,7 +57,7 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 		*guard.NativeObservation.Job != *delivery.NativeObservation.Job ||
 		guard.Proof.ProfileDigest != delivery.ProfileDigest || plan.ProfileDigest != delivery.ProfileDigest ||
 		guard.NativeObservation.Job.PodCreatorUID != assignment.Native.PodCreatorUID ||
-		plan.Activation.Kubernetes != guard.NativeObservation.Kubernetes ||
+		plan.Material.ClusterID != proof.NativeWorkloads.ClusterID || plan.Material.KanameOrigin != guard.KanameIssuer ||
 		guard.NativeObservation.Job.PodDatabase.DSNFile != "/var/run/iori/job-pod-reader/pod-reader.dsn" ||
 		delivery.JobIssuance.Database.DSNFile != "/var/run/iori/job-issuance/issuance.dsn" {
 		t.Fatal("guard and delivery did not receive separate verified Pod and issuance SQL roles")

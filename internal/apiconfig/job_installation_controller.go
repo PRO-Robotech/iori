@@ -58,6 +58,7 @@ type jobObservationStream struct {
 type jobObservation struct {
 	done        chan struct{}
 	subscribers int
+	cancel      context.CancelFunc // guarded by the controller mutex
 	snapshot    kubeobserve.JobAdmissionSnapshot
 	identity    kubeobserve.ProfileIdentityQuery
 	err         error
@@ -124,8 +125,9 @@ func (o *jobInstallationObservations) reconcile(stream *jobObservationStream, ad
 			return
 		}
 		stream.next = nil
-		o.mu.Unlock()
 		ctx, cancel := context.WithTimeout(o.ctx, 3*time.Second)
+		current.cancel = cancel
+		o.mu.Unlock()
 		current.err = o.version(ctx)
 		if current.err == nil {
 			switch {
@@ -149,8 +151,14 @@ func (o *jobInstallationObservations) reconcile(stream *jobObservationStream, ad
 }
 
 func (o *jobInstallationObservations) version(ctx context.Context) error {
+	_, err := o.currentVersion(ctx)
+	return err
+}
+
+func (o *jobInstallationObservations) currentVersion(ctx context.Context) (jobVersionObservation, error) {
+	var empty jobVersionObservation
 	if ctx == nil || ctx.Err() != nil || o.ctx.Err() != nil {
-		return jobledger.ErrUnavailable
+		return empty, jobledger.ErrUnavailable
 	}
 	select {
 	case <-ctx.Done():
@@ -158,10 +166,10 @@ func (o *jobInstallationObservations) version(ctx context.Context) error {
 	case <-o.initialized:
 		v := o.installed.Load()
 		if ctx.Err() == nil && o.ctx.Err() == nil && v != nil && time.Now().Before(v.until) {
-			return v.err
+			return *v, v.err
 		}
 	}
-	return jobledger.ErrUnavailable
+	return empty, jobledger.ErrUnavailable
 }
 
 func (o *jobInstallationObservations) admission(ctx context.Context, namespace string, uid kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error) {
@@ -189,17 +197,6 @@ func (o *jobInstallationObservations) identity(ctx context.Context, account, app
 		return empty, jobledger.ErrDenied
 	}
 	return q, nil
-}
-
-func (o *jobInstallationObservations) Check(ctx context.Context, expected kubeobserve.ProfileIdentityQuery) error {
-	current, err := o.identity(ctx, expected.AccountID, expected.ApplicationID)
-	if err != nil {
-		return err
-	}
-	if current != expected {
-		return jobledger.ErrStale
-	}
-	return nil
 }
 
 func (o *jobInstallationObservations) subscribe(scope jobNamespace) (*jobObservation, error) {
@@ -240,7 +237,14 @@ func (o *jobInstallationObservations) next(ctx context.Context, scope jobNamespa
 	if err != nil {
 		return empty, err
 	}
-	defer func() { o.mu.Lock(); result.subscribers--; o.mu.Unlock() }()
+	defer func() {
+		o.mu.Lock()
+		result.subscribers--
+		if result.subscribers == 0 && result.cancel != nil {
+			result.cancel()
+		}
+		o.mu.Unlock()
+	}()
 	select {
 	case <-ctx.Done():
 	case <-o.ctx.Done():

@@ -10,6 +10,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
+import subprocess
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -461,18 +462,28 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         verification["approval.ed25519"] = proof_key("wrong-approval")
         self.render_database_qualification(values, error="approval key differs from the installed OpenBao approval signer")
 
-        if directory := os.getenv("IORI_TEST_RENDERED_DB_CONFIG_DIR"):
-            for name, data in {
-                "api.json": api, "controller.json": controller, "proxy.json": proxy["config.json"],
-                "tenant-tls-policies.json": json.dumps({
-                    resource: active["ValidatingAdmissionPolicy", "iori-cnpg-tenant-" + resource]["spec"]
-                    for resource in ("certificates", "certificaterequests", "secrets")}),
-                "controller-cnpg.json": controller_material["cnpg.json"],
-                "capture.json": capture["data"]["capture.json"], "capture-cnpg.json": capture["data"]["cnpg.json"],
-                "proxy-cnpg.json": proxy["cnpg.json"], "capture.ed25519": controller_material["capture.ed25519"], **public,
-            }.items():
-                (Path(directory) / name).write_text(data)
-
+        directory = Path(os.getenv("IORI_TEST_RENDERED_DB_CONFIG_DIR") or self.work.name).resolve()
+        for name, data in {
+            "api.json": api, "controller.json": controller, "proxy.json": proxy["config.json"],
+            "tenant-tls-policies.json": json.dumps({
+                resource: active["ValidatingAdmissionPolicy", "iori-cnpg-tenant-" + resource]["spec"]
+                for resource in ("certificates", "certificaterequests", "secrets")}),
+            "controller-cnpg.json": controller_material["cnpg.json"],
+            "guard.json": active["ConfigMap", "iori-cnpg-writer-guard"]["data"]["guard.json"],
+            "capture.json": capture["data"]["capture.json"], "capture-cnpg.json": capture["data"]["cnpg.json"],
+            "proxy-cnpg.json": proxy["cnpg.json"], "capture.ed25519": controller_material["capture.ed25519"], **public,
+        }.items():
+            (directory / name).write_text(data)
+        # Load the exact guard and controller configuration through production
+        # decoders on every render, even outside the extended PostgreSQL suite.
+        result = subprocess.run([
+            "go", "test", "-mod=readonly", "-count=1", "-v", "-run", "^TestRenderedKindNativeDatabaseProfiles$",
+            "./internal/apiconfig",
+        ], cwd=Path(__file__).resolve().parents[1],
+            env=dict(os.environ, IORI_TEST_RENDERED_DB_CONFIG_DIR=str(directory), GOPROXY="off", GONOPROXY="none"),
+            text=True, capture_output=True, timeout=300, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--- PASS: TestRenderedKindNativeDatabaseProfiles ", result.stdout)
 
     def test_openbao_current_audit_stays_with_the_native_projection(self):
         docs = self.render_openbao("iori-database")

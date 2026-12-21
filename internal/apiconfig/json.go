@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -79,6 +80,12 @@ func checkValue(decoder *json.Decoder, shape reflect.Type, field string) error {
 		if _, ok := token.(bool); ok {
 			return nil
 		}
+	case reflect.Uint32:
+		if value, ok := token.(json.Number); ok {
+			if _, err := strconv.ParseUint(string(value), 10, 32); err == nil {
+				return nil
+			}
+		}
 	case reflect.Int, reflect.Int64:
 		if value, ok := token.(json.Number); ok {
 			if _, err := value.Int64(); err == nil {
@@ -138,7 +145,7 @@ func jsonProperty(shape reflect.Type, name string) (reflect.StructField, bool) {
 	for index := range shape.NumField() {
 		property := shape.Field(index)
 		tag, _, _ := strings.Cut(property.Tag.Get("json"), ",")
-		if tag != "" && tag == name {
+		if tag != "" && tag != "-" && tag == name {
 			return property, true
 		}
 	}

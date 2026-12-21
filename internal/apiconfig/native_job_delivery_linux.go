@@ -35,6 +35,7 @@ type nativeJobObservationConfig struct {
 
 type nativeJobObservation struct {
 	*jobledger.NativeJobPodPostgres
+	facts   *proxyJobFacts
 	plans   ownerhttp.Config
 	policy  *vaultprojection.WorkloadPlanPolicyClient
 	targets *vaultgrant.JobTargetClient
@@ -55,6 +56,10 @@ func (o *nativeWorkloadObservation) openJobObservation(ctx context.Context, proj
 	}
 	var err error
 	projection.PeerSPKISHA256, err = nativeJobServerPin(cfg.ProxyCertificateFile, projection)
+	if err != nil {
+		return err
+	}
+	facts, err := bindProxyJobFacts(ctx, cfg.PodCreatorUID, projection.PeerSPKISHA256, nil)
 	if err != nil {
 		return err
 	}
@@ -82,7 +87,7 @@ func (o *nativeWorkloadObservation) openJobObservation(ctx context.Context, proj
 	if err != nil {
 		return err
 	}
-	o.jobs = &nativeJobObservation{NativeJobPodPostgres: reader, plans: plans, policy: policy, targets: targets, creator: cfg.PodCreatorUID}
+	o.jobs = &nativeJobObservation{NativeJobPodPostgres: reader, facts: facts, plans: plans, policy: policy, targets: targets, creator: cfg.PodCreatorUID}
 	return nil
 }
 
@@ -98,7 +103,11 @@ func (o *nativeWorkloadObservation) readJob(ctx context.Context, pod workloadfed
 	if o.jobs == nil || pod.PodName != query.PodName || pod.PodUID != query.PodUID || query.ProfileID != o.profile.ID {
 		return nil, empty, workloadfederation.ErrApprovalDenied
 	}
-	identity, err := o.materialReader.ReadInstalledProfileIdentity(ctx, pod.Namespace, pod.ServiceAccount)
+	source := o.jobs.facts.reader()
+	if source == nil {
+		return nil, empty, workloadfederation.ErrApprovalUnavailable
+	}
+	identity, err := source.identity(ctx, pod.Namespace, pod.ServiceAccount)
 	if err != nil {
 		return nil, empty, err
 	}
@@ -216,11 +225,15 @@ func (r *nativeJobRead) verifyMaterial(ctx context.Context, plan *effectreadback
 	pod := r.receipt.Query
 	identity := kubeobserve.ProfileIdentityQuery{ClusterID: r.cluster, AccountID: pod.Namespace, ApplicationID: pod.ServiceAccount,
 		NamespaceUID: kubeobserve.UID(pod.NamespaceUID), ServiceAccountUID: kubeobserve.UID(pod.ServiceAccountUID)}
-	if plan == nil || plan.DirectDelivery == nil || !reflect.DeepEqual(plan, r.plan.Profile) {
+	if plan == nil || plan.DirectDelivery == nil || !reflect.DeepEqual(plan, r.plan.Profile) ||
+		plan.DirectDelivery.ConfigMap == "" || plan.DirectDelivery.ConfigMap != workloaddelivery.MaterialConfigMapName(plan.DirectDelivery.MaterialDigest) {
 		return false, nil
 	}
-	material, err := r.materialReader.ReadDeliveryMaterial(ctx, identity, plan.DirectDelivery.ConfigMap)
-	return err == nil && workloaddelivery.ProtectedMaterialDigest(material.Config, material.OwnerCA) == plan.DirectDelivery.MaterialDigest, err
+	source := r.jobs.facts.reader()
+	if source == nil {
+		return false, workloadfederation.ErrApprovalUnavailable
+	}
+	return source.material(ctx, identity, plan.DirectDelivery.MaterialDigest)
 }
 
 func (r *nativeJobRead) ReadWorkloadProjection(ctx context.Context, q workloadfederation.WorkloadProjectionQuery) (*workloadfederation.WorkloadProjection, error) {

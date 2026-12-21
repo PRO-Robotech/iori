@@ -6,49 +6,19 @@ package apiconfig
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 // NativeJobActivationConfig binds separate admission observation and SQL roles
 // to the same installed Job profile.
 type NativeJobActivationConfig struct {
-	InstallationID  string                   `json:"installationId"`
-	ClusterID       string                   `json:"clusterId"`
-	Kubernetes      workloadKubernetesReader `json:"kubernetes"`
-	AdmissionCAFile string                   `json:"admissionCaFile"`
-	PodCreatorUID   string                   `json:"podCreatorUid"`
-	Database        Database                 `json:"database"`
-	WAL             WALConfig                `json:"wal"`
-	Timeout         Duration                 `json:"timeout"`
-}
-
-func (cfg NativeJobActivationConfig) admissionReader() (*kubeobserve.NativeJobAdmissionCoverage, error) {
-	budget := cfg.Timeout.Value()
-	if cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" || budget <= 0 || budget > 15*time.Second ||
-		!validMaterialPath(cfg.AdmissionCAFile) || cfg.AdmissionCAFile == cfg.Kubernetes.CAFile ||
-		cfg.Database.DSNFile == cfg.Kubernetes.ReadTokenFile {
-		return nil, errors.New("native Job admission activation requires the installed Kind authorities and separate credentials")
-	}
-	ca, err := readMaterial(cfg.AdmissionCAFile, maxCertificateSize, false)
-	if err != nil {
-		return nil, errors.New("could not read the installed Job admission CA")
-	}
-	if !validMaterialPath(cfg.Kubernetes.ReadTokenFile) || !exactHTTPSOrigin(cfg.Kubernetes.Origin) {
-		return nil, errors.New("native Job admission activation requires a pinned Kubernetes reader")
-	}
-	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	return kubeobserve.NewNativeJobAdmissionCoverage(kubeobserve.NativeJobAdmissionCoverageConfig{
-		Kubernetes: kubeobserve.ProfileIdentityConfig{ClusterID: cfg.ClusterID, Origin: cfg.Kubernetes.Origin,
-			RootCAs: roots, Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true), Timeout: min(budget, 3*time.Second)},
-		InstallationID: cfg.InstallationID, ServiceNamespace: "prt-iori", ServiceName: "iori-controller-native-create",
-		CABundle: ca, CreatorUID: kubeobserve.UID(cfg.PodCreatorUID),
-	})
+	InstallationID string    `json:"installationId"`
+	ClusterID      string    `json:"clusterId"`
+	PodCreatorUID  string    `json:"podCreatorUid"`
+	Database       Database  `json:"database"`
+	WAL            WALConfig `json:"wal"`
+	Timeout        Duration  `json:"timeout"`
 }
 
 // The EXECUTE-only SQL owner only receives completed observations. It has

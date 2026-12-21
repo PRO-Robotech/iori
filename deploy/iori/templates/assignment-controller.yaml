@@ -288,10 +288,12 @@
     {{- fail "nativeJobs requires the controller's native webhook and local protected plan" -}}
   {{- end -}}
   {{- $prepare := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan.preparation -}}
-  {{- $nativeJob := dict "database" (dict "dsnFile" "/var/run/iori/job-ledger/ledger.dsn" "caFile" "/var/run/iori/job-ledger/ca.crt")
+  {{- $admission := include "iori.nativeJobAdmissionConfig" $mount | mustFromJson -}}
+  {{- $nativeJob := merge $admission (dict "database" (dict "dsnFile" "/var/run/iori/job-ledger/ledger.dsn" "caFile" "/var/run/iori/job-ledger/ca.crt")
       "planOwner" (deepCopy $prepare.policyOwner) "planOwnerCertificateFile" (printf "%s/job-proxy.crt" $mount)
-      "podCreatorUid" (include "iori.nativeJobCreatorUID" .) -}}
+      "podCreatorUid" (include "iori.nativeJobCreatorUID" .)) -}}
   {{- $_ := set $config.accountTemplate.installationWorkload "job" (dict "targetId" "native-jobs" "native" $nativeJob) -}}
+  {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources (include "iori.nativeJobAdmissionSources" . | fromJsonArray)) -}}
   {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "secret" (dict "name" "tls-iori-proxy-server"
       "items" (list (dict "key" "tls.crt" "path" "job-proxy.crt"))))) -}}
   {{- if dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict) -}}
@@ -871,6 +873,7 @@ rules:
   - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
   {{- end }}
   {{- if $nativeJobSigning }}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations, mutatingwebhookconfigurations], resourceNames: [{{ $webhook }}], verbs: [get]}
   - {apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], resourceNames: [iori-native-job-writer], verbs: [get, patch, create]}
   - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterroles], resourceNames: [iori-native-job-writer], verbs: [bind]}
   {{- end }}
