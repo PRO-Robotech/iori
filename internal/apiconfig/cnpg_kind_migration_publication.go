@@ -36,7 +36,7 @@ func (p cnpgKindQualificationEndpoint) valid() bool {
 }
 
 func (p cnpgKindQualificationEndpoint) projectionPinReader(cnpg *AssignmentDatabaseCNPG) (func(context.Context) (string, error), error) {
-	if cnpg == nil || !cnpg.file.Kubernetes.ManagedQualification || !p.valid() {
+	if cnpg == nil || !cnpg.file.validPublishedProfile() || !p.valid() {
 		return nil, dborderowner.ErrInvalid
 	}
 	return func(ctx context.Context) (string, error) {

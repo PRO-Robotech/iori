@@ -215,7 +215,7 @@ func (p databaseAdmissionProfile) open(o *nativeWorkloadObservation, d databaseM
 		!distinctAssignmentDatabaseFiles([]string{q.CNPGFile, q.ApprovalSeedFile, q.Read.CapturePublicKeyFile, leaseKeyFile}, p.SeedFile, p.Proof.PublicKeyFile) {
 		return none, dborderowner.ErrInvalid
 	}
-	cnpg, err := LoadAssignmentDatabaseCNPG(q.CNPGFile)
+	cnpg, err := loadPublishedAssignmentDatabaseCNPG(q.CNPGFile)
 	if err != nil {
 		return none, err
 	}

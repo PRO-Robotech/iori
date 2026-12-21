@@ -27,7 +27,8 @@ type AssignmentDatabaseQualificationReadProfile struct {
 func (p AssignmentDatabaseQualificationReadProfile) load(cnpg *AssignmentDatabaseCNPG, registry dborderbridge.InstallationRegistry,
 	wal store.WALAuthority,
 ) (AssignmentDatabaseQualificationReadConfig, error) {
-	if cnpg == nil || p.Timeout.Value() <= 0 || p.Timeout.Value() > qualificationMaxTimeout || !p.SQL.valid() ||
+	if cnpg == nil || (p.Migration != nil && cnpg.file.Mode != assignmentCNPGNativeMode) ||
+		p.Timeout.Value() <= 0 || p.Timeout.Value() > qualificationMaxTimeout || !p.SQL.valid() ||
 		!distinctAssignmentDatabaseFiles([]string{cnpg.file.ApprovalPublicKeyFile, cnpg.file.Kubernetes.TokenFile,
 			cnpg.file.Kubernetes.CAFile, p.SQL.Directory.DSNFile, p.SQL.Connection.DSNFile}, p.CapturePublicKeyFile) {
 		return AssignmentDatabaseQualificationReadConfig{}, dborderowner.ErrInvalid

@@ -47,7 +47,7 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 	if caller.URI == "" || o == nil || readTarget == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
+	cnpg, err := loadPublishedAssignmentDatabaseCNPG(p.CNPGFile)
 	if err != nil {
 		return nil, err
 	}
@@ -93,8 +93,8 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 func (p cnpgKindQualificationEndpoint) client(installation string, cnpg *AssignmentDatabaseCNPG,
 	read *AssignmentDatabaseQualificationReadConfig, caller AssignmentDatabaseQualificationPeer, epochUID string,
 ) (*AssignmentDatabaseQualificationCaptureClient, error) {
-	if read == nil || cnpg == nil || !jwsv1.ValidJTI(epochUID) || read.CNPG != cnpg || read.published != nil || installation != "iori-mvp" || !cnpg.file.Kubernetes.ManagedQualification ||
-		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer {
+	if read == nil || cnpg == nil || !jwsv1.ValidJTI(epochUID) || read.CNPG != cnpg || read.published != nil || read.Migration != nil ||
+		installation != "iori-mvp" {
 		return nil, dborderowner.ErrInvalid
 	}
 	getPin, err := p.projectionPinReader(cnpg)

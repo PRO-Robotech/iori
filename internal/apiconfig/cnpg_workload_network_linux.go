@@ -130,7 +130,7 @@ func openCNPGNetworkDirectory(ctx context.Context, runtime DatabaseWorkloadRunti
 	if api == nil || api.source != nil || runtime.qualificationIssuer == nil || runtime.orderAdmission == nil || observation == nil || observation.plans == nil || metadata == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	cnpg, err := LoadAssignmentDatabaseCNPG(runtime.qualificationIssuer.CNPGFile)
+	cnpg, err := loadPublishedAssignmentDatabaseCNPG(runtime.qualificationIssuer.CNPGFile)
 	if err != nil {
 		return nil, err
 	}

@@ -20,6 +20,7 @@ import (
 
 func TestCNPGProjectionPinRequiresInstalledPublicFile(t *testing.T) {
 	cnpg := &AssignmentDatabaseCNPG{}
+	cnpg.file.Mode = assignmentCNPGPublishedMode
 	cnpg.file.Kubernetes.ManagedQualification = true
 	profile := cnpgKindQualificationEndpoint{
 		Owner:              ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer},
@@ -56,6 +57,11 @@ func TestCNPGProjectionPinRequiresInstalledPublicFile(t *testing.T) {
 	cnpg.file.Kubernetes.ManagedQualification = false
 	if lookup, err := profile.projectionPinReader(cnpg); lookup != nil || !errors.Is(err, dborderowner.ErrInvalid) {
 		t.Fatalf("accepted the central projection outside managed qualification: %v", err)
+	}
+	cnpg.file.Kubernetes.ManagedQualification = true
+	cnpg.file.Mode = assignmentCNPGNativeMode
+	if lookup, err := profile.projectionPinReader(cnpg); lookup != nil || !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("accepted the central projection for a native profile: %v", err)
 	}
 }
 

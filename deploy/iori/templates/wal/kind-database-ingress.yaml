@@ -6,7 +6,7 @@
      "iori-db-wal-connection" "iori-db-wal-genesis-connection" -}}
 {{- $restrictedPaths := list "observer.json" "observer.crt" "observer.key" "consumer.crt" "consumer.key"
      "primary.dsn" "standby.dsn" "consumer.dsn" "intake.json" "genesis.json" -}}
-{{- $proxyKubeVolumes := list "kubernetes" "openbao-workload" "workload-delivery" "database-workload" -}}
+{{- $proxyKubeVolumes := list "kubernetes" "openbao-workload" "workload-delivery" -}}
 {{- $container := .container -}}
 {{- range $container.volumeMounts -}}
   {{- $mount := . -}}

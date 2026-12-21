@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -19,8 +20,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
+const (
+	assignmentCNPGNativeMode    = "" // Existing source profiles omit the mode.
+	assignmentCNPGPublishedMode = "published"
+)
+
 type assignmentDatabaseCNPGFile struct {
 	Version                 int                                      `json:"version"`
+	Mode                    string                                   `json:"mode,omitempty"`
 	TenantMetrics           bool                                     `json:"tenantMetrics,omitempty"`
 	Kubernetes              qualificationKube                        `json:"kubernetes"`
 	WebhookName             string                                   `json:"webhookName"`
@@ -44,6 +51,14 @@ type AssignmentDatabaseCNPG struct {
 // independent public approval key from protected files. The qualification
 // reader uses a dedicated projected credential when Bind observes a scope.
 func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
+	return loadAssignmentDatabaseCNPG(path, assignmentCNPGNativeMode)
+}
+
+func loadPublishedAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
+	return loadAssignmentDatabaseCNPG(path, assignmentCNPGPublishedMode)
+}
+
+func loadAssignmentDatabaseCNPG(path, mode string) (*AssignmentDatabaseCNPG, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return nil, fmt.Errorf("could not read trusted assignment CNPG configuration: %w", dborderowner.ErrUnavailable)
@@ -58,12 +73,27 @@ func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
 	origin, originErr := ioriclient.NormalizeOrigin(kube.Origin)
 	reserved := []string{path, databaseControllerMount + "token", databaseControllerMount + "effect-token",
 		databaseControllerMount + "deployment-token", databaseControllerMount + "identity-token"}
-	if file.Version != 1 || pinErr != nil || serverPin == ([sha256.Size]byte{}) || originErr != nil || origin != kube.Origin ||
+	if file.Version != 1 || file.Mode != mode || pinErr != nil || serverPin == ([sha256.Size]byte{}) || originErr != nil || origin != kube.Origin ||
 		kube.Timeout.Value() <= 0 || kube.Timeout.Value() > 30*time.Second ||
 		(kube.Namespace != "" && kube.Namespace != databaseInfrastructureNamespace) || !jwsv1.ValidJTI(kube.NamespaceUID) ||
 		!strings.Contains(file.WebhookName, ".") || strings.TrimSpace(file.WebhookName) != file.WebhookName ||
-		!distinctAssignmentDatabaseFiles(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile, kube.CAFile, kube.TokenFile) {
+		!distinctAssignmentDatabaseFiles(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile) {
 		return nil, fmt.Errorf("invalid assignment CNPG configuration: %w", dborderowner.ErrInvalid)
+	}
+	if mode == assignmentCNPGPublishedMode {
+		// Reject even empty credential fields in the installed publication profile.
+		var credentials struct {
+			Kubernetes struct {
+				CAFile    json.RawMessage `json:"caFile"`
+				TokenFile json.RawMessage `json:"readTokenFile"`
+			} `json:"kubernetes"`
+		}
+		if !file.validPublishedProfile() || json.Unmarshal(raw, &credentials) != nil ||
+			credentials.Kubernetes.CAFile != nil || credentials.Kubernetes.TokenFile != nil {
+			return nil, dborderowner.ErrInvalid
+		}
+	} else if !distinctAssignmentDatabaseFiles(append(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile), kube.CAFile, kube.TokenFile) {
+		return nil, dborderowner.ErrInvalid
 	}
 	if activation := file.QualificationActivation; activation != nil && (!kube.ManagedQualification ||
 		!distinctAssignmentDatabaseFiles(append(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile, kube.CAFile), activation.CAFile, activation.CertificateFile) ||
@@ -82,6 +112,11 @@ func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
 	return &AssignmentDatabaseCNPG{file: file, serverPin: serverPin, approvalKey: key}, nil
 }
 
+func (f assignmentDatabaseCNPGFile) validPublishedProfile() bool {
+	return f.Mode == assignmentCNPGPublishedMode && f.Kubernetes.ManagedQualification && f.Kubernetes.CAFile == "" &&
+		f.Kubernetes.TokenFile == "" && f.QualificationActivation == nil && !f.TenantMetrics
+}
+
 // Bind observes the live qualification profile for a confirmed assignment
 // and joins its CNPG pins to the factory runtime. The installation supplies
 // writer credentials, the guard and admission/audit ports. The caller joins
@@ -89,7 +124,7 @@ func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
 func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment AssignmentDatabaseOrderRuntimeEnrollment,
 	runtime *NativeDatabaseOrderRuntime,
 ) error {
-	if c == nil || runtime == nil || ctx == nil {
+	if c == nil || c.file.Mode != assignmentCNPGNativeMode || runtime == nil || ctx == nil {
 		return dborderowner.ErrInvalid
 	}
 	binding := enrollment.Binding
@@ -166,6 +201,9 @@ func (c *AssignmentDatabaseCNPG) qualificationActor() dbordereffect.WriterIdenti
 
 func (c *AssignmentDatabaseCNPG) qualificationReader(namespace dbordereffect.NamespaceTarget) (*dborderbridge.CNPGQualificationProfileReader, error) {
 	kube := c.file.Kubernetes
+	if c.file.Mode != assignmentCNPGNativeMode || !distinctAssignmentDatabaseFiles(nil, kube.CAFile, kube.TokenFile) {
+		return nil, dborderowner.ErrInvalid
+	}
 	roots, err := LoadRoots(kube.CAFile)
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable

@@ -68,9 +68,12 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		material["approvalPublicKeyFile"], _ = json.Marshal(filepath.Join(profiles, filepath.Base(wire.ApprovalPublicKeyFile)))
+		var kube map[string]json.RawMessage
+		if err := json.Unmarshal(material["kubernetes"], &kube); err != nil {
+			t.Fatal(err)
+		}
 		if name == "controller-cnpg.json" {
-			var kube map[string]json.RawMessage
-			if json.Unmarshal(material["kubernetes"], &kube) != nil || string(kube["caFile"]) != `"/var/run/iori/kubernetes/ca.crt"` {
+			if string(kube["caFile"]) != `"/var/run/iori/kubernetes/ca.crt"` {
 				t.Fatal("controller must use its installed Kubernetes trust")
 			}
 			kube["caFile"], _ = json.Marshal(ca)
@@ -81,7 +84,14 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := writeFile(t, dir, name, raw, 0600)
-		qualifiedProfiles[name], err = LoadAssignmentDatabaseCNPG(path)
+		if name == "proxy-cnpg.json" {
+			if kube["caFile"] != nil || kube["readTokenFile"] != nil {
+				t.Fatal("the proxy publication profile includes Kubernetes credentials")
+			}
+			qualifiedProfiles[name], err = loadPublishedAssignmentDatabaseCNPG(path)
+		} else {
+			qualifiedProfiles[name], err = LoadAssignmentDatabaseCNPG(path)
+		}
 		if err != nil {
 			t.Fatalf("could not load rendered %s: %v", name, err)
 		}

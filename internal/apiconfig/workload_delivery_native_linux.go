@@ -205,7 +205,7 @@ func (cfg workloadDeliveryOwnerConfiguration) openJobMigration(ctx context.Conte
 	if api == nil || api.migrations != nil {
 		return nil, nil, dborderowner.ErrInvalid
 	}
-	cnpg, err := LoadAssignmentDatabaseCNPG(cfg.NativeJobMigration.CNPGFile)
+	cnpg, err := loadPublishedAssignmentDatabaseCNPG(cfg.NativeJobMigration.CNPGFile)
 	if err != nil {
 		return nil, nil, err
 	}

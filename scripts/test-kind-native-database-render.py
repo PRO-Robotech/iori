@@ -376,6 +376,12 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             self.assertEqual(profile["kubernetes"]["serverCA"], self.server_ca)
         self.assertEqual(controller_cnpg["kubernetes"]["qualifierUid"], actor_uid)
         self.assertEqual(proxy_cnpg["kubernetes"]["profileConfigMapUid"], profile_uid)
+        self.assertEqual(proxy_cnpg["mode"], "published")
+        self.assertFalse({"caFile", "readTokenFile"} & proxy_cnpg["kubernetes"].keys())
+        for source in (controller_cnpg, capture_cnpg):
+            self.assertNotIn("mode", source)
+            for key in ("caFile", "readTokenFile"):
+                self.assertTrue(source["kubernetes"][key].startswith("/"))
         self.assertEqual(controller_cnpg["qualificationActivation"]["writerTokenFile"], "/var/run/iori/kubernetes/effect-token")
         self.assertIs(controller_cnpg["tenantMetrics"], True)
         self.assertIs(api_config["runtime"]["victoria"]["database"], True)
@@ -437,6 +443,18 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual({item["key"] for item in activation["items"]}, {"ca.crt", "tls.crt"})
         proxy_pod = active["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         workload, = [v["projected"]["sources"] for v in proxy_pod["volumes"] if v["name"] == "openbao-database-workload"]
+        self.assertFalse(any("serviceAccountToken" in item or item.get("configMap", {}).get("name") == "kube-root-ca.crt"
+                             for item in workload))
+        profiles = active["ConfigMap", "iori-openbao-database-v2"]["data"]
+        for purpose, name in (("values", "iori-proxy"), ("metadata", "iori-openbao-binding-lease")):
+            profile = json.loads(profiles[purpose + ".json"])
+            self.assertNotIn("kubernetesTokenFile", profile)
+            self.assertTrue(profile["audienceTokenFile"].endswith("/audience-token"))
+            pod = active["Deployment", name]["spec"]["template"]["spec"]
+            sources, = [v["projected"]["sources"] for v in pod["volumes"] if v["name"] == "database-openbao-v2"]
+            self.assertEqual([s["serviceAccountToken"] for s in sources if "serviceAccountToken" in s], [{
+                "audience": "iori://kind/iori-database-current-" + purpose, "expirationSeconds": 600, "path": "audience-token",
+            }])
         self.assertIn({"configMap": {"name": "iori-controller-qualification-postgres",
                                     "items": [{"key": "capture.ed25519", "path": "capture.ed25519"}]}}, workload)
         self.assertIn({"secret": {"name": "tls-iori-proxy-to-postgres-client", "items": [

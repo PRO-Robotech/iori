@@ -32,6 +32,62 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
+func TestCurrentBindingUsesOnlyItsProjectedRoleAndGrant(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, purpose := range []DatabaseCurrentBindingPurpose{DatabaseCurrentBindingValues, DatabaseCurrentBindingMetadata} {
+		t.Run(string(purpose), func(t *testing.T) {
+			profile, _ := databaseCurrentBindingProfileFor(purpose)
+			path := filepath.Join(t.TempDir(), "audience-token")
+			login := DatabaseCurrentBindingLogin{Purpose: purpose, ActorUID: databaseTokenTestSAUID,
+				Projection: DatabaseCurrentBindingProjection{PodName: databaseTokenTestPod, PodUID: databaseTokenTestPodUID, AudienceTokenFile: path}}
+			deadline := time.Now().Add(time.Minute)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			now := time.Now().Truncate(time.Second)
+			makeJWT := func(change func(map[string]any)) string {
+				return databaseOfferFixtureJWT(t, key, now, profile.identity, profile.audience, change)
+			}
+			accept := func(want string, until time.Time) {
+				t.Helper()
+				writeDatabaseTokenFixture(t, path, want)
+				got, expiry, err := login.projectedRoleToken(ctx, profile)
+				if err != nil || got != want || !expiry.Equal(until) {
+					t.Fatalf("projected credential or deadline mismatch: %v", err)
+				}
+			}
+			accept(makeJWT(nil), deadline)
+			for _, tc := range []struct {
+				name   string
+				change func(map[string]any)
+			}{
+				{"kubernetes-api", func(claims map[string]any) { claims["aud"] = []string{kubernetesIssuer} }},
+				{"extra-audience", func(claims map[string]any) { claims["aud"] = []string{profile.audience, kubernetesIssuer} }},
+				{"issuer", func(claims map[string]any) { claims["iss"] = "https://another.invalid" }},
+				{"subject", func(claims map[string]any) { claims["sub"] = "system:serviceaccount:prt-iori:other" }},
+				{"pod", func(claims map[string]any) {
+					claims["kubernetes.io"].(map[string]any)["pod"].(map[string]string)["uid"] = databaseTokenTestSAUID
+				}},
+				{"recreated-service-account", func(claims map[string]any) {
+					claims["kubernetes.io"].(map[string]any)["serviceaccount"].(map[string]string)["uid"] = databaseTokenTestPodUID
+				}},
+				{"expired", func(claims map[string]any) { claims["exp"] = now.Unix() }},
+				{"long-lived", func(claims map[string]any) { claims["exp"] = now.Add(11 * time.Minute).Unix() }},
+			} {
+				writeDatabaseTokenFixture(t, path, makeJWT(tc.change))
+				got, expiry, err := login.projectedRoleToken(ctx, profile)
+				if !errors.Is(err, dborderowner.ErrDenied) || got != "" || !expiry.IsZero() {
+					t.Errorf("expected denial for %s", tc.name)
+				}
+			}
+			rotated := now.Add(25 * time.Second)
+			accept(makeJWT(func(claims map[string]any) { claims["exp"] = rotated.Unix() }), rotated)
+		})
+	}
+}
+
 func TestOpenBaoNativeDatabaseInitialBindingEnrollment(t *testing.T) {
 	const device = "initial-binding-audit"
 	directory := t.TempDir()
@@ -80,13 +136,12 @@ func TestOpenBaoNativeDatabaseInitialBindingEnrollment(t *testing.T) {
 			})
 		}
 		dir := t.TempDir()
-		projected := DatabaseOfferReadConfig{OpenBaoOrigin: bao.origin, PodName: databaseTokenTestPod, PodUID: databaseTokenTestPodUID,
-			OpenBaoCAFile: filepath.Join(dir, "root.pem"), KubernetesTokenFile: filepath.Join(dir, "api"), OfferTokenFile: filepath.Join(dir, "reader")}
+		projected := DatabaseCurrentBindingProjection{OpenBaoOrigin: bao.origin, PodName: databaseTokenTestPod, PodUID: databaseTokenTestPodUID,
+			OpenBaoCAFile: filepath.Join(dir, "root.pem"), AudienceTokenFile: filepath.Join(dir, "reader")}
 		jwt := makeJWT(profile.audience)
 		tokens[profile.audience] = databaseDataProbeReviewCredential{jwt: jwt, role: profile.identity, uid: uid}
 		writeDatabaseTokenFixture(t, projected.OpenBaoCAFile, string(ca))
-		writeDatabaseTokenFixture(t, projected.KubernetesTokenFile, makeJWT(kubernetesIssuer))
-		writeDatabaseTokenFixture(t, projected.OfferTokenFile, jwt)
+		writeDatabaseTokenFixture(t, projected.AudienceTokenFile, jwt)
 		current[purpose] = DatabaseCurrentBindingLogin{Projection: projected, Purpose: purpose, ActorUID: uid}
 	}
 	reviewer := databaseEnrollmentFixtureJWT(t, "fixture.kubernetes")

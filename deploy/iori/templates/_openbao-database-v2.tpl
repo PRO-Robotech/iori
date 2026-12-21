@@ -145,12 +145,12 @@ true
 {{- $base := dict "version" 1 "peerUri" (include "iori.databaseOpenBaoV2BrokerURI" .root) "installationId" .root.Values.installationId
         "openBaoServerSpkiSha256" .serverPin "grantPublicKeyFile" .runtime.ports.grantPublicKeyFile
         "openBaoCAFile" (printf "%s/openbao-root.crt" .mount)
-        "kubernetesTokenFile" (printf "%s/kubernetes-token" .mount) "audienceTokenFile" (printf "%s/audience-token" .mount) -}}
+        "audienceTokenFile" (printf "%s/audience-token" .mount) -}}
 {{- $clientCA := printf "%s/proxy-client-ca.crt" .mount -}}
 {{- $address := printf ":%s" .port -}}
 {{- $valuesProfile := merge (dict "listen" (dict "address" $address "certificateFile" "/var/run/iori/database-workload/metadata.crt"
          "keyFile" "/var/run/iori/database-workload/metadata.key" "clientCAFile" "/var/run/iori/database-workload/metadata-client-ca.crt")
-         "kubernetesTokenFile" "/var/run/iori/database-workload/kube-token" "openBaoCAFile" "/var/run/iori/database-workload/openbao-root.crt"
+         "openBaoCAFile" "/var/run/iori/database-workload/openbao-root.crt"
          "peerSpkiSha256File" (printf "%s/controller.spki.sha256" .mount)) $base -}}
 {{- $metadataProfile := merge (dict "listen" (dict "address" $address "certificateFile" "/var/run/iori/openbao-binding-lease/tls.crt"
          "keyFile" "/var/run/iori/openbao-binding-lease/tls.key" "clientCAFile" $clientCA)
@@ -211,9 +211,6 @@ true
       {{- if eq .purpose "metadata" }}
       {{- include "iori.caIssuerSources" (dict "proxy-client-ca.crt" "proxy-client") | fromJsonArray | toYaml | nindent 6 }}
       {{- include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt") | fromJsonArray | toYaml | nindent 6 }}
-      - serviceAccountToken:
-          expirationSeconds: 600
-          path: kubernetes-token
       {{- end }}
       - serviceAccountToken:
           audience: {{ printf "iori://kind/iori-database-current-%s" .purpose | quote }}

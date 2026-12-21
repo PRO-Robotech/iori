@@ -81,11 +81,11 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if !distinctAssignmentDatabaseFiles(nil, files...) {
 		return nil, nil, dborderowner.ErrInvalid
 	}
-	cnpg, err := LoadAssignmentDatabaseCNPG(cfg.CNPGFile)
+	cnpg, err := loadPublishedAssignmentDatabaseCNPG(cfg.CNPGFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	if cnpg.file.Migration == nil || !cnpg.file.Kubernetes.ManagedQualification {
+	if cnpg.file.Migration == nil {
 		return nil, nil, dborderowner.ErrDenied
 	}
 	approvalKey, err := loadD5LeasePublicKey(cfg.ApprovalKeyFile)

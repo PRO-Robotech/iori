@@ -52,7 +52,10 @@ func TestCNPGKindPublishedProfileUsesOnlyItsControllerExchange(t *testing.T) {
 	}
 	// A proxy with no Kubernetes origin, credentials, roots or metadata
 	// callbacks must be able to serve the installed profile.
-	cfg := AssignmentDatabaseQualificationReadConfig{CNPG: &AssignmentDatabaseCNPG{}, published: &cnpgIssuerObservations{
+	cnpg := &AssignmentDatabaseCNPG{file: assignmentDatabaseCNPGFile{
+		Mode: assignmentCNPGPublishedMode, Kubernetes: qualificationKube{ManagedQualification: true},
+	}}
+	cfg := AssignmentDatabaseQualificationReadConfig{CNPG: cnpg, published: &cnpgIssuerObservations{
 		profile: publishedCNPGProfile(client, epoch),
 		order: cnpgKindOrderObservations{
 			server: func(_ context.Context, p dbordereffect.CNPGOrderPlanProfile, o dborderowner.EffectOrder, _ dborderowner.QualificationOrder) (string, error) {
@@ -66,6 +69,16 @@ func TestCNPGKindPublishedProfileUsesOnlyItsControllerExchange(t *testing.T) {
 			},
 		},
 	}}
+	withoutSource := cfg
+	withoutSource.published = nil
+	if _, err := withoutSource.observations(ns); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("publication without its configured source was accepted", err)
+	}
+	mixed := cfg
+	mixed.CNPG = &AssignmentDatabaseCNPG{}
+	if _, err := mixed.observations(ns); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("mixed a native profile with published observations", err)
+	}
 	observations, err := cfg.observations(ns)
 	if err != nil {
 		t.Fatal(err)

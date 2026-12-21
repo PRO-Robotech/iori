@@ -48,7 +48,7 @@ type AssignmentDatabaseQualificationReadConfig struct {
 func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabaseQualificationReadConfig, error) {
 	var none AssignmentDatabaseQualificationReadConfig
 	reg := r.Registry
-	if r.CNPG == nil || (r.Database == nil) == (r.SQL == nil) || r.WAL == nil || (reg.Targets == nil) == (r.ReadTarget == nil) ||
+	if !r.validObservationSource() || (r.Database == nil) == (r.SQL == nil) || r.WAL == nil || (reg.Targets == nil) == (r.ReadTarget == nil) ||
 		!jwsv1.ValidID(reg.InstallationID) ||
 		!jwsv1.ValidID(reg.ControllerID) || !jwsv1.ValidID(reg.HomeAccountID) || !jwsv1.ValidID(reg.ClusterID) ||
 		reg.VaultAudience == "" || r.Timeout <= 0 || r.Timeout > qualificationMaxTimeout {
@@ -98,11 +98,23 @@ type qualificationObservations struct {
 	migration       func() (dbordereffect.ReadCNPGMigrationNativeObservation, error)
 }
 
+func (r AssignmentDatabaseQualificationReadConfig) validObservationSource() bool {
+	if r.CNPG == nil {
+		return false
+	}
+	source := r.published
+	if r.CNPG.file.Mode == assignmentCNPGNativeMode {
+		return source == nil
+	}
+	return r.CNPG.file.validPublishedProfile() && r.Migration == nil && source != nil &&
+		source.profile != nil && source.order.server != nil && source.order.migration != nil
+}
+
 func (r AssignmentDatabaseQualificationReadConfig) observations(ns dbordereffect.NamespaceTarget) (qualificationObservations, error) {
+	if !r.validObservationSource() {
+		return qualificationObservations{}, dborderowner.ErrDenied
+	}
 	if source := r.published; source != nil {
-		if source.profile == nil || source.order.server == nil || source.order.migration == nil || r.Migration != nil {
-			return qualificationObservations{}, dborderowner.ErrDenied
-		}
 		return qualificationObservations{read: func(ctx context.Context) (dbordereffect.CNPGOrderPlanProfile, error) {
 			profile, until, err := source.profile(ctx, ns)
 			if err != nil {
@@ -234,7 +246,7 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 // for the scoped order, avoiding a second multi-object Kubernetes scan.
 func (r AssignmentDatabaseQualificationReadConfig) materialState(ctx context.Context, order dborderowner.EffectOrder) (
 	*dborderbridge.CNPGQualificationStateReader, *dborderbridge.CNPGQualificationProfileReader, error) {
-	if r.published != nil || r.CNPG == nil || r.Migration != nil {
+	if r.CNPG == nil || r.CNPG.file.Mode != assignmentCNPGNativeMode || r.published != nil || r.Migration != nil {
 		return nil, nil, dborderowner.ErrDenied
 	}
 	reg, err := r.scopeRegistry(ctx, order)
@@ -312,7 +324,7 @@ func OpenAssignmentDatabaseQualificationIssuer(cfg AssignmentDatabaseQualificati
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Capture == nil || cfg.Capture.installation != read.Registry.InstallationID ||
+	if read.published == nil || cfg.Capture == nil || cfg.Capture.installation != read.Registry.InstallationID ||
 		!read.CapturePublicKey.Equal(cfg.Capture.key) || cfg.Caller.URI == cfg.Capture.serverPeer.URI ||
 		cfg.Caller.SPKISHA256 == cfg.Capture.serverPeer.SPKISHA256 {
 		return nil, dborderowner.ErrDenied
@@ -387,7 +399,7 @@ func openAssignmentDatabaseQualificationCapture(cfg AssignmentDatabaseQualificat
 		return nil, err
 	}
 	kube := read.CNPG.file.Kubernetes
-	if cfg.ReadAudit == nil ||
+	if read.CNPG.file.Mode != assignmentCNPGNativeMode || cfg.ReadAudit == nil ||
 		!distinctAssignmentDatabaseFiles([]string{kube.TokenFile, kube.CAFile, read.CNPG.file.ApprovalPublicKeyFile,
 			databaseControllerMount + "token", databaseControllerMount + "effect-token",
 			databaseControllerMount + "deployment-token", databaseControllerMount + "identity-token"},
@@ -492,7 +504,7 @@ func NewAssignmentDatabaseQualificationInstaller(cfg AssignmentDatabaseQualifica
 	if err != nil {
 		return nil, err
 	}
-	if issuer == nil || issuer.installation != read.Registry.InstallationID || !issuer.approvalKey.Equal(read.CNPG.approvalKey) {
+	if read.CNPG.file.Mode != assignmentCNPGNativeMode || issuer == nil || issuer.installation != read.Registry.InstallationID || !issuer.approvalKey.Equal(read.CNPG.approvalKey) {
 		return nil, dborderowner.ErrDenied
 	}
 	return &AssignmentDatabaseQualificationInstaller{read: read, issuer: issuer}, nil

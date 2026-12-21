@@ -122,7 +122,7 @@
 {{- end -}}
 {{- dict "name" $name "mode" "openbao-database-workload" "mount" $mount "config" $cfg "port" $metaPort
       "files" $files "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources
-      "kubernetesToken" true "egress" $egress | toJson -}}
+      "egress" $egress | toJson -}}
 {{- end -}}
 
 {{- define "iori.kindNativeDatabaseWorkload" -}}
@@ -146,11 +146,12 @@
           "peerSpkiSha256File" (include "iori.cnpgKindProjectionPinFile" $root)) -}}
 {{- $admission := dict "audience" $controller.databaseOrderRuntime.audience
       "proof" $controller.databaseOrderRuntime.admission.proof "seedFile" (printf "%s/database-v2-admission.seed" $seeds) -}}
-{{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" $root "caFile" (printf "%s/kube-ca.crt" $mount)
-                 "tokenFile" (printf "%s/kube-token" $mount) "approvalFile" (printf "%s/approval.ed25519" $public)
-                 "approvedDirectory" "/var/lib/iori-controller/journal") -}}
+{{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" $root "approvalFile" (printf "%s/approval.ed25519" $public)
+                 "approvedDirectory" "/var/lib/iori-controller/journal") | mustFromJson -}}
+{{- $_ := set $cnpg "mode" "published" -}}
+{{- $_ := set $cnpg "kubernetes" (omit $cnpg.kubernetes "caFile" "readTokenFile") -}}
 {{- $host := printf "%s-rw.%s.svc" $root.Values.postgresql.name $root.Release.Namespace -}}
-{{- $files := dict "cnpg.json" $cnpg
+{{- $files := dict "cnpg.json" ($cnpg | mustToJson)
       "qualification.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_qualification" "host" $host "identity" (printf "%s/qualification" $mount)))
       "qualification-directory.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_scope_directory" "host" $host "identity" (printf "%s/qualification-directory" $mount))) -}}
 {{- $proxy := get (include "iori.postgresComponentClients" $root | fromJson) "iori-proxy" -}}

@@ -27,6 +27,87 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
+func TestAssignmentDatabaseCNPGSeparatesPublishedAndNativeProfiles(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	key, _ := databaseOrderGuardKey(t)
+	approval := writeFile(t, dir, "approval.pub", []byte(base64.RawURLEncoding.EncodeToString(key)), 0600)
+	caFile, tokenFile := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "profile.token")
+	for _, tc := range []struct {
+		name, mode string
+		ca, token  any
+		unmanaged  bool
+		activate   bool
+		metrics    bool
+		published  bool
+		native     bool
+	}{
+		{name: "native source", ca: caFile, token: tokenFile, native: true},
+		{name: "published result", mode: assignmentCNPGPublishedMode, published: true},
+		{name: "implicit mode has no source"},
+		{name: "unknown mode", mode: "other", ca: caFile, token: tokenFile},
+		{name: "native missing CA", token: tokenFile},
+		{name: "native missing token", ca: caFile},
+		{name: "native reuses credential file", ca: caFile, token: caFile},
+		{name: "published includes both credentials", mode: assignmentCNPGPublishedMode, ca: caFile, token: tokenFile},
+		{name: "published includes CA", mode: assignmentCNPGPublishedMode, ca: caFile},
+		{name: "published includes token", mode: assignmentCNPGPublishedMode, token: tokenFile},
+		{name: "published includes empty CA", mode: assignmentCNPGPublishedMode, ca: ""},
+		{name: "published includes empty token", mode: assignmentCNPGPublishedMode, token: ""},
+		{name: "published includes null CA", mode: assignmentCNPGPublishedMode, ca: json.RawMessage("null")},
+		{name: "published includes null token", mode: assignmentCNPGPublishedMode, token: json.RawMessage("null")},
+		{name: "unmanaged publication", mode: assignmentCNPGPublishedMode, unmanaged: true},
+		{name: "published includes activation", mode: assignmentCNPGPublishedMode, activate: true},
+		{name: "published includes tenant metrics", mode: assignmentCNPGPublishedMode, metrics: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := map[string]any{
+				"origin": "https://api.kube.example", "serverSpkiSha256": strings.Repeat("a", 64), "timeout": "3s",
+				"namespaceUid": "655bafb6-4baa-4d64-b6b8-f6d58e96ffa5", "managedQualification": !tc.unmanaged,
+			}
+			if tc.ca != nil {
+				kube["caFile"] = tc.ca
+			}
+			if tc.token != nil {
+				kube["readTokenFile"] = tc.token
+			}
+			file := map[string]any{
+				"version": 1, "webhookName": "cnpg-create.iori.pro-robotech.io", "approvedDirectory": dir,
+				"approvalPublicKeyFile": approval, "kubernetes": kube, "tenantMetrics": tc.metrics,
+			}
+			if tc.mode != "" {
+				file["mode"] = tc.mode
+			}
+			if tc.activate {
+				file["qualificationActivation"] = map[string]string{
+					"caFile": filepath.Join(dir, "activation.ca"), "certificateFile": filepath.Join(dir, "activation.crt"),
+					"writerTokenFile": filepath.Join(dir, "activation.token"),
+				}
+			}
+			raw, err := json.Marshal(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := writeFile(t, protectedFixtureDir(t), "cnpg.json", raw, 0600)
+			if native, err := LoadAssignmentDatabaseCNPG(path); (native != nil) != tc.native || (err == nil) != tc.native {
+				t.Fatalf("native source loader: want accepted=%t, got %v", tc.native, err)
+			}
+			published, err := loadPublishedAssignmentDatabaseCNPG(path)
+			if (published != nil) != tc.published || (err == nil) != tc.published {
+				t.Fatalf("published result loader: want accepted=%t, got %v", tc.published, err)
+			}
+			if published == nil {
+				return
+			}
+			if _, err := published.qualificationReader(dbordereffect.NamespaceTarget{}); !errors.Is(err, dborderowner.ErrInvalid) {
+				t.Fatalf("publication opened a Kubernetes reader: %v", err)
+			}
+			if err := published.Bind(t.Context(), AssignmentDatabaseOrderRuntimeEnrollment{}, &NativeDatabaseOrderRuntime{}); !errors.Is(err, dborderowner.ErrInvalid) {
+				t.Fatalf("accepted a publication as the controller's source: %v", err)
+			}
+		})
+	}
+}
+
 func TestAssignmentDatabaseCNPGComposesInstalledProfile(t *testing.T) {
 	const token = "dedicated-profile-reader"
 	dir := protectedFixtureDir(t)

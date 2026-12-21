@@ -176,21 +176,31 @@ func (cfg DatabaseOfferReadConfig) projectedReader(ctx context.Context, audience
 	return cfg.projectedReaderFor(ctx, audience, databaseOfferReaderIdentity())
 }
 
-func (cfg DatabaseOfferReadConfig) projectedReaderFor(ctx context.Context, audience string, identity FoundationRole) (string, string, time.Time, error) {
-	if len(cfg.PodName) > 253 || !jwsv1.ValidJTI(cfg.PodUID) {
-		return "", "", time.Time{}, errDatabaseKubernetesToken
+// readDatabaseRoleToken checks the projected role identity before sending
+// the JWT to OpenBao. Kubernetes Auth remains the issuer verifier.
+func readDatabaseRoleToken(path, audience string, identity FoundationRole, podName, podUID string) (string, databaseTokenClaims, error) {
+	if len(podName) > 253 || !jwsv1.ValidJTI(podUID) {
+		return "", databaseTokenClaims{}, errDatabaseKubernetesToken
 	}
-	for label := range strings.SplitSeq(cfg.PodName, ".") {
+	for label := range strings.SplitSeq(podName, ".") {
 		if !databaseTokenPodLabel.MatchString(label) {
-			return "", "", time.Time{}, errDatabaseKubernetesToken
+			return "", databaseTokenClaims{}, errDatabaseKubernetesToken
 		}
 	}
-	_, base, err := readPodCredential(cfg.KubernetesTokenFile, kubernetesIssuer, identity, cfg.PodName, cfg.PodUID)
+	credential, projected, err := readPodCredential(path, audience, identity, podName, podUID)
+	if err != nil || projected.expiresAt-projected.issuedAt > databaseKubernetesTokenLifetime {
+		return "", databaseTokenClaims{}, errDatabaseKubernetesToken
+	}
+	return credential, projected, nil
+}
+
+func (cfg DatabaseOfferReadConfig) projectedReaderFor(ctx context.Context, audience string, identity FoundationRole) (string, string, time.Time, error) {
+	credential, projected, err := readDatabaseRoleToken(cfg.OfferTokenFile, audience, identity, cfg.PodName, cfg.PodUID)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
-	credential, projected, err := readPodCredential(cfg.OfferTokenFile, audience, identity, cfg.PodName, cfg.PodUID)
-	if err != nil || projected.accountUID != base.accountUID || projected.expiresAt-projected.issuedAt > databaseKubernetesTokenLifetime {
+	_, base, err := readPodCredential(cfg.KubernetesTokenFile, kubernetesIssuer, identity, cfg.PodName, cfg.PodUID)
+	if err != nil || projected.accountUID != base.accountUID {
 		return "", "", time.Time{}, errDatabaseKubernetesToken
 	}
 	until, _ := ctx.Deadline()

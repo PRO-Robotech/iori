@@ -149,12 +149,36 @@ func databaseCurrentBindingProfileForRole(name string) (databaseCurrentBindingPr
 	return databaseCurrentBindingProfile{}, false
 }
 
+// DatabaseCurrentBindingProjection carries only the token for one OpenBao
+// role. Its ServiceAccount UID must match both the controller's verified
+// grant and the identity returned by Kubernetes Auth.
+type DatabaseCurrentBindingProjection struct {
+	OpenBaoOrigin     string
+	OpenBaoCAFile     string
+	AudienceTokenFile string
+	PodName           string
+	PodUID            string
+}
+
 // DatabaseCurrentBindingLogin is opened in the role owner's Pod. The
 // caller must independently authorize every target before invoking Login.
 type DatabaseCurrentBindingLogin struct {
-	Projection DatabaseOfferReadConfig
+	Projection DatabaseCurrentBindingProjection
 	Purpose    DatabaseCurrentBindingPurpose
 	ActorUID   string
+}
+
+func (c DatabaseCurrentBindingLogin) projectedRoleToken(ctx context.Context, profile databaseCurrentBindingProfile) (string, time.Time, error) {
+	cfg := c.Projection
+	jwt, claims, err := readDatabaseRoleToken(cfg.AudienceTokenFile, profile.audience, profile.identity, cfg.PodName, cfg.PodUID)
+	if err != nil || claims.accountUID != c.ActorUID {
+		return "", time.Time{}, dborderowner.ErrDenied
+	}
+	until, ok := ctx.Deadline()
+	if !ok || ctx.Err() != nil {
+		return "", time.Time{}, dborderowner.ErrUnavailable
+	}
+	return jwt, earlierDatabaseEnrollmentDeadline(until, time.Unix(claims.expiresAt, 0)), nil
 }
 
 func (c DatabaseCurrentBindingLogin) Login(ctx context.Context, target DatabaseCurrentBindingTarget,
@@ -173,14 +197,14 @@ func (c DatabaseCurrentBindingLogin) login(ctx context.Context, target DatabaseC
 	p, path, _, err := target.role(c.Purpose)
 	if err != nil || c.Purpose == DatabaseCurrentBindingAudit || ctx == nil || ctx.Err() != nil || !time.Now().Before(until) || !jwsv1.ValidJTI(c.ActorUID) ||
 		target.ServerSPKI == ([sha256.Size]byte{}) || c.Projection.OpenBaoOrigin != target.Vault.Origin ||
-		!databaseOfferMaterialPaths(c.Projection.OpenBaoCAFile, c.Projection.KubernetesTokenFile, c.Projection.OfferTokenFile) {
+		!databaseOfferMaterialPaths(c.Projection.OpenBaoCAFile, c.Projection.AudienceTokenFile) {
 		return none, dborderowner.ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, earlierDatabaseEnrollmentDeadline(until, time.Now().Add(databaseOfferReaderTTL)))
 	defer cancel()
-	jwt, uid, expiry, err := c.Projection.projectedReaderFor(ctx, p.audience, p.identity)
-	if err != nil || uid != c.ActorUID {
-		return none, dborderowner.ErrDenied
+	jwt, expiry, err := c.projectedRoleToken(ctx, p)
+	if err != nil {
+		return none, err
 	}
 	ctx, expire := context.WithDeadline(ctx, expiry)
 	defer expire()
@@ -194,7 +218,7 @@ func (c DatabaseCurrentBindingLogin) login(ctx context.Context, target DatabaseC
 	}
 	defer bao.http.CloseIdleConnections()
 	bao.pinDatabaseEnrollmentServer(target.ServerSPKI)
-	token, nativeExpiry, err := bao.loginDatabaseInitialBindingService(ctx, jwt, uid, p.identity, p.uses)
+	token, nativeExpiry, err := bao.loginDatabaseInitialBindingService(ctx, jwt, c.ActorUID, p.identity, p.uses)
 	until = earlierDatabaseEnrollmentDeadline(expiry, nativeExpiry)
 	if err != nil || checkDatabaseEnrollmentDeadline(ctx, until) != nil {
 		return none, dborderowner.ErrUnavailable

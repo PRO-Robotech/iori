@@ -14,7 +14,7 @@
 | `envoy` | `prt-envoy` | `iori-envoy` | gateway-helm и envoy-crds v1.10.1, gateway-api-crds 1.6.1 |
 | `iori-observability` | `prt-observability` | `iori-observability` | victoria-metrics-operator 0.69.0, VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `prt-kyverno` | `iori-kyverno` | kyverno 3.10.0, Kyverno v1.20.0 |
-| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 с шестью патчами из kaname-installation 0.1.24, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
+| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 из kaname-installation 0.1.26 с шестью патчами подключения и патчем нативной публикации, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
 | `application-publisher` | `prt-oci-publish` | `iori-oci-publish` | Издатель образов из того же пакета Iori |
 | `iori` | `prt-iori` | `iori` | Компоненты Iori из того же пакета |
 
@@ -31,7 +31,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 Helm создаёт исходные объекты. Дальнейшие изменения ресурсов Kubernetes выполняют только контроллеры при сверке состояния. Установочные скрипты и запись состояния из init-контейнеров, хуков и разовых Job исключены. После последнего `helm install --create-namespace --wait` разрешена только приёмка. Если релиз не запустился, исправьте пакет и повторите последовательность на новом Kind.
 
 * Единственный каталог публичных CA платформы находится в `prt-trust-manager/openbao-trust-source`. Trust-manager распространяет выбранные сертификаты в целевые ConfigMap. [OpenBao и cert-manager](../../../docs/product/production/openbao-platform.md) обеспечивают выпуск сертификатов, создание и повторное использование секретов. В Helm передаются только публичные данные. Материалы восстановления OpenBao создаются при инициализации и существуют вне релиза.
-* [Профиль Kaname](kind-kaname.yaml) закрепляет доверенных посредников и подключение SMTP. [Mailpit](helm/kaname-test-mailbox/README.md) предназначен для тестовых адресов. [Публичный вход Kaname](helm/kaname-auth-edge/README.md) и три маршрута Iori указывают на общий прикладной шлюз `prt-iori/iori-gateway` за Envoy.
+* Родительский чарт Kaname закрепляет доверенных посредников и подключение SMTP. Mailpit предназначен для тестовых адресов. Публичный вход Kaname и три маршрута Iori указывают на общий прикладной шлюз `prt-iori/iori-gateway` за Envoy. [Профиль Kaname](kaname/README.md#поставка-в-kind) · [Тестовый почтовый ящик](kaname/README.md#тестовый-почтовый-ящик) · [Публичный вход](kaname/README.md#браузерный-вход-через-envoy)
 * В [профиле Iori](iori-openbao.yaml) один Cluster CNPG. Контроллер сверяет WAL и определяет доступ к БД через NetworkPolicy. Init-контейнер Pod API читает допуск и выполняет SQL-миграцию. [Порядок и полномочия](../../../docs/deployment/openbao-bootstrap-calls.md).
 * Издатель в `prt-oci-publish` сверяет дайджест лаунчера, подписывает образ и проверяет его в Zot. Прикладной импорт использует отдельные полномочия. Состояние готовности издателя входит в ожидание Helm.
 
@@ -56,7 +56,7 @@ kubectl -n prt-envoy get service public-gw-envoy internal-gw
 
 ## Сборочный реестр на отдельном Kind
 
-Для сборочного реестра закреплены Kind 0.32.0 и Kubernetes 1.36.1. Основной стенд использует Kind 0.33.0 и Kubernetes 1.37.0. Файл `cert-manager-kind.yaml` предназначен только для основного стенда.
+Для сборочного реестра закреплены Kind 0.32.0 и Kubernetes 1.36.1. Основной стенд использует Kind 0.33.0, Kubernetes 1.37.0 и родительский чарт `iori-cert-manager`.
 
 Реестр запускается на отдельном чистом Kind из [профиля сборочного реестра](kind-build-registry.yaml). Профиль рассчитан на Docker Engine на Linux с сетью `kind` и IPv4-шлюзом `172.18.0.1`. Перед созданием кластера проверьте шлюз и доступность TCP-порта `30555` на нём. Адрес реестра принадлежит мосту Docker. Проброс направляет порт шлюза на NodePort Zot по текущему адресу контейнера Kind.
 

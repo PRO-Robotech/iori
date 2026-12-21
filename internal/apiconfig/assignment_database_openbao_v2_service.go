@@ -29,7 +29,6 @@ type assignmentOpenBaoV2AuthorityProfile struct {
 	InstallationID          string             `json:"installationId"`
 	OpenBaoServerSPKISHA256 string             `json:"openBaoServerSpkiSha256"`
 	OpenBaoCAFile           string             `json:"openBaoCAFile"`
-	KubernetesTokenFile     string             `json:"kubernetesTokenFile"`
 	AudienceTokenFile       string             `json:"audienceTokenFile"`
 	ActorUID                string             `json:"actorUid"`
 	GrantPublicKeyFile      string             `json:"grantPublicKeyFile"`
@@ -74,7 +73,7 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	serverPin, pinErr := ownerFingerprint(cfg.OpenBaoServerSPKISHA256)
 	if err != nil || pinErr != nil || peerPin == ([sha256.Size]byte{}) || serverPin == ([sha256.Size]byte{}) || serverPin == peerPin ||
 		cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.PeerURI) || (cfg.ActorUID != "" && !jwsv1.ValidJTI(cfg.ActorUID)) ||
-		!distinctAssignmentDatabaseFiles(nil, path, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile, cfg.GrantPublicKeyFile,
+		!distinctAssignmentDatabaseFiles(nil, path, cfg.OpenBaoCAFile, cfg.AudienceTokenFile, cfg.GrantPublicKeyFile,
 			cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile) {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -104,9 +103,9 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 		}
 		return nil
 	}
-	login := kindidentity.DatabaseCurrentBindingLogin{Purpose: purpose, ActorUID: cfg.ActorUID, Projection: kindidentity.DatabaseOfferReadConfig{
-		OpenBaoOrigin: databaseOpenBaoOrigin, OpenBaoCAFile: cfg.OpenBaoCAFile, KubernetesTokenFile: cfg.KubernetesTokenFile,
-		OfferTokenFile: cfg.AudienceTokenFile, PodName: podName, PodUID: podUID}}
+	login := kindidentity.DatabaseCurrentBindingLogin{Purpose: purpose, ActorUID: cfg.ActorUID, Projection: kindidentity.DatabaseCurrentBindingProjection{
+		OpenBaoOrigin: databaseOpenBaoOrigin, OpenBaoCAFile: cfg.OpenBaoCAFile,
+		AudienceTokenFile: cfg.AudienceTokenFile, PodName: podName, PodUID: podUID}}
 	consumer := newAssignmentOpenBaoV2GrantConsumer(purpose, cfg.InstallationID, serverPin, public,
 		func(ctx context.Context, target kindidentity.DatabaseCurrentBindingTarget, uid string, until time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error) {
 			if login.ActorUID != "" && uid != login.ActorUID {
