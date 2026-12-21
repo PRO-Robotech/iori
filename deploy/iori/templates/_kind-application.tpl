@@ -58,6 +58,17 @@
               "image" .root.Values.kindApplication.kanameImage) -}}
 {{- end -}}
 
+{{- define "iori.kindKanamePins" -}}
+{{- $descriptor := required "missing public registration descriptor" (.root.Files.Get "files/kind/kaname-registration.pb") -}}
+{{- $descriptorSha256 := sha256sum $descriptor -}}
+{{- if ne $descriptorSha256 "14ddbbb3164d53b9ec709c733ec80930f5db466c269cec2895105ba2f279f8e7" -}}
+  {{- fail "unexpected Kaname registration descriptor" -}}
+{{- end -}}
+{{- $imageDigest := ternary "sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464"
+                           "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" .nativePublication -}}
+{{- dict "descriptorSha256" $descriptorSha256 "sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" "imageDigest" $imageDigest | mustToJson -}}
+{{- end -}}
+
 {{- define "iori.kindApplicationBindings" -}}
 {{- $unified := not (empty (include "iori.kindUnifiedWALInstallation" .)) -}}
 {{- $identity := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity" "release" (ternary "kaname" "iori-kind-identity" $unified)) | mustFromJson -}}
@@ -155,18 +166,11 @@
 {{- $trust := include "iori.apiBaoTrust" . | mustFromJson -}}
 {{- $deliveryCA := printf "sha256:%s" (sha256sum (get $trust "backend-servers-ca.crt")) -}}
 {{- $_ := set $bindings "pins.workloadDeliveryCA" $deliveryCA -}}
-{{- $descriptor := required "missing public registration descriptor" (.Files.Get "files/kind/kaname-registration.pb") -}}
-{{- if ne (sha256sum $descriptor) "14ddbbb3164d53b9ec709c733ec80930f5db466c269cec2895105ba2f279f8e7" -}}
-  {{- fail "unexpected Kaname registration descriptor" -}}
-{{- end -}}
-{{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
-{{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
+{{- $kaname := include "iori.kindKanamePins" (dict "root" . "nativePublication" $unified) | mustFromJson -}}
+{{- $_ := set $bindings "kaname.sourceRevision" $kaname.sourceRevision -}}
+{{- $_ := set $bindings "kaname.descriptorSha256" $kaname.descriptorSha256 -}}
 {{- $release := .Values.kindApplication -}}
-{{- $kanameDigest := "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" -}}
-{{- if $unified -}}
-  {{- $kanameDigest = "sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464" -}}
-{{- end -}}
-{{- if not (regexMatch (printf "^[^@[:space:]]+/kaname@%s$" $kanameDigest) ($release.kanameImage | default "")) -}}
+{{- if not (regexMatch (printf "^[^@[:space:]]+/kaname@%s$" $kaname.imageDigest) ($release.kanameImage | default "")) -}}
   {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
 {{- end -}}
 {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}
@@ -406,7 +410,8 @@
           (eq (get $annotations "helm.sh/resource-policy") "keep")
           (not $registry.immutable) (empty $registry.binaryData)
           (kindIs "map" $registry.data) (eq (len $registry.data) 1) (get $registry.data "registry.json")) -}}
-    {{- fail "Kind managed HTTPS requires the installed observation registry from iori-observability" -}}
+    {{- $profile := ternary "Kind managed HTTPS" "runtime.victoria" (not (empty (.Values.kindApplication | default dict).enabled)) -}}
+    {{- fail (printf "%s requires the installed observation registry from iori-observability" $profile) -}}
   {{- end -}}
   {{- $meta.uid -}}
 {{- end -}}

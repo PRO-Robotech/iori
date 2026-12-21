@@ -26,7 +26,11 @@ func run() error {
 	if len(os.Args) == 2 && os.Args[1] == "migrate" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return runMigration(ctx)
+		if err := runMigration(ctx); err != nil {
+			return err
+		}
+		log.Print("iori-notes migration committed")
+		return nil
 	}
 	if len(os.Args) != 1 {
 		return errors.New("usage: notes [migrate]")

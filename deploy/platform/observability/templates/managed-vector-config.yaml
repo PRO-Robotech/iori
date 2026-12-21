@@ -95,9 +95,18 @@ data:
           current = uuid_v4()
           entries = {"current": current}
           records = {}
+          uuid = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          nil_uuid = "00000000-0000-0000-0000-000000000000"
           for_each(object(doc.workloads) ?? {}) -> |uid, row| {
             b = object!(row)
-            if b.pod_uid != uid { abort }
+            deployment = exists(b.deployment_uid)
+            job = exists(b.job_uid)
+            if b.pod_uid != uid || deployment == job { abort }
+            owner_uid = if job { string!(b.job_uid) } else { string!(b.deployment_uid) }
+            namespace_uid = string!(b.namespace_uid)
+            if !match(uid, uuid) || !match(namespace_uid, uuid) || !match(owner_uid, uuid) ||
+              includes([uid, namespace_uid, owner_uid], nil_uuid) ||
+              uid == namespace_uid || uid == owner_uid || namespace_uid == owner_uid { abort }
             b.created_at = int!(b.created_at)
             b.observed_at = int!(b.observed_at)
             records = set!(records, [uid], b)

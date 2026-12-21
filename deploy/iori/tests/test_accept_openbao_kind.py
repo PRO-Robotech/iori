@@ -1316,6 +1316,7 @@ class NotesAcceptanceTest(unittest.TestCase):
         self.runner.assign_initial_environment = Mock()
         self.runner.write_revision = Mock(return_value=self.replace_receipt(self.job, "1"))
         self.runner.observe = Mock(return_value=self.job_status)
+        self.runner.verify_notes_migration_logs = Mock()
         guidance = f"Apply the migration Job.\napply {self.job_ref} -f FILE --if-empty\n".encode()
         self.console.reply_body.return_value = (json.dumps(self.job_spec, indent=2).encode() + b"\n" + guidance)
 
@@ -1330,7 +1331,7 @@ class NotesAcceptanceTest(unittest.TestCase):
     def test_migration_saves_before_assignment_and_pins_preview_and_approval(self):
         self.prepare_migration()
         steps = Mock()
-        for name in ("write_revision", "assign_initial_environment", "command", "observe"):
+        for name in ("write_revision", "assign_initial_environment", "command", "observe", "verify_notes_migration_logs"):
             steps.attach_mock(getattr(self.runner, name), name)
         steps.attach_mock(self.console.command, "render")
         steps.attach_mock(self.console.put, "put")
@@ -1348,6 +1349,9 @@ class NotesAcceptanceTest(unittest.TestCase):
             call.command(self.console, ANY, *self.preview_command, notices=None),
             call.command(self.console, ANY, *self.approve_command, timeout=135, notices=ANY),
             call.observe(self.console, self.job_env, "1"),
+            call.verify_notes_migration_logs(self.console, self.job_env, self.env,
+                                             acceptance.verified_instant(self.approval["issuedAt"]),
+                                             acceptance.verified_instant(self.job_status["lastVerified"]["observedAt"])),
         ])
         notice = self.runner.command.call_args.kwargs["notices"]
         self.assertIsNotNone(notice.fullmatch(f"Migration decision ID {self.decision} for {self.job_ref} and target {self.target}".encode()))
@@ -1441,6 +1445,80 @@ class NotesAcceptanceTest(unittest.TestCase):
                     self.runner.observe.return_value = status
                     with self.assertRaisesRegex(acceptance.AcceptanceFailure, "migration status"):
                         self.migrate()
+                    self.runner.verify_notes_migration_logs.assert_not_called()
+
+    def migration_log_page(self, *entries):
+        issued = acceptance.verified_instant(self.approval["issuedAt"])
+        observed = acceptance.verified_instant(self.job_status["lastVerified"]["observedAt"])
+        return dict(start=int(issued.timestamp()), end=int(observed.timestamp()) + 1, limit=100, events=list(entries))
+
+    def migration_log_event(self, **changes):
+        return dict({
+            "podName": "iori-job-fixture", "container": "app", "stream": "stderr", "timestamp": "2026-12-20T10:01:59Z",
+            "message": "2026/12/20 10:01:59 iori-notes migration committed",
+        }, **changes)
+
+    def verify_migration_logs(self):
+        self.runner.verify_notes_migration_logs(
+            self.console, self.job_env, self.env, acceptance.verified_instant(self.approval["issuedAt"]),
+            acceptance.verified_instant(self.job_status["lastVerified"]["observedAt"]),
+        )
+
+    def test_migration_logs_poll_for_the_exact_job_marker_then_read_the_same_application_window(self):
+        event = self.migration_log_event()
+        self.console.reply.side_effect = [
+            self.migration_log_page(),
+            self.migration_log_page({**event, "message": event["message"] + " suffix"}, {**event, "stream": "stdout"}),
+            self.migration_log_page(event),
+            self.migration_log_page(self.migration_log_event(podName="notes-web", message="ordinary app log")),
+        ]
+        with patch.object(acceptance.time, "sleep") as sleep:
+            self.verify_migration_logs()
+        page = self.migration_log_page()
+        args = ("--source", "app", "--start", str(page["start"]), "--end", str(page["end"]), "--limit", "100", "-o", "json")
+        self.assertEqual(self.console.command.call_args_list, [
+            call("logs", self.job_ref, *args, timeout=15),
+            call("logs", self.job_ref, *args, timeout=15),
+            call("logs", self.job_ref, *args, timeout=15),
+            call("logs", "env/" + self.env, *args, timeout=15),
+        ])
+        self.assertEqual(self.console.reply.call_args_list, [call(timeout=45, notices=None)] * 4)
+        self.assertEqual(sleep.call_args_list, [call(5)] * 2)
+
+    def test_migration_logs_include_the_last_second_only_once_it_has_ended(self):
+        page = self.migration_log_page(self.migration_log_event())
+        self.console.reply.side_effect = [page, self.migration_log_page()]
+        end = page["end"]
+        with (patch.object(acceptance.time, "time", side_effect=[end - 0.25, end]),
+              patch.object(acceptance.time, "sleep") as sleep):
+            self.verify_migration_logs()
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(self.console.command.call_count, 2)
+
+    def test_migration_logs_require_a_complete_application_response_without_disclosing_logs(self):
+        event = self.migration_log_event()
+        private = "private fixture output"
+        for page, expected in (
+            (self.migration_log_page(self.migration_log_event(message=event["message"] + private)), "marker appeared"),
+            (self.migration_log_page(*[self.migration_log_event(message=private)] * 100), "reached its limit"),
+            ({**self.migration_log_page(self.migration_log_event(message=private)), "end": 0}, "invalid Notes application log page"),
+            ({"error": private}, "invalid Notes application log page"),
+        ):
+            with self.subTest(expected=expected):
+                self.console.reply.side_effect = [self.migration_log_page(event), page]
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected) as error:
+                    self.verify_migration_logs()
+                self.assertNotIn(private, str(error.exception))
+                self.assertNotIn(event["message"], str(error.exception))
+
+    def test_migration_logs_stop_polling_when_the_deadline_expires(self):
+        self.console.reply.return_value = self.migration_log_page()
+        with (patch.object(acceptance.time, "monotonic", side_effect=(0, 0, 0, 210)),
+              patch.object(acceptance.time, "sleep") as sleep,
+              self.assertRaisesRegex(acceptance.AcceptanceFailure, "timed out checking the Notes migration")):
+            self.verify_migration_logs()
+        self.console.command.assert_called_once()
+        sleep.assert_not_called()
 
     def test_three_browser_mfa_logins_are_required_for_the_same_notes_user(self):
         runner, browser = acceptance.Acceptance(), Mock()
@@ -1530,7 +1608,7 @@ class NotesAcceptanceTest(unittest.TestCase):
         note_ref = note_id + "@sha256:" + "e" * 64
         url = "https://fixture.test/readyz"
         def note_receipt(revision):
-            return dict(url=url, revision=revision, httpStatus=200, noteId=note_id, noteRef=note_ref)
+            return dict(url=url, revision=revision, httpStatus=200, markerMatched=True, noteId=note_id, noteRef=note_ref)
 
         runner.observe = Mock(return_value={"address": self.address})
         runner.current_web_target = Mock()
@@ -1563,10 +1641,15 @@ class NotesAcceptanceTest(unittest.TestCase):
         web = ("web", "check", "--env", self.env, "--component", "app")
         writes = ("--notes-token-file", "notes-token")
         reads = ("--note-ref", note_ref)
-        replies[(*web, *writes)] = note_receipt("2")
-        note_reads = iter(note_receipt(revision) for revision in ("2", "3", "4"))
+        replies[(*web, "--expect-marker", "notes-v1", *writes)] = note_receipt("2")
+        note_reads = iter((marker, note_receipt(revision)) for marker, revision in
+                          (("notes-v1", "2"), ("notes-v2", "3"), ("notes-v1", "4")))
         def read_command(_, phase, *args, **options):
-            return next(note_reads) if args == (*web, *reads) else replies[args]
+            if args[:len(web)] == web and args[-2:] == reads:
+                marker, receipt = next(note_reads)
+                self.assertEqual(args, (*web, "--expect-marker", marker, *reads))
+                return receipt
+            return replies[args]
 
         runner.command = Mock(side_effect=read_command)
         steps = Mock()
@@ -1622,8 +1705,8 @@ class NotesAcceptanceTest(unittest.TestCase):
                 backend_uids=None if revision == "2" else runner.managed_https_backend_uids.return_value,
                 path="/readyz", component="app", previous_marker=previous))
             if revision == "2":
-                expected.extend([call.put_notes_token(token), call.command(console, ANY, *web, *writes)])
-            expected.append(call.command(console, ANY, *web, *reads))
+                expected.extend([call.put_notes_token(token), call.command(console, ANY, *web, "--expect-marker", marker.decode(), *writes)])
+            expected.append(call.command(console, ANY, *web, "--expect-marker", marker.decode(), *reads))
             previous = body
         flow_steps = {"run_notes_migration", "update_notes_marker", "write_revision", "verify_managed_https", "put_notes_token"}
         actual = [step for step in steps.mock_calls if step[0] in flow_steps
@@ -1639,15 +1722,16 @@ class NotesAcceptanceTest(unittest.TestCase):
         url = "https://fixture.test/readyz"
         note_id = "A" * 26
         note_ref = note_id + "@sha256:" + "e" * 64
-        receipt = dict(url=url, revision="3", httpStatus=200, noteId=note_id, noteRef=note_ref)
+        receipt = dict(url=url, revision="3", httpStatus=200, markerMatched=True, noteId=note_id, noteRef=note_ref)
         for change in (dict(noteRef=note_ref[:-1] + "f"), dict(noteId="B" * 26), dict(revision="2"),
-                       dict(url="https://other.test/readyz"), dict(httpStatus=201), dict(token="private")):
+                       dict(url="https://other.test/readyz"), dict(httpStatus=201), dict(token="private"),
+                       dict(markerMatched=False), dict(markerMatched=1), dict(markerMatched=None)):
             with self.subTest(change=change):
                 self.runner.command = Mock(return_value={**receipt, **change})
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, "Notes record identity"):
-                    self.runner.check_notes_record(self.console, self.env, "3", url, "--note-ref", note_ref)
+                    self.runner.check_notes_record(self.console, self.env, "3", url, "--note-ref", note_ref, marker="notes-v2")
                 self.runner.command.assert_called_once_with(self.console, ANY, "web", "check", "--env", self.env,
-                                                             "--component", "app", "--note-ref", note_ref)
+                                                             "--component", "app", "--expect-marker", "notes-v2", "--note-ref", note_ref)
 
     def test_notes_web_check_rejects_invalid_flags_and_raw_tokens_before_console_dispatch(self):
         token = "deadbeef" * 8
@@ -1660,7 +1744,7 @@ class NotesAcceptanceTest(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.runner.command = Mock(return_value={})
                 with self.assertRaises(acceptance.AcceptanceFailure) as error:
-                    self.runner.check_notes_record(self.console, self.env, "2", "https://fixture.test/readyz", flag, value)
+                    self.runner.check_notes_record(self.console, self.env, "2", "https://fixture.test/readyz", flag, value, marker="notes-v1")
                 self.runner.command.assert_not_called()
                 self.assertNotIn(token, str(error.exception))
 

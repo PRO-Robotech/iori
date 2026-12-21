@@ -55,6 +55,21 @@ type wirePrimary struct {
 	FullPageWrites          bool   `json:"fullPageWrites"`
 }
 
+// A health or grant read names only the PostgreSQL session. Replication
+// settings belong to the controller's publication. Transaction requests and
+// approvals still use the complete wirePrimary, with all eight fields required.
+type wireSessionIdentity struct {
+	NodeName         string `json:"nodeName"`
+	SystemIdentifier string `json:"systemIdentifier"`
+	Timeline         string `json:"timeline"`
+	ServerAddress    string `json:"serverAddress"`
+}
+
+func (p wirePrimary) identity() wireSessionIdentity {
+	return wireSessionIdentity{NodeName: p.NodeName, SystemIdentifier: p.SystemIdentifier,
+		Timeline: p.Timeline, ServerAddress: p.ServerAddress}
+}
+
 type wireStandby struct {
 	ApplicationName string `json:"applicationName"`
 	Channel         string `json:"channel"`
@@ -113,6 +128,47 @@ type wireRequest struct {
 	StandbyChannel string      `json:"standbyChannel,omitempty"`
 	InsertLSN      string      `json:"insertLsn,omitempty"`
 	WaitMillis     *int        `json:"waitMillis,omitempty"`
+}
+
+func (r wireRequest) MarshalJSON() ([]byte, error) {
+	type fields wireRequest
+	if !readsWALReadiness(r.Phase) {
+		return json.Marshal(fields(r))
+	}
+	return json.Marshal(struct {
+		fields
+		Primary wireSessionIdentity `json:"primary"`
+	}{fields(r), r.Primary.identity()})
+}
+
+func (r *wireRequest) UnmarshalJSON(raw []byte) error {
+	type fields wireRequest
+	var envelope struct {
+		fields
+		Primary json.RawMessage `json:"primary"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return err
+	}
+	packet := wireRequest(envelope.fields)
+	if readsWALReadiness(packet.Phase) {
+		type primaryFields wirePrimary
+		if err := decodeObject(envelope.Primary, (*primaryFields)(&packet.Primary),
+			"nodeName", "systemIdentifier", "timeline", "serverAddress"); err != nil {
+			return err
+		}
+	} else if err := json.Unmarshal(envelope.Primary, &packet.Primary); err != nil {
+		return err
+	}
+	*r = packet
+	return nil
+}
+
+func (r wireRequest) validServingPrimary() bool {
+	if readsWALReadiness(r.Phase) {
+		return r.Primary.validServingIdentity()
+	}
+	return r.Primary.standbyName() != ""
 }
 
 type wireResponse struct {
@@ -248,11 +304,15 @@ func canonicalPodAddress(raw string) bool {
 	return err == nil && ip.Zone() == "" && !ip.Is4In6() && ip.IsGlobalUnicast() && ip.String() == raw
 }
 
-func (p wirePrimary) standbyName() string {
+func (p wirePrimary) validServingIdentity() bool {
 	address, err := netip.ParseAddr(p.ServerAddress)
-	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() ||
-		!pgName(p.NodeName) || decimalID(p.SystemIdentifier) == 0 || !walTimeline.MatchString(p.Timeline) ||
-		p.Timeline == "00000000" || p.Recovery || !p.FSYNC || !p.FullPageWrites {
+	return err == nil && address.Zone() == "" && !address.IsUnspecified() && !address.IsMulticast() &&
+		pgName(p.NodeName) && decimalID(p.SystemIdentifier) != 0 && walTimeline.MatchString(p.Timeline) &&
+		p.Timeline != "00000000" && !p.Recovery
+}
+
+func (p wirePrimary) standbyName() string {
+	if !p.validServingIdentity() || !p.FSYNC || !p.FullPageWrites {
 		return ""
 	}
 	return singleStandbyName(p.SynchronousStandbyNames)

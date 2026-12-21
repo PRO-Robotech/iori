@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -37,9 +38,7 @@ func TestPostgresNativeTerminalCutUsesOriginalActivation(t *testing.T) {
 		if _, permit, err := writer.Reserve(ctx, ticket, PolicyAdmission{Gate: ticket.openGate()}); err != nil || !permit {
 			t.Fatalf("reserve native Job: %v, %v", permit, err)
 		}
-		job := PodAdmissionJob{Ticket: ticket, JobUID: uuid.NewString()}
-		resolvePodAdmissionJob(t, writer, job)
-		return job
+		return PodAdmissionJob{Ticket: ticket, JobUID: uuid.NewString()}
 	}
 	activate := func(id, profile string) {
 		t.Helper()
@@ -49,6 +48,7 @@ func TestPostgresNativeTerminalCutUsesOriginalActivation(t *testing.T) {
 		}
 	}
 	preexisting := reserve("ien-00000000000000001", "before-enrollment")
+	resolvePodAdmissionJob(t, writer, preexisting)
 	activation, profile := uuid.NewString(), postgresJobTestDigest("1")
 	activate(activation, profile)
 	if cut, err := writer.CloseNativePodAdmission(ctx, preexisting.Ticket.openGate(), preexisting.Ticket, preexisting.JobUID); !errors.Is(err, ErrUnavailable) || !cut.ClosedAt.IsZero() {
@@ -56,11 +56,42 @@ func TestPostgresNativeTerminalCutUsesOriginalActivation(t *testing.T) {
 	}
 
 	job := reserve("ien-00000000000000002", "approved")
+	resolvePodAdmissionJob(t, writer, job)
 	job.ActivationID, job.ProfileDigest = activation, profile
 	candidate := PodAttemptCandidate{PodUID: uuid.NewString(), PodName: "native-job-pod", AdmissionUID: uuid.NewString(),
 		ShapeDigest: postgresJobTestDigest("3"), CreatorName: kubeobserve.NativeJobPodCreator, CreatorUID: creator}
 	if err := writer.RegisterPodAttempt(ctx, job, candidate); err != nil {
 		t.Fatal(err)
+	}
+	checkLog := func(t *testing.T, j PodAdmissionJob, podName, podUID string, want *PodAttemptCandidate) {
+		t.Helper()
+		got, err := replacement.ReadJobLogAdmission(ctx, j.Ticket, j.JobUID, podName, podUID)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("read Job log admission: %+v, %v, want %+v", got, err, want)
+		}
+	}
+	checkLog(t, job, candidate.PodName, candidate.PodUID, &candidate)
+	if err := writer.RegisterPodAttempt(ctx, job, candidate); err != nil {
+		t.Fatalf("log lookup changed the open admission set: %v", err)
+	}
+	wrongUID, wrongTicket, wrongGate := job, job, job
+	wrongUID.JobUID = preexisting.JobUID
+	wrongTicket.Ticket.ChangeDigest = postgresJobTestDigest("9")
+	wrongGate.Ticket.Pair.Revision++
+	for _, tc := range []struct {
+		name            string
+		job             PodAdmissionJob
+		podName, podUID string
+	}{
+		{"wrong Job UID", wrongUID, candidate.PodName, candidate.PodUID},
+		{"another Pod name", job, "another-pod", candidate.PodUID},
+		{"another Pod UID", job, candidate.PodName, uuid.NewString()},
+		{"another ticket", wrongTicket, candidate.PodName, candidate.PodUID},
+		{"another gate", wrongGate, candidate.PodName, candidate.PodUID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkLog(t, tc.job, tc.podName, tc.podUID, nil)
+		})
 	}
 	gate := job.Ticket.openGate()
 	if cut, err := writer.CloseNativePodAdmission(ctx, gate, job.Ticket, preexisting.JobUID); !errors.Is(err, ErrDenied) || !cut.ClosedAt.IsZero() {
@@ -72,6 +103,9 @@ func TestPostgresNativeTerminalCutUsesOriginalActivation(t *testing.T) {
 		t.Fatalf("uninstalled successor closed admission: %+v, %v", cut, err)
 	}
 	wal.reject.Store(true)
+	if got, err := replacement.ReadJobLogAdmission(ctx, job.Ticket, job.JobUID, candidate.PodName, candidate.PodUID); got != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unconfirmed log admission: %+v, %v", got, err)
+	}
 	if cut, err := writer.CloseNativePodAdmission(ctx, gate, job.Ticket, job.JobUID); !errors.Is(err, ErrUnavailable) || !cut.ClosedAt.IsZero() {
 		t.Fatalf("closure escaped failed WAL confirmation: %+v, %v", cut, err)
 	}
@@ -80,13 +114,60 @@ func TestPostgresNativeTerminalCutUsesOriginalActivation(t *testing.T) {
 	if err != nil || cut.Job != job || len(cut.Candidates) != 1 || cut.Candidates[0] != candidate || cut.ClosedAt.IsZero() {
 		t.Fatalf("original closure did not survive a lost confirmation: %+v, %v", cut, err)
 	}
+	outcome := TerminalOutcome{State: Succeeded, RuntimeImageDigest: job.Ticket.ImageDigest, CompletedAt: time.Now(),
+		ExecutionEvidenceRef: "execution-1", OutcomeRef: "result-1", Bindings: []OutcomeBinding{}}
+	if _, err := writer.RecordOutcome(ctx, gate, job.Ticket, job.JobUID, outcome); err != nil {
+		t.Fatal(err)
+	}
+	checkLog(t, job, candidate.PodName, candidate.PodUID, &candidate)
 
 	unclosed := reserve("ien-00000000000000003", "before-retirement")
+	resolvePodAdmissionJob(t, writer, unclosed)
+
+	failed := reserve("ien-00000000000000004", "failed")
+	failed.ActivationID, failed.ProfileDigest = activation, profile
+	resolvePodAdmissionJob(t, writer, failed)
+	failedPod := candidate
+	failedPod.PodUID, failedPod.AdmissionUID = uuid.NewString(), uuid.NewString()
+	if err := writer.RegisterPodAttempt(ctx, failed, failedPod); err != nil {
+		t.Fatal(err)
+	}
+	failedGate := failed.Ticket.openGate()
+	if _, err := writer.CloseNativePodAdmission(ctx, failedGate, failed.Ticket, failed.JobUID); err != nil {
+		t.Fatal(err)
+	}
+	outcome.State, outcome.OutcomeRef = Failed, "result-2"
+	if _, err := writer.RecordOutcome(ctx, failedGate, failed.Ticket, failed.JobUID, outcome); err != nil {
+		t.Fatal(err)
+	}
+	checkLog(t, failed, failedPod.PodName, failedPod.PodUID, &failedPod)
+	failedGate.Open = false
+	failedGate.Pair.Revision++
+	openPostgresJobGate(t, writer, failedGate)
+	checkLog(t, failed, failedPod.PodName, failedPod.PodUID, nil)
+
+	fenced := reserve("ien-00000000000000005", "fenced")
+	fenceGate := fenced.Ticket.openGate()
+	fenceGate.Open = false
+	fenceGate.Pair.Revision++
+	if _, err := writer.Close(ctx, fenceGate); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := writer.ClaimFence(ctx, fenceGate, fenced.Ticket); err != nil || !claimed {
+		t.Fatalf("claim fence: %t, %v", claimed, err)
+	}
+	if _, err := writer.Resolve(ctx, fenced.Ticket, Physical{Kind: PhysicalFence, UID: fenced.JobUID}); err != nil {
+		t.Fatal(err)
+	}
+	openPostgresJobGate(t, writer, fenceGate)
+	checkLog(t, fenced, candidate.PodName, candidate.PodUID, nil)
+
 	if _, err := admin.Exec(ctx, `UPDATE iori_job_ledger.pod_admission_activations SET retired_at = pg_catalog.clock_timestamp()
 		WHERE activation_id = $1::text::uuid`, activation); err != nil {
 		t.Fatal(err)
 	}
 	activate(uuid.NewString(), postgresJobTestDigest("2"))
+	checkLog(t, job, candidate.PodName, candidate.PodUID, nil)
 	if replay, err := writer.CloseNativePodAdmission(ctx, gate, job.Ticket, job.JobUID); err != nil || !reflect.DeepEqual(cut, replay) {
 		t.Fatalf("replacement activation changed the historical cut: %+v, %v", replay, err)
 	}

@@ -63,7 +63,7 @@ func TestWorkloadLogPodListConfirmsCrashLoopAndRejectsSubstitution(t *testing.T)
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bad := strings.Replace(string(item), test.from, test.to, 1)
-			if _, err := decodeWorkloadLogPod([]byte(listBody(initialVersion, "", bad)), reader, query); !errors.Is(err, test.fail) {
+			if _, err := decodeLogPod([]byte(listBody(initialVersion, "", bad)), reader, query); !errors.Is(err, test.fail) {
 				t.Fatalf("unverified Pod read = %v, want %v", err, test.fail)
 			}
 		})

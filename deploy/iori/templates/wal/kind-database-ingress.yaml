@@ -6,7 +6,6 @@
      "iori-db-wal-connection" "iori-db-wal-genesis-connection" -}}
 {{- $restrictedPaths := list "observer.json" "observer.crt" "observer.key" "consumer.crt" "consumer.key"
      "primary.dsn" "standby.dsn" "consumer.dsn" "intake.json" "genesis.json" -}}
-{{- $proxyKubeVolumes := list "kubernetes" "openbao-workload" "workload-delivery" -}}
 {{- $container := .container -}}
 {{- range $container.volumeMounts -}}
   {{- $mount := . -}}
@@ -17,8 +16,10 @@
   {{- $sources := concat (dig "projected" "sources" (list) $volume) (list $volume) -}}
   {{- range $sources -}}
     {{- $token := .serviceAccountToken | default dict -}}
-    {{- if and $token (or (not $token.audience) (hasPrefix "https://kubernetes.default.svc" $token.audience))
-                (not (and (eq $.workload "iori-proxy") (has $mount.name $proxyKubeVolumes) (eq $token.path "kube-token"))) -}}
+    {{- /* A split install uses the local WAL controller for TokenReview.
+           The shared ServiceAccount also grants observation rights, so
+           neither the serving container nor its init stages may hold it. */ -}}
+    {{- if and $token (or (not $token.audience) (hasPrefix "https://kubernetes.default.svc" $token.audience)) -}}
       {{- fail $reason -}}
     {{- end -}}
     {{- range $source := list (.secret | default dict) (.configMap | default dict) -}}

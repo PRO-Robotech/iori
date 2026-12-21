@@ -18,6 +18,7 @@ const notesRenderFlags = "--config --config-version --database-env --out-file --
 const databaseMigrationActions = "approve preview"
 const databaseMigrationPreviewFlags = "--env --output -o"
 const databaseMigrationApproveFlags = "--decision-id --env --output --target-digest -o"
+const adminWebCheckFlags = "--component --env --expect-marker --note-ref --notes-token-file"
 
 // Only fixed words are eligible. No lookup of IDs, user profiles or files.
 // The local shell and the attached console share the application vocabulary.
@@ -81,6 +82,16 @@ func consoleCompletion(line string) (string, string) {
 	if hasTail {
 		prefix = strings.TrimLeft(tail, " \t")
 		switch verb + " " + subcommand {
+		case "web check":
+			fields := strings.Fields(prefix)
+			if prefix == "" || strings.HasSuffix(prefix, " ") || strings.HasSuffix(prefix, "\t") {
+				fields = append(fields, "")
+			}
+			words = ""
+			if len(fields)%2 == 1 {
+				words = adminWebCheckFlags
+				prefix = fields[len(fields)-1]
+			}
 		case "context use":
 			words = contextSelectionFlags
 		case "app create":

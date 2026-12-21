@@ -265,7 +265,13 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				exit = 2
 				continue
 			}
-			exit = runAdminWeb(ctx, args[1:], stdout, stderr)
+			webArgs, ok := adminWebConsoleArgs(string(line), args[1:])
+			if !ok {
+				fmt.Fprintln(stderr, adminWebUsage)
+				exit = 2
+				continue
+			}
+			exit = runAdminWeb(ctx, webArgs, stdout, stderr)
 		case "project":
 			if len(args) < 2 || (args[1] != "create" && args[1] != "status") {
 				exit = runAdminProject(ctx, args[1:], stdout, stderr)

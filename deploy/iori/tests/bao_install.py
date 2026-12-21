@@ -155,6 +155,7 @@ class BaoInstallTests(CNPGMutualTLS):
         chart_tests.setUpClass()
         cls.namespace_chart = chart_tests()
         cls.kaname_fixture = namespace_charts["kaname_fixture"]
+        cls.standalone_api_prerequisites = staticmethod(namespace_charts["install_fixed_slot_api_prerequisites"])
         cls.server = cls.namespace_chart.server
 
     def setUp(self):
@@ -1272,6 +1273,90 @@ class BaoInstallTests(CNPGMutualTLS):
         values = self.prepare_kind_application()
         values["routeReference"] = fixture.provider_values()["routeReference"]
         self.render_application(values, expected="static routeReference requires a separate release")
+
+    def test_standalone_api_victoria_requires_pinned_materials_and_isolates_kubernetes_access(self):
+        self.prepare_kind_application()
+        values = self.standalone_api_prerequisites(self.namespace_chart)
+        documents = self.server.documents
+        registry_path = "/api/v1/namespaces/prt-observability/configmaps/iori-observation-registry"
+        registry_uid = "10a16d87-9333-4c0d-9109-e0ea4c68cb2e"
+        documents[registry_path]["metadata"]["uid"] = registry_uid
+        kind_config = yaml.safe_load((fixture.CHART / "files/kind/api.yaml").read_text())
+        runtime = {
+            "victoria": kind_config["runtime"]["victoria"],
+            "kanameAuthorities": {"registration": kind_config["runtime"]["kanameAuthorities"]["registration"]},
+            "registration": {"nativeOnly": True},
+        }
+        config = {"version": 1, "installationId": INSTALLATION, "runtime": runtime}
+        values["api"].update(kanamePublicationImage=KANAME_IMAGE, materialFiles={"config.json": json.dumps(config)})
+        docs = self.render_application(values)
+        material = docs["ConfigMap", "iori-api-config"]
+        self.assertTrue(material["immutable"])
+        descriptor = (fixture.CHART / "files/kind/kaname-registration.pb").read_bytes()
+        self.assertEqual(material["binaryData"], {"kaname-api.pb": b64encode(descriptor).decode()})
+        installed = json.loads(material["data"]["config.json"])["runtime"]
+        self.assertEqual(installed["victoria"], runtime["victoria"] | {"configMapUid": registry_uid})
+        self.assertEqual(installed["kanameAuthorities"]["descriptorFile"], "/var/run/iori/api/kaname-api.pb")
+        self.assertEqual(installed["kanameAuthorities"]["descriptorSha256"], sha256(descriptor).hexdigest())
+
+        spec = pod(docs, "Deployment", "iori-api")
+        self.assertEqual(spec["serviceAccountName"], "iori-api")
+        self.assertFalse(spec["automountServiceAccountToken"])
+        api, controller = spec["containers"]
+        self.assertEqual(api["name"], "iori-api")
+        self.assertEqual(controller["name"], "iori-infrastructure-controller")
+        self.assertEqual(controller["args"], ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"])
+        self.assertEqual(controller["volumeMounts"], [
+            {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
+            {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+            {"name": "observations", "mountPath": "/var/run/iori/observations", "readOnly": True},
+        ])
+        self.assertIn({"name": "infrastructure-control", "mountPath": "/run/iori/control"}, api["volumeMounts"])
+        for container in [api, *spec["initContainers"]]:
+            self.assertTrue({"observations", "infrastructure-control-input"}
+                            .isdisjoint(mount["name"] for mount in container["volumeMounts"]))
+        named = volumes(spec)
+        self.assertEqual(named["observations"]["projected"]["sources"], [
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
+            {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
+        ])
+        self.assertEqual(named["infrastructure-control-input"]["projected"]["sources"], [
+            {"configMap": {"name": "iori-api-config", "items": [{"key": "config.json", "path": "config.json"}]}},
+        ])
+        self.assertEqual(self.projected_files(named["material"]["projected"]["sources"])["kaname-api.pb"],
+                         ("configMap", "iori-api-config", "kaname-api.pb"))
+        self.assertNotIn("image-imports", {port["name"] for port in api["ports"]})
+        self.assertFalse({"Pod", "Job"} & {kind for kind, _ in docs})
+        baseline = deepcopy(values)
+        control = deepcopy(config)
+        del control["runtime"]["victoria"]
+        baseline["api"]["materialFiles"]["config.json"] = json.dumps(control)
+        without_victoria = self.render_application(baseline)
+        # Other controllers can have their own Roles. Enabling Victoria must
+        # neither change existing grants nor add a reader to this release.
+        def access(resources):
+            return {key: doc for key, doc in resources.items()
+                    if key[0] in {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount"}}
+        self.assertEqual(access(docs), access(without_victoria))
+
+        for path, error in (
+            (registry_path, "runtime.victoria requires the installed observation registry from iori-observability"),
+            (self.kaname_fixture.PUBLIC_PATH + self.kaname_fixture.RECEIPT, "Kaname requires its sealed native model receipt"),
+        ):
+            with self.subTest(missing=path):
+                entry = documents.pop(path)
+                try:
+                    self.render_application(values, expected=error)
+                finally:
+                    documents[path] = entry
+        for profile, key, value, error in (
+            ("victoria", "configMapUid", "20a16d87-9333-4c0d-9109-e0ea4c68cb2e", "differs from the installed observation registry UID"),
+            ("kanameAuthorities", "descriptorSha256", "f" * 64, "must match the chart's pinned Kaname registration descriptor"),
+        ):
+            with self.subTest(profile=profile, key=key):
+                changed = runtime | {profile: runtime[profile] | {key: value}}
+                values["api"]["materialFiles"]["config.json"] = json.dumps(config | {"runtime": changed})
+                self.render_application(values, expected=error)
 
     def test_kind_managed_https_requires_the_installed_mutable_observation_registry(self):
         values = self.prepare_kind_application()

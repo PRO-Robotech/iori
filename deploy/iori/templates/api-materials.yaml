@@ -6,6 +6,39 @@
 {{- $keyMount := include "iori.openBaoKeysMount" . }}
 {{- $files := deepCopy $api.materialFiles }}
 {{- $config := mustFromJson (get $files "config.json") }}
+{{- $standaloneVictoria := include "iori.apiStandaloneVictoriaEnabled" . }}
+{{- if $standaloneVictoria }}
+  {{- $victoria := get $config.runtime "victoria" }}
+  {{- if not (and (deepEqual (get $config "installationId") "iori-mvp") (kindIs "map" $victoria)
+                  (deepEqual (get $victoria "clusterId") "iori-kind")
+                  (deepEqual (get $victoria "caFile") "/var/run/iori/api/backend-servers-ca.crt")) }}
+    {{- fail "runtime.victoria requires installationId iori-mvp, clusterId iori-kind and the projected backend-servers CA" }}
+  {{- end }}
+  {{- $uid := include "iori.observationRegistryUID" . }}
+  {{- if not (regexMatch `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$` $uid) }}
+    {{- fail "runtime.victoria requires a Kubernetes v4 UID for the installed observation registry" }}
+  {{- end }}
+  {{- if and (hasKey $victoria "configMapUid") (not (deepEqual $victoria.configMapUid $uid)) }}
+    {{- fail "runtime.victoria.configMapUid differs from the installed observation registry UID" }}
+  {{- end }}
+  {{- $_ := set $victoria "configMapUid" $uid }}
+
+  {{- $pins := include "iori.kindKanamePins" (dict "root" . "nativePublication" true) | mustFromJson }}
+  {{- if not (and (kindIs "string" $publicationImage) (regexMatch (printf "^[^@[:space:]]+/kaname@%s$" $pins.imageDigest) $publicationImage)) }}
+    {{- fail "runtime.victoria requires api.kanamePublicationImage from the installed native Kaname release with the approved digest" }}
+  {{- end }}
+  {{- $kaname := get $config.runtime "kanameAuthorities" }}
+  {{- if not (and (kindIs "map" $kaname) (kindIs "map" (get $kaname "registration")) (get $kaname "registration")) }}
+    {{- fail "runtime.victoria requires runtime.kanameAuthorities.registration for the installed native Kaname release" }}
+  {{- end }}
+  {{- range $key, $value := dict "descriptorFile" "/var/run/iori/api/kaname-api.pb"
+                "descriptorSha256" $pins.descriptorSha256 "sourceRevision" $pins.sourceRevision }}
+    {{- if and (hasKey $kaname $key) (not (deepEqual (get $kaname $key) $value)) }}
+      {{- fail (printf "runtime.kanameAuthorities.%s must match the chart's pinned Kaname registration descriptor" $key) }}
+    {{- end }}
+    {{- $_ := set $kaname $key $value }}
+  {{- end }}
+{{- end }}
 {{- if hasKey $config "cnpgKindWriterFence" }}
   {{- fail "the installed Kind writer fence owns cnpgKindWriterFence" }}
 {{- end }}
@@ -344,7 +377,7 @@ metadata:
   namespace: {{ .Release.Namespace | quote }}
 immutable: true
 data: {{ $files | toYaml | nindent 2 }}
-{{- if (.Values.kindApplication | default dict).enabled }}
+{{- if or (.Values.kindApplication | default dict).enabled $standaloneVictoria }}
 binaryData:
   kaname-api.pb: {{ .Files.Get "files/kind/kaname-registration.pb" | b64enc | quote }}
 {{- end }}

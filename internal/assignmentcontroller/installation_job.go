@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -36,6 +37,8 @@ type InstallationJobSession struct {
 	Binding   string
 	Prepare   func(context.Context, *ioriv1.ControllerTarget) error
 	Release   func()
+	// ReconcileWorkloadLogs also runs when no terminal outcome is available.
+	ReconcileWorkloadLogs func(context.Context, workloadfence.Pair, func(context.Context) error) error
 }
 
 func (j InstallationJobOwner) valid() bool {
@@ -110,6 +113,7 @@ func (c *Controller) bindInstallationJob(ctx context.Context, enrollment Enrollm
 	enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material)))
 	owner.Transport, owner.PrepareJobPlan = session.Transport, session.Prepare
 	enrollment.releaseInstallationOwner = session.Release
+	enrollment.reconcileWorkloadLogs = session.ReconcileWorkloadLogs
 	kept = true
 	return enrollment, nil
 }

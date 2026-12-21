@@ -33,7 +33,8 @@ type WorkloadBinding struct {
 	Address        kubeobserve.RouteReferenceAddress `json:"address"`
 	Pair           workloadfence.Pair                `json:"pair"`
 	NamespaceUID   string                            `json:"namespace_uid"`
-	DeploymentUID  string                            `json:"deployment_uid"`
+	DeploymentUID  string                            `json:"deployment_uid,omitempty"`
+	JobUID         string                            `json:"job_uid,omitempty"`
 	PodName        string                            `json:"pod_name"`
 	PodUID         string                            `json:"pod_uid"`
 	CreatedAt      int64                             `json:"created_at"`
@@ -41,11 +42,15 @@ type WorkloadBinding struct {
 }
 
 func (b WorkloadBinding) valid() bool {
+	if (b.DeploymentUID == "") == (b.JobUID == "") {
+		return false
+	}
+	ownerUID := b.DeploymentUID + b.JobUID
 	a := b.Address
 	return jwsv1.ValidID(b.InstallationID) && jwsv1.ValidID(b.ClusterID) && accountNamespace.MatchString(a.AccountID) &&
 		jwsv1.ValidID(a.ProjectID) && jwsv1.ValidApplicationID(a.ApplicationID) && jwsv1.ValidEnvironmentID(a.EnvironmentID) &&
-		revision(b.Pair).valid() && validUID(b.NamespaceUID) && validUID(b.DeploymentUID) && validUID(b.PodUID) &&
-		b.NamespaceUID != b.DeploymentUID && b.NamespaceUID != b.PodUID && b.DeploymentUID != b.PodUID &&
+		revision(b.Pair).valid() && validUID(b.NamespaceUID) && validUID(ownerUID) && validUID(b.PodUID) &&
+		b.NamespaceUID != ownerUID && b.NamespaceUID != b.PodUID && ownerUID != b.PodUID &&
 		len(b.PodName) <= 253 && workloadPodName.MatchString(b.PodName) &&
 		b.CreatedAt > 0 && b.CreatedAt <= b.ObservedAt && b.ObservedAt <= time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 }

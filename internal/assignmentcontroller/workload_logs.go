@@ -12,7 +12,7 @@ import (
 )
 
 func (c *Controller) reconcileInstallationWorkloadLogs(ctx context.Context, enrollment Enrollment, active snapshot) {
-	if enrollment.reconcileWorkloadLogs == nil || !enrollment.installationInitialWorkload || ctx.Err() != nil {
+	if enrollment.reconcileWorkloadLogs == nil || (!enrollment.installationInitialWorkload && enrollment.installationJobCluster == "") || ctx.Err() != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -366,6 +366,8 @@ func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {
 		{"web check --env ien-0123456789abcdefg --component web", "web check --env ien-0123456789abcdefg --component web"},
 		{"web check --component web --notes-token-file private-value", "web check --component web --notes-token-file "},
 		{"web check --component web --note-ref private-value", "web check --component web --note-ref "},
+		{"web check --component app --expect-marker private-value", "web check --component app --expect-marker "},
+		{`web check --component app --expect-marker "private value" --env ` + getTestEnv, "web check --component app --expect-marker "},
 		{"help database migration approve", "help database migration approve"},
 		{"database migration preview --env env/" + migrationEnv, "database migration preview --env env/" + migrationEnv},
 		{"spec render notes env/" + migrationEnv + " --stage migration --database-env env/" + migrationEnv, "spec render notes env/" + migrationEnv + " --stage migration --database-env env/" + migrationEnv},

@@ -1106,23 +1106,24 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    database migration preview --env env/JOB_ENV_ID
    database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST
    status env/JOB_ENV_ID --revision JOB_REVISION -o wide
+   logs env/JOB_ENV_ID --source app --since 15m
    ```
 
-   `JOB_REVISION` берите из предварительного просмотра. Квитанция `approve` разрешает запуск. Дождитесь успешного завершения Job этой ревизии. При отказе проверьте `get events --for env/JOB_ENV_ID` и `logs env/JOB_ENV_ID --since 10m`. Если предварительный просмотр отклонён, сверьте активный аккаунт, `writeSpec` на окружении Job и `migrateDatabase` на `database/SOURCE_ID`.
+   `JOB_REVISION` берите из предварительного просмотра. Квитанция `approve` разрешает запуск. Дождитесь успешного завершения Job этой ревизии. Найдите в журнале `iori-notes migration committed`. Если вывод пока пуст, повторите `logs` через несколько секунд. Укажите окружение миграции `JOB_ENV_ID`. Журнал веб-приложения в `ENV_ID` хранится отдельно. При отказе запросите `status env/JOB_ENV_ID --revision JOB_REVISION -o wide` и `get events --for env/JOB_ENV_ID -o wide`. Сверьте ревизию, состояние попытки и причину отказа с ответом `approve`. Если предварительный просмотр отклонён, сверьте активный аккаунт, `writeSpec` на окружении Job и `migrateDatabase` на `database/SOURCE_ID`.
 
 6. Вернитесь к исходному окружению. Генератор закрепляет текущие версии Config и Secret. Для конкретных сохранённых версий используйте `--config-version N` и `--secret-version N`. Дождитесь валидации и возьмите `ORDER_REVISION` из напечатанной команды `apply`.
 
    ```console
    spec render notes env/ENV_ID --stage application --config config/CONFIG_ID --secret secret/SECRET_ID --out-file notes.yaml
    apply env/ENV_ID -f notes.yaml --if-revision ORDER_REVISION --wait
-   web check --env ENV_ID --component app
+   web check --env ENV_ID --component app --expect-marker demo-v1
    ```
 
    Ожидайте ответ `/readyz` по HTTPS. В Kind адрес доступен из внутренней сети. Приложение проверяет возможность читать собственную таблицу. Для проверки записи выполните `put notes-token`, введите только значение `write_token` и завершите его точкой на отдельной строке. Первая команда создаст и прочитает заметку. Передайте её `noteRef` второй команде и сравните `noteId` и `noteRef`.
 
    ```console
-   web check --env ENV_ID --component app --notes-token-file notes-token
-   web check --env env/ENV_ID --component app --note-ref NOTE_REF
+   web check --env ENV_ID --component app --expect-marker demo-v1 --notes-token-file notes-token
+   web check --env env/ENV_ID --component app --expect-marker demo-v1 --note-ref NOTE_REF
    get revisions --env env/ENV_ID -o wide
    describe env/ENV_ID --observability --since 5m
    logs env/ENV_ID --source ingress --since 5m
@@ -1131,7 +1132,36 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    top database/SOURCE_ID --env env/ENV_ID --since 5m
    ```
 
-   Сохраните `NOTE_REF`. После обновления, остановки с последующим запуском или отката повторите чтение той же записи. Для изменения уже работающего приложения используйте `spec export env/ENV_ID` и `apply` с текущей ревизией. Этап `application` предназначен для первого перехода от приостановленного заказа к работающему сервису. [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
+   Сохраните `noteRef` как `NOTE_REF` и значение `revision` как `APP_REVISION`. Для новой установки это обычно ревизия 2. Успешная проверка возвращает `httpStatus` 200 и `markerMatched` со значением `true`. Флаг `--expect-marker` сравнивает публичную метку из ответа `/readyz`. При несовпадении команда останавливается до записи заметки. Секрет записи нужен только при создании. Дальше используйте `--note-ref`, чтобы читать ту же запись по ID и проверять контрольную сумму текста.
+
+7. Обновите публичную метку. Введите `put notes-config-v2.json`, затем строку `{"marker":"demo-v2"}` и точку на отдельной строке. В этих командах `CONFIG_ID` относится к `notes-config`, созданному на шаге 2. Первый вариант имеет версию 1.
+
+   ```console
+   config update --config CONFIG_ID --expected-version 1 --values-file notes-config-v2.json --intent-file notes-config-v2.intent.json
+   get config/CONFIG_ID -o json
+   spec export env/ENV_ID
+   ```
+
+   Убедитесь, что Config получил версию 2. Ревизия работающего приложения остаётся `APP_REVISION`, пока вы не примените новую декларацию. Скопируйте полный JSON из `spec export` без строк подсказки. В массиве `components` у компонента `app` найдите элемент `bindings` с `envName` равным `APP_MARKER`. Поменяйте только его `ref.version` со строки `"1"` на `"2"`. Сохраните обе ссылки на БД, привязку секрета, образ и заявку `notes-db`. Введите `put notes-update.json`, вставьте весь исправленный JSON и завершите ввод точкой на отдельной строке.
+
+   ```console
+   apply env/ENV_ID -f notes-update.json --if-revision APP_REVISION --wait --intent-file notes-update.intent.json
+   web check --env env/ENV_ID --component app --expect-marker demo-v2 --note-ref NOTE_REF
+   get revisions --env env/ENV_ID -o wide
+   ```
+
+   В новой ревизии ожидайте `markerMatched` со значением `true`, те же `noteId` и `noteRef`. При конфликте ревизий заново прочитайте `spec export` и сверьте чужие изменения. Если оборвалась связь после отправки команды, повторите ту же операцию с тем же файлом намерения.
+
+8. Верните первую версию приложения. Подставьте записанную на шаге 6 ревизию с работающим web-компонентом. Первая ревизия заказа без приложения для этого не подходит.
+
+   ```console
+   rollback --env ENV_ID --to APP_REVISION --wait --intent-file notes-rollback.intent.json
+   web check --env env/ENV_ID --component app --expect-marker demo-v1 --note-ref NOTE_REF
+   get revisions --env env/ENV_ID -o wide
+   get events --for env/ENV_ID -o wide
+   ```
+
+   Откат создаёт новую ревизию с прежней декларацией. Проверьте, что снова подтверждается `demo-v1` и возвращается прежняя заметка. При последовательном первом проходе это ревизия 4. Для диагностики сверяйте фактические номера из `get revisions`. После остановки и повторного запуска проверяйте запись той же командой чтения. [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
 
 Все три этапа `spec render` выводят YAML по умолчанию и принимают `-o json`. Для просмотра декларации используйте команду без `--out-file`. Повтор с тем же файлом допускается при совпадении содержимого. После изменения версии или исходной ревизии укажите новый файл.
 
@@ -1379,7 +1409,7 @@ describe env/staging --observability --since 5m --resources
 | --- | --- | --- |
 | HTTP ingress и частоты | `logs env/ENV_ID --source ingress --since 5m`, `top env/ENV_ID --since 5m --step 15s -o wide` | Сценарий `web` сверяет HTTPS-запрос с записью Envoy и обеими сериями. |
 | CPU и память Pod | `top env/ENV_ID --resources -o wide` | Сценарий `database` проверяет свежий снимок своего готового worker. |
-| Приложение | `logs env/ENV_ID --source app --since 15m` | Сценарий `bindings` ищет в журнале выбранного worker строку `iori-bindings-ok`. Встроенный источник охватывает контейнер `app` в Pod подтверждённых Deployment. |
+| Приложение | `logs env/ENV_ID --source app --since 15m` | Сценарий `bindings` ищет в журнале выбранного worker строку `iori-bindings-ok`. Источник охватывает stdout и stderr контейнера `app` в Pod подтверждённых Deployment и Job. Для миграции Notes подставьте `JOB_ENV_ID` и найдите `iori-notes migration committed`. |
 | Сборка | `logs env/ENV_ID --source build` | Чтобы получить сообщения, нужен подключённый источник журналов сборки. |
 | PostgreSQL | `get databases --env env/ENV_ID`, `top database REQUEST_ID --env env/ENV_ID` | Сценарий `database` сверяет заявку с источником и требует семь свежих рядов на текущем primary. |
 | Журнал PostgreSQL | `logs env/ENV_ID --source db --database REQUEST_ID` | Для чтения нужен отдельный источник событий CNPG. Мониторинг на порту `9187` даёт числовые метрики. |
@@ -1479,9 +1509,9 @@ Iori показывает текущий primary с момента послед�
 
 По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
 
-Чтобы следить за новыми записями приложения, в приглашении `iori>` выполните `logs env/ENV_ID -f --since 30s`. При прямом входе через HTTPS выполните `iori logs env/ENV_ID --follow --since 30s`. Для HTTP-запросов добавьте `--source ingress`. Режим чтения использует текстовый вывод. `--since` задаёт начальную историю, затем CLI запрашивает новые записи каждые две секунды с перекрытием в 30 секунд и не повторяет уже показанные записи. В интерактивном терминале `admin attach console` нажмите Enter, чтобы остановить чтение и вернуться к приглашению той же консоли. Ctrl-C завершает сеанс. При прямом вызове CLI нажмите Ctrl-C, чтобы остановить команду.
+Чтобы следить за новыми записями приложения, в приглашении `iori>` выполните `logs env/ENV_ID -f --since 30s`. При прямом входе через HTTPS выполните `iori logs env/ENV_ID --follow --since 30s`. Для HTTP-запросов добавьте `--source ingress`. Режим чтения использует текстовый вывод. `--since` задаёт начальную историю, затем CLI запрашивает новые записи каждые две секунды с перекрытием до двух минут и не повторяет уже показанные записи. Это позволяет увидеть запоздавшие стартовые сообщения. Vector может до 90 секунд держать их в памяти, пока контроллер подтверждает принадлежность Pod. В интерактивном терминале `admin attach console` нажмите Enter, чтобы остановить чтение и вернуться к приглашению той же консоли. Ctrl-C завершает сеанс. При прямом вызове CLI нажмите Ctrl-C, чтобы остановить команду.
 
-Если страница достигла лимита, CLI показывает предупреждение с границами интервала. Для проверки пропущенных из-за лимита или поздно доставленных записей вызовите `logs` для того же источника с более узкими `--start` и `--end`.
+Если страница достигла лимита, CLI показывает предупреждение с границами интервала. После заполнения широкой страницы `--follow` чередует запросы новых событий с чтением до четырёх 30-секундных интервалов за последние две минуты. В этот период новые события запрашиваются каждые четыре секунды. Заполненный интервал может содержать больше строк, чем вернул сервер. Для проверки пропущенных из-за лимита или поздно доставленных записей вызовите `logs` для того же источника с более узкими `--start` и `--end`.
 
 Для маршрута, который выдаёт Iori в Kind, `logs --source ingress` показывает время начала запроса в Envoy в UTC. Записи поступают пачками. Если запрос вернул ответ только что, повторите чтение того же интервала через 15 секунд. Чтобы сопоставить запрос со статистикой, выберите окно, которое захватывает и начало запроса, и следующую точку `top`. Путь, параметры и заголовки запроса в журнал не попадают.
 

@@ -172,7 +172,7 @@ func (c *Client) readWALReadiness(ctx context.Context, boundary store.WALBoundar
 		return time.Time{}, store.ErrWALSampleIneligible, nil
 	}
 	serving := wirePrimary(boundary.Primary)
-	if serving.standbyName() == "" || parseLSN(boundary.InsertLSN) == 0 {
+	if !serving.validServingIdentity() || parseLSN(boundary.InsertLSN) == 0 {
 		return time.Time{}, store.ErrWALSampleIneligible, nil
 	}
 	call, cancel := context.WithTimeout(ctx, c.timeout)

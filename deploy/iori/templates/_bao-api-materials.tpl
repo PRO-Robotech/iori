@@ -79,12 +79,20 @@
 {{- $leaves | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.apiStandaloneVictoriaEnabled" -}}
+{{- if not (.Values.kindApplication | default dict).enabled -}}
+  {{- $config := get .Values.api.materialFiles "config.json" | mustFromJson -}}
+  {{- $runtime := get $config "runtime" -}}
+  {{- if and (kindIs "map" $runtime) (hasKey $runtime "victoria") -}}true{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.apiBaoMaterialSources" -}}
 - configMap:
     name: iori-api-config
     items:
       - {key: config.json, path: config.json}
-      {{- if (.Values.kindApplication | default dict).enabled }}
+      {{- if or (.Values.kindApplication | default dict).enabled (include "iori.apiStandaloneVictoriaEnabled" .) }}
       - {key: kaname-api.pb, path: kaname-api.pb}
       {{- end }}
       {{- if hasKey .Values.api.materialFiles "controller-profiles.json" }}

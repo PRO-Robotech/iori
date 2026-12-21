@@ -4,6 +4,7 @@
 package observationregistry
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
@@ -27,9 +28,15 @@ func TestWorkloadRegistryAllocatesWithoutIngressAndSharesOnlySameApplicationTena
 	}
 	otherEnvironment := a
 	otherEnvironment.PodUID, otherEnvironment.Address.EnvironmentID = fixtureUID(1540), b.Address.EnvironmentID
+	otherEnvironment.DeploymentUID, otherEnvironment.JobUID = "", fixtureUID(1541)
 	next, err := r.mergeWorkloads([]WorkloadBinding{otherEnvironment}, now.UnixMilli())
-	if err != nil || next.WorkloadRoutes(now)[otherEnvironment.PodUID].Tenant != first.Tenant {
-		t.Fatalf("an Environment of the same Application changed the tenant: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next = roundTrip(t, next)
+	jobRoute := next.WorkloadRoutes(now)[otherEnvironment.PodUID]
+	if jobRoute.Tenant != first.Tenant || jobRoute.EnvironmentID != otherEnvironment.Address.EnvironmentID {
+		t.Fatalf("Job environment did not keep its scope and share the Application tenant: %+v", jobRoute)
 	}
 	ingress := fixtureBinding(1)
 	ingress.Address = a.Address
@@ -65,6 +72,90 @@ func TestWorkloadRegistryCannotRedirectOrExtendUnobservedPodOwnership(t *testing
 	}
 	if tenant, ok := registry.LookupTenant(binding.Address.AccountID, binding.Address.ApplicationID); !ok || tenant.AccountID == 0 {
 		t.Fatal("the numeric reservation must outlive the Pod for historical queries")
+	}
+}
+
+func TestWorkloadRegistryRequiresExactlyOneTypedOwner(t *testing.T) {
+	now := time.Now()
+	job := workloadBinding(1, now)
+	job.DeploymentUID, job.JobUID = "", fixtureUID(1541)
+	registry, err := New().mergeWorkloads([]WorkloadBinding{job}, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := registry.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"job_uid":`)) || bytes.Contains(raw, []byte(`"deployment_uid":`)) {
+		t.Fatalf("Job binding didn't encode its typed owner: %s", raw)
+	}
+	for _, field := range []string{`"deployment_uid":null,`, `"deployment_uid":"",`, `"deployment_uid":"` + fixtureUID(1542) + `",`} {
+		malformed := bytes.Replace(raw, []byte(`"job_uid":`), []byte(field+`"job_uid":`), 1)
+		if _, err := Decode(malformed); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted two owner fields with %s: %v", field, err)
+		}
+	}
+	tests := []struct {
+		name   string
+		change func(*WorkloadBinding)
+	}{
+		{"missing owner", func(b *WorkloadBinding) { b.JobUID = "" }},
+		{"both owners", func(b *WorkloadBinding) { b.DeploymentUID = fixtureUID(1542) }},
+		{"malformed UID", func(b *WorkloadBinding) { b.JobUID = "job" }},
+		{"zero UID", func(b *WorkloadBinding) { b.JobUID = "00000000-0000-0000-0000-000000000000" }},
+		{"namespace UID", func(b *WorkloadBinding) { b.JobUID = b.NamespaceUID }},
+		{"Pod UID", func(b *WorkloadBinding) { b.JobUID = b.PodUID }},
+		{"missing revision", func(b *WorkloadBinding) { b.Pair.Revision = 0 }},
+		{"before creation", func(b *WorkloadBinding) { b.ObservedAt = b.CreatedAt - 1 }},
+		{"future observation", func(b *WorkloadBinding) { b.ObservedAt++ }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wrong := job
+			tc.change(&wrong)
+			if _, err := New().mergeWorkloads([]WorkloadBinding{wrong}, now.UnixMilli()); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("accepted invalid Job binding: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkloadRegistryRejectsJobOwnerChangeAndObservationRollback(t *testing.T) {
+	now := time.Now()
+	job := workloadBinding(1, now)
+	job.DeploymentUID, job.JobUID = "", fixtureUID(1541)
+	registry, err := New().mergeWorkloads([]WorkloadBinding{job}, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(WorkloadProofLifetime / 2)
+	observed := job
+	observed.ObservedAt = later.UnixMilli()
+	updated, err := registry.mergeWorkloads([]WorkloadBinding{observed}, later.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.follows(registry) || registry.follows(updated) {
+		t.Fatal("projected snapshots must advance the observed time")
+	}
+	if _, err := updated.mergeWorkloads([]WorkloadBinding{job}, later.UnixMilli()); !errors.Is(err, ErrStale) {
+		t.Fatalf("accepted an older observation: %v", err)
+	}
+	newJob, deployment := observed, observed
+	newJob.JobUID = fixtureUID(1542)
+	deployment.DeploymentUID, deployment.JobUID = deployment.JobUID, ""
+	for _, wrong := range []WorkloadBinding{newJob, deployment} {
+		if _, err := registry.mergeWorkloads([]WorkloadBinding{wrong}, later.UnixMilli()); !errors.Is(err, ErrConflict) {
+			t.Fatalf("accepted a different owner for the same Pod: %v", err)
+		}
+		replacement, err := New().mergeWorkloads([]WorkloadBinding{wrong}, later.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if replacement.follows(registry) {
+			t.Fatal("accepted an owner change in the projected snapshot")
+		}
 	}
 }
 

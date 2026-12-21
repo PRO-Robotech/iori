@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	logFollowPoll    = 2 * time.Second
-	logFollowOverlap = 30 * time.Second
+	logFollowPoll = 2 * time.Second
+	// Vector can publish a workload event at its original timestamp after buffering it for 90s.
+	logFollowOverlap = 120 * time.Second
+	logFollowReplaySlice = 30 * time.Second
 )
 
 type logPageReader func(context.Context, ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error)
@@ -28,10 +30,14 @@ func runLogFollow(ctx context.Context, initial ioriclient.LogQuery, read logPage
 func followLogPages(ctx context.Context, initial ioriclient.LogQuery, read logPageReader, stdout, stderr io.Writer, startedMessage string) int {
 	ticker := time.NewTicker(logFollowPoll)
 	defer ticker.Stop()
+	return followLogPagesOnTicks(ctx, ticker.C, initial, read, stdout, stderr, startedMessage)
+}
 
+func followLogPagesOnTicks(ctx context.Context, ticks <-chan time.Time, initial ioriclient.LogQuery, read logPageReader, stdout, stderr io.Writer, startedMessage string) int {
 	seen := make(seenLogLines)
 	started, atLimit := false, false
 	query := initial
+	windows := logFollowWindows{initialStart: initial.Start, liveEnd: initial.End, limit: initial.Limit, wide: true}
 	for ctx.Err() == nil {
 		result, meta, err := read(ctx, query)
 		if ctx.Err() != nil {
@@ -58,28 +64,63 @@ func followLogPages(ctx context.Context, initial ioriclient.LogQuery, read logPa
 				limit, query.Start, query.End)
 		}
 		atLimit = full
+		if full && windows.wide {
+			windows.replayRemaining = logFollowOverlap
+		}
 
-		query, err = nextLogFollowWindow(ctx, ticker.C, initial.Start, query)
+		seen.discardBefore(windows.overlapStart())
+		query, err = windows.next(ctx, ticks)
 		if err != nil {
 			return ioriclient.ExitCode(err)
 		}
-		seen.discardBefore(query.Start)
 	}
 	return ioriclient.ExitCode(ctx.Err())
 }
 
-func nextLogFollowWindow(ctx context.Context, ticks <-chan time.Time, initialStart int64, last ioriclient.LogQuery) (ioriclient.LogQuery, error) {
+type logFollowWindows struct {
+	initialStart    int64
+	liveEnd         int64
+	limit           int
+	wide            bool
+	replayNext      bool
+	replayRemaining time.Duration
+}
+
+func (w *logFollowWindows) overlapStart() int64 {
+	return max(w.initialStart, w.liveEnd-int64(logFollowOverlap/time.Second))
+}
+
+func (w *logFollowWindows) next(ctx context.Context, ticks <-chan time.Time) (ioriclient.LogQuery, error) {
 	for {
 		select {
 		case <-ctx.Done():
 			return ioriclient.LogQuery{}, ctx.Err()
 		case tick := <-ticks:
-			if tick.Unix() <= last.End {
+			if tick.Unix() <= w.liveEnd {
 				continue
 			}
-			start := max(initialStart, last.End-int64(logFollowOverlap/time.Second))
+			if w.replayNext {
+				w.replayNext = false
+				// A full page is ambiguous. Alternate fresh reads with up to four
+				// narrower overlap reads, starting with the oldest age band.
+				for w.replayRemaining > 0 {
+					start := max(w.initialStart, w.liveEnd-int64(w.replayRemaining/time.Second))
+					w.replayRemaining -= logFollowReplaySlice
+					end := w.liveEnd - int64(w.replayRemaining/time.Second)
+					if start < end {
+						return ioriclient.LogQuery{Start: start, End: end, Limit: w.limit}, nil
+					}
+				}
+			}
+			w.wide = w.replayRemaining == 0
+			start := w.liveEnd
+			if w.wide {
+				start = w.overlapStart()
+			}
 			end := min(tick.Unix(), start+int64(ioriclient.MaxLogWindow/time.Second))
-			return ioriclient.LogQuery{Start: start, End: end, Limit: last.Limit}, nil
+			w.liveEnd = end
+			w.replayNext = !w.wide
+			return ioriclient.LogQuery{Start: start, End: end, Limit: w.limit}, nil
 		}
 	}
 }

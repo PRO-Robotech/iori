@@ -72,7 +72,8 @@
 {{- $imageImports := (.Values.kindApplication | default dict).enabled }}
 {{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
 {{- $fixedSlotNamespaces := include "iori.apiFixedSlotKubernetesReadback" (dict "root" . "workloadObservations" $workloadObservationNode "cnpgWriterFence" $cnpgWriterFence) | mustFromJson }}
-{{- $kubernetesObservationToken := and (or $imageImports $fixedSlotNamespaces) (not $cnpgWriterFence) }}
+{{- $standaloneVictoria := include "iori.apiStandaloneVictoriaEnabled" . }}
+{{- $kubernetesObservationToken := and (or $imageImports $fixedSlotNamespaces $standaloneVictoria) (not $cnpgWriterFence) }}
 {{- $fixedSlotRBACName := "iori-fixed-slot-readback" }}
 {{- if and $fixedSlotNamespaces (not $workloadObservationNode) }}
   {{- range .Values.components }}
@@ -90,7 +91,7 @@
   {{- $controllerProof = (include "iori.vaultProjectionProfiles" . | fromJson).controllerProof }}
   {{- $controllerProofMaterial = include "iori.privateAdapterMaterial" $controllerProof | fromJson }}
 {{- end }}
-{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof $fixedSlotNamespaces }}
+{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof $fixedSlotNamespaces $standaloneVictoria }}
 {{- if and $observationReaders.podAudit (not $infrastructureController) }}
   {{- fail "api.workloadPodAudit requires the installed infrastructure controller" }}
 {{- end }}

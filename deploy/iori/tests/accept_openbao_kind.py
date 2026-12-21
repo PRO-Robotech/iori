@@ -1560,6 +1560,9 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
 })
 MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
 NOTES_SCENARIO = "notes"
+NOTES_MIGRATION_MARKER = "iori-notes migration committed"
+NOTES_MIGRATION_LOG = re.compile(r"[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} "
+                                 + re.escape(NOTES_MIGRATION_MARKER))
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation",
                         "database", NOTES_SCENARIO)
 ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
@@ -5289,8 +5292,8 @@ class Acceptance:
 
         console.put_notes_token(token)
         del token
-        note_ref = self.check_notes_record(console, env, "2", initial_url, "--notes-token-file", "notes-token")
-        self.check_notes_record(console, env, "2", initial_url, "--note-ref", note_ref)
+        note_ref = self.check_notes_record(console, env, "2", initial_url, "--notes-token-file", "notes-token", marker=markers[0])
+        self.check_notes_record(console, env, "2", initial_url, "--note-ref", note_ref, marker=markers[0])
         initial_digest = self.history_digest(console, env, "2", image)
         backend_uids = self.managed_https_backend_uids(address, 8080)
 
@@ -5310,7 +5313,7 @@ class Acceptance:
         self.apply_notes(console, address, "update", "3", "--if-revision", "2")
         updated_url = self.verify_notes_route(console, address, "3", image, markers[1],
                                               previous=markers[0], backend_uids=backend_uids)
-        self.check_notes_record(console, env, "3", updated_url, "--note-ref", note_ref)
+        self.check_notes_record(console, env, "3", updated_url, "--note-ref", note_ref, marker=markers[1])
         updated_digest = self.history_digest(console, env, "3", image)
         require(updated_digest != initial_digest, "updating the Notes marker left the declaration digest unchanged")
 
@@ -5320,7 +5323,7 @@ class Acceptance:
         self.verify_replace_receipt(rolled_back, address, "4", "saved")
         restored_url = self.verify_notes_route(console, address, "4", image, markers[0],
                                                previous=markers[1], backend_uids=backend_uids)
-        self.check_notes_record(console, env, "4", restored_url, "--note-ref", note_ref)
+        self.check_notes_record(console, env, "4", restored_url, "--note-ref", note_ref, marker=markers[0])
         require(self.history_digest(console, env, "4", image) == initial_digest,
                 "Notes rollback did not restore the first application digest")
         require(self.service_account_uid(account, app) == uid, "Notes changed the enrolled workload ServiceAccount")
@@ -5389,6 +5392,7 @@ class Acceptance:
 
     def run_notes_migration(self, console, address, job, image, source, version, controller):
         job_env, db_env = job["environmentId"], address["environmentId"]
+        require(job_env != db_env, "the Notes migration must use a separate environment")
         job_ref = "env/" + job_env
         run_key = "notes-schema-001"
         declaration = self.render_notes(console, job_ref, "migration", "--database-env", "env/" + db_env,
@@ -5449,6 +5453,51 @@ class Acceptance:
                     and issued <= verified_instant(component.get("jobCompletedAt")) <= verified_instant(evidence.get("observedAt")),
                     "migration status did not prove the Notes Job succeeded after approval")
 
+        self.verify_notes_migration_logs(console, job_env, db_env, issued,
+                                         verified_instant(status["lastVerified"]["observedAt"]))
+
+    def verify_notes_migration_logs(self, console, job_env, db_env, issued, observed):
+        start, end, limit = int(issued.timestamp()), int(observed.timestamp()) + 1, 100
+        require(0 < start < end <= start + 900, "invalid Notes migration log window")
+        window = ("--start", str(start), "--end", str(end), "--limit", str(limit), "-o", "json")
+        deadline = time.monotonic() + 210
+        message = "timed out checking the Notes migration application logs"
+
+        def read(env):
+            self.ensure_sign_in(console, self.session_portals, deadline=deadline)
+            console.command("logs", "env/" + env, "--source", "app", *window,
+                            timeout=min(15, seconds_left(deadline, message)))
+            reply = console.reply(timeout=min(45, seconds_left(deadline, message)), notices=None)
+            require(isinstance(reply, dict) and set(reply) == {"start", "end", "limit", "events"}
+                    and all(type(reply[key]) is int for key in ("start", "end", "limit"))
+                    and (reply["start"], reply["end"], reply["limit"]) == (start, end, limit)
+                    and isinstance(reply["events"], list) and len(reply["events"]) <= limit,
+                    "invalid Notes application log page")
+            for event in reply["events"]:
+                require(isinstance(event, dict) and set(event) == {"podName", "container", "stream", "timestamp", "message"}
+                        and isinstance(event["podName"], str) and event["podName"]
+                        and event["container"] == "app" and event["stream"] in ("stdout", "stderr")
+                        and isinstance(event["message"], str), "invalid Notes application log event")
+                require(start <= verified_instant(event["timestamp"]).timestamp() < end,
+                        "Notes application log outside the requested window")
+            return reply["events"]
+
+        self.phase("read the Notes migration commit marker through Iori application logs")
+        # The CLI and API reject an exclusive end in the future. Include the
+        # second of the terminal observation even when status returned at once.
+        while (remaining := end - time.time()) > 0:
+            time.sleep(min(remaining, seconds_left(deadline, message)))
+        while not any(event["podName"].startswith("iori-job-") and event["stream"] == "stderr"
+                      and verified_instant(event["timestamp"]) >= issued and NOTES_MIGRATION_LOG.fullmatch(event["message"])
+                      for event in read(job_env)):
+            time.sleep(min(5, seconds_left(deadline, message)))
+
+        self.phase("verify application log isolation between the Notes and migration environments")
+        other = read(db_env)
+        require(all(NOTES_MIGRATION_MARKER not in event["message"] for event in other),
+                "the Notes migration marker appeared in the application environment")
+        require(len(other) < limit, "the Notes application log page reached its limit before isolation could be verified")
+
     def create_notes_item(self, console, address, kind, name, key, value):
         filename = name + "-v1.json"
         console.put(filename, {key: value})
@@ -5495,17 +5544,19 @@ class Acceptance:
                                          backend_uids=backend_uids, path="/readyz", component="app",
                                          previous_marker=ready_body(previous) if previous else b"")
 
-    def check_notes_record(self, console, env, revision, url, flag, value):
+    def check_notes_record(self, console, env, revision, url, flag, value, *, marker):
+        require(marker in ("notes-v1", "notes-v2"), "unexpected public Notes marker")
         require((flag, value) == ("--notes-token-file", "notes-token") or
                 (flag == "--note-ref" and catalog_id(value, r"[A-Z2-7]{26,80}@sha256:[0-9a-f]{64}")),
                 "invalid Notes check, expected a private token file or an exact note reference")
         checked = self.command(console, "confirm a Notes record through the ready HTTPS route",
-                               "web", "check", "--env", env, "--component", "app", flag, value)
+                               "web", "check", "--env", env, "--component", "app", "--expect-marker", marker, flag, value)
         reference, note_id = checked.get("noteRef"), checked.get("noteId")
         require(catalog_id(note_id, r"[A-Z2-7]{26,80}")
                 and catalog_id(reference, re.escape(note_id) + r"@sha256:[0-9a-f]{64}")
                 and (flag != "--note-ref" or reference == value)
-                and checked == {"url": url, "revision": revision, "httpStatus": 200,
+                and checked.get("markerMatched") is True
+                and checked == {"url": url, "revision": revision, "httpStatus": 200, "markerMatched": True,
                                 "noteId": note_id, "noteRef": reference},
                 "Notes record identity, digest or serving revision changed")
         return reference

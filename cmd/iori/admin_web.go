@@ -14,8 +14,11 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/managedroute"
@@ -28,7 +31,11 @@ const adminWebUsage = `web check --env ENV_ID [--component COMPONENT_ID]
 web check --env ENV_ID --component COMPONENT_ID --notes-token-file NAME
     Also create and read one example note using an app token from a private console file.
 web check --env env/ENV_ID --component COMPONENT_ID --note-ref NOTE_REF
-    Read a previous example note and verify its ID and content without writing or sending a token.`
+    Read a previous example note and verify its ID and content without writing or sending a token.
+web check --env ENV_ID --component COMPONENT_ID --expect-marker PUBLIC_LABEL
+    Compare the Notes /readyz marker with a short public label (up to 128 bytes).
+    Use double quotes for a label with spaces.
+    Add either --notes-token-file or --note-ref to check a note after the marker matches.`
 
 const adminWebHostSuffix = ".prt-envoy.svc.cluster.local"
 
@@ -42,15 +49,16 @@ type adminWebReader interface {
 }
 
 type adminWebOptions struct {
-	envID, componentID, notesTokenFile, noteRef string
+	envID, componentID, notesTokenFile, noteRef, expectMarker string
 }
 
 type adminWebResult struct {
-	URL        string `json:"url"`
-	Revision   int64  `json:"revision,string"`
-	HTTPStatus int    `json:"httpStatus"`
-	NoteID     string `json:"noteId,omitempty"`
-	NoteRef    string `json:"noteRef,omitempty"`
+	URL           string `json:"url"`
+	Revision      int64  `json:"revision,string"`
+	HTTPStatus    int    `json:"httpStatus"`
+	NoteID        string `json:"noteId,omitempty"`
+	NoteRef       string `json:"noteRef,omitempty"`
+	MarkerMatched bool   `json:"markerMatched,omitempty"`
 }
 
 func runAdminWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -121,12 +129,53 @@ func parseAdminWeb(args []string) (adminWebOptions, bool) {
 				return options, false
 			}
 			options.notesTokenFile = value
+		case "--expect-marker":
+			if options.expectMarker != "" || !validAdminWebMarker(value) {
+				return options, false
+			}
+			options.expectMarker = value
 		default:
 			return options, false
 		}
 	}
+	needsComponent := options.notesTokenFile != "" || options.noteRef != "" || options.expectMarker != ""
 	return options, options.envID != "" && (options.notesTokenFile == "" || options.noteRef == "") &&
-		(options.notesTokenFile == "" && options.noteRef == "" || options.componentID != "")
+		(!needsComponent || options.componentID != "")
+}
+
+func validAdminWebMarker(value string) bool {
+	return len(value) <= 128 && utf8.ValidString(value) && strings.TrimSpace(value) != "" &&
+		!strings.ContainsFunc(value, unicode.IsControl)
+}
+
+// The rest of the console uses whitespace-delimited arguments. Accept a quoted
+// string only where web check expects a public label.
+func adminWebConsoleArgs(line string, args []string) ([]string, bool) {
+	before, _, found := strings.Cut(line, `"`)
+	if !found || strings.TrimRightFunc(before, unicode.IsSpace) == before {
+		return args, true
+	}
+	head := strings.Fields(before)
+	if len(head) > 0 && head[0] == "iori" {
+		head = head[1:]
+	}
+	if len(head) < 3 || len(head)%2 == 0 || head[1] != "check" || head[len(head)-1] != "--expect-marker" {
+		return args, true
+	}
+	label := line[len(before):]
+	literal, err := strconv.QuotedPrefix(label)
+	if err != nil || !utf8.ValidString(literal) {
+		return nil, false
+	}
+	tail := label[len(literal):]
+	if tail != "" && strings.TrimLeftFunc(tail, unicode.IsSpace) == tail {
+		return nil, false
+	}
+	value, err := strconv.Unquote(literal)
+	if err != nil {
+		return nil, false
+	}
+	return append(append(head[1:], value), strings.Fields(tail)...), true
 }
 
 func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.Transport, options adminWebOptions) (adminWebResult, error) {
@@ -153,7 +202,8 @@ func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.T
 	if app.GetRoute() == nil && (app.GetComponentId() != "app" || len(components) != 1) {
 		return zero, errors.New("Kind assigns an implicit HTTPS route only to a single web component named app. Inspect the selected component in describe env ENV_ID.")
 	}
-	if (options.notesTokenFile != "" || options.noteRef != "") && path != "/readyz" {
+	matchMarker := options.expectMarker != ""
+	if (options.notesTokenFile != "" || options.noteRef != "" || matchMarker) && path != "/readyz" {
 		return zero, errors.New("The notes check requires the PostgreSQL example with readiness path /readyz.")
 	}
 
@@ -189,7 +239,7 @@ func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.T
 		return nil
 	}
 
-	status, _, err := adminWebRequest(ctx, appTransport, http.MethodGet, endpoint, nil, "", false)
+	status, raw, err := adminWebRequest(ctx, appTransport, http.MethodGet, endpoint, nil, "", matchMarker)
 	if err != nil {
 		return zero, err
 	}
@@ -197,6 +247,20 @@ func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.T
 		return zero, err
 	}
 	result := adminWebResult{URL: endpoint.String(), Revision: revision, HTTPStatus: status}
+	if matchMarker {
+		var readiness struct {
+			Status string `json:"status"`
+			Marker string `json:"marker"`
+		}
+		if status != http.StatusOK || !decodePortalJSON(raw, &readiness, "status", "marker") ||
+			readiness.Status != "ready" || !validAdminWebMarker(readiness.Marker) {
+			return zero, errors.New("The application returned an invalid Notes /readyz response. Check readiness and logs.")
+		}
+		if readiness.Marker != options.expectMarker {
+			return zero, errors.New("The application readiness marker does not match --expect-marker. Check the selected environment and revision.")
+		}
+		result.MarkerMatched = true
+	}
 	if options.notesTokenFile != "" || options.noteRef != "" {
 		note, err := checkAdminWebNotes(ctx, appTransport, endpoint, options.notesTokenFile, options.noteRef)
 		if err != nil {

@@ -69,6 +69,8 @@ curl -fsS "$origin/notes/$id"
 
 В [консоли admin](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin) сначала закажите PostgreSQL через `spec render notes env/staging --stage order`. После подтверждения доступа создайте в том же приложении отдельное пустое окружение `migration`. До его первого назначения выполните `spec render notes env/migration --stage migration --database-env env/staging --out-file migration.yaml`. Сохраните Job через `apply` с `--if-empty` без ожидания. Выполните показанные команды `env assign`, `get assignment` и `database migration preview`. Сверьте цель, подтвердите её через `database migration approve` и дождитесь завершения Job. Вернитесь к `staging` и подготовьте рабочую декларацию командой `spec render notes env/staging --stage application` с идентификаторами Config и Secret. Файл `iori.yaml` показывает структуру рабочей декларации. Для первого заказа нужен этап `order`.
 
+После успешной миграции выполните `logs env/JOB_ENV_ID --source app --since 15m` в консоли admin. Подставьте ID окружения миграции. Строка `iori-notes migration committed` появляется после фиксации транзакции. При ошибке проверьте `status env/JOB_ENV_ID -o wide` и `get events --for env/JOB_ENV_ID -o wide`.
+
 В штатном профиле Kind компонент `app` с типом `web` получает внутренний HTTPS-адрес автоматически. В YAML поле `route` должно отсутствовать. TLS выпускает cert-manager через OpenBao. Дождитесь готовности ревизии и проверьте адрес командой `describe env/ENVIRONMENT_ID`.
 
 В подключённой консоли выполните команду со своим ID окружения и именем компонента.
@@ -80,13 +82,15 @@ web check --env ENVIRONMENT_ID --component app
 Команда проверяет `/readyz`, где приложение выполняет запрос на чтение своей таблицы. Для проверки записи и чтения введите `put notes-token`, затем в скрытом режиме введите только значение `APP_WRITE_TOKEN` и завершите ввод точкой на отдельной строке. В той же сессии выполните команду с выбранным компонентом.
 
 ```text
-web check --env ENVIRONMENT_ID --component app --notes-token-file notes-token
+web check --env ENVIRONMENT_ID --component app --expect-marker demo-v1 --notes-token-file notes-token
 ```
 
 Команда создаёт одну новую заметку со случайным текстом, читает её по выданному ID и сравнивает ID и текст. Заметка остаётся в таблице. Сохраните `noteRef` из ответа. В нём зафиксированы `noteId` и SHA-256 ID и текста. После перезапуска, обновления или отката приложения откройте консоль и выполните команду со своим `noteRef`.
 
 ```text
-web check --env env/ENVIRONMENT_ID --component app --note-ref NOTE_REF
+web check --env env/ENVIRONMENT_ID --component app --expect-marker demo-v1 --note-ref NOTE_REF
 ```
+
+Замените `demo-v1` на заданное вами публичное значение `APP_MARKER`. Ожидайте `markerMatched` со значением `true`. При несовпадении метки команда не записывает заметку. [Пошаговый пример обновления Config и отката](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin) использует одну и ту же запись во всех трёх ревизиях.
 
 Проверьте, что ответ содержит прежние `noteId` и `noteRef` вместе с номером проверенной ревизии. Для этого чтения не нужен файл с токеном. Консоль выполняет только GET к приложению. Изменение текста, отсутствие записи или смена активного маршрута во время проверки приводят к ошибке. При потере ответа на исходную запись сначала проверьте список через `GET /notes`. Повтор команды с `--notes-token-file` создаст ещё одну заметку.

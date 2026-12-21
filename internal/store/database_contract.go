@@ -121,11 +121,8 @@ func AuthenticateJournalSession(ctx context.Context, conn QueryRower, contract D
 	if ctx == nil || conn == nil || !contract.journal() {
 		return ErrWALSampleIneligible
 	}
-	const query = `SELECT ` + journalIdentity + `
-		AND pg_catalog.current_setting('fsync') = 'on'
-		AND pg_catalog.current_setting('full_page_writes') = 'on'`
 	var ok bool
-	if err := conn.QueryRow(ctx, query, contract.Login()).Scan(&ok); err != nil || !ok {
+	if err := conn.QueryRow(ctx, `SELECT `+journalIdentity, contract.Login()).Scan(&ok); err != nil || !ok {
 		return ErrWALSampleIneligible
 	}
 	return nil

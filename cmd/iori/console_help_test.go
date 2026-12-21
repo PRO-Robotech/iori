@@ -16,8 +16,8 @@ func TestConsoleTopicsAvailableBeforeLogin(t *testing.T) {
 		"admin workload --help": "workload grant",
 		"workload grant -h":     "workload grant",
 		"help workload revoke":  "workload revoke",
-		"help admin web check":  "web check --env",
-		"web check --help":      "web check --env",
+		"help admin web check":  "--expect-marker PUBLIC_LABEL",
+		"web check --help":      "--expect-marker PUBLIC_LABEL",
 	} {
 		t.Run(line, func(t *testing.T) {
 			var out, diag bytes.Buffer
@@ -26,6 +26,43 @@ func TestConsoleTopicsAvailableBeforeLogin(t *testing.T) {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), diag.String())
 			}
 		})
+	}
+}
+
+func TestAdminWebConsoleMarkerArguments(t *testing.T) {
+	const env = "ien-0123456789abcdefg"
+	const noteRef = "ABCDEFGHIJKLMNO234567PQRST@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	for _, tc := range []struct {
+		line, label, tokenFile, reference string
+	}{
+		{`web check --env ` + env + ` --expect-marker simple --component app`, "simple", "", ""},
+		{`iori web check --expect-marker "canary blue" --env ` + env + ` --component app --notes-token-file notes-token`, "canary blue", "notes-token", ""},
+		{`web check --env ` + env + ` --expect-marker "stage \"blue\" \\ $(example) $HOME" --component app --note-ref ` + noteRef, `stage "blue" \ $(example) $HOME`, "", noteRef},
+	} {
+		words := strings.Fields(tc.line)
+		if words[0] == "iori" {
+			words = words[1:]
+		}
+		args, ok := adminWebConsoleArgs(tc.line, words[1:])
+		options, parsed := parseAdminWeb(args)
+		if !ok || !parsed || options.expectMarker != tc.label || options.envID != env || options.componentID != "app" ||
+			options.notesTokenFile != tc.tokenFile || options.noteRef != tc.reference {
+			t.Fatal("the console could not parse a label and the accompanying arguments")
+		}
+	}
+	for _, line := range []string{
+		`web check --expect-marker "private-value`,
+		`web check --expect-marker "private-value"--env ` + env,
+		"web check --expect-marker \"private-value\xff\"",
+	} {
+		if _, ok := adminWebConsoleArgs(line, strings.Fields(line)[1:]); ok {
+			t.Fatal("the console accepted an invalid quoted label")
+		}
+	}
+	line := `web check --component "app" --expect-marker private-value`
+	args, ok := adminWebConsoleArgs(line, strings.Fields(line)[1:])
+	if _, parsed := parseAdminWeb(append(args, "--env", env)); !ok || parsed {
+		t.Fatal("the console interpreted quotes in an unrelated argument")
 	}
 }
 

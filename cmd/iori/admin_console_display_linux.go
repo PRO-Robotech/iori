@@ -352,7 +352,7 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		switch {
 		case adminConsoleWord(flag, "--component", partial):
 			return "component-id", true
-		case adminConsoleWord(flag, "--notes-token-file --note-ref", partial):
+		case adminConsoleWord(flag, "--expect-marker --notes-token-file --note-ref", partial):
 			return "hidden", true
 		}
 	}

@@ -52,10 +52,7 @@ func (w *loadedAssignmentInstallationWorkload) publishWorkloadLogPods(ctx contex
 	if key == nil {
 		return workloadfence.ErrUnavailable
 	}
-	reader, err := kubeobserve.New(kubeobserve.Config{
-		Origin: w.identity.Origin, RootCAs: w.identity.RootCAs, Timeout: w.identity.Timeout, Credentials: w.identity.Credentials,
-		Namespace: address.AccountID, MatchLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID},
-	})
+	reader, err := w.workloadLogReader(store.Address(address))
 	if err != nil {
 		return err
 	}
@@ -148,4 +145,11 @@ func matchesWorkloadLogWitness(record workloadplans.DeploymentPodAdmission, witn
 		candidate.PodUID == string(pod.UID) && candidate.PodName == pod.Name && query.Namespace == identity.AccountID &&
 		query.ServiceAccount == identity.ApplicationID && query.EnvironmentID == scope.Address.EnvironmentID &&
 		query.AssignmentGeneration == strconv.FormatInt(pair.Generation, 10) && query.Revision == strconv.FormatInt(pair.Revision, 10)
+}
+
+func (w *loadedAssignmentInstallationWorkload) workloadLogReader(address store.Address) (*kubeobserve.Reader, error) {
+	return kubeobserve.New(kubeobserve.Config{
+		Origin: w.identity.Origin, RootCAs: w.identity.RootCAs, Timeout: w.identity.Timeout, Credentials: w.identity.Credentials,
+		Namespace: address.AccountID, MatchLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID},
+	})
 }

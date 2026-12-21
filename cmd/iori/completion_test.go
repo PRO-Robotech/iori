@@ -80,6 +80,8 @@ func TestConsoleCompletion(t *testing.T) {
 	for _, tc := range []struct{ input, suffix, choices string }{
 		{"des", "cribe ", ""}, {"iori get dat", "abases ", ""}, {"get ap", "p", ""},
 		{"get app", "", "app  apps"}, {"workload gr", "ant ", ""}, {"web c", "heck ", ""},
+		{"web check --exp", "ect-marker ", ""}, {"iori web check --env ien-0123456789abcdefg --component app --ex", "pect-marker ", ""},
+		{"web check --expect-marker ", "", ""}, {"web check --expect-marker private-value", "", ""},
 		{"auth ", "", "login  status"}, {"auth rec", "", ""}, {"put name", "", ""},
 		{"get project/hidden", "", ""}, {"member invite --email=hidden", "", ""},
 		{"context use --ap", "p ", ""}, {"context use --app hidden", "", ""},

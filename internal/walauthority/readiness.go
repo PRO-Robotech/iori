@@ -259,7 +259,7 @@ func (o *walVerification) readReadiness(ctx context.Context, packet wireRequest)
 		current := o.usable && o.latest == publication.admission
 		o.mu.Unlock()
 		now := time.Now()
-		if o.readiness.ctx.Err() != nil || publication.primary != packet.Primary ||
+		if o.readiness.ctx.Err() != nil || publication.primary.identity() != packet.Primary.identity() ||
 			!now.Before(publication.observedAt.Add(readinessMaxAge)) ||
 			(previous.Generation != 0 && !publication.admission.sameGrant(previous)) {
 			return reply

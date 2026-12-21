@@ -266,7 +266,22 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 	if err != nil {
 		return empty, err
 	}
-	control, err = r.withTerminalReadback(control, identity, labels)
+	jobs, err := r.nativeJobReader(identity, labels)
+	if err != nil {
+		return empty, err
+	}
+	confirmPlan := func(ctx context.Context, ticket jobledger.Ticket) error {
+		record, err := r.readPlans.ReadRetainedJobPlan(ctx, ticket)
+		if err != nil {
+			return err
+		}
+		profile, _, err := record.DecodeDeliveryProfile()
+		if err != nil || profile.ServiceAccountUID != string(identity.ServiceAccountUID) || ctx.Err() != nil {
+			return jobledger.ErrUnavailable
+		}
+		return nil
+	}
+	control, err = control.WithTerminalReadback(jobs, confirmPlan)
 	if err != nil {
 		return empty, err
 	}
@@ -302,32 +317,19 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 	material := fmt.Sprintf("iori/installation-job-identity/v1\x00%s\x00%s\x00%s", identity.ClusterID, identity.NamespaceUID, identity.ServiceAccountUID)
 	return assignmentcontroller.InstallationJobSession{
 		Transport: local, Prepare: prepare, Release: func() { reader.released.Store(true) },
-		Binding: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material))),
+		ReconcileWorkloadLogs: r.jobLogReconciler(authority, scope, component, identity, jobs, confirmPlan),
+		Binding:               fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material))),
 	}, nil
 }
 
-func (r installedNativeJobRuntime) withTerminalReadback(control *jobledger.Owner, identity kubeobserve.ProfileIdentityQuery,
+func (r installedNativeJobRuntime) nativeJobReader(identity kubeobserve.ProfileIdentityQuery,
 	labels map[string]string,
-) (*jobledger.Owner, error) {
+) (*kubeobserve.JobReader, error) {
 	native := r.config.identity
-	jobs, err := kubeobserve.NewJobReader(kubeobserve.JobConfig{
+	return kubeobserve.NewJobReader(kubeobserve.JobConfig{
 		Config: kubeobserve.Config{Origin: native.Origin, RootCAs: native.RootCAs, Namespace: identity.AccountID,
 			MatchLabels: labels, Credentials: r.config.effectCredential, Timeout: min(r.budget, 3*time.Second)},
 		NamespaceUID: identity.NamespaceUID, CommandMarkerAnnotation: kubeobserve.JobCommandAnnotation,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return control.WithTerminalReadback(jobs, func(ctx context.Context, ticket jobledger.Ticket) error {
-		record, err := r.readPlans.ReadRetainedJobPlan(ctx, ticket)
-		if err != nil {
-			return err
-		}
-		profile, _, err := record.DecodeDeliveryProfile()
-		if err != nil || profile.ServiceAccountUID != string(identity.ServiceAccountUID) || ctx.Err() != nil {
-			return jobledger.ErrUnavailable
-		}
-		return nil
 	})
 }
 

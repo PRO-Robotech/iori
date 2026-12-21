@@ -5,8 +5,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -27,12 +29,12 @@ func (s *Store) CheckReadiness(ctx context.Context, reportProbe *pgxpool.Pool) (
 	if !ok || scoped.contract != ContractAPIRuntime || (scoped.reports == nil) != (reportProbe == nil) {
 		return ErrWALAuthorityUnavailable, nil
 	}
-	session, err := sampleBoundSession(ctx, s.pool, false, scoped.contract)
+	session, err := sampleReadSession(ctx, s.pool, scoped.contract)
 	if err != nil {
 		return fmt.Errorf("sample PostgreSQL readiness: %w", err), nil
 	}
 	if reportProbe != nil {
-		report, err := sampleBoundSession(ctx, reportProbe, false, ContractAPIReport)
+		report, err := sampleReadSession(ctx, reportProbe, ContractAPIReport)
 		if err != nil {
 			return fmt.Errorf("sample PostgreSQL report readiness: %w", err), nil
 		}
@@ -57,11 +59,50 @@ func CheckWALReadiness(ctx context.Context, pool *pgxpool.Pool, authority WALAut
 	if ctx == nil || pool == nil || ctx.Err() != nil {
 		return ErrWALSampleIneligible, nil
 	}
-	session, err := sampleSession(ctx, pool, false)
+	session, err := sampleReadSession(ctx, pool, "")
 	if err != nil {
 		return err, nil
 	}
 	return publishedWALReadiness(ctx, authority, session.WALBoundary)
+}
+
+// sampleReadSession identifies the serving connection and its WAL position.
+// The WAL controller supplies the durability configuration for read checks.
+func sampleReadSession(ctx context.Context, db QueryRower, contract DatabaseContract) (databaseSession, error) {
+	if contract != "" && contract != ContractAPIRuntime && contract != ContractAPIReport {
+		return databaseSession{}, ErrWALSampleIneligible
+	}
+	const projection = `WITH sample AS MATERIALIZED (
+		SELECT pg_catalog.pg_current_wal_insert_lsn() AS lsn
+	)
+	SELECT pg_catalog.current_setting('cluster_name'), c.system_identifier::pg_catalog.text,
+		pg_catalog.left(pg_catalog.pg_walfile_name(s.lsn), 8),
+		COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()), ''), s.lsn::pg_catalog.text`
+	const identity = `, COALESCE((SELECT d.oid FROM pg_catalog.pg_database AS d
+		WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()), 0::pg_catalog.oid),
+		COALESCE(CASE WHEN current_user OPERATOR(pg_catalog.=) session_user
+			THEN pg_catalog.to_regrole(pg_catalog.quote_ident(session_user))::pg_catalog.oid END, 0::pg_catalog.oid)`
+	const source = ` FROM sample AS s CROSS JOIN pg_catalog.pg_control_system() AS c`
+	var session databaseSession
+	p := &session.Primary
+	columns := []any{&p.NodeName, &p.SystemIdentifier, &p.Timeline, &p.ServerAddress, &session.InsertLSN}
+	query := projection
+	if contract != "" {
+		query += identity
+		columns = append(columns, &session.databaseOID, &session.loginOID)
+	}
+	if err := db.QueryRow(ctx, query+source).Scan(columns...); err != nil {
+		var pgError *pgconn.PgError
+		if errors.As(err, &pgError) && pgError.Code == "55000" {
+			// PostgreSQL refuses the WAL insert position in recovery.
+			return databaseSession{}, fmt.Errorf("%w: sample serving session: %w", ErrWALSampleIneligible, err)
+		}
+		return databaseSession{}, fmt.Errorf("%w: sample serving session: %w", ErrWALUnavailable, err)
+	}
+	if session.InsertLSN == "" || (contract != "" && (session.databaseOID == 0 || session.loginOID == 0)) {
+		return databaseSession{}, ErrWALSampleIneligible
+	}
+	return session, nil
 }
 
 func publishedWALReadiness(ctx context.Context, authority WALAuthority, boundary WALBoundary) (database, durability error) {

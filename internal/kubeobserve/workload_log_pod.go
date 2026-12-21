@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
@@ -23,6 +24,24 @@ func (r *Reader) ReadWorkloadLogPod(ctx context.Context, query PodProvenanceQuer
 	if r == nil || ctx == nil || !query.valid() || query.Owner.Kind != "ReplicaSet" || query.FinalCreateDigest == "" {
 		return time.Time{}, ErrInvalidPodProvenanceQuery
 	}
+	return r.readLogPod(ctx, query)
+}
+
+// ReadJobLogPod confirms persistence of the native Job Pod identified by a
+// trusted final CREATE registration and returns its Kubernetes creation time.
+// The caller checks the pinned Namespace and ServiceAccount UIDs separately.
+func (r *Reader) ReadJobLogPod(ctx context.Context, query PodProvenanceQuery) (time.Time, error) {
+	owner := query.Owner
+	if r == nil || r.http == nil || ctx == nil || !query.valid() || owner.Kind != "Job" ||
+		!protectedJobPodOwnerName.MatchString(owner.Name) || !jwsv1.ValidJTI(string(owner.UID)) ||
+		!jwsv1.ValidJTI(string(query.UID)) || !jwsv1.ValidJTI(string(query.ServiceAccountUID)) ||
+		owner.UID == query.UID || query.FinalCreateDigest == "" {
+		return time.Time{}, ErrInvalidPodProvenanceQuery
+	}
+	return r.readLogPod(ctx, query)
+}
+
+func (r *Reader) readLogPod(ctx context.Context, query PodProvenanceQuery) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, r.credentials)
@@ -35,10 +54,10 @@ func (r *Reader) ReadWorkloadLogPod(ctx context.Context, query PodProvenanceQuer
 	if err != nil {
 		return time.Time{}, err
 	}
-	return decodeWorkloadLogPod(raw, r, query)
+	return decodeLogPod(raw, r, query)
 }
 
-func decodeWorkloadLogPod(raw []byte, r *Reader, query PodProvenanceQuery) (time.Time, error) {
+func decodeLogPod(raw []byte, r *Reader, query PodProvenanceQuery) (time.Time, error) {
 	page, err := decodePodList(raw)
 	if err != nil || page.Continue != "" {
 		return time.Time{}, ErrInvalidResponse
@@ -51,6 +70,14 @@ func decodeWorkloadLogPod(raw []byte, r *Reader, query PodProvenanceQuery) (time
 		pod.ServiceAccountName != query.ServiceAccountName || !slices.Contains(pod.OwnerReferences, query.Owner) ||
 		(query.ResourceVersion != "" && pod.ResourceVersion != query.ResourceVersion) {
 		return time.Time{}, ErrPodProvenanceMismatch
+	}
+	terminalJob := false
+	if query.Owner.Kind == "Job" {
+		terminalJob = pod.Phase == PodSucceeded || pod.Phase == PodFailed
+		if len(pod.OwnerReferences) != 1 || !matchesJobPodLabels(pod.labels, query.Owner.Name, query.Owner.UID) ||
+			(!terminalJob && pod.Phase != PodPending && pod.Phase != PodRunning) {
+			return time.Time{}, ErrPodProvenanceMismatch
+		}
 	}
 	var items []json.RawMessage
 	if err := readObject(raw, map[string]any{"items": &items}); err != nil || len(items) != 1 {
@@ -67,7 +94,12 @@ func decodeWorkloadLogPod(raw []byte, r *Reader, query PodProvenanceQuery) (time
 	if err != nil {
 		return time.Time{}, ErrInvalidResponse
 	}
-	if err := verifyPodShape(body, query.FinalCreateDigest, nil); err != nil {
+	err = verifyPodShape(body, query.FinalCreateDigest, nil)
+	// A terminal Pod can still have its CREATE tracker until the Job counts it.
+	if err == ErrPodShapeMismatch && terminalJob {
+		err = verifyPodShape(body, query.FinalCreateDigest, &podReadCheck{terminalJob: true})
+	}
+	if err != nil {
 		return time.Time{}, err
 	}
 	var metadata json.RawMessage

@@ -2298,14 +2298,27 @@ data:
             "name": "tls-iori-wal-genesis-to-postgres-client", "items": [{"key": "tls.key", "path": "arbitrary.key"}],
         }})
         self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
-        template["spec"] = deepcopy(original)
-        template["spec"]["volumes"].append({"name": "route-reference", "projected": {"sources": [
-            {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
-        ]}})
-        template["spec"]["containers"][0]["volumeMounts"].append({
-            "name": "route-reference", "mountPath": "/var/run/iori/route-reference", "readOnly": True,
-        })
-        self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
+        # In a split installation, TokenReview uses the local WAL controller
+        # socket. Its ServiceAccount grants more than just TokenReview.
+        for name, path, stage in (
+            ("route-reference", "/var/run/iori/route-reference", "proxy"),
+            ("kubernetes", "/var/run/iori/kubernetes", "proxy"),
+            ("openbao-workload", "/var/run/iori/vault-workload-route", "proxy"),
+            ("workload-delivery", "/var/run/iori/workload-delivery-owner", "proxy"),
+            ("workload-delivery", "/var/run/iori/workload-delivery-owner", "init"),
+        ):
+            with self.subTest(name=name, stage=stage):
+                template["spec"] = deepcopy(original)
+                pod = template["spec"]
+                pod["volumes"].append({"name": name, "projected": {"sources": [
+                    {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
+                ]}})
+                mount = {"name": name, "mountPath": path, "readOnly": True}
+                if stage == "init":
+                    pod["initContainers"] = [{"name": "other", "volumeMounts": [mount]}]
+                else:
+                    pod["containers"][0]["volumeMounts"].append(mount)
+                self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
         template["spec"] = deepcopy(original)
         template["spec"]["containers"][1]["args"].append("--wal-clients")
         self.render(values, expected="wait for the iori-proxy release", **kwargs)

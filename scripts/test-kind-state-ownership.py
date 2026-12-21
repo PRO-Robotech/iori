@@ -355,6 +355,29 @@ def unsafe_host_mount(doc, container, volume, mount):
 TOKEN_REVIEW_ONLY = {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
 
 
+def proxy_token_projection(doc, pod, container, access):
+    mounts = [mount for mount in container.get("volumeMounts", []) if mount["name"] == "workload-delivery"]
+    if pod.get("automountServiceAccountToken") is not False or mounts != [
+        {"name": "workload-delivery", "mountPath": "/var/run/iori/workload-delivery-owner", "readOnly": True},
+    ]:
+        return False
+    volumes = pod.get("volumes", [])
+    delivery = [volume for volume in volumes if volume["name"] == "workload-delivery"]
+    if len(delivery) != 1:
+        return False
+    volume = delivery[0]
+    projected = volume.get("projected", {})
+    sources = projected.get("sources", [])
+    token = {"serviceAccountToken": {"path": "kube-token", "expirationSeconds": 600}}
+    if sources.count(token) != 1:
+        return False
+    # Check for other credentials available to the proxy using the same
+    # Kubernetes audience and legacy token rules as the ownership scan.
+    remaining = volume | {"projected": projected | {"sources": [source for source in sources if source != token]}}
+    without_delivery_token = pod | {"volumes": [remaining if candidate is volume else candidate for candidate in volumes]}
+    return not access.credentials(doc, without_delivery_token, container)
+
+
 def product_kubernetes_identity(doc, pod, stage, container, access):
     # The API shares its service account with the controller. Check the
     # container that can actually read the credentials, including init stages.
@@ -368,14 +391,11 @@ def product_kubernetes_identity(doc, pod, stage, container, access):
         return lasting_owner(doc, pod, stage, container)
     if owner == ("iori-api", "iori-infrastructure-controller"):
         return args == ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"]
+    if owner != ("iori-proxy", "iori-proxy"):
+        return False
     permissions = [rule for _, rule in access.permissions(doc.namespace, doc.name, include_builtin_readers=True)]
-    if owner == ("iori-proxy", "iori-proxy"):
-        return (args == ["proxy", "--config", "/var/run/iori/proxy/config.json"]
-                and permissions == [TOKEN_REVIEW_ONLY])
-    # This process binds two projected identities for login to OpenBao. It
-    # has no Kubernetes resource grants, even via a group or external role.
-    return (owner == ("iori-openbao-binding-lease", "iori-openbao-binding-lease")
-            and args[:2] == ["openbao-binding-lease", "--config"] and len(args) == 3 and not permissions)
+    return (args == ["proxy", "--config", "/var/run/iori/proxy/config.json"]
+            and permissions == [TOKEN_REVIEW_ONLY] and proxy_token_projection(doc, pod, container, access))
 
 
 def ownership_violations(docs):
@@ -560,14 +580,40 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 pod["volumes"][0]["projected"]["sources"].pop()
                 self.assertFalse(ownership_violations([workload]))
 
+    def test_openbao_binding_lease_cannot_receive_a_kubernetes_token(self):
+        name = "iori-openbao-binding-lease"
+        sources = [{"serviceAccountToken": {"path": "audience-token", "expirationSeconds": 600,
+                                             "audience": "iori://kind/iori-database-current-metadata"}}]
+        container = {
+            "name": name,
+            "args": ["openbao-binding-lease", "--config", "/var/run/iori/openbao-binding-lease/config.json"],
+            "volumeMounts": [{"name": "database-openbao-v2", "mountPath": "/var/run/iori/database-v2", "readOnly": True}],
+        }
+        pod = {
+            "serviceAccountName": name, "automountServiceAccountToken": False, "containers": [container],
+            "volumes": [{"name": "database-openbao-v2", "projected": {"sources": sources}}],
+        }
+        deployment = Manifest("iori", "prt-iori", "iori/templates/openbao-binding-lease.yaml",
+                              {"kind": "Deployment", "metadata": {"name": name}, "spec": {"template": {"spec": pod}}})
+        self.assertFalse(ownership_violations([deployment]))
+        sources.append({"serviceAccountToken": {"path": "kube-token", "expirationSeconds": 600}})
+        self.assertTrue(any(f"containers/{name} receives Kubernetes credentials" in reason
+                            for reason in ownership_violations([deployment])))
+
     def test_infrastructure_read_access_is_not_inherited_by_a_product(self):
         def manifest(kind, name, **data):
             return Manifest("iori", "prt-iori", "iori/templates/rbac.yaml",
                             {"kind": kind, "metadata": {"name": name}, **data})
 
         name = "iori-proxy"
-        main = {"name": name, "args": ["proxy", "--config", "/var/run/iori/proxy/config.json"]}
-        pod = {"serviceAccountName": name, "containers": [main]}
+        mount = {"name": "workload-delivery", "mountPath": "/var/run/iori/workload-delivery-owner", "readOnly": True}
+        token = {"path": "kube-token", "expirationSeconds": 600}
+        sources = [{"serviceAccountToken": token}, {"serviceAccountToken": {
+            "path": "zot-registry-token", "audience": "https://zot.prt-zot.svc.cluster.local:5000/registry-read",
+            "expirationSeconds": 600}}]
+        main = {"name": name, "args": ["proxy", "--config", "/var/run/iori/proxy/config.json"], "volumeMounts": [mount]}
+        pod = {"serviceAccountName": name, "automountServiceAccountToken": False, "containers": [main],
+               "volumes": [{"name": mount["name"], "projected": {"sources": sources}}]}
         deployment = manifest("Deployment", name, spec={"template": {"spec": pod}})
         review = manifest("ClusterRole", "token-review", rules=[TOKEN_REVIEW_ONLY])
         allow = manifest("ClusterRoleBinding", "token-review",
@@ -583,9 +629,22 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                     binding = manifest("RoleBinding", "read", roleRef=ref, subjects=[{"kind": "Group", "name": group}])
                     self.assertTrue(any("unapproved infrastructure access" in reason
                                         for reason in ownership_violations([*expected, read, binding])))
-        pod["automountServiceAccountToken"] = False
+        for mapping, key, value in ((mount, "mountPath", "/elsewhere"), (token, "path", "token"),
+                                    (token, "expirationSeconds", 3600), (pod, "automountServiceAccountToken", True)):
+            with self.subTest(changed=key):
+                previous = mapping[key]
+                mapping[key] = value
+                self.assertTrue(any("unapproved infrastructure access" in reason for reason in ownership_violations(expected)))
+                mapping[key] = previous
+        for path in ("kube-token", "second-token"):
+            with self.subTest(second_token_path=path):
+                sources.append({"serviceAccountToken": token | {"path": path}})
+                self.assertTrue(any("unapproved infrastructure access" in reason for reason in ownership_violations(expected)))
+                sources.pop()
+        projected_token = sources.pop(0)
+        self.assertFalse(proxy_token_projection(deployment, pod, main, RenderedKubernetesAccess(expected)))
+        sources.insert(0, projected_token)
         old = manifest("Secret", "legacy", type="kubernetes.io/service-account-token")
-        main["args"] = ["proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller"]
         for field, source in (("envFrom", {"secretRef": {"name": "legacy"}}),
                               ("env", {"valueFrom": {"secretKeyRef": {"name": "legacy", "key": "token"}}})):
             with self.subTest(field=field):
@@ -660,7 +719,7 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 if native:
                     self.assert_cnpg_canary_ownership(docs)
                 access = RenderedKubernetesAccess(docs)
-                self.assert_proxy_kubernetes_access(access)
+                self.assert_proxy_kubernetes_access(docs, access)
                 self.assert_trust_bundle_access(access, native)
                 token_rules = [(binding.namespace, rule) for binding, rule in access.permissions("prt-openbao", "openbao-platform-controller")
                                if {TOKEN_REQUEST, "*", "*/token"}.intersection(rule.get("resources", []))
@@ -694,11 +753,16 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                               or any(resource.split("/")[0] == "bundles" for resource in rule.get("resources", [])))]
                 self.assertCountEqual(rules, expected)
 
-    def assert_proxy_kubernetes_access(self, access):
+    def assert_proxy_kubernetes_access(self, docs, access):
         grants = list(access.permissions("prt-iori", "iori-proxy", include_builtin_readers=True))
         self.assertEqual([rule for _, rule in grants], [TOKEN_REVIEW_ONLY])
         binding, _ = grants[0]
         self.assertEqual((binding.kind, binding.name), ("ClusterRoleBinding", "iori-workload-delivery-token-review"))
+        proxy, = [doc for doc in docs if doc.key == ("Deployment", "prt-iori", "iori-proxy")]
+        pod = pod_template(proxy)["spec"]
+        container, = [container for container in pod["containers"] if container["name"] == "iori-proxy"]
+        self.assertTrue(proxy_token_projection(proxy, pod, container, access),
+                        "iori-proxy must mount exactly the workload-delivery Kubernetes token")
 
     def assert_cnpg_canary_ownership(self, docs):
         name = "iori-cnpg-writer-fence"
@@ -757,6 +821,7 @@ def load_tests(loader, tests, pattern):
     names = ["test_active_release_ownership", "test_kyverno_registry_helper_isolates_the_api_token",
              "test_no_setup_interpreters_or_cli_in_any_stage",
              "test_application_startup_cannot_receive_a_read_only_kubernetes_token",
+             "test_openbao_binding_lease_cannot_receive_a_kubernetes_token",
              "test_infrastructure_read_access_is_not_inherited_by_a_product",
              "test_fixed_slot_kubernetes_credentials_belong_to_the_controller"]
     return unittest.TestSuite(KindStateOwnershipTests(name) for name in names)

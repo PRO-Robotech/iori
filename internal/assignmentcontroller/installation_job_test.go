@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -84,8 +85,16 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 		t.Fatalf("Job enrollment = %+v / %t / %v", enrolled.Owners, ready, err)
 	}
 	f.enrollment = enrolled
+	logChecks := 0
+	enrolled.reconcileWorkloadLogs = func(ctx context.Context, p workloadfence.Pair, confirm func(context.Context) error) error {
+		if p.Generation != 1 || p.Revision != 2 || p.TargetsDigest != f.live.GetProtectedTargetsDigest() || confirm(ctx) != nil {
+			t.Fatal("log attribution was not given the live Job revision")
+		}
+		logChecks++
+		return errors.New("log registry unavailable")
+	}
 	if _, _, err := c.reconcile(t.Context(), enrolled); !errors.Is(err, errInstallationJobEnrollment) ||
-		len(f.reports) != 1 || len(job.requests) != 0 || statusReports != 0 || preparations != 0 {
+		len(f.reports) != 1 || len(job.requests) != 0 || statusReports != 0 || preparations != 0 || logChecks != 0 {
 		t.Fatalf("Job ran before its current federation was confirmed: %v", err)
 	}
 	f.live.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{ClusterId: cluster, Audience: "urn:iori:workload",
@@ -95,7 +104,8 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 		t.Fatalf("unconfirmed plan reached Start: %v", err)
 	}
 	prepareErr = nil
-	if _, _, err := c.reconcile(t.Context(), enrolled); err != nil || len(f.reports) != 1 || len(job.requests) != 2 || statusReports != 1 || preparations != 2 {
+	beforeLogs := logChecks
+	if _, _, err := c.reconcile(t.Context(), enrolled); err != nil || len(f.reports) != 1 || len(job.requests) != 2 || statusReports != 1 || preparations != 2 || logChecks != beforeLogs+1 {
 		t.Fatalf("current federated Job did not start and settle: %v, requests=%d, reports=%d", err, len(job.requests), statusReports)
 	}
 	if start := job.requests[0]; start.Action != "start" || start.RunKey != run.GetRunKey() ||
@@ -103,7 +113,7 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 		t.Fatalf("Job dispatch differs from the accepted revision: %+v", start)
 	}
 	f.live.LiveWorkloadIdentity.ExpiresAt = timestamppb.New(time.Now().Add(-time.Second))
-	if _, _, err := c.reconcile(t.Context(), enrolled); !errors.Is(err, errInstallationJobEnrollment) || len(job.requests) != 2 {
+	if _, _, err := c.reconcile(t.Context(), enrolled); !errors.Is(err, errInstallationJobEnrollment) || len(job.requests) != 2 || logChecks != beforeLogs+1 {
 		t.Fatalf("expired federation dispatched another Job: %v", err)
 	}
 }
@@ -153,7 +163,8 @@ func TestInstallationJobBindsAnOwnerOnlyWhileItsExactTargetIsCurrent(t *testing.
 					f.live.Target.Mode = "idle"
 				}
 				return InstallationJobSession{Transport: job, Binding: testWorkloadDigest("c"),
-					Prepare: func(context.Context, *ioriv1.ControllerTarget) error { return nil }, Release: func() { releases++ }}, nil
+					ReconcileWorkloadLogs: func(context.Context, workloadfence.Pair, func(context.Context) error) error { return nil },
+					Prepare:               func(context.Context, *ioriv1.ControllerTarget) error { return nil }, Release: func() { releases++ }}, nil
 			}},
 	})
 	if err != nil {
@@ -166,7 +177,7 @@ func TestInstallationJobBindsAnOwnerOnlyWhileItsExactTargetIsCurrent(t *testing.
 		t.Fatal("stale listing opened a dynamic Job owner")
 	}
 	enrolled, ready, err := controller.discoverInstallationTarget(t.Context(), f.enrollment.Address, summary)
-	if err != nil || !ready || opens != 1 || releases != 0 || enrolled.Owners[0].Transport != job || enrolled.Owners[0].PrepareJobPlan == nil {
+	if err != nil || !ready || opens != 1 || releases != 0 || enrolled.Owners[0].Transport != job || enrolled.Owners[0].PrepareJobPlan == nil || enrolled.reconcileWorkloadLogs == nil {
 		t.Fatalf("current Job could not bind the exact session: %v", err)
 	}
 	enrolled.releaseInstallationOwner()

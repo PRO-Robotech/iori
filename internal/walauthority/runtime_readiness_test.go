@@ -226,6 +226,61 @@ func TestRuntimeWALReadinessRechecksGrantAndAdmissionAfterWaiting(t *testing.T) 
 	}
 }
 
+func TestReadinessTransmitsOnlySessionIdentity(t *testing.T) {
+	a := testAdmission()
+	for _, packet := range []wireRequest{
+		testReadinessPacket(a, "B/10", 0),
+		runtimeReadinessPacket(a, store.ContractAPIRuntime, "16502"),
+		runtimeReadinessPacket(a, store.ContractAPIReport, "16503"),
+	} {
+		t.Run(packet.Phase+string(packet.Contract), func(t *testing.T) {
+			raw := testOwnerBody(t, packet)
+			expected := packet.Primary.identity()
+			received, ok := decodeWALRequest([]byte(raw))
+			if !ok || received.Primary.identity() != expected || received.Primary.standbyName() != "" ||
+				received.Primary.FSYNC || received.Primary.FullPageWrites || received.Primary.SynchronousStandbyNames != "" ||
+				received.Primary.Recovery || received.InsertLSN != packet.InsertLSN || received.wireContract != packet.wireContract {
+				t.Fatal("readiness mixed a serving identity with the controller observation")
+			}
+			for _, field := range []string{`"fsync":true`, `"fullPageWrites":true`, `"recovery":false`,
+				`"synchronousStandbyNames":"other"`, `"serverAddress":"10.0.0.8"`} {
+				with := strings.Replace(raw, `"primary":{`, `"primary":{`+field+",", 1)
+				if with == raw || strings.Contains(raw, strings.Split(field, ":")[0]+":") && !strings.HasPrefix(field, `"serverAddress"`) {
+					t.Fatalf("unexpected primary shape for %s", field)
+				}
+				if _, ok := decodeWALRequest([]byte(with)); ok {
+					t.Fatalf("accepted extra readiness field %s", field)
+				}
+			}
+			for _, mutate := range []func(*wirePrimary){
+				func(p *wirePrimary) { p.Timeline = "00000000" },
+				func(p *wirePrimary) { p.ServerAddress = "0.0.0.0" },
+				func(p *wirePrimary) { p.SystemIdentifier = "" },
+				func(p *wirePrimary) { p.NodeName = "" },
+			} {
+				invalid := packet
+				mutate(&invalid.Primary)
+				if _, ok := decodeWALRequest([]byte(testOwnerBody(t, invalid))); ok {
+					t.Fatal("accepted an invalid PostgreSQL endpoint")
+				}
+			}
+		})
+	}
+	for _, phase := range []string{openPhase, confirmPhase} {
+		packet := testOwnerPacket(phase)
+		raw := testOwnerBody(t, packet)
+		primary, _ := json.Marshal(packet.Primary)
+		identity, _ := json.Marshal(packet.Primary.identity())
+		if decoded, ok := decodeWALRequest([]byte(raw)); !ok || decoded.Primary != packet.Primary {
+			t.Fatalf("lost full primary in %s", phase)
+		}
+		trimmed := strings.Replace(raw, string(primary), string(identity), 1)
+		if _, ok := decodeWALRequest([]byte(trimmed)); ok || trimmed == raw {
+			t.Fatalf("%s accepted the read-only session identity", phase)
+		}
+	}
+}
+
 func TestRuntimeWALReadinessWireScope(t *testing.T) {
 	packet := runtimeReadinessPacket(testAdmission(), store.ContractAPIRuntime, "16502")
 	request := testOwnerBody(t, packet)
@@ -315,7 +370,9 @@ func TestRuntimeWALReadinessClientUsesOnlyScopedPublication(t *testing.T) {
 		}
 	})
 	bound := client.ForDatabaseContract(store.ContractAPIRuntime, 16401, 16502).(contractAuthority)
-	if got, err := bound.ReadDatabaseGrant(t.Context(), store.WALBoundary{Primary: testPrimary(), InsertLSN: "B/9"}); err != nil || !got.Equal(grant) {
+	session := testPrimary()
+	session.SynchronousStandbyNames, session.FSYNC, session.FullPageWrites = "", false, false
+	if got, err := bound.ReadDatabaseGrant(t.Context(), store.WALBoundary{Primary: session, InsertLSN: "B/9"}); err != nil || !got.Equal(grant) {
 		t.Fatalf("read catalog stamp = %v, %v", got, err)
 	}
 	for _, trial := range []struct {
@@ -326,7 +383,7 @@ func TestRuntimeWALReadinessClientUsesOnlyScopedPublication(t *testing.T) {
 		{"B/11", nil, errFlushUnproven},
 		{"B/12", errInvalidResponse, nil},
 	} {
-		boundary := store.WALBoundary{Primary: testPrimary(), InsertLSN: trial.insert}
+		boundary := store.WALBoundary{Primary: session, InsertLSN: trial.insert}
 		primary, durability := bound.ReadWALReadiness(t.Context(), boundary)
 		if !errors.Is(primary, trial.primary) || !errors.Is(durability, trial.durability) {
 			t.Errorf("readiness at %s = %v, %v, want %v, %v", trial.insert, primary, durability, trial.primary, trial.durability)

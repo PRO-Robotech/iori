@@ -123,6 +123,31 @@ func TestReadEnvironmentReleasesSQLDuringWALApproval(t *testing.T) {
 		var probe int
 		return pool.QueryRow(ctx, `SELECT 1`).Scan(&probe)
 	}
+	t.Run("read sample binds the connection login", func(t *testing.T) {
+		ctx := t.Context()
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		var databaseOID, loginOID uint32
+		if err := tx.QueryRow(ctx, `SELECT oid, session_user::pg_catalog.regrole::oid FROM pg_catalog.pg_database
+			WHERE datname = pg_catalog.current_database()`).Scan(&databaseOID, &loginOID); err != nil {
+			t.Fatal(err)
+		}
+		sample, err := sampleReadSession(ctx, tx, ContractAPIRuntime)
+		if err != nil || sample.databaseOID != databaseOID || sample.loginOID != loginOID || sample.InsertLSN == "" ||
+			sample.Primary.NodeName != "iori-dl01" || sample.Primary.SystemIdentifier == "" || sample.Primary.Timeline == "" ||
+			sample.Primary.Recovery || sample.Primary.FSYNC || sample.Primary.FullPageWrites || sample.Primary.SynchronousStandbyNames != "" {
+			t.Fatalf("unexpected read sample: %+v, %v", sample, err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL ROLE iori_runtime`); err != nil {
+			t.Fatal(err)
+		}
+		if sample, err := sampleReadSession(ctx, tx, ContractAPIRuntime); sample != (databaseSession{}) || !errors.Is(err, ErrWALSampleIneligible) {
+			t.Fatalf("changed role admitted: %+v, %v", sample, err)
+		}
+	})
 	address := Address{AccountID: "fixture-account", ProjectID: "legacy-project", ApplicationID: "legacy-app", EnvironmentID: "legacy-environment"}
 	for _, test := range []struct {
 		name       string

@@ -1265,11 +1265,19 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual({key: config[key] for key in ("modelRevision", "modelDigest")},
                          {key: api["runtime"]["registration"][key] for key in ("modelRevision", "modelDigest")})
         sources = volumes[mode]["projected"]["sources"]
-        tokens = {source["serviceAccountToken"]["path"]: source["serviceAccountToken"]
-                  for source in sources if "serviceAccountToken" in source}
-        self.assertEqual(tokens, {
-            "kube-token": {"expirationSeconds": 600, "path": "kube-token"},
-        })
+        # The controller supplies the confirmed database binding. The only
+        # Kubernetes API credential of the proxy belongs to TokenReview.
+        for volume_name in (mode, "openbao-workload"):
+            projected = volumes[volume_name]["projected"]["sources"]
+            self.assertFalse(any("serviceAccountToken" in src and not src["serviceAccountToken"].get("audience")
+                                 for src in projected))
+            self.assertFalse(any(src.get("configMap", {}).get("name") == "kube-root-ca.crt" for src in projected))
+        self.assertFalse(any("serviceAccountToken" in src for src in sources))
+        self.assertTrue({"kubernetesCAFile", "kubernetesTokenFile", "bindingProbeTokenFile"}.isdisjoint(config))
+        self.assertEqual([(name, s["serviceAccountToken"]) for name, volume in volumes.items()
+                          for s in volume.get("projected", {}).get("sources", [])
+                          if "serviceAccountToken" in s and not s["serviceAccountToken"].get("audience")],
+                         [("workload-delivery", {"expirationSeconds": 600, "path": "kube-token"})])
         identities = applications.secret_sources(spec, mode)
         self.assertEqual(set(identities), {
             "tls-iori-proxy-server", "tls-iori-proxy-internal-client", "tls-iori-proxy-to-kaname-client",

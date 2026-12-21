@@ -361,7 +361,7 @@ func walJSONRequest(headers http.Header) bool {
 
 func decodeWALRequest(raw []byte) (wireRequest, bool) {
 	packet, valid := decodeWALRequestFields(raw)
-	return packet, valid && packet.Primary.standbyName() != ""
+	return packet, valid && packet.validServingPrimary()
 }
 
 func decodeWALRequestFields(raw []byte) (wireRequest, bool) {

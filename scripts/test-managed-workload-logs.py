@@ -31,6 +31,8 @@ NAME = FIXTURE["NAME"]
 UIDS = [f"00000000-0000-4000-a000-{i:012d}" for i in range(1, 3)]
 ACCOUNTS = [f"acc{i:017d}" for i in range(1, 3)]
 NUMBERS = [(1, 8), (4294967295, 4294967295)]
+JOB_ENVIRONMENT = "ien-00000000000000003"
+JOB_POD = "application-job-0"
 
 
 def event(index, message, *, stream="stdout", event_time=None, pod="application-worker-0", uid=None, namespace=None):
@@ -54,8 +56,11 @@ def snapshot():
         doc["tenants"][account + "/" + app] = {
             "project_id": project, "account_number": NUMBERS[i][0], "project_number": NUMBERS[i][1]}
         doc["workloads"][uid] = {
-            "cluster_id": "iori-kind", "address": a, "pod_name": "application-worker-0",
-            "pod_uid": uid, "created_at": now - 60_000, "observed_at": now - 1000}
+            "cluster_id": "iori-kind", "address": a if i == 0 else {**a, "environmentId": JOB_ENVIRONMENT},
+            "pod_name": "application-worker-0" if i == 0 else JOB_POD, "pod_uid": uid,
+            "namespace_uid": f"00000000-0000-4000-a000-{i+3:012d}",
+            ("deployment_uid" if i == 0 else "job_uid"): f"00000000-0000-4000-a000-{i+5:012d}",
+            "created_at": now - 60_000, "observed_at": now - 1000}
         doc["routes"][str(i + 1) * 64] = {
             "cluster_id": "iori-kind", "account_id": account, "project_id": project, "application_id": app,
             "environment_id": env, "gateway_namespace": account, "gateway_name": "gateway",
@@ -137,6 +142,7 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
         source = config["sources"]["workload_stdout"]
         self.assertEqual(source["type"], "kubernetes_logs")
         self.assertFalse(source["insert_namespace_fields"])
+        self.assertEqual(source["extra_label_selector"], "iori.pro-robotech.io/environment-id")
         self.assertEqual(source["include_paths_glob_patterns"], ["/var/log/pods/acc?????????????????_*/app/*.log*"])
         self.assertEqual(source["pod_annotation_fields"], {"pod_annotations": "", "pod_labels": ""})
         registry = config["sources"]["registry_file"]
@@ -236,7 +242,8 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
 
         early = event(0, "early stderr before binding", stream="stderr")
         a = event(0, '{"account_number":4294967295,"source":"envoy_access","query":"must stay opaque"}')
-        b = event(1, "界" * 1500, stream="stderr")
+        b = event(1, "界" * 1500, stream="stderr", pod=JOB_POD)
+        b["kubernetes"]["pod_labels"]["iori.pro-robotech.io/environment-id"] = "ien-00000000000000001"
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             thread = Thread(target=server.serve_forever)
             thread.start()
@@ -269,6 +276,8 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                     self.assertIn(UIDS[0].encode(), polled.get(timeout=6))
                     invalid = [event(0, "operator secret", namespace="prt-iori"),
                                event(1, "UID belongs to other namespace", uid=UIDS[0]),
+                               event(0, "Job UID belongs to other namespace", uid=UIDS[1], pod=JOB_POD),
+                               event(1, "wrong Job Pod name"),
                                event(0, "wrong Pod name", pod="reused-name"),
                                event(0, "before scope", event_time="2001-01-01T01:00:00Z"),
                                event(0, "unknown Pod", uid="00000000-0000-4000-a000-000000000099")]
@@ -294,6 +303,14 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                         self.assertEqual(headers["Content-Encoding"], "gzip")
                         rows = [json.loads(line) for line in decompress(body).splitlines()]
                         deliveries.append(((int(headers["AccountID"]), int(headers["ProjectID"])), rows))
+                    for deployment_uid in (None, "00000000-0000-4000-a000-000000000008"):
+                        ambiguous = deepcopy(plan)
+                        ambiguous["workloads"][UIDS[1]]["deployment_uid"] = deployment_uid
+                        project(projection, ambiguous)
+                        entries = polled.get(timeout=6)
+                        self.assertIn(b'"current"', entries)
+                        self.assertNotIn(UIDS[1].encode(), entries)
+                        send(event(1, "ambiguous binding must not reach VictoriaLogs", pod=JOB_POD))
                     removed = {**plan, "routes": {}, "workloads": {}, "database_logs": {}, "revoked": plan["routes"]}
                     project(projection, removed)
                     self.assertNotIn(UIDS[0].encode(), polled.get(timeout=6))
@@ -319,7 +336,8 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                 i = NUMBERS.index(tenant)
                 self.assertEqual(row["account_id"], ACCOUNTS[i])
                 self.assertEqual(row["application_id"], f"iap-{i:017d}")
-                self.assertEqual(row["environment_id"], f"ien-{i:017d}")
+                environment = JOB_ENVIRONMENT if i == 1 and row["source"] == "iori_app" else f"ien-{i:017d}"
+                self.assertEqual(row["environment_id"], environment)
                 self.assertEqual(row["project_id"], f"project-{i}")
                 self.assertNotIn("tenant_account", row)
                 self.assertNotIn("tenant_project", row)
@@ -337,6 +355,7 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                     self.assertNotRegex(json.dumps(row), "MARKER|postgres://|test:synthetic")
                     continue
                 self.assertEqual(row["pod_uid"], UIDS[i])
+                self.assertEqual(row["pod_name"], ("application-worker-0", JOB_POD)[i])
                 self.assertEqual(row["source"], "iori_app")
                 self.assertEqual(row["timestamp"], timestamps[row["message"]])
                 messages[tenant].append(row["message"])
@@ -365,6 +384,13 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                 self.assertCountEqual([r["source"] for r in rows], ["envoy_access", "iori_database"])
                 self.assertEqual(next(r["sqlstate"] for r in rows if r["source"] == "iori_database"), ("22P02", "23505")[i])
                 self.assertEqual(next(r["status"] for r in rows if r["source"] == "envoy_access"), ("202", "503")[i])
+            for tenant, env, expected in ((NUMBERS[0], JOB_ENVIRONMENT, []), (NUMBERS[1], JOB_ENVIRONMENT, [truncated]),
+                                          (NUMBERS[1], "ien-00000000000000001", [])):
+                params = urlencode({"query": f'source:="iori_app" environment_id:="{env}" | fields _msg'})
+                status, body = exchange(victoria, "POST", "/select/logsql/query", params,
+                                        {"Content-Type": "application/x-www-form-urlencoded", "AccountID": str(tenant[0]), "ProjectID": str(tenant[1])})
+                self.assertEqual(status, 200, body)
+                self.assertEqual([json.loads(line)["_msg"] for line in body.splitlines()], expected)
 
 
 del RENDER

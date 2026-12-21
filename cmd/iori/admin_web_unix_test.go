@@ -187,6 +187,97 @@ func TestAdminWebRejectBeforeDial(t *testing.T) {
 	}
 }
 
+func TestAdminWebMarkerArguments(t *testing.T) {
+	fixture := webFixture()
+	base := []string{"check", "--env", "env/" + fixture.view.Environment.Id}
+	for _, tail := range [][]string{
+		{"--expect-marker", "staging"},
+		{"--component", "app", "--expect-marker"},
+		{"--component", "app", "--expect-marker", ""},
+		{"--component", "app", "--expect-marker", "\u2003 "},
+		{"--component", "app", "--expect-marker", "private-response\u0085"},
+		{"--component", "app", "--expect-marker", "private-response\xff"},
+		{"--component", "app", "--expect-marker", strings.Repeat("é", 64) + "x"},
+		{"--component", "app", "--expect-marker", "blue", "--expect-marker", "green"},
+	} {
+		var out, diag bytes.Buffer
+		cmd := slices.Concat(base, tail)
+		if code := runAdminWeb(t.Context(), cmd, &out, &diag); code != 2 || out.Len() != 0 || strings.TrimSpace(diag.String()) != adminWebUsage {
+			t.Fatal("accepted invalid arguments or returned an unexpected diagnostic")
+		}
+	}
+	want := strings.Repeat("é", 64)
+	options, ok := parseAdminWeb(slices.Concat(base, []string{"--component", "app", "--expect-marker", want}))
+	if !ok || options.expectMarker != want || options.envID != fixture.view.Environment.Id {
+		t.Fatal("a valid 128-byte label was rejected")
+	}
+	if result, err := checkAdminWeb(t.Context(), fixture, nil, options); result != (adminWebResult{}) || err == nil ||
+		!strings.Contains(err.Error(), "/readyz") || fixture.reads != 0 {
+		t.Fatal("a probe other than /readyz must fail before resolving the route")
+	}
+}
+
+func TestAdminWebReadinessMarker(t *testing.T) {
+	const expected = "expected-public-label"
+	const received = "received-public-label"
+	const valid = `{"marker":"` + expected + `","status":"ready"}`
+	for _, tc := range []struct {
+		name, body, diagnostic string
+		status                 int
+	}{
+		{name: "matched", body: valid + "\n"},
+		{name: "changed", body: `{"status":"ready","marker":"` + received + `"}`, diagnostic: "does not match"},
+		{name: "missing-marker", body: `{"status":"ready"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "not-ready", body: `{"status":"not ready","marker":"` + expected + `"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "extra-field", body: `{"status":"ready","marker":"` + expected + `","extra":"private-response"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "duplicate-marker", body: `{"status":"ready","marker":"` + expected + `","mark\u0065r":"` + expected + `"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "duplicate-status", body: `{"status":"ready","marker":"` + expected + `","status":"ready"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "wrong-case", body: `{"Status":"ready","marker":"` + expected + `"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "null-marker", body: `{"status":"ready","marker":null}`, diagnostic: "invalid Notes /readyz"},
+		{name: "invalid-utf8", body: `{"status":"ready","marker":"` + "\xff" + `"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "control", body: `{"status":"ready","marker":"` + expected + `\u0000"}`, diagnostic: "invalid Notes /readyz"},
+		{name: "malformed", body: valid[:len(valid)-1], diagnostic: "invalid Notes /readyz"},
+		{name: "trailing-data", body: valid + "private-response", diagnostic: "invalid Notes /readyz"},
+		{name: "multiple-objects", body: valid + " " + valid, diagnostic: "invalid Notes /readyz"},
+		{name: "not-ok", body: valid, status: http.StatusAccepted, diagnostic: "invalid Notes /readyz"},
+		{name: "over-limit", body: valid + strings.Repeat(" ", 64<<10), diagnostic: "exceeded 64 KiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := webFixture()
+			fixture.view.Current.Spec.Components[0].ReadinessProbe.Path = "/readyz"
+			var requests atomic.Int32
+			tr := adminWebTestTransport(t, adminWebHost, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodGet || r.RequestURI != "/readyz" || r.Header.Get("Authorization") != "" {
+					t.Error("unexpected request during marker check")
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
+				fmt.Fprint(w, tc.body)
+			}, false)
+			result, err := checkAdminWeb(t.Context(), fixture, tr, adminWebOptions{
+				envID: fixture.view.Environment.Id, componentID: "app", expectMarker: expected,
+			})
+			if requests.Load() != 1 {
+				t.Fatalf("expected only one readiness request, got %d", requests.Load())
+			}
+			if tc.diagnostic == "" {
+				body, _ := json.Marshal(result)
+				want := `{"url":"https://` + adminWebHost + `/readyz","revision":"2","httpStatus":200,"markerMatched":true}`
+				if err != nil || string(body) != want || fixture.reads != 2 {
+					t.Fatalf("unexpected match result %s, error %v, status reads %d", body, err, fixture.reads)
+				}
+				return
+			}
+			if err == nil || result != (adminWebResult{}) || !strings.Contains(err.Error(), tc.diagnostic) ||
+				strings.Contains(err.Error(), expected) || strings.Contains(err.Error(), received) || strings.Contains(err.Error(), "private-response") {
+				t.Fatal("expected an error with no application response or label values")
+			}
+		})
+	}
+}
+
 const adminExplicitWebHost = "demo-notes.prt-envoy.svc.cluster.local"
 
 func webExplicitRoute(f *webReaderFixture, componentID, rawURL string) {
@@ -254,7 +345,7 @@ func TestAdminWebAuthorizedExplicitRoute(t *testing.T) {
 func TestAdminWebExampleNotes(t *testing.T) {
 	const token = "unit-test-app-token"
 	const noteID = "ABCDEFGHIJKLMNO234567PQRST"
-	for _, test := range []string{"legacy-notes", "explicit-readiness", "explicit-notes", "change-after-readiness", "bad-write-reply", "bad-read-reply", "redirect-write", "redirect-read", "extra-san-on-write"} {
+	for _, test := range []string{"legacy-notes", "explicit-readiness", "explicit-notes", "marker-match", "marker-change", "change-after-readiness", "bad-write-reply", "bad-read-reply", "redirect-write", "redirect-read", "extra-san-on-write"} {
 		t.Run(test, func(t *testing.T) {
 			fixture := webFixture()
 			var host, component string
@@ -330,13 +421,23 @@ func TestAdminWebExampleNotes(t *testing.T) {
 			if test != "explicit-readiness" {
 				options.componentID, options.notesTokenFile = component, "notes-token"
 			}
+			switch test {
+			case "marker-match":
+				options.expectMarker = "demo"
+			case "marker-change":
+				options.expectMarker = "different-marker"
+			}
 			result, err := checkAdminWeb(ctx, fixture, tr, options)
 			wantWrites, wantReads, wantStatus := int32(0), int32(0), 2
 			switch test {
-			case "legacy-notes", "explicit-notes":
+			case "legacy-notes", "explicit-notes", "marker-match":
 				wantWrites, wantReads, wantStatus = 1, 1, 3
-				if result.NoteID != noteID || result.NoteRef != written.Load().(adminWebNote).reference() {
+				if result.NoteID != noteID || result.NoteRef != written.Load().(adminWebNote).reference() || result.MarkerMatched != (test == "marker-match") {
 					t.Fatalf("note ID missing %+v %v", result, err)
+				}
+			case "marker-change":
+				if err == nil || !strings.Contains(err.Error(), "does not match") || strings.Contains(err.Error(), options.expectMarker) || strings.Contains(err.Error(), "demo") {
+					t.Fatal("expected a marker mismatch with no label values")
 				}
 			case "bad-write-reply", "redirect-write":
 				wantWrites = 1
@@ -347,7 +448,7 @@ func TestAdminWebExampleNotes(t *testing.T) {
 				if result.NoteID != "" || err != nil {
 					t.Fatalf("unexpected readiness result %+v %v", result, err)
 				}
-			} else if test != "legacy-notes" && test != "explicit-notes" && (err == nil || result != (adminWebResult{}) ||
+			} else if test != "legacy-notes" && test != "explicit-notes" && test != "marker-match" && (err == nil || result != (adminWebResult{}) ||
 				strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "private-response")) {
 				t.Fatalf("unexpected failure %+v %v", result, err)
 			}
@@ -363,7 +464,7 @@ func TestAdminWebExampleNotes(t *testing.T) {
 
 func TestAdminWebReadSavedNote(t *testing.T) {
 	saved := adminWebNote{ID: "ABCDEFGHIJKLMNO234567PQRST", Text: "Iori web check private-response"}
-	for _, test := range []string{"ok", "changed-id", "changed-content", "missing", "redirect", "assignment-change"} {
+	for _, test := range []string{"ok", "with-marker", "changed-id", "changed-content", "missing", "redirect", "assignment-change"} {
 		t.Run(test, func(t *testing.T) {
 			f := webFixture()
 			f.view.Current.Spec.Components[0].ReadinessProbe.Path = "/readyz"
@@ -374,7 +475,11 @@ func TestAdminWebReadSavedNote(t *testing.T) {
 					}
 				}
 			}
-			options, ok := parseAdminWeb([]string{"check", "--env", "env/" + f.view.Environment.Id, "--component", "app", "--note-ref", saved.reference()})
+			args := []string{"check", "--env", "env/" + f.view.Environment.Id, "--component", "app"}
+			if test == "with-marker" {
+				args = append(args, "--expect-marker", "demo")
+			}
+			options, ok := parseAdminWeb(append(args, "--note-ref", saved.reference()))
 			if !ok || options.envID != f.view.Environment.Id {
 				t.Fatal("typed environment or note reference rejected")
 			}
@@ -386,7 +491,7 @@ func TestAdminWebReadSavedNote(t *testing.T) {
 					return
 				}
 				if r.RequestURI == "/readyz" {
-					w.WriteHeader(200)
+					fmt.Fprint(w, `{"status":"ready","marker":"demo"}`)
 					return
 				}
 				if r.RequestURI != "/notes/"+saved.ID {
@@ -414,8 +519,8 @@ func TestAdminWebReadSavedNote(t *testing.T) {
 			if reads.Load() != 1 {
 				t.Fatal("saved note must be fetched exactly once")
 			}
-			if test == "ok" {
-				if err != nil || result.NoteID != saved.ID || result.NoteRef != saved.reference() || f.reads != 3 {
+			if test == "ok" || test == "with-marker" {
+				if err != nil || result.NoteID != saved.ID || result.NoteRef != saved.reference() || result.MarkerMatched != (test == "with-marker") || f.reads != 3 {
 					t.Fatalf("unexpected result %+v %v", result, err)
 				}
 			} else if err == nil || result != (adminWebResult{}) || strings.Contains(err.Error(), "private-response") {

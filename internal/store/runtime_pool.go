@@ -82,7 +82,7 @@ func OpenRuntimePool(ctx context.Context, config *pgxpool.Config, authority WALA
 			}
 			// Direct reads and worker queries also need the controller's
 			// current grant, including on already-open connections.
-			session, err := sampleBoundSession(ctx, conn, false, contract)
+			session, err := sampleReadSession(ctx, conn, contract)
 			if err != nil {
 				return false, err
 			}

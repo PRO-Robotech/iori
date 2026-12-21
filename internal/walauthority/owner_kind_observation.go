@@ -122,7 +122,7 @@ func (o *walVerification) answerKindObservation(ctx context.Context, raw []byte)
 		return nil, errUnavailable
 	}
 	packet, valid := decodeWALRequestFields(intent.Request)
-	if !valid || packet.InstallationID != o.installationID || !decodeObservationPrimary(&packet.Primary) || packet.Primary.standbyName() == "" {
+	if !valid || packet.InstallationID != o.installationID || !decodeObservationPrimary(&packet.Primary) || !packet.validServingPrimary() {
 		return nil, errInvalidResponse
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
