@@ -31,11 +31,13 @@ const (
 	controlFence         = "writer-fence"
 	controlTenant        = "log-tenant"
 	controlWorkload      = "workload-observation"
+	controlDatabaseLogin = "database-data-login"
 )
 
 // The controller derives endpoints, Kubernetes objects and credentials from
 // its own mounts. Incoming tasks cannot select another object or address.
 type infrastructureRequest struct {
+	DatabaseLogin                 *databaseLoginIntent `json:",omitempty"`
 	Workload                      *workloadFactRequest `json:",omitempty"`
 	Profile                       *cnpgProfileRequest  `json:",omitempty"`
 	Operation                     string
@@ -57,14 +59,15 @@ type infrastructureResult struct {
 }
 
 type infrastructureReconciler struct {
+	database    *databaseLoginController
 	workloads   *workloadFactReconciler
 	fence       *cnpgFenceController
 	registryUID string
 	tenant      observabilityhttp.TenantResolver
 }
 
-// RunInfrastructureController opens no public listener, database or OpenBao
-// session. Only this container receives the Kubernetes audience token.
+// RunInfrastructureController opens no public listener or SQL connection.
+// Only this container receives the Kubernetes token and D5 probe identity.
 func RunInfrastructureController(ctx context.Context, path string) error {
 	if path != infrastructureInput+"config.json" {
 		return dborderowner.ErrInvalid
@@ -120,6 +123,12 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 		if err != nil {
 			return err
 		}
+		if component := cfg.WorkloadObservations.DatabaseComponent; component != "" {
+			controller.database, err = newDatabaseLoginController(scope, component, mount)
+			if err != nil {
+				return err
+			}
+		}
 		reader := identity.InstallationFenceReader()
 		defer reader.CloseIdleConnections()
 		controller.workloads = &workloadFactReconciler{scope: scope, identity: identity, physical: reader.Read, node: reader.ReadNodeUID}
@@ -159,11 +168,19 @@ func confirmDuringReconciliation(ctx context.Context, installation string, finge
 func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, confirm controlpull.Confirm) ([]byte, error) {
 	var q infrastructureRequest
 	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (q.Profile != nil) != (q.Operation == controlProfile) ||
-		(q.Workload != nil) != (q.Operation == controlWorkload) || (confirm != nil) != (q.Operation == controlFence) {
+		(q.DatabaseLogin != nil) != (q.Operation == controlDatabaseLogin) ||
+		(q.Workload != nil) != (q.Operation == controlWorkload) || (confirm != nil) != (q.Operation == controlFence || q.Operation == controlDatabaseLogin) {
 		return nil, dborderowner.ErrDenied
 	}
 	result := infrastructureResult{Operation: q.Operation}
 	var empty [sha256.Size]byte
+	if q.Operation == controlDatabaseLogin {
+		if c.database == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
+			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {
+			return nil, dborderowner.ErrDenied
+		}
+		return c.database.issue(ctx, *q.DatabaseLogin, confirm)
+	}
 	if q.Operation == controlWorkload {
 		if c.workloads == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
 			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {

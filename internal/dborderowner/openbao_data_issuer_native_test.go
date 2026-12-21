@@ -167,10 +167,32 @@ func TestOpenBaoDatabaseDataIssuerNativeOpenBao(t *testing.T) {
 			return OpenBaoDatabaseDataSignedFenceLease{Lease: lease, Signature: ed25519.Sign(private, body)}, nil
 		},
 	}
-	issuer, err := NewOpenBaoDatabaseDataIssuer(cfg)
+	localIssuer, err := NewOpenBaoDatabaseDataIssuer(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	controller := cfg
+	controller.Authorize, controller.ResolveEnrollment, controller.ReadLease = nil, nil, nil
+	proxy := cfg
+	proxy.LoadCertificate, proxy.ReadCredential = nil, nil
+	proxy.ControllerLogin = func(ctx context.Context, access OpenBaoDatabaseDataAccess, _ OpenBaoDatabaseDataFencePin,
+		fence func(context.Context, [32]byte) (OpenBaoDatabaseDataSignedFenceLease, error),
+	) (OpenBaoDatabaseDataLoginResult, error) {
+		var challenge [32]byte
+		if _, err := rand.Read(challenge[:]); err != nil {
+			return OpenBaoDatabaseDataLoginResult{}, err
+		}
+		signed, err := fence(ctx, challenge)
+		if err != nil {
+			return OpenBaoDatabaseDataLoginResult{}, err
+		}
+		return LoginOpenBaoDatabaseData(ctx, controller, access, signed)
+	}
+	delegatedIssuer, err := NewOpenBaoDatabaseDataIssuer(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := localIssuer
 	var issued OpenBaoDatabaseDataCredential
 	readerCfg.Issue = func(ctx context.Context, access OpenBaoDatabaseDataAccess) (OpenBaoDatabaseDataCredential, error) {
 		var err error
@@ -182,16 +204,21 @@ func TestOpenBaoDatabaseDataIssuerNativeOpenBao(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"independent denial", "retired registry entry", "active enrollment", "disabled identity after login"} {
+	for _, scenario := range []string{"independent denial", "retired registry entry", "local login", "delegated login", "disabled identity after login"} {
 		t.Run(scenario, func(t *testing.T) {
 			probeCalls, registryCalls, certificateCalls, leaseCalls = 0, 0, 0, 0
 			decline = scenario == "independent denial"
 			disappear = scenario == "retired registry entry"
 			changedEntity = scenario == "disabled identity after login"
+			if scenario != "local login" {
+				issuer = delegatedIssuer
+			} else {
+				issuer = localIssuer
+			}
 			read.EvidenceExpiresAt = time.Now().Add(3 * time.Second)
 			value, err := reader.Read(t.Context(), read)
 			switch scenario {
-			case "active enrollment":
+			case "local login", "delegated login":
 				if err != nil || value != databaseDataFixtureDSN || registryCalls != 2 || certificateCalls != 1 || probeCalls != 12 {
 					t.Fatalf("issuer and reader failed: %v; registry=%d certificate=%d leases=%d probes=%d", err, registryCalls, certificateCalls, leaseCalls, probeCalls)
 				}
@@ -209,7 +236,7 @@ func TestOpenBaoDatabaseDataIssuerNativeOpenBao(t *testing.T) {
 					t.Fatalf("issuance advanced after denial: registry=%d certificate=%d probes=%d", registryCalls, certificateCalls, probeCalls)
 				}
 			}
-			if scenario != "active enrollment" && (value != "" || issued.Token != "" || !errors.Is(err, vaultkv.ErrUnavailable)) {
+			if scenario != "local login" && scenario != "delegated login" && (value != "" || issued.Token != "" || !errors.Is(err, vaultkv.ErrUnavailable)) {
 				t.Fatal("issuer released database material after unavailable authorization or enrollment")
 			}
 		})

@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	// DatabaseBindingProbeAudience identifies the proxy JWT projected for
-	// readback and issuance of one order's metadata credential.
+	// DatabaseBindingProbeAudience is the sole audience of the infrastructure
+	// controller's projected JWT for metadata readback and subkeys issuance.
 	DatabaseBindingProbeAudience = "iori://kind/iori-database-binding-probe"
 
 	databaseBindingMetadataTTL     = dborderowner.OpenBaoScopedBindingMetadataTokenTTL
@@ -39,6 +39,10 @@ type databaseBindingProbePlan struct {
 	namespace, mount databaseDataProbeRoute
 	role, policy     databaseDataProbeRoute
 	issue            databaseDataProbeRoute
+}
+
+func databaseBindingProbeAuth() databaseProbeAuth {
+	return databaseInfrastructureProbeAuth(DatabaseBindingProbeAudience)
 }
 
 func (p databaseBindingProbePlan) readRoutes() [4]databaseDataProbeRoute {
@@ -94,12 +98,13 @@ func (p databaseBindingProbePlan) probeRoleName(prefix string, route databaseDat
 
 func (p databaseBindingProbePlan) roles() ([]DatabaseEnrollmentKubernetesRole, error) {
 	roles := make([]DatabaseEnrollmentKubernetesRole, 0, len(p.readRoutes())+1)
+	auth := databaseBindingProbeAuth()
 	for _, route := range p.readRoutes() {
 		permissions := databaseEnrollmentRead()
 		if route.sudo {
 			permissions = databaseEnrollmentRead("sudo")
 		}
-		role, err := newDatabaseProxyProbeRole(p.probeRoleName(databaseBindingReadRolePrefix, route), DatabaseBindingProbeAudience, 1, route.acl, permissions)
+		role, err := auth.newRole(p.probeRoleName(databaseBindingReadRolePrefix, route), 1, route.acl, permissions)
 		if err != nil {
 			return nil, err
 		}
@@ -117,7 +122,7 @@ func (p databaseBindingProbePlan) roles() ([]DatabaseEnrollmentKubernetesRole, e
 	permissions.Denied = map[string][]any{
 		"renewable": {true, "true"}, "no_default_policy": {false, "false"},
 	}
-	role, err := newDatabaseProxyProbeRole(p.probeRoleName(databaseBindingIssueRolePrefix, p.issue), DatabaseBindingProbeAudience, 0, p.issue.acl, permissions)
+	role, err := auth.newRole(p.probeRoleName(databaseBindingIssueRolePrefix, p.issue), 0, p.issue.acl, permissions)
 	if err != nil {
 		return nil, err
 	}

@@ -9,8 +9,8 @@
   "iori-database-data-service-account" "2dec2e8c661256770ea3a85d0f1f071cf8f8f3aaf78e6f7579ebf3d83431f202"
   "iori-database-data-tls-secret" "0484660ea2cbd8098b49c6da993d0ea18995813e9d121cfafdf099c1473589a0"
   "openbao-database-no-legacy-token.iori.pro-robotech.io" "6bd5c7a48684252d6b534e791eab8bce5a924ea715b43a2762c13293dc622bbf"
-  "openbao-database-rolebindings.iori.pro-robotech.io" "b12b8cf10c992382de982de5bd751308c3324de7ff8ca7b59f14bff853fba88c"
-  "openbao-database-roles.iori.pro-robotech.io" "52663ffd3380e8816125198e0df239cb16be040d52ed10717341b4790e0fc458"
+  "openbao-database-rolebindings.iori.pro-robotech.io" "beeea9771075a2ac4e9d0a57210589c42317bbd02f87318d5bf31d70862a4618"
+  "openbao-database-roles.iori.pro-robotech.io" "e779ddb425f6ebcda9eacc7177dc083e7e311d21ba5f069ceaf7c88b7775c741"
   "openbao-database-signer-pod.iori.pro-robotech.io" "e9a16e341a87f253982edeb8a8ebff875db1e4fb3d28a34e252d167ed1c24b8d"
   "openbao-database-token.iori.pro-robotech.io" "ae60d9ade39c893e996b67709a93eabb11d92debe6883b472459b40c67d79123" -}}
 {{- range $name, $digest := $policyDigests -}}
@@ -74,7 +74,7 @@ rules:
     resources: [certificaterequests]
     verbs: [get]
   # Order-derived names are checked by the already installed Fail/Deny
-  # policies. Only the delegated proxy and cert-manager obtain the exact grant.
+  # policies. Only iori-api and cert-manager obtain their respective exact grants.
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [roles]
     verbs: [get, create, bind, escalate]

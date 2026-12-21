@@ -69,14 +69,14 @@ func TestBaoDatabaseCertificateController(t *testing.T) {
 		t.Fatalf("readback with a verified issuance and missing Secret grant must remain pending: %v", err)
 	}
 	fixture.mu.Lock()
-	proxyMeta := fixture.objects[fixture.proxyPath]["metadata"].(map[string]any)
-	proxyMeta["uid"] = kindPKITestID(94)
+	readerMeta := fixture.objects[fixture.readerPath]["metadata"].(map[string]any)
+	readerMeta["uid"] = kindPKITestID(94)
 	fixture.mu.Unlock()
 	if _, err := run(true); !errors.Is(err, errDatabaseDataCertificate) || fixture.totalWrites() != 5 {
-		t.Fatalf("a replacement proxy account permitted a grant write: %v", err)
+		t.Fatalf("a replacement data reader account permitted a grant write: %v", err)
 	}
 	fixture.mu.Lock()
-	proxyMeta["uid"] = fixture.cfg.ProxyUID
+	readerMeta["uid"] = fixture.cfg.DataReaderUID
 	fixture.objects[fixture.grantBindingPath] = map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
 		"metadata": map[string]any{"name": f.certificate.Spec.SecretName, "namespace": "prt-iori", "uid": kindPKITestID(94), "resourceVersion": "1"},
 		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": f.certificate.Spec.SecretName},
@@ -99,7 +99,7 @@ func TestBaoDatabaseCertificateController(t *testing.T) {
 	grantRule["resourceNames"] = []any{f.certificate.Spec.SecretName, "unrelated-secret"}
 	fixture.mu.Unlock()
 	if _, err := run(true); !errors.Is(err, errDatabaseDataCertificate) || fixture.totalWrites() != 6 {
-		t.Fatalf("a broader Role was allowed to reach the proxy binding: %v", err)
+		t.Fatalf("a broader Role was allowed to reach the data reader binding: %v", err)
 	}
 	fixture.mu.Lock()
 	grantRule["resourceNames"] = []any{f.certificate.Spec.SecretName}
@@ -116,6 +116,18 @@ func TestBaoDatabaseCertificateController(t *testing.T) {
 	if recovered, err := run(true); err != nil || recovered != desired || fixture.totalWrites() != 7 {
 		t.Fatalf("idempotent reconciliation did not preserve the issued certificate: %v", err)
 	}
+	fixture.mu.Lock()
+	subject := fixture.objects[fixture.grantBindingPath]["subjects"].([]any)[0].(map[string]any)
+	subject["name"] = "iori-proxy"
+	fixture.mu.Unlock()
+	for _, create := range []bool{false, true} {
+		if _, err := run(create); !errors.Is(err, errDatabaseDataCertificate) || fixture.totalWrites() != 7 {
+			t.Fatalf("binding for the former proxy reader was accepted with create=%t: %v", create, err)
+		}
+	}
+	fixture.mu.Lock()
+	subject["name"] = "iori-api"
+	fixture.mu.Unlock()
 	renewed := f
 	leaf, chain := f.issue(t, func(template *x509.Certificate) { template.SerialNumber = big.NewInt(5) })
 	renewed.leaf = leaf
@@ -191,11 +203,16 @@ func TestBaoDatabaseCertificateControllerProjectedAPI(t *testing.T) {
 	if kube, _, err := openDatabaseCertificateControllerAPI(cfg); err == nil || kube.client != nil {
 		t.Fatal("another projected audience was accepted for Kubernetes mutation")
 	}
-	writeDatabaseTokenFixture(t, cfg.KubernetesTokenFile, databaseCertificateControllerTestJWT(t, cfg, func(claims map[string]any) {
-		claims["sub"] = "system:serviceaccount:prt-iori:iori-proxy"
-	}))
-	if kube, _, err := openDatabaseCertificateControllerAPI(cfg); err == nil || kube.client != nil {
-		t.Fatal("proxy identity was accepted for Kubernetes issuance")
+	for _, account := range []string{"iori-proxy", "iori-api"} {
+		writeDatabaseTokenFixture(t, cfg.KubernetesTokenFile, databaseCertificateControllerTestJWT(t, cfg, func(claims map[string]any) {
+			claims["sub"] = "system:serviceaccount:prt-iori:" + account
+			identity := claims["kubernetes.io"].(map[string]any)
+			identity["namespace"] = "prt-iori"
+			identity["serviceaccount"] = map[string]string{"name": account, "uid": kindPKITestID(90)}
+		}))
+		if kube, _, err := openDatabaseCertificateControllerAPI(cfg); err == nil || kube.client != nil {
+			t.Fatalf("%s identity was accepted for Kubernetes issuance", account)
+		}
 	}
 }
 
@@ -211,8 +228,8 @@ type databaseCertificateControllerTestAPI struct {
 	writePaths map[string]bool
 	afterRead  func(path string)
 
-	certPath, issuerPath, rolePath             string
-	grantRolePath, grantBindingPath, proxyPath string
+	certPath, issuerPath, rolePath              string
+	grantRolePath, grantBindingPath, readerPath string
 }
 
 func newDatabaseCertificateControllerTestAPI(t *testing.T, f databaseDataCertificateFixture) *databaseCertificateControllerTestAPI {
@@ -225,8 +242,8 @@ func newDatabaseCertificateControllerTestAPI(t *testing.T, f databaseDataCertifi
 	writeDatabaseTokenFixture(t, caFile, kindPKIPublicPEM(apiCA))
 	cfg := BaoDatabaseCertificateControllerConfig{KubernetesCAFile: caFile, KubernetesTokenFile: tokenFile,
 		PodName: "openbao-platform-controller-0", PodUID: kindPKITestID(91), CertManagerUID: kindPKITestID(92),
-		ProxyUID:   kindPKITestID(93),
-		D5IssuerID: kindPKITestID(95), KubernetesAccessor: "auth_kubernetes_123abc", OpenBaoTLSCA: []byte(f.anchors["root.crt"]),
+		DataReaderUID: kindPKITestID(93),
+		D5IssuerID:    kindPKITestID(95), KubernetesAccessor: "auth_kubernetes_123abc", OpenBaoTLSCA: []byte(f.anchors["root.crt"]),
 		Anchors: f.anchors, ServerSPKISHA256: sha256.Sum256([]byte("confirmed OpenBao server key"))}
 	plan, err := PlanBaoDatabaseDataPKI(f.publication, cfg.D5IssuerID, cfg.OpenBaoTLSCA, cfg.KubernetesAccessor)
 	if err != nil {
@@ -239,17 +256,17 @@ func newDatabaseCertificateControllerTestAPI(t *testing.T, f databaseDataCertifi
 		t.Fatal(err)
 	}
 	const requesterPath = "/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"
-	const proxyPath = "/api/v1/namespaces/prt-iori/serviceaccounts/iori-proxy"
+	const readerPath = "/api/v1/namespaces/prt-iori/serviceaccounts/iori-api"
 	root := databaseCertificateControllerRoot(f.publication, f.certificate)
 	fixture := &databaseCertificateControllerTestAPI{cfg: cfg, kube: kube, plan: plan, token: token,
-		certPath:  root.collection + "/" + root.name,
-		proxyPath: proxyPath, objects: make(map[string]map[string]any),
-		paths: map[string]string{requesterPath: "ServiceAccount", proxyPath: "ServiceAccount"}, writePaths: make(map[string]bool)}
+		certPath:   root.collection + "/" + root.name,
+		readerPath: readerPath, objects: make(map[string]map[string]any),
+		paths: map[string]string{requesterPath: "ServiceAccount", readerPath: "ServiceAccount"}, writePaths: make(map[string]bool)}
 	fixture.objects[requesterPath] = map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
 		"name": "cert-manager", "namespace": "prt-cert-manager", "uid": cfg.CertManagerUID, "resourceVersion": "42",
 	}}
-	fixture.objects[proxyPath] = map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
-		"name": "iori-proxy", "namespace": "prt-iori", "uid": cfg.ProxyUID, "resourceVersion": "43",
+	fixture.objects[readerPath] = map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
+		"name": "iori-api", "namespace": "prt-iori", "uid": cfg.DataReaderUID, "resourceVersion": "43",
 	}}
 	children := databaseCertificateControllerChildren(f.certificate, plan, kindPKITestID(1))
 	for _, item := range append([]databaseCertificateControllerObject{root}, children[:]...) {
@@ -262,7 +279,7 @@ func newDatabaseCertificateControllerTestAPI(t *testing.T, f databaseDataCertifi
 			fixture.rolePath = path
 		}
 	}
-	grantRole, grantBinding := databaseCertificateReadGrant(f.certificate, kindPKITestID(1), cfg.ProxyUID)
+	grantRole, grantBinding := databaseCertificateReadGrant(f.certificate, kindPKITestID(1), cfg.DataReaderUID)
 	fixture.grantRolePath, fixture.grantBindingPath = grantRole.collection+"/"+grantRole.name, grantBinding.collection+"/"+grantBinding.name
 	fixture.paths[fixture.grantRolePath], fixture.paths[fixture.grantBindingPath] = "Role", "RoleBinding"
 	fixture.writePaths[fixture.grantRolePath], fixture.writePaths[fixture.grantBindingPath] = true, true
@@ -384,9 +401,9 @@ func (f *databaseCertificateControllerTestAPI) checkSecretGrant(t *testing.T, ce
 	name := certificate.Spec.SecretName
 	wantRules := []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "resourceNames": []any{name}, "verbs": []any{"get"}}}
 	wantRef := map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}
-	wantSubjects := []any{map[string]any{"kind": "ServiceAccount", "namespace": "prt-iori", "name": "iori-proxy"}}
+	wantSubjects := []any{map[string]any{"kind": "ServiceAccount", "namespace": "prt-iori", "name": "iori-api"}}
 	if !reflect.DeepEqual(role["rules"], wantRules) || !reflect.DeepEqual(binding["roleRef"], wantRef) || !reflect.DeepEqual(binding["subjects"], wantSubjects) {
-		t.Fatal("expected a named TLS Secret GET grant to the iori-proxy ServiceAccount")
+		t.Fatal("expected a named TLS Secret GET grant to the iori-api ServiceAccount")
 	}
 	wantOwners := []any{map[string]any{"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "name": certificate.Metadata.Name,
 		"uid": f.objects[f.certPath]["metadata"].(map[string]any)["uid"]}}
@@ -394,8 +411,8 @@ func (f *databaseCertificateControllerTestAPI) checkSecretGrant(t *testing.T, ce
 		meta, _ := object["metadata"].(map[string]any)
 		annotations, _ := meta["annotations"].(map[string]any)
 		if meta["name"] != name || meta["namespace"] != "prt-iori" || !reflect.DeepEqual(meta["ownerReferences"], wantOwners) ||
-			annotations["iori.pro-robotech.io/database-data-proxy-uid"] != f.cfg.ProxyUID {
-			t.Fatal("Secret RBAC object lost the certificate owner or proxy UID pin")
+			annotations["iori.pro-robotech.io/database-data-reader-uid"] != f.cfg.DataReaderUID {
+			t.Fatal("Secret RBAC object lost the certificate owner or data reader UID pin")
 		}
 	}
 }

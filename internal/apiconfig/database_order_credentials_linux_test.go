@@ -123,10 +123,6 @@ func TestDatabaseDataTrustRequiresOneServingCertificateSource(t *testing.T) {
 		RootCAFile:             writeFile(t, dir, "root.crt", databaseOpenBaoTestPEM(root), 0o600),
 		ServingCAFile:          writeFile(t, dir, "issuer.crt", issuerPEM, 0o600),
 		ServingCertificateFile: writeFile(t, dir, "server.crt", chain, 0o600),
-		ClientCAFile:           writeFile(t, dir, "client-ca.crt", issuerPEM, 0o600),
-		KubernetesCAFile:       filepath.Join(dir, "kube-ca.crt"),
-		KubernetesTokenFile:    filepath.Join(dir, "kube-token"),
-		ProbeTokenFile:         filepath.Join(dir, "probe-token"),
 		Lease: DatabaseDataLeaseClientConfig{
 			ClientKeyFile:          filepath.Join(dir, "lease.key"),
 			ClientCertificateFile:  filepath.Join(dir, "lease-client.crt"),

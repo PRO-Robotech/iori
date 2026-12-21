@@ -28,7 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
-// BaoDatabaseDataCertificateSourceConfig pins the API and the local iori-proxy
+// BaoDatabaseDataCertificateSourceConfig pins the API and the local iori-api
 // Pod. KubernetesTokenFile is the explicitly projected 600s API-audience
 // ServiceAccount token. The kubelet obtains it through TokenRequest. The
 // Kubernetes CA file and the two OpenBao Anchors contain only public CAs.
@@ -171,8 +171,7 @@ func (s *BaoDatabaseDataCertificateSource) readToken() (string, time.Time, error
 	}
 	token := string(bytes.TrimSpace(raw))
 	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
-	proxy := FoundationProxyReader().Role
-	if err != nil || actor.Namespace != proxy.Namespace || actor.ServiceAccount != proxy.ServiceAccount ||
+	if err != nil || actor.Namespace != databaseCertificateDataReaderNamespace || actor.ServiceAccount != databaseCertificateDataReaderAccount ||
 		actor.PodName != s.podName || actor.PodUID != s.podUID || !jwsv1.ValidJTI(actor.UID) {
 		return "", time.Time{}, errDatabaseKubernetesToken
 	}

@@ -100,7 +100,7 @@ func (q *ObservationQueue) Observe(ctx context.Context, request []byte) ([]byte,
 // ServeHTTP serves one reverse observation exchange. The enclosing listener
 // authenticates the exact controller peer and checks the endpoint path.
 func (q *ObservationQueue) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !validObservationEnvelope(r) {
+	if !ValidExchangeRequest(r) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -152,7 +152,9 @@ func (q *ObservationQueue) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func validObservationEnvelope(r *http.Request) bool {
+// ValidExchangeRequest checks the transport envelope for ExchangeLines.
+// Each endpoint must authenticate its peer and limit the number and size of its frames.
+func ValidExchangeRequest(r *http.Request) bool {
 	if r.Method != http.MethodPost || r.ProtoMajor != 2 || r.TLS == nil ||
 		r.TLS.Version != tls.VersionTLS13 || r.TLS.NegotiatedProtocol != "h2" ||
 		r.Body == nil || r.ContentLength != -1 || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
@@ -327,9 +329,6 @@ func (c *Client) pullObservation(ctx context.Context, observe func(context.Conte
 			}
 		},
 	})
-	if c.cancelDialWithRequest {
-		ctx = context.WithValue(ctx, ownerDialRequestKey{}, ctx)
-	}
 	var work context.Context
 	var workDeadline time.Time
 	var finishWork func()

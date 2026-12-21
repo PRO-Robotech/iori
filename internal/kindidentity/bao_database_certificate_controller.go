@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	databaseCertificateRequesterNamespace = "prt-cert-manager"
-	databaseCertificateRequesterAccount   = "cert-manager"
+	databaseCertificateRequesterNamespace  = "prt-cert-manager"
+	databaseCertificateRequesterAccount    = "cert-manager"
+	databaseCertificateDataReaderNamespace = databaseDataCertificateNamespace
+	databaseCertificateDataReaderAccount   = "iori-api"
 )
 
 // ErrBaoDatabaseCertificatePending means the expected Kubernetes objects or
@@ -32,11 +34,11 @@ const (
 var ErrBaoDatabaseCertificatePending = errors.New("OpenBao database data certificate issuance is pending")
 
 // BaoDatabaseCertificateControllerConfig pins the projected platform controller
-// Pod, cert-manager and iori-proxy ServiceAccounts, and OpenBao trust for issuance.
+// Pod, cert-manager and iori-api ServiceAccounts, and OpenBao trust for issuance.
 type BaoDatabaseCertificateControllerConfig struct {
 	KubernetesCAFile, KubernetesTokenFile string
 	PodName, PodUID, CertManagerUID       string
-	ProxyUID                              string
+	DataReaderUID                         string
 	D5IssuerID, KubernetesAccessor        string
 	OpenBaoTLSCA                          []byte
 	Anchors                               map[string]string
@@ -46,7 +48,7 @@ type BaoDatabaseCertificateControllerConfig struct {
 
 // ReconcileBaoDatabaseCertificate creates or verifies the Certificate and its
 // owned Kubernetes resources. A verified public issuance permits the exact
-// TLS Secret GET grant to iori-proxy.
+// TLS Secret GET grant to iori-api.
 func ReconcileBaoDatabaseCertificate(ctx context.Context, cfg BaoDatabaseCertificateControllerConfig,
 	publication dborderowner.Publication, plan BaoDatabaseDataPKIPlan,
 ) (DatabaseDataEnrollmentDesired, error) {
@@ -66,7 +68,7 @@ func runDatabaseCertificateController(ctx context.Context, cfg BaoDatabaseCertif
 ) (DatabaseDataEnrollmentDesired, error) {
 	var none DatabaseDataEnrollmentDesired
 	if ctx == nil || ctx.Err() != nil || cfg.Confirm == nil || !jwsv1.ValidJTI(cfg.CertManagerUID) ||
-		!jwsv1.ValidJTI(cfg.ProxyUID) || cfg.ProxyUID == cfg.CertManagerUID ||
+		!jwsv1.ValidJTI(cfg.DataReaderUID) || cfg.DataReaderUID == cfg.CertManagerUID ||
 		cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) {
 		return none, errDatabaseDataCertificate
 	}
@@ -117,7 +119,7 @@ func reconcileDatabaseCertificateObjects(ctx context.Context, cfg BaoDatabaseCer
 	if err != nil {
 		return none, err
 	}
-	if certificate.uid == cfg.CertManagerUID || certificate.uid == cfg.ProxyUID {
+	if certificate.uid == cfg.CertManagerUID || certificate.uid == cfg.DataReaderUID {
 		return none, errDatabaseDataCertificate
 	}
 	checkOwnedWrite := func(ctx context.Context) (time.Time, error) {
@@ -130,7 +132,7 @@ func reconcileDatabaseCertificateObjects(ctx context.Context, cfg BaoDatabaseCer
 		return checkFresh(ctx)
 	}
 	objects := databaseCertificateControllerChildren(want, plan, certificate.uid)
-	uids := map[string]bool{certificate.uid: true, cfg.CertManagerUID: true, cfg.ProxyUID: true}
+	uids := map[string]bool{certificate.uid: true, cfg.CertManagerUID: true, cfg.DataReaderUID: true}
 	var observed [4]databaseCertificateControllerObservation
 	for i, obj := range objects {
 		result, err := ensureDatabaseCertificateObject(ctx, kube, obj, create, checkOwnedWrite)
@@ -180,13 +182,12 @@ func reconcileDatabaseCertificateObjects(ctx context.Context, cfg BaoDatabaseCer
 		if err := verifyDatabaseCertificateRequester(ctx, kube, cfg.CertManagerUID); err != nil {
 			return time.Time{}, err
 		}
-		proxy := FoundationProxyReader().Role
-		if err := verifyDatabaseCertificateServiceAccount(ctx, kube, proxy.Namespace, proxy.ServiceAccount, cfg.ProxyUID); err != nil {
+		if err := verifyDatabaseCertificateServiceAccount(ctx, kube, databaseCertificateDataReaderNamespace, databaseCertificateDataReaderAccount, cfg.DataReaderUID); err != nil {
 			return time.Time{}, err
 		}
 		return checkFresh(ctx)
 	}
-	if err := reconcileDatabaseCertificateReadGrant(ctx, kube, want, current.uid, cfg.ProxyUID, uids, create, checkGrant); err != nil {
+	if err := reconcileDatabaseCertificateReadGrant(ctx, kube, want, current.uid, cfg.DataReaderUID, uids, create, checkGrant); err != nil {
 		return none, err
 	}
 	if err := databaseEnrollmentContextErr(ctx); err != nil {

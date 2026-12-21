@@ -58,3 +58,9 @@ func TestOpenBaoDatabaseDataIssuerValidatesFenceLease(t *testing.T) {
 		})
 	}
 }
+
+// lease keeps the fence-only fixtures independent of the subsequent login.
+func (i *openBaoDatabaseDataIssuer) lease(ctx context.Context, pin OpenBaoDatabaseDataFencePin) (time.Time, error) {
+	signed, err := i.readFenceLease(ctx, OpenBaoDatabaseDataFenceRequest{Pin: pin, Challenge: [32]byte{1}})
+	return signed.Lease.ValidUntil, err
+}

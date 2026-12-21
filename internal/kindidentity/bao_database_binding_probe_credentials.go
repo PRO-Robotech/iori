@@ -9,11 +9,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
-// BaoDatabaseBindingCredentials is the proxy credential source for exactly
-// one pinned native metadata enrollment.
+// BaoDatabaseBindingCredentials gives the infrastructure controller readback
+// and issuance credentials for one pinned native metadata enrollment.
 type BaoDatabaseBindingCredentials struct {
 	plan  databaseBindingProbePlan
-	proxy *databaseProxyProbeLogin
+	probe *databaseProbeLogin
 }
 
 func NewBaoDatabaseBindingCredentials(cfg BaoDatabaseDataProbeCredentialsConfig, pin dborderowner.OpenBaoBindingFenceRequest) (*BaoDatabaseBindingCredentials, error) {
@@ -21,16 +21,16 @@ func NewBaoDatabaseBindingCredentials(cfg BaoDatabaseDataProbeCredentialsConfig,
 	if err != nil {
 		return nil, err
 	}
-	proxy, err := newDatabaseProxyProbeLogin(cfg, DatabaseBindingProbeAudience)
+	probe, err := newDatabaseProbeLogin(cfg, databaseBindingProbeAuth())
 	if err != nil {
 		return nil, err
 	}
-	return &BaoDatabaseBindingCredentials{plan: plan, proxy: proxy}, nil
+	return &BaoDatabaseBindingCredentials{plan: plan, probe: probe}, nil
 }
 
 func (c *BaoDatabaseBindingCredentials) Close() {
-	if c != nil && c.proxy != nil {
-		c.proxy.http.CloseIdleConnections()
+	if c != nil && c.probe != nil {
+		c.probe.http.CloseIdleConnections()
 	}
 }
 
@@ -43,7 +43,7 @@ func (c *BaoDatabaseBindingCredentials) ReadCredential(ctx context.Context, entr
 	}
 	for _, route := range c.plan.readRoutes() {
 		if route.path == path {
-			return c.proxy.login(ctx, c.plan.probeRoleName(databaseBindingReadRolePrefix, route), route, 1)
+			return c.probe.login(ctx, c.plan.probeRoleName(databaseBindingReadRolePrefix, route), route, 1)
 		}
 	}
 	return dborderowner.OpenBaoBindingEnrollmentCredential{}, dborderowner.ErrUnavailable
@@ -59,7 +59,7 @@ func (c *BaoDatabaseBindingCredentials) Credential(ctx context.Context, entry db
 		return none, dborderowner.ErrUnavailable
 	}
 	route := c.plan.issue
-	credential, err := c.proxy.login(ctx, c.plan.probeRoleName(databaseBindingIssueRolePrefix, route), route, 0)
+	credential, err := c.probe.login(ctx, c.plan.probeRoleName(databaseBindingIssueRolePrefix, route), route, 0)
 	if err != nil {
 		return none, err
 	}
@@ -67,5 +67,5 @@ func (c *BaoDatabaseBindingCredentials) Credential(ctx context.Context, entry db
 }
 
 func (c *BaoDatabaseBindingCredentials) matches(ctx context.Context, entry dborderowner.OpenBaoBindingIssuerEnrollment) bool {
-	return c != nil && c.proxy != nil && ctx != nil && ctx.Err() == nil && entry == c.plan.pin.Enrollment.Enrollment
+	return c != nil && c.probe != nil && ctx != nil && ctx.Err() == nil && entry == c.plan.pin.Enrollment.Enrollment
 }

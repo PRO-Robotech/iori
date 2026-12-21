@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"maps"
 	"math/big"
@@ -67,7 +68,7 @@ func TestBaoDatabaseDataCertificateSource(t *testing.T) {
 	f := newDatabaseDataCertificateFixture(t)
 	dir := t.TempDir()
 	cfg := BaoDatabaseDataCertificateSourceConfig{KubernetesOrigin: "https://kubernetes.example:6443", KubernetesCAFile: filepath.Join(dir, "api-ca.crt"),
-		KubernetesTokenFile: filepath.Join(dir, "token"), PodName: "iori-proxy-1", PodUID: kindPKITestID(20), Anchors: f.anchors}
+		KubernetesTokenFile: filepath.Join(dir, "token"), PodName: "iori-api-1", PodUID: kindPKITestID(20), Anchors: f.anchors}
 	writeDatabaseTokenFixture(t, cfg.KubernetesCAFile, f.anchors["root.crt"])
 	source, err := NewBaoDatabaseDataCertificateSource(cfg)
 	if err != nil {
@@ -82,9 +83,9 @@ func TestBaoDatabaseDataCertificateSource(t *testing.T) {
 	changeToken := func(change func(map[string]any)) string {
 		t.Helper()
 		token := databaseTokenTestJWT(t, time.Now(), kubernetesIssuer, func(claims map[string]any) {
-			claims["sub"] = "system:serviceaccount:prt-iori:iori-proxy"
+			claims["sub"] = "system:serviceaccount:prt-iori:iori-api"
 			claims["kubernetes.io"] = map[string]any{"namespace": "prt-iori",
-				"serviceaccount": map[string]string{"name": "iori-proxy", "uid": kindPKITestID(21)},
+				"serviceaccount": map[string]string{"name": "iori-api", "uid": kindPKITestID(21)},
 				"pod":            map[string]string{"name": cfg.PodName, "uid": cfg.PodUID}}
 			if change != nil {
 				change(claims)
@@ -168,6 +169,17 @@ func TestBaoDatabaseDataCertificateSource(t *testing.T) {
 	})
 	if got, err := source.LoadCertificate(t.Context(), f.entry); err == nil || got.PrivateKey != nil || calls != callsBefore {
 		t.Fatal("wrong audience reached the Kubernetes API")
+	}
+	for _, account := range []string{"iori-proxy", "foreign-reader"} {
+		changeToken(func(claims map[string]any) {
+			claims["sub"] = "system:serviceaccount:prt-iori:" + account
+			identity := claims["kubernetes.io"].(map[string]any)
+			identity["serviceaccount"] = map[string]string{"name": account, "uid": kindPKITestID(21)}
+		})
+		if got, err := source.LoadCertificate(t.Context(), f.entry); !errors.Is(err, errDatabaseKubernetesToken) ||
+			got.PrivateKey != nil || calls != callsBefore {
+			t.Fatalf("%s identity reached the Kubernetes API: %v", account, err)
+		}
 	}
 	credential = changeToken(nil)
 	incomplete := f.entry

@@ -69,6 +69,7 @@ func TestExchangeLinesLiveRecheck(t *testing.T) {
 			})
 			cfg.MinTLSVersion = tls.VersionTLS13
 			cfg.RequireHTTP2 = true
+			cfg.CancelDialWithRequest = true
 			cfg.Timeout = 3 * time.Second
 			c, err := New(cfg)
 			if err != nil {

@@ -44,7 +44,8 @@ type databaseBindingEnrollmentPlan struct {
 }
 
 // ReconcileBaoDatabaseBindingEnrollment installs the immutable native
-// metadata role and ACL, followed by the proxy's readback and issuer roles.
+// metadata role and ACL, followed by the infrastructure controller's
+// readback and issuer roles.
 // Each side effect requires a fresh confirmation of the published pin.
 func ReconcileBaoDatabaseBindingEnrollment(ctx context.Context, cfg DatabaseBindingEnrollmentReconcileConfig, pin dborderowner.OpenBaoBindingFenceRequest) error {
 	if ctx == nil || ctx.Err() != nil || cfg.Confirm == nil || cfg.KubernetesJWT == nil {

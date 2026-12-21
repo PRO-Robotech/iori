@@ -24,6 +24,7 @@ import (
 
 const (
 	WorkloadObservationPath   = "/internal/iori/v1/workload-observations"
+	DatabaseLoginPath         = "/internal/iori/v1/database-data-login"
 	WorkloadObservationCaller = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
 )
 
@@ -133,11 +134,11 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 
 func workloadObservationRoutes(base, observations http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != WorkloadObservationPath {
+		if r.URL.Path != WorkloadObservationPath && r.URL.Path != DatabaseLoginPath {
 			base.ServeHTTP(w, r)
 			return
 		}
-		if observations == nil || r.RequestURI != WorkloadObservationPath {
+		if observations == nil || r.RequestURI != r.URL.Path {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}

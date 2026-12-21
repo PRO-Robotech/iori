@@ -48,7 +48,7 @@
       "iam" "iori-proxy-to-kaname-client" "binding" "iori-proxy-to-database-binding-lease-client"
       "data" "iori-proxy-to-database-data-lease-client" -}}
 {{- $cas := dict "metadata-client-ca.crt" "proxy-client" "backend-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server"
-      "openbao-serving-ca.crt" "openbao-server" "openbao-data-client-ca.crt" "d5-binding-client" -}}
+      "openbao-serving-ca.crt" "openbao-server" -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" $leaves "authorities" $cas) | fromJsonArray -}}
 {{- $sources = concat $sources (include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt") | fromJsonArray) -}}
 {{- /* Only public key pins cross owner boundaries. Each remote server
@@ -68,10 +68,6 @@
 {{- end -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-d5-lease-key" "items" (list (dict "key" "ed25519" "path" "lease-public.ed25519")))) -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-api-config" "items" (list (dict "key" "kaname-api.pb" "path" "kaname-api.pb")))) -}}
-{{- range $purpose := list "binding" "data" -}}
-  {{- $sources = append $sources (dict "serviceAccountToken" (dict "audience" (printf "iori://kind/iori-database-%s-probe" $purpose)
-        "path" (printf "%s-probe-token" $purpose) "expirationSeconds" 600)) -}}
-{{- end -}}
 {{- $tls := dict -}}
 {{- range $role, $ca := dict "verifier" "backend-ca.crt" "provider" "backend-ca.crt" "registration" "kaname-ca.crt" "iam" "kaname-ca.crt" -}}
   {{- $_ := set $tls $role (dict "certificateFile" (printf "%s/%s.crt" $mount $role) "keyFile" (printf "%s/%s.key" $mount $role)
@@ -96,15 +92,13 @@
       "leasePublicKeyFile" (printf "%s/lease-public.ed25519" $mount)
       "clientCertificateFile" (printf "%s/data.crt" $mount) "clientKeyFile" (printf "%s/data.key" $mount) -}}
 {{- $data := dict "vaultPathPrefix" (printf "%s/data/orders" (include "iori.databaseBindingMount" $root)) "rootCAFile" (printf "%s/openbao-root.crt" $mount)
-      "servingCAFile" (printf "%s/openbao-serving-ca.crt" $mount) "servingCertificateSource" "tls"
-      "clientCAFile" (printf "%s/openbao-data-client-ca.crt" $mount) "kubernetesCAFile" (printf "%s/kube-ca.crt" $mount)
-      "kubernetesTokenFile" (printf "%s/kube-token" $mount) "probeTokenFile" (printf "%s/data-probe-token" $mount) "lease" $lease -}}
+      "servingCAFile" (printf "%s/openbao-serving-ca.crt" $mount) "servingCertificateSource" "tls" "lease" $lease -}}
 {{- $cfg := dict "version" 1 "installationId" $root.Values.installationId "componentId" $values.componentId
       "guardConfigFile" (printf "%s/config.json" .guard.mount) "kaname" $kaname "iam" $iam
       "modelRevision" $pins.modelRevision "modelDigest" $pins.modelDigest "metadataListen" $metadataListen
       "metadataPeers" $peers "metadataVerifier" (dict "origin" $metadataOrigin "peerUri" $proxyURI "tls" $tls.verifier)
       "provider" (dict "origin" $providerOrigin "peerUri" (include "iori.databaseProviderURI" $root) "tls" $tls.provider)
-      "servingPinsDirectory" $mount "bindingProbeTokenFile" (printf "%s/binding-probe-token" $mount)
+      "servingPinsDirectory" $mount
       "bindingClientCertificateFile" (printf "%s/binding.crt" $mount) "bindingClientKeyFile" (printf "%s/binding.key" $mount) "data" $data -}}
 {{- $egress := list
       (dict "to" (list (dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" $root | fromJson))))

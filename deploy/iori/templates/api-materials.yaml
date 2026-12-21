@@ -15,8 +15,14 @@
 {{- if hasKey $config "workloadObservations" }}
   {{- fail "the unified Kind workload fence owns workloadObservations" }}
 {{- end }}
-{{- with include "iori.workloadFenceObservationNode" . }}
-  {{- $_ := set $config "workloadObservations" (dict "nodeName" .) }}
+{{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
+{{- if $workloadObservationNode }}
+  {{- $observations := dict "nodeName" $workloadObservationNode }}
+  {{- $databaseWorkload := .Values.proxy.databaseWorkload | default dict }}
+  {{- if $databaseWorkload.enabled }}
+    {{- $_ := set $observations "databaseComponent" $databaseWorkload.componentId }}
+  {{- end }}
+  {{- $_ := set $config "workloadObservations" $observations }}
 {{- end }}
 {{- $withdrawal := include "iori.apiEnvironmentWithdrawal" . | mustFromJson }}
 {{- if $withdrawal }}

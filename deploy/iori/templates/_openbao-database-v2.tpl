@@ -244,7 +244,7 @@ true
 {{- range $entry := list
        (dict "id" "broker-observers" "namespace" "prt-iori" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "iori-proxy" "iori-openbao-binding-lease"))
        (dict "id" "broker-auditor" "namespace" "prt-openbao" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "openbao-platform-controller"))
-       (dict "id" "platform-actors" "namespace" "prt-iori" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "iori-controller" "iori-proxy"))
+       (dict "id" "platform-actors" "namespace" "prt-iori" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "iori-controller" "iori-proxy" "iori-api"))
        (dict "id" "platform-certificate-requester" "namespace" "prt-cert-manager" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "cert-manager")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

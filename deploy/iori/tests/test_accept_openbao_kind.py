@@ -548,6 +548,16 @@ class APIMigrationIsolationTest(unittest.TestCase):
         migration = {"name": "iori-migrate", "image": "api",
                      "args": ["migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt"],
                      "volumeMounts": [{"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True}]}
+        probe_projection = {"defaultMode": 0o440, "sources": [
+            {"serviceAccountToken": {"audience": "iori://kind/iori-database-data-probe",
+                                     "path": "data-probe-token", "expirationSeconds": 600}},
+            {"serviceAccountToken": {"audience": "iori://kind/iori-database-binding-probe",
+                                     "path": "binding-probe-token", "expirationSeconds": 600}},
+            {"configMap": {"name": "trust-openbao-root", "items": [{"key": "ca.crt", "path": "openbao-root.crt"}]}},
+            {"configMap": {"name": "trust-openbao-server", "items": [{"key": "ca.crt", "path": "openbao-serving-ca.crt"}]}},
+            {"configMap": {"name": "trust-d5-binding-client", "items": [{"key": "ca.crt", "path": "openbao-data-client-ca.crt"}]}},
+            {"configMap": {"name": "iori-d5-lease-key", "items": [{"key": "ed25519", "path": "lease-public.ed25519"}]}},
+        ]}
         pod = {"metadata": {"uid": "one"}, "spec": {
             "serviceAccountName": "iori-api", "automountServiceAccountToken": False,
             "containers": [
@@ -555,13 +565,17 @@ class APIMigrationIsolationTest(unittest.TestCase):
                     {"name": "infrastructure-control", "mountPath": "/run/iori/control"}]},
                 {"name": "iori-infrastructure-controller", "image": "api",
                  "args": ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"],
+                 "env": [
+                     {"name": "IORI_CONTROLLER_POD_NAME", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}},
+                     {"name": "IORI_CONTROLLER_POD_UID", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"}}}],
                  "volumeMounts": [
                      {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
                      {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
                      {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}]}],
             "initContainers": [{"name": "openbao-agent"}, migration],
             "volumes": [{"name": "migration-material", "projected": projection},
-                        {"name": "cnpg-writer-fence", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]},
+                        {"name": "cnpg-writer-fence", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}},
+                        {"name": "infrastructure-control-input", "projected": probe_projection}]},
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
                        "initContainerStatuses": [{"name": "iori-migrate", "state": {"terminated": {"exitCode": 0}}}]}}
         def read(*args):
@@ -570,9 +584,22 @@ class APIMigrationIsolationTest(unittest.TestCase):
         other = deepcopy(pod)
         other["metadata"]["uid"] = "two"
         acceptance.verify_api_migrations(read)
+
+        def reject(fault):
+            nonlocal other
+            other = deepcopy(pod)
+            other["metadata"]["uid"] = "two"
+            fault(other["spec"])
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_api_migrations(read)
+
         for fault in (
             lambda s: s["containers"][0]["volumeMounts"].append({"name": "cnpg-writer-fence"}),
+            lambda s: s["containers"][0]["volumeMounts"].append({"name": "infrastructure-control-input"}),
+            lambda s: s["initContainers"][0].update(volumeMounts=[{"name": "infrastructure-control-input"}]),
             lambda s: s["containers"][1]["volumeMounts"].append({"name": "migration-material"}),
+            lambda s: s["containers"][1]["env"].pop(),
+            lambda s: s["volumes"][-1]["projected"]["sources"].pop(),
             lambda s: s.update(shareProcessNamespace=True),
             lambda s: s["containers"].pop(),
             lambda s: s["initContainers"][-1]["args"].append("--require-wal"),
@@ -583,11 +610,29 @@ class APIMigrationIsolationTest(unittest.TestCase):
             lambda s: s["volumes"].append({"name": "database-clients"}),
             lambda s: s.update(automountServiceAccountToken=True),
         ):
-            other = deepcopy(pod)
-            other["metadata"]["uid"] = "two"
-            fault(other["spec"])
-            with self.assertRaises(acceptance.AcceptanceFailure):
-                acceptance.verify_api_migrations(read)
+            reject(fault)
+        for index, purpose in enumerate(("data", "binding")):
+            with self.subTest(probe=purpose):
+                reject(lambda s: s["volumes"][-1]["projected"]["sources"].pop(index))
+                reject(lambda s: s["volumes"][-1]["projected"]["sources"][index]["serviceAccountToken"]
+                       .update(expirationSeconds=3600))
+                reject(lambda s: s["volumes"][1]["projected"]["sources"].append(
+                    deepcopy(probe_projection["sources"][index])))
+
+    def test_proxy_cannot_project_database_probes(self):
+        sources = [{"serviceAccountToken": {"path": "kube-token", "expirationSeconds": 600}}]
+        pod = {"spec": {"volumes": [{"name": "openbao-database-workload", "projected": {"sources": sources}}]}}
+        read = Mock(return_value={"items": [pod]})
+        acceptance.verify_proxy_database_probe_isolation(read)
+        read.assert_called_once_with("-n", "prt-iori", "get", "pods", "-l",
+                                     "app.kubernetes.io/name=iori-proxy,app.kubernetes.io/instance=iori-proxy")
+        for purpose in ("data", "binding"):
+            for token in ({"audience": f"iori://kind/iori-database-{purpose}-probe", "path": "renamed-token"},
+                          {"audience": "iori://kind/unrelated", "path": f"{purpose}-probe-token"}):
+                with self.subTest(token=token), self.assertRaises(acceptance.AcceptanceFailure):
+                    sources.append({"serviceAccountToken": token})
+                    acceptance.verify_proxy_database_probe_isolation(read)
+                sources.pop()
 
 
 class PublicGatewayTest(unittest.TestCase):

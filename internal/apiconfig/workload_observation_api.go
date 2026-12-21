@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -30,7 +31,8 @@ const (
 )
 
 type workloadObservationSettings struct {
-	NodeName string `json:"nodeName"`
+	NodeName          string `json:"nodeName"`
+	DatabaseComponent string `json:"databaseComponent,omitempty"`
 }
 
 // The API and its infrastructure controller derive this scope independently
@@ -190,20 +192,22 @@ func (c Config) attachWorkloadObservations(ctx context.Context, projection *apir
 		projection.Listener.Addr != cnpgKindWriterFenceAddress || projection.WorkloadObservations != nil {
 		return workloadfence.ErrInvalid
 	}
-	projection.WorkloadObservations = &workloadObservationAPI{lifetime: ctx, scope: scope, tasks: tasks, slots: make(chan struct{}, 8)}
+	projection.WorkloadObservations = &workloadObservationAPI{lifetime: ctx, scope: scope, databaseComponent: c.WorkloadObservations.DatabaseComponent, tasks: tasks, slots: make(chan struct{}, 8)}
 	return nil
 }
 
 type workloadObservationAPI struct {
-	lifetime context.Context
-	scope    workloadFactScope
-	tasks    *controlpull.Queue
-	slots    chan struct{}
+	databaseComponent string
+	lifetime          context.Context
+	scope             workloadFactScope
+	tasks             *controlpull.Queue
+	slots             chan struct{}
 }
 
 func (a *workloadObservationAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.RequestURI != apiruntime.WorkloadObservationPath || r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
+	if (r.RequestURI != apiruntime.WorkloadObservationPath && r.RequestURI != apiruntime.DatabaseLoginPath) ||
+		r.TLS == nil || r.TLS.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
 		!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], apiruntime.WorkloadObservationCaller) {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -213,6 +217,10 @@ func (a *workloadObservationAPI) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		defer func() { <-a.slots }()
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.RequestURI == apiruntime.DatabaseLoginPath {
+		a.serveDatabaseLogin(w, r)
 		return
 	}
 	var q workloadFactRequest

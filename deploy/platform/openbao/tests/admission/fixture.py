@@ -239,12 +239,14 @@ def rbac_cases(cases):
              "uid": "11111111-2222-4333-8444-555555555555"}
     annotations = {"iori.pro-robotech.io/database-data-enrollment-sha256": "a" * 64,
                    "iori.pro-robotech.io/database-data-publication": "sha256:" + "b" * 64}
-    proxy_pin = "iori.pro-robotech.io/database-data-proxy-uid"
+    data_reader_pin = "iori.pro-robotech.io/database-data-reader-uid"
+    old_proxy_pin = "iori.pro-robotech.io/database-data-proxy-uid"
+    data_reader_uid = "11111111-2222-4333-8444-555555555556"
     for name, resource, verb, account, namespace in (
         (SIGNER, "serviceaccounts/token", "create", "cert-manager", "prt-cert-manager"),
-        (CERTIFICATE, "secrets", "get", "iori-proxy", "prt-iori"),
+        (CERTIFICATE, "secrets", "get", "iori-api", "prt-iori"),
     ):
-        pins = {**annotations, proxy_pin: "11111111-2222-4333-8444-555555555556"} if name == CERTIFICATE else annotations
+        pins = {**annotations, data_reader_pin: data_reader_uid} if name == CERTIFICATE else annotations
         metadata = {"name": name, "ownerReferences": [owner], "annotations": pins}
         role = {"metadata": metadata, "rules": [
             {"apiGroups": [""], "resourceNames": [name], "resources": [resource], "verbs": [verb]},
@@ -270,8 +272,10 @@ def rbac_cases(cases):
             add(f"{family} extra annotation {resource}", family, "deny", CONTROLLER,
                 changing(obj, "metadata.annotations", {**pins, "example.org/other": "anything"}))
             if name == CERTIFICATE:
-                add(f"{family} TLS grant requires proxy UID", family, "deny", CONTROLLER,
-                    changing(obj, "metadata.annotations", {**pins, proxy_pin: "foreign"}))
+                add(f"{family} TLS grant requires a valid data reader UID", family, "deny", CONTROLLER,
+                    changing(obj, "metadata.annotations", {**pins, data_reader_pin: "foreign"}))
+                add(f"{family} TLS grant rejects the old proxy UID annotation", family, "deny", CONTROLLER,
+                    changing(obj, "metadata.annotations", {**annotations, old_proxy_pin: data_reader_uid}))
             add(f"{family} GC {resource}", family, "allow", "system:serviceaccount:kube-system:generic-garbage-collector",
                 old=obj, operation="DELETE")
             add(f"{family} teardown {resource}", family, "allow", "system:serviceaccount:kube-system:namespace-controller",
@@ -279,6 +283,9 @@ def rbac_cases(cases):
         add(f"non-reserved alias {resource}", "rolebindings", "deny", OTHER, changing(binding, "metadata.name", "other"))
         add(f"different subject {resource}", "rolebindings", "deny", CONTROLLER,
             changing(binding, "subjects", [{**subject, "namespace": "other"}]))
+        if name == CERTIFICATE:
+            add("TLS grant rejects the former proxy subject", "rolebindings", "deny", CONTROLLER,
+                changing(binding, "subjects", [{**subject, "name": "iori-proxy"}]))
         add(f"additional subject {resource}", "rolebindings", "deny", CONTROLLER,
             changing(binding, "subjects", [subject, subject]))
         add(f"self binding {resource}", "rolebindings", "deny", CONTROLLER,

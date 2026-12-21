@@ -36,7 +36,7 @@ type baoDatabaseControllerProfile struct {
 	VaultPathPrefix      string                              `json:"vaultPathPrefix"`
 	OpenBaoServerSPKIPin string                              `json:"openBaoServerSpkiSha256"`
 	CertManagerUID       string                              `json:"certManagerUid"`
-	ProxyUID             string                              `json:"proxyUid"`
+	DataReaderUID        string                              `json:"dataReaderUid"`
 	Kubernetes           *DatabaseV2RuntimeKubernetes        `json:"kubernetes,omitempty"`
 	Directory            baoDatabaseControllerDirectoryTLS   `json:"directory"`
 	Scopes               []baoDatabaseControllerScopeProfile `json:"scopes,omitempty"`
@@ -134,17 +134,17 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 		return false
 	}
 	paths := []string{profileFile, directory.CAFile, directory.ClientCertificateFile, directory.ClientKeyFile}
-	certManager, proxy := p.CertManagerUID, p.ProxyUID
+	certManager, dataReader := p.CertManagerUID, p.DataReaderUID
 	if projected {
 		return p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion && p.Scopes == nil &&
 			directory.Origin == DatabaseEnrollmentDirectoryOrigin && directory.PeerURI == DatabaseEnrollmentDirectoryServerURI &&
-			directory.PeerSPKISHA256 == "" && certManager == "" && proxy == "" && p.Kubernetes.Valid() &&
+			directory.PeerSPKISHA256 == "" && certManager == "" && dataReader == "" && p.Kubernetes.Valid() &&
 			databaseOfferMaterialPaths(append(paths, p.Kubernetes.CAFile, p.Kubernetes.TokenFile)...)
 	}
-	publicationIdentities := jwsv1.ValidJTI(certManager) && jwsv1.ValidJTI(proxy) && certManager != proxy
+	publicationIdentities := jwsv1.ValidJTI(certManager) && jwsv1.ValidJTI(dataReader) && certManager != dataReader
 	switch p.EnrollmentVersion {
 	case DatabaseEnrollmentKubernetesVersion:
-		return p.Scopes == nil && (publicationIdentities || (certManager == "" && proxy == "")) && databaseOfferMaterialPaths(paths...)
+		return p.Scopes == nil && (publicationIdentities || (certManager == "" && dataReader == "")) && databaseOfferMaterialPaths(paths...)
 	case 0, 1:
 		if !publicationIdentities {
 			return false
@@ -179,11 +179,11 @@ func (p *baoDatabaseControllerProfile) resolveInstalledIdentity(ctx context.Cont
 	if err != nil {
 		return dborderowner.ErrUnavailable
 	}
-	proxy, err := p.Kubernetes.RoleUID(ctx, DatabaseCurrentBindingValues)
-	if err != nil || certManager == proxy {
+	dataReader, err := p.Kubernetes.dataReaderUID(ctx)
+	if err != nil || certManager == dataReader {
 		return dborderowner.ErrUnavailable
 	}
-	p.Directory.PeerSPKISHA256, p.CertManagerUID, p.ProxyUID = peer, certManager, proxy
+	p.Directory.PeerSPKISHA256, p.CertManagerUID, p.DataReaderUID = peer, certManager, dataReader
 	return nil
 }
 

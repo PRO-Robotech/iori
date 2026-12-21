@@ -11,12 +11,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"net"
 	"net/url"
-	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
@@ -28,8 +25,8 @@ import (
 
 const databaseOpenBaoTLSCertificate = "tls"
 
-// The Kubernetes API and OpenBao require two independent projected tokens
-// of iori-proxy. Only the Kubernetes API can serve the named TLS key.
+// The proxy authenticates the OpenBao peer and the lease owner. The client
+// certificate, Kubernetes connection and probe credentials stay on the controller.
 type databaseDataProfileConfig struct {
 	leaseEnrollment          *databaseServerEnrollment
 	VaultPathPrefix          string                        `json:"vaultPathPrefix"`
@@ -37,10 +34,6 @@ type databaseDataProfileConfig struct {
 	ServingCAFile            string                        `json:"servingCAFile"`
 	ServingCertificateSource string                        `json:"servingCertificateSource,omitempty"`
 	ServingCertificateFile   string                        `json:"servingCertificateFile,omitempty"`
-	ClientCAFile             string                        `json:"clientCAFile"`
-	KubernetesCAFile         string                        `json:"kubernetesCAFile"`
-	KubernetesTokenFile      string                        `json:"kubernetesTokenFile"`
-	ProbeTokenFile           string                        `json:"probeTokenFile"`
 	Lease                    DatabaseDataLeaseClientConfig `json:"lease"`
 }
 
@@ -54,7 +47,6 @@ func (c databaseDataProfileConfig) leaseMaterial() string {
 type databaseDataTrust struct {
 	roots     *x509.CertPool
 	serverPin [sha256.Size]byte
-	anchors   map[string]string
 }
 
 func (c databaseDataProfileConfig) trust(ctx context.Context, upstream vaultRouteUpstream, budget time.Duration) (databaseDataTrust, error) {
@@ -62,8 +54,8 @@ func (c databaseDataProfileConfig) trust(ctx context.Context, upstream vaultRout
 	if ctx == nil || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	caFiles := [...]string{c.RootCAFile, c.ServingCAFile, c.ClientCAFile}
-	paths := append(caFiles[:], c.KubernetesCAFile, c.KubernetesTokenFile, c.ProbeTokenFile,
+	caFiles := [...]string{c.RootCAFile, c.ServingCAFile}
+	paths := append(caFiles[:],
 		c.Lease.ClientKeyFile, c.Lease.ClientCertificateFile,
 		c.Lease.LeasePublicKeyFile, c.leaseMaterial())
 	switch c.ServingCertificateSource {
@@ -83,7 +75,7 @@ func (c databaseDataProfileConfig) trust(ctx context.Context, upstream vaultRout
 		}
 		seen[path] = true
 	}
-	if !validMaterialPath(upstream.CAFile) || upstream.CAFile == c.KubernetesTokenFile || upstream.CAFile == c.ProbeTokenFile ||
+	if !validMaterialPath(upstream.CAFile) ||
 		upstream.CAFile == c.Lease.ClientKeyFile || upstream.Namespace != "" || upstream.OpenBao == nil {
 		return none, dborderowner.ErrInvalid
 	}
@@ -103,13 +95,12 @@ func (c databaseDataProfileConfig) trust(ctx context.Context, upstream vaultRout
 			return none, dborderowner.ErrUnavailable
 		}
 	}
-	root, issuer, client := certificates[0], certificates[1], certificates[2]
+	root, issuer := certificates[0], certificates[1]
 	leaf, err := c.servingLeaf(ctx, origin, roots, issuer, root, budget)
 	if err != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	return databaseDataTrust{roots: roots, serverPin: sha256.Sum256(leaf.RawSubjectPublicKeyInfo),
-		anchors: map[string]string{"root.crt": string(root), "d5-binding-client.ca.crt": string(client)}}, nil
+	return databaseDataTrust{roots: roots, serverPin: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}, nil
 }
 
 func (c databaseDataProfileConfig) servingLeaf(ctx context.Context, origin *url.URL, roots *x509.CertPool, issuer, root []byte, budget time.Duration) (*x509.Certificate, error) {
@@ -170,7 +161,7 @@ func databaseOpenBaoServingPeer(ctx context.Context, address, host string, roots
 	return leaf, nil
 }
 
-func (c databaseDataProfileConfig) profile(ctx context.Context, cfg vaultWorkloadRouteConfiguration) (OpenDatabaseDataProfile, error) {
+func (c databaseDataProfileConfig) profile(cfg vaultWorkloadRouteConfiguration, client *workloadObservationClient) (OpenDatabaseDataProfile, error) {
 	if cfg.NativeObservation == nil || len(cfg.NativeObservation.DatabaseMounts) != 1 || cfg.InstallationID == "" {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -182,12 +173,11 @@ func (c databaseDataProfileConfig) profile(ctx context.Context, cfg vaultWorkloa
 		!prefix.Valid() || !strings.HasPrefix(c.VaultPathPrefix, mount+"/data/") || budget <= 0 {
 		return nil, dborderowner.ErrInvalid
 	}
-	pod, uid := os.Getenv("IORI_PROXY_POD_NAME"), os.Getenv("IORI_PROXY_POD_UID")
-	if pod == "" || uid == "" {
-		return nil, errors.New("database delivery requires the downward API identity of iori-proxy")
+	if mount != databaseLoginMount || primary.Origin != databaseLoginOrigin || primary.Namespace != "" || c.VaultPathPrefix != databaseLoginPrefix {
+		return nil, dborderowner.ErrInvalid
 	}
-	if _, err := c.trust(ctx, cfg.Vault, budget); err != nil {
-		return nil, err
+	if client == nil || client.exchangeLogin == nil {
+		return nil, dborderowner.ErrUnavailable
 	}
 	return func(ctx context.Context, scope dborderowner.Scope) (dborderowner.OpenBaoDatabaseDataIssuerConfig, func(), error) {
 		var none dborderowner.OpenBaoDatabaseDataIssuerConfig
@@ -207,26 +197,10 @@ func (c databaseDataProfileConfig) profile(ctx context.Context, cfg vaultWorkloa
 		if err != nil {
 			return none, nil, dborderowner.ErrUnavailable
 		}
-		certs, err := kindidentity.NewBaoDatabaseDataCertificateSource(kindidentity.BaoDatabaseDataCertificateSourceConfig{
-			KubernetesCAFile: c.KubernetesCAFile, KubernetesTokenFile: c.KubernetesTokenFile, PodName: pod, PodUID: uid, Anchors: trust.anchors})
-		if err != nil {
-			return none, nil, dborderowner.ErrUnavailable
-		}
-		probes, err := kindidentity.NewBaoDatabaseDataProbeCredentials(kindidentity.BaoDatabaseDataProbeCredentialsConfig{
-			Scope: scope, Vault: vault, RootCAs: trust.roots, ServerSPKISHA256: trust.serverPin, ProjectedTokenPath: c.ProbeTokenFile, VaultPathPrefix: c.VaultPathPrefix})
-		if err != nil {
-			certs.Close()
-			return none, nil, dborderowner.ErrUnavailable
-		}
-		closeProfile := sync.OnceFunc(func() { probes.Close(); certs.Close() })
-		if ctx.Err() != nil {
-			closeProfile()
-			return none, nil, dborderowner.ErrUnavailable
-		}
 		return dborderowner.OpenBaoDatabaseDataIssuerConfig{
 			Scope: scope, Vault: vault, VaultPathPrefix: c.VaultPathPrefix, PrimaryVaultNamespace: primary.Namespace,
 			ServerSPKISHA256: trust.serverPin, ResolveEnrollment: lease.ResolveEnrollment,
-			LoadCertificate: certs.LoadCertificate, ReadCredential: probes.ReadCredential, LeasePublicKey: lease.PublicKey(), ReadLease: lease.ReadLease,
-		}, closeProfile, nil
+			ControllerLogin: client.loginDatabase, LeasePublicKey: lease.PublicKey(), ReadLease: lease.ReadLease,
+		}, nil, nil
 	}, nil
 }

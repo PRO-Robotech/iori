@@ -242,7 +242,7 @@ func TestObservationEnvelopeRejection(t *testing.T) {
 		r.ContentLength = -1
 		r.Header.Set("Accept", observationMediaType)
 		r.Header.Set("Content-Type", observationMediaType)
-		if !validObservationEnvelope(r) {
+		if !ValidExchangeRequest(r) {
 			t.Fatal("test did not begin with a valid envelope")
 		}
 		change(r)

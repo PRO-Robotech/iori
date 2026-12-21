@@ -26,9 +26,10 @@ type workloadObservationEndpoint struct {
 }
 
 type workloadObservationClient struct {
-	scope   workloadFactScope
-	timeout time.Duration
-	post    func(context.Context, []byte) ([]byte, int, error)
+	scope         workloadFactScope
+	timeout       time.Duration
+	post          func(context.Context, []byte) ([]byte, int, error)
+	exchangeLogin func(context.Context, []byte, func([]byte) ([]byte, error)) error
 }
 
 func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope, error) {
@@ -55,7 +56,7 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 		return nil, err
 	}
 	owner, timeout := cfg.ControllerObservations.Owner, cfg.Timeout.Value()
-	open := func() (*ownerhttp.Client, error) {
+	open := func(path string) (*ownerhttp.Client, error) {
 		transport, err := loadWorkloadOwnerTransport(owner, workloadContinuityLifetime, owner.PeerURI)
 		leaf := transport.ClientCertificate.Leaf
 		if err != nil || !ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller) ||
@@ -63,28 +64,45 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 			!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
 			return nil, workloadfence.ErrDenied
 		}
-		transport.Path = apiruntime.WorkloadObservationPath
+		transport.Path = path
+		transport.RequireHTTP2 = path == apiruntime.DatabaseLoginPath
 		transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
 		transport.RequestLimit, transport.ResponseLimit = workloadFactLimit, workloadResultLimit
 		return ownerhttp.New(transport)
 	}
-	if _, err := open(); err != nil {
+	if _, err := open(apiruntime.WorkloadObservationPath); err != nil {
 		return nil, err
 	}
 	slots := make(chan struct{}, 8)
-	return &workloadObservationClient{scope: scope, timeout: timeout, post: func(ctx context.Context, raw []byte) ([]byte, int, error) {
+	get := func(ctx context.Context, path string) (*ownerhttp.Client, error) {
 		select {
 		case slots <- struct{}{}:
-			defer func() { <-slots }()
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return nil, ctx.Err()
 		}
-		client, err := open()
+		client, err := open(path)
 		if err != nil {
-			return nil, 0, err
+			<-slots
 		}
-		return client.PostStatus(ctx, raw)
-	}}, nil
+		return client, err
+	}
+	return &workloadObservationClient{scope: scope, timeout: timeout,
+		post: func(ctx context.Context, raw []byte) ([]byte, int, error) {
+			client, err := get(ctx, apiruntime.WorkloadObservationPath)
+			if err != nil {
+				return nil, 0, err
+			}
+			defer func() { <-slots }()
+			return client.PostStatus(ctx, raw)
+		},
+		exchangeLogin: func(ctx context.Context, first []byte, answer func([]byte) ([]byte, error)) error {
+			client, err := get(ctx, apiruntime.DatabaseLoginPath)
+			if err != nil {
+				return err
+			}
+			defer func() { <-slots }()
+			return client.ExchangeLines(ctx, first, answer)
+		}}, nil
 }
 
 func (c *workloadObservationClient) read(ctx context.Context, deployment *workloadFactDeployment, collection *workloadCollectionRequest) (workloadFactPublication, error) {

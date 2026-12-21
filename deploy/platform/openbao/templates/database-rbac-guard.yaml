@@ -7,7 +7,7 @@
 {{- $controller := "system:serviceaccount:prt-openbao:openbao-platform-controller" | quote -}}
 {{- $enrollment := "iori.pro-robotech.io/database-data-enrollment-sha256" -}}
 {{- $publication := "iori.pro-robotech.io/database-data-publication" -}}
-{{- $proxyUID := "iori.pro-robotech.io/database-data-proxy-uid" -}}
+{{- $dataReaderUID := "iori.pro-robotech.io/database-data-reader-uid" -}}
 {{- $uid := "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" -}}
 {{- range $resource := list "roles" "rolebindings" }}
 {{- $name := printf "openbao-database-%s.iori.pro-robotech.io" $resource }}
@@ -83,10 +83,10 @@ spec:
           '{{ $enrollment }}' in variables.annotations && '{{ $publication }}' in variables.annotations &&
           variables.annotations['{{ $enrollment }}'].matches('^[a-f0-9]{64}$') &&
           variables.annotations['{{ $publication }}'].matches('^sha256:[a-f0-9]{64}$') &&
-          (!variables.tlsGrant || ('{{ $proxyUID }}' in variables.annotations && variables.annotations['{{ $proxyUID }}'].matches({{ $uid | quote }})))
+          (!variables.tlsGrant || ('{{ $dataReaderUID }}' in variables.annotations && variables.annotations['{{ $dataReaderUID }}'].matches({{ $uid | quote }})))
         )
       reason: Forbidden
-      message: Database RBAC must identify the matching Certificate and enrollment, and the proxy UID for a TLS grant.
+      message: Database RBAC must identify the matching Certificate and enrollment, and the data reader UID for a TLS grant.
     {{- if eq $resource "roles" }}
     - expression: >-
         request.operation != 'CREATE' || (
@@ -110,7 +110,7 @@ spec:
             subject.kind == 'ServiceAccount' && 'namespace' in dyn(subject) &&
             (!has(subject.apiGroup) || subject.apiGroup == '') &&
             (variables.tlsGrant ?
-              dyn(subject)['namespace'] == 'prt-iori' && subject.name == 'iori-proxy' :
+              dyn(subject)['namespace'] == 'prt-iori' && subject.name == 'iori-api' :
               dyn(subject)['namespace'] == 'prt-cert-manager' && subject.name == 'cert-manager'))
         )
       reason: Forbidden

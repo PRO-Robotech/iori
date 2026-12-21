@@ -68,6 +68,10 @@
 {{- $imageImports := (.Values.kindApplication | default dict).enabled }}
 {{- $infrastructureController := or $cnpgWriterFence $imageImports }}
 {{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
+{{- $databaseWorkload := (.Values.proxy.databaseWorkload | default dict).enabled }}
+{{- if and $databaseWorkload (not $workloadObservationNode) }}
+  {{- fail "proxy.databaseWorkload requires the API workload observation profile" }}
+{{- end }}
 {{- if $imageImports }}
   {{- $lanes = append $lanes (dict "name" "image-imports" "port" 18443) }}
 {{- end }}
@@ -285,6 +289,13 @@ spec:
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
           args: [infrastructure-controller, --config, /var/run/iori/control-input/config.json]
+          {{- if $databaseWorkload }}
+          env:
+            - name: IORI_CONTROLLER_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: IORI_CONTROLLER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          {{- end }}
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 30m, memory: 32Mi}
@@ -313,6 +324,15 @@ spec:
               - secret:
                   name: {{ include "iori.apiCNPGKindWriterFenceServerCertificate" . | quote }}
                   items: [{key: tls.crt, path: server.crt}]
+              {{- end }}
+              {{- if $databaseWorkload }}
+              {{- include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt" "openbao-serving-ca.crt" "openbao-server.ca.crt"
+                  "openbao-data-client-ca.crt" "d5-binding-client.ca.crt") | fromJsonArray | toYaml | nindent 14 }}
+              - serviceAccountToken: {audience: "iori://kind/iori-database-data-probe", path: data-probe-token, expirationSeconds: 600}
+              - serviceAccountToken: {audience: "iori://kind/iori-database-binding-probe", path: binding-probe-token, expirationSeconds: 600}
+              - configMap:
+                  name: iori-d5-lease-key
+                  items: [{key: ed25519, path: lease-public.ed25519}]
               {{- end }}
         {{- end }}
         {{- if and $imageImports (not $cnpgWriterFence) }}

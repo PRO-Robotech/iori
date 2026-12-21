@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-const databaseCertificateProxyUIDAnnotation = "iori.pro-robotech.io/database-data-proxy-uid"
+const databaseCertificateDataReaderUIDAnnotation = "iori.pro-robotech.io/database-data-reader-uid"
 
-func databaseCertificateReadGrant(certificate BaoDatabaseDataCertificate, certificateUID, proxyUID string,
+func databaseCertificateReadGrant(certificate BaoDatabaseDataCertificate, certificateUID, dataReaderUID string,
 ) (databaseCertificateControllerObject, databaseCertificateControllerObject) {
 	const rbacVersion = databaseCertificateControllerRBACGroup + "/v1"
 	name := certificate.Spec.SecretName
@@ -20,25 +20,24 @@ func databaseCertificateReadGrant(certificate BaoDatabaseDataCertificate, certif
 	metadata := BaoDatabaseDataCertificateMetadata{Name: name, Namespace: databaseDataCertificateNamespace,
 		OwnerReferences: []baoDatabaseDataCertificateOwnerReference{owner},
 		Annotations: map[string]string{
-			databaseDataCertPublicationPin:        certificate.Metadata.Annotations[databaseDataCertPublicationPin],
-			databaseDataCertEnrollmentPin:         certificate.Metadata.Annotations[databaseDataCertEnrollmentPin],
-			databaseCertificateProxyUIDAnnotation: proxyUID,
+			databaseDataCertPublicationPin:             certificate.Metadata.Annotations[databaseDataCertPublicationPin],
+			databaseDataCertEnrollmentPin:              certificate.Metadata.Annotations[databaseDataCertEnrollmentPin],
+			databaseCertificateDataReaderUIDAnnotation: dataReaderUID,
 		}}
-	proxy := FoundationProxyReader().Role
 	role := databaseCertificateControllerObject{kind: "Role", name: name, collection: databaseCertificateControllerRBACCollection + "/roles",
 		document: map[string]any{"apiVersion": rbacVersion, "kind": "Role", "metadata": metadata,
 			"rules": []map[string][]string{{"apiGroups": {""}, "resources": {"secrets"}, "resourceNames": {name}, "verbs": {"get"}}}}}
 	binding := databaseCertificateControllerObject{kind: "RoleBinding", name: name, collection: databaseCertificateControllerRBACCollection + "/rolebindings",
 		document: map[string]any{"apiVersion": rbacVersion, "kind": "RoleBinding", "metadata": metadata,
 			"roleRef":  map[string]string{"apiGroup": databaseCertificateControllerRBACGroup, "kind": "Role", "name": name},
-			"subjects": []map[string]string{{"kind": "ServiceAccount", "namespace": proxy.Namespace, "name": proxy.ServiceAccount}}}}
+			"subjects": []map[string]string{{"kind": "ServiceAccount", "namespace": databaseCertificateDataReaderNamespace, "name": databaseCertificateDataReaderAccount}}}}
 	return role, binding
 }
 
 func reconcileDatabaseCertificateReadGrant(ctx context.Context, kube kubernetesAPI, certificate BaoDatabaseDataCertificate,
-	certificateUID, proxyUID string, ownedUIDs map[string]bool, create bool, check func(context.Context) (time.Time, error),
+	certificateUID, dataReaderUID string, ownedUIDs map[string]bool, create bool, check func(context.Context) (time.Time, error),
 ) error {
-	role, binding := databaseCertificateReadGrant(certificate, certificateUID, proxyUID)
+	role, binding := databaseCertificateReadGrant(certificate, certificateUID, dataReaderUID)
 	bindingSeen, err := readDatabaseCertificateObject(ctx, kube, binding)
 	missingBinding := errors.Is(err, errKubernetesNotFound)
 	if err != nil && !missingBinding {

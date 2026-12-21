@@ -35,7 +35,7 @@ func (c *Client) ExchangeLines(ctx context.Context, first []byte, answer func([]
 	defer stop()
 	initial := append(bytes.Clone(first), '\n')
 	body := &ownerStreamBody{Reader: io.MultiReader(bytes.NewReader(initial), reader), Closer: reader}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, body)
+	req, err := http.NewRequestWithContext(c.requestContext(ctx), http.MethodPost, c.endpoint, body)
 	if err != nil {
 		return ErrInvalidRequest
 	}
@@ -53,17 +53,21 @@ func (c *Client) ExchangeLines(ctx context.Context, first []byte, answer func([]
 	}
 	left := c.requestLimit - len(initial)
 	remaining := c.responseLimit
-	in := bufio.NewReaderSize(io.LimitReader(resp.Body, int64(remaining)+1), min(remaining+1, 16<<10))
+	in := bufio.NewReaderSize(io.LimitReader(resp.Body, int64(remaining)+1), min(remaining+1, 32<<10))
 	for {
 		raw, err := in.ReadSlice('\n')
 		if err != nil || len(raw) > remaining || !validOwnerLine(raw[:len(raw)-1], remaining) {
+			clear(raw)
 			return ErrInvalidResponse
 		}
 		remaining -= len(raw)
 		if ctx.Err() != nil || !PeerValidAt(*resp.TLS, time.Now()) {
+			clear(raw)
 			return ErrUnavailable
 		}
-		next, err := answer(bytes.Clone(raw[:len(raw)-1]))
+		line := bytes.Clone(raw[:len(raw)-1])
+		clear(raw)
+		next, err := answer(line)
 		if err != nil {
 			return err
 		}

@@ -33,8 +33,8 @@ import (
 var databaseDataProbeToken = regexp.MustCompile("^[A-Za-z0-9._-]+$")
 
 // BaoDatabaseDataProbeCredentialsConfig pins the broker's Environment and
-// OpenBao peer. ProjectedTokenPath supplies the rotating proxy JWT for
-// DatabaseDataProbeAudience. An empty KubernetesIssuer uses the Kind issuer.
+// OpenBao peer. ProjectedTokenPath supplies the JWT for the credential's
+// dedicated audience. An empty KubernetesIssuer uses the Kind issuer.
 type BaoDatabaseDataProbeCredentialsConfig struct {
 	Scope              dborderowner.Scope
 	Vault              vaultkv.Endpoint
@@ -46,34 +46,34 @@ type BaoDatabaseDataProbeCredentialsConfig struct {
 }
 
 // BaoDatabaseDataProbeCredentials obtains one-use readback tokens from the
-// database parent's Kubernetes auth using only its locally projected JWT.
+// database parent's Kubernetes auth using the controller's projected JWT.
 type BaoDatabaseDataProbeCredentials struct {
 	scope           dborderowner.Scope
 	vault           vaultkv.Endpoint
 	vaultPathPrefix string
 	serverSPKI      [sha256.Size]byte
-	proxy           *databaseProxyProbeLogin
+	probe           *databaseProbeLogin
 }
 
-type databaseProxyProbeLogin struct {
+type databaseProbeLogin struct {
 	tokenPath string
 	issuer    string
-	audience  string
+	auth      databaseProbeAuth
 	endpoint  string
 	http      *http.Client
 }
 
 func NewBaoDatabaseDataProbeCredentials(cfg BaoDatabaseDataProbeCredentialsConfig) (*BaoDatabaseDataProbeCredentials, error) {
-	proxy, err := newDatabaseProxyProbeLogin(cfg, DatabaseDataProbeAudience)
+	probe, err := newDatabaseProbeLogin(cfg, databaseDataProbeAuth())
 	if err != nil {
 		return nil, err
 	}
 	return &BaoDatabaseDataProbeCredentials{
-		scope: cfg.Scope, vault: cfg.Vault, vaultPathPrefix: cfg.VaultPathPrefix, serverSPKI: cfg.ServerSPKISHA256, proxy: proxy,
+		scope: cfg.Scope, vault: cfg.Vault, vaultPathPrefix: cfg.VaultPathPrefix, serverSPKI: cfg.ServerSPKISHA256, probe: probe,
 	}, nil
 }
 
-func newDatabaseProxyProbeLogin(cfg BaoDatabaseDataProbeCredentialsConfig, audience string) (*databaseProxyProbeLogin, error) {
+func newDatabaseProbeLogin(cfg BaoDatabaseDataProbeCredentialsConfig, auth databaseProbeAuth) (*databaseProbeLogin, error) {
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.Vault.Origin)
 	endpoint, err := url.Parse(origin)
 	if cfg.KubernetesIssuer == "" {
@@ -102,14 +102,14 @@ func newDatabaseProxyProbeLogin(cfg BaoDatabaseDataProbeCredentialsConfig, audie
 		}
 		return nil
 	}
-	return &databaseProxyProbeLogin{tokenPath: cfg.ProjectedTokenPath, issuer: cfg.KubernetesIssuer, audience: audience,
+	return &databaseProbeLogin{tokenPath: cfg.ProjectedTokenPath, issuer: cfg.KubernetesIssuer, auth: auth,
 		endpoint: origin + "/v1/" + databaseEnrollmentAuthPrefix + "/login", http: client,
 	}, nil
 }
 
 func (s *BaoDatabaseDataProbeCredentials) Close() {
-	if s != nil && s.proxy != nil {
-		s.proxy.http.CloseIdleConnections()
+	if s != nil && s.probe != nil {
+		s.probe.http.CloseIdleConnections()
 	}
 }
 
@@ -121,7 +121,7 @@ func (s *BaoDatabaseDataProbeCredentials) ReadCredential(ctx context.Context, pr
 ) {
 	var none dborderowner.OpenBaoBindingEnrollmentCredential
 	pin := probe.Pin
-	if s == nil || s.proxy == nil || ctx == nil || ctx.Err() != nil ||
+	if s == nil || s.probe == nil || ctx == nil || ctx.Err() != nil ||
 		pin.Scope != s.scope || pin.Vault != s.vault || pin.ServerSPKISHA256 != s.serverSPKI ||
 		pin.Path != s.vaultPathPrefix+"/"+pin.Enrollment.SourceID {
 		return none, dborderowner.ErrUnavailable
@@ -130,14 +130,14 @@ func (s *BaoDatabaseDataProbeCredentials) ReadCredential(ctx context.Context, pr
 	if err == nil {
 		for _, route := range routes {
 			if route.vault == probe.Vault && route.path == probe.Path {
-				return s.proxy.login(ctx, route.roleName(pin), route, 1)
+				return s.probe.login(ctx, route.roleName(pin), route, 1)
 			}
 		}
 	}
 	return none, dborderowner.ErrUnavailable
 }
 
-func (s *databaseProxyProbeLogin) readJWT() (string, string, error) {
+func (s *databaseProbeLogin) readJWT() (string, string, error) {
 	raw, err := readProjected(s.tokenPath)
 	defer clear(raw)
 	if err != nil {
@@ -145,7 +145,7 @@ func (s *databaseProxyProbeLogin) readJWT() (string, string, error) {
 	}
 	token := strings.TrimSpace(string(raw))
 	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
-	if err != nil || actor.Namespace != databaseDataProbeNamespace || actor.ServiceAccount != databaseDataProbeServiceAccount ||
+	if err != nil || actor.Namespace != s.auth.identity.Namespace || actor.ServiceAccount != s.auth.identity.ServiceAccount ||
 		!jwsv1.ValidJTI(actor.UID) {
 		return "", "", dborderowner.ErrUnavailable
 	}
@@ -159,14 +159,14 @@ func (s *databaseProxyProbeLogin) readJWT() (string, string, error) {
 	claims, err := nativecreate.DecodeObject(claimsJSON)
 	now := time.Now()
 	iat, nbf, exp := databaseTokenInteger(claims["iat"]), databaseTokenInteger(claims["nbf"]), databaseTokenInteger(claims["exp"])
-	if err != nil || claims["iss"] != s.issuer || !databaseTokenAudience(claims["aud"], s.audience) || iat <= 0 ||
+	if err != nil || claims["iss"] != s.issuer || !databaseTokenAudience(claims["aud"], s.auth.audience) || iat <= 0 ||
 		nbf < iat || nbf > now.Add(databaseKubernetesClockSkew).Unix() || exp <= nbf || exp <= now.Unix() {
 		return "", "", dborderowner.ErrUnavailable
 	}
 	return token, actor.UID, nil
 }
 
-func (s *databaseProxyProbeLogin) login(ctx context.Context, role string, route databaseDataProbeRoute, uses int) (
+func (s *databaseProbeLogin) login(ctx context.Context, role string, route databaseDataProbeRoute, uses int) (
 	dborderowner.OpenBaoBindingEnrollmentCredential, error,
 ) {
 	var none dborderowner.OpenBaoBindingEnrollmentCredential
@@ -204,17 +204,14 @@ func (s *databaseProxyProbeLogin) login(ctx context.Context, role string, route 
 	if err != nil || len(raw) > maxJSON || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	token, ttl, ok := decodeDatabaseProxyProbeLogin(raw, role, accountUID, uses)
+	actor := s.auth.identity
+	actor.Name = role
+	token, ttl, ok := decodeDatabaseProbeServiceLogin(raw, actor, accountUID, uses, databaseDataProbeTokenTTL)
 	expires := started.Add(ttl)
 	if !ok || !time.Now().Before(expires) || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
 	return dborderowner.OpenBaoBindingEnrollmentCredential{Vault: route.vault, Path: route.path, Token: token, ExpiresAt: expires}, nil
-}
-
-func decodeDatabaseProxyProbeLogin(raw []byte, role, accountUID string, uses int) (string, time.Duration, bool) {
-	actor := FoundationRole{Name: role, Namespace: databaseDataProbeNamespace, ServiceAccount: databaseDataProbeServiceAccount}
-	return decodeDatabaseProbeServiceLogin(raw, actor, accountUID, uses, databaseDataProbeTokenTTL)
 }
 
 func decodeDatabaseProbeServiceLogin(raw []byte, actor FoundationRole, accountUID string, uses int, ttl time.Duration) (string, time.Duration, bool) {

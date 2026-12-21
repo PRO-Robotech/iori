@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -145,7 +147,7 @@ func TestBaoDatabaseControllerProfileRequiresExplicitPinnedScope(t *testing.T) {
 	path := filepath.Join(dir, "profile.json")
 	profile := baoDatabaseControllerProfile{InstallationID: work.Scope.InstallationID,
 		VaultPathPrefix: "iori-d5-kv/data/orders", OpenBaoServerSPKIPin: strings.Repeat("a", 64),
-		CertManagerUID: kindPKITestID(21), ProxyUID: kindPKITestID(22),
+		CertManagerUID: kindPKITestID(21), DataReaderUID: kindPKITestID(22),
 		Directory: baoDatabaseControllerDirectoryTLS{Origin: "https://iori.internal:8443", PeerURI: "spiffe://test/iori-directory",
 			PeerSPKISHA256: strings.Repeat("b", 64), CAFile: filepath.Join(dir, "ca"), ClientCertificateFile: filepath.Join(dir, "client"),
 			ClientKeyFile: filepath.Join(dir, "key")},
@@ -188,7 +190,7 @@ func TestBaoDatabaseControllerProfileRequiresExplicitPinnedScope(t *testing.T) {
 		t.Fatalf("accepted preconfigured scopes for V2: %v", err)
 	}
 	profile.Scopes = nil
-	profile.CertManagerUID, profile.ProxyUID = "", ""
+	profile.CertManagerUID, profile.DataReaderUID = "", ""
 	write(profile)
 	loaded, err = readBaoDatabaseControllerProfile(path)
 	if err != nil {
@@ -228,6 +230,53 @@ func TestBaoDatabaseControllerProfileRequiresExplicitPinnedScope(t *testing.T) {
 	t.Setenv(ioriCertificateProfileEnv, ioriBaseCertificateProfile)
 	if active, err := LoadBaoDatabasePlatformController(); active != nil || err == nil {
 		t.Fatal("database controller enabled under the base certificate profile")
+	}
+}
+
+func TestBaoDatabaseControllerResolvesDataReaderIndependentlyOfBindingValues(t *testing.T) {
+	dir := t.TempDir()
+	certManagerUID, dataReaderUID, proxyUID := kindPKITestID(21), kindPKITestID(22), kindPKITestID(23)
+	serverPin, peerPin := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	_, _, pinPath := publicTrustTarget(cnpgCaptureClientsMap)
+	serviceAccount := func(namespace, name, uid string) map[string]any {
+		return map[string]any{"apiVersion": "v1", "kind": "ServiceAccount",
+			"metadata": map[string]string{"name": name, "namespace": namespace, "uid": uid, "resourceVersion": "1"}}
+	}
+	objects := map[string]any{
+		pinPath: publishedConfigMap{APIVersion: "v1", Kind: "ConfigMap", Immutable: true,
+			Metadata: configMetadata{Name: cnpgCaptureClientsMap, Namespace: "prt-cnpg", UID: kindPKITestID(24), ResourceVersion: "1",
+				Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+				Annotations: map[string]string{"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"}},
+			Data: map[string]string{DatabaseEnrollmentAPIServerPin: peerPin}},
+		"/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager": serviceAccount("prt-cert-manager", "cert-manager", certManagerUID),
+		"/api/v1/namespaces/prt-iori/serviceaccounts/iori-api":             serviceAccount("prt-iori", "iori-api", dataReaderUID),
+		"/api/v1/namespaces/prt-iori/serviceaccounts/iori-proxy":           serviceAccount("prt-iori", "iori-proxy", proxyUID),
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		object, ok := objects[r.URL.Path]
+		if !ok || r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Errorf("unexpected Kubernetes %s %s", r.Method, r.URL.RequestURI())
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(object); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	kube := DatabaseV2RuntimeKubernetes{Origin: server.URL, CAFile: filepath.Join(dir, "ca"), TokenFile: filepath.Join(dir, "token")}
+	writeDatabaseTokenFixture(t, kube.CAFile, kindPKIPublicPEM(server.Certificate()))
+	writeDatabaseTokenFixture(t, kube.TokenFile, "fixture")
+	profile := baoDatabaseControllerProfile{Kubernetes: &kube, serverPin: baoDatabaseControllerPin(serverPin)}
+	if err := profile.resolveInstalledIdentity(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if profile.DataReaderUID != dataReaderUID || profile.CertManagerUID != certManagerUID || profile.Directory.PeerSPKISHA256 != peerPin {
+		t.Fatal("certificate publication did not resolve the exact data reader, requester and directory pin")
+	}
+	if uid, err := kube.RoleUID(t.Context(), DatabaseCurrentBindingValues); err != nil || uid != proxyUID {
+		t.Fatalf("current binding values lost the proxy identity: %v", err)
 	}
 }
 

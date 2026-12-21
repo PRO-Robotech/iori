@@ -28,8 +28,8 @@ type databaseEnrollmentIssuers struct {
 }
 
 // The policy session creates CAS-protected ACL records. The binding session
-// creates Kubernetes roles in two disjoint role prefixes with their fixed
-// account bindings. The two controller sessions have separate audiences.
+// creates Kubernetes roles under approved prefixes with fixed service account
+// bindings. The two controller sessions have separate audiences.
 func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 	const rolePath = "auth/" + FoundationAuthMount + "/role"
 	const policyPath = "sys/policies/acl/"
@@ -61,18 +61,19 @@ func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 	bindings[rolePath+"/"+observerPattern] = databaseEnrollmentCreateKubernetesRole(databaseEnrollmentObserverParameters(observerPattern))
 
 	for _, probe := range []struct {
-		prefix, audience string
-		uses             int
+		prefix string
+		auth   databaseProbeAuth
+		uses   int
 	}{
-		{databaseDataProbeRolePrefix, DatabaseDataProbeAudience, 1},
-		{databaseBindingReadRolePrefix, DatabaseBindingProbeAudience, 1},
-		{databaseBindingIssueRolePrefix, DatabaseBindingProbeAudience, 0},
+		{databaseDataProbeRolePrefix, databaseDataProbeAuth(), 1},
+		{databaseBindingReadRolePrefix, databaseBindingProbeAuth(), 1},
+		{databaseBindingIssueRolePrefix, databaseBindingProbeAuth(), 0},
 	} {
 		pattern := probe.prefix + "*"
 		policies[rolePath+"/"+pattern] = databaseEnrollmentRead()
 		policies[policyPath+pattern] = databaseEnrollmentWrite(map[string][]any{"policy": {}, "cas": {"-1"}, "cas_required": {true}})
 		bindings[policyPath+pattern] = databaseEnrollmentRead()
-		bindings[rolePath+"/"+pattern] = databaseEnrollmentCreateKubernetesRole(databaseProxyProbeKubernetesParameters(pattern, probe.audience, probe.uses))
+		bindings[rolePath+"/"+pattern] = databaseEnrollmentCreateKubernetesRole(probe.auth.parameters(pattern, probe.uses))
 	}
 	for _, probe := range []struct {
 		prefix string
@@ -350,11 +351,11 @@ func matchesDatabaseManagedKubernetesRole(data map[string]any, role DatabaseEnro
 	case databaseEnrollmentObserverName.MatchString(role.Name):
 		return matchesDatabaseEnrollmentObserver(data, role)
 	case databaseDataProbeRoleName.MatchString(role.Name):
-		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseDataProbeAudience, 1)
+		return databaseDataProbeAuth().matchesRole(data, role, 1)
 	case databaseBindingReadRoleName.MatchString(role.Name):
-		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseBindingProbeAudience, 1)
+		return databaseBindingProbeAuth().matchesRole(data, role, 1)
 	case databaseBindingIssueRoleName.MatchString(role.Name):
-		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseBindingProbeAudience, 0)
+		return databaseBindingProbeAuth().matchesRole(data, role, 0)
 	case databaseInitialBindingIssueName.MatchString(role.Name):
 		return matchesDatabaseInitialBindingUseRole(data, role, 0)
 	case databaseInitialBindingLookupName.MatchString(role.Name):

@@ -193,9 +193,12 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                       rendered["NetworkPolicy", "iori-proxy"]["spec"]["egress"])
         self.verify_infrastructure_workload_observations(rendered, node, kubernetes_mount="observations")
 
-    def verify_infrastructure_workload_observations(self, rendered, node, *, kubernetes_mount):
+    def verify_infrastructure_workload_observations(self, rendered, node, *, kubernetes_mount, database_component=None):
         config = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])
-        self.assertEqual(config["workloadObservations"], {"nodeName": node})
+        observations = {"nodeName": node}
+        if database_component is not None:
+            observations["databaseComponent"] = database_component
+        self.assertEqual(config["workloadObservations"], observations)
         projection = config["vaultProjectionAuthority"]
         self.assertIn("spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api", projection["callerUris"])
         self.assertEqual(projection["listen"]["address"], ":11443")
@@ -376,7 +379,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         original = self.render_database_qualification(values)
         self.verify_job_observer_rbac(original, enabled=True)
         node = original["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"]
-        self.verify_infrastructure_workload_observations(original, node, kubernetes_mount="cnpg-writer-fence")
+        self.verify_infrastructure_workload_observations(original, node, kubernetes_mount="cnpg-writer-fence",
+                                                        database_component="app")
         original_delivery = self.delivery_config(original)
         self.assertNotIn("nativeJobMigration", original_delivery)
         no_migration_api = json.loads(original["ConfigMap", "iori-api-config"]["data"]["config.json"])

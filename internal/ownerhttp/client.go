@@ -75,6 +75,15 @@ type Client struct {
 
 type ownerDialRequestKey struct{}
 
+// Propagate cancellation through net/http's detached dial context. Both
+// finite requests and streaming exchanges create a fresh mTLS connection.
+func (c *Client) requestContext(ctx context.Context) context.Context {
+	if c.cancelDialWithRequest {
+		return context.WithValue(ctx, ownerDialRequestKey{}, ctx)
+	}
+	return ctx
+}
+
 func New(config Config) (*Client, error) {
 	origin, err := ioriclient.NormalizeOrigin(config.Origin)
 	certificate := config.ClientCertificate
@@ -430,10 +439,7 @@ func (c *Client) send(ctx context.Context, payload []byte, bearer, key string) (
 	if len(payload) > c.requestLimit || !utf8.Valid(payload) || !json.Valid(payload) {
 		return nil, ErrInvalidRequest
 	}
-	if c.cancelDialWithRequest {
-		ctx = context.WithValue(ctx, ownerDialRequestKey{}, ctx)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(c.requestContext(ctx), http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, ErrUnavailable
 	}

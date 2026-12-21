@@ -7,7 +7,6 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -32,7 +31,7 @@ type databaseMetadataProvider struct {
 // Read the public writer profile over a separate mTLS connection. In
 // particular, readiness for an unassigned Environment needs no writer keys
 // and must not try to resolve a published order or an existing assignment.
-func (c databaseWorkloadConfiguration) openProvider(guard vaultWorkloadRouteConfiguration) (OpenDatabaseProviderSession, dborderowner.DatabaseProviderProbe, error) {
+func (c databaseWorkloadConfiguration) openProvider(guard vaultWorkloadRouteConfiguration, observations *workloadObservationClient) (OpenDatabaseProviderSession, dborderowner.DatabaseProviderProbe, error) {
 	budget := guard.Timeout.Value()
 	transport, err := c.providerTransport(budget)
 	if err != nil {
@@ -42,7 +41,7 @@ func (c databaseWorkloadConfiguration) openProvider(guard vaultWorkloadRouteConf
 	if err != nil {
 		return nil, nil, err
 	}
-	lease, key, err := c.bindingLease(budget)
+	lease, err := c.bindingLease(budget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -61,7 +60,7 @@ func (c databaseWorkloadConfiguration) openProvider(guard vaultWorkloadRouteConf
 		cluster: guard.Proof.ClusterID, origin: guard.Vault.Origin, mount: guard.NativeObservation.DatabaseMounts[0],
 		prefix: c.Data.VaultPathPrefix, read: read, probe: probe,
 		issue: func(ctx context.Context, s DatabaseProviderSelection, p databaseProviderProfile, r dborderowner.OpenBaoBindingRead) (dborderowner.OpenBaoBindingCredential, error) {
-			return c.issueMetadata(ctx, guard, lease, key, s, p, r)
+			return c.issueMetadata(ctx, guard, lease, observations, s, p, r)
 		},
 	}
 	return native.open, probe, nil
@@ -102,28 +101,28 @@ func (c databaseWorkloadConfiguration) providerTransport(budget time.Duration) (
 	return transport, nil
 }
 
-func (c databaseWorkloadConfiguration) bindingLease(budget time.Duration) (databaseReferenceLeaseClient, ed25519.PublicKey, error) {
+func (c databaseWorkloadConfiguration) bindingLease(budget time.Duration) (databaseReferenceLeaseClient, error) {
 	var none databaseReferenceLeaseClient
 	data := c.Data.Lease
 	signer := databaseReferenceLeaseSigner{Origin: data.Origin, PeerURI: data.PeerURI, PeerSPKISHA256: data.PeerSPKISHA256,
 		ServingCertificateFile: data.ServingCertificateFile, ClientCertificateFile: c.BindingClientCertificateFile, ClientKeyFile: c.BindingClientKeyFile}
 	lease, pair, pin, err := signer.openWithTrust(budget, c.Data.leaseEnrollment)
 	if err != nil {
-		return none, nil, err
+		return none, err
 	}
 	public, err := loadD5LeasePublicKey(data.LeasePublicKeyFile)
 	if err != nil {
-		return none, nil, err
+		return none, err
 	}
 	broker, err := loadKeyPair(data.ClientCertificateFile, data.ClientKeyFile)
 	if err != nil {
-		return none, nil, err
+		return none, err
 	}
 	if err := databaseReferenceSeparateIdentities([]string{data.PeerURI}, pin, public,
 		[]vaultRouteIdentity{{pair, x509.ExtKeyUsageClientAuth}, {&broker, x509.ExtKeyUsageClientAuth}}, nil); err != nil {
-		return none, nil, errors.New("database lease owner requires separate broker and metadata clients")
+		return none, errors.New("database lease owner requires separate broker and metadata clients")
 	}
-	return lease, public, nil
+	return lease, nil
 }
 
 func (d databaseMetadataProvider) open(ctx context.Context, s DatabaseProviderSelection) (DatabaseProviderSession, error) {
@@ -164,13 +163,20 @@ func (d databaseMetadataProvider) open(ctx context.Context, s DatabaseProviderSe
 // Issuance is deliberately lazy. Opening a session, probing an offer or
 // looking up a missing publication must never acquire a subkeys credential.
 func (c databaseWorkloadConfiguration) issueMetadata(ctx context.Context, guard vaultWorkloadRouteConfiguration,
-	lease databaseReferenceLeaseClient, key ed25519.PublicKey, s DatabaseProviderSelection, p databaseProviderProfile,
+	lease databaseReferenceLeaseClient, observations *workloadObservationClient, s DatabaseProviderSelection, p databaseProviderProfile,
 	read dborderowner.OpenBaoBindingRead) (dborderowner.OpenBaoBindingCredential, error) {
 	var none dborderowner.OpenBaoBindingCredential
 	if !databaseProviderCurrent(ctx, p.ValidUntil) || read.Scope != s.Scope || read.Vault != s.Vault || read.Version != "1" {
 		return none, dborderowner.ErrUnavailable
 	}
+	if observations == nil || observations.exchangeLogin == nil {
+		return none, dborderowner.ErrUnavailable
+	}
 	budget := guard.Timeout.Value()
+	ctx, cancel := context.WithDeadline(ctx, p.ValidUntil)
+	defer cancel()
+	ctx, stop := context.WithTimeout(ctx, budget)
+	defer stop()
 	trust, err := c.Data.trust(ctx, guard.Vault, budget)
 	if err != nil {
 		return none, dborderowner.ErrUnavailable
@@ -180,31 +186,5 @@ func (c databaseWorkloadConfiguration) issueMetadata(ctx context.Context, guard 
 	if err != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	credentials, err := kindidentity.NewBaoDatabaseBindingCredentials(kindidentity.BaoDatabaseDataProbeCredentialsConfig{
-		Scope: s.Scope, Vault: s.Vault, VaultPathPrefix: prefix, RootCAs: trust.roots, ServerSPKISHA256: trust.serverPin,
-		ProjectedTokenPath: c.BindingProbeTokenFile}, pin)
-	if err != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	defer credentials.Close()
-	entries := []dborderowner.OpenBaoBindingIssuerEnrollment{pin.Enrollment.Enrollment}
-	fence, err := dborderowner.NewOpenBaoBindingFence(dborderowner.OpenBaoBindingFenceConfig{
-		Reader: dborderowner.OpenBaoBindingEnrollmentReaderConfig{
-			Scope: s.Scope, Vault: s.Vault, VaultPathPrefix: prefix, RootCAs: trust.roots, ServerSPKISHA256: trust.serverPin, Timeout: budget,
-			Enrollments: entries, ReadCredential: credentials.ReadCredential,
-		}, EnvironmentScoped: true, Generation: pin.Generation, MountAccessor: pin.MountAccessor, LeasePublicKey: key,
-		Enrollments: []dborderowner.OpenBaoBindingFenceEnrollment{pin.Enrollment}, ReadLease: lease.read,
-	})
-	if err != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	issue, err := dborderowner.NewOpenBaoBindingIssuer(dborderowner.OpenBaoBindingIssuerConfig{
-		Scope: s.Scope, Vault: s.Vault, VaultPathPrefix: prefix, EnvironmentScoped: true, RootCAs: trust.roots, ServerSPKISHA256: trust.serverPin,
-		Timeout: budget, TokenTTL: pin.Enrollment.TokenExplicitMaxTTL, Enrollments: entries, Credential: credentials.Credential,
-		VerifyReadEnrollment: fence.VerifyReadEnrollment,
-	})
-	if err != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	return issue(ctx, read)
+	return observations.loginMetadata(ctx, databaseMetadataIntent{Pin: pin, Component: s.ComponentID, Target: s.TargetID, Cluster: s.ClusterID}, lease.read)
 }

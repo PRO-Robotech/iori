@@ -140,7 +140,7 @@ func newDatabaseDataCertificateProfile(sourceID string, enrollment databaseident
 
 // BaoDatabaseDataCertificateName derives the exact Secret name for an
 // enrolled order. An RBAC Role in prt-iori must grant only get on secrets,
-// with this literal name in resourceNames, to prt-iori/iori-proxy.
+// with this literal name in resourceNames, to prt-iori/iori-api.
 func BaoDatabaseDataCertificateName(entry dborderowner.OpenBaoDatabaseDataIssuerEnrollment) (string, error) {
 	profile, err := newDatabaseDataCertificateProfile(entry.SourceID, entry.Enrollment)
 	return profile.name, err

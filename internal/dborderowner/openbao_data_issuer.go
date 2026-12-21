@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -67,9 +68,10 @@ type OpenBaoDatabaseDataAuthorization struct {
 }
 
 // OpenBaoDatabaseDataIssuerConfig pins an Environment and its active server.
-// ResolveEnrollment reads the current registry on every attempt. LoadCertificate
-// obtains the enrolled client key via the configured credential source after
-// authorization. Neither port accepts coordinates supplied by an HTTP caller.
+// The issuer resolves enrollment and acquires the signed fence before login.
+// ControllerLogin supplies the controller's challenge once through the fence
+// callback before verifying native state and logging in. A local issuer supplies
+// both LoadCertificate and ReadCredential instead.
 type OpenBaoDatabaseDataIssuerConfig struct {
 	Scope                 Scope
 	Vault                 vaultkv.Endpoint
@@ -84,6 +86,22 @@ type OpenBaoDatabaseDataIssuerConfig struct {
 	ReadCredential        func(context.Context, OpenBaoDatabaseDataProbe) (OpenBaoBindingEnrollmentCredential, error)
 	LeasePublicKey        ed25519.PublicKey
 	ReadLease             func(context.Context, OpenBaoDatabaseDataFenceRequest) (OpenBaoDatabaseDataSignedFenceLease, error)
+	ControllerLogin       func(context.Context, OpenBaoDatabaseDataAccess, OpenBaoDatabaseDataFencePin,
+		func(context.Context, [32]byte) (OpenBaoDatabaseDataSignedFenceLease, error)) (OpenBaoDatabaseDataLoginResult, error)
+}
+
+// OpenBaoDatabaseDataLoginResult is the one-use credential from cert login.
+type OpenBaoDatabaseDataLoginResult struct {
+	Token     string `json:"-"`
+	ExpiresAt time.Time
+}
+
+func (OpenBaoDatabaseDataLoginResult) String() string {
+	return "[OpenBao database data login result redacted]"
+}
+
+func (r OpenBaoDatabaseDataLoginResult) GoString() string {
+	return r.String()
 }
 
 type openBaoDatabaseDataIssuer struct {
@@ -96,6 +114,24 @@ type openBaoDatabaseDataIssuer struct {
 // port. Each request independently authorizes, observes the native enrollment,
 // logs in once with its exact certificate, then confirms native state again.
 func NewOpenBaoDatabaseDataIssuer(cfg OpenBaoDatabaseDataIssuerConfig) (IssueOpenBaoDatabaseDataCredential, error) {
+	origin, err := validateOpenBaoDatabaseDataIssuerConfig(cfg)
+	local := cfg.ControllerLogin == nil
+	if err != nil || cfg.Authorize == nil || cfg.ResolveEnrollment == nil || cfg.ReadLease == nil ||
+		(local && (cfg.LoadCertificate == nil || cfg.ReadCredential == nil)) ||
+		(!local && (cfg.LoadCertificate != nil || cfg.ReadCredential != nil)) {
+		return nil, ErrInvalid
+	}
+	cfg.RootCAs = cfg.RootCAs.Clone()
+	cfg.LeasePublicKey = bytes.Clone(cfg.LeasePublicKey)
+	cfg.Timeout = min(cfg.Timeout, vaultkv.MaxOperationTime)
+	issuer := openBaoDatabaseDataIssuer{config: cfg}
+	if local {
+		issuer.configureLogin(origin)
+	}
+	return issuer.issue, nil
+}
+
+func validateOpenBaoDatabaseDataIssuerConfig(cfg OpenBaoDatabaseDataIssuerConfig) (url.URL, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Vault.Origin)
 	parsed, parseErr := url.Parse(origin)
 	registry := Config{Scope: cfg.Scope, Vault: cfg.Vault, VaultPathPrefix: cfg.VaultPathPrefix}
@@ -109,19 +145,16 @@ func NewOpenBaoDatabaseDataIssuer(cfg OpenBaoDatabaseDataIssuerConfig) (IssueOpe
 		root.Namespace == databaseidentity.OpenBaoParentNamespace || strings.HasPrefix(root.Namespace, databaseidentity.OpenBaoParentNamespace+"/") ||
 		first == "identity" || first == "cubbyhole" || strings.Contains(mount+"/", "/data/") ||
 		!exactPrefix || relative == "" || !registry.validReference(registry.expectedBinding(Key{Scope: cfg.Scope, RequestID: "record"}).Reference) ||
-		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
-		cfg.Timeout <= 0 || cfg.Authorize == nil || cfg.ResolveEnrollment == nil || cfg.LoadCertificate == nil || cfg.ReadCredential == nil ||
-		len(cfg.LeasePublicKey) != ed25519.PublicKeySize || bytes.Equal(cfg.LeasePublicKey, make([]byte, ed25519.PublicKeySize)) || cfg.ReadLease == nil {
-		return nil, ErrInvalid
+		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) || cfg.Timeout <= 0 ||
+		len(cfg.LeasePublicKey) != ed25519.PublicKeySize || bytes.Equal(cfg.LeasePublicKey, make([]byte, ed25519.PublicKeySize)) {
+		return url.URL{}, ErrInvalid
 	}
-	cfg.RootCAs = cfg.RootCAs.Clone()
-	cfg.LeasePublicKey = bytes.Clone(cfg.LeasePublicKey)
-	cfg.Timeout = min(cfg.Timeout, vaultkv.MaxOperationTime)
-	issuer := openBaoDatabaseDataIssuer{config: cfg,
-		loginEndpoint: origin + "/v1/auth/" + OpenBaoDatabaseDataAuthMount + "/login",
-		probe:         OpenBaoBindingEnrollmentReader{origin: *parsed, http: openBaoDatabaseDataProbeClient(cfg)},
-	}
-	return issuer.issue, nil
+	return *parsed, nil
+}
+
+func (i *openBaoDatabaseDataIssuer) configureLogin(origin url.URL) {
+	i.loginEndpoint = i.config.Vault.Origin + "/v1/auth/" + OpenBaoDatabaseDataAuthMount + "/login"
+	i.probe = OpenBaoBindingEnrollmentReader{origin: origin, http: openBaoDatabaseDataProbeClient(i.config)}
 }
 
 func (i *openBaoDatabaseDataIssuer) issue(ctx context.Context, access OpenBaoDatabaseDataAccess) (OpenBaoDatabaseDataCredential, error) {
@@ -151,42 +184,107 @@ func (i *openBaoDatabaseDataIssuer) issue(ctx context.Context, access OpenBaoDat
 	}
 	fence := OpenBaoDatabaseDataFencePin{Scope: i.config.Scope, Vault: i.config.Vault, Path: access.Path, Role: role,
 		ServerSPKISHA256: i.config.ServerSPKISHA256, Enrollment: entry}
-	validUntil, err := i.lease(ctx, fence)
-	if err != nil {
+	result, validUntil, err := i.loginWithFence(ctx, access, fence)
+	if err != nil || !result.valid(ctx, validUntil, entry.TokenTTL) {
 		return none, ErrUnavailable
 	}
 	ctx, cancelFence := context.WithDeadline(ctx, validUntil)
 	defer cancelFence()
-	probes := openBaoDatabaseDataProbes{issuer: i, pin: fence, tokenHashes: make(map[[sha256.Size]byte]bool, 13)}
-	if !probes.verify(ctx) {
+	current, err := i.config.ResolveEnrollment(ctx, access)
+	current.PolicyExpiresAt = current.PolicyExpiresAt.UTC()
+	if err != nil || current != entry || ctx.Err() != nil || !time.Now().Before(result.ExpiresAt) {
 		return none, ErrUnavailable
 	}
-	certificate, err := i.config.LoadCertificate(ctx, entry)
-	if err != nil || ctx.Err() != nil || len(certificate.Certificate) == 0 || sha256.Sum256(certificate.Certificate[0]) != entry.CertificateSHA256 {
+	return OpenBaoDatabaseDataCredential{Access: access, Enrollment: entry.Enrollment, EnrollmentExpiresAt: validUntil,
+		Token: result.Token, ExpiresAt: result.ExpiresAt.UTC()}, nil
+}
+
+func (i *openBaoDatabaseDataIssuer) localLogin(ctx context.Context, access OpenBaoDatabaseDataAccess, _ OpenBaoDatabaseDataFencePin,
+	lease func(context.Context, [32]byte) (OpenBaoDatabaseDataSignedFenceLease, error),
+) (OpenBaoDatabaseDataLoginResult, error) {
+	var challenge [32]byte
+	if _, err := rand.Read(challenge[:]); err != nil {
+		return OpenBaoDatabaseDataLoginResult{}, ErrUnavailable
+	}
+	signed, err := lease(ctx, challenge)
+	if err != nil {
+		return OpenBaoDatabaseDataLoginResult{}, err
+	}
+	return i.login(ctx, access, signed)
+}
+
+// LoginOpenBaoDatabaseData verifies one signed fence on the infrastructure
+// controller before observing OpenBao, loading the certificate and logging in.
+func LoginOpenBaoDatabaseData(ctx context.Context, cfg OpenBaoDatabaseDataIssuerConfig, access OpenBaoDatabaseDataAccess,
+	signed OpenBaoDatabaseDataSignedFenceLease,
+) (OpenBaoDatabaseDataLoginResult, error) {
+	origin, err := validateOpenBaoDatabaseDataIssuerConfig(cfg)
+	if err != nil || cfg.LoadCertificate == nil || cfg.ReadCredential == nil || cfg.ControllerLogin != nil ||
+		cfg.Authorize != nil || cfg.ResolveEnrollment != nil || cfg.ReadLease != nil {
+		return OpenBaoDatabaseDataLoginResult{}, ErrInvalid
+	}
+	cfg.Timeout = min(cfg.Timeout, vaultkv.MaxOperationTime)
+	issuer := openBaoDatabaseDataIssuer{config: cfg}
+	issuer.configureLogin(origin)
+	return issuer.login(ctx, access, signed)
+}
+
+func (i *openBaoDatabaseDataIssuer) login(ctx context.Context, access OpenBaoDatabaseDataAccess, signed OpenBaoDatabaseDataSignedFenceLease,
+) (OpenBaoDatabaseDataLoginResult, error) {
+	var none OpenBaoDatabaseDataLoginResult
+	started := time.Now()
+	if ctx == nil || ctx.Err() != nil || !started.Before(access.EvidenceExpiresAt) || !i.accepts(access) {
+		return none, ErrDenied
+	}
+	lease, err := verifyOpenBaoDatabaseDataFenceLease(i.config.LeasePublicKey, signed, started)
+	if err != nil {
+		return none, ErrUnavailable
+	}
+	pin := lease.Request.Pin
+	entry := pin.Enrollment
+	role, err := OpenBaoDatabaseDataRoleName(entry.Enrollment.Generation, entry.SourceID)
+	if err != nil || pin.Scope != i.config.Scope || pin.Vault != i.config.Vault || pin.Path != access.Path || pin.Role != role ||
+		pin.ServerSPKISHA256 != i.config.ServerSPKISHA256 || !entry.valid(access) {
+		return none, ErrDenied
+	}
+	limit := earlierOpenBaoDatabaseDataDeadline(started.Add(i.config.Timeout), access.EvidenceExpiresAt)
+	ctx, cancel := context.WithDeadline(ctx, earlierOpenBaoDatabaseDataDeadline(limit, lease.ValidUntil))
+	defer cancel()
+	loginCtx, cancelLogin := context.WithDeadline(ctx, lease.ValidUntil.Add(-entry.TokenTTL))
+	defer cancelLogin()
+	deadline, _ := loginCtx.Deadline()
+	if loginCtx.Err() != nil || !time.Now().Before(deadline) {
+		return none, ErrUnavailable
+	}
+	probes := openBaoDatabaseDataProbes{issuer: i, pin: pin, tokenHashes: make(map[[sha256.Size]byte]bool, 13)}
+	if !probes.verify(loginCtx) {
+		return none, ErrUnavailable
+	}
+	certificate, err := i.config.LoadCertificate(loginCtx, entry)
+	if err != nil || loginCtx.Err() != nil || len(certificate.Certificate) == 0 || sha256.Sum256(certificate.Certificate[0]) != entry.CertificateSHA256 {
 		return none, ErrUnavailable
 	}
 	profile, _, err := newOpenBaoBindingCertLogin(OpenBaoBindingCredentialsConfig{
 		Enrollment: entry.Enrollment, RootCAs: i.config.RootCAs, ServerSPKISHA256: i.config.ServerSPKISHA256, Timeout: i.config.Timeout,
 	}, OpenBaoBindingCertificate{Role: role, Policy: role, EntityID: entry.EntityID, Certificate: certificate})
-	if err != nil || profile.commonName != role || !validUntil.After(time.Now()) {
+	if err != nil || profile.commonName != role {
 		return none, ErrUnavailable
 	}
-	// The certificate login is a single POST. The existing decoder verifies the
+	// The certificate login is a single POST. The decoder verifies the
 	// echoed certificate identity, exact token policies and native use count.
-	loginCtx, cancelLogin := context.WithDeadline(ctx, validUntil.Add(-entry.TokenTTL))
-	defer cancelLogin()
-	token, expires, err := profile.login(loginCtx, i.loginEndpoint, i.config.Vault.Namespace, "1", entry.TokenTTL)
-	if err != nil || loginCtx.Err() != nil || validUntil.Before(time.Now().Add(entry.TokenTTL)) ||
-		!probes.useToken(token) || !probes.verify(ctx) {
+	token, expires, err := profile.login(loginCtx, i.loginEndpoint, pin.Vault.Namespace, "1", entry.TokenTTL)
+	result := OpenBaoDatabaseDataLoginResult{Token: token, ExpiresAt: expires}
+	if err != nil || loginCtx.Err() != nil || !probes.useToken(token) || !probes.verify(ctx) || !result.valid(ctx, lease.ValidUntil, entry.TokenTTL) {
 		return none, ErrUnavailable
 	}
-	current, err := i.config.ResolveEnrollment(ctx, access)
-	current.PolicyExpiresAt = current.PolicyExpiresAt.UTC()
-	if err != nil || current != entry || ctx.Err() != nil || !time.Now().Before(expires) {
-		return none, ErrUnavailable
-	}
-	return OpenBaoDatabaseDataCredential{Access: access, Enrollment: entry.Enrollment, EnrollmentExpiresAt: validUntil,
-		Token: token, ExpiresAt: expires}, nil
+	return result, nil
+}
+
+func (r OpenBaoDatabaseDataLoginResult) valid(ctx context.Context, leaseEnd time.Time, ttl time.Duration) bool {
+	now := time.Now()
+	deadline, _ := ctx.Deadline()
+	return ctx.Err() == nil && len(r.Token) <= maxOpenBaoDatabaseDataToken && openBaoMetadataToken.MatchString(r.Token) &&
+		now.Before(r.ExpiresAt) && !r.ExpiresAt.After(now.Add(ttl)) && !r.ExpiresAt.After(deadline) && !r.ExpiresAt.After(leaseEnd.Add(-ttl))
 }
 
 func (i *openBaoDatabaseDataIssuer) accepts(access OpenBaoDatabaseDataAccess) bool {

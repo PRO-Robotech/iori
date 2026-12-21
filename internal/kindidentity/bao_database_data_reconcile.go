@@ -66,7 +66,7 @@ type databaseDataEnrollmentPlan struct {
 }
 
 // ReconcileBaoDatabaseDataEnrollment installs the publication's immutable
-// cert profile and the proxy's exact readback roles using the platform
+// cert profile and the controller's exact data readback roles using the platform
 // controller's Kubernetes auth. The result is the public enrollment entry
 // consumed by the Guard's data issuer.
 func ReconcileBaoDatabaseDataEnrollment(ctx context.Context, cfg DatabaseDataEnrollmentReconcileConfig,

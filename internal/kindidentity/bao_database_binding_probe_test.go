@@ -53,11 +53,11 @@ func TestOpenBaoNativeDatabaseBindingProbeCredentials(t *testing.T) {
 	}
 
 	controller := FoundationAuditor()
-	proxy := FoundationRole{ServiceAccount: databaseDataProbeServiceAccount, Namespace: databaseDataProbeNamespace}
+	probeController := FoundationRole{Namespace: "prt-iori", ServiceAccount: "iori-api"}
 	reviewer := databaseEnrollmentFixtureJWT(t, "fixture.kubernetes")
-	proxyJWT := databaseDataProbeFixtureJWT(t, proxy, DatabaseBindingProbeAudience)
+	probeJWT := databaseDataProbeFixtureJWT(t, probeController, DatabaseBindingProbeAudience)
 	tokens := map[string]databaseDataProbeReviewCredential{
-		DatabaseBindingProbeAudience: {jwt: proxyJWT, role: proxy, uid: databaseDataProbeFixtureAccountUID},
+		DatabaseBindingProbeAudience: {jwt: probeJWT, role: probeController, uid: databaseDataProbeFixtureAccountUID},
 	}
 	for _, role := range []DatabaseEnrollmentKubernetesRole{roles.policy, roles.binding} {
 		tokens[role.Audience] = databaseDataProbeReviewCredential{
@@ -154,7 +154,7 @@ func TestOpenBaoNativeDatabaseBindingProbeCredentials(t *testing.T) {
 	}
 
 	tokenFile := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenFile, []byte(proxyJWT), 0o600); err != nil {
+	if err := os.WriteFile(tokenFile, []byte(probeJWT), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	credentials, err := NewBaoDatabaseBindingCredentials(BaoDatabaseDataProbeCredentialsConfig{
@@ -216,6 +216,103 @@ func TestOpenBaoNativeDatabaseBindingProbeCredentials(t *testing.T) {
 		observation.Reference != publication.Binding.Reference {
 		t.Fatalf("native metadata fence, issuance and readback failed: %v", err)
 	}
+
+	proxy := FoundationRole{Namespace: "prt-iori", ServiceAccount: "iori-proxy"}
+	probeRoles := checkNativeDatabaseBindingProbeRoles(t, bao, cfg, plan.probes, proxy)
+	proxyJWT := databaseDataProbeFixtureJWT(t, proxy, DatabaseBindingProbeAudience)
+	dataProbeJWT := databaseDataProbeFixtureJWT(t, probeController, DatabaseDataProbeAudience)
+	for _, input := range []struct {
+		name, jwt string
+	}{
+		{"former service account", proxyJWT},
+		{"data probe audience", dataProbeJWT},
+	} {
+		before := reviews.Load()
+		if err := os.WriteFile(tokenFile, []byte(input.jwt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := credentials.probe.readJWT(); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("the local token validator accepted a projected token for the %s: %v", input.name, err)
+		}
+		entry := pin.Enrollment.Enrollment
+		if credential, err := credentials.ReadCredential(ctx, entry, plan.probes.namespace.path); !errors.Is(err, dborderowner.ErrUnavailable) || credential.Token != "" {
+			t.Fatalf("metadata readback accepted a projected token for the %s: %v", input.name, err)
+		}
+		if credential, err := credentials.Credential(ctx, entry); !errors.Is(err, dborderowner.ErrUnavailable) || credential.Token != "" {
+			t.Fatalf("metadata issuance accepted a projected token for the %s: %v", input.name, err)
+		}
+		if reviews.Load() != before {
+			t.Fatalf("a projected token for the %s triggered a Kubernetes TokenReview", input.name)
+		}
+	}
+
+	// Kubernetes authenticates the former service account's binding JWT.
+	// OpenBao must deny that identity for every installed binding probe role.
+	proxyReview := databaseDataProbeTokenReview(map[string]databaseDataProbeReviewCredential{
+		DatabaseBindingProbeAudience: {jwt: proxyJWT, role: proxy, uid: databaseDataProbeFixtureAccountUID},
+	}, reviewer, &reviews)
+	reviewHandler.Store(&proxyReview)
+	for _, role := range probeRoles {
+		login, err := json.Marshal(map[string]string{"role": role.Name, "jwt": proxyJWT})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bao.call(ctx, http.MethodPost, databaseEnrollmentAuthPrefix+"/login", "", login, nil); err == nil ||
+			!strings.HasSuffix(err.Error(), "HTTP 403") {
+			t.Fatalf("OpenBao did not deny the former iori-proxy service account for %s: %v", role.Name, err)
+		}
+	}
+}
+
+func checkNativeDatabaseBindingProbeRoles(t *testing.T, bao baoClient, cfg DatabaseBindingEnrollmentReconcileConfig,
+	plan databaseBindingProbePlan, proxy FoundationRole,
+) []DatabaseEnrollmentKubernetesRole {
+	t.Helper()
+	ctx := t.Context()
+	current, err := confirmDatabaseBindingEnrollment(ctx, cfg, plan.pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := bao.newDatabaseEnrollmentRoleIssuer(ctx, cfg.KubernetesJWT, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles, err := plan.roles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range roles {
+		data, err := bao.readDatabaseEnrollmentRecord(ctx, issuer.policyToken, role.RolePath)
+		if err != nil || !matchesDatabaseManagedKubernetesRole(data, role) || data["audience"] != DatabaseBindingProbeAudience ||
+			!baoAuditSingleton(data["bound_service_account_names"], "iori-api") ||
+			!baoAuditSingleton(data["bound_service_account_namespaces"], "prt-iori") {
+			t.Fatalf("binding probe role %s does not bind the infrastructure controller: %v", role.Name, err)
+		}
+		data["bound_service_account_names"] = []any{proxy.ServiceAccount}
+		if matchesDatabaseManagedKubernetesRole(data, role) {
+			t.Fatalf("binding probe role %s matched the former iori-proxy binding", role.Name)
+		}
+	}
+	for _, role := range []struct {
+		prefix string
+		uses   int
+	}{
+		{databaseBindingReadRolePrefix, 1},
+		{databaseBindingIssueRolePrefix, 0},
+	} {
+		name := role.prefix + "00000000000000000000000000000000"
+		params := databaseBindingProbeAuth().parameters(name, role.uses)
+		params["bound_service_account_names"] = proxy.ServiceAccount
+		body, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bao.call(ctx, http.MethodPost, databaseEnrollmentAuthPrefix+"/role/"+name, issuer.bindingToken, body, nil); err == nil ||
+			!strings.HasSuffix(err.Error(), "HTTP 403") {
+			t.Fatalf("the role issuer did not deny the former iori-proxy binding for %s: %v", name, err)
+		}
+	}
+	return roles
 }
 
 func checkNativeDatabaseBindingReadbacks(t *testing.T, bao baoClient, credentials *BaoDatabaseBindingCredentials, dataPath string) {

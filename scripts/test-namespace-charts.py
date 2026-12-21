@@ -958,7 +958,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertNotIn(("Deployment", signer), baseline)
         self.assertFalse(any(role["name"] == "iori_db_order_lease"
                              for role in baseline["Cluster", "iori-postgres"]["spec"]["managed"]["roles"]))
-        values["proxy"] = {"databaseWorkload": {"enabled": True, "componentId": "app"}}
+        values["proxy"] = {"databaseWorkload": {"enabled": True, "componentId": "db-app"}}
         self.render("iori", values=values, error="requires openBaoBindingLease.enabled in the same Kind installation")
         values["openBaoBindingLease"] = {"enabled": True}
         self.render("iori", values=values, error="openBaoBindingLease requires certificateProfile=iori-database")
@@ -1039,6 +1039,45 @@ class NamespaceChartTests(unittest.TestCase):
         delivery = projected_config("workload-delivery")
         self.assertEqual(delivery["nativeObservation"]["databaseMounts"], [mount])
         api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        baseline_api = json.loads(baseline["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertEqual(config["componentId"], "db-app")
+        self.assertEqual(api["workloadObservations"], baseline_api["workloadObservations"] | {"databaseComponent": "db-app"})
+        api_pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        self.assertEqual(api_pod["serviceAccountName"], "iori-api")
+        self.assertFalse(api_pod["automountServiceAccountToken"])
+        app, infrastructure = api_pod["containers"]
+        self.assertEqual(infrastructure["name"], "iori-infrastructure-controller")
+        self.assertEqual(infrastructure["env"], [
+            {"name": "IORI_CONTROLLER_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+            {"name": "IORI_CONTROLLER_POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
+        ])
+        self.assertIn({"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+                      infrastructure["volumeMounts"])
+        for container in [app, *api_pod["initContainers"]]:
+            self.assertNotIn("infrastructure-control-input", {m["name"] for m in container["volumeMounts"]})
+            self.assertFalse(any(env["name"].startswith("IORI_CONTROLLER_POD_") for env in container.get("env", [])))
+        probes = [{"audience": f"iori://kind/iori-database-{purpose}-probe", "path": f"{purpose}-probe-token",
+                   "expirationSeconds": 600} for purpose in ("data", "binding")]
+        probe_audiences = {probe["audience"] for probe in probes}
+        probe_paths = {probe["path"] for probe in probes}
+
+        def probe_projections(pod):
+            return [(volume["name"], token) for volume in pod["volumes"]
+                    for source in volume.get("projected", {}).get("sources", [])
+                    if (token := source.get("serviceAccountToken", {})).get("audience") in probe_audiences
+                    or token.get("path") in probe_paths]
+
+        self.assertEqual(probe_projections(api_pod), [("infrastructure-control-input", probe) for probe in probes])
+        self.assertEqual(probe_projections(baseline["Deployment", "iori-api"]["spec"]["template"]["spec"]), [])
+        self.assertEqual(probe_projections(spec), [])
+        control_inputs, = [vol["projected"] for vol in api_pod["volumes"] if vol["name"] == "infrastructure-control-input"]
+        self.assertEqual(control_inputs["defaultMode"], 0o440)
+        for name, key, path in (("trust-openbao-root", "ca.crt", "openbao-root.crt"),
+                                ("trust-openbao-server", "ca.crt", "openbao-serving-ca.crt"),
+                                ("trust-d5-binding-client", "ca.crt", "openbao-data-client-ca.crt"),
+                                ("iori-d5-lease-key", "ed25519", "lease-public.ed25519")):
+            self.assertIn({"configMap": {"name": name, "items": [{"key": key, "path": path}]}}, control_inputs["sources"])
+        self.assertNotIn("trust-d5-binding-client", json.dumps(spec["volumes"]))
         native = api["vaultProjectionAuthority"]["nativeWorkloads"]
         target_uri = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target"
         self.assertEqual(native["runtimeCallerUri"], target_uri)
@@ -1061,9 +1100,6 @@ class NamespaceChartTests(unittest.TestCase):
                   for source in sources if "serviceAccountToken" in source}
         self.assertEqual(tokens, {
             "kube-token": {"expirationSeconds": 600, "path": "kube-token"},
-            **{f"{role}-probe-token": {"expirationSeconds": 600, "path": f"{role}-probe-token",
-                                      "audience": f"iori://kind/iori-database-{role}-probe"}
-               for role in ("binding", "data")},
         })
         identities = applications.secret_sources(spec, mode)
         self.assertEqual(set(identities), {
@@ -1100,12 +1136,12 @@ class NamespaceChartTests(unittest.TestCase):
                 {"key": "tls.crt", "path": f"{role}.crt"},
                 {"key": "tls.key", "path": f"{role}.key"},
             ])
-        self.assertEqual(config["bindingProbeTokenFile"], f"{mounts[mode]}/binding-probe-token")
+        self.assertNotIn("bindingProbeTokenFile", config)
         self.assertEqual(config["data"]["servingCertificateSource"], "tls")
         self.assertNotIn("servingCertificateFile", config["data"])
         self.assertNotIn("openbao-server-chain.crt", json.dumps(volumes[mode]))
         self.assertNotIn("tls-openbao-server", json.dumps(volumes[mode]))
-        self.assertEqual(config["data"]["probeTokenFile"], f"{mounts[mode]}/data-probe-token")
+        self.assertTrue({"clientCAFile", "kubernetesCAFile", "kubernetesTokenFile", "probeTokenFile"}.isdisjoint(config["data"]))
         self.assertEqual(config["bindingClientCertificateFile"], f"{mounts[mode]}/binding.crt")
         self.assertEqual(config["data"]["lease"]["clientCertificateFile"], f"{mounts[mode]}/data.crt")
 

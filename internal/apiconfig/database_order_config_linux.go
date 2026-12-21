@@ -41,7 +41,6 @@ type databaseWorkloadConfiguration struct {
 	Provider                     ReadOwner                 `json:"provider"`
 	ProviderCertificateFile      string                    `json:"providerCertificateFile,omitempty"`
 	ServingPinsDirectory         string                    `json:"servingPinsDirectory,omitempty"`
-	BindingProbeTokenFile        string                    `json:"bindingProbeTokenFile"`
 	BindingClientCertificateFile string                    `json:"bindingClientCertificateFile"`
 	BindingClientKeyFile         string                    `json:"bindingClientKeyFile"`
 	Data                         databaseDataProfileConfig `json:"data"`
@@ -128,11 +127,15 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 		return none, dborderowner.ErrInvalid
 	}
 	c.Data.Lease.PeerSPKISHA256 = hex.EncodeToString(pin[:])
-	openData, err := c.Data.profile(ctx, guard)
+	observations, err := guard.NativeObservation.workloadSource(ctx, guard.InstallationID, guard.Proof.ClusterID)
+	if err != nil || observations == nil || observations.exchangeLogin == nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	openData, err := c.Data.profile(guard, observations)
 	if err != nil {
 		return none, err
 	}
-	provider, probe, err := c.openProvider(guard)
+	provider, probe, err := c.openProvider(guard, observations)
 	if err != nil {
 		return none, err
 	}
@@ -153,11 +156,11 @@ func (c databaseWorkloadConfiguration) distinctCredentials() error {
 	if c.ServingPinsDirectory != "" {
 		provider = filepath.Join(c.ServingPinsDirectory, "iori-controller-database-provider-server.spki.sha256")
 	}
-	for _, path := range []string{c.BindingProbeTokenFile, c.BindingClientKeyFile, c.BindingClientCertificateFile,
-		c.Data.ProbeTokenFile, c.Data.KubernetesTokenFile, c.Data.Lease.ClientKeyFile, c.Data.Lease.ClientCertificateFile,
+	for _, path := range []string{c.BindingClientKeyFile, c.BindingClientCertificateFile,
+		c.Data.Lease.ClientKeyFile, c.Data.Lease.ClientCertificateFile,
 		c.Data.Lease.LeasePublicKeyFile, c.Data.leaseMaterial(), provider} {
 		if !validMaterialPath(path) || seen[path] {
-			return errors.New("database workload requires separate projected tokens and lease identities")
+			return errors.New("database workload requires separate lease identities and serving material")
 		}
 		seen[path] = true
 	}

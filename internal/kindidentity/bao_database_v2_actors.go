@@ -41,6 +41,10 @@ func (k DatabaseV2RuntimeKubernetes) certManagerUID(ctx context.Context) (string
 	return k.lookup(ctx, FoundationRole{Namespace: databaseCertificateRequesterNamespace, ServiceAccount: databaseCertificateRequesterAccount})
 }
 
+func (k DatabaseV2RuntimeKubernetes) dataReaderUID(ctx context.Context) (string, error) {
+	return k.lookup(ctx, FoundationRole{Namespace: databaseCertificateDataReaderNamespace, ServiceAccount: databaseCertificateDataReaderAccount})
+}
+
 // IoriPin reads an exact public pin published by the Iori certificate
 // verifier. A record must be immutable before it can be used.
 func (k DatabaseV2RuntimeKubernetes) IoriPin(ctx context.Context, key string) (string, error) {

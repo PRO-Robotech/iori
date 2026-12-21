@@ -60,28 +60,65 @@ func TestWorkloadObservationRoutesIsolateObservationsFromProjectionAndCNPG(t *te
 		Fence: mark(http.StatusOK), GuardState: mark(http.StatusCreated),
 		CreateAudit: mark(http.StatusResetContent), QualificationCapture: mark(http.StatusPartialContent),
 	})
+	check := func(t *testing.T, path string, peer *tls.ConnectionState, disabled bool, want int) {
+		t.Helper()
+		observation := mark(http.StatusNoContent)
+		if disabled {
+			observation = nil
+		}
+		router := workloadObservationRoutes(cnpg, observation)
+		request := httptest.NewRequest(http.MethodPost, path, nil)
+		request.TLS = peer
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != want {
+			t.Fatalf("%s returned HTTP %d, want %d", path, response.Code, want)
+		}
+	}
+	for _, route := range []struct {
+		name, path, escapedPath string
+	}{
+		{name: "workload observation", path: WorkloadObservationPath,
+			escapedPath: strings.Replace(WorkloadObservationPath, "observations", "%6fbservations", 1)},
+		{name: "database login", path: DatabaseLoginPath,
+			escapedPath: strings.Replace(DatabaseLoginPath, "login", "%6cogin", 1)},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, path string
+				peer       *tls.ConnectionState
+				disabled   bool
+				status     int
+			}{
+				{name: "exact verified proxy", path: route.path, peer: proxy, status: http.StatusNoContent},
+				{name: "without TLS", path: route.path, status: http.StatusForbidden},
+				{name: "unverified proxy", path: route.path, peer: &unverifiedProxy, status: http.StatusForbidden},
+				{name: "verified chain for another leaf", path: route.path, peer: &verifiedOtherLeaf, status: http.StatusForbidden},
+				{name: "incomplete handshake", path: route.path, peer: &incompleteProxy, status: http.StatusForbidden},
+				{name: "TLS 1.2", path: route.path, peer: &oldTLSProxy, status: http.StatusForbidden},
+				{name: "expired proxy", path: route.path, peer: &expiredProxy, status: http.StatusForbidden},
+				{name: "projector", path: route.path, peer: projector, status: http.StatusForbidden},
+				{name: "CNPG guard", path: route.path, peer: guard, status: http.StatusForbidden},
+				{name: "CNPG qualifier", path: route.path, peer: qualification, status: http.StatusForbidden},
+				{name: "database writer", path: route.path, peer: writer, status: http.StatusForbidden},
+				{name: "trailing slash", path: route.path + "/", peer: proxy, status: http.StatusNotFound},
+				{name: "extra segment", path: route.path + "/extra", peer: proxy, status: http.StatusNotFound},
+				{name: "query string", path: route.path + "?extra=1", peer: proxy, status: http.StatusNotFound},
+				{name: "escaped path", path: route.escapedPath, peer: proxy, status: http.StatusNotFound},
+				{name: "disabled route", path: route.path, peer: proxy, disabled: true, status: http.StatusNotFound},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					check(t, tc.path, tc.peer, tc.disabled, tc.status)
+				})
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name, path string
 		peer       *tls.ConnectionState
 		disabled   bool
 		status     int
 	}{
-		{name: "exact verified proxy", path: WorkloadObservationPath, peer: proxy, status: http.StatusNoContent},
-		{name: "without TLS", path: WorkloadObservationPath, status: http.StatusForbidden},
-		{name: "unverified proxy", path: WorkloadObservationPath, peer: &unverifiedProxy, status: http.StatusForbidden},
-		{name: "verified chain for another leaf", path: WorkloadObservationPath, peer: &verifiedOtherLeaf, status: http.StatusForbidden},
-		{name: "incomplete handshake", path: WorkloadObservationPath, peer: &incompleteProxy, status: http.StatusForbidden},
-		{name: "TLS 1.2", path: WorkloadObservationPath, peer: &oldTLSProxy, status: http.StatusForbidden},
-		{name: "expired proxy", path: WorkloadObservationPath, peer: &expiredProxy, status: http.StatusForbidden},
-		{name: "projector cannot observe", path: WorkloadObservationPath, peer: projector, status: http.StatusForbidden},
-		{name: "CNPG guard cannot observe", path: WorkloadObservationPath, peer: guard, status: http.StatusForbidden},
-		{name: "CNPG qualifier cannot observe", path: WorkloadObservationPath, peer: qualification, status: http.StatusForbidden},
-		{name: "database writer cannot observe", path: WorkloadObservationPath, peer: writer, status: http.StatusForbidden},
-		{name: "trailing slash", path: WorkloadObservationPath + "/", peer: proxy, status: http.StatusNotFound},
-		{name: "extra segment", path: WorkloadObservationPath + "/extra", peer: proxy, status: http.StatusNotFound},
-		{name: "query string", path: WorkloadObservationPath + "?extra=1", peer: proxy, status: http.StatusNotFound},
-		{name: "escaped path", path: strings.Replace(WorkloadObservationPath, "observations", "%6fbservations", 1), peer: proxy, status: http.StatusNotFound},
-		{name: "disabled observation route", path: WorkloadObservationPath, peer: proxy, disabled: true, status: http.StatusNotFound},
 		{name: "standalone projection", path: vaultgrant.ProjectionAuthorityPath, peer: projector, disabled: true, status: http.StatusAccepted},
 		{name: "existing proxy workload target", path: vaultgrant.WorkloadTargetPath, peer: proxy, status: http.StatusAccepted},
 		{name: "CNPG guard state", path: dbordereffect.CNPGKindWriterGuardStatePath, peer: guard, status: http.StatusCreated},
@@ -92,18 +129,7 @@ func TestWorkloadObservationRoutesIsolateObservationsFromProjectionAndCNPG(t *te
 		{name: "CNPG writer fence", path: dbordereffect.CNPGKindWriterFencePath, peer: writer, status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			observation := mark(http.StatusNoContent)
-			if tc.disabled {
-				observation = nil
-			}
-			router := workloadObservationRoutes(cnpg, observation)
-			request := httptest.NewRequest(http.MethodPost, tc.path, nil)
-			request.TLS = tc.peer
-			response := httptest.NewRecorder()
-			router.ServeHTTP(response, request)
-			if response.Code != tc.status {
-				t.Fatalf("%s returned HTTP %d, want %d", tc.path, response.Code, tc.status)
-			}
+			check(t, tc.path, tc.peer, tc.disabled, tc.status)
 		})
 	}
 }

@@ -176,7 +176,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertNotIn("observations", volumes)
         self.assertEqual({name for name, volume in volumes.items()
                           if any("serviceAccountToken" in s for s in volume.get("projected", {}).get("sources", []))},
-                         {"cnpg-writer-fence", "openbao-identity"})
+                         {"cnpg-writer-fence", "infrastructure-control-input", "openbao-identity"})
         self.assertEqual(volumes["cnpg-writer-fence"]["projected"]["sources"], [
             {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
             {"configMap": {"name": "trust-native-admission-server", "items": [{"key": "ca.crt", "path": "webhook-ca.crt"}]}},
@@ -195,8 +195,18 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                        if {"key": "tls.crt", "path": server_cert} in s.get("secret", {}).get("items", [])]
         self.assertEqual(volumes["infrastructure-control-input"]["projected"], {
             "defaultMode": 0o440,
-            "sources": [{"configMap": {"name": "iori-api-config", "items": [{"key": "config.json", "path": "config.json"}]}},
-                        {"secret": {"name": server_tls, "items": [{"key": "tls.crt", "path": "server.crt"}]}}],
+            "sources": [
+                {"configMap": {"name": "iori-api-config", "items": [{"key": "config.json", "path": "config.json"}]}},
+                {"secret": {"name": server_tls, "items": [{"key": "tls.crt", "path": "server.crt"}]}},
+                {"configMap": {"name": "trust-d5-binding-client", "items": [{"key": "ca.crt", "path": "openbao-data-client-ca.crt"}]}},
+                {"configMap": {"name": "trust-openbao-root", "items": [{"key": "ca.crt", "path": "openbao-root.crt"}]}},
+                {"configMap": {"name": "trust-openbao-server", "items": [{"key": "ca.crt", "path": "openbao-serving-ca.crt"}]}},
+                {"serviceAccountToken": {"audience": "iori://kind/iori-database-data-probe", "path": "data-probe-token",
+                                         "expirationSeconds": 600}},
+                {"serviceAccountToken": {"audience": "iori://kind/iori-database-binding-probe", "path": "binding-probe-token",
+                                         "expirationSeconds": 600}},
+                {"configMap": {"name": "iori-d5-lease-key", "items": [{"key": "ed25519", "path": "lease-public.ed25519"}]}},
+            ],
         })
         body = json.loads(epoch["data"]["authority.json"])
         self.assertNotIn("cnpgKindWriterFence", json.loads(inactive["ConfigMap", "iori-api-config"]["data"]["config.json"]))

@@ -19,17 +19,31 @@ import (
 )
 
 const (
-	// DatabaseDataProbeAudience is the sole audience of the proxy's projected
-	// JWT for database profile readback.
+	// DatabaseDataProbeAudience is the sole audience of the infrastructure
+	// controller's projected JWT for database profile readback.
 	DatabaseDataProbeAudience = "iori://kind/iori-database-data-probe"
 
-	databaseDataProbeNamespace      = "prt-iori"
-	databaseDataProbeServiceAccount = "iori-proxy"
-	databaseDataProbeRolePrefix     = "iori-db-probe-"
-	databaseDataProbeTokenTTL       = dborderowner.OpenBaoDatabaseDataMaxTokenTTL
+	databaseDataProbeRolePrefix = "iori-db-probe-"
+	databaseDataProbeTokenTTL   = dborderowner.OpenBaoDatabaseDataMaxTokenTTL
 )
 
 var databaseDataProbeRoleName = regexp.MustCompile("^" + databaseDataProbeRolePrefix + "[0-9a-f]{32}$")
+
+type databaseProbeAuth struct {
+	identity FoundationRole
+	audience string
+}
+
+func databaseDataProbeAuth() databaseProbeAuth {
+	return databaseInfrastructureProbeAuth(DatabaseDataProbeAudience)
+}
+
+func databaseInfrastructureProbeAuth(audience string) databaseProbeAuth {
+	return databaseProbeAuth{
+		identity: FoundationRole{Namespace: "prt-iori", ServiceAccount: "iori-api"},
+		audience: audience,
+	}
+}
 
 type databaseDataProbeRoute struct {
 	vault vaultkv.Endpoint
@@ -86,13 +100,14 @@ func databaseDataProbeRoles(pin dborderowner.OpenBaoDatabaseDataFencePin) ([]Dat
 		return nil, err
 	}
 	roles := make([]DatabaseEnrollmentKubernetesRole, 0, len(routes))
+	auth := databaseDataProbeAuth()
 	for _, route := range routes {
 		name := route.roleName(pin)
 		permissions := databaseEnrollmentRead()
 		if route.sudo {
 			permissions = databaseEnrollmentRead("sudo")
 		}
-		role, err := newDatabaseProxyProbeRole(name, DatabaseDataProbeAudience, 1, route.acl, permissions)
+		role, err := auth.newRole(name, 1, route.acl, permissions)
 		if err != nil {
 			return nil, err
 		}
@@ -102,7 +117,7 @@ func databaseDataProbeRoles(pin dborderowner.OpenBaoDatabaseDataFencePin) ([]Dat
 	return roles, nil
 }
 
-func newDatabaseProxyProbeRole(name, audience string, uses int, path string, permissions databaseEnrollmentACL) (DatabaseEnrollmentKubernetesRole, error) {
+func (auth databaseProbeAuth) newRole(name string, uses int, path string, permissions databaseEnrollmentACL) (DatabaseEnrollmentKubernetesRole, error) {
 	var none DatabaseEnrollmentKubernetesRole
 	acl, err := json.Marshal(map[string]any{"path": map[string]databaseEnrollmentACL{path: permissions}})
 	if err != nil {
@@ -112,29 +127,28 @@ func newDatabaseProxyProbeRole(name, audience string, uses int, path string, per
 	if err != nil {
 		return none, err
 	}
-	role, err := json.Marshal(databaseProxyProbeKubernetesParameters(name, audience, uses))
+	role, err := json.Marshal(auth.parameters(name, uses))
 	if err != nil {
 		return none, err
 	}
-	return DatabaseEnrollmentKubernetesRole{Name: name, Audience: audience,
+	return DatabaseEnrollmentKubernetesRole{Name: name, Audience: auth.audience,
 		RolePath: databaseEnrollmentAuthPrefix + "/role/" + name, RoleBody: role,
 		PolicyPath: databaseEnrollmentPolicyPrefix + name, PolicyBody: policy,
 	}, nil
 }
 
-func databaseProxyProbeKubernetesParameters(name, audience string, uses int) map[string]string {
+func (auth databaseProbeAuth) parameters(name string, uses int) map[string]string {
 	ttl := databaseDataProbeTokenTTL.String()
 	return map[string]string{
-		"bound_service_account_names": databaseDataProbeServiceAccount, "bound_service_account_namespaces": databaseDataProbeNamespace,
-		"audience": audience, "alias_name_source": FoundationTokenAliasSource, "token_policies": name,
+		"bound_service_account_names": auth.identity.ServiceAccount, "bound_service_account_namespaces": auth.identity.Namespace,
+		"audience": auth.audience, "alias_name_source": FoundationTokenAliasSource, "token_policies": name,
 		"token_no_default_policy": "true", "token_type": "service", "token_num_uses": strconv.Itoa(uses),
 		"token_ttl": ttl, "token_max_ttl": ttl, "token_explicit_max_ttl": ttl,
 	}
 }
 
-func matchesDatabaseProxyProbeKubernetesRole(data map[string]any, role DatabaseEnrollmentKubernetesRole, audience string, uses int) bool {
-	actor := FoundationRole{Namespace: databaseDataProbeNamespace, ServiceAccount: databaseDataProbeServiceAccount}
-	return matchesDatabaseProbeServiceRole(data, role, audience, uses, actor, databaseDataProbeTokenTTL)
+func (auth databaseProbeAuth) matchesRole(data map[string]any, role DatabaseEnrollmentKubernetesRole, uses int) bool {
+	return matchesDatabaseProbeServiceRole(data, role, auth.audience, uses, auth.identity, databaseDataProbeTokenTTL)
 }
 
 func matchesDatabaseProbeServiceRole(data map[string]any, role DatabaseEnrollmentKubernetesRole, audience string, uses int,

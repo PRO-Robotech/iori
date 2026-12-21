@@ -214,5 +214,6 @@ func decodeDatabaseOwnerPacket(raw []byte, into any) bool {
 		return false
 	}
 	wire, err := json.Marshal(into)
+	defer clear(wire)
 	return err == nil && bytes.Equal(raw, wire)
 }

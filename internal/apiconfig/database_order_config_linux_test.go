@@ -77,7 +77,7 @@ func TestDatabaseConfiguredProviderUsesLiveFederationAndEnrollment(t *testing.T)
 	guard := vaultWorkloadRouteConfiguration{Timeout: Duration(2 * time.Second), Proof: vaultWorkloadRouteProof{ClusterID: s.ClusterID},
 		Vault: vaultRouteUpstream{Origin: s.Vault.Origin}, NativeObservation: &nativeVaultWorkloadObservation{
 			TargetID: s.TargetID, DatabaseMounts: []string{s.Vault.KVMount}}}
-	open, preflight, err := c.openProvider(guard)
+	open, preflight, err := c.openProvider(guard, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestDatabaseConfiguredProviderUsesLiveFederationAndEnrollment(t *testing.T)
 	otherWriter := effectTestCertificate(t, a.dir, a.ca, a.caKey, "other-writer", writerURI, x509.ExtKeyUsageServerAuth, 15)
 	replaced := c
 	replaced.ProviderCertificateFile = otherWriter.CertificateFile
-	newSession, _, err := replaced.openProvider(guard)
+	newSession, _, err := replaced.openProvider(guard, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestDatabaseConfiguredProviderUsesLiveFederationAndEnrollment(t *testing.T)
 	}
 	replaced = c
 	replaced.BindingClientKeyFile, replaced.BindingClientCertificateFile = broker.KeyFile, broker.CertificateFile
-	if _, _, err := replaced.openProvider(guard); err == nil {
+	if _, _, err := replaced.openProvider(guard, nil); err == nil {
 		t.Fatal("data broker client could sign for metadata")
 	}
 }
@@ -230,14 +230,14 @@ func TestDatabaseConfiguredWorkloadRejectsUntrustedInputs(t *testing.T) {
 			t.Fatal("accepted invalid workload profile")
 		}
 	}
-	c := databaseWorkloadConfiguration{BindingProbeTokenFile: "/issuer/probe", BindingClientCertificateFile: "/issuer/client", BindingClientKeyFile: "/issuer/key", ProviderCertificateFile: "/writer/public",
-		Data: databaseDataProfileConfig{KubernetesTokenFile: "/kube/token", ProbeTokenFile: "/data/probe", Lease: DatabaseDataLeaseClientConfig{
+	c := databaseWorkloadConfiguration{BindingClientCertificateFile: "/issuer/client", BindingClientKeyFile: "/issuer/key", ProviderCertificateFile: "/writer/public",
+		Data: databaseDataProfileConfig{Lease: DatabaseDataLeaseClientConfig{
 			ClientCertificateFile: "/data/client", ClientKeyFile: "/data/key", LeasePublicKeyFile: "/lease/key", ServingCertificateFile: "/lease/server"}}}
 	if err := c.distinctCredentials(); err != nil {
 		t.Fatal(err)
 	}
-	c.BindingProbeTokenFile = c.Data.ProbeTokenFile
+	c.BindingClientKeyFile = c.Data.Lease.ClientKeyFile
 	if c.distinctCredentials() == nil {
-		t.Fatal("binding and data used the same projected JWT")
+		t.Fatal("binding client reused the data lease key path")
 	}
 }

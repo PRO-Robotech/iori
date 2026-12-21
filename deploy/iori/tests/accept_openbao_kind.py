@@ -1556,6 +1556,7 @@ ENV_GRANT_SCENARIO = "env-grant"
 DATABASE_SCENARIO = "database"
 REVOCATION_OBSERVATION_SECONDS = 8 * 60
 IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
+IORI_PROXY_LABELS = "app.kubernetes.io/name=iori-proxy,app.kubernetes.io/instance=iori-proxy"
 WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
 WORKLOAD_REVISION_ANNOTATION = "iori.pro-robotech.io/spec-revision"
 
@@ -2070,6 +2071,30 @@ def verify_kyverno_startup(read):
                 "Kyverno registry helper can access material outside the local emptyDir volumes")
 
 
+DATABASE_PROBE_TOKENS = (
+    {"audience": "iori://kind/iori-database-data-probe", "path": "data-probe-token", "expirationSeconds": 600},
+    {"audience": "iori://kind/iori-database-binding-probe", "path": "binding-probe-token", "expirationSeconds": 600},
+)
+
+
+def projected_database_probes(spec):
+    probes = []
+    for volume in spec.get("volumes", []):
+        for source in volume.get("projected", {}).get("sources", []):
+            token = source.get("serviceAccountToken", {})
+            if any(token.get("audience") == probe["audience"] or token.get("path") == probe["path"]
+                   for probe in DATABASE_PROBE_TOKENS):
+                probes.append((volume["name"], token))
+    return probes
+
+
+def verify_proxy_database_probe_isolation(read):
+    pods = read("-n", "prt-iori", "get", "pods", "-l", IORI_PROXY_LABELS).get("items", [])
+    require(pods, "missing Iori proxy Pods")
+    require(not any(projected_database_probes(pod["spec"]) for pod in pods),
+            "Iori proxy Pod can access database probe credentials")
+
+
 def verify_api_migrations(read):
     pods = read("-n", "prt-iori", "get", "pods", "-l", IORI_API_LABELS).get("items", [])
     require(len(pods) == 2 and len({p["metadata"]["uid"] for p in pods}) == 2,
@@ -2080,6 +2105,16 @@ def verify_api_migrations(read):
         {"secret": {"name": "tls-iori-migrator-to-postgres-client", "items": [
             {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"}]}},
     ]
+    control_sources = [
+        {"configMap": {"name": name, "items": [{"key": key, "path": path}]}}
+        for name, key, path in (
+            ("trust-openbao-root", "ca.crt", "openbao-root.crt"),
+            ("trust-openbao-server", "ca.crt", "openbao-serving-ca.crt"),
+            ("trust-d5-binding-client", "ca.crt", "openbao-data-client-ca.crt"),
+            ("iori-d5-lease-key", "ed25519", "lease-public.ed25519"),
+        )
+    ]
+    identity = {"IORI_CONTROLLER_POD_NAME": "metadata.name", "IORI_CONTROLLER_POD_UID": "metadata.uid"}
     for pod in pods:
         spec, status = pod["spec"], pod["status"]
         init = spec.get("initContainers", [])
@@ -2098,7 +2133,7 @@ def verify_api_migrations(read):
         mounts = {m["name"] for m in api.get("volumeMounts", [])}
         require("infrastructure-control" in mounts and "cnpg-writer-fence" in token_volumes
                 and not mounts.intersection(token_volumes | {"observations", "infrastructure-control-input"})
-                and not any(m.get("name") in {"infrastructure-control", "cnpg-writer-fence"}
+                and not any(m.get("name") in {"infrastructure-control", "infrastructure-control-input", "cnpg-writer-fence"}
                             for c in init for m in c.get("volumeMounts", []))
                 and control.get("image") == api["image"] and not control.get("command")
                 and control.get("args") == ["infrastructure-controller", "--config",
@@ -2108,6 +2143,17 @@ def verify_api_migrations(read):
                     {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
                     {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}],
                 "Kubernetes and signing credentials must belong to the infrastructure controller")
+        volumes = spec["volumes"]
+        inputs = [v["projected"] for v in volumes if v.get("name") == "infrastructure-control-input"]
+        probes = projected_database_probes(spec)
+        require(len(inputs) == 1 and inputs[0].get("defaultMode") == 0o440
+                and all(source in inputs[0].get("sources", []) for source in control_sources)
+                and probes == [("infrastructure-control-input", token) for token in DATABASE_PROBE_TOKENS]
+                and len(control.get("env", [])) == len(identity)
+                and {env["name"]: env.get("valueFrom", {}).get("fieldRef", {}).get("fieldPath")
+                     for env in control.get("env", [])} == identity
+                and not any(env.get("name") in identity for c in [api, *init] for env in c.get("env", [])),
+                "database probe credentials and Pod identity must belong to the infrastructure controller")
         migration = init[-1]
         require(migration.get("image") == main[0]["image"]
                 and migration.get("args") == ["migrate", "--dsn-file", "/var/run/iori/migrate/dsn",
@@ -3271,6 +3317,7 @@ class Acceptance:
     def verify_controller_state(self):
         verify_no_installation_jobs(self.read_kube)
         verify_api_migrations(self.read_kube)
+        verify_proxy_database_probe_isolation(self.read_kube)
         verify_kyverno_startup(self.read_kube)
         verify_platform_keys(self.read_kube)
         verify_kaname_publication(self.read_kube, self.registry)

@@ -106,7 +106,7 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	if len(keys) == 0 {
 		return nil
 	}
-	if p.CertManagerUID == "" || p.ProxyUID == "" {
+	if p.CertManagerUID == "" || p.DataReaderUID == "" {
 		return errors.New("OpenBao database publication Kubernetes identities unavailable")
 	}
 	return p.reconcilePublications(ctx, setup, transport, tokens, initial, receipt, keys)
@@ -211,7 +211,7 @@ func (p baoDatabaseControllerProfile) reconcilePublication(ctx context.Context, 
 		return errors.New("OpenBao database publication PKI authority unconfirmed")
 	}
 	certificate := BaoDatabaseCertificateControllerConfig{KubernetesCAFile: caPath, KubernetesTokenFile: tokenPath,
-		PodName: tokens.pod.Name, PodUID: tokens.pod.UID, CertManagerUID: p.CertManagerUID, ProxyUID: p.ProxyUID,
+		PodName: tokens.pod.Name, PodUID: tokens.pod.UID, CertManagerUID: p.CertManagerUID, DataReaderUID: p.DataReaderUID,
 		D5IssuerID: authority.IssuerID, KubernetesAccessor: authority.KubernetesAccessor,
 		OpenBaoTLSCA: setup.TLSCA, Anchors: setup.Anchors, ServerSPKISHA256: p.serverPin,
 		Confirm: func(ctx context.Context, asked dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error) {
