@@ -5,22 +5,17 @@
 {{- if $projection.enabled -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $inputs := include "iori.vaultProjectionProfiles" . | fromJson -}}
-{{- $consolidated := include "iori.vaultProjectionProofInProxy" . -}}
-{{- range $mode := list "proof" "reconcile" -}}
-{{- if not (and $consolidated (eq $mode "proof")) -}}
-{{- $profile := get $inputs.profiles $mode -}}
+{{- $profile := $inputs.profiles.reconcile -}}
 {{- $name := $profile.name -}}
-{{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" $mode) | fromJson -}}
+{{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "reconcile") | fromJson -}}
 {{- $workload := get $labels "app.kubernetes.io/instance" -}}
-{{- $materialLabels := include "iori.vaultProjectionLabels" $mode | fromJson -}}
+{{- $materialLabels := include "iori.vaultProjectionLabels" "reconcile" | fromJson -}}
 {{- $material := include "iori.privateAdapterMaterial" $profile | fromJson -}}
 {{- $materialResource := include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) | fromYaml -}}
 {{- $_ := set $materialResource.metadata "labels" $materialLabels -}}
 {{- $sources := include "iori.privateAdapterSources" (dict "profile" $profile "material" $material) | fromJsonArray -}}
-{{- $readiness := ternary "/var/run/iori/acl-controller-ops/reconcile.ready" "" (and (not (empty $consolidated)) (eq $mode "reconcile")) -}}
-{{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $profile.mount
-                 "projectedSources" $sources "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name
-                 "readiness" $readiness -}}
+{{- $pod := dict "name" $name "projection" $projection "mount" $profile.mount
+    "projectedSources" $sources "resources" $profile.resources "readiness" "/var/run/iori/acl-controller-ops/reconcile.ready" -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -40,27 +35,9 @@ spec:
   podSelector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if eq $mode "proof" }}
-  ingress:
-    - from: {{ $profile.ingressPeers | toYaml | nindent 8 }}
-      ports: [{protocol: TCP, port: 8443}]
-  {{- else }}
   ingress: []
-  {{- end }}
   egress: {{ $profile.egress | toYaml | nindent 4 }}
 ---
-{{- if eq $mode "proof" }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-spec:
-  type: ClusterIP
-  selector: {{ $labels | toYaml | nindent 4 }}
-  ports: [{name: https, port: 443, targetPort: https, protocol: TCP}]
----
-{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -79,6 +56,4 @@ spec:
     spec:
       {{- with (include "iori.kindServiceDNS" $) }}{{ . | nindent 6 }}{{- end }}
       {{- include "iori.vaultProjectionPod" $pod | nindent 6 }}
-{{- end }}
-{{- end }}
 {{- end }}

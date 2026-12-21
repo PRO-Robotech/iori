@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -204,6 +205,25 @@ func TestScopedProjectionPublicEntryRequiresSignedOpeningAndWitnesses(t *testing
 	if got, err := NewScopedWorkloadReader(ScopedWorkloadConfig{Slot: pin, OwnerURI: reader.owner.Identity,
 		Applied: reader.applied, Bindings: fixture, Witnesses: (*scopedProjectionFixture)(nil), Authority: fixture}); got != nil || !errors.Is(err, ErrProjectionUnavailable) {
 		t.Fatal("scoped projection accepted an absent witness source")
+	}
+}
+
+func TestScopedProjectionAcceptsControllerReaderWithoutNativeClient(t *testing.T) {
+	fixture, local := scopedProjectionFixtureForTest(t)
+	config := local.applied.config
+	config.WorkloadClients = map[string]string{nativeProofWorkload: nativeProofClient}
+	pin := local.slot.pin
+	pin.ServiceAccountID, pin.ClientID = strings.TrimPrefix(nativeProofWorkload, "service_account:"), nativeProofClient
+	remote, err := NewControllerReader(config, local.applied.journal, func(context.Context, ProofCheck) (ProofVerdict, error) {
+		t.Fatal("scoped constructor contacted native proof controller")
+		return "", ErrProjectionUnavailable
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NewScopedWorkloadReader(ScopedWorkloadConfig{Slot: pin, OwnerURI: local.owner.Identity,
+		Applied: remote, Bindings: fixture, Witnesses: fixture, Authority: fixture}); err != nil || got == nil {
+		t.Fatalf("scoped projection construction returned %v, %v", got, err)
 	}
 }
 

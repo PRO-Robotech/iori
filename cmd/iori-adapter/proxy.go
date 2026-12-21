@@ -44,7 +44,7 @@ func proxyMode(mode string) proxyOpenListener {
 	case "postgres-wal":
 		return apiconfig.OpenWALOwner
 	case "vault-projection-proof":
-		return proxyOpener(apiconfig.OpenVaultProjectionProofOwner)
+		return proxyOpener(apiconfig.OpenProxyVaultProof)
 	default:
 		return nil
 	}

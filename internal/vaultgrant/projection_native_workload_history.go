@@ -68,7 +68,7 @@ type nativeWorkloadHistoryRequest struct {
 }
 
 func (r nativeWorkloadHistoryRequest) validScope() bool {
-	return (r.Application == nil || r.Application.valid()) && (r.AfterClientID == "" || ids.IsValid(r.AfterClientID, "soc"))
+	return (r.Application == nil || r.Application.Valid()) && (r.AfterClientID == "" || ids.IsValid(r.AfterClientID, "soc"))
 }
 
 type nativeWorkloadHistoryReply struct {

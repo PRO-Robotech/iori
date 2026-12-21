@@ -138,6 +138,7 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 		t.Fatal("certificate login reached a server with the wrong SPKI")
 	}
 
+	config.CertificateSessions = new(OpenBaoCertificateSessions)
 	client, err := NewVaultMetadataClient(config)
 	if err != nil {
 		t.Fatal(err)
@@ -152,13 +153,28 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 	if err := client.VerifyProfile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	// A new, separately scoped reader still observes the profile and ACL.
+	next, err := NewVaultMetadataClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.Close)
+	if next.certCredentials.openBaoLeases != client.certCredentials.openBaoLeases || next.http == client.http {
+		t.Fatal("readers must share only the two short-lived logins")
+	}
+	if err := next.VerifyProfile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := next.ReadSubject(t.Context(), "user:alice"); !found || err != nil {
+		t.Fatal("failed to reuse the selected metadata login")
+	}
 	if metadata, profile := loginCounts[vaultMetadataAccess].Load(), loginCounts[vaultProfileRead].Load(); metadata != 1 || profile != 1 {
 		t.Fatalf("initial login counts = %d, %d", metadata, profile)
 	}
 	if err := client.certCredentials.lock.Acquire(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	client.certCredentials.logins[vaultMetadataAccess].lease.expiresAt = time.Now()
+	client.certCredentials.leases[vaultMetadataAccess].expiresAt = time.Now()
 	client.certCredentials.lock.Release(1)
 	previous, err := client.ReadPolicy(t.Context(), policy)
 	if err != nil || !previous.Found || previous.Version != 1 || previous.CASRequired {
@@ -173,11 +189,31 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 	if _, err := client.WritePolicy(t.Context(), previous, metadataFixturePolicy); !errors.Is(err, errVaultMetadataIO) || writes.Load() != 1 {
 		t.Fatalf("policy refusal returned %v after %d writes", err, writes.Load())
 	}
-	if got, err := client.ReadPolicy(t.Context(), policy); err != nil || got != previous {
+	if got, err := next.ReadPolicy(t.Context(), policy); err != nil || got != previous {
 		t.Fatalf("metadata read after denial returned %+v, %v", got, err)
 	}
 	if metadata, profile := loginCounts[vaultMetadataAccess].Load(), loginCounts[vaultProfileRead].Load(); metadata != 3 || profile != 1 {
 		t.Fatalf("login counts after expiry and denial = %d, %d", metadata, profile)
+	}
+	rotated := config
+	auth := *config.CertificateAuth
+	auth.Metadata.Certificate = openBaoProjectionTestLeaf(t, auth.Metadata.Certificate.Leaf.Subject.CommonName, 142)
+	rotated.CertificateAuth = &auth
+	changed, err := NewVaultMetadataClient(rotated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(changed.Close)
+	if changed.certCredentials.openBaoLeases == next.certCredentials.openBaoLeases || changed.certCredentials.leases != ([2]openBaoMetadataLease{}) {
+		t.Fatal("renewed client certificate carried forward prior logins")
+	}
+	fresh, err := NewVaultMetadataClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fresh.Close)
+	if fresh.certCredentials.openBaoLeases == next.certCredentials.openBaoLeases || fresh.certCredentials.openBaoLeases == changed.certCredentials.openBaoLeases {
+		t.Fatal("rollback resurrected a cached login")
 	}
 }
 

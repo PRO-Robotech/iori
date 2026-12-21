@@ -791,7 +791,7 @@ Guard обращается на тот же приватный HTTP/2 mTLS-вх�
 
 ### Владелец проекции ACL Vault
 
-В Kind постоянный ACL-контроллер синхронизирует политики OpenBao, а слушатель в `iori-proxy` подтверждает применённое состояние. Отдельный профиль Vault OAuth Resource Server описывает внешний вариант, в котором issuer, JWKS, аудитория и Vault Identity закрепляются за точным субъектом Kaname. Производная policy принадлежит только сопоставленному entity. [Чарт проекции](../../deploy/iori/templates/vault-projection.yaml) · [Профиль OpenBao](openbao-kind.md#профиль-v78-и-граница-проверки)
+В полном профиле Kind постоянный ACL-контроллер синхронизирует политики OpenBao. Прокси получает от Iori API [результат независимого чтения контроллером](kubernetes-readback.md#подтверждение-прав-в-openbao) и связывает его с авторизацией Kaname и ревизией журнала. Отдельный профиль Vault OAuth Resource Server описывает внешний вариант, в котором issuer, JWKS, аудитория и Vault Identity закрепляются за точным субъектом Kaname. Производная policy принадлежит только сопоставленному entity. [Чарт проекции](../../deploy/iori/templates/vault-projection.yaml) · [Профиль OpenBao](openbao-kind.md#профиль-v78-и-граница-проверки)
 
 В контракте OpenBao `vault.openBao` закрепляет `authMount`, `role`, `mountAccessor`, `namespaceId`, issuer, JWKS, аудитории, алгоритмы и срок токена. `jwksCaPem` совпадает с CA JWT mount, `vault.profile` пуст. Маршруты и владелец проекции используют одни `authMount`, `role` и `revisionDigest`. Следующая команда только вычисляет digest из открытых координат профиля.
 

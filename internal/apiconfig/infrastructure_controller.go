@@ -32,11 +32,13 @@ const (
 	controlTenant        = "log-tenant"
 	controlWorkload      = "workload-observation"
 	controlDatabaseLogin = "database-data-login"
+	controlVaultProof    = "vault-projection-proof"
 )
 
 // The controller derives endpoints, Kubernetes objects and credentials from
 // its own mounts. Incoming tasks cannot select another object or address.
 type infrastructureRequest struct {
+	VaultProof                    *vaultProofRequest   `json:",omitempty"`
 	DatabaseLogin                 *databaseLoginIntent `json:",omitempty"`
 	Workload                      *workloadFactRequest `json:",omitempty"`
 	Profile                       *cnpgProfileRequest  `json:",omitempty"`
@@ -48,6 +50,7 @@ type infrastructureRequest struct {
 }
 
 type infrastructureResult struct {
+	VaultProof                        *vaultProofResult        `json:",omitempty"`
 	Workload                          *workloadFactPublication `json:",omitempty"`
 	Profile                           *cnpgProfilePublication  `json:",omitempty"`
 	Operation                         string
@@ -59,11 +62,20 @@ type infrastructureResult struct {
 }
 
 type infrastructureReconciler struct {
+	proof       *vaultProofController
 	database    *databaseLoginController
 	workloads   *workloadFactReconciler
 	fence       *cnpgFenceController
 	registryUID string
 	tenant      observabilityhttp.TenantResolver
+}
+
+func (c Config) usesControllerProof() bool {
+	return c.VaultProjectionAuthority != nil && c.VaultProjectionAuthority.ControllerProof
+}
+
+func (c Config) needsInfrastructureController() bool {
+	return c.CNPGKindWriterFence != nil || c.Runtime.Victoria != nil || c.WorkloadObservations != nil || c.usesControllerProof()
 }
 
 // RunInfrastructureController opens no public listener or SQL connection.
@@ -80,7 +92,7 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 	var cfg Config
 	// Do not resolve the server's key or credential references in this process.
 	if decodeConfig(raw, &cfg) != nil || cfg.Version != 1 || cfg.InstallationID != "iori-mvp" ||
-		(cfg.CNPGKindWriterFence == nil && cfg.Runtime.Victoria == nil && cfg.WorkloadObservations == nil) {
+		!cfg.needsInfrastructureController() {
 		return dborderowner.ErrInvalid
 	}
 	ctx, stop := context.WithCancel(ctx)
@@ -106,6 +118,9 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 			return err
 		}
 		defer controller.fence.stop()
+	}
+	if cfg.usesControllerProof() {
+		controller.proof = newVaultProofController(cfg.InstallationID)
 	}
 	if cfg.WorkloadObservations != nil {
 		scope, err := cfg.workloadObservationScope()
@@ -169,11 +184,24 @@ func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, co
 	var q infrastructureRequest
 	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (q.Profile != nil) != (q.Operation == controlProfile) ||
 		(q.DatabaseLogin != nil) != (q.Operation == controlDatabaseLogin) ||
+		(q.VaultProof != nil) != (q.Operation == controlVaultProof) ||
 		(q.Workload != nil) != (q.Operation == controlWorkload) || (confirm != nil) != (q.Operation == controlFence || q.Operation == controlDatabaseLogin) {
 		return nil, dborderowner.ErrDenied
 	}
 	result := infrastructureResult{Operation: q.Operation}
 	var empty [sha256.Size]byte
+	if q.Operation == controlVaultProof {
+		if c.proof == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
+			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {
+			return nil, dborderowner.ErrDenied
+		}
+		publication, err := c.proof.observe(ctx, *q.VaultProof)
+		if err != nil {
+			return nil, err
+		}
+		result.VaultProof = &publication
+		return json.Marshal(result)
+	}
 	if q.Operation == controlDatabaseLogin {
 		if c.database == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
 			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {

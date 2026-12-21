@@ -71,7 +71,7 @@ func OpenInstalledRuntime(ctx context.Context, path string, kubernetes bool) (*a
 
 func (config Config) openRuntime(ctx context.Context, owners InstalledAuthorities) (_ *apiruntime.Runtime, _ func() error, err error) {
 	var tasks *controlpull.Queue
-	if config.CNPGKindWriterFence != nil || config.Runtime.Victoria != nil || config.WorkloadObservations != nil {
+	if config.needsInfrastructureController() {
 		tasks, err = controlpull.Listen(ctx, infrastructureSocket)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open local infrastructure API: %w", err)

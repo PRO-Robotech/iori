@@ -4,18 +4,96 @@
 package apiruntime
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
+
+func TestVaultProjectionAuthorityBindsProofEnrollment(t *testing.T) {
+	installed := &WorkloadEnrollment{ClusterID: "cluster-a", VaultAudience: "urn:iori:vault:workload"}
+	profileDigest := "sha256:" + strings.Repeat("a", 64)
+	repository := &store.Store{}
+	bindFailure := errors.New("proof enrollment binding failed")
+	for _, tc := range []struct {
+		name       string
+		enrollment *WorkloadEnrollment
+		bindErr    error
+	}{
+		{name: "installed", enrollment: installed},
+		{name: "missing workload enrollment"},
+		{name: "binding rejected", enrollment: installed, bindErr: bindFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener := &http.Server{Addr: ":11443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13}}
+			calls := 0
+			cfg := Config{
+				WorkloadEnrollment: tc.enrollment,
+				Registration:       RegistrationPolicy{ModelRevision: "1", ModelDigest: profileDigest},
+				Vault: VaultConfig{
+					Transport: vaultkv.Config{Endpoint: vaultkv.Endpoint{
+						KVMount: "kv", AuthMode: vaultkv.AuthProtectedOAuth,
+					}},
+					InstallationID: "iori-mvp", ProfileDigest: profileDigest,
+					Protected: &ProtectedVaultConfig{
+						Admission:      access.KanameConfig{Audience: "urn:iori:vault:actors"},
+						ClientBindings: map[string]string{"portal": "vault-portal"},
+					},
+				},
+				VaultProjectionAuthority: &VaultProjectionAuthorityConfig{
+					Listener: listener,
+					Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
+						CallerURIs: []string{WorkloadObservationCaller},
+						Projects:   []vaultgrant.RoleProject{}, Timeout: time.Second,
+					},
+					Subjects: nativeSubjectChecker(func(context.Context, string, string, string) (bool, error) {
+						t.Fatal("listener setup performed an IAM check")
+						return false, nil
+					}),
+					BindProofEnrollment: func(reader vaultgrant.WorkloadEnrollmentReader, cluster, audience, digest string) error {
+						calls++
+						if reader != repository || cluster != installed.ClusterID || audience != installed.VaultAudience || digest != profileDigest {
+							t.Fatal("proof enrollment was not bound to the serving Store and installed profile")
+						}
+						return tc.bindErr
+					},
+				},
+			}
+			server, err := cfg.openVaultProjectionAuthority(repository, &runtimeVault{t: t}, &service.Service{})
+			if tc.enrollment == nil {
+				if err == nil || server != nil || listener.Handler != nil || calls != 0 {
+					t.Fatalf("listener without workload enrollment = %v, %v, binding calls %d", server, err, calls)
+				}
+				return
+			}
+			if calls != 1 {
+				t.Fatalf("binding calls = %d, want 1", calls)
+			}
+			if tc.bindErr != nil {
+				if !errors.Is(err, tc.bindErr) || server != nil || listener.Handler != nil {
+					t.Fatalf("listener after rejected binding = %v, %v", server, err)
+				}
+				return
+			}
+			if err != nil || server != listener || listener.Handler == nil {
+				t.Fatalf("listener = %v, %v", server, err)
+			}
+		})
+	}
+}
 
 func TestWorkloadObservationRoutesIsolateObservationsFromProjectionAndCNPG(t *testing.T) {
 	ca := newEnrollmentTestCertificate(t, nil, "", 1, nil)
@@ -82,6 +160,8 @@ func TestWorkloadObservationRoutesIsolateObservationsFromProjectionAndCNPG(t *te
 			escapedPath: strings.Replace(WorkloadObservationPath, "observations", "%6fbservations", 1)},
 		{name: "database login", path: DatabaseLoginPath,
 			escapedPath: strings.Replace(DatabaseLoginPath, "login", "%6cogin", 1)},
+		{name: "Vault projection proof", path: VaultProofPath,
+			escapedPath: strings.Replace(VaultProofPath, "proof", "%70roof", 1)},
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			for _, tc := range []struct {

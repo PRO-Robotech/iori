@@ -233,6 +233,84 @@ class BaoInstallTests(CNPGMutualTLS):
     def render_application(self, values, expected=None):
         return self.namespace_chart.render("iori", values=values, error=expected)
 
+    def test_unified_kind_vault_proof_projects_openbao_keys_only_into_the_infrastructure_controller(self):
+        docs = self.render_application(self.prepare_kind_application())
+        proof = "vault-projection-proof"
+        readback = "openbao-readback"
+        mount = "/run/iori/vault-projection-proof"
+        readback_mount = "/run/iori/openbao-readback"
+        metadata = "tls-iori-infrastructure-controller-to-openbao-metadata-client"
+        profile = "tls-iori-infrastructure-controller-to-openbao-profile-client"
+
+        api = pod(docs, "Deployment", "iori-api")
+        api_config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertIs(api_config["vaultProjectionAuthority"]["controllerProof"], True)
+        self.assertNotIn("vaultProof", api_config["workloadObservations"])
+        for container in [*api["containers"], *api["initContainers"]]:
+            mounts = {item["name"]: item for item in container.get("volumeMounts", [])}
+            with self.subTest(container=container["name"]):
+                if container["name"] == "iori-infrastructure-controller":
+                    self.assertEqual(mounts[proof], {"name": proof, "mountPath": mount, "readOnly": True})
+                    self.assertEqual(mounts[readback], {"name": readback, "mountPath": readback_mount, "readOnly": True})
+                else:
+                    self.assertTrue({proof, readback}.isdisjoint(mounts))
+
+        controller_material = volumes(api)[proof]["projected"]
+        self.assertEqual(controller_material["defaultMode"], 0o440)
+        files = self.projected_files(controller_material["sources"])
+        self.assertEqual(set(files), {"config.json", "metadata.crt", "metadata.key", "profile.crt", "profile.key",
+                                      "openbao-ca.crt", "projection-client.ca.crt", "kaname-jwks-ca.crt"})
+        self.assert_tls_aliases(files, metadata, "metadata")
+        self.assert_tls_aliases(files, profile, "profile")
+        for path, bundle in (("openbao-ca.crt", "openbao-server"), ("projection-client.ca.crt", "projection-client"),
+                             ("kaname-jwks-ca.crt", "kaname-server")):
+            self.assertEqual(files[path], ("configMap", f"trust-{bundle}", "ca.crt"))
+        controller_config_map = docs["ConfigMap", files["config.json"][1]]
+        self.assertTrue(controller_config_map["immutable"])
+        self.assertEqual(set(controller_config_map["data"]), {"config.json"})
+        controller_config = json.loads(controller_config_map["data"]["config.json"])
+
+        proxy = pod(docs, "Deployment", "iori-proxy")
+        proxy_sources = volumes(proxy)[proof]["projected"]["sources"]
+        proxy_files = self.projected_files(proxy_sources)
+        self.assertTrue({f"{stem}.{ext}" for stem in ("metadata", "profile") for ext in ("crt", "key")}.isdisjoint(proxy_files))
+        for volume in proxy["volumes"]:
+            sources = [volume, *volume.get("projected", {}).get("sources", [])]
+            self.assertTrue({metadata, profile}.isdisjoint(source.get("secret", {}).get("name") for source in sources))
+        for path in ("openbao-ca.crt", "projection-client.ca.crt", "kaname-jwks-ca.crt"):
+            self.assertNotIn(path, proxy_files)
+        proof_config_map = docs["ConfigMap", proxy_files["config.json"][1]]
+        proof_config = json.loads(proof_config_map["data"]["config.json"])
+        self.assertIs(proof_config["proof"]["controllerObservation"], True)
+        self.assertEqual(set(controller_config), {"version", "installationId", "timeout", "vault"})
+        for key in ("version", "installationId", "timeout"):
+            self.assertEqual(controller_config[key], proof_config[key])
+        private = controller_config["vault"]
+        self.assertEqual(proof_config["vault"], {
+            **{key: private[key] for key in ("origin", "namespace", "kvMount", "databaseKvMounts", "profileDigest")
+               if key in private}, "openBao": {"issuer": private["openBao"]["issuer"]},
+        })
+        self.assertEqual(private["caFile"], f"{mount}/openbao-ca.crt")
+        self.assertEqual(private["openBaoReadbackFile"], f"{readback_mount}/profile.json")
+        auth = private["openBaoCertificateAuth"]
+        for role, stem in (("metadata", "metadata"), ("profileRead", "profile")):
+            self.assertEqual(auth[role]["certificateFile"], f"{mount}/{stem}.crt")
+            self.assertEqual(auth[role]["keyFile"], f"{mount}/{stem}.key")
+        self.assertNotIn(readback, volumes(proxy))
+        self.assertEqual(volumes(api)[readback]["configMap"], {
+            "name": PROFILE, "optional": True, "defaultMode": 0o440,
+            "items": [{"key": "profile.json", "path": "profile.json"}],
+        })
+        self.assert_tls_aliases(proxy_files, "tls-iori-proxy-to-api-client", "proof-to-candidate", "proof-to-runtime")
+        for authority in ("candidateAuthority", "runtimeBindingAuthority"):
+            self.assertEqual(proof_config[authority]["origin"], f"https://iori-api-projection.{NAMESPACE}.svc.cluster.local:11443")
+        self.assertEqual(proxy_files["vault-projection-proof-signing.seed"],
+                         ("secret", "tls-iori-proxy-vault-projection-signer", "tls.key"))
+        self.assert_installed_postgres(proof_config_map["data"], proxy_sources, proof, "projection.dsn", mount)
+        self.assertEqual(docs["NetworkPolicy", "iori-api"]["spec"]["policyTypes"], ["Ingress"])
+        self.assertTrue(any(rule["ports"] == [{"protocol": "TCP", "port": 8200}]
+                            for rule in docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"]))
+
     def test_full_kind_application_projects_credentials_without_reading_or_rendering_secrets(self):
         values = self.prepare_kind_application()
         values["kindApplication"]["nodeName"] = "iori-control-plane"

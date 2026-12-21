@@ -33,7 +33,7 @@ type databaseTargetAddress struct {
 }
 
 func (a databaseTargetAddress) valid() bool {
-	return a.NativeWorkloadApplication.valid() && jwsv1.ValidEnvironmentID(a.EnvironmentID)
+	return a.NativeWorkloadApplication.Valid() && jwsv1.ValidEnvironmentID(a.EnvironmentID)
 }
 
 func (a databaseTargetAddress) storeAddress() store.Address {

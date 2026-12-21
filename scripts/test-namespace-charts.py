@@ -1247,6 +1247,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(control["volumeMounts"], [
             {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
             {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+            {"name": "vault-projection-proof", "mountPath": "/run/iori/vault-projection-proof", "readOnly": True},
+            {"name": "openbao-readback", "mountPath": "/run/iori/openbao-readback", "readOnly": True},
             {"name": "observations", "mountPath": "/var/run/iori/observations", "readOnly": True},
         ])
         self.assertIn({"name": "infrastructure-control", "mountPath": "/run/iori/control"}, api["volumeMounts"])
@@ -1412,16 +1414,17 @@ class NamespaceChartTests(unittest.TestCase):
                           pod["containers"][0]["volumeMounts"])
 
         kaname_ca = self.pki["data"]["kaname-server.ca.crt"]
-        for mode, deployment, volume_name in (
-            ("proof", "iori-proxy", "vault-projection-proof"),
-            ("reconcile", "iori-acl-controller", "material"),
+        for mode, deployment, volume_name, container in (
+            ("proof", "iori-api", "vault-projection-proof", "iori-infrastructure-controller"),
+            ("reconcile", "iori-acl-controller", "material", "iori-vault-projection-owner"),
         ):
             with self.subTest(projection=mode):
                 pod = docs["Deployment", deployment]["spec"]["template"]["spec"]
                 volume, = [volume for volume in pod["volumes"] if volume["name"] == volume_name]
                 mount = f"/run/iori/vault-projection-{mode}"
-                self.assertIn({"name": volume_name, "mountPath": mount, "readOnly": True},
-                              pod["containers"][0]["volumeMounts"])
+                consumers = [c["name"] for c in [*pod["containers"], *pod.get("initContainers", [])]
+                             if {"name": volume_name, "mountPath": mount, "readOnly": True} in c.get("volumeMounts", [])]
+                self.assertEqual(consumers, [container])
                 material, *sources = volume["projected"]["sources"]
                 self.assertIn({"configMap": {"name": "trust-kaname-server",
                                              "items": [{"key": "ca.crt", "path": "kaname-jwks-ca.crt"}]}}, sources)

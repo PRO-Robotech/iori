@@ -124,8 +124,8 @@ Iori API получает декларацию из базы, сверяет т�
 | `tls-iori-proxy-server` | Сервер | `iori-proxy/iori-proxy` |
 | `tls-iori-proxy-to-api-client` | Клиент | `iori-proxy/iori-proxy` |
 | `tls-iori-proxy-to-kaname-client` | Клиент | `iori-proxy/iori-proxy` |
-| `tls-iori-proxy-to-openbao-metadata-client` | Клиент | `iori-proxy/iori-proxy` |
-| `tls-iori-proxy-to-openbao-profile-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-infrastructure-controller-to-openbao-metadata-client` | Клиент | `iori-api/iori-infrastructure-controller` |
+| `tls-iori-infrastructure-controller-to-openbao-profile-client` | Клиент | `iori-api/iori-infrastructure-controller` |
 | `tls-iori-proxy-to-postgres-client` | Клиент | `iori-proxy/iori-proxy` |
 | `tls-iori-proxy-vault-projection-signer` | Подпись | `iori-proxy/iori-proxy` |
 | `tls-iori-registration-to-kaname-client` | Клиент | `iori-api/iori-api` |

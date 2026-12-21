@@ -7,7 +7,7 @@ import unittest
 from urllib.parse import urlsplit
 
 from bao_oauth import BaoOAuthTests
-from proxy import API_SERVER_URI, PROJECTION_RECEIPT as PROFILE, PROXY_POSTGRES_CERTIFICATE, PROXY_SERVER_URI
+from proxy import API_SERVER_URI, OPENBAO_CA_PATH, PROJECTION_RECEIPT as PROFILE, PROXY_POSTGRES_CERTIFICATE, PROXY_SERVER_URI
 
 
 class BaoProjectionTests(BaoOAuthTests):
@@ -29,9 +29,20 @@ class BaoProjectionTests(BaoOAuthTests):
         self.assertFalse(docs["ConfigMap", PROFILE].get("data"))
         self.assertNotIn(("Deployment", "iori-vault-projection-proof"), docs)
         self.assertEqual(docs["Service", "iori-vault-projection-proof"]["spec"]["selector"]["app.kubernetes.io/name"], "iori-proxy")
+        proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        proxy_volumes = {item["name"]: item for item in proxy["volumes"]}
+        self.assertNotIn("openbao-readback", proxy_volumes)
+        proxy_sources = proxy_volumes["vault-projection-proof"]["projected"]["sources"]
+        proxy_material = docs["ConfigMap", proxy_sources[0]["configMap"]["name"]]["data"]
+        proxy_config = json.loads(proxy_material["config.json"])
+        proxy_files = self.projected_files(proxy_sources)
+        self.assertIs(proxy_config["proof"]["controllerObservation"], True)
+        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertNotIn("workloadObservations", api)
+        self.assertIs(api["vaultProjectionAuthority"]["controllerProof"], True)
 
         for mode, workload, volume in (
-            ("proof", "iori-proxy", "vault-projection-proof"), ("reconcile", "iori-acl-controller", "material"),
+            ("proof", "iori-api", "vault-projection-proof"), ("reconcile", "iori-acl-controller", "material"),
         ):
             with self.subTest(mode=mode):
                 pod = docs["Deployment", workload]["spec"]["template"]["spec"]
@@ -40,8 +51,7 @@ class BaoProjectionTests(BaoOAuthTests):
                 self.assertFalse(any(name.startswith("verifier-") for name in volumes))
                 self.assertEqual(volumes["openbao-readback"]["configMap"]["items"], [{"key": "profile.json", "path": "profile.json"}])
                 self.assertEqual(volumes["openbao-readback"]["configMap"]["name"], PROFILE)
-                if mode == "reconcile":
-                    self.assertFalse(volumes["openbao-readback"]["configMap"].get("optional", False))
+                self.assertIs(volumes["openbao-readback"]["configMap"].get("optional", False), mode == "proof")
                 sources = volumes[volume]["projected"]["sources"]
                 material = docs["ConfigMap", sources[0]["configMap"]["name"]]
                 self.assertTrue(material["immutable"])
@@ -65,22 +75,50 @@ class BaoProjectionTests(BaoOAuthTests):
                     self.assertEqual(credential, {"role": role, "policy": role,
                                                  "certificateFile": f"{prefix}/{purpose}.crt",
                                                  "keyFile": f"{prefix}/{purpose}.key"})
-                    component = "proxy" if mode == "proof" else "acl-controller"
+                    component = "infrastructure-controller" if mode == "proof" else "acl-controller"
                     self.assert_tls_aliases(files, f"tls-iori-{component}-to-openbao-{purpose}-client", purpose)
                     self.assertNotIn(purpose + ".key", material["data"])
-                database = urlsplit(material["data"]["projection.dsn"])
+                if mode == "proof":
+                    self.assertEqual(set(config), {"version", "installationId", "timeout", "vault"})
+                    self.assertEqual(set(material["data"]), {"config.json", "openbao-ca.crt"})
+                    self.assertEqual(material["data"]["openbao-ca.crt"], self.server.documents[OPENBAO_CA_PATH]["data"]["ca.crt"])
+                    self.assertEqual(proxy_config["vault"], {
+                        **{key: vault[key] for key in ("origin", "namespace", "kvMount", "databaseKvMounts", "profileDigest")
+                           if key in vault}, "openBao": {"issuer": vault["openBao"]["issuer"]},
+                    })
+                    self.assertTrue({"metadata.crt", "metadata.key", "profile.crt", "profile.key", "openbao-ca.crt",
+                                     "projection-client.ca.crt", "kaname-jwks-ca.crt"}.isdisjoint(proxy_files))
+                    self.assertNotIn("observations", volumes)
+                    self.assertFalse(pod["automountServiceAccountToken"])
+                    self.assertNotIn(("ServiceAccount", "iori-infrastructure-controller"), docs)
+                    self.assertNotIn(("ClusterRoleBinding", "iori-workload-fence-observations"), docs)
+                    for container in [*pod["containers"], *pod["initContainers"]]:
+                        mounts = {mount["name"] for mount in container.get("volumeMounts", [])}
+                        if container["name"] == "iori-infrastructure-controller":
+                            self.assertEqual(mounts, {"infrastructure-control", "infrastructure-control-input",
+                                                      "vault-projection-proof", "openbao-readback"})
+                            self.assertTrue(all(mount["readOnly"] for mount in container["volumeMounts"]))
+                            for name in mounts:
+                                self.assertFalse(any("serviceAccountToken" in source for source in
+                                                     volumes[name].get("projected", {}).get("sources", [])))
+                        else:
+                            self.assertTrue({volume, "openbao-readback"}.isdisjoint(mounts))
+                    data, database_config, database_files = proxy_material, proxy_config, proxy_files
+                else:
+                    data, database_config, database_files = material["data"], config, files
+                database = urlsplit(data["projection.dsn"])
                 self.assertEqual(database.username, f"iori_vault_projection_{mode}")
                 self.assertIsNone(database.password)
                 certificate = (PROXY_POSTGRES_CERTIFICATE if mode == "proof"
                                else "tls-iori-acl-controller-to-postgres-client")
-                self.assert_tls_aliases(files, certificate, "postgres-client")
-                self.assertEqual(config["candidateAuthority"]["peerUri"], API_SERVER_URI)
-                self.assertEqual(config["wal"]["owner"]["peerUri"], PROXY_SERVER_URI)
+                self.assert_tls_aliases(database_files, certificate, "postgres-client")
+                self.assertEqual(database_config["candidateAuthority"]["peerUri"], API_SERVER_URI)
+                self.assertEqual(database_config["wal"]["owner"]["peerUri"], PROXY_SERVER_URI)
                 if mode == "proof":
-                    self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
-                    self.assert_tls_aliases(files, "tls-iori-proxy-to-api-client", "proof-to-candidate")
-                    self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "proof-to-wal")
-                    self.assertEqual(files["vault-projection-proof-signing.seed"], ("secret", "tls-iori-proxy-vault-projection-signer", "tls.key"))
+                    self.assert_tls_aliases(proxy_files, "tls-iori-proxy-server", "tls")
+                    self.assert_tls_aliases(proxy_files, "tls-iori-proxy-to-api-client", "proof-to-candidate")
+                    self.assert_tls_aliases(proxy_files, "tls-iori-proxy-internal-client", "proof-to-wal")
+                    self.assertEqual(proxy_files["vault-projection-proof-signing.seed"], ("secret", "tls-iori-proxy-vault-projection-signer", "tls.key"))
                 else:
                     self.assert_tls_aliases(files, "tls-iori-acl-controller-to-api-client", "reconcile-to-candidate", "reconcile-to-runtime")
                     self.assert_tls_aliases(files, "tls-iori-acl-controller-to-proxy-client", "reconcile-to-wal", "reconcile-to-fence")

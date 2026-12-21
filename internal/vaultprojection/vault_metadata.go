@@ -51,20 +51,21 @@ var (
 // ProfileReadToken has access to the metadata of the chosen authentication profile.
 // OpenBao may use a separate certificate login for each purpose instead of tokens.
 type VaultMetadataConfig struct {
-	Endpoint         vaultkv.Endpoint
-	DatabaseMounts   []string
-	RootCAs          *x509.CertPool
-	Token            string
-	ProfileReadToken string
-	Timeout          time.Duration
-	InstallationID   string
-	ProfileDigest    string
-	Profile          VaultOAuthProfile
-	OpenBao          *OpenBaoJWTProfile
-	OpenBaoWorkload  *OpenBaoJWTProfile
-	WorkloadClients  map[string]string
-	CertificateAuth  *OpenBaoCertificateAuth
-	SubjectEntityIDs map[string]string
+	Endpoint            vaultkv.Endpoint
+	DatabaseMounts      []string
+	RootCAs             *x509.CertPool
+	Token               string
+	ProfileReadToken    string
+	Timeout             time.Duration
+	InstallationID      string
+	ProfileDigest       string
+	Profile             VaultOAuthProfile
+	OpenBao             *OpenBaoJWTProfile
+	OpenBaoWorkload     *OpenBaoJWTProfile
+	WorkloadClients     map[string]string
+	CertificateAuth     *OpenBaoCertificateAuth
+	CertificateSessions *OpenBaoCertificateSessions
+	SubjectEntityIDs    map[string]string
 	// SubjectAliasIDs optionally pins each OpenBao JWT alias from a native readback.
 	SubjectAliasIDs map[string]string
 	// RetiredWorkloadClients pins policy names that can only be cleared with CAS.
@@ -117,7 +118,7 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		!validProfile || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Timeout <= 0 {
 		return nil, errVaultMetadataConfig
 	}
-	if cfg.CertificateAuth == nil && (!validVaultMetadataToken(cfg.Token) ||
+	if cfg.CertificateAuth == nil && (cfg.CertificateSessions != nil || !validVaultMetadataToken(cfg.Token) ||
 		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken) {
 		return nil, errVaultMetadataConfig
 	}
@@ -199,6 +200,9 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 			}
 			client.subjectAliasIDs[oauthSubject], seenEntityIDs[aliasID] = aliasID, true
 		}
+	}
+	if cfg.CertificateSessions != nil {
+		cfg.CertificateSessions.attach(cfg, credentials)
 	}
 	return client, nil
 }

@@ -67,7 +67,8 @@ type NativeWorkloadApplication struct {
 	ApplicationID string `json:"applicationId"`
 }
 
-func (a NativeWorkloadApplication) valid() bool {
+// Valid reports whether the application has exact native workload coordinates.
+func (a NativeWorkloadApplication) Valid() bool {
 	return ids.IsValid(a.AccountID, "acc") && ids.IsValid(a.ProjectID, "prj") && jwsv1.ValidApplicationID(a.ApplicationID)
 }
 
@@ -95,7 +96,7 @@ type nativeWorkloadCatalogRequest struct {
 
 func (r nativeWorkloadCatalogRequest) validScope() bool {
 	if r.Application != nil {
-		return r.AfterProjectID == "" && r.Application.valid()
+		return r.AfterProjectID == "" && r.Application.Valid()
 	}
 	return r.AfterProjectID == "" || ids.IsValid(r.AfterProjectID, "prj")
 }
@@ -134,7 +135,7 @@ func (p NativeWorkloadPage) valid(afterProjectID string, application *NativeWork
 	previousApp := ""
 	for _, app := range p.UnavailableApplications {
 		if app.AccountID != first.AccountID || app.ProjectID != first.ProjectID ||
-			!app.valid() || !application.includes(app.AccountID, app.ProjectID, app.ApplicationID) || app.ApplicationID <= previousApp {
+			!app.Valid() || !application.includes(app.AccountID, app.ProjectID, app.ApplicationID) || app.ApplicationID <= previousApp {
 			return false
 		}
 		previousApp = app.ApplicationID

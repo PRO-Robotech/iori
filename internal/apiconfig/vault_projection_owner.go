@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -66,6 +67,7 @@ type projectionOwnerVault struct {
 }
 
 type projectionOwnerProof struct {
+	ControllerObservation   bool                          `json:"controllerObservation,omitempty"`
 	Listen                  ControllerListener            `json:"listen"`
 	Audience                string                        `json:"audience"`
 	Callers                 []string                      `json:"callers"`
@@ -81,7 +83,17 @@ type projectionOwnerProof struct {
 // OpenVaultProjectionProofOwner opens only the read-only service and its
 // dedicated database role. It never initiates native Vault changes.
 func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Server, func(), error) {
-	cfg, err := loadVaultProjectionOwner(path)
+	return openVaultProjectionProof(ctx, path, false)
+}
+
+// OpenProxyVaultProof never opens a native metadata reader. A misconfigured
+// proxy fails before it can read a bootstrap receipt or an OpenBao key.
+func OpenProxyVaultProof(ctx context.Context, path string) (*http.Server, func(), error) {
+	return openVaultProjectionProof(ctx, path, true)
+}
+
+func openVaultProjectionProof(ctx context.Context, path string, proxy bool) (*http.Server, func(), error) {
+	cfg, err := loadVaultProjectionConfig(path, proxy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -118,33 +130,26 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 			return nil, nil, err
 		}
 	}
-	native, err := cfg.openNative()
-	if err != nil {
-		return nil, nil, err
-	}
 	database, err := cfg.Database.Load()
 	if err != nil {
-		native.Close()
 		return nil, nil, err
 	}
 	wal, err := cfg.WAL.load(cfg.InstallationID)
 	if err != nil {
-		native.Close()
 		return nil, nil, err
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	journal, err := vaultprojection.OpenPostgresReader(startup, database, wal)
 	if err != nil {
-		native.Close()
 		return nil, nil, err
 	}
-	closeOwner := func() { journal.Close(); native.Close() }
-	reader, err := vaultprojection.NewReader(cfg.projectionConfig(), journal, native)
+	reader, closeReader, err := cfg.openProofReader(journal, nil)
 	if err != nil {
-		closeOwner()
+		journal.Close()
 		return nil, nil, err
 	}
+	closeOwner := func() { journal.Close(); closeReader() }
 	if scoped != nil {
 		server.Handler, err = scoped.handler(reader)
 		if err != nil {
@@ -590,6 +595,10 @@ func (c vaultProjectionOwnerConfig) writerInventory(source *vaultprojection.Cata
 }
 
 func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
+	return loadVaultProjectionConfig(path, false)
+}
+
+func loadVaultProjectionConfig(path string, proxy bool) (vaultProjectionOwnerConfig, error) {
 	var cfg vaultProjectionOwnerConfig
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
@@ -598,6 +607,9 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	defer clear(raw)
 	if err := decodeStrictJSON(raw, &cfg, "Vault projection owner configuration"); err != nil {
 		return cfg, err
+	}
+	if proxy && (cfg.Proof == nil || !cfg.Proof.ControllerObservation) {
+		return cfg, errors.New("proxy requires Vault proof observation by the infrastructure controller")
 	}
 	if cfg.Proof != nil && cfg.Proof.NativeJobs != nil {
 		if err := cfg.installedJobProfileReferences().resolve(raw); err != nil {
@@ -624,7 +636,7 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 		if (cfg.NativeWorkloads != nil) != (proof.PlanPolicyCaller != "") ||
 			(proof.PlanPolicyCaller != "" && (!ownerhttp.ValidPeerURI(proof.PlanPolicyCaller) ||
 				proof.ScopedObservation != nil || len(proof.WorkloadCallers) != 0 || slices.Contains(proof.Callers, proof.PlanPolicyCaller) ||
-				cfg.Runtime == nil || cfg.Vault.OpenBaoCertificateAuth == nil)) {
+				cfg.Runtime == nil || (!proof.ControllerObservation && cfg.Vault.OpenBaoCertificateAuth == nil))) {
 			return cfg, errors.New("native workload proof requires a dedicated plan reader and OpenBao certificate authentication")
 		}
 	}
@@ -633,7 +645,11 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 			return cfg, err
 		}
 	}
-	if err := cfg.loadOpenBaoReadback(); err != nil {
+	if cfg.Proof != nil && cfg.Proof.ControllerObservation {
+		if err := cfg.loadControllerProofAudience(); err != nil {
+			return cfg, err
+		}
+	} else if err := cfg.loadOpenBaoReadback(); err != nil {
 		return cfg, err
 	}
 	human := cfg.Vault.OpenBao != nil && cfg.Vault.OpenBao.HumanTokenPolicies != nil
@@ -665,15 +681,11 @@ func (c vaultProjectionOwnerConfig) readNativePlanPolicy(ctx context.Context, jo
 	if err != nil || c.nativeKeyHistory == nil {
 		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
 	}
-	native, err := c.openNative()
+	reader, closeReader, err := c.openProofReader(journal, &app)
 	if err != nil {
 		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
 	}
-	defer native.Close()
-	reader, err := vaultprojection.NewReader(c.projectionConfig(), journal, native)
-	if err != nil {
-		return vaultprojection.WorkloadPlanPolicyEvidence{}, err
-	}
+	defer closeReader()
 	return inventory.ReadManagedPlanPolicy(ctx, reader, c.nativeKeyHistory.readInventory, plan)
 }
 
@@ -684,6 +696,11 @@ func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []strin
 // The installed API authorizes dynamic human and workload reads by component.
 // Independent candidate and runtime clients still require distinct credentials.
 func (c vaultProjectionOwnerConfig) humanProjectionTransport(candidate ownerhttp.Config, reserved []string) (ownerhttp.Config, error) {
+	if c.Proof != nil && c.Proof.ControllerObservation && c.NativeWorkloads == nil && c.Runtime == nil &&
+		candidate.Origin == cnpgKindWriterFenceOrigin && candidate.PeerURI == cnpgKindWriterFenceServer &&
+		candidate.ClientCertificate.Leaf != nil && ownerhttp.MatchesPeerURI(candidate.ClientCertificate.Leaf, apiruntime.WorkloadObservationCaller) {
+		return candidate, nil
+	}
 	if c.NativeWorkloads == nil || c.Runtime == nil || !exactHTTPSOrigin(c.Runtime.Origin) ||
 		c.Runtime.Origin != candidate.Origin || c.Runtime.PeerURI != candidate.PeerURI || c.Runtime.Origin == c.Vault.Origin {
 		return ownerhttp.Config{}, errors.New("human Vault projection requires the native runtime identity at the pinned API")
@@ -839,17 +856,24 @@ func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {
 	return vaultprojection.Config{InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest,
 		Endpoint:       vaultkv.Endpoint{Origin: c.Vault.Origin, Namespace: c.Vault.Namespace, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth},
 		DatabaseMounts: c.Vault.DatabaseKVMounts, WorkloadClients: c.Vault.workloadClients, RetiredWorkloadClients: c.Vault.retiredWorkloadClients,
-		HumanPolicies: c.Vault.OpenBao != nil && c.Vault.OpenBao.HumanTokenPolicies != nil}
+		HumanPolicies: (c.Proof != nil && c.Proof.ControllerObservation) || (c.Vault.OpenBao != nil && c.Vault.OpenBao.HumanTokenPolicies != nil)}
 }
 
 func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadataClient, error) {
+	return c.openNativeWithSessions(nil)
+}
+
+func (c vaultProjectionOwnerConfig) openNativeWithSessions(sessions *vaultprojection.OpenBaoCertificateSessions) (*vaultprojection.VaultMetadataClient, error) {
+	if c.Proof != nil && c.Proof.ControllerObservation {
+		return nil, vaultprojection.ErrProjectionUnavailable
+	}
 	profile := c.projectionConfig()
 	ca, err := LoadRoots(c.Vault.CAFile)
 	if err != nil {
 		return nil, errors.New("cannot load Vault projection upstream CA")
 	}
 	config := vaultprojection.VaultMetadataConfig{
-		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
+		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(), CertificateSessions: sessions,
 		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
 		OpenBaoWorkload: c.Vault.workloadOpenBao, WorkloadClients: profile.WorkloadClients, RetiredWorkloadClients: profile.RetiredWorkloadClients,
 		SubjectEntityIDs: c.Vault.SubjectEntityIDs, SubjectAliasIDs: c.Vault.subjectAliasIDs,

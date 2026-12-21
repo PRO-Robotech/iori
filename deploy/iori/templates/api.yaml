@@ -66,8 +66,14 @@
   {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
 {{- end }}
 {{- $imageImports := (.Values.kindApplication | default dict).enabled }}
-{{- $infrastructureController := or $cnpgWriterFence $imageImports }}
 {{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
+{{- $controllerProof := dict }}
+{{- $controllerProofMaterial := dict }}
+{{- if include "iori.vaultProjectionProofInProxy" . }}
+  {{- $controllerProof = (include "iori.vaultProjectionProfiles" . | fromJson).controllerProof }}
+  {{- $controllerProofMaterial = include "iori.privateAdapterMaterial" $controllerProof | fromJson }}
+{{- end }}
+{{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof }}
 {{- $databaseWorkload := (.Values.proxy.databaseWorkload | default dict).enabled }}
 {{- if and $databaseWorkload (not $workloadObservationNode) }}
   {{- fail "proxy.databaseWorkload requires the API workload observation profile" }}
@@ -158,6 +164,10 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-fence-observations}
 subjects:
   - {kind: ServiceAccount, name: {{ $serviceAccount | quote }}, namespace: {{ .Release.Namespace | quote }}}
+{{- end }}
+{{- if $controllerProof }}
+---
+{{ include "iori.privateAdapterMaterialResource" (dict "material" $controllerProofMaterial "namespace" .Release.Namespace) }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -303,13 +313,24 @@ spec:
           volumeMounts:
             - {name: infrastructure-control, mountPath: /run/iori/control, readOnly: true}
             - {name: infrastructure-control-input, mountPath: /var/run/iori/control-input, readOnly: true}
+            {{- if $controllerProof }}
+            - {name: vault-projection-proof, mountPath: {{ $controllerProof.mount | quote }}, readOnly: true}
+            - {name: openbao-readback, mountPath: /run/iori/openbao-readback, readOnly: true}
+            {{- end }}
             {{- if $cnpgWriterFence }}
             - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
-            {{- else }}
+            {{- else if $imageImports }}
             - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
             {{- end }}
         {{- end }}
       volumes:
+        {{- if $controllerProof }}
+        - name: vault-projection-proof
+          projected:
+            defaultMode: 0440
+            sources: {{ include "iori.privateAdapterSources" (dict "profile" $controllerProof "material" $controllerProofMaterial) | fromJsonArray | toYaml | nindent 14 }}
+        {{- list (include "iori.vaultProjectionReadbackVolume" true | fromJson) | toYaml | nindent 8 }}
+        {{- end }}
         {{- if $infrastructureController }}
         - name: infrastructure-control
           emptyDir: {medium: Memory, sizeLimit: 1Mi}

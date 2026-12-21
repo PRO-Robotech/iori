@@ -30,6 +30,7 @@ const (
 // VaultProjectionAuthorityConfig declares the Iori reader used by the external
 // projector identities and explicitly installed Account and Project scopes.
 type VaultProjectionAuthorityConfig struct {
+	ControllerProof      bool                                       `json:"controllerProof,omitempty"`
 	Listen               ControllerListener                         `json:"listen"`
 	CallerURIs           []string                                   `json:"callerUris"`
 	Projects             []vaultgrant.RoleProject                   `json:"projects"`

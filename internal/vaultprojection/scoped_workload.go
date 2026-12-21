@@ -84,7 +84,8 @@ type ScopedWorkloadReader struct {
 
 func NewScopedWorkloadReader(config ScopedWorkloadConfig) (*ScopedWorkloadReader, error) {
 	if config.Applied == nil || !jwsv1.ValidID(config.Slot.ControllerID) || !ownerhttp.ValidPeerURI(config.OwnerURI) ||
-		!presentScopedReaders(config.Applied.journal, config.Applied.native, config.Bindings, config.Witnesses, config.Authority) ||
+		!presentScopedReaders(config.Applied.journal, config.Bindings, config.Witnesses, config.Authority) ||
+		(config.Applied.observeACL == nil && !presentScopedReaders(config.Applied.native)) ||
 		(config.Database != nil && !presentScopedReaders(config.Database)) {
 		return nil, ErrProjectionUnavailable
 	}

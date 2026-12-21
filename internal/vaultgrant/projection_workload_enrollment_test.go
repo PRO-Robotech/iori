@@ -27,6 +27,56 @@ func (f workloadEnrollmentReaderFunc) ReadWorkloadEnrollment(ctx context.Context
 	return f(ctx, address, clusterID)
 }
 
+func TestCurrentWorkloadEnrollmentUsesApplicationScope(t *testing.T) {
+	address := store.Address{AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg", ApplicationID: "iap-0123456789abcdefg"}
+	identity := RuntimeBindingIdentity{
+		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+		EnvironmentID: "ien-123456789abcdefgh", ClusterID: "cluster-a",
+		SubjectID: "service_account:" + nativeWorkloadTestSVA, ClientID: nativeWorkloadTestClientID,
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := &store.WorkloadEnrollment{
+		Address: address, ClusterID: identity.ClusterID, ServiceAccountID: nativeWorkloadTestSVA, ClientID: identity.ClientID,
+		Audience: nativeWorkloadTestAudience, ExpiresAt: now.Add(time.Hour), NativeSourceVersion: now,
+	}
+
+	t.Run("current application enrollment", func(t *testing.T) {
+		reader := workloadEnrollmentReaderFunc(func(_ context.Context, got store.Address, cluster string) (*store.WorkloadEnrollment, error) {
+			if got != address || cluster != identity.ClusterID {
+				t.Fatalf("lookup = %+v %q, want %+v %q", got, cluster, address, identity.ClusterID)
+			}
+			return row, nil
+		})
+		expires, current, err := CurrentWorkloadEnrollment(t.Context(), reader, identity, nativeWorkloadTestAudience)
+		if err != nil || !current || expires != row.ExpiresAt {
+			t.Fatalf("enrollment = %v %t %v, want %v true nil", expires, current, err, row.ExpiresAt)
+		}
+	})
+
+	t.Run("missing authority", func(t *testing.T) {
+		var typedNil *store.Store
+		for _, reader := range []WorkloadEnrollmentReader{nil, typedNil} {
+			expires, current, err := CurrentWorkloadEnrollment(t.Context(), reader, identity, nativeWorkloadTestAudience)
+			if !errors.Is(err, vaultkv.ErrUnavailable) || current || !expires.IsZero() {
+				t.Fatalf("enrollment without authority = %v %t %v", expires, current, err)
+			}
+		}
+	})
+
+	t.Run("canceled after reading", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader := workloadEnrollmentReaderFunc(func(context.Context, store.Address, string) (*store.WorkloadEnrollment, error) {
+			cancel()
+			return row, nil
+		})
+		expires, current, err := CurrentWorkloadEnrollment(ctx, reader, identity, nativeWorkloadTestAudience)
+		if !errors.Is(err, vaultkv.ErrUnavailable) || current || !expires.IsZero() {
+			t.Fatalf("enrollment after cancellation = %v %t %v", expires, current, err)
+		}
+	})
+}
+
 func TestProjectionAuthorityChecksNativeWorkloadEnrollment(t *testing.T) {
 	for _, test := range []struct {
 		name      string

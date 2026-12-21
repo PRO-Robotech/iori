@@ -56,8 +56,13 @@ const (
 	vaultProfileRead
 )
 
+type openBaoLeases struct {
+	lock   *semaphore.Weighted
+	leases [2]openBaoMetadataLease
+}
+
 type openBaoMetadataCredentials struct {
-	lock      *semaphore.Weighted
+	*openBaoLeases
 	loginURL  string
 	namespace string
 	logins    [2]openBaoMetadataLogin
@@ -67,7 +72,6 @@ type openBaoMetadataLogin struct {
 	role, policy, entity, commonName string
 	certificateExpiresAt             time.Time
 	http                             *http.Client
-	lease                            openBaoMetadataLease
 }
 
 type openBaoMetadataLease struct {
@@ -110,7 +114,7 @@ func openBaoCredentials(cfg VaultMetadataConfig, trust *tls.Config, timeout time
 		return nil, errVaultMetadataConfig
 	}
 	return &openBaoMetadataCredentials{
-		lock: semaphore.NewWeighted(1), namespace: cfg.Endpoint.Namespace,
+		openBaoLeases: &openBaoLeases{lock: semaphore.NewWeighted(1)}, namespace: cfg.Endpoint.Namespace,
 		loginURL: strings.TrimSuffix(cfg.Endpoint.Origin, "/") + "/v1/auth/" + profile.AuthMount + "/login",
 		logins: [2]openBaoMetadataLogin{
 			newOpenBaoMetadataLogin(profile.Metadata, metadataCert, trust, timeout),
@@ -162,28 +166,28 @@ func (c *openBaoMetadataCredentials) token(ctx context.Context, purpose vaultMet
 	defer c.lock.Release(1)
 	now := time.Now()
 	login := &c.logins[purpose]
-	if now.Add(openBaoRefreshBefore).Before(login.lease.expiresAt) {
-		return login.lease.token, nil
+	if now.Add(openBaoRefreshBefore).Before(c.leases[purpose].expiresAt) {
+		return c.leases[purpose].token, nil
 	}
-	login.lease = openBaoMetadataLease{}
+	c.leases[purpose] = openBaoMetadataLease{}
 	lease, err := login.authenticate(ctx, c.loginURL, c.namespace)
 	otherPurpose := vaultProfileRead
 	if purpose == vaultProfileRead {
 		otherPurpose = vaultMetadataAccess
 	}
-	other := c.logins[otherPurpose].lease
+	other := c.leases[otherPurpose]
 	if err != nil || (lease.token == other.token && now.Before(other.expiresAt)) {
 		return "", errVaultMetadataIO
 	}
-	login.lease = lease
+	c.leases[purpose] = lease
 	return lease.token, nil
 }
 
 func (c *openBaoMetadataCredentials) invalidate(ctx context.Context, purpose vaultMetadataPurpose, token string) {
 	if c.lock.Acquire(ctx, 1) == nil {
 		defer c.lock.Release(1)
-		if c.logins[purpose].lease.token == token {
-			c.logins[purpose].lease = openBaoMetadataLease{}
+		if c.leases[purpose].token == token {
+			c.leases[purpose] = openBaoMetadataLease{}
 		}
 	}
 }

@@ -96,6 +96,7 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 
 	var api Config
 	readRenderedDatabaseProfile(t, profiles, "api.json", &api)
+	checkRenderedVaultProof(t, profiles, api)
 	fence := api.CNPGKindWriterFence
 	if fence == nil || fence.Qualification == nil || fence.AuditEpochUID != proxy.QualificationIssuer.AuditEpochUID {
 		t.Fatal("missing controller-owned CNPG profile or inconsistent audit epoch")

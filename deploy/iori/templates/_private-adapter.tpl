@@ -628,13 +628,6 @@ spec:
     - {name: https, port: 443, targetPort: {{ .portName }}, protocol: TCP}
   {{- end }}
 {{- end -}}
-{{- if $proof -}}
-  {{- /* The ACL init publishes this key independently. Genesis must be able to start while it is absent. */ -}}
-  {{- $readback := dict "name" "openbao-iori-projection-cert-profile" "optional" true "defaultMode" 288
-                        "items" (list (dict "key" "profile.json" "path" "profile.json")) -}}
-  {{- $volumes = append $volumes (dict "name" "openbao-readback" "configMap" $readback) -}}
-  {{- $mounts = append $mounts (dict "name" "openbao-readback" "mountPath" "/run/iori/openbao-readback" "readOnly" true) -}}
-{{- end -}}
 {{- $openBaoAgent := $vaultRoute.openBaoAgent -}}
 {{- if $openBaoAgent -}}
   {{- $mounts = append $mounts $openBaoAgent.mount -}}

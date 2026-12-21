@@ -204,6 +204,12 @@ func databaseLoginTestAccess(t *testing.T, installed workloadFactScope) (dborder
 
 func databaseLoginTestClient(t *testing.T, api *workloadObservationAPI, caller string) *workloadObservationClient {
 	t.Helper()
+	client := infrastructureObservationTestClient(t, api, caller, apiruntime.DatabaseLoginPath)
+	return &workloadObservationClient{scope: api.scope, timeout: 2 * time.Second, exchangeLogin: client.ExchangeLines}
+}
+
+func infrastructureObservationTestClient(t *testing.T, api *workloadObservationAPI, caller, path string) *ownerhttp.Client {
+	t.Helper()
 	dir := protectedFixtureDir(t)
 	ca, caKey := writeTLSFiles(t, dir)
 	files := effectTestCertificate(t, dir, ca, caKey, "database-login", cnpgKindWriterFenceServer, x509.ExtKeyUsageServerAuth, 1740)
@@ -228,13 +234,13 @@ func databaseLoginTestClient(t *testing.T, api *workloadObservationAPI, caller s
 		t.Fatal(err)
 	}
 	client, err := ownerhttp.New(ownerhttp.Config{
-		Origin: "https://" + socket.Addr().String(), PeerURI: cnpgKindWriterFenceServer, Path: apiruntime.DatabaseLoginPath,
+		Origin: "https://" + socket.Addr().String(), PeerURI: cnpgKindWriterFenceServer, Path: path,
 		RootCAs: roots, ClientCertificate: orderAdmissionTestClientPair(t, dir, ca, caKey, "database-caller", caller, 1741),
 		RequireHTTP2: true, MinTLSVersion: tls.VersionTLS13, CancelDialWithRequest: true, Timeout: 2 * time.Second,
-		RequestLimit: workloadFactLimit, ResponseLimit: workloadResultLimit,
+		RequestLimit: vaultProofRequestLimit, ResponseLimit: workloadResultLimit,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &workloadObservationClient{scope: api.scope, timeout: 2 * time.Second, exchangeLogin: client.ExchangeLines}
+	return client
 }

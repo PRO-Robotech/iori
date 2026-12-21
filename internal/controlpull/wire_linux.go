@@ -12,7 +12,9 @@ import (
 )
 
 const (
-	maxRequestSize  = 32 << 10
+	// One controller proof can carry 32 distinct ACL paths of up to 2048 bytes,
+	// plus their capabilities, the WAL head and the bounded request envelope.
+	maxRequestSize  = 80 << 10
 	maxResponseSize = 2 << 20
 	deadlineSize    = 8
 	digestSize      = 32

@@ -62,6 +62,7 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertNotIn(("ClusterRoleBinding", "iori-workload-fence-observations"), docs)
         api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertNotIn("workloadObservations", api)
+        self.assertIs(api["vaultProjectionAuthority"]["controllerProof"], True)
         for role, service, port, port_name, peers in (
             ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
             ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),

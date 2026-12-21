@@ -91,17 +91,14 @@ type DesiredSource interface {
 // Reader verifies the native state bracketed by matching journal observations.
 // Its caller independently authorizes the exact candidate on the IAM source.
 type Reader struct {
-	config  Config
-	journal AppliedJournal
-	native  NativeReader
+	config     Config
+	journal    AppliedJournal
+	native     NativeReader
+	observeACL func(context.Context, ProofCheck) (ProofVerdict, error)
 }
 
 func NewReader(config Config, journal AppliedJournal, native NativeReader) (*Reader, error) {
-	profile := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "user:config"}
-	if !profile.Valid() || config.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || config.Endpoint.Validate() != nil ||
-		!workloaddelivery.ValidDatabaseMounts(config.Endpoint, config.DatabaseMounts) ||
-		!validWorkloadClients(config.WorkloadClients) || !validRetiredWorkloadClients(config.WorkloadClients, config.RetiredWorkloadClients) ||
-		journal == nil || native == nil {
+	if journal == nil || native == nil || !validProjectionConfig(config) {
 		return nil, ErrProjectionUnavailable
 	}
 	if _, ok := native.(nativeWorkloadProfile); !ok && len(config.WorkloadClients) != 0 {
@@ -110,13 +107,24 @@ func NewReader(config Config, journal AppliedJournal, native NativeReader) (*Rea
 	if _, ok := native.(nativeHumanProjection); !ok && config.HumanPolicies {
 		return nil, ErrProjectionUnavailable
 	}
+	return &Reader{config: cloneProjectionConfig(config), journal: journal, native: native}, nil
+}
+
+func validProjectionConfig(config Config) bool {
+	profile := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "user:config"}
+	return profile.Valid() && config.Endpoint.AuthMode == vaultkv.AuthProtectedOAuth && config.Endpoint.Validate() == nil &&
+		workloaddelivery.ValidDatabaseMounts(config.Endpoint, config.DatabaseMounts) &&
+		validWorkloadClients(config.WorkloadClients) && validRetiredWorkloadClients(config.WorkloadClients, config.RetiredWorkloadClients)
+}
+
+func cloneProjectionConfig(config Config) Config {
 	config.DatabaseMounts = slices.Clone(config.DatabaseMounts)
 	config.WorkloadClients = maps.Clone(config.WorkloadClients)
 	config.RetiredWorkloadClients = maps.Clone(config.RetiredWorkloadClients)
 	for subject, clients := range config.RetiredWorkloadClients {
 		config.RetiredWorkloadClients[subject] = slices.Clone(clients)
 	}
-	return &Reader{config: config, journal: journal, native: native}, nil
+	return config
 }
 
 func (r *Reader) ReadVerified(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile) (Revision, error) {
@@ -227,6 +235,13 @@ func (r *Reader) verifyNativeACL(ctx context.Context, key ProjectionKey, require
 		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLRequestEnded)
 		return ErrProjectionUnavailable
 	}
+	if r.observeACL != nil {
+		return r.verifyControllerACL(ctx, ProofCheck{Key: key, ClientID: r.config.WorkloadClients[key.SubjectID], Required: required, Before: before})
+	}
+	return r.verifyLocalACL(ctx, key, required, before)
+}
+
+func (r *Reader) verifyLocalACL(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile, before Revision) error {
 	acl, actual, err := r.readNative(ctx, key, "", nil)
 	if err != nil {
 		return fmt.Errorf("step=verify_native: %w", err)

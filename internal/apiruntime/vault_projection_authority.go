@@ -25,6 +25,7 @@ import (
 const (
 	WorkloadObservationPath   = "/internal/iori/v1/workload-observations"
 	DatabaseLoginPath         = "/internal/iori/v1/database-data-login"
+	VaultProofPath            = "/internal/iori/v1/vault-projection-proof"
 	WorkloadObservationCaller = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
 )
 
@@ -36,6 +37,7 @@ type VaultProjectionAuthorityConfig struct {
 	Subjects                        vaultgrant.ProjectionSubjectChecker
 	NativeWorkloads                 *NativeWorkloadProjectionConfig
 	WorkloadObservations            http.Handler
+	BindProofEnrollment             func(reader vaultgrant.WorkloadEnrollmentReader, clusterID, audience, profileDigest string) error
 	CNPGKindWriterFence             func(*store.Store) (CNPGKindWriterFenceHandlers, error)
 	CNPGMigrationReadPeer           func(context.Context, *tls.ConnectionState) (bool, error)
 	CNPGMigrationBrokerRecipientUID string
@@ -50,6 +52,9 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	cfg, profile := c.VaultProjectionAuthority, c.Vault
 	if cfg.Listener == nil || cfg.Listener.Handler != nil || profile.Protected == nil {
 		return nil, errors.New("Vault projection authority requires a dedicated listener and protected Vault OAuth")
+	}
+	if cfg.BindProofEnrollment != nil && c.WorkloadEnrollment == nil {
+		return nil, errors.New("Vault projection proof requires application workload enrollment")
 	}
 	authority, err := vaultgrant.NewProjectionAuthority(vaultgrant.ProjectionAuthorityConfig{
 		Profile: vaultgrant.Profile{AuthMode: profile.Transport.AuthMode, InstallationID: profile.InstallationID,
@@ -126,15 +131,23 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		if err != nil {
 			return nil, err
 		}
-		cfg.Listener.TLSConfig = listener
 	}
+	if cfg.BindProofEnrollment != nil {
+		enrollment := c.WorkloadEnrollment
+		if err := cfg.BindProofEnrollment(repository, enrollment.ClusterID, enrollment.VaultAudience, profile.ProfileDigest); err != nil {
+			return nil, fmt.Errorf("configure Vault projection proof enrollment: %w", err)
+		}
+	}
+	cfg.Listener.TLSConfig = listener
 	cfg.Listener.Handler = workloadObservationRoutes(handler, cfg.WorkloadObservations)
 	return cfg.Listener, nil
 }
 
 func workloadObservationRoutes(base, observations http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != WorkloadObservationPath && r.URL.Path != DatabaseLoginPath {
+		switch r.URL.Path {
+		case WorkloadObservationPath, DatabaseLoginPath, VaultProofPath:
+		default:
 			base.ServeHTTP(w, r)
 			return
 		}

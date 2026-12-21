@@ -50,6 +50,24 @@ func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope
 // Read the projected TLS generation for each fresh connection. The existing
 // proxy-to-API credential can rotate its key. No Kubernetes credential or
 // fallback transport is available to this client.
+func openObservationEndpoint(owner ReadOwner, path string, requestLimit, responseLimit int) (*ownerhttp.Client, error) {
+	if owner.Origin != cnpgKindWriterFenceOrigin || owner.PeerURI != cnpgKindWriterFenceServer {
+		return nil, workloadfence.ErrDenied
+	}
+	transport, err := loadWorkloadOwnerTransport(owner, workloadContinuityLifetime, owner.PeerURI)
+	leaf := transport.ClientCertificate.Leaf
+	if err != nil || !ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller) ||
+		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
+		!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
+		return nil, workloadfence.ErrDenied
+	}
+	transport.Path = path
+	transport.RequireHTTP2 = path == apiruntime.DatabaseLoginPath || path == apiruntime.VaultProofPath
+	transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
+	transport.RequestLimit, transport.ResponseLimit = requestLimit, responseLimit
+	return ownerhttp.New(transport)
+}
+
 func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workloadObservationClient, error) {
 	scope, err := cfg.observationScope()
 	if err != nil {
@@ -57,18 +75,7 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 	}
 	owner, timeout := cfg.ControllerObservations.Owner, cfg.Timeout.Value()
 	open := func(path string) (*ownerhttp.Client, error) {
-		transport, err := loadWorkloadOwnerTransport(owner, workloadContinuityLifetime, owner.PeerURI)
-		leaf := transport.ClientCertificate.Leaf
-		if err != nil || !ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller) ||
-			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
-			!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
-			return nil, workloadfence.ErrDenied
-		}
-		transport.Path = path
-		transport.RequireHTTP2 = path == apiruntime.DatabaseLoginPath
-		transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
-		transport.RequestLimit, transport.ResponseLimit = workloadFactLimit, workloadResultLimit
-		return ownerhttp.New(transport)
+		return openObservationEndpoint(owner, path, workloadFactLimit, workloadResultLimit)
 	}
 	if _, err := open(apiruntime.WorkloadObservationPath); err != nil {
 		return nil, err

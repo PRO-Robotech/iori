@@ -1,0 +1,267 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"errors"
+	"maps"
+	"math/big"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+)
+
+func TestNativeOpenBaoVaultProof(t *testing.T) {
+	bao, root, ca := startDatabaseEnrollmentBaoWithCA(t)
+	ctx := t.Context()
+	kanameCA := platformLoginTestCA(t)
+	write := func(t *testing.T, path string, value any) {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bao.call(t.Context(), http.MethodPost, path, root, raw, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	jwt, err := platformJWTPlan(kanameCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, certs, pins := nativeVaultProofCertificates(t)
+	plan, err := projectionPlan(jwt, issuer, unifiedKindPKIProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, "sys/auth/"+FoundationAuthMount, map[string]string{"type": "kubernetes"})
+	if err := bao.configure(ctx, plan, root); err != nil {
+		t.Fatal(err)
+	}
+	humanRole, err := platformHumanRole(readbackClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, platformHumanRolePath, humanRole)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bao.origin+"/v1/sys/health", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, err := bao.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health.Body.Close()
+	if health.StatusCode != http.StatusOK || health.TLS == nil || len(health.TLS.PeerCertificates) == 0 {
+		t.Fatal("OpenBao test serving certificate is unavailable")
+	}
+	serverSPKI := health.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo
+	serverPin := sha256.Sum256(serverSPKI)
+	humanRevision, publishedProfile, workloadRevision, _, err := platformLoginDigests(kanameCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(ctx context.Context, path string) (map[string]any, error) {
+		return bao.readDatabaseEnrollmentRecord(ctx, root, path)
+	}
+	raw, err := verifiedProjectionProfile(ctx, read, issuer, publishedProfile, digest(serverSPKI), readbackClient, pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt projectionReadback
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		t.Fatal(err)
+	}
+
+	const humanID = "usr0123456789abcdefg"
+	write(t, entityPrefix+humanID, map[string]any{"disabled": false})
+	humanEntity, err := read(ctx, entityPrefix+humanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := humanEntity["id"].(string)
+	if !entityID.MatchString(id) {
+		t.Fatal("invalid human fixture entity")
+	}
+	write(t, aliasPath, map[string]string{"name": humanID, "canonical_id": id, "mount_accessor": receipt.JWTMountAccessor})
+
+	jwtConfig, err := platformLoginJWTConfig(kanameCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRole := platformBaseJWTRole()
+	ttl, err := time.ParseDuration(baseRole.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	human := vaultprojection.OpenBaoJWTProfile{AuthMount: platformLoginHumanMount, MountAccessor: receipt.JWTMountAccessor,
+		NamespaceID: "root", Role: platformLoginRole, Issuer: jwtConfig.BoundIssuer, JWKSURL: jwtConfig.JWKSURL,
+		JWKSCAPEM: jwtConfig.JWKSCAPEM, RevisionDigest: humanRevision, Audiences: []string{baseRole.BoundAudiences},
+		SupportedAlgorithms: []string{jwtConfig.SupportedAlgorithms}, TokenTTLSeconds: int(ttl / time.Second)}
+	workload := human
+	workload.AuthMount, workload.MountAccessor, workload.RevisionDigest = platformLoginWorkloadMount, receipt.JWTWorkloadMountAccessor, workloadRevision
+	workload.Audiences = []string{platformWorkloadRole().BoundAudiences}
+	human.HumanTokenPolicies = &vaultprojection.OpenBaoHumanTokenPolicies{InstallationID: receipt.InstallationID, ClientID: readbackClient}
+	endpoint := vaultkv.Endpoint{Origin: bao.origin, KVMount: "iori-kv", AuthMode: vaultkv.AuthProtectedOAuth}
+	profileDigest := vaultkv.OpenBaoProfileDigest(endpoint, human.AuthMount, human.Role, human.RevisionDigest)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("invalid OpenBao test CA")
+	}
+
+	var workloadRole map[string]any
+	if err := json.Unmarshal(jwt[len(jwt)-1].Data, &workloadRole); err != nil {
+		t.Fatal(err)
+	}
+	var sessions vaultprojection.OpenBaoCertificateSessions
+	for _, tc := range []struct {
+		name, subject, client, rolePath, version string
+		role                                     map[string]any
+	}{
+		{"human", "user:" + humanID, "", platformHumanRolePath, "1", humanRole},
+		{"workload", "service_account:sva0123456789abcdefg", "soc0123456789abcdefg", platformWorkloadRolePath, "2", workloadRole},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := vaultprojection.Config{InstallationID: receipt.InstallationID, Endpoint: endpoint, ProfileDigest: profileDigest, HumanPolicies: true}
+			if tc.client != "" {
+				config.WorkloadClients = map[string]string{tc.subject: tc.client}
+			}
+			newNative := func(stage string) *vaultprojection.VaultMetadataClient {
+				t.Helper()
+				role := func(purpose string) vaultprojection.OpenBaoCertificateRole {
+					binding := receipt.Workloads[stage][purpose]
+					return vaultprojection.OpenBaoCertificateRole{Role: binding.Role, Policy: binding.Policy, EntityID: binding.EntityID, Certificate: certs[binding.Role]}
+				}
+				certAuth := vaultprojection.OpenBaoCertificateAuth{AuthMount: receipt.AuthMount, ServerSPKISHA256: serverPin,
+					Metadata: role("metadata"), ProfileRead: role("profileRead")}
+				var shared *vaultprojection.OpenBaoCertificateSessions
+				if stage == "proof" {
+					shared = &sessions
+				}
+				client, err := vaultprojection.NewVaultMetadataClient(vaultprojection.VaultMetadataConfig{
+					CertificateSessions: shared,
+					Endpoint:            endpoint, RootCAs: roots, Timeout: 3 * time.Second, InstallationID: config.InstallationID,
+					ProfileDigest: profileDigest, OpenBao: &human, OpenBaoWorkload: &workload,
+					WorkloadClients: config.WorkloadClients, CertificateAuth: &certAuth,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(client.Close)
+				return client
+			}
+
+			writer := newNative("reconcile")
+			key := vaultprojection.ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: profileDigest, SubjectID: tc.subject}
+			rule := vaultgrant.ACLProfile{Path: endpoint.KVMount + "/data/acc-a/proj/ien-00000000000000000/config/icf-00000000000000000/" + tc.version, Capability: "read"}
+			fixture := &nativeVaultProofFixture{desired: vaultprojection.Desired{Key: key, HumanPolicy: tc.client == "",
+				WorkloadClientID: tc.client, Rules: []vaultgrant.ACLProfile{rule}}}
+			reconciler, err := vaultprojection.NewReconciler(config, fixture, writer, fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reconcile := func() vaultprojection.Revision {
+				t.Helper()
+				revision, err := reconciler.Reconcile(t.Context(), key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return revision
+			}
+			q := vaultprojection.ProofCheck{Key: key, ClientID: tc.client, Required: []vaultgrant.ACLProfile{rule}, Before: reconcile()}
+			check := func(step string, want vaultprojection.ProofVerdict, wantErr error) {
+				t.Helper()
+				proof := newNative("proof")
+				got, err := vaultprojection.CheckNativeProof(t.Context(), config, proof, q)
+				proof.Close()
+				if got != want || !errors.Is(err, wantErr) {
+					t.Fatalf("%s returned %q, %v, want %q, %v", step, got, err, want, wantErr)
+				}
+			}
+			check("installed profile and ACL", vaultprojection.ProofMatched, nil)
+			changedRole := maps.Clone(tc.role)
+			changedRole["bound_audiences"] = "https://changed.invalid"
+			write(t, tc.rolePath, changedRole)
+			check("changed JWT role audience", "", vaultprojection.ErrProjectionUnavailable)
+			write(t, tc.rolePath, tc.role)
+			check("restored JWT role", vaultprojection.ProofMatched, nil)
+
+			fixture.desired.Rules = nil
+			revoked := reconcile()
+			check("revoked ACL with opening revision", vaultprojection.ProofNotReady, nil)
+			q.Before = revoked
+			check("revoked ACL with new revision", vaultprojection.ProofMissingCapability, nil)
+		})
+	}
+}
+
+func nativeVaultProofCertificates(t *testing.T) (string, map[string]tls.Certificate, map[string]string) {
+	t.Helper()
+	now := time.Now()
+	key := kindPKITestKey(t)
+	issuer := kindPKITestCA(t, "Iori Kind projection-client CA", 1, 0, now, kindPKICATTL, key, nil, key)
+	certs := make(map[string]tls.Certificate, len(projectionAccessors))
+	pins := make(map[string]string, len(projectionAccessors))
+	for i, accessor := range projectionAccessors {
+		name := accessor.name()
+		clientKey := kindPKITestKey(t)
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: name},
+			NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		raw, err := x509.CreateCertificate(rand.Reader, leaf, issuer, &clientKey.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certs[name] = tls.Certificate{Certificate: [][]byte{raw, issuer.Raw}, PrivateKey: clientKey, Leaf: cert}
+		pins[name+".spki.sha256"] = digest(cert.RawSubjectPublicKeyInfo)
+	}
+	return kindPKIPublicPEM(issuer), certs, pins
+}
+
+type nativeVaultProofFixture struct {
+	desired  vaultprojection.Desired
+	revision vaultprojection.Revision
+}
+
+func (f *nativeVaultProofFixture) ReadDesired(context.Context, vaultprojection.ProjectionKey) (vaultprojection.Desired, error) {
+	return f.desired, nil
+}
+
+func (f *nativeVaultProofFixture) ReadApplied(context.Context, vaultprojection.ProjectionKey) (vaultprojection.Revision, error) {
+	if f.revision.Number == 0 {
+		return f.revision, vaultprojection.ErrProjectionNotReady
+	}
+	return f.revision, nil
+}
+
+func (f *nativeVaultProofFixture) Apply(ctx context.Context, _ vaultprojection.ProjectionKey, expected string, apply func(context.Context) (string, error)) (vaultprojection.Revision, error) {
+	actual, err := apply(ctx)
+	if err != nil {
+		return vaultprojection.Revision{}, err
+	}
+	if actual != expected {
+		return vaultprojection.Revision{}, vaultprojection.ErrProjectionNotReady
+	}
+	f.revision = vaultprojection.Revision{Number: f.revision.Number + 1, Digest: actual}
+	return f.revision, nil
+}

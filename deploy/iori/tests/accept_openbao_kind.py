@@ -1498,11 +1498,11 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "7d15e2c13cbd8fa8487318b5cbecd457b1e8ebaea142e63b1483ac5fd9ed5c76"
+CERTIFICATE_BINDINGS_SHA256 = "442b832731753a452674fd54262244c4ee4b4437540fdfab19f1a3a0f6185643"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "fd1dab91fa5ca67a25f2fdf4b9d390a3b0244171ec99b45e6dbdd157e8978846"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "5fe746c0c4c3c18ac415f5f814b138f9e88f7ac9104925f91c1c93e2f46450c0"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "f68a142975d498534e9322c77b33f1f493b313dcd7ddd37553bf3b5f0594b814"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "371ade14ac51039df62c24403ca38a06c2793d7fa6b8b93bf336d50204437408"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -2075,6 +2075,15 @@ DATABASE_PROBE_TOKENS = (
     {"audience": "iori://kind/iori-database-data-probe", "path": "data-probe-token", "expirationSeconds": 600},
     {"audience": "iori://kind/iori-database-binding-probe", "path": "binding-probe-token", "expirationSeconds": 600},
 )
+VAULT_PROOF_CERTIFICATES = {f"tls-iori-infrastructure-controller-to-openbao-{purpose}-client": purpose
+                            for purpose in ("metadata", "profile")}
+
+
+def vault_proof_credential_volumes(spec):
+    return {volume["name"] for volume in spec.get("volumes", []) for source in
+            [volume, *volume.get("projected", {}).get("sources", [])]
+            if (source.get("secret", {}).get("name") or source.get("secret", {}).get("secretName"))
+            in VAULT_PROOF_CERTIFICATES}
 
 
 def projected_database_probes(spec):
@@ -2093,6 +2102,9 @@ def verify_proxy_database_probe_isolation(read):
     require(pods, "missing Iori proxy Pods")
     require(not any(projected_database_probes(pod["spec"]) for pod in pods),
             "Iori proxy Pod can access database probe credentials")
+    require(not any(vault_proof_credential_volumes(pod["spec"]) or any(
+                    v.get("name") == "openbao-readback" for v in pod["spec"].get("volumes", [])) for pod in pods),
+            "Iori proxy Pod can access the controller's OpenBao proof materials")
 
 
 def verify_api_migrations(read):
@@ -2115,6 +2127,7 @@ def verify_api_migrations(read):
         )
     ]
     identity = {"IORI_CONTROLLER_POD_NAME": "metadata.name", "IORI_CONTROLLER_POD_UID": "metadata.uid"}
+    proof_volumes = {"vault-projection-proof", "openbao-readback"}
     for pod in pods:
         spec, status = pod["spec"], pod["status"]
         init = spec.get("initContainers", [])
@@ -2132,8 +2145,8 @@ def verify_api_migrations(read):
                          if any("serviceAccountToken" in source for source in v.get("projected", {}).get("sources", []))}
         mounts = {m["name"] for m in api.get("volumeMounts", [])}
         require("infrastructure-control" in mounts and "cnpg-writer-fence" in token_volumes
-                and not mounts.intersection(token_volumes | {"observations", "infrastructure-control-input"})
-                and not any(m.get("name") in {"infrastructure-control", "infrastructure-control-input", "cnpg-writer-fence"}
+                and not mounts.intersection(token_volumes | proof_volumes | {"observations", "infrastructure-control-input"})
+                and not any(m.get("name") in proof_volumes | {"infrastructure-control", "infrastructure-control-input", "cnpg-writer-fence"}
                             for c in init for m in c.get("volumeMounts", []))
                 and control.get("image") == api["image"] and not control.get("command")
                 and control.get("args") == ["infrastructure-controller", "--config",
@@ -2141,9 +2154,31 @@ def verify_api_migrations(read):
                 and control.get("volumeMounts") == [
                     {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
                     {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+                    {"name": "vault-projection-proof", "mountPath": "/run/iori/vault-projection-proof", "readOnly": True},
+                    {"name": "openbao-readback", "mountPath": "/run/iori/openbao-readback", "readOnly": True},
                     {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}],
                 "Kubernetes and signing credentials must belong to the infrastructure controller")
         volumes = spec["volumes"]
+        proof = {v["name"]: v for v in volumes if v["name"] in proof_volumes}
+        proof_material = proof.get("vault-projection-proof", {}).get("projected", {})
+        proof_sources = proof_material.get("sources", [])
+        require(vault_proof_credential_volumes(spec) == {"vault-projection-proof"}
+                and proof_material.get("defaultMode") == 0o440 and len(proof_sources) == 6,
+                "unexpected controller OpenBao proof credential projection")
+        proof_config = proof_sources[0].get("configMap", {})
+        require(re.fullmatch(r"iori-controller-vault-projection-proof-material-[0-9a-f]{16}", proof_config.get("name", ""))
+                and proof_config.get("items") == [{"key": "config.json", "path": "config.json"}]
+                and all({"secret": {"name": name, "items": [{"key": "tls.crt", "path": f"{purpose}.crt"},
+                         {"key": "tls.key", "path": f"{purpose}.key"}]}} in proof_sources
+                        for name, purpose in VAULT_PROOF_CERTIFICATES.items())
+                and all({"configMap": {"name": name, "items": [{"key": "ca.crt", "path": path}]}} in proof_sources
+                        for name, path in (("trust-openbao-server", "openbao-ca.crt"),
+                                           ("trust-projection-client", "projection-client.ca.crt"),
+                                           ("trust-kaname-server", "kaname-jwks-ca.crt")))
+                and proof.get("openbao-readback", {}).get("configMap") == {
+                    "name": "openbao-iori-projection-cert-profile", "defaultMode": 0o440, "optional": True,
+                    "items": [{"key": "profile.json", "path": "profile.json"}]},
+                "unexpected controller OpenBao proof certificate, CA, configuration or readback source")
         inputs = [v["projected"] for v in volumes if v.get("name") == "infrastructure-control-input"]
         probes = projected_database_probes(spec)
         require(len(inputs) == 1 and inputs[0].get("defaultMode") == 0o440

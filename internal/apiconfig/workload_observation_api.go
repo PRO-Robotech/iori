@@ -184,19 +184,42 @@ func (c *workloadFactReconciler) observe(ctx context.Context, q workloadFactRequ
 }
 
 func (c Config) attachWorkloadObservations(ctx context.Context, projection *apiruntime.VaultProjectionAuthorityConfig, tasks *controlpull.Queue) error {
-	if c.WorkloadObservations == nil {
+	if c.WorkloadObservations == nil && !c.usesControllerProof() {
 		return nil
 	}
-	scope, err := c.workloadObservationScope()
-	if err != nil || ctx == nil || tasks == nil || projection == nil || projection.Listener == nil ||
-		projection.Listener.Addr != cnpgKindWriterFenceAddress || projection.WorkloadObservations != nil {
+	if ctx == nil || tasks == nil || projection == nil || projection.Listener == nil ||
+		projection.Listener.Addr != cnpgKindWriterFenceAddress || projection.WorkloadObservations != nil ||
+		projection.BindProofEnrollment != nil {
 		return workloadfence.ErrInvalid
 	}
-	projection.WorkloadObservations = &workloadObservationAPI{lifetime: ctx, scope: scope, databaseComponent: c.WorkloadObservations.DatabaseComponent, tasks: tasks, slots: make(chan struct{}, 8)}
+	handler := &workloadObservationAPI{lifetime: ctx, tasks: tasks}
+	if c.WorkloadObservations != nil {
+		scope, err := c.workloadObservationScope()
+		if err != nil {
+			return err
+		}
+		handler.scope = scope
+		handler.databaseComponent = c.WorkloadObservations.DatabaseComponent
+		handler.slots = make(chan struct{}, 8)
+	}
+	if c.usesControllerProof() {
+		p := c.VaultProjectionAuthority
+		enrollment := c.Runtime.WorkloadEnrollment
+		if c.InstallationID != "iori-mvp" || enrollment == nil || enrollment.ClusterID == "" ||
+			p.NativeWorkloads == nil || p.HumanProjection == nil || p.NativeWorkloads.ProofCallerURI != apiruntime.WorkloadObservationCaller ||
+			p.HumanProjection.ProofCallerURI != apiruntime.WorkloadObservationCaller ||
+			!slices.Contains(p.CallerURIs, apiruntime.WorkloadObservationCaller) {
+			return workloadfence.ErrInvalid
+		}
+		handler.scope.Installation, handler.scope.Cluster = c.InstallationID, enrollment.ClusterID
+		projection.BindProofEnrollment = handler.bindVaultProof
+	}
+	projection.WorkloadObservations = handler
 	return nil
 }
 
 type workloadObservationAPI struct {
+	proof             *vaultProofAuthority
 	databaseComponent string
 	lifetime          context.Context
 	scope             workloadFactScope
@@ -206,10 +229,18 @@ type workloadObservationAPI struct {
 
 func (a *workloadObservationAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if (r.RequestURI != apiruntime.WorkloadObservationPath && r.RequestURI != apiruntime.DatabaseLoginPath) ||
+	if (r.RequestURI != apiruntime.WorkloadObservationPath && r.RequestURI != apiruntime.DatabaseLoginPath && r.RequestURI != apiruntime.VaultProofPath) ||
 		r.TLS == nil || r.TLS.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
 		!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], apiruntime.WorkloadObservationCaller) {
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.RequestURI == apiruntime.VaultProofPath {
+		a.serveVaultProof(w, r)
+		return
+	}
+	if a.slots == nil {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	select {

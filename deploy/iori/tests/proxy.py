@@ -1683,13 +1683,9 @@ data:
         for init in pod["initContainers"]:
             self.assertFalse({"openbao-readback", "vault-projection-proof"} & {m["name"] for m in init["volumeMounts"]})
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
-        self.assertEqual(volumes["openbao-readback"]["configMap"], {
-            "name": "openbao-iori-projection-cert-profile", "optional": True, "defaultMode": 0o440,
-            "items": [{"key": "profile.json", "path": "profile.json"}],
-        })
+        self.assertNotIn("openbao-readback", volumes)
         mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
-        self.assertTrue(mounts["openbao-readback"]["readOnly"])
-        self.assertEqual(mounts["openbao-readback"]["mountPath"], "/run/iori/openbao-readback")
+        self.assertNotIn("openbao-readback", mounts)
         self.assertEqual(mounts["vault-projection-proof"]["mountPath"], "/run/iori/vault-projection-proof")
         self.assertTrue(mounts["vault-projection-proof"]["readOnly"])
         sources = volumes["vault-projection-proof"]["projected"]["sources"]
@@ -1702,9 +1698,8 @@ data:
         self.assert_installed_postgres(material["data"], sources, "vault-projection-proof", "projection.dsn",
                                        "/run/iori/vault-projection-proof")
         config = json.loads(material["data"]["config.json"])
+        self.assertIs(config["proof"]["controllerObservation"], True)
         self.assertEqual(config["proof"]["listen"]["address"], ":12443")
-        self.assertEqual(config["vault"]["openBaoReadbackFile"], "/run/iori/openbao-readback/profile.json")
-        self.assertEqual(config["vault"]["openBaoReadbackSubjects"], [])
         self.assertNotIn("catalogFile", config)
         jwt_profile = json.loads(values["vaultProjection"]["proof"]["configurationJSON"])["vault"]["openBao"]
         jwt_profile.update({
@@ -1713,7 +1708,9 @@ data:
             "audiences": [OPENBAO], "supportedAlgorithms": ["ES256"], "tokenTtlSeconds": 5, "local": False,
             "humanTokenPolicies": {"installationId": "iori-mvp", "clientId": ""},
         })
-        self.assertEqual(config["vault"]["openBao"], jwt_profile)
+        self.assertEqual(config["vault"]["openBao"], {"issuer": KANAME})
+        self.assertNotIn("openBaoReadbackFile", config["vault"])
+        self.assertNotIn("openBaoCertificateAuth", config["vault"])
         proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
         listeners = {item["mode"]: item for item in json.loads(proxy_config)["listeners"]}
         self.assertEqual(list(listeners), ["registry", "openbao-user", "vault-projection-proof", "kubernetes", "postgres-wal"])
@@ -1768,6 +1765,24 @@ data:
         for peer in (selector, route_selector, acl_selector):
             exact_selector = json.dumps(peer, separators=(",", ":"), sort_keys=True)
             self.assertTrue(any(exact_selector in item["expression"] for item in admission["validations"]))
+
+    def test_vault_proof_observation_flags_are_owned_by_helm(self):
+        baseline = self.install_vault_fixture()
+        for injected in (False, True):
+            with self.subTest(injected=injected):
+                values = deepcopy(baseline)
+                profile = values["vaultProjection"]["proof"]
+                config = json.loads(profile["configurationJSON"])
+                config["proof"]["controllerObservation"] = injected
+                profile["configurationJSON"] = json.dumps(config)
+                self.render(values, release="iori", expected="Helm owns proof.controllerObservation")
+
+                values = deepcopy(baseline)
+                materials = values["api"]["materialFiles"]
+                config = json.loads(materials["config.json"])
+                config["vaultProjectionAuthority"]["controllerProof"] = injected
+                materials["config.json"] = json.dumps(config)
+                self.render(values, release="iori", expected="Helm owns vaultProjectionAuthority.controllerProof")
 
     def test_vault_proxy_agent_has_only_the_body_key_and_init_only_identity(self):
         docs = self.render(self.install_vault_fixture(), release="iori")

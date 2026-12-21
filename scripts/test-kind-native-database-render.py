@@ -164,13 +164,16 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(control["volumeMounts"], [
             {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
             {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+            {"name": "vault-projection-proof", "mountPath": "/run/iori/vault-projection-proof", "readOnly": True},
+            {"name": "openbao-readback", "mountPath": "/run/iori/openbao-readback", "readOnly": True},
             {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True},
         ])
         self.assertFalse(pod["automountServiceAccountToken"])
         self.assertIn({"name": "infrastructure-control", "mountPath": "/run/iori/control"}, api["volumeMounts"])
         for container in pod["initContainers"] + [api]:
             mount_names = {m["name"] for m in container["volumeMounts"]}
-            self.assertTrue({"cnpg-writer-fence", "observations", "infrastructure-control-input"}.isdisjoint(mount_names))
+            self.assertTrue({"cnpg-writer-fence", "observations", "infrastructure-control-input",
+                             "vault-projection-proof", "openbao-readback"}.isdisjoint(mount_names))
             self.assertEqual("openbao-identity" in mount_names, container["name"] == "openbao-agent")
         volumes = {v["name"]: v for v in pod["volumes"]}
         self.assertNotIn("observations", volumes)
@@ -518,9 +521,17 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         verification["approval.ed25519"] = proof_key("wrong-approval")
         self.render_database_qualification(values, error="approval key differs from the installed OpenBao approval signer")
 
+        def proof_config(deployment):
+            pod = active["Deployment", deployment]["spec"]["template"]["spec"]
+            volume, = [v for v in pod["volumes"] if v["name"] == "vault-projection-proof"]
+            config, = [source["configMap"]["name"] for source in volume["projected"]["sources"]
+                       if any(item["path"] == "config.json" for item in source.get("configMap", {}).get("items", []))]
+            return active["ConfigMap", config]["data"]["config.json"]
+
         directory = Path(os.getenv("IORI_TEST_RENDERED_DB_CONFIG_DIR") or self.work.name).resolve()
         for name, data in {
             "api.json": api, "controller.json": controller, "proxy.json": proxy["config.json"],
+            "controller-proof.json": proof_config("iori-api"), "proxy-proof.json": proof_config("iori-proxy"),
             "tenant-tls-policies.json": json.dumps({
                 resource: active["ValidatingAdmissionPolicy", "iori-cnpg-tenant-" + resource]["spec"]
                 for resource in ("certificates", "certificaterequests", "secrets")}),

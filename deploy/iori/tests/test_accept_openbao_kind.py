@@ -558,6 +558,17 @@ class APIMigrationIsolationTest(unittest.TestCase):
             {"configMap": {"name": "trust-d5-binding-client", "items": [{"key": "ca.crt", "path": "openbao-data-client-ca.crt"}]}},
             {"configMap": {"name": "iori-d5-lease-key", "items": [{"key": "ed25519", "path": "lease-public.ed25519"}]}},
         ]}
+        proof_projection = {"defaultMode": 0o440, "sources": [
+            {"configMap": {"name": "iori-controller-vault-projection-proof-material-0123456789abcdef",
+                           "items": [{"key": "config.json", "path": "config.json"}]}},
+            *({"secret": {"name": f"tls-iori-infrastructure-controller-to-openbao-{purpose}-client", "items": [
+                {"key": "tls.crt", "path": f"{purpose}.crt"}, {"key": "tls.key", "path": f"{purpose}.key"}]}}
+              for purpose in ("metadata", "profile")),
+            *({"configMap": {"name": name, "items": [{"key": "ca.crt", "path": path}]}}
+              for name, path in (("trust-openbao-server", "openbao-ca.crt"),
+                                 ("trust-projection-client", "projection-client.ca.crt"),
+                                 ("trust-kaname-server", "kaname-jwks-ca.crt"))),
+        ]}
         pod = {"metadata": {"uid": "one"}, "spec": {
             "serviceAccountName": "iori-api", "automountServiceAccountToken": False,
             "containers": [
@@ -571,10 +582,16 @@ class APIMigrationIsolationTest(unittest.TestCase):
                  "volumeMounts": [
                      {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
                      {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+                     {"name": "vault-projection-proof", "mountPath": "/run/iori/vault-projection-proof", "readOnly": True},
+                     {"name": "openbao-readback", "mountPath": "/run/iori/openbao-readback", "readOnly": True},
                      {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}]}],
             "initContainers": [{"name": "openbao-agent"}, migration],
             "volumes": [{"name": "migration-material", "projected": projection},
                         {"name": "cnpg-writer-fence", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}},
+                        {"name": "vault-projection-proof", "projected": proof_projection},
+                        {"name": "openbao-readback", "configMap": {
+                            "name": "openbao-iori-projection-cert-profile", "defaultMode": 0o440, "optional": True,
+                            "items": [{"key": "profile.json", "path": "profile.json"}]}},
                         {"name": "infrastructure-control-input", "projected": probe_projection}]},
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
                        "initContainerStatuses": [{"name": "iori-migrate", "state": {"terminated": {"exitCode": 0}}}]}}
@@ -596,7 +613,9 @@ class APIMigrationIsolationTest(unittest.TestCase):
         for fault in (
             lambda s: s["containers"][0]["volumeMounts"].append({"name": "cnpg-writer-fence"}),
             lambda s: s["containers"][0]["volumeMounts"].append({"name": "infrastructure-control-input"}),
+            lambda s: s["containers"][0]["volumeMounts"].append({"name": "vault-projection-proof"}),
             lambda s: s["initContainers"][0].update(volumeMounts=[{"name": "infrastructure-control-input"}]),
+            lambda s: s["initContainers"][0].update(volumeMounts=[{"name": "openbao-readback"}]),
             lambda s: s["containers"][1]["volumeMounts"].append({"name": "migration-material"}),
             lambda s: s["containers"][1]["env"].pop(),
             lambda s: s["volumes"][-1]["projected"]["sources"].pop(),
@@ -607,6 +626,8 @@ class APIMigrationIsolationTest(unittest.TestCase):
             lambda s: s["initContainers"][-1].update(envFrom=[{"secretRef": {"name": "foreign"}}]),
             lambda s: s["initContainers"][-1]["volumeMounts"].append({"name": "kube-api"}),
             lambda s: s["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {"path": "token"}}),
+            lambda s: s["volumes"][2]["projected"]["sources"].pop(1),
+            lambda s: s["volumes"][3]["configMap"].update(optional=False),
             lambda s: s["volumes"].append({"name": "database-clients"}),
             lambda s: s.update(automountServiceAccountToken=True),
         ):
@@ -626,6 +647,13 @@ class APIMigrationIsolationTest(unittest.TestCase):
         acceptance.verify_proxy_database_probe_isolation(read)
         read.assert_called_once_with("-n", "prt-iori", "get", "pods", "-l",
                                      "app.kubernetes.io/name=iori-proxy,app.kubernetes.io/instance=iori-proxy")
+        for volume in ({"name": "openbao-readback"}, {"name": "other", "projected": {"sources": [
+            {"secret": {"name": "tls-iori-infrastructure-controller-to-openbao-metadata-client"}},
+        ]}}):
+            pod["spec"]["volumes"].append(volume)
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "OpenBao proof materials"):
+                acceptance.verify_proxy_database_probe_isolation(read)
+            pod["spec"]["volumes"].pop()
         for purpose in ("data", "binding"):
             for token in ({"audience": f"iori://kind/iori-database-{purpose}-probe", "path": "renamed-token"},
                           {"audience": "iori://kind/unrelated", "path": f"{purpose}-probe-token"}):

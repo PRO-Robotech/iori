@@ -10,6 +10,7 @@ import (
 
 	"github.com/PRO-Robotech/corelib/ids"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -39,14 +40,28 @@ func validNativeWorkloadAudience(audience string) bool {
 // A zero expiry with current=true identifies an enrollment without a Store pin.
 func (h *projectionAuthorityHandler) checkWorkloadEnrollment(ctx context.Context, identity RuntimeBindingIdentity,
 ) (expiresAt time.Time, current bool, err error) {
-	if ctx.Err() != nil {
+	if h.nativeWorkloadEnrollments != nil {
+		return CurrentWorkloadEnrollment(ctx, h.nativeWorkloadEnrollments, identity, h.nativeWorkloadAudience)
+	}
+	if ctx == nil || ctx.Err() != nil {
 		return time.Time{}, false, vaultkv.ErrUnavailable
 	}
-	if h.nativeWorkloadEnrollments == nil {
-		return time.Time{}, true, nil
+	return time.Time{}, true, nil
+}
+
+// CurrentWorkloadEnrollment verifies the claimed subject and client against the
+// current application enrollment in the installed cluster and audience.
+// The caller supplies the cluster and audience from its installed configuration.
+func CurrentWorkloadEnrollment(ctx context.Context, reader WorkloadEnrollmentReader, identity RuntimeBindingIdentity,
+	audience string,
+) (time.Time, bool, error) {
+	if ctx == nil || ctx.Err() != nil || !protectedDependencies(reader) || !validNativeWorkloadAudience(audience) ||
+		!validNativeWorkload(identity) || !jwsv1.ValidID(identity.ProjectID) ||
+		!jwsv1.ValidApplicationID(identity.ApplicationID) || !jwsv1.ValidID(identity.ClusterID) {
+		return time.Time{}, false, vaultkv.ErrUnavailable
 	}
 	address := store.Address{AccountID: identity.AccountID, ProjectID: identity.ProjectID, ApplicationID: identity.ApplicationID}
-	selection, err := h.nativeWorkloadEnrollments.ReadWorkloadEnrollment(ctx, address, identity.ClusterID)
+	selection, err := reader.ReadWorkloadEnrollment(ctx, address, identity.ClusterID)
 	if err != nil || ctx.Err() != nil {
 		return time.Time{}, false, vaultkv.ErrUnavailable
 	}
@@ -60,7 +75,7 @@ func (h *projectionAuthorityHandler) checkWorkloadEnrollment(ctx context.Context
 		return time.Time{}, false, vaultkv.ErrUnavailable
 	}
 	if "service_account:"+selection.ServiceAccountID != identity.SubjectID || selection.ClientID != identity.ClientID ||
-		selection.Audience != h.nativeWorkloadAudience || !time.Now().Before(selection.ExpiresAt) {
+		selection.Audience != audience || !time.Now().Before(selection.ExpiresAt) {
 		return time.Time{}, false, nil
 	}
 	return selection.ExpiresAt, true, nil
