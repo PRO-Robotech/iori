@@ -221,8 +221,8 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 		return nil, nil, fmt.Errorf("CNPG: read audit coverage identity: %w", err)
 	}
 	a := &cnpgAuditCutAuthority{epoch: k.epoch, webhookName: dbordereffect.CNPGKindWriterFenceWebhook, kind: window, signingKey: cut}
-	a.publication = newCNPGKindPublication(records, b, window.Start, start, pins, keys.platformServer)
-	a.kindReady = func(ctx context.Context) bool { return k.tenantPKIReady(ctx, tenantPKI) }
+	a.publication = newCNPGKindPublication(records, b, window.Start, start, pins, keys.platformServer,
+		func(ctx context.Context) bool { return k.tenantPKIReady(ctx, tenantPKI) })
 	a.password = &cnpgKindPasswordWriter{peer: k, audit: window}
 	a.guard = &cnpgKindGuardReconciler{
 		openClient: keys.guardStateClient,

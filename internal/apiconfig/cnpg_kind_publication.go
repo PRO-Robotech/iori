@@ -27,23 +27,53 @@ type cnpgPublicationRecords interface {
 }
 
 // The audit service is the sole reconciler of the two public Helm
-// reservations. Its readiness and RPCs consume the last observation only.
+// reservations. Readiness also requires a fresh observation of tenant PKI.
 type cnpgKindPublication struct {
-	records    cnpgPublicationRecords
-	bootstrap  cnpgKindAuditBootstrap
-	read       func() (dbordereffect.CNPGKindAuditStart, error)
-	initial    dbordereffect.CNPGKindAuditStart
-	pins       map[string]string
-	server     string
-	validUntil atomic.Pointer[time.Time]
+	records          cnpgPublicationRecords
+	bootstrap        cnpgKindAuditBootstrap
+	read             func() (dbordereffect.CNPGKindAuditStart, error)
+	initial          dbordereffect.CNPGKindAuditStart
+	pins             map[string]string
+	server           string
+	observeTenantPKI func(context.Context) bool
+
+	epoch     atomic.Pointer[cnpgPublicationObservation]
+	tenantPKI atomic.Pointer[cnpgPublicationObservation]
+}
+
+type cnpgPublicationObservation struct {
+	validUntil time.Time
+	stopped    <-chan struct{}
+}
+
+func newCNPGPublicationObservation(ctx context.Context, confirmed bool) *cnpgPublicationObservation {
+	if !confirmed {
+		return nil
+	}
+	return &cnpgPublicationObservation{
+		validUntil: time.Now().Add(cnpgPublicationPeriod + cnpgPublicationBudget),
+		stopped:    ctx.Done(),
+	}
+}
+
+func (o *cnpgPublicationObservation) fresh() bool {
+	if o == nil || !time.Now().Before(o.validUntil) {
+		return false
+	}
+	select {
+	case <-o.stopped:
+		return false
+	default:
+		return true
+	}
 }
 
 func newCNPGKindPublication(records cnpgPublicationRecords, bootstrap cnpgKindAuditBootstrap,
 	read func() (dbordereffect.CNPGKindAuditStart, error), initial dbordereffect.CNPGKindAuditStart,
-	pins map[string]string, server string,
+	pins map[string]string, server string, observeTenantPKI func(context.Context) bool,
 ) *cnpgKindPublication {
 	return &cnpgKindPublication{records: records, bootstrap: bootstrap, read: read, initial: initial,
-		pins: maps.Clone(pins), server: server}
+		pins: maps.Clone(pins), server: server, observeTenantPKI: observeTenantPKI}
 }
 
 func (a *cnpgAuditCutAuthority) publicationReady() bool {
@@ -53,8 +83,7 @@ func (a *cnpgAuditCutAuthority) publicationReady() bool {
 	if a.publication == nil {
 		return a.kind == nil
 	}
-	until := a.publication.validUntil.Load()
-	return until != nil && time.Now().Before(*until)
+	return a.publication.epoch.Load().fresh()
 }
 
 func (p *cnpgKindPublication) reconcile(ctx context.Context) error {
@@ -83,19 +112,30 @@ func (p *cnpgKindPublication) reconcile(ctx context.Context) error {
 func (p *cnpgKindPublication) step(ctx context.Context) time.Duration {
 	bounded, cancel := context.WithTimeout(ctx, cnpgPublicationBudget)
 	defer cancel()
-	if err := p.reconcile(bounded); err != nil || bounded.Err() != nil {
-		p.validUntil.Store(nil)
+	// Publish the epoch before checking tenant PKI. Audit and RPCs can keep
+	// using the confirmed epoch while tenant PKI is missing or unavailable.
+	epochReady := p.reconcile(bounded) == nil && bounded.Err() == nil
+	p.epoch.Store(newCNPGPublicationObservation(ctx, epochReady))
+	tenantReady := bounded.Err() == nil && p.observeTenantPKI != nil &&
+		p.observeTenantPKI(bounded) && bounded.Err() == nil
+	p.tenantPKI.Store(newCNPGPublicationObservation(ctx, tenantReady))
+	if !epochReady || !tenantReady {
 		return cnpgPublicationRetry
 	}
-	until := time.Now().Add(cnpgPublicationPeriod + cnpgPublicationBudget)
-	p.validUntil.Store(&until)
 	return cnpgPublicationPeriod
 }
 
 func (p *cnpgKindPublication) run(ctx context.Context) error {
-	defer p.validUntil.Store(nil)
+	defer p.epoch.Store(nil)
+	defer p.tenantPKI.Store(nil)
 	for ctx.Err() == nil {
-		timer := time.NewTimer(p.step(ctx))
+		started := time.Now()
+		delay := p.step(ctx)
+		if delay == cnpgPublicationPeriod {
+			// Include reconciliation time in the normal refresh cadence.
+			delay -= time.Since(started)
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

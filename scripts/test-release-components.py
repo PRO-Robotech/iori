@@ -6748,6 +6748,10 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 "--kubernetes-token-audience", "kube-api", "--peer", "platform:app=iori-controller",
                 "--dns-peer", "kube-system:k8s-app=kube-dns", "--egress-endpoint", "10.43.0.1:443",
             ), "standalone ordinary sampler is retired"),
+            ("routed-workload-sampler", (
+                "--name", "sampler-slot-b", "--service-account", "sampler",
+                "--kubernetes-token-audience", "kube-api", "--peer", "controllers:app=iori-controller",
+            ), "standalone routed sampler is retired"),
         ):
             with self.subTest(operation=operation):
                 result = self.render(operation, "--secret", "reader-v1", *options)

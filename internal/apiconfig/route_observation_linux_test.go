@@ -143,6 +143,14 @@ func TestRouteObservationControllerHoldsThePrivateReaders(t *testing.T) {
 			r.TLS = m["planOwner"].(ReadOwner).TLS
 			m["runtimeReader"] = r
 		},
+		"internal proxy exception cannot reuse the API caller": func(m map[string]any) {
+			b := maps.Clone(binding)
+			b["callerUri"] = installationProxyInternalURI
+			m["binding"] = b
+			cert, key := writeProfilePlanIdentity(t, installationProxyInternalURI)
+			m["routeOwner"] = ReadOwner{Origin: installationProxyFenceOrigin, PeerURI: installationProxyServerURI,
+				TLS: MTLS{CAFile: ca, CertificateFile: cert, KeyFile: key}}
+		},
 		"API identity on controller": func(m map[string]any) {
 			b := maps.Clone(binding)
 			b["listenerUri"] = "spiffe://test/client/publish"

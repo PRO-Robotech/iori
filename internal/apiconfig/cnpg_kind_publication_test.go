@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -17,8 +18,7 @@ import (
 
 func confirmedAuditPublicationFixture() *cnpgKindPublication {
 	p := new(cnpgKindPublication)
-	until := time.Now().Add(time.Minute)
-	p.validUntil.Store(&until)
+	p.epoch.Store(newCNPGPublicationObservation(context.Background(), true))
 	return p
 }
 
@@ -46,7 +46,7 @@ func TestCNPGKindPublicationFollowsObservedEpochAndRecovers(t *testing.T) {
 	f := &auditPublicationFixture{server: "server", failure: errors.New("readback unavailable")}
 	pins := map[string]string{"approval.ed25519": "approval"}
 	pub := newCNPGKindPublication(f, cnpgKindAuditBootstrap{}, func() (dbordereffect.CNPGKindAuditStart, error) { return current, nil },
-		initial, pins, "server")
+		initial, pins, "server", func(context.Context) bool { return true })
 	pins["approval.ed25519"] = "replaced"
 	a := cnpgAuditCutAuthority{publication: pub}
 	if a.publicationReady() || f.reconciles.Load() != 0 {
@@ -73,8 +73,7 @@ func TestCNPGKindPublicationFollowsObservedEpochAndRecovers(t *testing.T) {
 	if !a.publicationReady() || f.reconciles.Load() != 3 {
 		t.Fatal("stable source was not reconciled again")
 	}
-	stale := time.Now().Add(-time.Second)
-	pub.validUntil.Store(&stale)
+	pub.epoch.Store(&cnpgPublicationObservation{validUntil: time.Now().Add(-time.Second)})
 	rec := httptest.NewRecorder()
 	a.serveOps(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if rec.Code != http.StatusServiceUnavailable || f.reconciles.Load() != 3 {
@@ -89,23 +88,85 @@ func TestCNPGKindPublicationFollowsObservedEpochAndRecovers(t *testing.T) {
 }
 
 func TestCNPGKindPublicationFollowsControllerLifetime(t *testing.T) {
-	initial := dbordereffect.CNPGKindAuditStart{Source: [32]byte{1}}
-	f := &auditPublicationFixture{server: "server"}
-	pub := newCNPGKindPublication(f, cnpgKindAuditBootstrap{}, func() (dbordereffect.CNPGKindAuditStart, error) { return initial, nil },
-		initial, map[string]string{"approval.ed25519": "approval"}, "server")
-	a := cnpgAuditCutAuthority{publication: pub}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- pub.run(ctx) }()
-	for !a.publicationReady() && ctx.Err() == nil {
-		time.Sleep(time.Millisecond)
-	}
-	if !a.publicationReady() || f.reconciles.Load() != 1 {
-		t.Fatal("controller did not reconcile on its own")
-	}
-	cancel()
-	if err := <-done; err != nil || a.publicationReady() {
-		t.Fatal("stale publication survived shutdown")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		initial := dbordereffect.CNPGKindAuditStart{Source: [32]byte{1}}
+		f := &auditPublicationFixture{server: "server"}
+		pub := newCNPGKindPublication(f, cnpgKindAuditBootstrap{}, func() (dbordereffect.CNPGKindAuditStart, error) { return initial, nil },
+			initial, map[string]string{"approval.ed25519": "approval"}, "server", func(context.Context) bool { return true })
+		a := cnpgAuditCutAuthority{publication: pub, kind: &dbordereffect.CNPGKindAuditWindow{}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- pub.run(ctx) }()
+		synctest.Wait()
+		if !a.publicationReady() || !a.tenantPKIReady() || f.reconciles.Load() != 1 {
+			t.Fatal("controller did not reconcile on its own")
+		}
+		cancel()
+		if a.publicationReady() || a.tenantPKIReady() {
+			t.Fatal("observations survived controller cancellation")
+		}
+		if err := <-done; err != nil || pub.epoch.Load() != nil || pub.tenantPKI.Load() != nil {
+			t.Fatal("observations were not cleared on shutdown")
+		}
+	})
+}
+
+func TestCNPGKindPublicationTenantResultExpiresDuringSlowRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initial := dbordereffect.CNPGKindAuditStart{Source: [32]byte{1}}
+		f := &auditPublicationFixture{server: "server"}
+		var checks atomic.Int32
+		release := make(chan struct{})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		pub := newCNPGKindPublication(f, cnpgKindAuditBootstrap{}, func() (dbordereffect.CNPGKindAuditStart, error) { return initial, nil },
+			initial, map[string]string{"approval.ed25519": "approval"}, "server", func(ctx context.Context) bool {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > cnpgPublicationBudget {
+					t.Error("tenant PKI observation has no controller budget")
+				}
+				if checks.Add(1) == 2 {
+					<-release
+				}
+				return true
+			})
+		a := cnpgAuditCutAuthority{publication: pub, kind: &dbordereffect.CNPGKindAuditWindow{}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- pub.run(ctx) }()
+		synctest.Wait()
+		if !a.publicationReady() || !a.tenantPKIReady() {
+			t.Fatal("controller did not publish both observations")
+		}
+		time.Sleep(cnpgPublicationPeriod)
+		synctest.Wait()
+		if checks.Load() != 2 || f.reconciles.Load() != 2 || !a.publicationReady() {
+			t.Fatal("tenant PKI refresh held up epoch publication")
+		}
+		time.Sleep(cnpgPublicationBudget + time.Nanosecond)
+		if a.tenantPKIReady() || !a.publicationReady() {
+			t.Fatal("expired tenant PKI observation accepted or affected the epoch")
+		}
+		close(release)
+		synctest.Wait()
+		if a.tenantPKIReady() || !a.publicationReady() {
+			t.Fatal("observation past the controller deadline accepted or affected the epoch")
+		}
+		time.Sleep(cnpgPublicationRetry)
+		synctest.Wait()
+		if !a.tenantPKIReady() || !a.publicationReady() || checks.Load() != 3 || f.reconciles.Load() != 3 {
+			t.Fatal("controller did not recover on the fast retry")
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

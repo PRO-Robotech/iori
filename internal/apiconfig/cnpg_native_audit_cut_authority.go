@@ -68,7 +68,6 @@ type cnpgAuditCutAuthority struct {
 	qualification   *cnpgKindQualificationWorker
 	migrationBroker *cnpgKindMigrationBrokerWorker
 	password        *cnpgKindPasswordWriter
-	kindReady       func(context.Context) bool
 	kindGrants      *cnpgMaterialGrants
 	epoch           dbordereffect.CNPGNativeAuditCoverageEpoch
 	webhookName     string
@@ -153,7 +152,7 @@ func (a *cnpgAuditCutAuthority) serveOps(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path == "/readyz" && (!a.publicationReady() || !a.intakeReady() || (a.kindReady != nil && !a.kindReady(r.Context()))) {
+	if r.URL.Path == "/readyz" && (!a.publicationReady() || !a.tenantPKIReady() || !a.intakeReady()) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

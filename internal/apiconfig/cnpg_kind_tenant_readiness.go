@@ -52,16 +52,20 @@ func (m cnpgKindTenantObjectMeta) valid(name string) bool {
 		m.ResourceVersion != "" && m.ResourceVersion != "0" && m.DeletionTimestamp == nil && len(m.OwnerReferences) == 0
 }
 
-// The public CA is reconciled by OpenBao and the Issuer by cert-manager.
-// Waiting for both here makes the CNPG release the bootstrap boundary for
-// Iori's Helm lookups without depending on any Iori workload or projection.
+func (a *cnpgAuditCutAuthority) tenantPKIReady() bool {
+	return a.kind == nil || (a.publication != nil && a.publication.tenantPKI.Load().fresh())
+}
+
+// The publication controller confirms the public CA from OpenBao and the
+// cert-manager Issuer before marking the CNPG release ready for Iori's
+// Helm lookups.
 func (k *cnpgKindAuditPeer) tenantPKIReady(ctx context.Context, pins cnpgKindTenantPKI) bool {
 	ca, err := k.get(ctx, cnpgKindTenantCAPath, false)
 	if err != nil {
 		return false
 	}
 	defer clear(ca)
-	if !validCNPGTenantCA(ca, pins.ca) {
+	if !validCNPGTenantCA(ca, pins.ca) || ctx.Err() != nil {
 		return false
 	}
 	issuer, err := k.get(ctx, cnpgKindTenantIssuerPath, false)

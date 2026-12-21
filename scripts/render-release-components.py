@@ -1383,6 +1383,8 @@ def main():
             parser.error("standalone Kubernetes readback is retired, use the Iori chart with controller observations")
         if args.operation == "ordinary-workload-sampler":
             parser.error("standalone ordinary sampler is retired, use the Iori chart with controller observations")
+        if args.operation == "routed-workload-sampler":
+            parser.error("standalone routed sampler is retired, use the RouteEdge observation API and infrastructure controller")
     if args.operation == "workload-profile-owner":
         if args.release_version >= 78 and args.kubernetes_token_audience is not None:
             parser.error("--kubernetes-token-audience is retired for Profile, use the Iori API material authority")
