@@ -223,7 +223,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
             "prt-iori": 51, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
-            "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 3, "prt-zot": 1,
+            "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 3, "prt-oci-publish": 3, "prt-zot": 1,
         })
         # Compare the actual rendered names to the independent live X.509
         # verifier. It derives each role from key usage on the signed leaf.

@@ -226,6 +226,9 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
+            {{- if $imageImports }}
+            - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
+            {{- end }}
             {{- if $databaseMigration }}
             - {name: database-migration-approval, mountPath: {{ include "iori.apiDatabaseMigrationMount" . }}, readOnly: true}
             {{- end }}
@@ -265,6 +268,16 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
+        {{- if $imageImports }}
+        - name: observations
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: kube-ca.crt}]
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+        {{- end }}
         {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
         {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus "databaseMigration" $databaseMigration) | nindent 8 }}
         {{- else if $databaseStatus }}

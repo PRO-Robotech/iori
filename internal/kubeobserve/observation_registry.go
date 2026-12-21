@@ -48,8 +48,8 @@ type ObservationRegistryClient struct {
 }
 
 // NewObservationRegistryClient pins the UID of the Helm-created registry at
-// the trusted API origin. The projected credential needs get and update on
-// this single ConfigMap.
+// the trusted API origin. Readers only need get on this ConfigMap. Only the
+// publisher needs update in addition to get.
 func NewObservationRegistryClient(kube RouteReferenceReaderConfig, uid UID) (*ObservationRegistryClient, error) {
 	if !routeReferenceUID(string(uid)) {
 		return nil, ErrInvalidConfig

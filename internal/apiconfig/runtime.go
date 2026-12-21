@@ -46,6 +46,7 @@ type RuntimeConfig struct {
 	DatabaseRequests          []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
 	DatabaseOrderStatus       *databaseOrderStatusConfig        `json:"databaseOrderStatus,omitempty"`
 	DatabaseMigration         *databaseMigrationConfig          `json:"databaseMigration,omitempty"`
+	Victoria                  *victoriaConfig                   `json:"victoria,omitempty"`
 	ApplicationMetrics        *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
 	WorkloadUsage             *workloadUsageConfig              `json:"workloadUsage,omitempty"`
 	EnvironmentWithdrawal     *environmentWithdrawalConfig      `json:"environmentWithdrawal,omitempty"`
@@ -278,6 +279,14 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if runtime.DatabaseOrderStatus != nil {
 		if result.DatabaseOrderStatus, err = runtime.DatabaseOrderStatus.load(c.InstallationID, c.Platform.References.Databases); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.databaseOrderStatus: %w", err)
+		}
+	}
+	if runtime.Victoria != nil {
+		if runtime.ApplicationMetrics != nil || runtime.WorkloadUsage != nil || runtime.IngressLogs != nil || runtime.WorkloadLogs != nil {
+			return apiruntime.Config{}, errors.New("runtime.victoria requires exclusive native readers")
+		}
+		if err := runtime.Victoria.load(&result); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.victoria: %w", err)
 		}
 	}
 	if runtime.ApplicationMetrics != nil {

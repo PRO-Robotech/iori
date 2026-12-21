@@ -188,31 +188,9 @@ public:
   certificateFile: /var/run/iori/api/api.crt
   keyFile: /var/run/iori/api/api.key
 runtime:
-  applicationMetrics:
-    queryRangeUrl: https://iori-observability-query.prt-observability.svc.cluster.local/api/v1/query_range
-    tls:
-      caFile: /var/run/iori/api/backend-servers-ca.crt
-      certificateFile: /var/run/iori/api/api-to-route.crt
-      keyFile: /var/run/iori/api/api-to-route.key
-  workloadUsage:
-    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/iori-observations/workload-usage
+  victoria:
     clusterId: iori-kind
-    tls:
-      caFile: /var/run/iori/api/backend-servers-ca.crt
-      certificateFile: /var/run/iori/api/api-to-route.crt
-      keyFile: /var/run/iori/api/api-to-route.key
-  ingressLogs:
-    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
-    tls:
-      caFile: /var/run/iori/api/backend-servers-ca.crt
-      certificateFile: /var/run/iori/api/api-to-route.crt
-      keyFile: /var/run/iori/api/api-to-route.key
-  workloadLogs:
-    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
-    tls:
-      caFile: /var/run/iori/api/backend-servers-ca.crt
-      certificateFile: /var/run/iori/api/api-to-route.crt
-      keyFile: /var/run/iori/api/api-to-route.key
+    caFile: /var/run/iori/api/backend-servers-ca.crt
   imagePipeline:
     registry: {$ref: network.importRegistry}
     publisherClientCaFile: /var/run/iori/api/publisher-client-ca.crt

@@ -76,7 +76,7 @@ UNUSED_TRUST_TARGETS = {
     "prt-envoy": {"trust-envoy-control", "trust-openbao-root", "trust-public-gateway"},
     "prt-kaname": {"trust-kaname-postgres-anchor"},
     "prt-kyverno": {"trust-kyverno-admission", "trust-kyverno-cleanup", "trust-openbao-root", "trust-openbao-server"},
-    "prt-observability": {"trust-backend-servers", "trust-openbao-root", "trust-openbao-server", "trust-victoria-webhook"},
+    "prt-observability": {"trust-openbao-root", "trust-openbao-server", "trust-victoria-webhook"},
     "prt-oci-publish": {"trust-openbao-server"},
     "prt-zot": {"trust-openbao-server"},
 }
@@ -395,7 +395,7 @@ class NamespaceChartTests(unittest.TestCase):
                 "--kube-version", "1.37.0"]
         if domain == "envoy":
             args.append("--no-hooks")
-        if domain not in ("cert-manager", "openbao") and "adapterImage" not in (values or {}):
+        if domain not in ("cert-manager", "openbao", "observability") and "adapterImage" not in (values or {}):
             args.extend(["--set-string", f"adapterImage={IMAGE}"])
         if values:
             inputs = Path(self.work.name) / "overrides.json"
@@ -1185,17 +1185,24 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(IMPORT_CONFIG, self.server.requests)
         api_config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertEqual(api_config["runtime"]["imagePipeline"]["registry"], IMPORT_REGISTRY)
-        observer = "https://iori-observability-query.prt-observability.svc.cluster.local"
-        for field, key, path in (("applicationMetrics", "queryRangeUrl", "/api/v1/query_range"),
-                                 ("ingressLogs", "queryUrl", "/select/logsql/query")):
-            self.assertEqual(api_config["runtime"][field], {key: observer + path, "tls": {
-                "caFile": "/var/run/iori/api/backend-servers-ca.crt",
-                "certificateFile": "/var/run/iori/api/api-to-route.crt", "keyFile": "/var/run/iori/api/api-to-route.key"}})
+        runtime = api_config["runtime"]
+        self.assertFalse({"applicationMetrics", "ingressLogs", "workloadLogs", "workloadUsage"} & set(runtime))
+        self.assertNotIn("iori-observability-query", json.dumps(api_config))
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in docs.items()
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         expected_uid = self.server.documents["/api/v1/namespaces/prt-observability/configmaps/iori-observation-registry"]["metadata"]["uid"]
         self.assertEqual(controller["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]["observationRegistry"],
                          {"configMapUid": expected_uid})
+        self.assertEqual(runtime["victoria"], {"clusterId": "iori-kind", "configMapUid": expected_uid,
+                                               "caFile": "/var/run/iori/api/backend-servers-ca.crt"})
+        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "iori-api")
+        self.assertEqual([c["name"] for c in pod.get("initContainers", []) + pod["containers"]
+                          if any(m["name"] == "observations" for m in c.get("volumeMounts", []))], ["iori-api"])
+        observed, = [v["projected"] for v in pod["volumes"] if v["name"] == "observations"]
+        self.assertEqual(observed["sources"], [
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
+            {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}}])
         self.assertNotIn(base64.b64encode(b"import-only CA").decode(), json.dumps(list(docs.values())))
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
@@ -3300,7 +3307,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertTrue(cfg["useStrictSecurity"])
         self.assertFalse(cfg["selectAllByDefault"])
         self.assertEqual(cfg["remoteWrite"][0]["url"],
-                         "http://vmsingle-iori-observability.prt-observability.svc:8428/api/v1/write")
+                         "https://vmsingle-iori-observability.prt-observability.svc:8428/api/v1/write")
+        self.assertEqual(cfg["remoteWrite"][0]["tlsConfig"], {"caFile": "/etc/iori/victoria/ca.crt"})
         self.assertEqual(len(cfg["remoteWrite"]), 1)
         for role, reference in [
             ("vmagent", cfg["image"]["repository"] + "@" + cfg["image"]["tag"]),
@@ -3321,8 +3329,10 @@ class NamespaceChartTests(unittest.TestCase):
                                                "ports": [{"protocol": "TCP", "port": 8428}]}])
         self.assertNotIn("vmagent", json.dumps(docs["NetworkPolicy", "iori-observability-logs"]))
         self.assertEqual({n for k, n in docs if k == "VMPodScrape"}, {"kaname-postgres", "iori-postgres"})
-        self.assertEqual(len(cfg["volumes"]), 2)
-        self.assertEqual(len(cfg["volumeMounts"]), 2)
+        self.assertEqual(len(cfg["volumes"]), 3)
+        self.assertEqual(len(cfg["volumeMounts"]), 3)
+        root, = [v["configMap"] for v in cfg["volumes"] if v["name"] == "victoria-ca"]
+        self.assertEqual(root, {"name": "trust-backend-servers", "items": [{"key": "ca.crt", "path": "ca.crt"}]})
         for app in ("iori", "kaname"):
             namespace = "prt-" + app
             cluster = app + "-postgres"
@@ -3380,27 +3390,24 @@ class NamespaceChartTests(unittest.TestCase):
             "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [name], "verbs": ["get", "update"]}])
         self.assertEqual(docs["RoleBinding", writer]["subjects"], [
             {"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
-        query = "iori-observability-query"
-        pod = docs["Deployment", query]["spec"]["template"]["spec"]
-        self.assertFalse(pod["automountServiceAccountToken"])
-        container, = pod["containers"]
-        self.assertEqual(container["args"], ["observation-query"])
-        self.assertEqual(container["image"], IMAGE)
-        self.assertFalse(any("subPath" in mount or not mount["readOnly"] for mount in container["volumeMounts"]))
-        volumes = {v["name"]: v for v in pod["volumes"]}
-        self.assertEqual(volumes["reader"]["configMap"]["name"], "trust-proxy-client")
-        self.assertEqual(volumes["registry"]["configMap"]["name"], name)
-        self.assertEqual(volumes["registry"]["configMap"]["defaultMode"], 0o444)
-        self.assertEqual(volumes["server"]["secret"]["secretName"], "tls-iori-observability-query-server")
-        ingress, = docs["NetworkPolicy", query]["spec"]["ingress"]
-        self.assertEqual(ingress["from"], [{
-            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
-            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}}}])
-        for component in ("logs", "metrics"):
+        self.assertTrue(store["data"]["registry.json"].endswith("\n"))
+        reader = name + "-reader"
+        self.assertEqual(docs["Role", reader]["rules"], [{
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [name], "verbs": ["get"]}])
+        self.assertEqual(docs["RoleBinding", reader]["subjects"], [
+            {"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])
+        self.assertFalse(any(n == "iori-observability-query" for _, n in docs))
+        for component, kind in (("logs", "VLSingle"), ("metrics", "VMSingle")):
             peers = docs["NetworkPolicy", f"iori-observability-{component}"]["spec"]["ingress"][0]["from"]
-            self.assertIn({"podSelector": {"matchLabels": docs["Service", query]["spec"]["selector"]}}, peers)
-        for kind in ("VMSingle", "VLSingle"):
-            self.assertEqual(sum(1 for resource, _ in docs if resource == kind), 1)
+            self.assertIn({"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+                           "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api",
+                                                           "app.kubernetes.io/instance": "iori-api"}}}, peers)
+            self.assertEqual(len(peers), 2 if component == "logs" else 1)
+            backend, = [o["spec"] for (resource, _), o in docs.items() if resource == kind]
+            self.assertEqual(backend["extraArgs"], {"tls": "true", "tlsMinVersion": "TLS13",
+                "tlsCertFile": "/etc/iori/tls/tls.crt", "tlsKeyFile": "/etc/iori/tls/tls.key"})
+            self.assertEqual(backend["volumes"][0]["secret"]["secretName"], f"tls-victoria-{component}-server")
+            self.assertTrue(backend["volumeMounts"][0]["readOnly"])
 
     def test_envoy(self):
         docs = self.render("envoy", values={"gateway-helm": {"global": {"images": {"envoyGateway": {"image": IMAGE}}}}})

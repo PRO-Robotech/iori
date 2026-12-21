@@ -59,7 +59,7 @@ EVENT = {
 }
 
 
-class ManagedObservationCollectorTests(unittest.TestCase):
+class ManagedVectorTests(unittest.TestCase):
     setUpClass = classmethod(RENDER.setUpClass.__func__)
     setUp = RENDER.setUp
     render = RENDER.render
@@ -79,14 +79,14 @@ class ManagedObservationCollectorTests(unittest.TestCase):
                       pod["containers"][0]["volumeMounts"])
         self.assertNotIn("initContainers", pod)
 
-    def test_release_renders_one_compatible_and_scoped_collector(self):
+    def test_release_renders_one_scoped_vector(self):
         docs = self.managed_resources()
         daemonset, = [doc for (kind, _), doc in docs.items() if kind == "DaemonSet"]
         self.assertEqual(daemonset["metadata"]["name"], NAME)
         pod = daemonset["spec"]["template"]
         labels = pod["metadata"]["labels"]
         self.assertTrue(daemonset["spec"]["selector"]["matchLabels"].items() <= labels.items())
-        for component in ("logs", "metrics"):
+        for component in ("logs",):
             policy = docs["NetworkPolicy", f"iori-observability-{component}"]
             self.assertIn({"podSelector": {"matchLabels": {
                 "app.kubernetes.io/instance": "iori-observability",
@@ -114,7 +114,7 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertEqual(vector["args"], ["--config", "/etc/iori/vector.yaml"])
         self.assertEqual(vector["env"][0]["valueFrom"]["fieldRef"]["fieldPath"], "spec.nodeName")
         mounts = {mount["name"]: mount for mount in vector["volumeMounts"]}
-        self.assertEqual(set(mounts), {"vector-config", "pod-logs", "state", "vector-kube-api", "registry"})
+        self.assertEqual(set(mounts), {"vector-config", "pod-logs", "state", "vector-kube-api", "registry", "victoria-ca"})
         self.assertTrue(mounts["pod-logs"]["readOnly"])
         self.assertEqual(mounts["pod-logs"]["mountPath"], "/var/log/pods")
         self.assertEqual(volumes["pod-logs"]["hostPath"], {"path": "/var/log/pods", "type": "Directory"})
@@ -123,6 +123,7 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertEqual(volumes["vector-kube-api"]["projected"]["sources"][0],
                          {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}})
         self.assertNotIn("cgroups", volumes)
+        self.assertEqual(volumes["victoria-ca"]["configMap"]["name"], "trust-backend-servers")
         self.assertTrue(mounts["registry"]["readOnly"])
         self.assertEqual(volumes["registry"]["configMap"], {
             "name": "iori-observation-registry", "defaultMode": 0o444,

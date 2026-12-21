@@ -16,7 +16,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -60,6 +62,26 @@ func (q Query) Valid(now time.Time) bool {
 
 type Client struct {
 	transport *observabilityhttp.Client
+	resolve   observabilityhttp.TenantResolver
+	clusterID string
+}
+
+// NewVictoriaLogs uses a fixed TLS endpoint. Tenant numbers and the cluster
+// filter are server-side inputs and cannot be set by a public query.
+func NewVictoriaLogs(clusterID string, loadTLS func() (*tls.Config, error), resolve observabilityhttp.TenantResolver, workload bool) (*Client, error) {
+	if !jwsv1.ValidID(clusterID) || loadTLS == nil || resolve == nil {
+		return nil, ErrUnavailable
+	}
+	limit := int64(maxReply)
+	if workload {
+		limit = maxWorkloadReply
+	}
+	c, err := newClient(observabilityhttp.Config{URL: observabilityhttp.VictoriaLogsURL, LoadTLS: loadTLS}, limit)
+	if err != nil {
+		return nil, err
+	}
+	c.clusterID, c.resolve = clusterID, resolve
+	return c, nil
 }
 
 func New(queryURL string, credentials *tls.Config) (*Client, error) {
@@ -97,9 +119,26 @@ func (c *Client) read(ctx context.Context, address store.Address, query Query, e
 }
 
 func (c *Client) readForm(ctx context.Context, address store.Address, form url.Values) ([]byte, error) {
-	raw, err := c.transport.PostForm(ctx, form, &observabilityhttp.ApplicationTenant{
-		AccountID: address.AccountID, ApplicationID: address.ApplicationID,
-	})
+	tenant := observabilityhttp.ApplicationTenant{AccountID: address.AccountID, ApplicationID: address.ApplicationID}
+	if c.resolve != nil {
+		if !spec.ValidComponentID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
+			!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+			return nil, ErrUnavailable
+		}
+		reservation, ok, err := c.resolve(ctx, address)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		if !ok {
+			return []byte{}, nil
+		}
+		tenant = observabilityhttp.ApplicationTenant{Victoria: reservation}
+		stream := "{cluster_id=" + strconv.Quote(c.clusterID) + ",account_id=" + strconv.Quote(address.AccountID) +
+			",project_id=" + strconv.Quote(address.ProjectID) + ",application_id=" + strconv.Quote(address.ApplicationID) +
+			",environment_id=" + strconv.Quote(address.EnvironmentID) + "}"
+		form.Set("query", stream+" AND "+form.Get("query"))
+	}
+	raw, err := c.transport.PostForm(ctx, form, &tenant)
 	if err != nil {
 		return nil, ErrUnavailable
 	}

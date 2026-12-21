@@ -265,8 +265,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                     obj["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
                     system.append(obj)
         accepted = profiles.acceptance.verify_installed_certificates(system, database=True)
-        self.assertEqual(sum(item["kind"] == "Certificate" for item in accepted), 94)
-        self.assertEqual(sum(item["kind"] == "Issuer" for item in accepted), 97)
+        self.assertEqual(sum(item["kind"] == "Certificate" for item in accepted), 95)
+        self.assertEqual(sum(item["kind"] == "Issuer" for item in accepted), 98)
         for removed in ("tls-openbao-platform-to-iori-postgres-client", APPROVAL_SECRET,
                         "bao-iori-cnpg-migration-broker-client", "bao-iori-cnpg-replication-client"):
             with self.subTest(removed=removed), self.assertRaises(profiles.acceptance.AcceptanceFailure):

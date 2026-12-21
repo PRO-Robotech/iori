@@ -43,7 +43,7 @@ GOWORK=off go list -mod=readonly -deps -test -f '{{.ImportPath}} {{.Name}} {{wit
 GOWORK=off go test -race -p 2 -count=1 -mod=readonly -timeout 5m \
   ./internal/store ./internal/jobissuance ./internal/routeledger \
   ./internal/workloadplans ./internal/workloadreadback ./internal/service \
-  ./internal/observationquery ./internal/observationcollector ./internal/cliintent \
+  ./internal/observabilityhttp ./internal/observationregistry ./internal/cliintent \
   ./internal/ioriclient ./internal/ioricred ./internal/kanameauthority ./internal/spec
 ```
 

@@ -322,7 +322,7 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 64)
+        self.assertEqual(len(leaves), 65)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 34)
         publisher, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-application-publisher-client"]
         self.assertEqual(publisher["metadata"]["namespace"], "prt-oci-publish")

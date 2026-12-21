@@ -404,7 +404,11 @@ data:
       workload_logs:
         type: http
         inputs: [workload_tenant]
-        uri: http://vlsingle-{{ include "iori.observability.name" . }}.{{ .Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
+        uri: https://vlsingle-{{ include "iori.observability.name" . }}.{{ .Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
+        tls:
+          ca_file: /etc/iori-victoria/ca.crt
+          verify_certificate: true
+          verify_hostname: true
         method: post
         compression: gzip
         healthcheck:

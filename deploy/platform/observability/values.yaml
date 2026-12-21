@@ -1,5 +1,4 @@
 certificateProfile: full
-adapterImage: ''
 clusterId: iori-kind
 kindBuildRegistry: true
 envoyNamespace: prt-envoy

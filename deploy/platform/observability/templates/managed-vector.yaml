@@ -97,6 +97,9 @@ spec:
             - name: vector-kube-api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
+            - name: victoria-ca
+              mountPath: /etc/iori-victoria
+              readOnly: true
             - name: registry
               mountPath: /etc/iori-observations
               readOnly: true
@@ -129,6 +132,10 @@ spec:
                     - path: namespace
                       fieldRef:
                         fieldPath: metadata.namespace
+        - name: victoria-ca
+          configMap:
+            name: trust-backend-servers
+            items: [{key: ca.crt, path: ca.crt}]
         - name: registry
           configMap:
             name: iori-observation-registry

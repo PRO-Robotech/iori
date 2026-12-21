@@ -40,7 +40,11 @@ spec:
     tag: sha256:81e54ab4b5b7a08ec5bf3056e2e4cf110374e7d7b96824e322f36314c90e30f5
   configReloaderImage: docker.io/victoriametrics/operator@sha256:1fd37115a62e85ef42100e7d4f2022fc656e0354eeaf36b9c5c81ad1d4b184a2
   remoteWrite:
-    - url: http://vmsingle-{{ .Release.Name }}.{{ .Release.Namespace }}.svc:8428/api/v1/write
+    - url: {{ ternary "https" "http" .Values.managedObservations }}://vmsingle-{{ .Release.Name }}.{{ .Release.Namespace }}.svc:8428/api/v1/write
+      {{- if .Values.managedObservations }}
+      tlsConfig:
+        caFile: /etc/iori/victoria/ca.crt
+      {{- end }}
       maxDiskUsage: 512MiB
   resources:
     requests: {cpu: 30m, memory: 64Mi}
@@ -49,6 +53,12 @@ spec:
     requests: {cpu: 10m, memory: 24Mi}
     limits: {memory: 96Mi}
   volumes:
+    {{- if .Values.managedObservations }}
+    - name: victoria-ca
+      configMap:
+        name: trust-backend-servers
+        items: [{key: ca.crt, path: ca.crt}]
+    {{- end }}
     {{- if .node }}
     # This single public PEM contains the leaf and its local issuer.
     - name: kubelet-serving-public
@@ -61,6 +71,9 @@ spec:
         items: [{key: ca.crt, path: ca.crt}]
     {{- end }}
   volumeMounts:
+    {{- if .Values.managedObservations }}
+    - {name: victoria-ca, mountPath: /etc/iori/victoria, readOnly: true}
+    {{- end }}
     {{- if .node }}
     - name: kubelet-serving-public
       mountPath: /etc/iori/kubelet.crt

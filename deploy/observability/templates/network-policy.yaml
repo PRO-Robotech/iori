@@ -18,10 +18,17 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
+        {{- if or (not $.Values.managedObservations) (eq $component "logs") }}
         - podSelector:
             matchLabels:
               {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" "collector") | nindent 14 }}
-        {{- if or $.Values.queryProxy.enabled $.Values.managedObservations }}
+        {{- end }}
+        {{- if $.Values.managedObservations }}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+        {{- else if $.Values.queryProxy.enabled }}
         - podSelector:
             matchLabels:
               {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" "query") | nindent 14 }}

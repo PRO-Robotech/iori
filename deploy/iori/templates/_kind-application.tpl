@@ -285,14 +285,8 @@
     {{- $_ := set $node.platform.references "databases" (include "iori.kindNativeDatabaseMetadata" $ | mustFromJson) -}}
     {{- $_ := set $node.vaultProjectionAuthority.nativeWorkloads "qualificationCallerUri" "spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-capture" -}}
   {{- end -}}
-  {{- if and (eq $name "api") (hasKey $.Values.kindApplication "workloadUsageSource") -}}
-    {{- $usageSource := $.Values.kindApplication.workloadUsageSource -}}
-    {{- if not (and (kindIs "string" $usageSource) (has $usageSource (list "" "cadvisor"))) -}}
-      {{- fail "kindApplication.workloadUsageSource must be empty or cadvisor" -}}
-    {{- end -}}
-    {{- if $usageSource -}}
-      {{- $_ := set $node.runtime.workloadUsage "source" $usageSource -}}
-    {{- end -}}
+  {{- if eq $name "api" -}}
+    {{- $_ := set $node.runtime.victoria "configMapUid" (include "iori.observationRegistryUID" $) -}}
   {{- end -}}
   {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
     {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}
@@ -395,4 +389,24 @@
 {{- else -}}
   {{- $node | mustToJson -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "iori.observationRegistryUID" -}}
+  {{- $uidPattern := "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" -}}
+  {{- $registry := lookup "v1" "ConfigMap" "prt-observability" "iori-observation-registry" | default dict -}}
+  {{- $meta := $registry.metadata | default dict -}}
+  {{- $annotations := $meta.annotations | default dict -}}
+  {{- if not (and (eq $registry.apiVersion "v1") (eq $registry.kind "ConfigMap")
+          (eq $meta.namespace "prt-observability") (eq $meta.name "iori-observation-registry")
+          (regexMatch $uidPattern ($meta.uid | default "")) (ne $meta.uid "00000000-0000-0000-0000-000000000000")
+          $meta.resourceVersion (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+          (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+          (eq (get $annotations "meta.helm.sh/release-name") "iori-observability")
+          (eq (get $annotations "meta.helm.sh/release-namespace") "prt-observability")
+          (eq (get $annotations "helm.sh/resource-policy") "keep")
+          (not $registry.immutable) (empty $registry.binaryData)
+          (kindIs "map" $registry.data) (eq (len $registry.data) 1) (get $registry.data "registry.json")) -}}
+    {{- fail "Kind managed HTTPS requires the installed observation registry from iori-observability" -}}
+  {{- end -}}
+  {{- $meta.uid -}}
 {{- end -}}

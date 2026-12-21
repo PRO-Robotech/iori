@@ -111,19 +111,34 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..13998d4c19d55632208cbc09ce55a060
  ### Прокси провайдеров
 
 diff --git a/deploy/iori/files/kind/api.yaml b/deploy/iori/files/kind/api.yaml
-index 927b7a953f23baa76f46a161f6aaf2695c2a4367..ce5db17d3df415ad32e905b40bdb827a257c8bd8 100644
+index 927b7a953f23baa76f46a161f6aaf2695c2a4367..e61dc5c527f7485c3109f70dbb80de373672dffc 100644
 --- a/deploy/iori/files/kind/api.yaml
 +++ b/deploy/iori/files/kind/api.yaml
-@@ -207,15 +207,15 @@ runtime:
-       caFile: /var/run/iori/api/backend-servers-ca.crt
-       certificateFile: /var/run/iori/api/api-to-route.crt
-       keyFile: /var/run/iori/api/api-to-route.key
-+  workloadLogs:
-+    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
-+    tls:
-+      caFile: /var/run/iori/api/backend-servers-ca.crt
-+      certificateFile: /var/run/iori/api/api-to-route.crt
-+      keyFile: /var/run/iori/api/api-to-route.key
+@@ -188,34 +188,12 @@ public:
+   certificateFile: /var/run/iori/api/api.crt
+   keyFile: /var/run/iori/api/api.key
+ runtime:
+-  applicationMetrics:
+-    queryRangeUrl: https://iori-observability-query.prt-observability.svc.cluster.local/api/v1/query_range
+-    tls:
+-      caFile: /var/run/iori/api/backend-servers-ca.crt
+-      certificateFile: /var/run/iori/api/api-to-route.crt
+-      keyFile: /var/run/iori/api/api-to-route.key
+-  workloadUsage:
+-    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/iori-observations/workload-usage
++  victoria:
+     clusterId: iori-kind
+-    tls:
+-      caFile: /var/run/iori/api/backend-servers-ca.crt
+-      certificateFile: /var/run/iori/api/api-to-route.crt
+-      keyFile: /var/run/iori/api/api-to-route.key
+-  ingressLogs:
+-    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
+-    tls:
+-      caFile: /var/run/iori/api/backend-servers-ca.crt
+-      certificateFile: /var/run/iori/api/api-to-route.crt
+-      keyFile: /var/run/iori/api/api-to-route.key
++    caFile: /var/run/iori/api/backend-servers-ca.crt
    imagePipeline:
      registry: {$ref: network.importRegistry}
 -    owner:
@@ -1098,7 +1113,7 @@ index 91eb16303135482527b2f57155935167b3993f9a..aa7d926b7dabd7627dcb59a1cdb09b73
 -{{- dict "modelRevision" $data.revision "modelDigest" $data.digest "catalogRevision" $data.catalogId | toJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_kind-application.tpl b/deploy/iori/templates/_kind-application.tpl
-index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..5c7897ac63dbc55680e544187a7a36306532e210 100644
+index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..fe96ad27859fe283d0a16490d674aa729b911fa7 100644
 --- a/deploy/iori/templates/_kind-application.tpl
 +++ b/deploy/iori/templates/_kind-application.tpl
 @@ -52,21 +52,19 @@
@@ -1154,23 +1169,17 @@ index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..5c7897ac63dbc55680e544187a7a3630
    {{- $adapter := get $import "adapterImage" -}}
    {{- $endpoint := get $import "apiEndpoint" -}}
    {{- if not (and (kindIs "string" $adapter) (eq $adapter $release.images.adapter)
-@@ -279,6 +285,15 @@
+@@ -279,6 +285,9 @@
      {{- $_ := set $node.platform.references "databases" (include "iori.kindNativeDatabaseMetadata" $ | mustFromJson) -}}
      {{- $_ := set $node.vaultProjectionAuthority.nativeWorkloads "qualificationCallerUri" "spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-capture" -}}
    {{- end -}}
-+  {{- if and (eq $name "api") (hasKey $.Values.kindApplication "workloadUsageSource") -}}
-+    {{- $usageSource := $.Values.kindApplication.workloadUsageSource -}}
-+    {{- if not (and (kindIs "string" $usageSource) (has $usageSource (list "" "cadvisor"))) -}}
-+      {{- fail "kindApplication.workloadUsageSource must be empty or cadvisor" -}}
-+    {{- end -}}
-+    {{- if $usageSource -}}
-+      {{- $_ := set $node.runtime.workloadUsage "source" $usageSource -}}
-+    {{- end -}}
++  {{- if eq $name "api" -}}
++    {{- $_ := set $node.runtime.victoria "configMapUid" (include "iori.observationRegistryUID" $) -}}
 +  {{- end -}}
    {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
      {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}
      {{- $profile := get $registry.profiles $registry.defaultProfileId -}}
-@@ -293,6 +308,15 @@
+@@ -293,6 +302,15 @@
  {{- $values := required "missing public Kind values" (.Files.Get "files/kind/helm-values.yaml") | fromYaml -}}
  {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
  {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
@@ -1186,6 +1195,30 @@ index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..5c7897ac63dbc55680e544187a7a3630
  {{- if include "iori.kindUnifiedWALInstallation" . -}}
    {{- if and ($result.openBaoBindingLease | default dict).enabled (ne .Values.certificateProfile "iori-database") -}}
      {{- fail "openBaoBindingLease requires certificateProfile=iori-database in the unified installation" -}}
+@@ -372,3 +390,23 @@
+   {{- $node | mustToJson -}}
+ {{- end -}}
+ {{- end -}}
++
++{{- define "iori.observationRegistryUID" -}}
++  {{- $uidPattern := "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" -}}
++  {{- $registry := lookup "v1" "ConfigMap" "prt-observability" "iori-observation-registry" | default dict -}}
++  {{- $meta := $registry.metadata | default dict -}}
++  {{- $annotations := $meta.annotations | default dict -}}
++  {{- if not (and (eq $registry.apiVersion "v1") (eq $registry.kind "ConfigMap")
++          (eq $meta.namespace "prt-observability") (eq $meta.name "iori-observation-registry")
++          (regexMatch $uidPattern ($meta.uid | default "")) (ne $meta.uid "00000000-0000-0000-0000-000000000000")
++          $meta.resourceVersion (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
++          (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
++          (eq (get $annotations "meta.helm.sh/release-name") "iori-observability")
++          (eq (get $annotations "meta.helm.sh/release-namespace") "prt-observability")
++          (eq (get $annotations "helm.sh/resource-policy") "keep")
++          (not $registry.immutable) (empty $registry.binaryData)
++          (kindIs "map" $registry.data) (eq (len $registry.data) 1) (get $registry.data "registry.json")) -}}
++    {{- fail "Kind managed HTTPS requires the installed observation registry from iori-observability" -}}
++  {{- end -}}
++  {{- $meta.uid -}}
++{{- end -}}
 diff --git a/deploy/iori/templates/_kind-cnpg-order-audit.tpl b/deploy/iori/templates/_kind-cnpg-order-audit.tpl
 index c4c435b68a9a76bd11bf507309eedbf3cb98e864..57cd5e7b57de353800b0c3c5aefe4847d57020b1 100644
 --- a/deploy/iori/templates/_kind-cnpg-order-audit.tpl
@@ -1688,7 +1721,7 @@ index 682caff0e594e584dc4097aa02df3015bea7190f..fbcc50e18e419380a827a09a3ec82304
              {{- range $key, $value := $vars }}
              - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}
 diff --git a/deploy/iori/templates/api-materials.yaml b/deploy/iori/templates/api-materials.yaml
-index 78372de8bdf22352b6b097610e55d474e6b8a75f..2bd2277daca9099cd9481f33bfa5f65b62a29bb0 100644
+index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d03942ec4 100644
 --- a/deploy/iori/templates/api-materials.yaml
 +++ b/deploy/iori/templates/api-materials.yaml
 @@ -6,6 +6,22 @@
@@ -1719,9 +1752,9 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..2bd2277daca9099cd9481f33bfa5f65b
    {{- end }}
    {{- $_ := set $runtime "databaseOrderStatus" $databaseStatus.api }}
 +  {{- if include "iori.kindNativeDatabaseOrders" . }}
-+    {{- $metrics := get $runtime "applicationMetrics" | default dict }}
-+    {{- if ne $metrics.queryRangeUrl "https://iori-observability-query.prt-observability.svc.cluster.local/api/v1/query_range" }}
-+      {{- fail "ordered database metrics require the installed observation query endpoint" }}
++    {{- $metrics := get $runtime "victoria" | default dict }}
++    {{- if not (and (eq $metrics.clusterId "iori-kind") $metrics.configMapUid) }}
++      {{- fail "ordered database metrics require native Victoria readers" }}
 +    {{- end }}
 +    {{- $_ := set $metrics "database" true }}
 +  {{- end }}
@@ -1806,7 +1839,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..2bd2277daca9099cd9481f33bfa5f65b
    {{- if not (and (kindIs "map" $registration) $registration) }}
      {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
 diff --git a/deploy/iori/templates/api.yaml b/deploy/iori/templates/api.yaml
-index 5475589b61a721e69c4207d21eaef72dd6d9c906..1cb1bb9f9a868b8d7de7b87982e9f5d46eae788f 100644
+index 5475589b61a721e69c4207d21eaef72dd6d9c906..428e4c1dbca6e496bbb18033f33a668f752f9de7 100644
 --- a/deploy/iori/templates/api.yaml
 +++ b/deploy/iori/templates/api.yaml
 @@ -20,6 +20,8 @@
@@ -1896,10 +1929,13 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..1cb1bb9f9a868b8d7de7b87982e9f5d4
              - name: migration-material
                mountPath: /var/run/iori/migrate
                readOnly: true
-@@ -211,6 +226,12 @@ spec:
+@@ -211,6 +226,15 @@ spec:
              - name: material
                mountPath: /var/run/iori/api
                readOnly: true
++            {{- if $imageImports }}
++            - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
++            {{- end }}
 +            {{- if $databaseMigration }}
 +            - {name: database-migration-approval, mountPath: {{ include "iori.apiDatabaseMigrationMount" . }}, readOnly: true}
 +            {{- end }}
@@ -1909,11 +1945,21 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..1cb1bb9f9a868b8d7de7b87982e9f5d4
              {{- list $agent.mount | toYaml | nindent 12 }}
              {{- if $cliLogin }}
              {{- range $mode := $cliLogin.modes }}
-@@ -244,11 +265,19 @@ spec:
+@@ -244,11 +268,29 @@ spec:
              timeoutSeconds: 2
              failureThreshold: 2
        volumes:
 -        {{- if $databaseStatus }}
++        {{- if $imageImports }}
++        - name: observations
++          projected:
++            defaultMode: 0440
++            sources:
++              - configMap:
++                  name: kube-root-ca.crt
++                  items: [{key: ca.crt, path: kube-ca.crt}]
++              - serviceAccountToken: {path: token, expirationSeconds: 600}
++        {{- end }}
 +        {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
 +        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus "databaseMigration" $databaseMigration) | nindent 8 }}
 +        {{- else if $databaseStatus }}
@@ -1930,7 +1976,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..1cb1bb9f9a868b8d7de7b87982e9f5d4
          {{- $agent.volumes | toYaml | nindent 8 }}
          {{- if $singleReleaseKind }}
          {{- include "iori.databaseClientsVolume" . | nindent 8 }}
-@@ -282,6 +311,7 @@ spec:
+@@ -282,6 +324,7 @@ spec:
              sources:
                {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
  {{- range $lanes }}
@@ -1938,7 +1984,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..1cb1bb9f9a868b8d7de7b87982e9f5d4
  ---
  apiVersion: v1
  kind: Service
-@@ -297,5 +327,9 @@ spec:
+@@ -297,5 +340,9 @@ spec:
        port: {{ .servicePort }}
        targetPort: {{ .name }}
        protocol: TCP
@@ -1949,7 +1995,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..1cb1bb9f9a868b8d7de7b87982e9f5d4
  {{- end }}
  {{- end }}
 diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
-index 309311be205fcca91f3805fba5220f61f6db4436..d9649d39c5e868dbd80f075b9a5be2a171e36049 100644
+index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd136505026e02e459 100644
 --- a/deploy/iori/templates/assignment-controller.yaml
 +++ b/deploy/iori/templates/assignment-controller.yaml
 @@ -4,6 +4,7 @@
@@ -2329,6 +2375,30 @@ index 309311be205fcca91f3805fba5220f61f6db4436..d9649d39c5e868dbd80f075b9a5be2a1
          {{- if $localWorkloadPlan }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
          {{- end }}
+@@ -1408,22 +1529,7 @@ spec:
+             (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
+     {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
+   {{- end -}}
+-  {{- $registry := lookup "v1" "ConfigMap" "prt-observability" "iori-observation-registry" | default dict -}}
+-  {{- $meta := $registry.metadata | default dict -}}
+-  {{- $annotations := $meta.annotations | default dict -}}
+-  {{- if not (and (eq $registry.apiVersion "v1") (eq $registry.kind "ConfigMap")
+-          (eq $meta.namespace "prt-observability") (eq $meta.name "iori-observation-registry")
+-          (regexMatch $uidPattern ($meta.uid | default ""))
+-          $meta.resourceVersion (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+-          (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+-          (eq (get $annotations "meta.helm.sh/release-name") "iori-observability")
+-          (eq (get $annotations "meta.helm.sh/release-namespace") "prt-observability")
+-          (eq (get $annotations "helm.sh/resource-policy") "keep")
+-          (not $registry.immutable) (empty $registry.binaryData)
+-          (kindIs "map" $registry.data) (eq (len $registry.data) 1) (get $registry.data "registry.json")) -}}
+-    {{- fail "Kind managed HTTPS requires the installed observation registry from iori-observability" -}}
+-  {{- end -}}
+-  {{- $_ := set $config "observationRegistry" (dict "configMapUid" $meta.uid) -}}
++  {{- $_ := set $config "observationRegistry" (dict "configMapUid" (include "iori.observationRegistryUID" .root)) -}}
+   {{- $bundle := include "iori.baoTrustData" (dict "root" .root "keys" (list "root.crt")) | mustFromJson -}}
+   {{- $routeCA = get $bundle "root.crt" -}}
+   {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
 diff --git a/deploy/iori/templates/bao-projection-controller.yaml b/deploy/iori/templates/bao-projection-controller.yaml
 index 7d4387fba64ab7564ee3139365a47efe8b5c18a2..9e1003aa5423b0400115007f02441ccf2b3dd15a 100644
 --- a/deploy/iori/templates/bao-projection-controller.yaml
@@ -4498,7 +4568,7 @@ index ec0f995165fffcc3036ee3d52a80df386ee57a92..b082c961aa56df7a8b28e7216f46dd3a
      - expression: >-
          request.namespace == {{ .Release.Namespace | toJson }} && request.name == 'iori-wal-genesis-intake' &&
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e185c9817a 100644
+index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..6f5f147353185fde6171832229333621a4ad06cc 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -50,20 +50,13 @@ RELEASES = {
@@ -4628,12 +4698,12 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
  # Pin the public names, peers and signing roles. The local test derives this
  # digest from both packaged inventories. Installed acceptance needs no YAML parser.
 -CERTIFICATE_BINDINGS_SHA256 = "a3ef2094855dde83b53b936e84e015e5610681d77f7d073730a7673596cee0b2"
-+CERTIFICATE_BINDINGS_SHA256 = "d272c4a2e092f8bfd674c906446035dc008ca7a5352b066da6871c44e981d672"
++CERTIFICATE_BINDINGS_SHA256 = "7d15e2c13cbd8fa8487318b5cbecd457b1e8ebaea142e63b1483ac5fd9ed5c76"
 
 
 -DATABASE_CERTIFICATE_BINDINGS_SHA256 = "d4d00c53880a4dd8476cf7de31f7e067cd03a054919cd61f713cbe6802973698"
-+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "eea64d43725d8c08b05f866ee5f58cc4cbd2ee6669ff48da9fbe4517a5264e5d"
-+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "ca6119700c579f542925e8903f537d5ccf9f2dfffefe072a8f35ad340a9136ae"
++DATABASE_CERTIFICATE_BINDINGS_SHA256 = "fd1dab91fa5ca67a25f2fdf4b9d390a3b0244171ec99b45e6dbdd157e8978846"
++NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "5fe746c0c4c3c18ac415f5f814b138f9e88f7ac9104925f91c1c93e2f46450c0"
  TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 +TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
 +                           "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -4944,7 +5014,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
 -              "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
 +def verify_installed_certificates(items, managed=None, *, database=False, native_jobs=True):
 +    counts = {"prt-iori": 34, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
-+              "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 2, "prt-kyverno": 2}
++              "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 3, "prt-kyverno": 2}
      if database:
 -        counts.update({"prt-iori": 50, "prt-cnpg": 9, "prt-openbao": 8})
 -    total = sum(counts.values())
@@ -4959,7 +5029,17 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
      issuers, references, leaves, outputs = set(), set(), set(), set()
      system, dynamic, trust_manager = [], [], []
      for obj in items:
-@@ -2480,6 +2728,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
+@@ -2451,7 +2699,8 @@ def verify_installed_certificates(items, managed=None, *, database=False):
+         if ns == "prt-observability":
+             expected = {
+                 "tls-victoria-operator-webhook-server": ("bao-victoria-webhook", "iori-victoria-operator-validation"),
+-                "tls-iori-observability-query-server": ("bao-iori-observability-query-server", "tls-iori-observability-query-server"),
++                "tls-victoria-logs-server": ("bao-victoria-logs-server", "tls-victoria-logs-server"),
++                "tls-victoria-metrics-server": ("bao-victoria-metrics-server", "tls-victoria-metrics-server"),
+             }
+             require(expected.get(name) == (ref["name"], spec["secretName"]), "unexpected observability server identity")
+         usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
+@@ -2480,6 +2729,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
      "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
      "object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"
  )
@@ -4972,7 +5052,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
  MANAGED_HTTPS_ADMISSION_RULES = [
      {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
       "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
-@@ -2490,10 +2744,10 @@ MANAGED_HTTPS_ADMISSION_RULES = [
+@@ -2490,10 +2745,10 @@ MANAGED_HTTPS_ADMISSION_RULES = [
      )
  ]
  ADMISSION_PATHS = {
@@ -4985,7 +5065,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
      },
  }
 
-@@ -2503,9 +2757,11 @@ def verify_managed_https_admission_route(hook):
+@@ -2503,9 +2758,11 @@ def verify_managed_https_admission_route(hook):
      require(hook.get("name") == "managed-https-create.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
              and hook.get("sideEffects") == "NoneOnDryRun" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
              and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
@@ -4999,7 +5079,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
              "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
 
 
-@@ -2954,30 +3210,11 @@ class Acceptance:
+@@ -2954,30 +3211,11 @@ class Acceptance:
                                               "environmentId": env}, "assignment changed scope")
          return result
 
@@ -5035,7 +5115,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
 
      def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
          self.scenario = scenario
-@@ -2994,10 +3231,12 @@ class Acceptance:
+@@ -2994,10 +3232,12 @@ class Acceptance:
          actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
          require(len(releases) == len(RELEASES) == 11 and actual == expected, "expected release inventory is not deployed")
          require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
@@ -5051,7 +5131,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
          print("CHECK verified installed admin source", revision, flush=True)
          self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
          self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
-@@ -3058,6 +3297,8 @@ class Acceptance:
+@@ -3058,6 +3298,8 @@ class Acceptance:
                         and obj["metadata"].get("name") == cluster + "-server-tls"]
              require(len(matches) == 1, "missing or ambiguous tenant PostgreSQL certificate")
              verify_database_certificate(cluster, uid, live, matches[0])
@@ -5060,7 +5140,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
              certificates.remove(matches[0])
          if managed_https_routes:
              managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
-@@ -4693,6 +4934,32 @@ class Acceptance:
+@@ -4693,6 +4935,32 @@ class Acceptance:
                  return
              time.sleep(min(10, seconds_left(deadline, message)))
 
@@ -5093,7 +5173,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
      def database_trial(self, console, address, image, first):
          env, app = address["environmentId"], address["applicationId"]
          request, source = POSTGRES_ORDER["id"], database_source_id(address)
-@@ -4738,6 +5005,17 @@ class Acceptance:
+@@ -4738,6 +5006,17 @@ class Acceptance:
                  "database access changed the workload service account")
          self.verify_database_delivery(address, revision, image, grant, uid)
          self.verify_live_usage(console, address, revision)
@@ -5111,7 +5191,7 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..47e45a91f222d31ef9b3733ee78db5e1
 
      def promote(self, console, account, app, source, destination, image, revision):
          digest = self.history_digest(console, source, revision, image)
-@@ -5238,6 +5516,7 @@ class Acceptance:
+@@ -5238,6 +5517,7 @@ class Acceptance:
          require(int(revision) == int(first) + 1, "the bound revision was not committed")
          self.observe(console, env, revision)
          original = self.verify_delivery(account, app, env, revision, image)
@@ -6174,7 +6254,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..c398c0ce9a510495a243d622542753c4
               "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
              {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..9b66cd47fe425cf559199e7dcfce9f2901895cfe 100644
+index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..cd583a9e08b92cdffb54b41d0611aba83084cc7f 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -52,7 +52,8 @@ def installed_profile():
@@ -6229,7 +6309,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..9b66cd47fe425cf559199e7dcfce9f29
 -        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 9)
 -        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 4)
 -        name = "tls-iori-managed-https-issuer-server"
-+        self.assertEqual(len(leaves), 64)
++        self.assertEqual(len(leaves), 65)
 +        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 34)
 +        publisher, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-application-publisher-client"]
 +        self.assertEqual(publisher["metadata"]["namespace"], "prt-oci-publish")
@@ -8427,7 +8507,7 @@ index 55595ea014eaa3e6e7e5ec6969c032e8a18f7f71..00000000000000000000000000000000
 -type: application
 -version: 0.1.0
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md b/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md
-index a127b649af57444fc6143e1b8f59900bb7b38f87..e839f36d13facc40eee552f250f41c15095bd55a 100644
+index a127b649af57444fc6143e1b8f59900bb7b38f87..c0b01714c339615aaaf3fe711227a50fe62fc5d8 100644
 --- a/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md
 +++ b/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md
 @@ -1,42 +1,44 @@
@@ -8445,7 +8525,7 @@ index a127b649af57444fc6143e1b8f59900bb7b38f87..e839f36d13facc40eee552f250f41c15
 +В профиле `iori-database` в `prt-trust-manager/openbao-trust-source` ожидаются 29 публичных сертификатов с привязкой к UID ConfigMap и SHA-256 содержимого. Самоподписанный корень удостоверяет 26 промежуточных CA с отдельными ключами ECDSA P-256. Из них 24 выпускают системные сертификаты, `d5-binding-client` предназначен для клиентов подтверждённых заказов, а `operator-client` задаёт доверие для обслуживания. Два оставшихся сертификата каталога — самоподписанные якоря PostgreSQL. Каждый сохраняет ключ и subject своего промежуточного CA. CNPG получает якорь для проверки цепочки OpenSSL. У PostgreSQL Iori и Kaname отдельные издатели. Закрытые ключи CA остаются в OpenBao. [Подготовка PKI](../../../../../internal/kindidentity/bao_pki.go) · [Проверка цепочек](../../../../../internal/kindidentity/bao_verify.go)
 
 -29 Bundle распределяют по одному сертификату в 66 целевых ConfigMap. Все 29 проекций доступны в `prt-openbao`. Дополнительные копии определяются назначениями из инвентаря. В `prt-cnpg` и `prt-observability` Helm читает центральные проекции. В остальных пространствах запись целей trust-manager ограничена именами. Типовое имя — `trust-<назначение>` с ключом `ca.crt`. Селекторы Bundle (`deploy/platform/openbao/templates/trust-bundles.yaml`), карта назначения (`deploy/platform/shared/templates/_trust-manager.tpl`).
-+Для `iori-database` 29 Bundle доставляют по одному сертификату в 73 целевые ConfigMap. Для `iori-base` ожидаются 28 Bundle и 67 целевых ConfigMap. У каждого Bundle есть целевая проекция в `prt-openbao`. Локальные копии определяются назначениями из инвентаря. В `prt-cnpg` профиль `iori-database` получает четыре локальные проекции, включая якорь PostgreSQL Iori. В `prt-observability` `trust-proxy-client` нужен для клиентского TLS. Два существующих якоря PostgreSQL в этом же namespace позволяют vmagent проверять HTTPS экспортёров Iori и Kaname. Запись целей trust-manager ограничена их именами. Типовое имя — `trust-<назначение>` с ключом `ca.crt`. [Селекторы Bundle](../../../../platform/openbao/templates/trust-bundles.yaml) · [Правила распределения](../../../../platform/shared/templates/_trust-manager.tpl)
++Для `iori-database` 29 Bundle доставляют по одному сертификату в 73 целевые ConfigMap. Для `iori-base` ожидаются 28 Bundle и 67 целевых ConfigMap. У каждого Bundle есть целевая проекция в `prt-openbao`. Локальные копии определяются назначениями из инвентаря. В `prt-cnpg` профиль `iori-database` получает четыре локальные проекции, включая якорь PostgreSQL Iori. В `prt-observability` Vector и vmagent проверяют серверные сертификаты VictoriaLogs и VictoriaMetrics через `trust-backend-servers`. Два существующих якоря PostgreSQL в этом же namespace позволяют vmagent проверять HTTPS экспортёров Iori и Kaname. Запись целей trust-manager ограничена их именами. Типовое имя — `trust-<назначение>` с ключом `ca.crt`. [Селекторы Bundle](../../../../platform/openbao/templates/trust-bundles.yaml) · [Правила распределения](../../../../platform/shared/templates/_trust-manager.tpl)
 
  ### Почему число Bundle отличается от числа CA
 
@@ -8506,10 +8586,35 @@ index a127b649af57444fc6143e1b8f59900bb7b38f87..e839f36d13facc40eee552f250f41c15
 -Этот каталог также сохраняет самостоятельный чарт для профиля с отдельными релизами `bao-certificates` в пространствах из [инвентаря](files/inventory.yaml). Он ожидает опубликованные `openbao-ca` и `openbao-pki` в `prt-openbao`. Первый экземпляр обслуживает сам OpenBao, остальные — потребителей. В этом режиме `bao-certificates-trust` — неизменяемая ConfigMap релиза, которая хранит `root.crt` и `<authority>.ca.crt` для источников из инвентаря. `kindZotTrust=true` относится к экземпляру в `prt-zot`. Профиль `iori-base` выбирается только при первой установке отдельного релиза Iori, а по умолчанию действует `full`. [Шаблон отдельного чарта](templates/certificates.yaml), [отдельный JWT-профиль](../openbao-jwt-bootstrap/README.md#отдельный-чарт-с-сертификатами-из-bao-certificates).
 +Каталог [files](files) хранит справочник выдачи для родительских релизов. Подготовка каталога CA и публикация удостоверений запускаются в штатном процессе установки Kind. [Порядок установки](../../../../../docs/deployment/openbao-kind.md#последовательность-установки)
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml b/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
-index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2c509e4fa 100644
+index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..56e806fb1ac414737b197076e9533ed30911ff76 100644
 --- a/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
 +++ b/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
-@@ -63,28 +63,27 @@ prt-zot:
+@@ -33,14 +33,20 @@ prt-kyverno:
+         - kyverno-cleanup-controller.prt-kyverno.svc
+         - kyverno-cleanup-controller.prt-kyverno.svc.cluster.local
+ prt-observability:
+-  peerTrust: [proxy-client]
++  peerTrust: [backend-servers]
+   certificates:
+-    iori-observability-query-server:
+-      certificateName: tls-iori-observability-query-server
++    victoria-logs-server:
++      certificateName: tls-victoria-logs-server
+       authority: backend-servers
+       usage: server auth
+       dnsNames:
+-        - iori-observability-query.prt-observability.svc.cluster.local
++        - vlsingle-iori-observability.prt-observability.svc
++    victoria-metrics-server:
++      certificateName: tls-victoria-metrics-server
++      authority: backend-servers
++      usage: server auth
++      dnsNames:
++        - vmsingle-iori-observability.prt-observability.svc
+     victoria-webhook:
+       certificateName: tls-victoria-operator-webhook-server
+       secretName: iori-victoria-operator-validation
+@@ -63,28 +69,27 @@ prt-zot:
          - zot
          - zot.prt-zot.svc
          - zot.prt-zot.svc.cluster.local
@@ -8547,7 +8652,7 @@ index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2
  prt-envoy:
    certificates:
      envoy-gateway:
-@@ -138,6 +137,11 @@ prt-iori:
+@@ -138,6 +143,11 @@ prt-iori:
        commonName: api-route-proof
        algorithm: Ed25519
        persistent: true
@@ -8559,7 +8664,7 @@ index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2
      vault-projection-proof-signing:
        certificateName: tls-iori-proxy-vault-projection-signer
        authority: iori-signing
-@@ -197,6 +201,12 @@ prt-iori:
+@@ -197,6 +207,12 @@ prt-iori:
          - iori-api.prt-iori.svc.cluster.local
        uris:
          - spiffe://iori-kind.local/owners/iori-api
@@ -8572,7 +8677,7 @@ index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2
      iori-gateway-server:
        certificateName: tls-iori-gateway-server
        authority: backend-servers
-@@ -328,13 +338,6 @@ prt-iori:
+@@ -328,13 +344,6 @@ prt-iori:
        persistent: true
        uris:
          - spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease
@@ -8586,7 +8691,7 @@ index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2
      d5-reference-kaname:
        certificateName: tls-iori-database-reference-to-kaname-client
        authority: kaname-internal
-@@ -461,11 +464,6 @@ prt-iori:
+@@ -461,11 +470,6 @@ prt-iori:
        authority: iori-postgres
        usage: client auth
        commonName: iori_wal_genesis_consumer
@@ -8598,7 +8703,7 @@ index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2
      iori-postgres-db-order-reader:
        certificateName: tls-iori-database-reader-to-postgres-client
        authority: iori-postgres
-@@ -544,21 +542,21 @@ prt-iori:
+@@ -544,21 +548,21 @@ prt-iori:
        usage: client auth
        uris:
          - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
@@ -8627,7 +8732,7 @@ index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..992f399481037a5f29331c574aceb3e2
      kaname-postgres-server:
        certificateName: tls-kaname-postgres-server
        authority: kaname-postgres
-@@ -643,13 +641,16 @@ prt-openbao:
+@@ -643,13 +647,16 @@ prt-openbao:
          - openbao
          - openbao.prt-openbao.svc
          - openbao.prt-openbao.svc.cluster.local
@@ -15712,7 +15817,7 @@ index 1ef19aad2b23e12dde6e7cf7da6780b618fcaab0..f5212dde38bda4376e2cb906c93d71ef
 +             - name: KANAME_DB_PASSWORD
 +               valueFrom:
 diff --git a/deploy/kind-mvp/prerequisites/kind-openbao.yaml b/deploy/kind-mvp/prerequisites/kind-openbao.yaml
-index eefd0155105e7527a38ef7449651bd74cbe6dc0f..88b9a9aded4bdecf55f0a252b2110501e6e1a01a 100644
+index eefd0155105e7527a38ef7449651bd74cbe6dc0f..2d29ac8db4ba0e99550975af169870bbc1398ede 100644
 --- a/deploy/kind-mvp/prerequisites/kind-openbao.yaml
 +++ b/deploy/kind-mvp/prerequisites/kind-openbao.yaml
 @@ -8,6 +8,12 @@ containerdConfigPatches:
@@ -15728,14 +15833,6 @@ index eefd0155105e7527a38ef7449651bd74cbe6dc0f..88b9a9aded4bdecf55f0a252b2110501
  nodes:
    - role: control-plane
      image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-@@ -83,6 +89,7 @@ nodes:
-       - |-
-         apiVersion: kubelet.config.k8s.io/v1beta1
-         kind: KubeletConfiguration
-+        serverTLSBootstrap: true
-         imagePullCredentialsVerificationPolicy: AlwaysVerify
-         serializeImagePulls: false
-         maxParallelImagePulls: 3
 diff --git a/deploy/kind-mvp/prerequisites/managed-https-issuer.yaml b/deploy/kind-mvp/prerequisites/managed-https-issuer.yaml
 deleted file mode 100644
 index 2cf1c547ec62a9d346fbe99afbf8b1783ce61118..0000000000000000000000000000000000000000
@@ -15777,6 +15874,205 @@ index 7315818fe3a0554cdb65628c106f335ed12be870..8bd964b7dd2ed0c57fd5f6c6444df037
 
 -[Проверки после установки](../../../docs/deployment/openbao-kind.md#приёмка-чартов) подтверждают отказ анонимному клиенту и чтение манифеста служебного образа с ожидаемым digest по JWT. Перед регистрацией пользователя приёмка сверяет digest из `release.json` с параметрами издателя и его неизменяемой квитанцией. При доставке значений она сверяет адрес и `imageID` обоих init-контейнеров с образом во внутреннем Zot.
 +[Проверки после установки](../../../docs/deployment/openbao-kind.md#приёмка-чартов) подтверждают отказ анонимному клиенту и чтение манифеста служебного образа с ожидаемым digest по JWT. Перед регистрацией пользователя приёмка сверяет digest из `release.json` с параметрами издателя и его неизменяемой квитанцией. При доставке значений она сверяет адрес, `imageID` и аргументы единственного init-контейнера `iori-launch-init`. Он устанавливает лаунчер и готовит значения за один запуск.
+diff --git a/deploy/observability/README.md b/deploy/observability/README.md
+index fc3d929a0870e6d0d34c29535805f06db965e8ee..526aede9ae78e3ba11e65675ceb3a1b73de5159c 100644
+--- a/deploy/observability/README.md
++++ b/deploy/observability/README.md
+@@ -53,9 +53,9 @@ helm upgrade --install iori-observability deploy/observability -n iori-observabi
+
+ ### Потребление ресурсов в управляемом профиле
+
+-Установленный контейнер `observation-collector` читает cgroup v2 узла через доступ на чтение и отправляет в VictoriaMetrics накопленное время CPU и рабочий набор памяти Pod. Замер включает идентификатор cgroup, Kubernetes Pod UID, идентификатор сборщика и отметку UTC. Читаются cgroup стандартных иерархий QoS kubelet. Полномочия на kubelet API и контейнерный сокет для этого сбора отсутствуют.
++В [профиле Kind](../../docs/deployment/openbao-kind.md) vmagent читает `/metrics/cadvisor` kubelet по HTTPS с проверкой цепочки и DNS-имени узла. У его ServiceAccount есть `get nodes/metrics` и обнаружение узлов. Ему не нужны доступ к `nodes/proxy`, сертификат клиента, каталог cgroup и сокет контейнерного рантайма. Системные и заказные PostgreSQL используют встроенный HTTPS-экспортёр CNPG.
+
+-Приватный query-proxy принимает ограниченный запрос Iori с точными UID и окном двух отчётов, затем собирает селектор для экспорта исходных точек. Для потребления одного компонента Iori проверяет полный неизменный набор готовых Pod в двух последовательных отчётах текущей ревизии. Замеры с неоднозначным cgroup, сброшенным счётчиком, отсутствие замера одного Pod или смена состава дают явный статус. [Экспорт исходных точек VictoriaMetrics](https://docs.victoriametrics.com/victoriametrics/url-examples/#apiv1export)
++Iori API читает VictoriaMetrics напрямую. Для каждого компонента API сверяет UID и время жизни Pod, проверяет состав группы реплик и только затем объединяет замеры. В управляемом профиле Vector отправляет журналы приложений, входящих запросов и разрешённую диагностику CNPG прямо в VictoriaLogs. Iori API проверяет полномочия и выбирает раздел из защищённого реестра. Статистика HTTP рассчитывается по записям ingress.
+
+ ### Подключение журналов контейнера
+
+diff --git a/deploy/observability/templates/backends.yaml b/deploy/observability/templates/backends.yaml
+index 23987066f5b3e24945801f4621b58effdbed5912..420ae13aa434a07aa6447b7c346046493d6f938d 100644
+--- a/deploy/observability/templates/backends.yaml
++++ b/deploy/observability/templates/backends.yaml
+@@ -8,6 +8,22 @@ spec:
+   replicaCount: 1
+   retentionPeriod: 7d
+   disableSelfServiceScrape: true
++  {{- if .Values.managedObservations }}
++  extraArgs:
++    tls: "true"
++    tlsMinVersion: TLS13
++    tlsCertFile: /etc/iori/tls/tls.crt
++    tlsKeyFile: /etc/iori/tls/tls.key
++  volumes:
++    - name: serving-tls
++      secret:
++        secretName: tls-victoria-logs-server
++        defaultMode: 0440
++        items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
++  volumeMounts:
++    - {name: serving-tls, mountPath: /etc/iori/tls, readOnly: true}
++  useStrictSecurity: true
++  {{- end }}
+   serviceSpec:
+     useAsDefault: true
+     spec:
+@@ -46,10 +62,25 @@ metadata:
+   namespace: {{ .Release.Namespace }}
+ spec:
+   replicaCount: 1
+-  # Match the Pod ingress port with the metrics Service port used by Vector and Envoy.
+   port: "8428"
+   retentionPeriod: 7d
+   disableSelfServiceScrape: true
++  {{- if .Values.managedObservations }}
++  extraArgs:
++    tls: "true"
++    tlsMinVersion: TLS13
++    tlsCertFile: /etc/iori/tls/tls.crt
++    tlsKeyFile: /etc/iori/tls/tls.key
++  volumes:
++    - name: serving-tls
++      secret:
++        secretName: tls-victoria-metrics-server
++        defaultMode: 0440
++        items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
++  volumeMounts:
++    - {name: serving-tls, mountPath: /etc/iori/tls, readOnly: true}
++  useStrictSecurity: true
++  {{- end }}
+   serviceSpec:
+     useAsDefault: true
+     spec:
+diff --git a/deploy/observability/templates/network-policy.yaml b/deploy/observability/templates/network-policy.yaml
+index f8e63808a5d9bdd19d83ca6e8d287f08adc3069a..fede10d211136992380f91f639de6230a9661012 100644
+--- a/deploy/observability/templates/network-policy.yaml
++++ b/deploy/observability/templates/network-policy.yaml
+@@ -18,10 +18,17 @@ spec:
+   policyTypes: [Ingress]
+   ingress:
+     - from:
++        {{- if or (not $.Values.managedObservations) (eq $component "logs") }}
+         - podSelector:
+             matchLabels:
+               {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" "collector") | nindent 14 }}
+-        {{- if or $.Values.queryProxy.enabled $.Values.managedObservations }}
++        {{- end }}
++        {{- if $.Values.managedObservations }}
++        - namespaceSelector:
++            matchLabels: {kubernetes.io/metadata.name: prt-iori}
++          podSelector:
++            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
++        {{- else if $.Values.queryProxy.enabled }}
+         - podSelector:
+             matchLabels:
+               {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" "query") | nindent 14 }}
+diff --git a/deploy/observability/templates/query.yaml b/deploy/observability/templates/query.yaml
+index f112549738b7920835372c61afcfc058a37ece81..bb23e516ad8f608e6c4d9660ccb53917dd2c4218 100644
+--- a/deploy/observability/templates/query.yaml
++++ b/deploy/observability/templates/query.yaml
+@@ -1,9 +1,5 @@
+ {{- $name := include "iori.observability.name" . }}
+-{{- $managed := .Values.managedObservations | default false }}
+-{{- if and $managed .Values.queryProxy.enabled }}
+-  {{- fail "managedObservations requires its own scoped query service" }}
+-{{- end }}
+-{{- if or .Values.queryProxy.enabled $managed }}
++{{- if .Values.queryProxy.enabled }}
+ apiVersion: apps/v1
+ kind: Deployment
+ metadata:
+@@ -18,10 +14,8 @@ spec:
+     metadata:
+       labels:
+         {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "query") | nindent 8 }}
+-      {{- if not $managed }}
+       annotations:
+         checksum/config: {{ include (print $.Template.BasePath "/query-config.yaml") . | sha256sum }}
+-      {{- end }}
+     spec:
+       automountServiceAccountToken: false
+       securityContext:
+@@ -32,14 +26,6 @@ spec:
+         seccompProfile:
+           type: RuntimeDefault
+       containers:
+-        {{- if $managed }}
+-        - name: query
+-          image: {{ required "managed observations require the adapter image" .Values.adapterImage | quote }}
+-          args: ["observation-query"]
+-          env:
+-            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
+-              value: {{ required "managed observations require clusterId" .Values.clusterId | quote }}
+-        {{- else }}
+         - name: envoy
+           {{- if .Values.kindBuildRegistry }}
+           image: 172.18.0.1:30555/iori/upstream/docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:16e0d4dac937ffa34103aa6ba1013dc2030b9de2a249273c8d23c7c5c2989664
+@@ -48,7 +34,6 @@ spec:
+           {{- end }}
+           command: [envoy]
+           args: ["-c", "/etc/iori/query/envoy.yaml", "--concurrency", "1", "--log-level", "warn"]
+-        {{- end }}
+           ports:
+             - {name: queries, containerPort: 8443}
+           readinessProbe:
+@@ -61,39 +46,22 @@ spec:
+             readOnlyRootFilesystem: true
+             capabilities: {drop: [ALL]}
+           volumeMounts:
+-            {{- if $managed }}
+-            - {name: registry, mountPath: /etc/iori/observations, readOnly: true}
+-            {{- else }}
+             - {name: config, mountPath: /etc/iori/query, readOnly: true}
+-            {{- end }}
+             - {name: server, mountPath: /etc/iori/tls, readOnly: true}
+             - {name: reader, mountPath: /etc/iori/reader, readOnly: true}
+       volumes:
+-        {{- if $managed }}
+-        - name: registry
+-          configMap:
+-            name: iori-observation-registry
+-            defaultMode: 0444
+-            items: [{key: registry.json, path: registry.json}]
+-        {{- else }}
+         - name: config
+           configMap: {name: {{ $name }}-query}
+-        {{- end }}
+         - name: server
+           secret:
+-            secretName: {{ ternary "tls-iori-observability-query-server" (.Values.queryProxy.serverCertificateSecret | default "") $managed }}
++            secretName: {{ .Values.queryProxy.serverCertificateSecret }}
+             defaultMode: 0440
+             items:
+               - {key: tls.crt, path: tls.crt}
+               - {key: tls.key, path: tls.key}
+         - name: reader
+-          {{- if $managed }}
+-          configMap:
+-            name: trust-proxy-client
+-          {{- else }}
+           secret:
+             secretName: {{ .Values.queryProxy.clientCASecret }}
+-          {{- end }}
+             defaultMode: 0440
+             items: [{key: ca.crt, path: ca.crt}]
+ ---
+@@ -123,13 +91,10 @@ spec:
+     - from:
+         - namespaceSelector:
+             matchLabels:
+-              kubernetes.io/metadata.name: {{ ternary "prt-iori" (.Values.queryProxy.clientNamespace | default "") $managed }}
++              kubernetes.io/metadata.name: {{ .Values.queryProxy.clientNamespace }}
+           podSelector:
+             matchLabels:
+-              app.kubernetes.io/name: {{ ternary "iori-api" (.Values.queryProxy.clientAppLabel | default "") $managed }}
+-              {{- if $managed }}
+-              app.kubernetes.io/instance: iori-api
+-              {{- end }}
++              app.kubernetes.io/name: {{ .Values.queryProxy.clientAppLabel }}
+       ports:
+         - {port: queries, protocol: TCP}
+ {{- end }}
 diff --git a/deploy/platform/cnpg/templates/cnpg-capture-clients.yaml b/deploy/platform/cnpg/templates/cnpg-capture-clients.yaml
 index 206c6cfdf36730fe497551b32842ea66c0e6b6f6..322044b94fc3c6a6a04806d827fcd1b6d707709d 100644
 --- a/deploy/platform/cnpg/templates/cnpg-capture-clients.yaml
@@ -15941,7 +16237,7 @@ index beb2fbae58b4e416b44130e6c753a3b287d32f89..d36cb7884012a037bd9b191e58d42c26
    },
    {
 diff --git a/deploy/platform/iori/values.yaml b/deploy/platform/iori/values.yaml
-index 21d47e3c75745797bea8ee1cc4df43b2457e2b1d..b7518bd4eb5727904bbe5c1e6fc7f5e016720b44 100644
+index 21d47e3c75745797bea8ee1cc4df43b2457e2b1d..0c64f150251af1b3f3d3aa310d4391b712a161ea 100644
 --- a/deploy/platform/iori/values.yaml
 +++ b/deploy/platform/iori/values.yaml
 @@ -12,6 +12,9 @@ imageAdmission:
@@ -15954,12 +16250,6 @@ index 21d47e3c75745797bea8ee1cc4df43b2457e2b1d..b7518bd4eb5727904bbe5c1e6fc7f5e0
  databaseOrder:
    bootstrap: false
  postgresql:
-@@ -179,3 +182,5 @@ kindApplication:
-   images: {}
-   unifiedInstallation: true
-   nodeName: iori-rollout-control-plane
-+  # Select cadvisor only after the observability release is scraping verified kubelets.
-+  workloadUsageSource: ''
 diff --git a/deploy/platform/kaname/files/migration-version b/deploy/platform/kaname/files/migration-version
 index 77f6d5322ee524bd56a8c859c2c66e1daed638e8..43b70a8569cb8852763fa79fa732aab9e4449c20 100644
 --- a/deploy/platform/kaname/files/migration-version
@@ -17077,21 +17367,56 @@ index 5c2c9ef309d97ecd1b9f731981a604b94b3eae25..512fd54f684a037773de826b6f22687e
        - name: iori-zot-verifier
          projected:
            defaultMode: 288
+diff --git a/deploy/platform/observability/templates/managed-registry.yaml b/deploy/platform/observability/templates/managed-registry.yaml
+index da136240f707bfd6bb155dc7165fd78a73dc0c61..e0278735501ce4d8ccd0cc57a5994ab0ac704daf 100644
+--- a/deploy/platform/observability/templates/managed-registry.yaml
++++ b/deploy/platform/observability/templates/managed-registry.yaml
+@@ -36,7 +36,8 @@ metadata:
+   annotations:
+     helm.sh/resource-policy: keep
+ data:
+-  registry.json: '{"version":1,"tenants":{},"routes":{},"revoked":{}}'
++  registry.json: |
++    {"version":1,"tenants":{},"routes":{},"revoked":{}}
+ ---
+ {{- end }}
+ apiVersion: rbac.authorization.k8s.io/v1
+@@ -63,4 +64,20 @@ roleRef:
+   apiGroup: rbac.authorization.k8s.io
+   kind: Role
+   name: {{ $name }}-writer
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata: {name: {{ $name }}-reader, namespace: {{ .Release.Namespace }}}
++rules:
++  - apiGroups: [""]
++    resources: [configmaps]
++    resourceNames: [{{ $name }}]
++    verbs: [get]
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata: {name: {{ $name }}-reader, namespace: {{ .Release.Namespace }}}
++subjects:
++  - {kind: ServiceAccount, name: iori-api, namespace: prt-iori}
++roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-reader}
+ {{- end }}
 diff --git a/deploy/platform/observability/templates/managed-vector-config.yaml b/deploy/platform/observability/templates/managed-vector-config.yaml
-index 4de100a58753cfcf014305b360a95f03abcb72a9..59f8fb882b69a6a15cd6a28d73db3b06cfe0f2ac 100644
+index 4de100a58753cfcf014305b360a95f03abcb72a9..c41962af66b003efa801b694b81183057530a020 100644
 --- a/deploy/platform/observability/templates/managed-vector-config.yaml
 +++ b/deploy/platform/observability/templates/managed-vector-config.yaml
-@@ -9,7 +9,31 @@ data:
+@@ -9,7 +9,35 @@ data:
      data_dir: /var/lib/vector
      schema:
        log_namespace: false
 +    enrichment_tables:
 +      workload_bindings:
 +        type: memory
-+        inputs: [install_workload_bindings]
-+        ttl: 10
++        inputs: [install_workload_bindings, reject_registry]
++        ttl: 300
 +        scan_interval: 1
-+        max_byte_size: 1048576
++        max_byte_size: 4194304
 +      early_workload_logs:
 +        type: memory
 +        inputs: [hold_workload_logs]
@@ -17102,18 +17427,22 @@ index 4de100a58753cfcf014305b360a95f03abcb72a9..59f8fb882b69a6a15cd6a28d73db3b06
 +          source_key: replay_workload_logs
 +          export_expired_items: true
      sources:
-+      workload_binding_feed:
-+        type: http_client
-+        endpoint: http://127.0.0.1:8787/workload-bindings
-+        scrape_interval_secs: 2
-+        scrape_timeout_secs: 1
-+        decoding:
-+          codec: json
-+        log_namespace: true
++      registry_file:
++        type: file
++        include: ["/etc/iori-observations/registry.json"]
++        read_from: beginning
++        ignore_checkpoints: true
++        glob_minimum_cooldown_ms: 1000
++        rotate_wait_secs: 1
++        fingerprint:
++          strategy: checksum
++          lines: 1
++        max_line_bytes: 921600
++        max_read_bytes: 921600
        envoy_stdout:
          type: kubernetes_logs
          # A new managed gateway has a new log file. Discover it before the first metric interval.
-@@ -23,7 +47,34 @@ data:
+@@ -23,7 +51,115 @@ data:
            pod_annotations: ""
          node_annotation_fields:
            node_labels: ""
@@ -17131,27 +17460,130 @@ index 4de100a58753cfcf014305b360a95f03abcb72a9..59f8fb882b69a6a15cd6a28d73db3b06
 +          pod_labels: ""
 +        node_annotation_fields:
 +          node_labels: ""
++      cnpg_stdout:
++        type: kubernetes_logs
++        glob_minimum_cooldown_ms: 1000
++        extra_field_selector: metadata.namespace=prt-cnpg
++        extra_label_selector: cnpg.io/podRole=instance,cnpg.io/cluster
++        include_paths_glob_patterns: ["/var/log/pods/prt-cnpg_iori-*_*/postgres/*.log*"]
++        insert_namespace_fields: false
++        max_line_bytes: 32768
++        max_merged_line_bytes: 32768
++        pod_annotation_fields:
++          pod_annotations: ""
++        node_annotation_fields:
++          node_labels: ""
      transforms:
 +      install_workload_bindings:
 +        type: remap
-+        inputs: [workload_binding_feed]
++        inputs: [registry_file]
 +        drop_on_error: true
++        drop_on_abort: true
++        reroute_dropped: true
 +        source: |
-+          # The snapshot marker expires cached bindings removed by a newer response.
++          # Only the read-only ConfigMap can populate this table. No log
++          # fields or caller-supplied tenant numbers reach the index.
++          doc = object!(parse_json!(string!(.message)))
++          if doc.version != 1 || !is_object(doc.tenants) || !is_object(doc.routes) || !is_object(doc.revoked) {
++            abort
++          }
 +          current = uuid_v4()
 +          entries = {"current": current}
-+          for_each(object!(.snapshot)) -> |uid, binding| {
-+            binding = set!(object!(binding), ["snapshot"], current)
-+            entries = set!(entries, [uid], binding)
++          records = {}
++          for_each(object(doc.workloads) ?? {}) -> |uid, row| {
++            b = object!(row)
++            if b.pod_uid != uid { abort }
++            b.created_at = int!(b.created_at)
++            b.observed_at = int!(b.observed_at)
++            records = set!(records, [uid], b)
++          }
++          for_each(object(doc.database_logs) ?? {}) -> |uid, row| {
++            b = object!(row)
++            if b.pod_uid != uid { abort }
++            b.created_at = int!(b.since)
++            b.observed_at = int!(b.observed_through)
++            b.database_id = string!(b.request_id)
++            records = set!(records, ["database:" + uid], b)
++          }
++          for_each(object!(doc.routes)) -> |digest, row| {
++            b = object!(row)
++            if !match(digest, r'^[a-f0-9]{64}$') || !is_null(get!(doc.revoked, [digest])) { abort }
++            b.address = {"accountId": b.account_id, "projectId": b.project_id,
++                         "applicationId": b.application_id, "environmentId": b.environment_id}
++            records = set!(records, ["route:" + digest], b)
++          }
++          for_each(records) -> |key, b| {
++            a = object!(b.address)
++            account = string!(a.accountId)
++            app = string!(a.applicationId)
++            tenant = object!(get!(doc.tenants, [account + "/" + app]))
++            if tenant.project_id != a.projectId || b.cluster_id != {{ required "managedObservations requires clusterId" .Values.clusterId | toJson }} ||
++              !match(account, r'^acc[0-9a-hjkmnp-tv-z]{17}$') ||
++              !match(app, r'^iap-[0-9a-hjkmnp-tv-z]{17}$') ||
++              !match(string!(a.environmentId), r'^ien-[0-9a-hjkmnp-tv-z]{17}$') ||
++              !match(string!(a.projectId), r'^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$') ||
++              int!(tenant.account_number) < 1 || int!(tenant.account_number) > 4294967295 ||
++              int!(tenant.project_number) < 1 || int!(tenant.project_number) > 4294967295 { abort }
++            binding = {
++              "snapshot": current, "cluster_id": b.cluster_id, "account_id": account, "project_id": a.projectId,
++              "application_id": app, "environment_id": a.environmentId,
++              "account_number": tenant.account_number, "project_number": tenant.project_number
++            }
++            if starts_with(key, "route:") {
++              if b.gateway_namespace != account || b.route_namespace != account { abort }
++              binding.gateway_name = string!(b.gateway_name)
++              binding.route_name = string!(b.route_name)
++            } else {
++              if int!(b.created_at) <= 0 || int!(b.observed_at) < int!(b.created_at) ||
++                int!(b.observed_at) > to_unix_timestamp(now(), unit: "milliseconds") { abort }
++              binding.pod_name = string!(b.pod_name)
++              binding.created_at = b.created_at
++              binding.expires_at = int!(b.observed_at) + 120000
++              if starts_with(key, "database:") {
++                binding.cnpg_cluster = string!(b.cnpg_cluster)
++                binding.cnpg_cluster_uid = string!(b.cnpg_cluster_uid)
++                binding.cnpg_database_uid = string!(b.cnpg_database_uid)
++                binding.database_id = string!(b.database_id)
++                binding.observed_through = b.observed_at
++              }
++            }
++            entries = set!(entries, [key], binding)
 +          }
 +          . = entries
++      reject_registry:
++        type: remap
++        inputs: [install_workload_bindings.dropped]
++        source: |
++          . = {"current": uuid_v4()}
        managed_edge:
          type: remap
          inputs: [envoy_stdout]
-@@ -71,6 +122,107 @@ data:
-             "gateway_name": gateway_name,
-             "record": record
+@@ -64,30 +200,231 @@ data:
+             abort
            }
+
++          # Use the request start time, not the time Envoy flushed stdout.
++          start = from_unix_timestamp!(to_int!(replace(string!(record.request_start), ".", "")), unit: "nanoseconds")
++          status = to_string!(record.status)
++          elapsed = to_string!(record.duration_ms)
++          received = to_string!(record.bytes_received)
++          sent = to_string!(record.bytes_sent)
++          decimal = r'^[0-9]{1,19}$'
++          if start > timestamp!(.timestamp) || pod_uid == "00000000-0000-0000-0000-000000000000" ||
++            !match(string!(record.route_binding), r'^[a-f0-9]{64}$') ||
++            !match(string!(record.route_namespace), name_pattern) || !match(string!(record.route_name), name_pattern) ||
++            !includes(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "OTHER"], record.method) ||
++            !match(status, r'^(0|[1-5][0-9]{2})$') ||
++            !match(elapsed, decimal) || !match(received, decimal) || !match(sent, decimal) { abort }
++          status_class = "none"
++          if status != "0" { status_class = slice!(status, 0, 1) + "xx" }
++          . = {
++            "timestamp": start, "source": "envoy_access", "message": "envoy gateway request",
++            "instance": pod_uid, "gateway_namespace": gateway_namespace, "gateway_name": gateway_name,
++            "route_namespace": record.route_namespace, "route_name": record.route_name, "route_binding": record.route_binding,
++            "method": record.method, "status": to_int!(status), "status_class": status_class,
++            "duration_ms": to_int!(elapsed), "bytes_received": to_int!(received), "bytes_sent": to_int!(sent)
++          }
 +      managed_workload:
 +        type: remap
 +        inputs: [workload_stdout]
@@ -17186,24 +17618,73 @@ index 4de100a58753cfcf014305b360a95f03abcb72a9..59f8fb882b69a6a15cd6a28d73db3b06
 +            message = prefix + suffix
 +          }
 +
-+          . = {
-+            "timestamp": timestamp!(.timestamp),
+           . = {
+             "timestamp": timestamp!(.timestamp),
 +            "namespace": namespace,
 +            "pod_name": pod_name,
-+            "pod_uid": pod_uid,
+             "pod_uid": pod_uid,
+-            "gateway_namespace": gateway_namespace,
+-            "gateway_name": gateway_name,
+-            "record": record
 +            "container": "app",
 +            "stream": stream,
 +            "message": message
 +          }
 +      distinguish_workload_binding:
 +        type: route
-+        inputs: [managed_workload]
++        inputs: [managed_workload, managed_database, managed_edge]
 +        route:
 +          present: |
++            database = .namespace == "prt-cnpg"
++            key = if .source == "envoy_access" { "route:" + string!(.route_binding) } else if database { "database:" + string!(.pod_uid) } else { string!(.pod_uid) }
 +            current, missing_snapshot = get_enrichment_table_record("workload_bindings", {"key": "current"})
-+            found, missing_pod = get_enrichment_table_record("workload_bindings", {"key": string!(.pod_uid)})
++            found, missing_pod = get_enrichment_table_record("workload_bindings", {"key": key})
 +            missing_snapshot == null && missing_pod == null && found.value.snapshot == current.value &&
-+              int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds")
++              (.source == "envoy_access" || int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds")) &&
++              (!database || to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds") < int!(found.value.observed_through))
++      managed_database:
++        type: remap
++        inputs: [cnpg_stdout]
++        drop_on_abort: true
++        drop_on_error: true
++        source: |
++          pod = string!(.kubernetes.pod_name)
++          uid = string!(.kubernetes.pod_uid)
++          cluster = string!(.kubernetes.pod_labels."cnpg.io/cluster")
++          if .kubernetes.pod_namespace != "prt-cnpg" || .kubernetes.container_name != "postgres" || .stream != "stdout" ||
++            .kubernetes.pod_labels."cnpg.io/podRole" != "instance" || !match(cluster, r'^iori-[0-9a-f]{24}-pg$') ||
++            !match(pod, r'^iori-[0-9a-f]{24}-pg-[1-9][0-9]{0,8}$') || !starts_with(pod, cluster + "-") ||
++            !match(uid, r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') ||
++            !starts_with(string!(.file), "/var/log/pods/prt-cnpg_" + pod + "_" + uid + "/postgres/") {
++            abort
++          }
++
++          envelope = object!(parse_json!(string!(.message)))
++          if envelope.logger != "postgres" || envelope.msg != "record" || envelope.logging_pod != pod {
++            abort
++          }
++          record = object!(envelope.record)
++          state = string!(record.sql_state_code)
++          if record.database_name != "application" || record.user_name != "iori_example_app" ||
++            record.backend_type != "client backend" || record.error_severity != "ERROR" ||
++            !includes(["22001", "22P02", "23502", "23503", "23505", "23514", "40001", "40P01", "42601", "42703", "42P01", "55P03", "57014"], state) {
++            abort
++          }
++
++          # Replace the raw event before routing or buffering. CNPG record
++          # text and metadata such as query, detail and audit never leave here.
++          . = {
++            "timestamp": timestamp!(.timestamp),
++            "namespace": "prt-cnpg",
++            "cnpg_cluster": cluster,
++            "pod_name": pod,
++            "pod_uid": uid,
++            "container": "postgres",
++            "stream": "stdout",
++            "message": "PostgreSQL diagnostic",
++            "severity": "ERROR",
++            "sqlstate": state
++          }
 +      hold_workload_logs:
 +        type: remap
 +        inputs: [distinguish_workload_binding._unmatched]
@@ -17222,22 +17703,20 @@ index 4de100a58753cfcf014305b360a95f03abcb72a9..59f8fb882b69a6a15cd6a28d73db3b06
 +        drop_on_abort: true
 +        drop_on_error: true
 +        source: |
++          database = .namespace == "prt-cnpg"
++          key = if .source == "envoy_access" { "route:" + string!(.route_binding) } else if database { "database:" + string!(.pod_uid) } else { string!(.pod_uid) }
 +          current = get_enrichment_table_record!("workload_bindings", {"key": "current"})
-+          found = get_enrichment_table_record!("workload_bindings", {"key": string!(.pod_uid)})
++          found = get_enrichment_table_record!("workload_bindings", {"key": key})
 +          binding = object!(found.value)
 +          cluster = {{ required "managedObservations requires clusterId" .Values.clusterId | toJson }}
 +          time_ms = to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds")
-+          expires_at = int!(binding.expires_at)
 +          account = int!(binding.account_number)
 +          project = int!(binding.project_number)
 +          if binding.snapshot != current.value || binding.cluster_id != cluster ||
-+            binding.account_id != .namespace || binding.pod_name != .pod_name ||
-+            account < 1 || account > 4294967295 || project < 1 || project > 4294967295 ||
-+            time_ms < int!(binding.created_at) || time_ms >= expires_at ||
-+            to_unix_timestamp(now(), unit: "milliseconds") >= expires_at {
++            account < 1 || account > 4294967295 || project < 1 || project > 4294967295 {
 +            abort
 +          }
-+          . = {
++          event = {
 +            "source": "iori_app",
 +            "message": .message,
 +            "timestamp": .timestamp,
@@ -17246,113 +17725,202 @@ index 4de100a58753cfcf014305b360a95f03abcb72a9..59f8fb882b69a6a15cd6a28d73db3b06
 +            "project_id": binding.project_id,
 +            "application_id": binding.application_id,
 +            "environment_id": binding.environment_id,
-+            "pod_uid": .pod_uid,
-+            "pod_name": .pod_name,
-+            "container": .container,
-+            "stream": .stream,
 +            "tenant_account": account,
 +            "tenant_project": project
 +          }
++          if .source == "envoy_access" {
++            if binding.gateway_name != .gateway_name || binding.route_name != .route_name ||
++              binding.account_id != .gateway_namespace || binding.account_id != .route_namespace { abort }
++            event.source = "envoy_access"
++            event.instance = .instance
++            event.gateway_name = .gateway_name
++            event.route_name = .route_name
++            event.route_binding = .route_binding
++            event.method = .method
++            event.status = .status
++            event.status_class = .status_class
++            event.duration_ms = .duration_ms
++            event.bytes_received = .bytes_received
++            event.bytes_sent = .bytes_sent
++          } else {
++            expires_at = int!(binding.expires_at)
++            if binding.pod_name != .pod_name || time_ms < int!(binding.created_at) || time_ms >= expires_at ||
++              to_unix_timestamp(now(), unit: "milliseconds") >= expires_at { abort }
++            event.pod_uid = .pod_uid
++            event.pod_name = .pod_name
++            event.container = .container
++            event.stream = .stream
++          }
++          if database {
++            if binding.cnpg_cluster != .cnpg_cluster || time_ms >= int!(binding.observed_through) {
++              abort
++            }
++            event.source = "iori_database"
++            event.database_id = binding.database_id
++            event.cnpg_cluster_uid = binding.cnpg_cluster_uid
++            event.cnpg_database_uid = binding.cnpg_database_uid
++            event.severity = .severity
++            event.sqlstate = .sqlstate
++          } else if .source != "envoy_access" && binding.account_id != .namespace {
++            abort
+           }
++          . = event
      sinks:
-       managed_collector:
-         type: http
-@@ -100,4 +252,37 @@ data:
-           codec: json
-         framing:
-           method: newline_delimited
+-      managed_collector:
 +      workload_logs:
-+        type: http
+         type: http
+-        inputs: [managed_edge]
+-        uri: http://127.0.0.1:8787/edge
 +        inputs: [workload_tenant]
-+        uri: http://vlsingle-{{ include "iori.observability.name" . }}.{{ .Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
-+        method: post
++        uri: https://vlsingle-{{ include "iori.observability.name" . }}.{{ .Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
++        tls:
++          ca_file: /etc/iori-victoria/ca.crt
++          verify_certificate: true
++          verify_hostname: true
+         method: post
+-        compression: none
 +        compression: gzip
-+        healthcheck:
-+          enabled: false
-+        proxy:
-+          enabled: false
-+        request:
+         healthcheck:
+           enabled: false
+         proxy:
+           enabled: false
+         request:
+-          concurrency: 1
+-          timeout_secs: 15
+-          retry_attempts: 5
 +          concurrency: 2
 +          timeout_secs: 4
 +          retry_attempts: 2
-+          headers:
-+            Content-Type: application/x-ndjson
+           headers:
+             Content-Type: application/x-ndjson
 +            # Decimal leading zeroes preserve VictoriaLogs tenant numbers and
 +            # give both templates a fixed prefix for Vector's confinement.
 +            AccountID: '0{{ `{{ tenant_account }}` }}'
 +            ProjectID: '0{{ `{{ tenant_project }}` }}'
-+        batch:
-+          max_events: 128
-+          max_bytes: 131072
-+          timeout_secs: 1
-+        buffer:
-+          type: memory
-+          max_events: 512
-+          when_full: drop_newest
-+        encoding:
-+          codec: json
+         batch:
+           max_events: 128
+           max_bytes: 131072
+@@ -98,6 +435,7 @@ data:
+           when_full: drop_newest
+         encoding:
+           codec: json
 +          except_fields: [tenant_account, tenant_project]
-+        framing:
-+          method: newline_delimited
+         framing:
+           method: newline_delimited
  {{- end }}
 diff --git a/deploy/platform/observability/templates/managed-vector.yaml b/deploy/platform/observability/templates/managed-vector.yaml
-index 502a68c778902ce63cf3c393274ea711bff1bbea..a7944d6c99f23d9873c4443f9b50c404295aa552 100644
+index 502a68c778902ce63cf3c393274ea711bff1bbea..f8ad3c077229945809e17f5a2223d873715842ec 100644
 --- a/deploy/platform/observability/templates/managed-vector.yaml
 +++ b/deploy/platform/observability/templates/managed-vector.yaml
-@@ -100,6 +100,7 @@ spec:
-         - name: observation-collector
-           image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
-           args: [observation-collector]
-+          {{- if not .Values.kubeletWorkloadUsage.enabled }}
-           env:
-             - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
-               value: {{ required "managedObservations requires clusterId" .Values.clusterId | quote }}
-@@ -107,6 +108,7 @@ spec:
-               valueFrom:
-                 fieldRef:
-                   fieldPath: metadata.uid
-+          {{- end }}
-           securityContext:
-             runAsNonRoot: true
-             runAsUser: 65532
-@@ -125,10 +127,12 @@ spec:
-             - name: registry
-               mountPath: /etc/iori/observations
+@@ -97,38 +97,12 @@ spec:
+             - name: vector-kube-api
+               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
                readOnly: true
-+          {{- if not .Values.kubeletWorkloadUsage.enabled }}
-             - name: cgroups
-               mountPath: /var/run/iori/cgroups
+-        - name: observation-collector
+-          image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
+-          args: [observation-collector]
+-          env:
+-            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
+-              value: {{ required "managedObservations requires clusterId" .Values.clusterId | quote }}
+-            - name: IORI_OBSERVATION_COLLECTOR_UID
+-              valueFrom:
+-                fieldRef:
+-                  fieldPath: metadata.uid
+-          securityContext:
+-            runAsNonRoot: true
+-            runAsUser: 65532
+-            runAsGroup: 65532
+-            allowPrivilegeEscalation: false
+-            readOnlyRootFilesystem: true
+-            capabilities:
+-              drop: [ALL]
+-          resources:
+-            requests:
+-              cpu: 20m
+-              memory: 32Mi
+-            limits:
+-              memory: 128Mi
+-          volumeMounts:
+-            - name: registry
+-              mountPath: /etc/iori/observations
++            - name: victoria-ca
++              mountPath: /etc/iori-victoria
                readOnly: true
-               recursiveReadOnly: IfPossible
-+          {{- end }}
+-            - name: cgroups
+-              mountPath: /var/run/iori/cgroups
++            - name: registry
++              mountPath: /etc/iori-observations
+               readOnly: true
+-              recursiveReadOnly: IfPossible
        volumes:
          - name: vector-config
            configMap:
-@@ -165,8 +169,10 @@ spec:
+@@ -158,6 +132,10 @@ spec:
+                     - path: namespace
+                       fieldRef:
+                         fieldPath: metadata.namespace
++        - name: victoria-ca
++          configMap:
++            name: trust-backend-servers
++            items: [{key: ca.crt, path: ca.crt}]
+         - name: registry
+           configMap:
+             name: iori-observation-registry
+@@ -165,8 +143,4 @@ spec:
              items:
                - key: registry.json
                  path: registry.json
-+        {{- if not .Values.kubeletWorkloadUsage.enabled }}
-         - name: cgroups
-           hostPath:
-             path: /sys/fs/cgroup
-             type: Directory
-+        {{- end }}
+-        - name: cgroups
+-          hostPath:
+-            path: /sys/fs/cgroup
+-            type: Directory
  {{- end }}
 diff --git a/deploy/platform/observability/templates/retained-backends.yaml b/deploy/platform/observability/templates/retained-backends.yaml
-index e005e73698d3fcdfbca3bbd1f8856bb59e1f4c84..ab3f543e66d5ba36f9de10d432834845f99022c0 100644
+index e005e73698d3fcdfbca3bbd1f8856bb59e1f4c84..0b7f95281340d3ee84ce5dd5edcf67a26af15238 100644
 --- a/deploy/platform/observability/templates/retained-backends.yaml
 +++ b/deploy/platform/observability/templates/retained-backends.yaml
-@@ -1,5 +1,9 @@
+@@ -1,5 +1,40 @@
  {{- $owner := dict "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
++{{- $node := dict -}}
++{{- if .Values.kubeletWorkloadUsage.kindNodeCertificate -}}
++  {{- $list := lookup "v1" "Node" "" "" | default dict -}}
++  {{- if not (and .Values.kubeletWorkloadUsage.enabled (eq $list.kind "NodeList") (eq $list.apiVersion "v1")
++             (eq (len ($list.items | default list)) 1)) -}}
++    {{- fail "kindNodeCertificate requires one installed Kind node and enabled kubelet scrapes" -}}
++  {{- end -}}
++  {{- $item := first $list.items -}}
++  {{- $m := $item.metadata | default dict -}}
++  {{- $labels := $m.labels | default dict -}}
++  {{- $name := $m.name | default "" -}}
++  {{- $status := $item.status | default dict -}}
++  {{- $ips := list -}}
++  {{- range $address := $status.addresses -}}
++    {{- if eq $address.type "InternalIP" -}}
++      {{- $ips = append $ips $address.address -}}
++    {{- end -}}
++  {{- end -}}
++  {{- if not (and (eq $item.kind "Node") (eq $item.apiVersion "v1") (empty $m.deletionTimestamp)
++        (regexMatch `^[a-z0-9]([a-z0-9-]{0,47}[a-z0-9])?-control-plane$` $name)
++        (regexMatch `^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$` ($m.uid | default ""))
++        (hasKey $labels "node-role.kubernetes.io/control-plane") (eq (get $labels "kubernetes.io/hostname") $name)
++        (eq (int (dig "daemonEndpoints" "kubeletEndpoint" "Port" 0 $status)) 10250)
++        (eq (len $ips) 1) (eq (len $status.addresses) 2)
++        (has (dict "type" "Hostname" "address" $name) $status.addresses)
++        (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}$` (first $ips))) -}}
++    {{- fail "kindNodeCertificate requires the Kind control plane, its DNS name and one internal IPv4 address" -}}
++  {{- end -}}
++  {{- $node = dict "name" $name "uid" $m.uid "ip" (first $ips) -}}
++{{- end -}}
++{{- $scrapes := dict "Release" .Release "Values" .Values "node" $node -}}
  {{- $rendered := include (print .Template.BasePath "/_observability-backends.tpl") . -}}
-+{{- $rendered = printf "%s\n---\n%s" (trim $rendered) (trim (include (print .Template.BasePath "/_cnpg-scrapes.tpl") .)) -}}
++{{- $rendered = printf "%s\n---\n%s" (trim $rendered) (trim (include (print .Template.BasePath "/_cnpg-scrapes.tpl") $scrapes)) -}}
 +{{- if .Values.kubeletWorkloadUsage.enabled -}}
-+  {{- $rendered = printf "%s\n---\n%s" $rendered (trim (include (print .Template.BasePath "/_kubelet-workload-scrape.tpl") .)) -}}
++  {{- $rendered = printf "%s\n---\n%s" $rendered (trim (include (print .Template.BasePath "/_kubelet-workload-scrape.tpl") $scrapes)) -}}
 +{{- end -}}
  {{- range $document := splitList "\n---\n" (trim $rendered) -}}
    {{- $desired := fromYaml $document -}}
    {{- $name := $desired.metadata.name -}}
-@@ -14,6 +18,7 @@
+@@ -14,6 +49,7 @@
                      (eq $metadata.namespace $.Release.Namespace) (eq $metadata.name $name)
                      $metadata.uid $metadata.resourceVersion (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
                      (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")
@@ -17360,7 +17928,7 @@ index e005e73698d3fcdfbca3bbd1f8856bb59e1f4c84..ab3f543e66d5ba36f9de10d432834845
                      (eq (get $annotations "meta.helm.sh/release-name") $.Release.Name)
                      (eq (get $annotations "meta.helm.sh/release-namespace") $.Release.Namespace)
                      (eq (get $annotations "helm.sh/resource-policy") "keep")
-@@ -23,7 +28,7 @@
+@@ -23,7 +59,7 @@
    {{- else -}}
      {{- /* Set a hook deletion policy explicitly to prevent Helm's default before-hook-creation deletion. */ -}}
      {{- $_ := set $desired.metadata "annotations" (merge (dict "helm.sh/hook" "post-install" "helm.sh/hook-delete-policy" "hook-failed" "helm.sh/resource-policy" "keep") $owner) }}
@@ -17370,32 +17938,67 @@ index e005e73698d3fcdfbca3bbd1f8856bb59e1f4c84..ab3f543e66d5ba36f9de10d432834845
  {{ toYaml $desired }}
    {{- end -}}
 diff --git a/deploy/platform/observability/values.schema.json b/deploy/platform/observability/values.schema.json
-index 34684e858378aea9b49ed3a3b5030e5e573ce176..da4817e2114237729f95632abf0be1df8e0e99a1 100644
+index 34684e858378aea9b49ed3a3b5030e5e573ce176..cdbe1985fe4b5a495c39c13cd5ad811157dc4756 100644
 --- a/deploy/platform/observability/values.schema.json
 +++ b/deploy/platform/observability/values.schema.json
-@@ -6,6 +6,12 @@
+@@ -6,7 +6,12 @@
    "properties": {
      "clusterId": {"$ref": "#/definitions/name"},
      "managedObservations": {"type": "boolean"},
+-    "adapterImage": {"type": "string", "pattern": "^[^@\\s]+@sha256:[a-f0-9]{64}$"},
 +    "kubeletWorkloadUsage": {
 +      "type": "object",
 +      "additionalProperties": false,
 +      "required": ["enabled"],
-+      "properties": {"enabled": {"type": "boolean"}}
++      "properties": {"enabled": {"type": "boolean"}, "kindNodeCertificate": {"type": "boolean"}}
 +    },
-     "adapterImage": {"type": "string", "pattern": "^[^@\\s]+@sha256:[a-f0-9]{64}$"},
      "certificateProfile": {"const": "full"},
      "victoria-metrics-operator": {"type": "object"},
+     "kindBuildRegistry": {"type": "boolean"},
+@@ -27,25 +32,7 @@
+       "maxItems": 256,
+       "items": {"$ref": "#/definitions/workloadBinding"}
+     },
+-    "queryProxy": {
+-      "type": "object",
+-      "additionalProperties": false,
+-      "required": ["enabled"],
+-      "properties": {
+-        "enabled": {"type": "boolean"},
+-        "clientNamespace": {"$ref": "#/definitions/name"},
+-        "clientAppLabel": {"$ref": "#/definitions/name"},
+-        "serverCertificateSecret": {"$ref": "#/definitions/name"},
+-        "clientCASecret": {"$ref": "#/definitions/name"},
+-        "clientIdentityURI": {
+-          "type": "string",
+-          "maxLength": 255,
+-          "pattern": "^spiffe://[a-z0-9.-]+/[a-zA-Z0-9/._-]+$"
+-        }
+-      },
+-      "if": {"properties": {"enabled": {"const": true}}},
+-      "then": {"required": ["clientNamespace", "clientAppLabel", "serverCertificateSecret", "clientCASecret", "clientIdentityURI"]}
+-    },
++    "queryProxy": {"const": {"enabled": false}},
+     "storage": {
+       "type": "object",
+       "additionalProperties": false,
 diff --git a/deploy/platform/observability/values.yaml b/deploy/platform/observability/values.yaml
-index dd9c6e097dd0a81f38e459441a8e24c5733110c1..cf0351955da10bd5bc575a9ccd50520f00b63aaf 100644
+index dd9c6e097dd0a81f38e459441a8e24c5733110c1..b9a76d1580181d4aa79abc014a415d3bc7713e9f 100644
 --- a/deploy/platform/observability/values.yaml
 +++ b/deploy/platform/observability/values.yaml
-@@ -8,6 +8,8 @@ edgeWriterUsernames:
+@@ -1,5 +1,4 @@
+ certificateProfile: full
+-adapterImage: ''
+ clusterId: iori-kind
+ kindBuildRegistry: true
+ envoyNamespace: prt-envoy
+@@ -8,6 +7,9 @@ edgeWriterUsernames:
    - system:serviceaccount:prt-iori:iori-controller
  routeBindings: []
  workloadBindings: []
 +kubeletWorkloadUsage:
 +  enabled: false
++  kindNodeCertificate: false
  storage:
    className: standard
    logs: 2Gi
@@ -18597,7 +19200,7 @@ index aa60e888de5d4cea5a571774195d6941bb2e18a7..bf6a347304e809269bdac65b16ae537c
          - ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}
        ports: [{port: {{ $apiBackend.port }}, protocol: TCP}]
 diff --git a/deploy/platform/openbao/templates/platform-controller.yaml b/deploy/platform/openbao/templates/platform-controller.yaml
-index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b2780fcc1c96 100644
+index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..14d34b66e235add2925d5301c85a5908c6223e6c 100644
 --- a/deploy/platform/openbao/templates/platform-controller.yaml
 +++ b/deploy/platform/openbao/templates/platform-controller.yaml
 @@ -1,44 +1,20 @@
@@ -18664,7 +19267,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
  }
  {{- $decode := `{{ $data := .Data.data }}{{ $raw := base64Decode $data.value }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne (len $data) 1) (ne (len $raw) 32) (ne (base64Encode $raw) $data.value) }}{{ sprig_fail "invalid platform database signing key" }}{{ end }}{{ $raw }}` }}
  {{- range $purpose := list "grant" "enrollment-lease" }}
-@@ -68,47 +44,40 @@ template {
+@@ -68,47 +44,35 @@ template {
  {{- end -}}
  {{- $name := "openbao-platform-controller" -}}
  {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
@@ -18678,7 +19281,6 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
 +{{- $migrationPort := 21444 -}}
 +{{- $migrationMount := "/var/run/iori/cnpg-migration-stage" -}}
  {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
-+{{- $kubelet := include "iori.platform.openbao.kindKubelet" (dict "root" . "backend" $apiBackend) | mustFromJson -}}
  {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
  {{- $namespace := "prt-openbao" -}}
 -{{- $image := .Values.adapterImage -}}
@@ -18704,10 +19306,6 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
 -      "socketPath" $socketPath "socketFile" "auditor.sock" "authPath" $authPath) -}}
 -{{- $writerHCL := include "iori.platform.openbao.agentHCL" (dict "name" $writerRole "uid" $uid "trustPath" $trustPath
 -      "socketPath" $writerSocketPath "socketFile" "writer.sock" "authPath" $authPath) -}}
-+{{- if $kubelet }}
-+{{ include "iori.platform.openbao.kindKubeletRBAC" $kubelet }}
-+---
-+{{- end }}
 +{{- if $databaseV2 }}
  apiVersion: v1
  kind: ConfigMap
@@ -18728,7 +19326,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
  apiVersion: v1
  kind: ServiceAccount
  metadata:
-@@ -123,7 +92,7 @@ metadata:
+@@ -123,7 +87,7 @@ metadata:
  rules:
    - apiGroups: [""]
      resources: [namespaces]
@@ -18737,7 +19335,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
      verbs: [get]
  ---
  apiVersion: rbac.authorization.k8s.io/v1
-@@ -175,7 +144,10 @@ spec:
+@@ -175,7 +139,10 @@ spec:
      metadata:
        labels: {{- toYaml $labels | nindent 8 }}
        annotations:
@@ -18749,7 +19347,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
      spec:
        serviceAccountName: {{ $name }}
        automountServiceAccountToken: false
-@@ -187,59 +159,13 @@ spec:
+@@ -187,59 +154,13 @@ spec:
          fsGroup: {{ $uid }}
          seccompProfile:
            type: RuntimeDefault
@@ -18814,7 +19412,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
          - name: controller
            image: {{ $image | quote }}
            imagePullPolicy: IfNotPresent
-@@ -248,12 +174,17 @@ spec:
+@@ -248,12 +169,17 @@ spec:
              - name: http
                containerPort: 8080
                protocol: TCP
@@ -18837,7 +19435,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
            readinessProbe:
              httpGet:
                path: /readyz
-@@ -276,8 +207,18 @@ spec:
+@@ -276,8 +202,14 @@ spec:
            env:
              - name: IORI_CERTIFICATE_PROFILE
                value: {{ .Values.certificateProfile | quote }}
@@ -18851,14 +19449,10 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
 +            {{- end }}
 +            {{- if $migrationStage }}
 +            - {name: IORI_CNPG_MIGRATION_STAGE_PROFILE, value: {{ printf "%s/profile.json" $migrationMount | quote }}}
-+            {{- end }}
-+            {{- if $kubelet }}
-+            - {name: IORI_KIND_KUBELET_NODE, value: {{ $kubelet.name | quote }}}
-+            - {name: IORI_KIND_KUBELET_NODE_UID, value: {{ $kubelet.uid | quote }}}
              {{- end }}
              - name: IORI_CONTROLLER_POD_NAME
                valueFrom: {fieldRef: {fieldPath: metadata.name}}
-@@ -286,43 +227,71 @@ spec:
+@@ -286,43 +218,71 @@ spec:
              {{- if $databaseV2 }}
              - {name: IORI_OPENBAO_DATABASE_CONTROLLER_PROFILE, value: /var/run/iori/database-v2/controller.json}
              - {name: IORI_OPENBAO_V2_AUTHORITY_PROFILE, value: /var/run/iori/database-v2/authority.json}
@@ -18946,7 +19540,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
          {{- end }}
          {{- if $databaseV2 }}
          - name: database-v2-agent-auth
-@@ -339,24 +308,28 @@ spec:
+@@ -339,24 +299,28 @@ spec:
                - configMap:
                    name: openbao-database-v2-runtime
                    optional: true
@@ -18976,7 +19570,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
          {{- end }}
          - name: ca-api
            projected:
-@@ -390,51 +363,106 @@ spec:
+@@ -390,51 +354,106 @@ spec:
                    audience: "iori://kind/iori-database-pki-writer"
                    expirationSeconds: 600
                    path: writer-token
@@ -19101,7 +19695,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
  ---
  apiVersion: v1
  kind: Service
-@@ -445,10 +473,7 @@ spec:
+@@ -445,10 +464,7 @@ spec:
    type: ClusterIP
    selector: {{- toYaml $labels | nindent 4 }}
    ports:
@@ -19113,7 +19707,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..a0f8a53339dc9a30b6e0a68fba82b278
  {{- end }}
  ---
  apiVersion: networking.k8s.io/v1
-@@ -460,34 +485,52 @@ spec:
+@@ -460,34 +476,52 @@ spec:
    podSelector:
      matchLabels: {{- toYaml $labels | nindent 6 }}
    policyTypes: [Ingress, Egress]
@@ -20468,13 +21062,12 @@ index 65832331d71f9c8c18edeffdd43a9252127333e3..6e80329a5a6a176824f01a077b3f2357
      def test_rejects_wrong_identity_or_uncertain_bootstrap(self):
          self.render(release="foreign", error="install openbao in prt-openbao")
 diff --git a/deploy/platform/openbao/values.yaml b/deploy/platform/openbao/values.yaml
-index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87d45961f7 100644
+index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..988e9985f0afe7bfe310b70f0e7177fa6f61fb28 100644
 --- a/deploy/platform/openbao/values.yaml
 +++ b/deploy/platform/openbao/values.yaml
-@@ -1,13 +1,13 @@
+@@ -1,13 +1,12 @@
 -adapterImage: ''
  certificateProfile: iori-base
-+kindKubeletServing: false
  vaultOrigin: https://openbao.prt-openbao.svc.cluster.local:8200
  certManagerServiceAccount: cert-manager
  runtime:
@@ -20487,7 +21080,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
    fullnameOverride: openbao
    global:
      tlsDisable: false
-@@ -151,7 +151,7 @@ openbao:
+@@ -151,7 +150,7 @@ openbao:
              - configMap:
                  name: openbao-database-v2-runtime
                  optional: true
@@ -20496,7 +21089,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
              - configMap:
                  name: openbao-native-audit-client
                  optional: true
-@@ -203,7 +203,7 @@ openbao:
+@@ -203,7 +202,7 @@ openbao:
      extraInitContainers:
        - name: install-openbao-hook
          image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
@@ -20505,7 +21098,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
          imagePullPolicy: IfNotPresent
          args:
            - install-openbao-hook
-@@ -226,7 +226,7 @@ openbao:
+@@ -226,7 +225,7 @@ openbao:
              readOnly: true
        - name: prepare-openbao-tls
          image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
@@ -20514,7 +21107,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
          imagePullPolicy: IfNotPresent
          args:
            - openbao-tls
-@@ -258,7 +258,7 @@ openbao:
+@@ -258,7 +257,7 @@ openbao:
      extraContainers:
        - name: openbao-tls
          image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
@@ -20523,7 +21116,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
          imagePullPolicy: IfNotPresent
          args:
            - openbao-tls
-@@ -352,14 +352,6 @@ openbao:
+@@ -352,14 +351,6 @@ openbao:
                - protocol: TCP
                  port: 8200
              from:
@@ -20538,7 +21131,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
                - podSelector:
                    matchLabels:
                      app.kubernetes.io/name: openbao-server-test
-@@ -385,13 +377,6 @@ openbao:
+@@ -385,13 +376,6 @@ openbao:
                    matchLabels:
                      app.kubernetes.io/name: iori-controller
                      app.kubernetes.io/instance: iori-controller
@@ -20552,7 +21145,7 @@ index d727d8e9f0016ca8a26559ad87a777e9f7ce8a29..0be6858ff1824eef28ae2316d8e57f87
                - namespaceSelector:
                    matchLabels:
                      kubernetes.io/metadata.name: prt-cert-manager
-@@ -405,17 +390,6 @@ openbao:
+@@ -405,17 +389,6 @@ openbao:
                  podSelector:
                    matchLabels:
                      app.kubernetes.io/name: openbao-platform-controller
@@ -23229,7 +23822,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7e281dfbb8a51407ebae940617cf266e
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876ce3668021 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1cf2fbcfe 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,6 +1,10 @@
@@ -23332,19 +23925,19 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876c
 -helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string runtime.image="$IORI_ADAPTER_IMAGE" --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE" --set-string certificateProfile=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database --set cnpgWriterFence.enabled=true --set-string cnpgWriterFence.installationId=iori-mvp --set-string cnpgWriterFence.controlPlaneNode=iori-rollout-control-plane
 -helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set managedQualification.enabled=true --set managedQualification.kindAudit=true
 -helm install --create-namespace --wait --timeout 10m zot ../../platform/helm/iori-zot-0.2.0.tgz -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string carrierDigest="$IORI_CARRIER_DIGEST"
-+helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string certificateProfile=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database --set kindKubeletServing=true --set-string openbao.server.extraEnvironmentVars.IORI_NATIVE_JOBS=true --set-string openbao.server.extraEnvironmentVars.IORI_NATIVE_MIGRATION_BROKER=true
++helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string certificateProfile=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_NATIVE_JOBS=true --set-string openbao.server.extraEnvironmentVars.IORI_NATIVE_MIGRATION_BROKER=true
 +helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set managedQualification.enabled=true --set managedQualification.kindAudit=true --set managedQualification.migrationBrokerCustody=true
 +helm install --create-namespace --wait --timeout 10m zot ../../platform/helm/iori-zot-0.2.0.tgz -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string carrierDigest="$IORI_CARRIER_DIGEST"
  helm install --create-namespace --wait --timeout 10m envoy ../../platform/helm/iori-envoy-0.2.0.tgz -n prt-envoy --no-hooks --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string gateway-helm.global.images.envoyGateway.image="$IORI_ENVOY_GATEWAY_IMAGE"
 -helm install --create-namespace --wait --timeout 10m iori-observability ../../platform/helm/iori-observability-0.2.0.tgz -n prt-observability --server-side=false --set-string adapterImage="$IORI_ADAPTER_IMAGE"
-+helm install --create-namespace --wait --timeout 10m iori-observability ../../platform/helm/iori-observability-0.2.0.tgz -n prt-observability --server-side=false --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set kubeletWorkloadUsage.enabled=true
++helm install --create-namespace --wait --timeout 10m iori-observability ../../platform/helm/iori-observability-0.2.0.tgz -n prt-observability --server-side=false --set kubeletWorkloadUsage.enabled=true --set kubeletWorkloadUsage.kindNodeCertificate=true
  helm install --create-namespace --wait --timeout 15m iori-kyverno ../../platform/helm/iori-kyverno-0.2.0.tgz -n prt-kyverno -f ../../platform/kyverno/registry-helper.yaml --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string "kyverno.admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"
 -helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
 -helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 -helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
 +helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
 +helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
-+helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true --set-string kindApplication.workloadUsageSource=cadvisor --set nativeJobs.enabled=true --set databaseOrder.migrationBrokerCustody=true
++helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true --set nativeJobs.enabled=true --set databaseOrder.migrationBrokerCustody=true
  ```
 
  Перед завершением установки `trust-manager` Helm ждёт проверочный Pod `trust-manager-startupapicheck`. Штатная проверка `/readyz` обращается к самому Pod контроллера. Для следующего релиза нужен доступ через `trust-manager.prt-trust-manager.svc:443`. Поэтому проверочный Pod сверяет предъявленный TLS-сертификат с публичным `tls.crt` и отправляет напрямую вебхуку пробный `AdmissionReview` с `dryRun: true` для `trust-openbao-root`. Он проверяет разрешение и UID ответа, не создаёт Bundle и не получает токен ServiceAccount, закрытый ключ или права Kubernetes. На повторные попытки при временной сетевой ошибке отведено 60 секунд. Helm удаляет Pod при успехе и оставляет его для диагностики при отказе. Прохождение запроса от API-сервера и синхронизацию Bundle проверяют при установке OpenBao и при приёмке.
@@ -23385,15 +23978,15 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876c
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
  При недоступности Bundle проверьте `Synced`, UID владельца целевой ConfigMap и `status.conditions` у Issuer. При расхождении отпечатков контроллер снимает готовность, существующие CA не перезаписываются. Текущая схема не предусматривает автоматическую смену корня или замещение утраченного ключа выпуска. Перевыпуск рабочих сертификатов обслуживает cert-manager.
-@@ -164,30 +181,59 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
+@@ -164,30 +181,61 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
  В релизе `iori-observability` сначала запускается оператор Victoria. Его вебхук использует сертификат cert-manager, проверку с `failurePolicy: Fail` и цепочку доверия OpenBao. После готовности оператора Helm создаёт VLSingle и VMSingle через `post-install`. Параметр `--server-side=false` задаёт создание через POST. Если после проверки имени другой процесс успел создать объект с тем же именем, Helm завершится с конфликтом и сохранит появившийся объект. Эти два объекта и ограничивающая входящий трафик NetworkPolicy сохраняются при удалении релиза. Очистка самого кластера Kind уничтожает его локальные тома. Не используйте этот способ для сохранения журналов между разными кластерами.
 
 +С формата v78 оператор Victoria также получает один `VMAgent`, один `VMNodeScrape` и два системных `VMPodScrape` через тот же декларативный механизм Helm. Для них нужны образы `vmagent` v1.158.0 и `config-reloader` v0.76.0 из Docker Hub с дайджестами из таблицы выше. Установка не добавляет отдельный релиз, Job или контейнер в PostgreSQL.
 +
-+Для CPU и памяти vmagent раз в 10 секунд читает `/metrics/cadvisor` с внутреннего IP узла на порту `10250`. Используется штатный токен ServiceAccount с `get nodes/metrics` и проверкой сертификата через Kubernetes CA. Доступ к `nodes/proxy` у него отсутствует. В этом профиле сборщик журналов больше не монтирует каталог `/sys/fs/cgroup`. Фильтр оставляет только суммарные измерения корневой cgroup каждого Pod и время её создания. Проверка UID и времени жизни Pod исключает смешение соседних реплик и прошлых запусков. Показания доступны командой `iori top env/ENV_ID --resources`.
++vmagent раз в 10 секунд опрашивает kubelet по HTTPS на внутреннем IP узла и порту `10250` по пути `/metrics/cadvisor`. Для обнаружения нужны `list,watch nodes`, для чтения метрик — `get nodes/metrics`. vmagent использует проецируемый токен ServiceAccount. Доступа к `nodes/proxy` нет. Фильтр оставляет UID Pod и показатели CPU, памяти, блочного ввода-вывода и сети. При чтении Iori сверяет UID и время жизни Pod.
 +
-+На чистом Kind параметр `serverTLSBootstrap` включает запрос и ротацию серверной пары kubelet. В релизе OpenBao Helm закрепляет UID и имя единственного узла и сверяет InternalIP с адресом Kubernetes API. Существующий платформенный контроллер подтверждает только свежий запрос `kubernetes.io/kubelet-serving` от этого узла с его DNS-именем, IP и назначением server auth. Политика допуска сверяет текущий Node при подтверждении. Выпуск остаётся у штатного подписанта Kubernetes. Закрытый ключ kubelet остаётся на узле. Контроллер не получает ключ CA или право выдавать клиентские сертификаты. После замены узла нужно повторить установку на чистом Kind. Для многоузлового кластера потребуется штатный механизм подтверждения его провайдера.
++В одноузловом профиле Kind kubelet уже создал серверный сертификат с именем узла в DNS SAN. Helm закрепляет имя и UID Node в профиле vmagent. vmagent запускается на этом узле, читает только его публичный файл `/var/lib/kubelet/pki/kubelet.crt` и проверяет цепочку и DNS-имя через `serverName`. Каталог PKI и закрытый ключ в Pod не монтируются. При замене узла профиль требует новой установки. Другие кластеры со своим доверенным центром сертификации и IP SAN используют обычный профиль. Iori не запрашивает и не одобряет CSR kubelet.
 +
 +Для пользовательских Job первым включается профиль миграций в OpenBao. Затем CNPG устанавливает политику для исполнителя SQL. При установке Iori чарт проверяет владельцев обоих правил и привязывает миграцию к UID исполнителя. Приложение не получает учётные данные исполнителя миграций. Для доступа к заказанной базе cert-manager дополнительно выпускает клиентские сертификаты репликации и миграций. Проверка приёмки сверяет их назначения и привязки отдельно от серверного сертификата.
 +
@@ -23405,25 +23998,30 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876c
 +
 +Во время приёмки `verify-kind-pki.py` проверяет каждый системный сервер на порту `9187`, его действующий сертификат, владельца Pod и результат штатного SQL-запроса `pg_is_in_recovery()`. Затем он ожидает до 100 секунд свежую пару `up=1` и `cnpg_pg_replication_in_recovery` в VMSingle по UID каждого Pod. Проверка повторяет чтение ролей и UID после сбора. Во время смены первичного экземпляра проверка требует повторного запуска после стабилизации.
 +
-+В VictoriaMetrics попадают ряды `cnpg_*` с именем кластера, ролью экземпляра и UID Pod. Внутри `prt-observability` агент отправляет их на `/api/v1/write` VMSingle по HTTP. Сетевые политики ограничивают доступ к порту. Пользователь читает статистику своей базы через [`top database`](cli.md#статистика-postgresql). Системные базы в этом интерфейсе недоступны.
++В VictoriaMetrics попадают ряды `cnpg_*` с именем кластера, ролью экземпляра и UID Pod. Внутри `prt-observability` агент отправляет их на `/api/v1/write` VMSingle по HTTPS с проверкой CA и имени сервера. Сетевые политики ограничивают доступ к порту. Пользователь читает статистику своей базы через [`top database`](cli.md#статистика-postgresql). Системные базы в этом интерфейсе недоступны.
 +
 +Для одобренного заказа Iori API проверяет `readEnvironment` и `readRevisionStatus`. Через защищённое соединение статуса заказа API запрашивает у владельца подтверждённую публикацию и текущий primary. Владелец использует существующую учётную запись `prt-cnpg/iori-cnpg-item-reader` с дополнительным правом `get` на Pod в `prt-cnpg`. Читать произвольные журналы, перечислять Pod и обращаться к Secret она не может. Проверяются UID объектов Cluster, Database и Pod, владелец Pod, роль, время назначения primary и запуска контейнера. Iori API не получает токен этой учётной записи.
 +
-+Одним запросом через закрытый сервис чтения API запрашивает в VictoriaMetrics семь рядов базы `application`. Клиент передаёт только окружение, имя заявки и временной диапазон. Выбор имени кластера, Pod и произвольного выражения клиенту недоступен. Во время смены владельца, назначения контроллера или primary весь результат отбрасывается. Перед ответом API повторно проверяет актуальность заказа и полномочий пользователя. Проверка в сценарии `database` требует свежих замеров всех семи показателей и ненулевого размера базы.
++Iori API запрашивает семь рядов базы `application` напрямую через `/api/v1/export` VictoriaMetrics. Клиент передаёт только окружение, имя заявки и временной диапазон. Выбор имени кластера, Pod и произвольного выражения клиенту недоступен. Во время смены владельца, назначения контроллера или primary весь результат отбрасывается. Перед ответом API повторно проверяет актуальность заказа и полномочий пользователя. Проверка в сценарии `database` требует свежих замеров всех семи показателей и ненулевого размера базы.
 +
  С формата v71 управляемый HTTPS-маршрут получает уникальную отметку при создании. Контроллер сверяет Gateway и HTTPRoute, затем сохраняет привязку к аккаунту, проекту, приложению и окружению в `prt-observability/iori-observation-registry`. Он может читать и обновлять только эту ConfigMap в пространстве наблюдаемости. Helm сохраняет реестр при удалении релиза. При повторной установке чарт проверяет владельца и останавливается, если хранилища сохранились без реестра. Резервная копия хранилищ должна включать соответствующий реестр, чтобы номера клиентов VictoriaLogs не достались другим приложениям.
 
- Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Для новых файлов задан интервал поиска в одну секунду. Для этого у него есть доступ только на чтение к каталогу узла `/var/log/pods`, а также `list` и `watch` для Pod и Node. Фильтр выбирает стандартный вывод прокси по меткам. Соседний контейнер `observation-collector` получает по локальному HTTP только разрешённые поля, проверяет привязку и отправляет записи в VictoriaLogs и счётчики в VictoriaMetrics. У этого контейнера нет токена Kubernetes и тома с журналами узла. В записи нет пути, параметров запроса, тела или заголовков HTTP.
+-Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Для новых файлов задан интервал поиска в одну секунду. Для этого у него есть доступ только на чтение к каталогу узла `/var/log/pods`, а также `list` и `watch` для Pod и Node. Фильтр выбирает стандартный вывод прокси по меткам. Соседний контейнер `observation-collector` получает по локальному HTTP только разрешённые поля, проверяет привязку и отправляет записи в VictoriaLogs и счётчики в VictoriaMetrics. У этого контейнера нет токена Kubernetes и тома с журналами узла. В записи нет пути, параметров запроса, тела или заголовков HTTP.
++Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Он получает доступ на чтение к каталогу `/var/log/pods` и операции `list` и `watch` для Pod и Node. Конфигурация Vector сверяет источник, отметку маршрута и привязку из реестра. В VictoriaLogs передаются метод, код ответа, время обработки и объём данных без пути, параметров, тела и заголовков HTTP. Частоту запросов и ошибок за интервал Iori вычисляет по этим записям через `/select/logsql/stats_query_range`.
 
+-Доставка ConfigMap через kubelet может отставать от первых запросов. Сборщик хранит в памяти до 512 ещё не привязанных событий на узел, до 128 на отметку маршрута, не дольше двух минут от начала запроса. До проверки привязки они не попадают в хранилища. Время события берётся из поля `request_start` Envoy. Время записи CRI служит верхней границей при проверке события. Счётчик обновляется при обработке. Переполнение, перезапуск или недоступность хранилища могут привести к пропускам. В журнале сборщика ищите `observation collector dropped data` и счётчики `invalid_events`, `unbound_events`, `failed_log_events`, `discarded_metric_events`.
 +В том же DaemonSet Vector собирает `stdout` и `stderr` контейнера `app` в пространствах аккаунтов. Для контейнера Deployment контроллер Iori сопоставляет фактическое создание Pod, подписанное свидетельство допуска, подтверждение WAL и текущее назначение. Он публикует краткосрочную привязку UID в существующем реестре. Так можно получить сообщения о сбое запуска до перехода Pod в Ready. API чтения проверяет `readApplicationLogs` и окружение.
-+
+
+-Запросы пользователя идут через Iori API. Для частного сервиса чтения cert-manager выпускает `tls-iori-observability-query-server` от существующего CA `backend-servers`. Сервис проверяет клиентскую цепочку и идентификатор сертификата `tls-iori-api-to-proxy-client`. Пользователю нужны только [команды консоли](cli.md#частота-запросов-и-ошибок-http). В приёмке сценарий `web` сверяет конкретный ответ HTTPS с записью ingress, затем проверяет обе серии HTTP. Сборщик и сервис чтения получают проекции независимо. Проверка отводит две минуты на доставку привязки и ещё два шага по 15 секунд на измерения. Если обе проверки прошли, ожидание сразу завершается. По строкам `TIMING web_observation` видны число событий, точное совпадение с запросом, число точек обеих серий и результат проверки частот. Проверка не охватывает загрузку CPU, памяти, диска и сети.
 +Vector берёт сообщения из CRI и сопоставляет путь файла, имя и UID Pod с подтверждённой записью. Он отправляет их напрямую в VictoriaLogs. Номера `AccountID` и `ProjectID` берутся из реестра. Поля внутри сообщения приложения не могут изменить получателя. Для индексации потока используются кластер, аккаунт, проект, приложение, окружение и источник. Имя Pod, UID, контейнер и поток вывода остаются полями записи. Одна запись ограничена 4096 байтами UTF-8 после обработки Vector. Очень длинные исходные строки сверх лимита разбора 32768 байт могут теряться.
 +
 +До появления привязки Vector держит ранние сообщения в памяти узла до 90 секунд в пределах 8 МиБ. Затем он один раз проверяет привязку повторно. Без подтверждения владельца запись отбрасывается. Перезапуск Vector и переполнение буфера также могут приводить к пропускам. Сценарий `bindings` сверяет имя проверенного Pod и точную строку запуска через `logs env/ENV_ID --source app`.
 +
- Доставка ConfigMap через kubelet может отставать от первых запросов. Сборщик хранит в памяти до 512 ещё не привязанных событий на узел, до 128 на отметку маршрута, не дольше двух минут от начала запроса. До проверки привязки они не попадают в хранилища. Время события берётся из поля `request_start` Envoy. Время записи CRI служит верхней границей при проверке события. Счётчик обновляется при обработке. Переполнение, перезапуск или недоступность хранилища могут привести к пропускам. В журнале сборщика ищите `observation collector dropped data` и счётчики `invalid_events`, `unbound_events`, `failed_log_events`, `discarded_metric_events`.
-
- Запросы пользователя идут через Iori API. Для частного сервиса чтения cert-manager выпускает `tls-iori-observability-query-server` от существующего CA `backend-servers`. Сервис проверяет клиентскую цепочку и идентификатор сертификата `tls-iori-api-to-proxy-client`. Пользователю нужны только [команды консоли](cli.md#частота-запросов-и-ошибок-http). В приёмке сценарий `web` сверяет конкретный ответ HTTPS с записью ingress, затем проверяет обе серии HTTP. Сборщик и сервис чтения получают проекции независимо. Проверка отводит две минуты на доставку привязки и ещё два шага по 15 секунд на измерения. Если обе проверки прошли, ожидание сразу завершается. По строкам `TIMING web_observation` видны число событий, точное совпадение с запросом, число точек обеих серий и результат проверки частот. Проверка не охватывает загрузку CPU, памяти, диска и сети.
++Для PostgreSQL Vector принимает только диагностические сообщения разрешённых типов от экземпляра CNPG, связанного с заказом. Во входной записи проверяются контейнер, UID Pod, пользователь базы и SQLSTATE. Вместо исходного SQL, параметров и текста СУБД сохраняются код и безопасное описание ошибки. При чтении дополнительно проверяются идентификатор базы и интервал владения.
++
++После проверки прав пользователя Iori API сам строит селекторы для VictoriaLogs и VictoriaMetrics. Для каждой выборки журналов API читает по имени единственную ConfigMap `iori-observation-registry`, сверяет её UID и проект, затем передаёт пару числовых идентификаторов хранилищу. При ошибке чтения запрос завершается без обращения к общему разделу. Право обновлять реестр остаётся у контроллера. Клиенту доступны [команды консоли](cli.md#частота-запросов-и-ошибок-http). Произвольные запросы LogsQL и MetricsQL через Iori не принимаются.
++
++cert-manager выпускает `tls-victoria-logs-server` и `tls-victoria-metrics-server` для DNS-имён соответствующих Service. Vector, vmagent и Iori API используют доверие `trust-backend-servers` и проверяют имя узла. Сетевые политики ограничивают доступ к портам 9428 и 8428. Сценарий `web` проверяет ответ HTTPS, точное совпадение с записью ingress и обе серии HTTP. Для диагностики служат строки `TIMING web_observation`. Проверка kubelet и фактического поступления рядов в VMSingle входит в `verify-kind-pki.py`.
 
  ### Имена и границы доступа
 
@@ -23449,7 +24047,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876c
 
  ### DNS для обращений к владельцу WAL
 
-@@ -205,22 +251,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
+@@ -205,22 +253,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
  В профиле с отдельным [хранилищем аудита OpenBao](../product/production/openbao-platform.md) к StatefulSet подключается PVC `audit` на 2 GiB с доступом ReadWriteOnce. Проверьте состояние `Bound` и отдельный том `data` для PebbleDB. Установочный контейнер создаёт закрытый каталог на диске аудита. Журнал не нужно передавать в консоль пользователя или монтировать вместе с данными OpenBao в Iori.
 
@@ -23483,7 +24081,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876c
 
  ## Приёмка чартов
 
-@@ -232,7 +277,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
+@@ -232,7 +279,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
  python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout
  ```
 
@@ -23492,7 +24090,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..22f1772c0d2016522fbb463535a8876c
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
-@@ -272,11 +317,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -272,11 +319,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Через 45 секунд после успешной проверки всего списка контроллер при очередном опросе начинает следующую полную проверку назначений. Одно чтение списка не продлевает готовность. Ошибка получения списка снимает готовность и останавливает выдачу новых задач. При подтверждённой смене ревизии контроллер приостанавливает выдачу задач для затронутого приложения на время повторного обхода. Остальные приложения продолжают свои проверки. Маркер готовности действует две минуты.
 
@@ -24643,7 +25241,7 @@ index a81c1e45d9c70d829ffa1b83b779d8ca9b422f5a..610728ab7100c54ee3cf600ab3964544
          parser.exit(1, f"{parser.prog}: {error}\n")
      print(f"{digest}  {output}")
 diff --git a/scripts/verify-kind-pki.py b/scripts/verify-kind-pki.py
-index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05c383c6ae 100644
+index 9597d410a9e1ff79b82452b570b75bddefed74f2..3c6c0a3752ece87b3b66cf3d8d3bcd888c744da4 100644
 --- a/scripts/verify-kind-pki.py
 +++ b/scripts/verify-kind-pki.py
 @@ -12,2 +12,3 @@ import http.client
@@ -24654,45 +25252,52 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05
  from contextlib import contextmanager
 +from urllib.parse import urlencode
 
-@@ -60,6 +62,6 @@ NAMESPACE_AUTHORITIES = {
-     "prt-observability": "proxy-client",
+@@ -59,7 +61,7 @@ NAMESPACE_AUTHORITIES = {
+     "prt-kyverno": "zot-server",
+-    "prt-observability": "proxy-client",
 -    "prt-zot": "image-signing zot-server",
 -    "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
++    "prt-observability": "backend-servers",
 +    "prt-zot": "zot-server",
 +    "prt-oci-publish": "application-publisher-client backend-servers image-signing zot-server",
      "prt-iori": (
 -        "application-publisher-client application-publisher-server backend-servers candidate-client "
 +        "application-publisher-client backend-servers candidate-client "
          "controller-client d5-binding-client d5-lease-client iori-postgres iori-signing "
-@@ -68,3 +70,3 @@ NAMESPACE_AUTHORITIES = {
+@@ -68,5 +70,8 @@ NAMESPACE_AUTHORITIES = {
      ),
 -    "prt-kaname": "kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
 +    "prt-kaname": "iori-signing kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
      "prt-openbao": "cnpg-webhook envoy-control kyverno-admission kyverno-cleanup victoria-webhook",
-@@ -74,4 +76,4 @@ MANAGED_ISSUER_NAMESPACE = "prt-openbao"
+ }
++OBSERVABILITY_NAMESPACE = "prt-observability"
++VICTORIA_LOGS = ("vlsingle-iori-observability", 9428, "tls-victoria-logs-server")
++VICTORIA_METRICS = ("vmsingle-iori-observability", 8428, "tls-victoria-metrics-server")
+ IORI_NAMESPACE = "prt-iori"
+@@ -74,4 +79,4 @@ MANAGED_ISSUER_NAMESPACE = "prt-openbao"
  MANAGED_ISSUER_SERVICE = "iori-managed-https-issuer-owner"
 -MANAGED_ISSUER_CERTIFICATE = "tls-iori-managed-https-issuer-server"
 -MANAGED_VAULT_ISSUER = "bao-managed-https-issuer-server"
 +MANAGED_ISSUER_CERTIFICATE = "tls-iori-managed-https-issuer-client"
 +MANAGED_VAULT_ISSUER = "bao-managed-https-issuer-client"
  OPENBAO_SERVING_CA = "openbao-serving-ca"
-@@ -81,2 +83,3 @@ IORI_LISTENERS = (
+@@ -81,2 +86,3 @@ IORI_LISTENERS = (
          ("iori-api.prt-iori.svc.cluster.local", 8443),
 +        ("iori-api.prt-iori.svc.cluster.local", 18443),
          ("iori-api-private.prt-iori.svc.cluster.local", 9443),
-@@ -100,2 +103,4 @@ IORI_LISTENERS = (
+@@ -100,2 +106,4 @@ IORI_LISTENERS = (
  )
-+DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 22, "peer": 3, "signer": 13, "ca": 1}
++DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 23, "peer": 3, "signer": 13, "ca": 1}
 +NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=54, signer=14)
  POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
-@@ -157,4 +162,4 @@ def openbao_bundle_plan():
+@@ -157,4 +165,4 @@ def openbao_bundle_plan():
          "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", {"prt-envoy", "prt-iori", "prt-kaname", "prt-openbao"}),
 -        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-cnpg", "prt-iori", "prt-openbao"}),
 -        "trust-kaname-postgres-anchor": ("kaname-postgres.anchor.crt", "ca.crt", {"prt-openbao"}),
 +        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-cnpg", "prt-iori", "prt-observability", "prt-openbao"}),
 +        "trust-kaname-postgres-anchor": ("kaname-postgres.anchor.crt", "ca.crt", {"prt-observability", "prt-openbao"}),
      }
-@@ -412,5 +417,5 @@ def verify(objects, requests, public, managed=None):
+@@ -412,5 +420,5 @@ def verify(objects, requests, public, managed=None):
      leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
 -    require(len(authorities) == len(set(authorities.values())) == 25 and
 +    require(len(authorities) == len(set(authorities.values())) == 24 and
@@ -24700,12 +25305,19 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05
 -    require(count == {"client": 49, "server": 24, "peer": 3, "signer": 11, "ca": 1}, "unexpected certificate roles")
 +    require(count == NATIVE_JOB_CERTIFICATE_ROLES, "unexpected certificate roles")
      print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
-@@ -597,6 +602,218 @@ def pinned_tls13_context(root):
+@@ -597,42 +605,261 @@ def pinned_tls13_context(root):
 
 -def verify_managed_issuer_listener(kube, read, leaves, root):
 -    name = MANAGED_ISSUER_SERVICE
 -    verify_private_listener(kube, read, leaves, root, MANAGED_ISSUER_NAMESPACE, name, MANAGED_ISSUER_CERTIFICATE,
 -                            {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}, "https", "h2")
+-
+-
+-def verify_observation_listener(kube, read, leaves, root):
+-    selector = {"app.kubernetes.io/instance": "iori-observability",
+-                "app.kubernetes.io/part-of": "iori-observability", "app.kubernetes.io/component": "query"}
+-    verify_private_listener(kube, read, leaves, root, "prt-observability", "iori-observability-query",
+-                            "tls-iori-observability-query-server", selector, "queries", "http/1.1")
 +def verify_managed_issuer_client(read, leaves):
 +    namespace, name = MANAGED_ISSUER_NAMESPACE, MANAGED_ISSUER_SERVICE
 +    leaf = leaves[namespace, MANAGED_ISSUER_CERTIFICATE]
@@ -24810,17 +25422,22 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05
 +            {"type": "Hostname", "address": meta["name"]} in status["addresses"] and
 +            status["daemonEndpoints"]["kubeletEndpoint"]["Port"] == 10250 and not meta.get("deletionTimestamp"),
 +            "unexpected kubelet address")
-+    pod = read("deployment", "openbao-platform-controller", "-n", "prt-openbao")["spec"]["template"]["spec"]
-+    controller, = [c for c in pod.get("initContainers", []) + pod["containers"] if c["name"] == "controller"]
-+    env = {e["name"]: e.get("value") for e in controller["env"] if e["name"].startswith("IORI_KIND_KUBELET_")}
-+    require(env == {"IORI_KIND_KUBELET_NODE": meta["name"], "IORI_KIND_KUBELET_NODE_UID": meta["uid"]},
++    agent = read("vmagents.operator.victoriametrics.com", "iori-observability", "-n", "prt-observability")["spec"]
++    require(agent["podMetadata"]["annotations"]["iori.pro-robotech.io/kubelet-node-uid"] == meta["uid"] and
++            agent["nodeSelector"].get("kubernetes.io/hostname") == meta["name"],
 +            "kubelet differs from the Node pinned at installation")
++    pem = "/etc/iori/kubelet.crt"
++    require([v["hostPath"] for v in agent["volumes"] if "hostPath" in v] == [
++                {"path": "/var/lib/kubelet/pki/kubelet.crt", "type": "File"}] and
++            [v["name"] for v in agent["volumes"] if "hostPath" in v] == ["kubelet-serving-public"] and
++            [m for m in agent["volumeMounts"] if m["name"] == "kubelet-serving-public"] == [
++                {"name": "kubelet-serving-public", "mountPath": pem, "readOnly": True}],
++            "vmagent must mount only the public kubelet certificate read-only")
 +    scrape = read("vmnodescrapes.operator.victoriametrics.com", "iori-kubelet-workload-usage",
 +                  "-n", "prt-observability")["spec"]
 +    tls = scrape["tlsConfig"]
 +    require(scrape.get("scheme") == "https" and scrape.get("path") == "/metrics/cadvisor" and
-+            tls.get("caFile") == "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt" and
-+            not tls.get("insecureSkipVerify") and not tls.get("serverName") and
++            tls.get("caFile") == pem and not tls.get("insecureSkipVerify") and tls.get("serverName") == meta["name"] and
 +            scrape.get("bearerTokenFile") == "/var/run/secrets/kubernetes.io/serviceaccount/token",
 +            "vmagent must verify the serving certificate at the kubelet address")
 +    return meta["name"], meta["uid"], addresses[0] + ":10250"
@@ -24867,17 +25484,79 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05
 +    return bool(pods)
 +
 +
-+def victoria_export(port, selector, start, end):
++def victoria_tls_context(public):
++    # verify_trust_distribution matches this CA to trust-backend-servers in prt-observability.
++    ca = x509.load_pem_x509_certificate(public["data"]["backend-servers.ca.crt"].encode("ascii"))
++    context = pinned_tls13_context(ca)
++    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
++    return context
+
+
+-def verify_private_listener(kube, read, leaves, root, namespace, name, certificate, selector, target, protocol):
+-    service = read("service", name, "-n", namespace)
+-    meta, spec = service["metadata"], service["spec"]
+-    require(service.get("apiVersion") == "v1" and service.get("kind") == "Service"
+-            and meta.get("name") == name and meta.get("namespace") == namespace and not meta.get("deletionTimestamp")
+-            and spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None")
+-            and not spec.get("externalIPs") and not spec.get("externalName")
+-            and spec.get("selector") == selector
+-            and spec.get("ports") == [{"name": "https", "port": 443, "targetPort": target, "protocol": "TCP"}],
+-            f"{name} requires the exact private ClusterIP Service")
+-    dns = f"{name}.{namespace}.svc.cluster.local"
+-    leaf = leaves[namespace, certificate].public_bytes(Encoding.DER)
+-    context = pinned_tls13_context(root)
+-    context.set_alpn_protocols([protocol])
+-    with KIND["port_forward"](kube, namespace, f"svc/{name}", 443) as port, \
+-            socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
++def victoria_get(port, service, context, leaves, path, limit):
++    name, remote, certificate = service
++    dns = f"{name}.{OBSERVABILITY_NAMESPACE}.svc"
++    authority = f"{dns}:{remote}"
++    leaf = leaves[OBSERVABILITY_NAMESPACE, certificate].public_bytes(Encoding.DER)
++    with socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+             context.wrap_socket(tcp, server_hostname=dns) as conn:
+-        require(conn.getpeercert(binary_form=True) == leaf and conn.version() == "TLSv1.3"
+-                and conn.selected_alpn_protocol() == protocol, f"{name} did not present its issued TLS identity over {protocol}")
+-        # With TLS 1.3 the peer alert can arrive after the client verifies the server.
+-        try:
+-            conn.recv(1)
+-        except ssl.SSLError as error:
+-            require(error.reason == "TLSV13_ALERT_CERTIFICATE_REQUIRED", f"{name} returned an unexpected TLS alert")
+-        else:
+-            raise KIND["AcceptanceFailure"](f"{name} did not reject a missing client certificate")
+-    print("PASS", dns, f"TLSv1.3 {protocol}, issued serving certificate, missing client certificate rejected")
++        require(conn.getpeercert(binary_form=True) == leaf, f"{authority}: expected the issued {certificate}")
++        conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode("ascii"))
++        with http.client.HTTPResponse(conn) as response:
++            response.begin()
++            endpoint = f"{authority}{path.partition('?')[0]}"
++            require(response.status == 200, f"{endpoint}: unexpected HTTPS status {response.status}")
++            body = response.read(limit + 1)
++            require(len(body) <= limit, f"{endpoint}: HTTPS response exceeds {limit} bytes")
++            return body
++
++
++def verify_victoria_services(kube, read, leaves, public):
++    namespace = OBSERVABILITY_NAMESPACE
++    context = victoria_tls_context(public)
++    for service in (VICTORIA_LOGS, VICTORIA_METRICS):
++        name, remote, certificate = service
++        obj = read("service", name, "-n", namespace)
++        live_object(obj, "v1", "Service", namespace, name)
++        spec = obj["spec"]
++        ports = [port for port in spec["ports"] if port["port"] == remote]
++        require(spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None")
++                and not spec.get("externalIPs") and not spec.get("externalName") and spec.get("selector")
++                and len(ports) == 1 and ports[0].get("protocol") == "TCP",
++                f"{name}: expected a private ClusterIP Service on TCP {remote}")
++        with KIND["port_forward"](kube, namespace, f"svc/{name}", remote) as port:
++            victoria_get(port, service, context, leaves, "/health", 4096)
++        print(f"PASS {name}.{namespace}.svc:{remote} TLSv1.3 /health 200, issued {certificate}")
++
++
++def victoria_export(port, selector, start, end, context, leaves):
 +    query = urlencode({"match[]": selector, "start": start, "end": end})
-+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-+    try:
-+        client.request("GET", "/api/v1/export?" + query)
-+        response = client.getresponse()
-+        raw = response.read(262145)
-+        require(response.status == 200 and len(raw) <= 262144, "metrics export failed or exceeded limit")
-+        return raw
-+    finally:
-+        client.close()
++    return victoria_get(port, VICTORIA_METRICS, context, leaves, f"/api/v1/export?{query}", 262144)
 +
 +
 +def verify_cnpg_metrics(kube, read, leaves, public):
@@ -24909,11 +25588,13 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05
 +    deadline = time.monotonic() + 100
 +    selector = ('{__name__=~"up|cnpg_pg_replication_in_recovery",cluster_id="iori-kind",'
 +                'cnpg_cluster=~"iori-postgres|kaname-postgres"}')
-+    with KIND["port_forward"](kube, "prt-observability", "svc/vmsingle-iori-observability", 8428) as port:
++    name, remote, _ = VICTORIA_METRICS
++    context = victoria_tls_context(public)
++    with KIND["port_forward"](kube, OBSERVABILITY_NAMESPACE, f"svc/{name}", remote) as port:
 +        while True:
 +            end = time.time_ns() // 1_000_000
-+            cnpg = victoria_export(port, selector, start, end)
-+            cgroups = victoria_export(port, usage, start, end)
++            cnpg = victoria_export(port, selector, start, end, context, leaves)
++            cgroups = victoria_export(port, usage, start, end, context, leaves)
 +            if cnpg_metrics_observed(cnpg, targets, start, end) and cadvisor_observed(cgroups, kubelet, targets, start, end):
 +                break
 +            require(time.monotonic() < deadline, "missing fresh exporter, replication or native cAdvisor samples")
@@ -24923,14 +25604,15 @@ index 9597d410a9e1ff79b82452b570b75bddefed74f2..a919b6c31b43dd7176591dde05734e05
 +    require(cnpg_metrics_targets(read) == targets, "CNPG changed during the metrics check")
 +    print(f"PASS {len(targets)} CNPG HTTPS exporters, fresh vmagent scrapes and primary/replica metrics in VMSingle")
 
-@@ -705,4 +922,5 @@ def main():
+@@ -705,4 +932,5 @@ def main():
      verify_native_admission_bundles(read, root)
 -    verify_managed_issuer_listener(kube, read, leaves, root)
+-    verify_observation_listener(kube, read, leaves, root)
 +    verify_managed_issuer_client(read, leaves)
-     verify_observation_listener(kube, read, leaves, root)
++    verify_victoria_services(kube, read, leaves, public)
 +    verify_cnpg_metrics(kube, read, leaves, public)
 
-@@ -712,3 +930,3 @@ if __name__ == "__main__":
+@@ -712,3 +940,3 @@ if __name__ == "__main__":
          main()
 -    except (KIND["AcceptanceFailure"], KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
 +    except (KIND["AcceptanceFailure"], KeyError, ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError) as error:

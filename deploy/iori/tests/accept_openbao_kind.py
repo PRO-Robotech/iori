@@ -1498,11 +1498,11 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "d272c4a2e092f8bfd674c906446035dc008ca7a5352b066da6871c44e981d672"
+CERTIFICATE_BINDINGS_SHA256 = "7d15e2c13cbd8fa8487318b5cbecd457b1e8ebaea142e63b1483ac5fd9ed5c76"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "eea64d43725d8c08b05f866ee5f58cc4cbd2ee6669ff48da9fbe4517a5264e5d"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "ca6119700c579f542925e8903f537d5ccf9f2dfffefe072a8f35ad340a9136ae"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "fd1dab91fa5ca67a25f2fdf4b9d390a3b0244171ec99b45e6dbdd157e8978846"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "5fe746c0c4c3c18ac415f5f814b138f9e88f7ac9104925f91c1c93e2f46450c0"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -2656,7 +2656,7 @@ def verify_trust_manager_identity(pair):
 
 def verify_installed_certificates(items, managed=None, *, database=False, native_jobs=True):
     counts = {"prt-iori": 34, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
-              "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 2, "prt-kyverno": 2}
+              "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 3, "prt-kyverno": 2}
     if database:
         counts.update({"prt-iori": 51, "prt-cnpg": 9, "prt-openbao": 10})
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
@@ -2699,7 +2699,8 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
         if ns == "prt-observability":
             expected = {
                 "tls-victoria-operator-webhook-server": ("bao-victoria-webhook", "iori-victoria-operator-validation"),
-                "tls-iori-observability-query-server": ("bao-iori-observability-query-server", "tls-iori-observability-query-server"),
+                "tls-victoria-logs-server": ("bao-victoria-logs-server", "tls-victoria-logs-server"),
+                "tls-victoria-metrics-server": ("bao-victoria-metrics-server", "tls-victoria-metrics-server"),
             }
             require(expected.get(name) == (ref["name"], spec["secretName"]), "unexpected observability server identity")
         usage = set(spec.get("usages", ())) & {"client auth", "server auth"}

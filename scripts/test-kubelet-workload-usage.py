@@ -248,23 +248,14 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
         self.assertEqual(node_scrape["spec"]["sampleLimit"], 4000)
         self.assertEqual(node_scrape["spec"]["max_scrape_size"], "16MiB")
 
-    def test_helm_selects_the_cadvisor_reader_without_replacing_api_trust(self):
+    def test_api_uses_native_victoria_without_a_second_query_service(self):
         values = self.charts.iori_inputs()
-
-        def workload_config(rendered):
-            config = rendered["ConfigMap", "iori-api-config"]["data"]["config.json"]
-            return json.loads(config)["runtime"]["workloadUsage"]
-
-        default = workload_config(self.charts.render("iori", values=values))
-        self.assertNotIn("source", default)
-        for source in ("cadvisor", "arbitrary"):
-            with self.subTest(source=source):
-                profile = values["kindApplication"] | {"workloadUsageSource": source}
-                selected = values | {"kindApplication": profile}
-                if source == "cadvisor":
-                    self.assertEqual(workload_config(self.charts.render("iori", values=selected)), default | {"source": source})
-                else:
-                    self.charts.render("iori", values=selected, error="kindApplication.workloadUsageSource must be empty or cadvisor")
+        rendered = self.charts.render("iori", values=values)
+        config = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])["runtime"]
+        self.assertNotIn("workloadUsage", config)
+        self.assertEqual(config["victoria"]["clusterId"], "iori-kind")
+        self.assertEqual(config["victoria"]["caFile"], "/var/run/iori/api/backend-servers-ca.crt")
+        self.assertTrue(config["victoria"]["configMapUid"])
 
     @unittest.skipUnless(AGENT and VICTORIA, "set VMAGENT_BIN and VICTORIAMETRICS_BIN to the pinned local binaries")
     def test_real_vmagent_discovers_only_trusted_kubelet_and_exact_pod_cgroups(self):

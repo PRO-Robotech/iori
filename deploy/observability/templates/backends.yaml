@@ -8,6 +8,22 @@ spec:
   replicaCount: 1
   retentionPeriod: 7d
   disableSelfServiceScrape: true
+  {{- if .Values.managedObservations }}
+  extraArgs:
+    tls: "true"
+    tlsMinVersion: TLS13
+    tlsCertFile: /etc/iori/tls/tls.crt
+    tlsKeyFile: /etc/iori/tls/tls.key
+  volumes:
+    - name: serving-tls
+      secret:
+        secretName: tls-victoria-logs-server
+        defaultMode: 0440
+        items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+  volumeMounts:
+    - {name: serving-tls, mountPath: /etc/iori/tls, readOnly: true}
+  useStrictSecurity: true
+  {{- end }}
   serviceSpec:
     useAsDefault: true
     spec:
@@ -46,10 +62,25 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   replicaCount: 1
-  # Match the Pod ingress port with the metrics Service port used by Vector and Envoy.
   port: "8428"
   retentionPeriod: 7d
   disableSelfServiceScrape: true
+  {{- if .Values.managedObservations }}
+  extraArgs:
+    tls: "true"
+    tlsMinVersion: TLS13
+    tlsCertFile: /etc/iori/tls/tls.crt
+    tlsKeyFile: /etc/iori/tls/tls.key
+  volumes:
+    - name: serving-tls
+      secret:
+        secretName: tls-victoria-metrics-server
+        defaultMode: 0440
+        items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+  volumeMounts:
+    - {name: serving-tls, mountPath: /etc/iori/tls, readOnly: true}
+  useStrictSecurity: true
+  {{- end }}
   serviceSpec:
     useAsDefault: true
     spec:

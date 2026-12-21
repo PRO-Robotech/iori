@@ -23,7 +23,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = runpy.run_path(str(ROOT / "scripts/test-managed-observation-collector.py"))
+FIXTURE = runpy.run_path(str(ROOT / "scripts/test-managed-vector.py"))
 RENDER = FIXTURE["ManagedObservationCollectorTests"]
 VECTOR = FIXTURE["VECTOR"]
 VLOGS = os.environ.get("VICTORIALOGS_BIN")
@@ -152,7 +152,10 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
         self.assertTrue(endpoint.query.endswith("_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source"))
         self.assertNotIn("dangerously_allow_unconfined_template_resolution", sink)
         api = yaml.safe_load((ROOT / "deploy/iori/files/kind/api.yaml").read_text())["runtime"]
-        self.assertEqual(api["workloadLogs"], api["ingressLogs"])
+        self.assertEqual(api["victoria"]["clusterId"], "iori-kind")
+        self.assertEqual(endpoint.scheme, "https")
+        self.assertEqual(sink["tls"], {"ca_file": "/etc/iori-victoria/ca.crt",
+                                       "verify_certificate": True, "verify_hostname": True})
 
     def start_victoria(self):
         with socket.socket() as listener:
@@ -243,6 +246,7 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                                                     "uri": origin + "/projected", "batch": {"max_events": 1},
                                                     "encoding": {"codec": "json"}, "healthcheck": {"enabled": False}}
                 endpoint = urlsplit(config["sinks"]["workload_logs"]["uri"])
+                del config["sinks"]["workload_logs"]["tls"]  # Test interception is loopback-only.
                 config["sinks"]["workload_logs"]["uri"] = f"{origin}{endpoint.path}?{endpoint.query}"
                 config["sinks"]["held_probe"] = {"type": "http", "inputs": ["hold_workload_logs"], "uri": origin + "/held",
                                                  "encoding": {"codec": "json"}, "healthcheck": {"enabled": False}}

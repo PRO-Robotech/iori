@@ -182,5 +182,3 @@ kindApplication:
   images: {}
   unifiedInstallation: true
   nodeName: iori-rollout-control-plane
-  # Select cadvisor only after the observability release is scraping verified kubelets.
-  workloadUsageSource: ''

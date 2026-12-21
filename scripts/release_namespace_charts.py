@@ -243,6 +243,11 @@ def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL, release
                 add("files/kind/sql/database-order/" + path.name, source / path)
             add("files/kind/database.yaml", source / VENDOR.parent / "iori-postgres.yaml")
         else:
+            if release_version >= 78:
+                # Iori uses native tenant-scoped Victoria APIs. The standalone
+                # chart's static Envoy proxy is not a member of this release.
+                files.pop("templates/query.yaml")
+                files.pop("templates/query-config.yaml")
             put("templates/_observability-backends.tpl", files.pop("templates/backends.yaml"))
             tree(app / "config", "config")
 

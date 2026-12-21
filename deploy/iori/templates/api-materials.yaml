@@ -30,9 +30,9 @@
   {{- end }}
   {{- $_ := set $runtime "databaseOrderStatus" $databaseStatus.api }}
   {{- if include "iori.kindNativeDatabaseOrders" . }}
-    {{- $metrics := get $runtime "applicationMetrics" | default dict }}
-    {{- if ne $metrics.queryRangeUrl "https://iori-observability-query.prt-observability.svc.cluster.local/api/v1/query_range" }}
-      {{- fail "ordered database metrics require the installed observation query endpoint" }}
+    {{- $metrics := get $runtime "victoria" | default dict }}
+    {{- if not (and (eq $metrics.clusterId "iori-kind") $metrics.configMapUid) }}
+      {{- fail "ordered database metrics require native Victoria readers" }}
     {{- end }}
     {{- $_ := set $metrics "database" true }}
   {{- end }}

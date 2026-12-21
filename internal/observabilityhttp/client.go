@@ -121,8 +121,10 @@ func verifiedClientTLS(creds *tls.Config, direct bool) (*tls.Config, error) {
 	if creds == nil || creds.InsecureSkipVerify || creds.RootCAs == nil || creds.RootCAs.Equal(x509.NewCertPool()) {
 		return nil, errInvalidConfig
 	}
-	out := &tls.Config{RootCAs: creds.RootCAs.Clone(), MinVersion: tls.VersionTLS12}
-	if !direct {
+	out := &tls.Config{RootCAs: creds.RootCAs.Clone(), MinVersion: max(creds.MinVersion, tls.VersionTLS12)}
+	if direct {
+		out.MinVersion = tls.VersionTLS13
+	} else {
 		if len(creds.Certificates) != 1 || len(creds.Certificates[0].Certificate) == 0 || creds.Certificates[0].PrivateKey == nil {
 			return nil, errInvalidConfig
 		}
@@ -159,14 +161,15 @@ func (c *Client) PostForm(ctx context.Context, form url.Values, tenant *Applicat
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", c.replyType)
-	if tenant != nil && tenant.AccountID == "" && tenant.ApplicationID == "" {
-		if tenant.Victoria.AccountID == 0 || tenant.Victoria.ProjectID == 0 {
+	if c.endpoint == VictoriaLogsURL || c.endpoint == VictoriaStatsURL {
+		if tenant == nil || tenant.AccountID != "" || tenant.ApplicationID != "" ||
+			tenant.Victoria.AccountID == 0 || tenant.Victoria.ProjectID == 0 {
 			return nil, ErrUnavailable
 		}
 		request.Header.Set("AccountID", strconv.FormatUint(uint64(tenant.Victoria.AccountID), 10))
 		request.Header.Set("ProjectID", strconv.FormatUint(uint64(tenant.Victoria.ProjectID), 10))
 	} else if tenant != nil {
-		if tenant.AccountID == "" || tenant.ApplicationID == "" || tenant.Victoria != (contract.Tenant{}) {
+		if c.endpoint == VictoriaExportURL || tenant.AccountID == "" || tenant.ApplicationID == "" || tenant.Victoria != (contract.Tenant{}) {
 			return nil, ErrUnavailable
 		}
 		request.Header.Set("X-Iori-Account-Id", tenant.AccountID)
