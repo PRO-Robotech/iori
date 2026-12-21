@@ -100,12 +100,12 @@ func TestNativeVictoriaLogsRatesOverTLS(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if want := []Sample{{query.Start + 30, 0.1}, {query.Start + 60, 1.0 / 30}, {query.Start + 120, 1.0 / 30}}; !slices.Equal(rates, want) {
+	if want := []Sample{{Timestamp: query.Start + 30, Value: 0.1}, {Timestamp: query.Start + 60, Value: 1.0 / 30}, {Timestamp: query.Start + 120, Value: 1.0 / 30}}; !slices.Equal(rates, want) {
 		t.Fatalf("request rates %v, want %v", rates, want)
 	}
 	query.Metric = HTTP5xxRate
 	if rates, err := client.Read(ctx, address, query); err != nil || !slices.Equal(rates,
-		[]Sample{{query.Start + 30, 1.0 / 30}, {query.Start + 60, 0}, {query.Start + 120, 1.0 / 30}}) {
+		[]Sample{{Timestamp: query.Start + 30, Value: 1.0 / 30}, {Timestamp: query.Start + 60, Value: 0}, {Timestamp: query.Start + 120, Value: 1.0 / 30}}) {
 		t.Fatalf("5xx rates %v, error %v", rates, err)
 	}
 }

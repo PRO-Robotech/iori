@@ -63,8 +63,8 @@ func TestVictoriaLogsReportsRatesAndDistinguishesAnEmptyBucketFromZeroErrors(t *
 		raw    []byte
 		want   []Sample
 	}{
-		{RequestRate, statsMatrix(requests), []Sample{{query.Start + 30, 0.1}, {end, 1.0 / 30}}},
-		{HTTP5xxRate, statsMatrix(failures, requests), []Sample{{query.Start + 30, 1.0 / 30}, {end, 0}}},
+		{RequestRate, statsMatrix(requests), []Sample{{Timestamp: query.Start + 30, Value: 0.1}, {Timestamp: end, Value: 1.0 / 30}}},
+		{HTTP5xxRate, statsMatrix(failures, requests), []Sample{{Timestamp: query.Start + 30, Value: 1.0 / 30}, {Timestamp: end, Value: 0}}},
 		{HTTP5xxRate, statsMatrix(), []Sample{}},
 		{RequestRate, statsMatrix(statsSeries(requestCount, statsPair(query.Start, "0"))), []Sample{}},
 	} {

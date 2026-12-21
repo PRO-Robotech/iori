@@ -88,11 +88,11 @@ func TestTenantReservationSurvivesRevocationAndReload(t *testing.T) {
 		pair    Tenant
 	}{
 		{"same pair for a different Application", inAccount(fixtureBinding(4), first), firstTenant},
-		{"same numeric Account for a different Account", fixtureBinding(5), Tenant{41, 90}},
-		{"same Account with a different numeric Account", inAccount(fixtureBinding(6), first), Tenant{43, 80}},
-		{"existing Application with a different pair", anotherApp, Tenant{41, 91}},
-		{"zero Account number", fixtureBinding(7), Tenant{0, 90}},
-		{"zero Project number", fixtureBinding(7), Tenant{43, 0}},
+		{"same numeric Account for a different Account", fixtureBinding(5), Tenant{AccountID: 41, ProjectID: 90}},
+		{"same Account with a different numeric Account", inAccount(fixtureBinding(6), first), Tenant{AccountID: 43, ProjectID: 80}},
+		{"existing Application with a different pair", anotherApp, Tenant{AccountID: 41, ProjectID: 91}},
+		{"zero Account number", fixtureBinding(7), Tenant{AccountID: 0, ProjectID: 90}},
+		{"zero Project number", fixtureBinding(7), Tenant{AccountID: 43, ProjectID: 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if next, err := registry.Upsert(tc.binding, tc.pair); next != nil || err == nil {
@@ -257,7 +257,7 @@ func TestRegistryRejectsScopeAndActiveObjectSubstitutions(t *testing.T) {
 	}
 	other := fixtureBinding(2)
 	other.HTTPRoute.UID = active.HTTPRoute.UID
-	if next, err := registry.Upsert(other, Tenant{2, 1}); next != nil || !errors.Is(err, ErrConflict) {
+	if next, err := registry.Upsert(other, Tenant{AccountID: 2, ProjectID: 1}); next != nil || !errors.Is(err, ErrConflict) {
 		t.Fatalf("accepted an active HTTPRoute UID for a different Account: %v", err)
 	}
 	wrongNamespace := active

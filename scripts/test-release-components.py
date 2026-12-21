@@ -517,6 +517,31 @@ class HelmAssetInventoryTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"{namespace} requires"):
                         plan(text.replace(line, line.replace(flag, invalid)), 78)
 
+    def test_v78_publishes_exact_helm_values_from_the_verified_components(self):
+        current = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
+        components = {name: {"digest": "sha256:" + hashlib.sha256(name.encode()).hexdigest()}
+                      for name in [*HELM_INVENTORY["KIND_IMAGES"].values(), "iori-notes"]}
+        bind = HELM_INVENTORY["kind_runbook"]
+        book = bind(current, REVISION, components, 78)
+        self.assertEqual(bind(book, REVISION, components, 78), book)
+        settings = book.split("<!-- package:helm-values -->")[1].split("<!-- /package:helm-values -->")[0]
+        rows = re.findall(r"^([A-Z_]+)=(\S+)$", settings, re.MULTILINE)
+        values = dict(rows)
+        self.assertEqual(len(rows), len(values))
+        helm_vars = {key for line in book.splitlines() if line.startswith("helm install ")
+                     for key in re.findall(r"\$([A-Z_]+)", line)}
+        self.assertEqual(set(values), helm_vars | {"IORI_BOOTSTRAP_REGISTRY_IP"})
+        for variable, name in HELM_INVENTORY["KIND_IMAGES"].items():
+            if name != "iori-launch-init":
+                self.assertEqual(values[variable], f"docker.io/prorobotech/{name}@" + components[name]["digest"])
+        self.assertEqual(values["IORI_NOTES_DIGEST"], components["iori-notes"]["digest"])
+        self.assertEqual(values["IORI_CARRIER_DIGEST"], components["iori-launch-init"]["digest"])
+        self.assertEqual(values["KANAME_IMAGE"], "172.18.0.1:30555/iori/kaname@" + HELM_INVENTORY["KANAME_NATIVE_DIGEST"])
+        changed = book.replace(values["IORI_API_IMAGE"], values["IORI_ADMIN_IMAGE"])
+        self.assertNotEqual(changed, bind(changed, REVISION, components, 78))
+        with self.assertRaisesRegex(ValueError, "one Kind Helm values"):
+            bind(book.replace("<!-- package:helm-values -->", ""), REVISION, components, 78)
+
     def test_v61_installation_plan_pins_eleven_distinct_namespaces_and_release_inputs(self):
         current = (SCRIPTS.parent / KIND_RUNBOOK).read_bytes()
         previous = v74_inputs()[KIND_RUNBOOK]

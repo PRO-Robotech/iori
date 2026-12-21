@@ -1027,6 +1027,34 @@ def verify_kind_provider_images(root, instructions, version=59):
         raise ValueError("unexpected Kind Helm install plan digest")
 
 
+def bind_kind_install_values(body, components):
+    """Provide complete references for Helm without requiring a registry rewrite."""
+    start, end = "<!-- package:helm-values -->", "<!-- /package:helm-values -->"
+    prefix, found, tail = body.partition(start)
+    _, closed, suffix = tail.partition(end)
+    if not found or not closed or body.count(start) != 1 or body.count(end) != 1:
+        raise ValueError("expected one Kind Helm values section")
+    staging = "172.18.0.1:30555"
+    values = {
+        "IORI_BOOTSTRAP_REGISTRY_IP": "172.18.0.1",
+        "IORI_BOOTSTRAP_REGISTRY": staging,
+        "IORI_BOOTSTRAP_REGISTRY_CA": "../../../../certs.d/172.18.0.1_30555_/ca.crt",
+    }
+    for key in ("IORI_ENVOY_GATEWAY_IMAGE", "KANAME_IMAGE"):
+        refs = re.findall(r"^\| `" + key + r"` \| `(iori/[a-z-]+@sha256:[0-9a-f]{64})` \|$", prefix, re.MULTILINE)
+        if len(refs) != 1:
+            raise ValueError(f"expected one Kind registry reference for {key}")
+        values[key] = staging + "/" + refs[0]
+    for key, name in KIND_IMAGES.items():
+        if name != "iori-launch-init":
+            values[key] = f"docker.io/prorobotech/{name}@" + components[name]["digest"]
+    values["IORI_CARRIER_DIGEST"] = components["iori-launch-init"]["digest"]
+    values["IORI_NOTES_DIGEST"] = components["iori-notes"]["digest"]
+    lines = "\n".join(f"{key}={value}" for key, value in values.items())
+    return (prefix + start + "\nЗначения для каталога `deploy/kind-mvp/prerequisites` распакованного комплекта. "
+            "Путь к публичному CA отсчитывается от этого каталога.\n\n```text\n" + lines + "\n```\n" + end + suffix)
+
+
 def kind_runbook(document, revision, components, version):
     """Bind the published Helm instructions to the actual images in this package.
 
@@ -1089,6 +1117,8 @@ def kind_runbook(document, revision, components, version):
                     or (service == "zot" and '--set-string ioriCarrierImage="$IORI_CARRIER_IMAGE"' not in matches[0])):
                 raise ValueError(f"Kind instructions must install the pinned {service} acceptance chart")
     body = bind_kind_image_table(body, components, version=version)
+    if version >= 78:
+        body = bind_kind_install_values(body, components)
     body, count = re.subn(r"kindApplication\.sourceRevision=[a-f0-9]{40}\b",
                           "kindApplication.sourceRevision=" + revision, body)
     if count != 1:
