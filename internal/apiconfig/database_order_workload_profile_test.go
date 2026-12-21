@@ -40,7 +40,7 @@ func TestDatabaseMetadataWorkloadResolverPinsInstalledGuard(t *testing.T) {
 	primary.KVMount = "iori-kv"
 	guard := &nativeWorkloadObservation{
 		endpoint: primary, config: nativeVaultWorkloadObservation{DatabaseMounts: []string{database.KVMount}},
-		materialReader: &kubeobserve.ProfileIdentityReader{}, fence: &effectreadback.WorkloadFenceClient{},
+		workloadFacts: &workloadObservationClient{}, fence: &effectreadback.WorkloadFenceClient{},
 		plans: &workloadplans.PostgresDeploymentPodAdmissionReader{},
 	}
 	read := func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error) {
@@ -50,11 +50,10 @@ func TestDatabaseMetadataWorkloadResolverPinsInstalledGuard(t *testing.T) {
 	if resolve, err := guard.databaseMetadataWorkloadResolver("worker", database, read); err != nil || resolve == nil {
 		t.Fatalf("guard profile failed to open: %v", err)
 	}
-	remote := *guard
-	remote.materialReader = nil
-	remote.workloadFacts = &workloadObservationClient{}
-	if resolve, err := remote.databaseMetadataWorkloadResolver("worker", database, read); err != nil || resolve == nil {
-		t.Fatalf("remote guard without Kubernetes failed to open: %v", err)
+	missingSource := *guard
+	missingSource.workloadFacts = nil
+	if resolve, err := missingSource.databaseMetadataWorkloadResolver("worker", database, read); !errors.Is(err, dborderowner.ErrInvalid) || resolve != nil {
+		t.Fatalf("guard without controller observations opened: %v", err)
 	}
 	for _, endpoint := range []vaultkv.Endpoint{
 		primary,
@@ -142,7 +141,10 @@ func TestDatabaseMetadataWorkloadProfileRejectsUntrustedSelectors(t *testing.T) 
 			}
 			template := f.profiles.profile
 			template.Targets, template.Launch = profile.Targets, profile.Launch
-			if profile != template || profile.Targets == nil || profile.Launch == nil || profile.PreparationIdentity == nil || profile.Material == nil {
+			template.Material, template.PreparationIdentity = profile.Material, profile.PreparationIdentity
+			material, ok := profile.Material.(*databaseMetadataControllerMaterial)
+			if profile != template || profile.Targets == nil || profile.Launch == nil || !ok || profile.PreparationIdentity != material ||
+				material.source.client != f.profiles.controller.workloadFacts {
 				t.Fatalf("installed profile was altered or incomplete: %+v", profile)
 			}
 			current, err := profile.Targets.GetTarget(t.Context(), selector.EnvironmentID)
@@ -286,7 +288,6 @@ func TestDatabaseMetadataWorkloadUsesControllerMaterial(t *testing.T) {
 				return reply, http.StatusOK, err
 			}},
 	}
-	f.profiles.profile.Material, f.profiles.profile.PreparationIdentity = nil, nil
 	preparation, err := f.profiles.resolve(t.Context(), f.selector)
 	if err != nil {
 		t.Fatal(err)
@@ -406,14 +407,14 @@ func newDatabaseMetadataProfileFixture(t *testing.T) *databaseMetadataProfileFix
 				ServiceAccountUID: selector.ServiceAccountUID, DeploymentUID: "00000000-0000-4000-8000-000000000003"},
 		},
 	}
-	material := &kubeobserve.ProfileIdentityReader{}
 	f.profiles = databaseMetadataWorkloadProfiles{
 		installation: key.InstallationID, cluster: selector.ClusterID, vaultNamespace: selector.VaultNamespace,
 		profile: dbordereffect.DatabaseComponentProfile{
 			OwnerID: key.OwnerID, TargetID: key.TargetID, ComponentID: selector.ComponentID, ProfileID: selector.ProfileID,
 			ProfileDigest: selector.ProfileDigest, VaultAudience: f.target.LiveWorkloadIdentity.Audience,
-			FederationAudience: "https://kaname.example", Material: databaseMetadataLocalMaterial{material}, PreparationIdentity: material,
+			FederationAudience: "https://kaname.example",
 		},
+		controller: &nativeWorkloadObservation{workloadFacts: &workloadObservationClient{scope: installed}},
 		readTarget: func(_ context.Context, got dborderowner.Scope) (*ioriv1.ControllerTarget, error) {
 			f.reads = append(f.reads, "target")
 			if got != scope {

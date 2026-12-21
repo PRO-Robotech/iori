@@ -76,6 +76,9 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route OpenBao login requires a literal JWT mount and role")
 	}
 	if cfg.NativeObservation != nil {
+		if err := cfg.NativeObservation.validateWorkloadSource(); err != nil {
+			return vaultWorkloadRouteConfiguration{}, err
+		}
 		if cfg.Vault.OpenBao == nil || cfg.ScopedObservation != nil || !reflect.ValueOf(cfg.Observation).IsZero() ||
 			cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 0 ||
 			!jwsv1.ValidID(cfg.Proof.ClusterID) || !jwsv1.ValidID(cfg.Proof.ProfileID) ||

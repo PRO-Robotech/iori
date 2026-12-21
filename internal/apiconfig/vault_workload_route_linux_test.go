@@ -62,7 +62,7 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 
 func TestVaultWorkloadRouteConfigurationSelectsNativeObservation(t *testing.T) {
 	dir := protectedFixtureDir(t)
-	const observation = `"nativeObservation":{}`
+	const observation = `"nativeObservation":{"workloadFenceConfigFile":"` + installedWorkloadFenceFile + `"}`
 	const native = `{
 		"version":1,
 		"installationId":"fixture",
@@ -80,6 +80,8 @@ func TestVaultWorkloadRouteConfigurationSelectsNativeObservation(t *testing.T) {
 		allowed bool
 	}{
 		{"native mode", native, true},
+		{"missing controller source", strings.Replace(native, observation, `"nativeObservation":{}`, 1), false},
+		{"foreign controller source", strings.Replace(native, installedWorkloadFenceFile, "/tmp/fence.json", 1), false},
 		{"missing Plan profile digest", strings.Replace(native, "sha256:", "", 1), false},
 		{"missing cluster", strings.Replace(native, `"cluster-1"`, `""`, 1), false},
 		{"generic Vault", strings.Replace(native, `"openBao":{"authMount":"jwt","role":"workload"}`, "", 1), false},

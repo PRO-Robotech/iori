@@ -38,12 +38,13 @@ type workloadObservationSettings struct {
 // The API and its infrastructure controller derive this scope independently
 // from the installed placement. The Deployment writer has no publication role.
 type workloadFactScope struct {
+	Local                                                          bool `json:",omitempty"`
 	Installation, Target, Controller, SystemAccount, Cluster, Node string
 	JobTarget                                                      string `json:",omitempty"`
 }
 
 func (s workloadFactScope) valid() bool {
-	return s.Installation == "iori-mvp" && s.Target == "initial-workload" && s.Cluster == kindDeliveryCluster &&
+	return !s.Local && s.Installation == "iori-mvp" && s.Target == "initial-workload" && s.Cluster == kindDeliveryCluster &&
 		(s.JobTarget == "" || s.JobTarget == "native-jobs") &&
 		ids.IsValid(s.Controller, "sva") && ids.IsValid(s.SystemAccount, "acc") && cnpgKindWriterFenceNode.MatchString(s.Node)
 }
@@ -95,7 +96,7 @@ type workloadFactPublication struct {
 }
 
 func (q workloadFactRequest) valid(scope workloadFactScope, now time.Time) bool {
-	if q.Version != 1 || q.Scope != scope || !scope.valid() || !jwsv1.ValidJTI(q.Nonce) ||
+	if q.Version != 1 || q.Scope != scope || !scope.validObservation() || !jwsv1.ValidJTI(q.Nonce) ||
 		!now.Before(q.ExpiresAt) || q.ExpiresAt.After(now.Add(q.lifetime())) {
 		return false
 	}

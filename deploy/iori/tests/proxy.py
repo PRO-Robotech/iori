@@ -316,6 +316,42 @@ class ProxyRenderTests(unittest.TestCase):
             self.assertFalse(private & {m["name"] for m in container.get("volumeMounts", [])})
         return serving, controller
 
+    def assert_no_kubernetes_credentials(self, sources):
+        self.assertFalse({"kube-token", "kube-ca.crt"} & self.projected_files(sources).keys())
+        self.assertFalse(any(source.get("serviceAccountToken", {}).get("path") == "kube-token" for source in sources))
+
+    def assert_local_workload_profile(self, docs, values, *, guard=False, collection=False, token_review=None):
+        pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"] if "projected" in volume}
+        observer_files = self.projected_files(volumes["wal-observer"])
+        observer_ref = observer_files["observer.json"][1]
+        self.assertEqual(observer_files["workload.json"], ("configMap", observer_ref, "workload.json"))
+        observer = docs["ConfigMap", observer_ref]
+        self.assertIs(observer["immutable"], True)
+        self.assertEqual(set(observer["data"]), {"observer.json", "workload.json"})
+        fence = values["proxy"]["fence"]
+        expected = {
+            "version": 1, "installationId": "iori-mvp", "nodeName": WAL_NODE,
+            "targetId": fence["targetId"], "controllerId": fence["controllerId"],
+            "systemAccountId": fence["systemAccountId"], "clusterId": fence["clusterId"],
+            "guard": guard, "collection": collection,
+        }
+        if token_review is not None:
+            expected["tokenReview"] = token_review
+        self.assertEqual(json.loads(observer["data"]["workload.json"]), expected)
+        genesis = volumes["genesis-material"]
+        genesis_files = self.projected_files(genesis)
+        config_ref = genesis_files["config.json"][1]
+        config = docs["ConfigMap", config_ref]["data"]["config.json"]
+        config = json.loads(config)
+        self.assertIs(config["localWorkload"], True)
+        self.assertEqual(config["origin"], "https://10.96.0.1:443")
+        self.assertEqual(config["caFile"], "/var/run/iori/wal-genesis/kube-ca.crt")
+        self.assertEqual(config["tokenFile"], "/var/run/iori/wal-genesis/token")
+        self.assertEqual(genesis_files["kube-ca.crt"], ("configMap", "kube-root-ca.crt", "ca.crt"))
+        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}}, genesis)
+        return observer_ref
+
     def test_consolidated_listeners_preserve_scope_and_credentials(self):
         docs = self.render(provider_values())
         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
@@ -1181,16 +1217,16 @@ class ProxyRenderTests(unittest.TestCase):
         service = docs["Service", name]["spec"]
         self.assertEqual(service["type"], "ClusterIP")
         self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "workload-fence", "protocol": "TCP"}])
-        material, *database, token, kube_ca = volumes["kubernetes"]["projected"]["sources"]
+        fence_sources = volumes["kubernetes"]["projected"]["sources"]
+        self.assert_no_kubernetes_credentials(fence_sources)
+        material, *database = fence_sources
         self.assert_postgres_projection(database, "fence", "iori_workload_fence_reader", "fence.dsn", mount)
-        self.assertEqual(token["serviceAccountToken"], {"expirationSeconds": 600, "path": "kube-token"})
-        self.assertEqual(kube_ca["configMap"]["name"], "kube-root-ca.crt")
         material = docs["Secret", material["secret"]["name"]]
         self.assertTrue(material["immutable"])
         cfg = json.loads(b64decode(material["data"]["config.json"]))
         self.assertEqual(cfg, {
             "version": 1, "installationId": "iori-mvp", "targetId": "workloads", "timeout": "3s",
-            "kubernetes": {"origin": "https://10.96.0.1:443", "caFile": f"{mount}/kube-ca.crt", "tokenFile": f"{mount}/kube-token"},
+            "controllerObservations": {"localController": True, "nodeName": WAL_NODE},
             "listener": {"listen": {"address": ":14443", "certificateFile": f"{mount}/tls.crt", "keyFile": f"{mount}/tls.key",
                                     "clientCAFile": f"{mount}/client-ca.crt"}},
             "fence": {"controllerId": "installation-controller", "install": {
@@ -1210,6 +1246,21 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(docs["ClusterRoleBinding", name]["subjects"], [
             {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE},
         ])
+        self.assert_local_workload_profile(docs, values)
+        for field, value in (("apiServerIP", "10.96.0.2"), ("apiServerPort", 6443)):
+            with self.subTest(field=field):
+                foreign_api = deepcopy(values)
+                foreign_api["proxy"]["fence"]["kubernetes"][field] = value
+                self.render(foreign_api, expected="proxy.fence Kubernetes API origin must match the local WAL controller genesis origin")
+        with_route = deepcopy(values)
+        with_route["routeReference"]["enabled"] = True
+        combined = self.render(with_route)
+        combined_pod = combined["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        combined_sources = {v["name"]: v["projected"]["sources"] for v in combined_pod["volumes"] if "projected" in v}
+        self.assert_no_kubernetes_credentials(combined_sources["kubernetes"])
+        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
+                      combined_sources["route-reference"])
+        self.assert_local_workload_profile(combined, with_route)
         net = docs["NetworkPolicy", "iori-proxy"]["spec"]
         sources = [rule["from"] for rule in net["ingress"] if rule["ports"] == [{"port": "workload-fence", "protocol": "TCP"}]]
         self.assertEqual(sources, [[
@@ -1315,7 +1366,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(proxy["serviceAccountName"], "iori-proxy")
         self.assertFalse(proxy["automountServiceAccountToken"])
         guard = next(volume["projected"]["sources"] for volume in proxy["volumes"] if volume["name"] == "openbao-workload")
-        material, *database_and_tls, zot_token, token, kube_ca = guard
+        material, *database_and_tls, zot_token = guard
         files = docs["ConfigMap", material["configMap"]["name"]]["data"]
         projected = self.projected_files(database_and_tls)
         self.assert_tls_aliases(projected, "tls-iori-proxy-server", "tls")
@@ -1328,8 +1379,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assert_installed_postgres(files, database_and_tls, "workload-fence-reader", "witness.dsn",
                                        mount, leaf="witness-postgres")
         self.assertEqual(zot_token, ZOT_TOKEN)
-        self.assertEqual(token, {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}})
-        self.assertEqual(kube_ca["configMap"]["name"], "kube-root-ca.crt")
+        self.assert_no_kubernetes_credentials(guard)
+        self.assert_local_workload_profile(docs, values, guard=True)
         config = json.loads(files["config.json"])
         self.assertEqual(config["listen"]["address"], ":15443")
         self.assertNotEqual(config["proof"]["profileDigest"], config["vault"]["profileDigest"])
@@ -1337,6 +1388,9 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(config["proof"]["clusterId"], values["proxy"]["fence"]["clusterId"])
         self.assertTrue(config["database"]["dsnFile"].endswith("/attempt.dsn"))
         self.assertTrue(config["nativeObservation"]["planDatabase"]["dsnFile"].endswith("/witness.dsn"))
+        self.assertNotIn("kubernetes", config["nativeObservation"])
+        self.assertEqual(config["nativeObservation"]["workloadFenceConfigFile"],
+                         "/var/run/iori/workload-fence-readback/config.json")
         self.assertEqual(config["nativeObservation"]["target"]["origin"],
                          "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
         self.assertEqual(config["nativeObservation"]["fence"]["origin"],
@@ -1488,9 +1542,11 @@ data:
     def test_native_workload_delivery_and_guard_share_the_existing_proxy(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         self.enable_workload_guard(values)
-        self.enable_workload_delivery(values)
         runtime_class = yaml.safe_load(KIND.read_text())["nativeWorkloadRuntimeClass"]
         values["nativeWorkloadRuntimeClass"] = runtime_class
+        guard_only = self.render(values, release="iori")
+        guard_only_profile = self.assert_local_workload_profile(guard_only, values, guard=True)
+        self.enable_workload_delivery(values)
         docs = self.render(values, release="iori")
         self.assertEqual([doc for (kind, _), doc in docs.items() if kind == "RuntimeClass"], [{
             "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
@@ -1534,7 +1590,14 @@ data:
         self.assertEqual(route["proofAudience"], "https://iori-vault-workload-route.prt-iori.svc.cluster.local:443")
         self.assertEqual(route["guard"]["origin"], "https://iori-vault-workload-route.prt-iori.svc.cluster.local")
         self.assertEqual(delivery["observationVault"]["kvMount"], guard_config["vault"]["kvMount"])
-        self.assertEqual(delivery["tokenReview"], {"issuer": "https://kubernetes.default.svc.cluster.local"})
+        kube_issuer = "https://kubernetes.default.svc.cluster.local"
+        self.assertEqual(delivery["tokenReview"], {"issuer": kube_issuer, "localController": True})
+        self.assert_no_kubernetes_credentials(volumes["workload-delivery"]["projected"]["sources"])
+        delivery_profile = self.assert_local_workload_profile(docs, values, guard=True, token_review={
+            "issuer": kube_issuer, "subjectTokenAudience": "urn:iori:workload",
+            "kanameIssuer": KANAME,
+        })
+        self.assertNotEqual(guard_only_profile, delivery_profile)
         self.assertEqual(delivery["listen"]["address"], ":16443")
         self.assertNotIn("proof.seed", delivery_files)
         self.assertNotIn("proof.seed", guard_files)
@@ -1586,6 +1649,10 @@ data:
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         self.enable_workload_guard(values)
         config = self.enable_workload_delivery(values)
+        wrong_issuer = deepcopy(config)
+        wrong_issuer["tokenReview"]["issuer"] = "https://foreign-kubernetes.fixture.test"
+        values["proxy"]["workloadDelivery"]["configurationJSON"] = json.dumps(wrong_issuer)
+        self.render(values, release="iori", expected="issuer must match the controller Kubernetes federation issuer")
         config["signer"] = {"keyId": "different"}
         values["proxy"]["workloadDelivery"]["configurationJSON"] = json.dumps(config)
         self.render(values, release="iori", expected="accepts only public installation, Kaname and TokenReview settings")

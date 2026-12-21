@@ -64,10 +64,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     {{- fail (printf "Helm supplies nativeObservation.%s for the Kind workload guard" $key) -}}
   {{- end -}}
 {{- end -}}
-{{- $api := include "iori.kubernetesAPI" $root.Values.proxy.fence.kubernetes | fromJson -}}
 {{- $_ := set $native "targetId" $root.Values.proxy.fence.targetId -}}
-{{- $_ := set $native "kubernetes" (dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount)
-                           "readTokenFile" (printf "%s/kube-token" $mount)) -}}
 {{- $_ := set $native "planDatabase" (dict "dsnFile" (printf "%s/witness.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- $_ := set $native "wal" .wal -}}
 {{- $_ := set $native "deliveryOrigin" (include "iori.workloadDeliveryOrigin" $root) -}}
@@ -263,19 +260,15 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $_ := unset $materialConfig.nativeObservation.registry "bearerTokenFile" -}}
 {{- with $materialConfig.nativeObservation.job -}}{{- $_ := unset . "podDatabase" -}}{{- end -}}
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
-    "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
-{{- if $fence.config.controllerObservations -}}
-  {{- $_ := unset $cfg.nativeObservation "kubernetes" -}}
-  {{- $_ := set $cfg.nativeObservation "workloadFenceConfigFile" (printf "%s/config.json" $fence.mount) -}}
-{{- end -}}
+    "paths" (concat $paths (keys $files) (without $reserved "config.json" "kube-token" "kube-ca.crt" "zot-password" "zot-registry-token"))) -}}
+{{- $_ := set $cfg.nativeObservation "workloadFenceConfigFile" (printf "%s/config.json" $fence.mount) -}}
 {{- if not $bao -}}
 {{- $attempt := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard" "mount" $mount) | fromJsonArray -}}
 {{- $witness := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard-witness" "mount" $mount "sharedCA" true) | fromJsonArray -}}
 {{- $sources = concat $attempt $witness -}}
 {{- end -}}
 {{- $sources = concat $sources $zot.projectedSources -}}
-{{- $api := include "iori.kubernetesAPI" .Values.proxy.fence.kubernetes | fromJson -}}
-{{- $egress := ternary (list) $api.egress (not (empty $fence.config.controllerObservations)) -}}
+{{- $egress := list -}}
 {{- range list
     (dict "namespace" "prt-kaname" "labels" (dict "app" "kaname") "ports" (list 9091 9097))
     (dict "namespace" "prt-openbao" "labels" (dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server") "ports" (list 8200))
@@ -296,6 +289,6 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- $egress = append $egress (dict "to" (list $target) "ports" $ports) -}}
 {{- end -}}
 {{- merge $public (dict "name" $name "mode" "openbao-workload" "image" .Values.proxy.image "revision" $walOwner.sourceRevision
-          "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" (empty $fence.config.controllerObservations) "egress" $egress) | toJson -}}
+          "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "egress" $egress) | toJson -}}
 {{- end -}}
 {{- end -}}

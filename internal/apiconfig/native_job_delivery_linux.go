@@ -187,9 +187,10 @@ func (r *nativeJobRead) observer(identity workloadPreparationSelection) (*worklo
 			PodCreator: kubeobserve.NativeJobPodCreator, PodCreatorUID: r.jobs.creator, Labels: labels,
 			RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup)},
 	}
-	if r.workloadFacts != nil {
-		cfg.ConfirmRegisteredPod = r.confirmPod
+	if r.workloadFacts == nil {
+		return nil, errors.New("native Job approval requires controller observations")
 	}
+	cfg.ConfirmRegisteredPod = r.confirmPod
 	return workloadfederation.NewJobApprovalObserver(cfg)
 }
 

@@ -88,7 +88,7 @@ type Broker struct {
 // NewBroker pins the installation and the cluster served by the configured
 // Kubernetes reviewer and approval source.
 func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token *TokenClient, observe ObserveDelivery) (*Broker, error) {
-	if !jwsv1.ValidID(installationID) || !jwsv1.ValidID(clusterID) || reviewer == nil || reviewer.transport == nil ||
+	if !jwsv1.ValidID(installationID) || !jwsv1.ValidID(clusterID) || !reviewer.configured() ||
 		token == nil || token.Issuer() == "" || token.Audience() == "" ||
 		token.Issuer() == token.Audience() || observe == nil {
 		return nil, ErrApprovalUnavailable

@@ -6,7 +6,6 @@ package apiconfig
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -127,12 +126,15 @@ type deploymentObserver interface {
 	Observe(context.Context, kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error)
 }
 
-// OpenKubernetesReadback serves an installed Deployment slot or the bootstrap
-// fence readback for an installation. Both paths are read-only.
+// OpenKubernetesReadback serves the installation fence through controller
+// observations, or a fixed Deployment slot in the standalone adapter.
 func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, func(), error) {
 	cfg, err := loadKubernetesReadbackConfiguration(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	if cfg.Slot != nil && proxyWorkloadRegistry(ctx) != nil {
+		return nil, nil, errors.New("fixed-slot Kubernetes readback requires a standalone adapter")
 	}
 	timeout := cfg.Timeout.Value()
 	readerURIs, err := cfg.readerURIs()
@@ -220,12 +222,13 @@ func loadKubernetesReadbackConfiguration(path string) (deploymentReadbackConfigu
 		timeout <= 0 || timeout > 3*time.Second {
 		return cfg, errors.New("Kubernetes readback requires version 1, installation, target and a timeout up to 3s")
 	}
-	if cfg.ControllerObservations != nil {
+	if cfg.Fence != nil {
 		if _, err := cfg.observationScope(); err != nil {
-			return cfg, errors.New("installed workload observation requires only the registered API and its exact placement")
+			return cfg, errors.New("installed fence readback requires controller observations and their exact placement")
 		}
-	} else if cfg.Kubernetes == nil || !validMaterialPath(cfg.Kubernetes.TokenFile) {
-		return cfg, errors.New("direct Kubernetes readback requires a token file")
+	} else if cfg.Slot == nil || cfg.ControllerObservations != nil ||
+		cfg.Kubernetes == nil || !validMaterialPath(cfg.Kubernetes.TokenFile) {
+		return cfg, errors.New("standalone Kubernetes readback requires a fixed workload slot and a token file")
 	}
 	return cfg, nil
 }
@@ -264,7 +267,7 @@ func (cfg deploymentReadbackConfiguration) openFenceJournal(ctx context.Context)
 }
 
 func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Context) (http.Handler, func(), error) {
-	reader, _, release, err := cfg.openInstallationFenceReader(ctx, nil)
+	reader, _, release, err := cfg.openInstallationFenceReader(ctx, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -276,51 +279,25 @@ func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Con
 	return handler, release, nil
 }
 
-func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx context.Context, guardRoots *x509.CertPool,
+func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx context.Context, fenceListener bool,
 ) (*workloadfence.OpenFenceReader, *workloadObservationClient, func(), error) {
-	fence := cfg.Fence
-	if fence == nil {
-		return nil, nil, nil, errors.New("requires an installed Kubernetes fence")
-	}
-	install := fence.Install
-	facts, err := cfg.bindWorkloadObservations(ctx, true)
+	facts, err := cfg.bindWorkloadObservations(ctx, fenceListener)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	var physical func(context.Context, workloadfence.Key, workloadfence.Object) (workloadfence.ObjectState, error)
-	closeBackend := func() {}
-	if facts != nil {
-		physical = facts.physical
-	} else {
-		roots, err := LoadRoots(cfg.Kubernetes.CAFile)
-		if err != nil || (guardRoots != nil && !roots.Equal(guardRoots)) {
-			return nil, nil, nil, errors.New("installation observation requires the installed Kubernetes API CA")
-		}
-		backend, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
-			ClusterID: install.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: roots,
-			Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: cfg.Timeout.Value(),
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		physical, closeBackend = backend.Read, backend.CloseIdleConnections
-	}
+	fence := cfg.Fence
+	install := fence.Install
 	journal, err := cfg.openFenceJournal(ctx)
 	if err != nil {
-		closeBackend()
 		return nil, nil, nil, err
-	}
-	release := func() {
-		closeBackend()
-		journal.Close()
 	}
 	reader, err := workloadfence.NewInstallationOpenFenceReader(cfg.InstallationID, cfg.TargetID, fence.ControllerID,
-		install.ClusterID, install.SystemAccountID, journal, physical)
+		install.ClusterID, install.SystemAccountID, journal, facts.physical)
 	if err != nil {
-		release()
+		journal.Close()
 		return nil, nil, nil, err
 	}
-	return reader, facts, release, nil
+	return reader, facts, journal.Close, nil
 }
 
 func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, reader deploymentObserver) http.Handler {

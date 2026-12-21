@@ -349,7 +349,7 @@ func TestWorkloadObservationProfileSeparatesDirectAndPublishedReads(t *testing.T
 			ControllerObservations: &workloadObservationEndpoint{NodeName: s.Node, Owner: ReadOwner{
 				Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer, TLS: files}}}
 	}
-	if client, err := profile().openWorkloadObservations(); err != nil || client.scope != s {
+	if client, err := profile().openWorkloadObservations(t.Context()); err != nil || client.scope != s {
 		t.Fatalf("installed controller profile: %v", err)
 	}
 	for _, fenceFirst := range []bool{true, false} {
@@ -386,12 +386,8 @@ func TestWorkloadObservationProfileSeparatesDirectAndPublishedReads(t *testing.T
 		}
 	}
 	standalone := WithProxyAPIs(t.Context())
-	if got, err := (*deploymentReadbackConfiguration)(nil).bindWorkloadObservations(standalone, false); got != nil || err != nil {
-		t.Fatal("standalone guard requires no installed API")
-	}
-	mixed := profile()
-	if _, err := mixed.bindWorkloadObservations(standalone, true); err == nil {
-		t.Fatal("accepted a controller-backed fence after a direct guard")
+	if got, err := (*deploymentReadbackConfiguration)(nil).bindWorkloadObservations(standalone, false); got != nil || !errors.Is(err, workloadfence.ErrInvalid) {
+		t.Fatal("accepted a guard without a controller profile")
 	}
 	foreign := nativeVaultWorkloadObservation{WorkloadFenceConfigFile: "/tmp/fence.json"}
 	if _, err := foreign.workloadSource(t.Context(), s.Installation, s.Cluster); err == nil {
@@ -419,7 +415,7 @@ func TestWorkloadObservationProfileSeparatesDirectAndPublishedReads(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := profile()
 			tc.change(&cfg)
-			if _, err := cfg.openWorkloadObservations(); err == nil {
+			if _, err := cfg.openWorkloadObservations(t.Context()); err == nil {
 				t.Fatal("invalid installation accepted")
 			}
 		})

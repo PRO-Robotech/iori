@@ -80,10 +80,18 @@ func (status tokenReviewStatus) verify(assertion, issuer, audience string, pod P
 
 	// The native review authenticates the exact bytes. Its audience list is an
 	// intersection, so inspect those authenticated claims for a single audience.
+	reviewed, err := reviewAssertionClaims(assertion, issuer, audience, pod, now)
+	if err != nil || !soleReviewValue(status.User.Extra[reviewCredentialID], "JTI="+reviewed.JWTID) {
+		return ReviewedToken{}, ErrTokenReviewDenied
+	}
+	return reviewed, nil
+}
+
+func reviewAssertionClaims(assertion, issuer, audience string, pod PodBinding, now time.Time) (ReviewedToken, error) {
 	claims, ok := decodeNativeReviewClaims(assertion)
 	if !ok ||
-		claims.Issuer != issuer || claims.Subject != status.User.Username || !soleReviewValue(claims.Audiences, audience) ||
-		!jwsv1.ValidJTI(claims.JWTID) || !soleReviewValue(status.User.Extra[reviewCredentialID], "JTI="+claims.JWTID) ||
+		claims.Issuer != issuer || claims.Subject != pod.username() || !soleReviewValue(claims.Audiences, audience) ||
+		!jwsv1.ValidJTI(claims.JWTID) ||
 		claims.Kubernetes.Namespace != pod.Namespace ||
 		claims.Kubernetes.ServiceAccount != (nativeReviewRef{Name: pod.ServiceAccount, UID: pod.ServiceAccountUID}) ||
 		claims.Kubernetes.Pod != (nativeReviewRef{Name: pod.PodName, UID: pod.PodUID}) ||

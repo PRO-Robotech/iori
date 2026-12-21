@@ -18,55 +18,56 @@ type proxyWorkloadKey struct{}
 // observation listeners. No evidence is cached. The client rereads its TLS
 // generation for each request.
 type proxyWorkloadSources struct {
-	mu            sync.Mutex
-	client        *workloadObservationClient
-	owner         ReadOwner
-	direct, fence bool
+	mu     sync.Mutex
+	client *workloadObservationClient
+	owner  ReadOwner
+	fence  bool
 }
 
-func (cfg *deploymentReadbackConfiguration) bindWorkloadObservations(ctx context.Context, fence bool) (*workloadObservationClient, error) {
+func proxyWorkloadRegistry(ctx context.Context) *proxyWorkloadSources {
+	if ctx == nil {
+		return nil
+	}
 	shared, _ := ctx.Value(proxyWorkloadKey{}).(*proxyWorkloadSources)
+	return shared
+}
+
+func (cfg *deploymentReadbackConfiguration) bindWorkloadObservations(ctx context.Context, fenceListener bool) (*workloadObservationClient, error) {
+	if cfg == nil {
+		return nil, workloadfence.ErrInvalid
+	}
+	scope, err := cfg.observationScope()
+	if err != nil {
+		return nil, err
+	}
+	shared := proxyWorkloadRegistry(ctx)
 	if shared == nil {
-		// An independent readback listener may open its own client.
-		if cfg == nil || cfg.ControllerObservations == nil {
-			return nil, nil
-		}
-		if !fence {
+		// A standalone fence listener can open its own controller client.
+		if !fenceListener {
 			return nil, workloadfence.ErrInvalid
 		}
-		return cfg.openWorkloadObservations()
+		return cfg.openWorkloadObservations(ctx)
 	}
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
-	if cfg == nil || cfg.ControllerObservations == nil {
-		if shared.client != nil {
-			return nil, workloadfence.ErrDenied
-		}
-		shared.direct = true
-		return nil, nil
-	}
-	scope, err := cfg.observationScope()
-	if err != nil || shared.direct {
-		return nil, workloadfence.ErrDenied
-	}
-	owner := cfg.ControllerObservations.Owner
+	source := cfg.ControllerObservations
 	if c := shared.client; c != nil {
-		if c.scope != scope || c.timeout != cfg.Timeout.Value() || shared.owner != owner {
+		if c.scope != scope || c.timeout != cfg.Timeout.Value() || c.local != source.LocalController || shared.owner != source.Owner {
 			return nil, workloadfence.ErrDenied
 		}
 	} else {
-		c, err := cfg.openWorkloadObservations()
+		c, err := cfg.openWorkloadObservations(ctx)
 		if err != nil {
 			return nil, err
 		}
-		shared.client, shared.owner = c, owner
+		shared.client, shared.owner = c, source.Owner
 	}
-	shared.fence = shared.fence || fence
+	shared.fence = shared.fence || fenceListener
 	return shared.client, nil
 }
 
 func validateProxyWorkloadSources(ctx context.Context) error {
-	shared, _ := ctx.Value(proxyWorkloadKey{}).(*proxyWorkloadSources)
+	shared := proxyWorkloadRegistry(ctx)
 	if shared == nil {
 		return workloadfence.ErrInvalid
 	}

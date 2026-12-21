@@ -20,12 +20,14 @@ import (
 )
 
 type workloadObservationEndpoint struct {
-	JobTargetID string    `json:"jobTargetId,omitempty"`
-	NodeName    string    `json:"nodeName"`
-	Owner       ReadOwner `json:"owner"`
+	LocalController bool      `json:"localController,omitempty"`
+	JobTargetID     string    `json:"jobTargetId,omitempty"`
+	NodeName        string    `json:"nodeName"`
+	Owner           ReadOwner `json:"owner"`
 }
 
 type workloadObservationClient struct {
+	local         bool
 	scope         workloadFactScope
 	timeout       time.Duration
 	post          func(context.Context, []byte) ([]byte, int, error)
@@ -34,14 +36,20 @@ type workloadObservationClient struct {
 
 func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope, error) {
 	p, f := cfg.ControllerObservations, cfg.Fence
-	if p == nil || f == nil || cfg.Kubernetes != nil || cfg.Slot != nil ||
-		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer ||
-		!validMaterialPath(p.Owner.TLS.CAFile) || !validMaterialPath(p.Owner.TLS.CertificateFile) || !validMaterialPath(p.Owner.TLS.KeyFile) {
+	if p == nil || f == nil || cfg.Kubernetes != nil || cfg.Slot != nil {
 		return workloadFactScope{}, workloadfence.ErrInvalid
 	}
-	s := workloadFactScope{Installation: cfg.InstallationID, Target: cfg.TargetID, JobTarget: p.JobTargetID, Controller: f.ControllerID,
+	s := workloadFactScope{Local: p.LocalController, Installation: cfg.InstallationID, Target: cfg.TargetID, JobTarget: p.JobTargetID, Controller: f.ControllerID,
 		SystemAccount: f.Install.SystemAccountID, Cluster: f.Install.ClusterID, Node: p.NodeName}
-	if !s.valid() {
+	if !s.validObservation() {
+		return workloadFactScope{}, workloadfence.ErrInvalid
+	}
+	if p.LocalController {
+		if p.Owner != (ReadOwner{}) {
+			return workloadFactScope{}, workloadfence.ErrInvalid
+		}
+	} else if p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer ||
+		!validMaterialPath(p.Owner.TLS.CAFile) || !validMaterialPath(p.Owner.TLS.CertificateFile) || !validMaterialPath(p.Owner.TLS.KeyFile) {
 		return workloadFactScope{}, workloadfence.ErrInvalid
 	}
 	return s, nil
@@ -68,12 +76,15 @@ func openObservationEndpoint(owner ReadOwner, path string, requestLimit, respons
 	return ownerhttp.New(transport)
 }
 
-func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workloadObservationClient, error) {
+func (cfg deploymentReadbackConfiguration) openWorkloadObservations(ctx context.Context) (*workloadObservationClient, error) {
 	scope, err := cfg.observationScope()
 	if err != nil {
 		return nil, err
 	}
 	owner, timeout := cfg.ControllerObservations.Owner, cfg.Timeout.Value()
+	if scope.Local {
+		return openLocalWorkloadObservations(ctx, localWorkloadSocket, scope, timeout)
+	}
 	open := func(path string) (*ownerhttp.Client, error) {
 		return openObservationEndpoint(owner, path, workloadFactLimit, workloadResultLimit)
 	}

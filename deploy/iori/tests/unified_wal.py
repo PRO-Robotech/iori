@@ -2,6 +2,7 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
+from copy import deepcopy
 import json
 import unittest
 
@@ -123,6 +124,7 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
         config = json.loads(docs["ConfigMap", config_name]["data"]["config.json"])
         self.assertEqual(config["templateIdentity"], identity)
         self.assertEqual(config["nodeName"], proxy.WAL_NODE)
+        self.assertNotIn("localWorkload", config)
         service = docs["Service", "iori-wal-owner"]["spec"]
         self.assertEqual(bool(service.get("publishNotReadyAddresses")), assignment_controller)
         wal_volume = next(v for v in proxy_pod["volumes"] if v["name"] == "postgres-wal")
@@ -177,6 +179,7 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             self.assertEqual((observer_kind, observer_key), ("configMap", "observer.json"))
             observer_map = docs["ConfigMap", observer_name]
             self.assertIs(observer_map["immutable"], True)
+            self.assertEqual(set(observer_map["data"]), {"observer.json"})
             observer = json.loads(observer_map["data"][observer_key])
             self.assertEqual(set(observer), {"version", "installationId", "profile", "timeout", "kindInstallation", "kubernetes", "postgres"})
             self.assertEqual(observer["kindInstallation"], {
@@ -217,6 +220,10 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             self.assertEqual(rule["resourceNames"], [name])
             self.assertEqual(rule["operations"], ["UPDATE"])
         if assignment_controller:
+            without_observations = deepcopy(values)
+            self.enable_fence_profile(without_observations)
+            self.render(without_observations, release="iori",
+                        expected="proxy.fence requires API workload observations or the local WAL controller")
             values["walOwner"]["allowedCallers"].clear()
             self.render(values, release="iori", expected="requires the installed WAL owner and issued controller-to-proxy caller pin")
 

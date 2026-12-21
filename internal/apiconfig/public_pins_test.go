@@ -153,7 +153,7 @@ func TestInstalledDatabaseStatusPublicPinsAreScoped(t *testing.T) {
 
 func TestInstalledPublicPinReferencesAreScopedAndRedacted(t *testing.T) {
 	const source = `{"callerUri":"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
-		"installationId":"iori-mvp","profile":"kind-single-node","kubernetes":{"namespace":"prt-iori"},
+		"installationId":"iori-mvp","profile":"kind-single-node","localController":true,
 		"allowedCallers":{"proxy":{"uri":"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
 		"spkiSha256":"@iori-public:iori-proxy-internal-client.spki.sha256"}}}`
 	for _, tc := range []struct {
@@ -162,7 +162,10 @@ func TestInstalledPublicPinReferencesAreScopedAndRedacted(t *testing.T) {
 		ok        bool
 	}{
 		{"legacy config", strings.Replace(source, publicPinMarker+publicPinProxyCaller, strings.Repeat("a", 64), 1), 0, true},
-		{"typed WAL role", source, 1, true},
+		{"typed local WAL role", source, 1, true},
+		{"typed assignment WAL role", strings.Replace(source, "localController", "controllerObservations", 1), 1, true},
+		{"direct WAL reader", strings.Replace(source, `"localController":true`, `"kubernetes":{"namespace":"prt-iori"}`, 1), 0, false},
+		{"ambiguous WAL reader", strings.Replace(source, `"localController":true`, `"localController":true,"controllerObservations":true`, 1), 0, false},
 		{"escaped marker", strings.Replace(source, "@iori-public:", `\u0040iori-public:`, 1), 1, true},
 		{"role swapped", strings.Replace(source, publicPinProxyCaller, publicPinControllerCaller, 1), 0, false},
 		{"field swapped", strings.Replace(source, `"callerUri":"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal"`,

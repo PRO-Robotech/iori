@@ -264,6 +264,7 @@ func TestWorkloadDeliveryNativeTokenReviewSeparateFromController(t *testing.T) {
 		{"missing issuer", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.Issuer = "" }},
 		{"unsecured endpoint", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.Origin = "http://api.test" }},
 		{"missing CA", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.CAFile = "" }},
+		{"mixed modes", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.LocalController = true }},
 		{"guard token", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) {
 			r.CredentialFile = "/var/run/iori/vault-workload-route/kube-token"
 		}},
@@ -284,5 +285,33 @@ func TestWorkloadDeliveryNativeTokenReviewSeparateFromController(t *testing.T) {
 				t.Fatal("accepted mismatched credentials")
 			}
 		})
+	}
+}
+
+func TestWorkloadDeliveryLocalTokenReviewRequiresCredentialFreeProfile(t *testing.T) {
+	const local = `{"issuer":"https://kubernetes.default.svc.cluster.local","localController":true}`
+	obs := nativeVaultWorkloadObservation{WorkloadFenceConfigFile: installedWorkloadFenceFile}
+	var review workloadDeliveryTokenReview
+	if err := decodeStrictJSON([]byte(local), &review, "TokenReview"); err != nil || !review.validForNative(&obs) {
+		t.Fatalf("credential-free profile rejected: %v", err)
+	}
+	for _, field := range []string{`"credentialFile":""`, `"origin":""`, `"caFile":""`} {
+		if err := decodeStrictJSON([]byte(strings.TrimSuffix(local, "}")+","+field+"}"), &review, "TokenReview"); err == nil {
+			t.Errorf("local profile accepted explicit direct field %s", field)
+		}
+	}
+	obs.WorkloadFenceConfigFile = ""
+	if review.validForNative(&obs) {
+		t.Error("local review without an installed workload observation controller")
+	}
+}
+
+func TestWorkloadDeliveryNativeRejectsMixedTokenReviewModes(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		cfg := workloadDeliveryOwnerConfiguration{TokenReview: workloadDeliveryTokenReview{LocalController: local}}
+		obs := nativeWorkloadObservation{workloadFacts: &workloadObservationClient{local: !local}}
+		if _, _, err := cfg.openNativeTokenReview(t.Context(), &obs, time.Second); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("review mode local=%t accepted a mismatched observation controller: %v", local, err)
+		}
 	}
 }

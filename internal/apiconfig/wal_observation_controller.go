@@ -34,7 +34,7 @@ func (c genesisConfig) installedWALObservationPaths() bool {
 // Reuse the exact reviewed placement, projected token and read-only CNPG
 // identities from genesis. The one-use SQL consumer is never a runtime peer.
 func (c genesisConfig) observationBackend(pinned genesisIntake) (walOwnerConfiguration, error) {
-	if _, err := c.validateIntake(pinned); err != nil || !c.AssignmentController ||
+	if _, err := c.validateIntake(pinned); err != nil || c.LocalWorkload || !c.AssignmentController ||
 		c.TemplateIdentity == "" || c.OwnerWorkload != kubeobserve.KindWALGenesisProxy ||
 		c.Cluster != "iori-postgres" || c.Namespace != "prt-iori" ||
 		!c.installedWALObservationPaths() {

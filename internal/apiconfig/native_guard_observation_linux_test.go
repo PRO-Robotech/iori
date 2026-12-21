@@ -4,13 +4,38 @@
 package apiconfig
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
+
+func TestNativeGuardRequiresInstalledWorkloadObservationSource(t *testing.T) {
+	direct := workloadKubernetesReader{Origin: "https://kubernetes.default.svc", ReadTokenFile: "/run/kube-token"}
+	for _, tc := range []struct {
+		name string
+		cfg  nativeVaultWorkloadObservation
+	}{
+		{name: "no source"},
+		{name: "legacy source", cfg: nativeVaultWorkloadObservation{Kubernetes: direct}},
+		{name: "mixed sources", cfg: nativeVaultWorkloadObservation{WorkloadFenceConfigFile: installedWorkloadFenceFile, Kubernetes: direct}},
+		{name: "foreign fence file", cfg: nativeVaultWorkloadObservation{WorkloadFenceConfigFile: "/tmp/fence.json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.cfg.workloadSource(WithProxyAPIs(t.Context()), "installation", "cluster"); !errors.Is(err, workloadfence.ErrInvalid) {
+				t.Fatalf("invalid observation source accepted: %v", err)
+			}
+		})
+	}
+	cfg := nativeVaultWorkloadObservation{WorkloadFenceConfigFile: installedWorkloadFenceFile}
+	if err := cfg.validateWorkloadSource(); err != nil {
+		t.Fatalf("registered workload observation source rejected: %v", err)
+	}
+}
 
 func TestNativeGuardSelectsOnlyTheAdmittedPodScope(t *testing.T) {
 	observation := &nativeWorkloadObservation{

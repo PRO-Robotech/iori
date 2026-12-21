@@ -25,7 +25,7 @@ const (
 // A lost response never triggers a blind retry of a write.
 func RunWithAssignmentWALController(ctx context.Context, serve func(context.Context) error) error {
 	config, err := readGenesisJSON[genesisConfig](kindWALControllerConfig)
-	if err != nil || serve == nil || !config.AssignmentController || config.TemplateIdentity == "" {
+	if err != nil || serve == nil || config.LocalWorkload || !config.AssignmentController || config.TemplateIdentity == "" {
 		return errors.New("invalid Kind WAL controller configuration")
 	}
 	return runKindWALController(ctx, config, true, func(live context.Context, pinned genesisIntake) error {

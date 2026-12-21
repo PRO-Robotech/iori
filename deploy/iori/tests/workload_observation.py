@@ -33,9 +33,11 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         docs = self.render(values, release="iori")
         spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assert_local_wal_containers(spec, "iori-proxy", values["walOwner"]["image"], database_clients=True)
+        self.assert_local_workload_profile(docs, values, guard=True, collection=True)
         volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
         profile, *sources = volume["projected"]["sources"]
         material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
+        self.assert_no_kubernetes_credentials(volume["projected"]["sources"])
         self.assert_installed_postgres(material, sources, "workload-readback", "readback.dsn", MOUNT)
         files = self.projected_files(sources)
         self.assert_tls_aliases(files, "tls-iori-proxy-server", "sampler", "readback")
@@ -48,14 +50,9 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
         fence = next(v["projected"]["sources"] for v in spec["volumes"] if v["name"] == "kubernetes")
         fence_config = json.loads(docs["ConfigMap", fence[0]["configMap"]["name"]]["data"]["config.json"])
-        self.assertNotIn("controllerObservations", fence_config)
-        self.assertEqual(fence_config["kubernetes"], {
-            "origin": "https://10.96.0.1:443",
-            "caFile": "/var/run/iori/workload-fence-readback/kube-ca.crt",
-            "tokenFile": "/var/run/iori/workload-fence-readback/kube-token",
-        })
-        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}}, fence)
-        self.assertIn({"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}}, fence)
+        self.assertNotIn("kubernetes", fence_config)
+        self.assertEqual(fence_config["controllerObservations"], {"localController": True, "nodeName": fixture.WAL_NODE})
+        self.assert_no_kubernetes_credentials(fence)
         self.assertNotIn(("ClusterRole", "iori-workload-fence-observations"), docs)
         self.assertNotIn(("ClusterRoleBinding", "iori-workload-fence-observations"), docs)
         api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])

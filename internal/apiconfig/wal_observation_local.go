@@ -46,12 +46,28 @@ func RunLocalKindWALController(ctx context.Context, clients bool) error {
 	if err != nil {
 		return err
 	}
+	var workload localWorkloadProfile
+	if genesis.LocalWorkload {
+		workload, err = readGenesisJSON[localWorkloadProfile](localKindWALObserverMount + "/workload.json")
+		if err != nil || !workload.valid(genesis) {
+			return errors.New("invalid local Kind workload controller configuration")
+		}
+	}
 	return runKindWALController(ctx, genesis, clients, func(live context.Context, pinned genesisIntake) error {
 		backend, err := profile.bind(genesis, pinned)
 		if err != nil {
 			return err
 		}
-		return backend.runLocalWALObservations(live)
+		if !genesis.LocalWorkload {
+			return backend.runLocalWALObservations(live)
+		}
+		group, workers := errgroup.WithContext(live)
+		group.Go(func() error { return backend.runLocalWALObservations(workers) })
+		group.Go(func() error { return workload.run(workers, genesis) })
+		if review := workload.TokenReview; review != nil {
+			group.Go(func() error { return review.run(workers, genesis) })
+		}
+		return group.Wait()
 	})
 }
 

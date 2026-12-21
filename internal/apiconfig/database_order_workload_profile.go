@@ -47,7 +47,7 @@ type databaseMetadataWorkloadProfiles struct {
 func (o *nativeWorkloadObservation) databaseMetadataWorkloadResolver(component string, database vaultkv.Endpoint,
 	readTarget databaseMetadataTargetRead,
 ) (DatabaseMetadataWorkloadResolver, error) {
-	if o == nil || readTarget == nil || (o.workloadFacts == nil && o.materialReader == nil) || o.fence == nil || o.plans == nil ||
+	if o == nil || readTarget == nil || o.workloadFacts == nil || o.fence == nil || o.plans == nil ||
 		!spec.ValidComponentID(component) || !slices.Contains(o.config.DatabaseMounts, database.KVMount) {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -63,20 +63,15 @@ func (o *nativeWorkloadObservation) databaseMetadataWorkloadResolver(component s
 			ProfileID: o.profile.ID, ProfileDigest: o.profile.Digest, VaultAudience: o.profile.VaultAudience,
 			FederationAudience: o.issuer,
 		},
-		readTarget: readTarget, fence: o.fence, plans: o.plans, verifyMaterial: o.databasePlanMaterialVerifier,
-	}
-	if o.workloadFacts != nil {
-		profiles.controller = o
-	} else {
-		profiles.profile.Material = databaseMetadataLocalMaterial{o.materialReader}
-		profiles.profile.PreparationIdentity = o.materialReader
+		readTarget: readTarget, fence: o.fence, plans: o.plans, verifyMaterial: o.databasePlanMaterialVerifier, controller: o,
 	}
 	return profiles.resolve, nil
 }
 
 func (p *databaseMetadataWorkloadProfiles) resolve(ctx context.Context, selector workloaddelivery.Scope) (dbordereffect.DatabaseComponentProfile, error) {
 	var empty dbordereffect.DatabaseComponentProfile
-	if ctx == nil || ctx.Err() != nil {
+	controller := p.controller
+	if ctx == nil || ctx.Err() != nil || controller == nil || controller.workloadFacts == nil {
 		return empty, dborderowner.ErrUnavailable
 	}
 	profile := p.profile
@@ -119,16 +114,14 @@ func (p *databaseMetadataWorkloadProfiles) resolve(ctx context.Context, selector
 	if reader.identity.NamespaceUID != selector.NamespaceUID || reader.identity.ServiceAccountUID != selector.ServiceAccountUID {
 		return empty, dborderowner.ErrNotFound
 	}
-	if controller := p.controller; controller != nil {
-		object := databaseMetadataDeployment(key, reader.identity)
-		pins := controller.databaseDeliveryMaterialPins(key, profile.ComponentID, reader.identity, reader.enrollment)
-		source, err := controller.workloadFacts.bind(key, object, pins.Identity.ServiceAccountUID)
-		if err != nil {
-			return empty, dborderowner.ErrUnavailable
-		}
-		material := &databaseMetadataControllerMaterial{read: reader, object: object, pins: pins, source: source}
-		profile.Material, profile.PreparationIdentity = material, material
+	object := databaseMetadataDeployment(key, reader.identity)
+	pins := controller.databaseDeliveryMaterialPins(key, profile.ComponentID, reader.identity, reader.enrollment)
+	source, err := controller.workloadFacts.bind(key, object, pins.Identity.ServiceAccountUID)
+	if err != nil {
+		return empty, dborderowner.ErrUnavailable
 	}
+	material := &databaseMetadataControllerMaterial{read: reader, object: object, pins: pins, source: source}
+	profile.Material, profile.PreparationIdentity = material, material
 	profile.Targets, profile.Launch = reader, reader
 	return profile, nil
 }
@@ -207,16 +200,6 @@ func (r *databaseMetadataWorkloadRead) ObserveActiveLaunch(ctx context.Context, 
 		return err
 	}
 	return observe(ctx, target, plan)
-}
-
-type databaseMetadataLocalMaterial struct {
-	reader *kubeobserve.ProfileIdentityReader
-}
-
-func (m databaseMetadataLocalMaterial) ReadApprovedDeliveryMaterial(ctx context.Context, identity kubeobserve.ProfileIdentityQuery,
-	plan *effectreadback.WorkloadPlan,
-) (kubeobserve.DeliveryMaterial, error) {
-	return m.reader.ReadDeliveryMaterial(ctx, identity, plan.DirectDelivery.ConfigMap)
 }
 
 type databaseMetadataControllerMaterial struct {

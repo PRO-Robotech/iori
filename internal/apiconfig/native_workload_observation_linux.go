@@ -55,30 +55,27 @@ type nativeVaultWorkloadObservation struct {
 }
 
 type nativeWorkloadObservation struct {
-	config         nativeVaultWorkloadObservation
-	installation   string
-	cluster        string
-	issuer         string
-	vaultProfile   string
-	profile        protectedObservationProfile
-	endpoint       vaultkv.Endpoint
-	timeout        time.Duration
-	publicKey      ed25519.PublicKey
-	deliveryCA     []byte
-	kubernetesCA   *x509.CertPool
-	workloadFacts  *workloadObservationClient
-	materialReader *kubeobserve.ProfileIdentityReader
-	plans          *workloadplans.PostgresDeploymentPodAdmissionReader
-	fence          *effectreadback.WorkloadFenceClient
-	target         ownerhttp.Config
-	projection     *vaultprojection.WorkloadPlanPolicyClient
-	images         *registry.OCIBackend
-	jobs           *nativeJobObservation
+	config        nativeVaultWorkloadObservation
+	installation  string
+	cluster       string
+	issuer        string
+	vaultProfile  string
+	profile       protectedObservationProfile
+	endpoint      vaultkv.Endpoint
+	timeout       time.Duration
+	publicKey     ed25519.PublicKey
+	deliveryCA    []byte
+	workloadFacts *workloadObservationClient
+	plans         *workloadplans.PostgresDeploymentPodAdmissionReader
+	fence         *effectreadback.WorkloadFenceClient
+	target        ownerhttp.Config
+	projection    *vaultprojection.WorkloadPlanPolicyClient
+	images        *registry.OCIBackend
+	jobs          *nativeJobObservation
 }
 
 func (cfg nativeVaultWorkloadObservation) registryMaterialFiles() []string {
-	files := []string{cfg.Kubernetes.CAFile, cfg.Kubernetes.ReadTokenFile, cfg.DeliveryCAFile,
-		cfg.PlanDatabase.DSNFile, cfg.PlanDatabase.CAFile, cfg.Render.VaultTLSCAFile}
+	files := []string{cfg.DeliveryCAFile, cfg.PlanDatabase.DSNFile, cfg.PlanDatabase.CAFile, cfg.Render.VaultTLSCAFile}
 	if cfg.Job != nil {
 		files = append(files, cfg.Job.PodDatabase.DSNFile, cfg.Job.PodDatabase.CAFile, cfg.Job.ProxyCertificateFile)
 	}
@@ -86,18 +83,21 @@ func (cfg nativeVaultWorkloadObservation) registryMaterialFiles() []string {
 		cfg.WAL.Owner.TLS, cfg.Fence.TLS, cfg.Target.TLS, cfg.Projection.TLS)
 }
 
+func (cfg nativeVaultWorkloadObservation) validateWorkloadSource() error {
+	if cfg.WorkloadFenceConfigFile != installedWorkloadFenceFile || cfg.Kubernetes != (workloadKubernetesReader{}) {
+		return workloadfence.ErrInvalid
+	}
+	return nil
+}
+
 func (cfg nativeVaultWorkloadObservation) workloadSource(ctx context.Context, installation, cluster string) (*workloadObservationClient, error) {
-	var fence *deploymentReadbackConfiguration
-	if path := cfg.WorkloadFenceConfigFile; path != "" {
-		if path != installedWorkloadFenceFile || cfg.Kubernetes != (workloadKubernetesReader{}) {
-			return nil, workloadfence.ErrInvalid
-		}
-		installed, err := loadKubernetesReadbackConfiguration(path)
-		if err != nil || installed.ControllerObservations == nil || installed.Fence == nil ||
-			installed.InstallationID != installation || installed.TargetID != cfg.TargetID || installed.Fence.Install.ClusterID != cluster {
-			return nil, workloadfence.ErrDenied
-		}
-		fence = &installed
+	if err := cfg.validateWorkloadSource(); err != nil {
+		return nil, err
+	}
+	fence, err := loadKubernetesReadbackConfiguration(cfg.WorkloadFenceConfigFile)
+	if err != nil || fence.Fence == nil || fence.InstallationID != installation || fence.TargetID != cfg.TargetID ||
+		fence.Fence.Install.ClusterID != cluster {
+		return nil, workloadfence.ErrDenied
 	}
 	return fence.bindWorkloadObservations(ctx, false)
 }
@@ -130,24 +130,6 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 	}
 	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(deliveryCA); err != nil {
 		return nil, errors.New("invalid native workload delivery CA")
-	}
-	var kubernetesCA *x509.CertPool
-	var materialReader *kubeobserve.ProfileIdentityReader
-	if facts == nil {
-		kubernetesCA, err = LoadRoots(cfg.Kubernetes.CAFile)
-		if err != nil {
-			return nil, err
-		}
-		if !validMaterialPath(cfg.Kubernetes.ReadTokenFile) {
-			return nil, errors.New("invalid native Kubernetes workload identity token path")
-		}
-		materialReader, err = kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
-			ClusterID: cluster, Origin: cfg.Kubernetes.Origin, RootCAs: kubernetesCA, Timeout: budget,
-			Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
-		})
-		if err != nil {
-			return nil, err
-		}
 	}
 	peers := slices.Clone(reserved)
 	for _, reader := range []struct {
@@ -213,8 +195,8 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 		return nil, err
 	}
 	observation := &nativeWorkloadObservation{config: cfg, installation: installation, cluster: cluster, issuer: issuer, vaultProfile: cfg.VaultProfileDigest,
-		profile: profile, endpoint: endpoint, timeout: budget, publicKey: publicKey, deliveryCA: deliveryCA, kubernetesCA: kubernetesCA,
-		workloadFacts: facts, materialReader: materialReader, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}
+		profile: profile, endpoint: endpoint, timeout: budget, publicKey: publicKey, deliveryCA: deliveryCA,
+		workloadFacts: facts, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}
 	if err := observation.openJobObservation(ctx, projectionTransport); err != nil {
 		observation.close()
 		return nil, err
@@ -277,13 +259,10 @@ func (o *nativeWorkloadObservation) matchesWitness(record *workloadplans.Deploym
 }
 
 func (o *nativeWorkloadObservation) deliveryMaterialVerifier(key workloadfence.Key, object workloadfence.Object, sa kubeobserve.UID) (workloadplanapproval.MaterialVerifier, error) {
-	if o.workloadFacts != nil {
-		return o.workloadFacts.bind(key, object, sa)
-	}
-	if o.materialReader == nil {
+	if o.workloadFacts == nil {
 		return nil, workloadfence.ErrUnavailable
 	}
-	return o.materialReader, nil
+	return o.workloadFacts.bind(key, object, sa)
 }
 
 func (o *nativeWorkloadObservation) bind(selection effectreadback.WorkloadProfileQuery, w launchadmission.DeploymentPodWitness) (*nativeDeploymentRead, error) {
@@ -441,12 +420,9 @@ func (r *nativeDeploymentRead) ReadWorkloadProjection(ctx context.Context, q wor
 }
 
 func (o *nativeWorkloadObservation) podIdentity(namespace, namespaceUID string, labels map[string]string) kubeobserve.PodProvenanceConfig {
-	cfg := kubeobserve.Config{Namespace: namespace, MatchLabels: labels}
-	if o.workloadFacts == nil {
-		cfg.Origin, cfg.RootCAs, cfg.Timeout = o.config.Kubernetes.Origin, o.kubernetesCA, o.timeout
-		cfg.Credentials = effectTokenFile(o.config.Kubernetes.ReadTokenFile, true)
+	return kubeobserve.PodProvenanceConfig{
+		Config: kubeobserve.Config{Namespace: namespace, MatchLabels: labels}, NamespaceUID: kubeobserve.UID(namespaceUID),
 	}
-	return kubeobserve.PodProvenanceConfig{Config: cfg, NamespaceUID: kubeobserve.UID(namespaceUID)}
 }
 
 func (r *nativeDeploymentRead) confirmPod(ctx context.Context, query kubeobserve.PodProvenanceQuery,
@@ -472,10 +448,7 @@ func (r *nativeDeploymentRead) observer() (*workloadfederation.ApprovalObserver,
 	identity := r.podIdentity(address.AccountID, w.NamespaceUID, map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID})
 	identity.Deployment = &kubeobserve.DeploymentProvenancePin{Name: address.EnvironmentID, UID: kubeobserve.UID(w.DeploymentUID),
 		ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(w.ServiceAccountUID)}
-	witness := &workloadfederation.DeploymentPodWitnessConfig{Reader: r.plans, PublicKey: r.publicKey}
-	if r.workloadFacts != nil {
-		witness.Confirm = r.confirmPod
-	}
+	witness := &workloadfederation.DeploymentPodWitnessConfig{Reader: r.plans, PublicKey: r.publicKey, Confirm: r.confirmPod}
 	return workloadfederation.NewApprovalObserver(workloadfederation.ApprovalObserverConfig{
 		Key: r.key, ClusterID: r.cluster, ComponentID: r.selection.ComponentID,
 		ServiceAccountID: w.KanameServiceAccountID, ClientID: w.KanameClientID, FederationTokenAudience: r.issuer,

@@ -52,8 +52,11 @@ type ResolvedJobDelivery struct {
 func NewDynamicPrepareHandler(cfg DynamicPrepareConfig) (http.Handler, error) {
 	if !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.ClusterID) ||
 		!validReviewAudience(cfg.ProfileTokenAudience) || !validReviewIssuer(cfg.FederationTokenAudience) ||
-		cfg.ProfileTokenAudience == cfg.FederationTokenAudience || cfg.Reviewer == nil || cfg.Reviewer.transport == nil ||
+		cfg.ProfileTokenAudience == cfg.FederationTokenAudience || !cfg.Reviewer.configured() ||
 		len(cfg.Routes) == 0 || cfg.Resolve == nil {
+		return nil, ErrApprovalUnavailable
+	}
+	if cfg.Reviewer.local != nil && cfg.Reviewer.local.audiences != (localReviewAudiences{cfg.ProfileTokenAudience, cfg.FederationTokenAudience}) {
 		return nil, ErrApprovalUnavailable
 	}
 	if (cfg.JobTargetID != "") != (cfg.ResolveJob != nil) || (cfg.ResolveJob != nil && !jwsv1.ValidID(cfg.JobTargetID)) {

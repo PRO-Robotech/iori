@@ -35,7 +35,7 @@
 {{- end -}}
 {{- if not (and (regexMatch `^https://[a-zA-Z0-9][a-zA-Z0-9.:-]+$` ($cfg.tokenReview.issuer | default ""))
                 (eq (len $cfg.tokenReview) 1)) -}}
-  {{- fail "proxy.workloadDelivery.tokenReview requires only the exact Kubernetes issuer and uses the proxy bound API credential" -}}
+  {{- fail "proxy.workloadDelivery.tokenReview requires only the exact Kubernetes issuer" -}}
 {{- end -}}
 {{- $controller := mustFromJson (get $root.Values.assignmentController.materialFiles "config.json" | default "{}") -}}
 {{- $kubeIssuer := dig "iori" "federatedCredential" "kubernetes" "issuer" "" $controller -}}
@@ -77,7 +77,9 @@
 {{- $_ := unset $material "paths" -}}
 {{- $_ := set $cfg "nativeObservation" $guard.nativeObservation -}}
 {{- $reviewEgress := list -}}
-{{- if $guard.nativeObservation.workloadFenceConfigFile -}}
+{{- if .fence.config.controllerObservations.localController -}}
+  {{- $_ := set $cfg.tokenReview "localController" true -}}
+{{- else -}}
   {{- $api := include "iori.kubernetesAPI" $root.Values.proxy.fence.kubernetes | fromJson -}}
   {{- $_ := set $cfg.tokenReview "origin" $api.origin -}}
   {{- $_ := set $cfg.tokenReview "caFile" (printf "%s/kube-ca.crt" $mount) -}}

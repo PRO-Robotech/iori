@@ -74,7 +74,7 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 ) (ordinaryInstallationBinding, error) {
 	var empty ordinaryInstallationBinding
 	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_selection")
-	if o == nil || fence == nil || selection.InstallationID != o.installation ||
+	if o == nil || o.workloadFacts == nil || fence == nil || selection.InstallationID != o.installation ||
 		selection.Target != (store.FenceTarget{Kind: "workloads", TargetID: o.config.TargetID}) ||
 		selection.ProfileID != "" && selection.ProfileID != o.profile.ID ||
 		effectreadback.ValidateWorkloadPlanSelection(selection) != nil {
@@ -96,14 +96,7 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 	object := workloadfence.Object{ClusterID: identity.ClusterID, Namespace: address.AccountID,
 		NamespaceUID: identity.NamespaceUID, Name: address.EnvironmentID, UID: identity.DeploymentUID}
 	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_deployment")
-	var kubernetes ordinaryObservationSource
-	if o.workloadFacts != nil {
-		kubernetes, err = o.workloadFacts.bind(key, object, kubeobserve.UID(identity.ServiceAccountUID))
-	} else {
-		var local *kubeobserve.RoutedDeploymentReader
-		local, err = o.materialReader.BindOrdinaryDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID))
-		kubernetes = workloadobservation.LocalDeploymentSource{RoutedDeploymentReader: local}
-	}
+	kubernetes, err := o.workloadFacts.bind(key, object, kubeobserve.UID(identity.ServiceAccountUID))
 	if err != nil {
 		return empty, err
 	}

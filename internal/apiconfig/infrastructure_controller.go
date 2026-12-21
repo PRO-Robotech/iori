@@ -127,26 +127,18 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 		if err != nil {
 			return err
 		}
-		roots, err := LoadRoots(mount + "kube-ca.crt")
+		observations, closeReader, err := openWorkloadFactReconciler(scope, "https://kubernetes.default.svc", mount+"kube-ca.crt", mount+"token")
 		if err != nil {
 			return err
 		}
-		identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
-			ClusterID: scope.Cluster, Origin: "https://kubernetes.default.svc", RootCAs: roots,
-			Credentials: effectTokenFile(mount+"token", true), Timeout: workloadFactLifetime,
-		})
-		if err != nil {
-			return err
-		}
+		defer closeReader()
 		if component := cfg.WorkloadObservations.DatabaseComponent; component != "" {
 			controller.database, err = newDatabaseLoginController(scope, component, mount)
 			if err != nil {
 				return err
 			}
 		}
-		reader := identity.InstallationFenceReader()
-		defer reader.CloseIdleConnections()
-		controller.workloads = &workloadFactReconciler{scope: scope, identity: identity, physical: reader.Read, node: reader.ReadNodeUID}
+		controller.workloads = observations
 	}
 	if v := cfg.Runtime.Victoria; v != nil {
 		roots, err := LoadRoots(mount + "kube-ca.crt")

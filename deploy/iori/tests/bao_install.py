@@ -515,6 +515,47 @@ class BaoInstallTests(CNPGMutualTLS):
                 self.assertIn("tls-iori-proxy-server", secret_sources(proxy, volume))
         observation_files = self.projected_files(volumes(proxy)["installation-observation"]["projected"]["sources"])
         self.assert_tls_aliases(observation_files, "tls-iori-proxy-server", "sampler", "readback")
+        proxy_volumes = volumes(proxy)
+        self.assertNotIn("wal-observer", proxy_volumes)
+        configs = {}
+        for mode in ("kubernetes", "openbao-workload", "workload-delivery", "installation-observation"):
+            sources = proxy_volumes[mode]["projected"]["sources"]
+            material = self.projected_files(sources)
+            configs[mode] = json.loads(docs["ConfigMap", material["config.json"][1]]["data"]["config.json"])
+            if mode != "workload-delivery":
+                self.assert_no_kubernetes_credentials(sources)
+        fence = configs["kubernetes"]
+        fence_path = "/var/run/iori/workload-fence-readback"
+        self.assertNotIn("kubernetes", fence)
+        self.assertEqual(fence["controllerObservations"], {
+            "nodeName": "iori-control-plane",
+            "owner": {
+                "origin": fixture.API, "peerUri": fixture.API_SERVER_URI,
+                "tls": {"caFile": f"{fence_path}/wal-ca.crt", "certificateFile": f"{fence_path}/api-client.crt",
+                        "keyFile": f"{fence_path}/api-client.key"},
+            },
+        })
+        self.assert_tls_aliases(self.projected_files(proxy_volumes["kubernetes"]["projected"]["sources"]),
+                                "tls-iori-proxy-to-api-client", "api-client")
+        self.assertEqual(configs["openbao-workload"]["nativeObservation"]["workloadFenceConfigFile"], f"{fence_path}/config.json")
+        self.assertNotIn("kubernetes", configs["openbao-workload"]["nativeObservation"])
+        self.assertEqual(configs["installation-observation"]["fenceConfigFile"], f"{fence_path}/config.json")
+        delivery_path = "/var/run/iori/workload-delivery-owner"
+        self.assertEqual(configs["workload-delivery"]["tokenReview"], {
+            "issuer": KUBE_ISSUER, "origin": f"https://{API_BACKEND}:6443", "caFile": f"{delivery_path}/kube-ca.crt",
+            "credentialFile": f"{delivery_path}/kube-token",
+        })
+        delivery_sources = proxy_volumes["workload-delivery"]["projected"]["sources"]
+        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}}, delivery_sources)
+        self.assertEqual(self.projected_files(delivery_sources)["kube-ca.crt"], ("configMap", "kube-root-ca.crt", "ca.crt"))
+        for role in ("iori-workload-fence-readback", "iori-workload-observer"):
+            self.assertNotIn(("ClusterRole", role), docs)
+        self.assertEqual(docs["ClusterRole", "iori-workload-fence-observations"]["rules"][0],
+                         {"apiGroups": [""], "resources": ["nodes"], "resourceNames": ["iori-control-plane"], "verbs": ["get"]})
+        self.assertEqual(docs["ClusterRoleBinding", "iori-workload-fence-observations"]["subjects"],
+                         [{"kind": "ServiceAccount", "name": api["serviceAccountName"], "namespace": NAMESPACE}])
+        self.assertEqual(docs["ClusterRole", "iori-workload-delivery-token-review"]["rules"],
+                         [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}])
         for volume in ("openbao-user", "openbao-workload", "workload-delivery"):
             with self.subTest(volume=volume):
                 self.assertEqual(secret_sources(proxy, volume)["tls-iori-proxy-to-kaname-client"], [

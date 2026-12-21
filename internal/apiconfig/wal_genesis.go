@@ -38,6 +38,7 @@ const (
 var errGenesisPublicationClaimed = errors.New("WAL genesis publication was already claimed on the original SQL intake")
 
 type genesisConfig struct {
+	LocalWorkload              bool                               `json:"localWorkload,omitempty"`
 	AssignmentController       bool                               `json:"assignmentController,omitempty"`
 	TemplateIdentity           string                             `json:"templateIdentity,omitempty"`
 	Origin                     string                             `json:"origin"`

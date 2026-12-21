@@ -223,6 +223,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- end -}}
 
 {{- define "iori.workloadFenceReadbackProfile" -}}
+{{- $walProfile := .wal -}}
+{{- with .root -}}
 {{- $fence := .Values.proxy.fence -}}
 {{- $openBao := dig "baoCertificates" "enabled" false (.Values.api | default dict) -}}
 {{- $name := "iori-workload-fence-readback" -}}
@@ -232,6 +234,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- if not (and $walOwner.enabled (eq (include "iori.walOwnerWorkload" .) "iori-proxy")
                (hasKey ($walOwner.allowedCallers | default dict) "proxy")) -}}
   {{- fail "proxy.fence requires the local WAL owner and the pinned internal proxy caller" -}}
+{{- end -}}
+{{- if not (or $observationNode (and $walProfile $walProfile.config.localController)) -}}
+  {{- fail "proxy.fence requires API workload observations or the local WAL controller" -}}
 {{- end -}}
 {{- if ne .Values.postgresql.name "iori-postgres" -}}
   {{- fail "proxy.fence requires the standard iori-postgres cluster" -}}
@@ -335,14 +340,17 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $egress = append $egress (dict "to" (list $apiPeer) "ports" (list (dict "protocol" "TCP" "port" 11443))) -}}
 {{- else -}}
   {{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
-  {{- $_ := set $cfg "kubernetes" (dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount)
-                        "tokenFile" (printf "%s/kube-token" $mount)) -}}
+  {{- if ne $api.origin $walProfile.genesis.origin -}}
+    {{- fail "proxy.fence Kubernetes API origin must match the local WAL controller genesis origin" -}}
+  {{- end -}}
+  {{- $_ := set $cfg "controllerObservations" (dict "localController" true "nodeName" $walProfile.node) -}}
   {{- $egress = concat $api.egress $egress -}}
 {{- end -}}
 {{- dict "name" $name "mode" "kubernetes" "image" .Values.proxy.image "revision" $revision "mount" $mount
-          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" (empty $observationNode)
+          "config" $cfg "files" $files "projectedSources" $sources
           "materialKind" $materialKind "tlsLeaf" (ternary "tls-iori-proxy-server" "" $openBao)
           "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "iori.proxy" -}}
@@ -378,10 +386,19 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $_ := set $proof "image" .Values.proxy.image -}}
   {{- $profiles = append $profiles $proof -}}
 {{- end -}}
+{{- $wal := dict -}}
+{{- if (.Values.walOwner | default dict).enabled -}}
+  {{- if ne (include "iori.walOwnerWorkload" .) $name -}}
+    {{- fail "proxy WAL requires walAdmission.ownerWorkload=iori-proxy" -}}
+  {{- end -}}
+  {{- $wal = include "iori.kindWALOwnerProfile" . | fromJson -}}
+{{- else if eq (include "iori.walOwnerWorkload" .) $name -}}
+  {{- fail "the proxy must initialize WAL before starting with the WAL service account" -}}
+{{- end -}}
 {{- $fence := dict -}}
 {{- $fenceLabels := dict -}}
 {{- if (.Values.proxy.fence | default dict).enabled -}}
-  {{- $fence = include "iori.workloadFenceReadbackProfile" . | fromJson -}}
+  {{- $fence = include "iori.workloadFenceReadbackProfile" (dict "root" . "wal" $wal) | fromJson -}}
   {{- $fenceLabels = include "iori.workloadFenceReadbackLabels" . | fromJson -}}
   {{- $profiles = append $profiles $fence -}}
 {{- end -}}
@@ -403,18 +420,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $delivery := dict -}}
 {{- $deliveryLabels := dict -}}
 {{- if .Values.proxy.workloadDelivery.enabled -}}
-  {{- $delivery = include "iori.workloadDeliveryProfile" (dict "root" . "guard" $guard) | fromJson -}}
+  {{- $delivery = include "iori.workloadDeliveryProfile" (dict "root" . "guard" $guard "fence" $fence) | fromJson -}}
   {{- $deliveryLabels = include "iori.workloadDeliveryLabels" . | fromJson -}}
   {{- $profiles = append $profiles $delivery -}}
-{{- end -}}
-{{- $wal := dict -}}
-{{- if (.Values.walOwner | default dict).enabled -}}
-  {{- if ne (include "iori.walOwnerWorkload" .) $name -}}
-    {{- fail "proxy WAL requires walAdmission.ownerWorkload=iori-proxy" -}}
-  {{- end -}}
-  {{- $wal = include "iori.kindWALOwnerProfile" . | fromJson -}}
-{{- else if eq (include "iori.walOwnerWorkload" .) $name -}}
-  {{- fail "the proxy must initialize WAL before starting with the WAL service account" -}}
 {{- end -}}
 {{- if and (empty $profiles) (empty $wal) -}}
   {{- fail "proxy requires at least one enabled registryOwner or routeReference, or its WAL owner profile" -}}
@@ -636,7 +644,21 @@ spec:
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
 {{- $volumes = append $volumes (dict "name" "proxy-config" "configMap" (dict "name" $configName)) -}}
 {{- $localWAL := and $wal $wal.config.localController -}}
+{{- $localWorkload := and $fence $fence.config.controllerObservations.localController -}}
 {{- $walDatabaseClients := and $localWAL (include "iori.singleReleaseKindDatabase" .) -}}
+{{- if $localWorkload -}}
+  {{- $fenceConfig := $fence.config -}}
+  {{- $workload := dict "version" 1 "installationId" $fenceConfig.installationId "targetId" $fenceConfig.targetId
+      "controllerId" $fenceConfig.fence.controllerId "systemAccountId" $fenceConfig.fence.install.systemAccountId
+      "clusterId" $fenceConfig.fence.install.clusterId "nodeName" $wal.node
+      "guard" (not (empty $guard)) "collection" (not (empty $observation)) -}}
+  {{- if $delivery -}}
+    {{- $_ := set $workload "tokenReview" (dict "issuer" $delivery.config.tokenReview.issuer
+        "subjectTokenAudience" $delivery.config.nativeObservation.subjectTokenAudience "kanameIssuer" $delivery.config.kanameIssuer) -}}
+  {{- end -}}
+  {{- $_ := set $wal "workloadObservations" $workload -}}
+  {{- $_ := set $wal.genesis "localWorkload" true -}}
+{{- end -}}
 {{- if $wal -}}
   {{- $genesis := $wal.genesis | toJson -}}
   {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
@@ -870,7 +892,7 @@ spec:
 ---
 {{ include "iori.routeReferenceRBAC" (dict "profile" $route "serviceAccount" $name) }}
 {{- end -}}
-{{- if and $fence (not $fence.config.controllerObservations) }}
+{{- if $localWorkload }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -892,7 +914,7 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fenc
 subjects:
   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 {{- end -}}
-{{- if and $observation (not $fence.config.controllerObservations) }}
+{{- if and $observation $localWorkload }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

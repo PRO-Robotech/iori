@@ -47,7 +47,7 @@
   {{- fail "proxy.workloadObservation materialFiles and materialBinaryFiles must map filenames to contents" -}}
 {{- end -}}
 {{- $filename := `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` -}}
-{{- $reserved := list "config.json" "readback.dsn" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" -}}
+{{- $reserved := list "config.json" "readback.dsn" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" "kube-token" "kube-ca.crt" -}}
 {{- range $key, $value := $files -}}
   {{- if not (and (regexMatch $filename $key) (not (has $key $reserved)) (kindIs "string" $value) (not (empty (trim $value)))) -}}
     {{- fail "proxy.workloadObservation.materialFiles requires nonempty text in simple non-reserved files" -}}

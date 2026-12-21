@@ -59,18 +59,13 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	fence := fenceConfig.Fence
 	if fence == nil || guard.NativeObservation == nil || guard.InstallationID != fenceConfig.InstallationID ||
 		guard.NativeObservation.TargetID != fenceConfig.TargetID || guard.Proof.ClusterID != fence.Install.ClusterID ||
-		(fenceConfig.ControllerObservations != nil && guard.NativeObservation.WorkloadFenceConfigFile != cfg.FenceConfigFile) ||
-		(fenceConfig.Kubernetes != nil && (guard.NativeObservation.WorkloadFenceConfigFile != "" || guard.NativeObservation.Kubernetes.Origin != fenceConfig.Kubernetes.Origin)) {
+		guard.NativeObservation.WorkloadFenceConfigFile != cfg.FenceConfigFile || guard.NativeObservation.validateWorkloadSource() != nil {
 		return nil, nil, nil, errors.New("installation observation requires the same installed native workload guard and Kubernetes fence")
 	}
 	budget := fenceConfig.Timeout.Value()
 	sample, reader, peers, identities, err := cfg.openListeners(budget)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	guardRoots, err := LoadRoots(guard.NativeObservation.Kubernetes.CAFile)
-	if err != nil {
-		return nil, nil, nil, errors.New("installation observation requires the installed Kubernetes API CA")
 	}
 	database, err := cfg.Database.Load()
 	if err != nil {
@@ -91,7 +86,7 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 		return nil, nil, nil, err
 	}
 
-	journalReader, facts, closeJournal, err := fenceConfig.openInstallationFenceReader(ctx, guardRoots)
+	journalReader, facts, closeJournal, err := fenceConfig.openInstallationFenceReader(ctx, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -142,13 +137,9 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	verifyDrain := facts.verifyDrain
-	if facts == nil {
-		verifyDrain = native.materialReader.VerifyOrdinaryDeploymentDrain
-	}
 	readSuspension := func(ctx context.Context, query effectreadback.WorkloadSuspensionQuery) (time.Time, error) {
 		return journalReader.ObserveSuspension(ctx, query.Scope.Address, ordinaryObservationPair(query.Scope), query.ComponentID,
-			verifyDrain)
+			facts.verifyDrain)
 	}
 	reader.Handler, err = effectreadback.NewInstallationWorkloadOwner(fenceConfig.InstallationID, fenceConfig.TargetID,
 		cfg.Readback.CallerURIs, budget, journalReader.AllowsAddress, snapshots, native.ordinaryProfiles(journalReader), readSuspension)

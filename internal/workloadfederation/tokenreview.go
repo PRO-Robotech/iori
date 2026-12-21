@@ -73,6 +73,7 @@ type TokenReviewer struct {
 	credential func(context.Context) (string, error)
 	timeout    time.Duration
 	transport  *http.Transport
+	local      *localTokenReviewClient
 }
 
 func NewTokenReviewer(config TokenReviewConfig) (*TokenReviewer, error) {
@@ -99,18 +100,21 @@ func NewTokenReviewer(config TokenReviewConfig) (*TokenReviewer, error) {
 
 // Review authenticates the exact assertion through one native TokenReview and checks its Pod binding.
 func (r *TokenReviewer) Review(ctx context.Context, assertion []byte, audience string, pod PodBinding) (ReviewedToken, error) {
-	if r == nil || r.transport == nil || ctx == nil {
+	if !r.configured() || ctx == nil {
 		return ReviewedToken{}, ErrTokenReviewUnavailable
 	}
-	if len(assertion) > maxReviewBearer || !reviewJWT.Match(assertion) || !validReviewAudience(audience) || !pod.valid() {
+	if !validReviewInput(assertion, audience, pod) {
 		return ReviewedToken{}, ErrTokenReviewDenied
 	}
-	token := string(assertion)
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	if ctx.Err() != nil {
 		return ReviewedToken{}, ErrTokenReviewUnavailable
 	}
+	if r.local != nil {
+		return r.local.review(ctx, assertion, r.issuer, audience, pod)
+	}
+	token := string(assertion)
 	credential, err := r.credential(ctx)
 	if err != nil || ctx.Err() != nil || credential == token ||
 		len(credential) > maxReviewBearer || !reviewBearer.MatchString(credential) {
@@ -124,6 +128,14 @@ func (r *TokenReviewer) Review(ctx context.Context, assertion []byte, audience s
 		return ReviewedToken{}, ErrTokenReviewUnavailable
 	}
 	return status.verify(token, r.issuer, audience, pod, time.Now())
+}
+
+func (r *TokenReviewer) configured() bool {
+	return r != nil && (r.transport != nil) != (r.local != nil)
+}
+
+func validReviewInput(assertion []byte, audience string, pod PodBinding) bool {
+	return len(assertion) <= maxReviewBearer && reviewJWT.Match(assertion) && validReviewAudience(audience) && pod.valid()
 }
 
 func (r *TokenReviewer) exchange(ctx context.Context, credential, assertion, audience string) (tokenReviewStatus, error) {

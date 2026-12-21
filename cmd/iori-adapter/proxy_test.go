@@ -15,125 +15,160 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
 const (
 	proxyRegistryPath = "/v1/check-manifest"
 	proxyReadbackPath = "/v1/kubernetes/deployment:observe"
+	proxyImageDigest  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
 
 func TestProxyServesTypedListenersSeparately(t *testing.T) {
 	dir := proxyFixtureDir(t)
-	registrySocket := reserveProxySocket(t)
-	kubeSocket := reserveProxySocket(t)
-	registryAddress, kubeAddress := registrySocket.Addr().String(), kubeSocket.Addr().String()
-	registryProfile, registryTLS := proxyRegistryFixture(t, dir, registryAddress)
-	kubeProfile, kubeTLS := proxyKubernetesFixture(t, dir, kubeAddress)
-	proxy := proxyFixtureConfig(t, dir, registryProfile, kubeProfile)
-	registrySocket.Close()
-	kubeSocket.Close()
+	origin, caFile, reads := proxyRegistryUpstream(t, dir)
+	amdSocket, armSocket := reserveProxySocket(t), reserveProxySocket(t)
+	amdAddress, armAddress := amdSocket.Addr().String(), armSocket.Addr().String()
+	amdProfile, amdTLS := proxyRegistryFixture(t, dir, amdAddress, "amd64", origin, caFile)
+	armProfile, armTLS := proxyRegistryFixture(t, dir, armAddress, "arm64", origin, caFile)
+	path := proxyFixtureConfig(t, dir, amdProfile, armProfile)
+	amdSocket.Close()
+	armSocket.Close()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	stopped := make(chan struct{})
-	var proxyErr error
-	go func() {
-		defer close(stopped)
-		proxyErr = runProxy(ctx, proxy)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-stopped:
-			if !t.Failed() && proxyErr != nil {
-				t.Error(proxyErr)
-			}
-		case <-time.After(12 * time.Second):
-			t.Error("proxy did not shut down")
-		}
+	amdTLS.MaxVersion = tls.VersionTLS12
+	amdClient, armClient := proxyHTTPClient(t, amdTLS), proxyHTTPClient(t, armTLS)
+	startProxyFixture(t, amdClient, amdAddress+proxyRegistryPath, func(ctx context.Context) error {
+		return runProxy(ctx, path)
 	})
 
-	registryTLS.MaxVersion = tls.VersionTLS12
-	registry := proxyHTTPClient(t, registryTLS)
-	kubernetes := proxyHTTPClient(t, kubeTLS)
-	for _, check := range []struct {
-		client *http.Client
-		addr   string
-		path   string
-		want   int
+	for _, endpoint := range []struct {
+		client                *http.Client
+		tls, foreignTLS       *tls.Config
+		address, scope, other string
 	}{
-		{registry, registryAddress, proxyRegistryPath, http.StatusMethodNotAllowed},
-		{kubernetes, kubeAddress, proxyReadbackPath, http.StatusMethodNotAllowed},
-		{registry, registryAddress, proxyReadbackPath, http.StatusNotFound},
-		{kubernetes, kubeAddress, proxyRegistryPath, http.StatusNotFound},
-		{kubernetes, kubeAddress, "/api/v1/namespaces", http.StatusNotFound},
+		{amdClient, amdTLS, armTLS, amdAddress, "amd64", "arm64"},
+		{armClient, armTLS, amdTLS, armAddress, "arm64", "amd64"},
 	} {
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			response, err := check.client.Get("https://" + check.addr + check.path)
-			if err == nil {
-				response.Body.Close()
-				if response.StatusCode != check.want {
-					t.Fatalf("GET %s: got %d, want %d", check.path, response.StatusCode, check.want)
-				}
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("GET %s: %v", check.path, err)
-			}
-			select {
-			case <-stopped:
-				t.Fatalf("proxy stopped before serving: %v", proxyErr)
-			case <-time.After(10 * time.Millisecond):
-			}
+		registryURL := "https://" + endpoint.address + proxyRegistryPath
+		response, err := endpoint.client.Get(registryURL)
+		proxyRequireStatus(t, response, err, http.StatusMethodNotAllowed)
+		for _, path := range []string{proxyReadbackPath, "/api/v1/namespaces"} {
+			response, err := endpoint.client.Get("https://" + endpoint.address + path)
+			proxyRequireStatus(t, response, err, http.StatusNotFound)
+		}
+		wrongIdentity := endpoint.tls.Clone()
+		wrongIdentity.Certificates = endpoint.foreignTLS.Certificates
+		noIdentity := endpoint.tls.Clone()
+		noIdentity.Certificates = nil
+		proxyRejectsTLS(t, registryURL, wrongIdentity, noIdentity)
+
+		before := reads.Load()
+		for _, body := range []string{
+			proxyRegistryRequest(endpoint.scope, endpoint.other, endpoint.scope),
+			proxyRegistryRequest(endpoint.scope, endpoint.scope, endpoint.other),
+			proxyRegistryRequest(endpoint.other, endpoint.scope, endpoint.scope),
+		} {
+			response, err := endpoint.client.Post(registryURL, "application/json", strings.NewReader(body))
+			proxyRequireStatus(t, response, err, http.StatusForbidden)
+		}
+		if reads.Load() != before {
+			t.Fatalf("%s listener sent a forbidden request to the registry", endpoint.scope)
+		}
+		body := proxyRegistryRequest(endpoint.scope, endpoint.scope, endpoint.scope)
+		response, err = endpoint.client.Post(registryURL, "application/json", strings.NewReader(body))
+		proxyRequireStatus(t, response, err, http.StatusOK)
+		if reads.Load() != before+1 {
+			t.Fatalf("%s listener did not read its scoped repository", endpoint.scope)
 		}
 	}
+}
+
+func TestStandaloneKubernetesReadbackServesOnlyItsScope(t *testing.T) {
+	dir := proxyFixtureDir(t)
+	kubeSocket := reserveProxySocket(t)
+	kubeAddress := kubeSocket.Addr().String()
+	listen, kubeTLS := proxyTLSFixture(t, dir, kubeAddress, "readback")
+	path := proxyKubernetesFixture(t, dir, listen, listen.ClientCAFile)
+	server, release, err := apiconfig.OpenKubernetesReadback(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	kubernetes := proxyHTTPClient(t, kubeTLS)
+	startProxyFixture(t, kubernetes, kubeAddress+proxyReadbackPath, func(ctx context.Context) error {
+		return apiserver.ServeBoundOwner(ctx, kubeSocket, server, "standalone Kubernetes readback")
+	})
+
+	for _, path := range []string{proxyRegistryPath, "/api/v1/namespaces"} {
+		response, err := kubernetes.Get("https://" + kubeAddress + path)
+		proxyRequireStatus(t, response, err, http.StatusNotFound)
+	}
+	_, foreignTLS := proxyTLSFixture(t, dir, kubeAddress, "foreign")
 	wrongIdentity := kubeTLS.Clone()
-	wrongIdentity.Certificates = registryTLS.Certificates
+	wrongIdentity.Certificates = foreignTLS.Certificates
 	noIdentity := kubeTLS.Clone()
 	noIdentity.Certificates = nil
 	obsoleteTLS := kubeTLS.Clone()
 	obsoleteTLS.MaxVersion = tls.VersionTLS12
-	for _, invalid := range []*tls.Config{wrongIdentity, noIdentity, obsoleteTLS} {
-		response, err := proxyHTTPClient(t, invalid).Get("https://" + kubeAddress + proxyReadbackPath)
-		if err == nil {
-			response.Body.Close()
-			t.Fatal("Kubernetes readback accepted a foreign or insufficient TLS connection")
-		}
+	readbackURL := "https://" + kubeAddress + proxyReadbackPath
+	proxyRejectsTLS(t, readbackURL, wrongIdentity, noIdentity, obsoleteTLS)
+
+	// An otherwise identical request reaches query validation only in the pinned account.
+	for _, check := range []struct {
+		account string
+		want    int
+	}{{"other", http.StatusForbidden}, {"account", http.StatusBadRequest}} {
+		body := fmt.Sprintf(`{"version":1,"scope":{"installationId":"iori","targetId":"target","accountId":%q,
+			"projectId":"project","applicationId":"application","environmentId":"environment",
+			"componentId":"component","clusterId":"cluster"}}`, check.account)
+		response, err := kubernetes.Post(readbackURL, "application/json", strings.NewReader(body))
+		proxyRequireStatus(t, response, err, check.want)
 	}
-	response, err := kubernetes.Post("https://"+kubeAddress+proxyReadbackPath, "application/json",
-		strings.NewReader(`{"version":1,"scope":{"accountId":"other"}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatal("Kubernetes readback did not enforce the original scope")
+}
+
+func TestProxyRejectsStandaloneKubernetesSlotBeforeOpeningUpstream(t *testing.T) {
+	dir := proxyFixtureDir(t)
+	occupied := reserveProxySocket(t)
+	listen, _ := proxyTLSFixture(t, dir, occupied.Addr().String(), "readback")
+	// A valid slot schema with unavailable upstream trust must fail at the proxy role check.
+	kubePath := proxyKubernetesFixture(t, dir, listen, filepath.Join(dir, "missing-kube-ca.crt"))
+	path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
+		Name: "readback", Mode: "kubernetes", ConfigFile: kubePath,
+	})
+	err := runProxy(t.Context(), path)
+	const want = `open proxy listener "readback": fixed-slot Kubernetes readback requires a standalone adapter`
+	if err == nil || err.Error() != want {
+		t.Fatalf("proxy opened a standalone Kubernetes provider before rejecting it: %v", err)
 	}
 }
 
 func TestProxyRollsBackFailedBind(t *testing.T) {
 	dir := proxyFixtureDir(t)
+	origin, caFile, _ := proxyRegistryUpstream(t, dir)
 	available := reserveProxySocket(t)
 	occupied := reserveProxySocket(t)
 	address := available.Addr().String()
-	first, _ := proxyRegistryFixture(t, dir, address)
-	second, _ := proxyKubernetesFixture(t, dir, occupied.Addr().String())
+	first, _ := proxyRegistryFixture(t, dir, address, "amd64", origin, caFile)
+	second, _ := proxyRegistryFixture(t, dir, occupied.Addr().String(), "arm64", origin, caFile)
 	path := proxyFixtureConfig(t, dir, first, second)
 	available.Close()
-	if err := runProxy(t.Context(), path); err == nil || !strings.Contains(err.Error(), `bind proxy listener "readback"`) {
+	if err := runProxy(t.Context(), path); !errors.Is(err, syscall.EADDRINUSE) || !strings.Contains(err.Error(), `bind proxy listener "arm64"`) {
 		t.Fatalf("unexpected startup result: %v", err)
 	}
 	rebound, err := net.Listen("tcp", address)
@@ -357,26 +392,67 @@ func TestProxyRejectsPairCollisionsBeforeOpeningProviders(t *testing.T) {
 	}
 }
 
-func proxyRegistryFixture(t *testing.T, dir, address string) (apiconfig.ProxyListener, *tls.Config) {
+func proxyRegistryUpstream(t *testing.T, dir string) (string, string, *atomic.Int32) {
 	t.Helper()
-	listen, client := proxyTLSFixture(t, dir, address, "registry")
-	path := proxyJSONFile(t, dir, "registry.json", map[string]any{
-		"version": 1, "installationId": "iori", "registryId": "registry", "timeout": "2s",
-		"callerUri": "spiffe://iori.test/client/registry", "listen": listen, "emptyScopes": true,
-		"upstream": map[string]any{"origin": "https://registry.example", "caFile": listen.ClientCAFile},
-		"profiles": map[string]any{"amd64": map[string]any{"platforms": []string{"linux/amd64"}}},
-	})
-	return apiconfig.ProxyListener{Name: "registry", Mode: "registry", ConfigFile: path}, client
+	reads := new(atomic.Int32)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		if r.Method != http.MethodGet || r.URL.RawQuery != "" {
+			t.Errorf("unexpected OCI request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/fixture/amd64/manifests/" + proxyImageDigest, "/v2/fixture/arm64/manifests/" + proxyImageDigest:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`)
+		default:
+			t.Errorf("unexpected OCI path %s", r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	caFile := proxyFile(t, dir, "registry-upstream.crt", pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw,
+	}))
+	return upstream.URL, caFile, reads
 }
 
-func proxyKubernetesFixture(t *testing.T, dir, address string) (apiconfig.ProxyListener, *tls.Config) {
+func proxyRegistryFixture(t *testing.T, dir, address, architecture, origin, caFile string) (apiconfig.ProxyListener, *tls.Config) {
 	t.Helper()
-	listen, client := proxyTLSFixture(t, dir, address, "readback")
-	path := proxyJSONFile(t, dir, "kube.json", map[string]any{
+	listen, client := proxyTLSFixture(t, dir, address, architecture)
+	path := proxyJSONFile(t, dir, architecture+".json", map[string]any{
+		"version": 1, "installationId": "iori", "registryId": "registry", "timeout": "2s",
+		"callerUri": "spiffe://iori.test/client/" + architecture, "listen": listen,
+		"upstream": map[string]any{"origin": origin, "caFile": caFile},
+		"profiles": map[string]apiconfig.PlatformProfile{architecture: {Platforms: []string{"linux/" + architecture}}},
+		"scopes": []map[string]any{{
+			"environment": apiconfig.EnvironmentProfile{
+				AccountID: architecture, ProjectID: "project", ApplicationID: "application",
+				EnvironmentID: "environment", ProfileID: architecture,
+			},
+			"repositories": []string{"fixture/" + architecture},
+		}},
+	})
+	return apiconfig.ProxyListener{Name: architecture, Mode: "registry", ConfigFile: path}, client
+}
+
+func proxyRegistryRequest(profile, account, repository string) string {
+	return fmt.Sprintf(`{"version":1,"requestId":"fixture","installationId":"iori","registryId":"registry",
+		"platformProfileId":%q,"address":{"accountId":%q,"projectId":"project",
+		"applicationId":"application","environmentId":"environment"},
+		"items":[{"itemId":"item","componentId":"app","repository":%q,"digest":%q}]}`,
+		profile, account, "fixture/"+repository, proxyImageDigest)
+}
+
+func proxyKubernetesFixture(t *testing.T, dir string, listen apiconfig.ControllerListener, caFile string) string {
+	t.Helper()
+	return proxyJSONFile(t, dir, "kube.json", map[string]any{
 		"version": 1, "installationId": "iori", "targetId": "target", "timeout": "2s",
 		"listener": map[string]any{"callerUri": "spiffe://iori.test/client/readback", "listen": listen},
 		"kubernetes": map[string]any{
-			"origin": "https://kube.example", "caFile": listen.ClientCAFile,
+			"origin": "https://kube.invalid", "caFile": caFile,
 			"tokenFile": proxyFile(t, dir, "token", []byte("fixture-only")),
 		},
 		"slot": map[string]any{
@@ -386,7 +462,67 @@ func proxyKubernetesFixture(t *testing.T, dir, address string) (apiconfig.ProxyL
 			"selectorLabels": map[string]string{"app": "application"},
 		},
 	})
-	return apiconfig.ProxyListener{Name: "readback", Mode: "kubernetes", ConfigFile: path}, client
+}
+
+func startProxyFixture(t *testing.T, client *http.Client, endpoint string, serve func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	var serveErr error
+	go func() {
+		defer close(stopped)
+		serveErr = serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-stopped:
+			if !t.Failed() && serveErr != nil {
+				t.Error(serveErr)
+			}
+		case <-time.After(12 * time.Second):
+			t.Error("fixture listener did not shut down")
+		}
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		response, err := client.Get("https://" + endpoint)
+		if err == nil {
+			proxyRequireStatus(t, response, err, http.StatusMethodNotAllowed)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("GET %s: %v", endpoint, err)
+		}
+		select {
+		case <-stopped:
+			t.Fatalf("fixture stopped before serving: %v", serveErr)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func proxyRequireStatus(t *testing.T, response *http.Response, err error, want int) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != want {
+		t.Fatalf("%s %s: got %d, want %d", response.Request.Method, response.Request.URL, response.StatusCode, want)
+	}
+}
+
+func proxyRejectsTLS(t *testing.T, endpoint string, clients ...*tls.Config) {
+	t.Helper()
+	for _, invalid := range clients {
+		response, err := proxyHTTPClient(t, invalid).Get(endpoint)
+		if err == nil {
+			response.Body.Close()
+			t.Fatalf("%s accepted a foreign or insufficient TLS connection", endpoint)
+		}
+	}
 }
 
 func proxyTLSFixture(t *testing.T, dir, address, name string) (apiconfig.ControllerListener, *tls.Config) {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -59,10 +60,27 @@ type jobIssuanceConfiguration struct {
 }
 
 type workloadDeliveryTokenReview struct {
-	Origin         string `json:"origin,omitempty"`
-	CAFile         string `json:"caFile,omitempty"`
-	Issuer         string `json:"issuer"`
-	CredentialFile string `json:"credentialFile"`
+	Origin          string `json:"origin,omitempty"`
+	CAFile          string `json:"caFile,omitempty"`
+	Issuer          string `json:"issuer"`
+	CredentialFile  string `json:"credentialFile,omitempty"`
+	LocalController bool   `json:"localController,omitempty"`
+}
+
+func (r *workloadDeliveryTokenReview) UnmarshalJSON(raw []byte) error {
+	type review workloadDeliveryTokenReview
+	var decoded review
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	if decoded.LocalController {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 2 || fields["issuer"] == nil || fields["localController"] == nil {
+			return errors.New("local TokenReview requires only the issuer and local controller mode")
+		}
+	}
+	*r = workloadDeliveryTokenReview(decoded)
+	return nil
 }
 
 type workloadDeliveryVault struct {
@@ -145,7 +163,7 @@ func (cfg workloadDeliveryOwnerConfiguration) validate() error {
 		len(cfg.Kaname.ServiceAccountClients) != 1 || cfg.Kaname.ServiceAccountClients[cfg.Observation.ClientID] != cfg.Observation.ServiceAccountID {
 		return errors.New("workload delivery requires a dedicated Kaname OAuth audience, issuer and exact service account client")
 	}
-	if cfg.TokenReview.Origin != "" || cfg.TokenReview.CAFile != "" ||
+	if cfg.TokenReview.LocalController || cfg.TokenReview.Origin != "" || cfg.TokenReview.CAFile != "" ||
 		!validMaterialPath(cfg.TokenReview.CredentialFile) || !validMaterialPath(cfg.Observation.Kubernetes.TokenFile) ||
 		cfg.TokenReview.CredentialFile == cfg.Observation.Kubernetes.TokenFile ||
 		cfg.TokenReview.CredentialFile == cfg.Observation.Kubernetes.RetirementReadTokenFile ||

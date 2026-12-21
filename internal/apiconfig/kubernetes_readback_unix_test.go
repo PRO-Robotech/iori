@@ -28,6 +28,56 @@ func (f deploymentObserverFunc) Observe(ctx context.Context, query kubeobserve.R
 	return f(ctx, query)
 }
 
+func TestKubernetesReadbackRestrictsDirectReadsToStandaloneSlot(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	caFile, caKey := writeTLSFiles(t, dir)
+	listener := effectTestCertificate(t, dir, caFile, caKey, "slot-server", "spiffe://test/iori/slot", x509.ExtKeyUsageServerAuth, 2)
+	cfg := map[string]any{
+		"version": 1, "installationId": "installation", "targetId": "target", "timeout": "1s",
+		"listener": workloadReadbackListener{
+			CallerURI: "spiffe://test/iori/api",
+			Listen: ControllerListener{
+				Address: ":443", ClientCAFile: caFile, CertificateFile: listener.CertificateFile, KeyFile: listener.KeyFile,
+			},
+		},
+		"kubernetes": samplerKubernetes{
+			Origin: "https://kubernetes.default.svc", CAFile: caFile, TokenFile: dir + "/kube-token",
+		},
+		"slot": effectSlot{
+			AccountID: "account", ProjectID: "project", ApplicationID: "app", EnvironmentID: "environment",
+			ComponentID: "component", ClusterID: "cluster", NamespaceUID: "namespace", ServiceAccountUID: "service-account",
+			DeploymentName: "environment", DeploymentUID: "deployment", SelectorLabels: map[string]string{"app": "app"},
+		},
+	}
+	write := func(name string) string {
+		t.Helper()
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeFile(t, dir, name, raw, 0400)
+	}
+
+	path := write("slot.json")
+	server, release, err := OpenKubernetesReadback(t.Context(), path)
+	if err != nil || server == nil || server.Handler == nil || release == nil {
+		t.Fatalf("standalone readback could not open: %v", err)
+	}
+	release()
+	if _, _, err := OpenKubernetesReadback(WithProxyAPIs(t.Context()), path); err == nil || !strings.Contains(err.Error(), "standalone adapter") {
+		t.Fatalf("proxy did not reject fixed-slot readback: %v", err)
+	}
+
+	delete(cfg, "slot")
+	cfg["fence"] = map[string]any{"controllerId": "controller", "install": map[string]any{
+		"clusterId": "cluster", "systemAccountId": "system",
+	}}
+	if _, err := loadKubernetesReadbackConfiguration(write("legacy-fence.json")); err == nil ||
+		!strings.Contains(err.Error(), "requires controller observations") {
+		t.Fatalf("installation fence did not reject direct readback: %v", err)
+	}
+}
+
 func TestInstallationFenceReadbackPreservesReaderPins(t *testing.T) {
 	peers := []string{
 		"spiffe://test/ns/prt-iori/sa/iori-api",

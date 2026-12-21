@@ -475,12 +475,20 @@
 
 {{- define "iori.localWALObserverVolume" -}}
 {{- $sources := include "iori.walReadSources" .profile | fromJsonArray -}}
-{{- $sources = append $sources (dict "configMap" (dict "name" .configName "items" (list (dict "key" "observer.json" "path" "observer.json")))) -}}
+{{- $items := list (dict "key" "observer.json" "path" "observer.json") -}}
+{{- if .profile.workloadObservations -}}
+  {{- $items = append $items (dict "key" "workload.json" "path" "workload.json") -}}
+{{- end -}}
+{{- $sources = append $sources (dict "configMap" (dict "name" .configName "items" $items)) -}}
 {{- dict "name" "wal-observer" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
 {{- end -}}
 
 {{- define "iori.localWALObserverConfigName" -}}
-{{- printf "iori-wal-observer-config-%s" (.observer | toJson | sha256sum | trunc 16) -}}
+{{- $profiles := .observer -}}
+{{- if .workloadObservations -}}
+  {{- $profiles = dict "observer" .observer "workload" .workloadObservations -}}
+{{- end -}}
+{{- printf "iori-wal-observer-config-%s" ($profiles | toJson | sha256sum | trunc 16) -}}
 {{- end -}}
 
 {{- define "iori.localWALObserverConfig" -}}
@@ -492,6 +500,9 @@ metadata:
 immutable: true
 data:
   observer.json: {{ .observer | toJson | quote }}
+  {{- with .workloadObservations }}
+  workload.json: {{ . | toJson | quote }}
+  {{- end }}
 {{- end -}}
 
 {{- define "iori.localWALControllerContainer" -}}
