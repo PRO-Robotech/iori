@@ -248,3 +248,41 @@ func TestWorkloadDeliveryOwnerTokenReviewChecksRotatingCredentialSeparation(t *t
 		t.Fatal("shared review credential was accepted or exposed")
 	}
 }
+
+func TestWorkloadDeliveryNativeTokenReviewSeparateFromController(t *testing.T) {
+	const delivery = "/var/run/iori/workload-delivery-owner/"
+	review := workloadDeliveryTokenReview{Origin: "https://172.19.0.2:6443", Issuer: "https://kubernetes.default.svc.cluster.local",
+		CAFile: delivery + "kube-ca.crt", CredentialFile: delivery + "kube-token"}
+	obs := nativeVaultWorkloadObservation{WorkloadFenceConfigFile: installedWorkloadFenceFile}
+	if !review.validForNative(&obs) {
+		t.Fatal("installed reviewer rejected")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*workloadDeliveryTokenReview, *nativeVaultWorkloadObservation)
+	}{
+		{"missing issuer", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.Issuer = "" }},
+		{"unsecured endpoint", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.Origin = "http://api.test" }},
+		{"missing CA", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) { r.CAFile = "" }},
+		{"guard token", func(r *workloadDeliveryTokenReview, _ *nativeVaultWorkloadObservation) {
+			r.CredentialFile = "/var/run/iori/vault-workload-route/kube-token"
+		}},
+		{"fallback reader", func(_ *workloadDeliveryTokenReview, o *nativeVaultWorkloadObservation) {
+			o.Kubernetes.ReadTokenFile = delivery + "kube-token"
+		}},
+		{"removed controller", func(_ *workloadDeliveryTokenReview, o *nativeVaultWorkloadObservation) {
+			o.WorkloadFenceConfigFile = ""
+		}},
+		{"different controller", func(_ *workloadDeliveryTokenReview, o *nativeVaultWorkloadObservation) {
+			o.WorkloadFenceConfigFile = "/opt/other/config.json"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, o := review, obs
+			tc.change(&r, &o)
+			if r.validForNative(&o) {
+				t.Fatal("accepted mismatched credentials")
+			}
+		})
+	}
+}

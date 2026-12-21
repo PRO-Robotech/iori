@@ -59,6 +59,8 @@ type jobIssuanceConfiguration struct {
 }
 
 type workloadDeliveryTokenReview struct {
+	Origin         string `json:"origin,omitempty"`
+	CAFile         string `json:"caFile,omitempty"`
 	Issuer         string `json:"issuer"`
 	CredentialFile string `json:"credentialFile"`
 }
@@ -143,7 +145,8 @@ func (cfg workloadDeliveryOwnerConfiguration) validate() error {
 		len(cfg.Kaname.ServiceAccountClients) != 1 || cfg.Kaname.ServiceAccountClients[cfg.Observation.ClientID] != cfg.Observation.ServiceAccountID {
 		return errors.New("workload delivery requires a dedicated Kaname OAuth audience, issuer and exact service account client")
 	}
-	if !validMaterialPath(cfg.TokenReview.CredentialFile) || !validMaterialPath(cfg.Observation.Kubernetes.TokenFile) ||
+	if cfg.TokenReview.Origin != "" || cfg.TokenReview.CAFile != "" ||
+		!validMaterialPath(cfg.TokenReview.CredentialFile) || !validMaterialPath(cfg.Observation.Kubernetes.TokenFile) ||
 		cfg.TokenReview.CredentialFile == cfg.Observation.Kubernetes.TokenFile ||
 		cfg.TokenReview.CredentialFile == cfg.Observation.Kubernetes.RetirementReadTokenFile ||
 		cfg.TokenReview.CredentialFile == cfg.Observation.Material.Kubernetes.ReadTokenFile ||

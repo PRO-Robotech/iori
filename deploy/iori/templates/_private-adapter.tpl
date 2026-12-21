@@ -328,6 +328,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $owner := dict "origin" "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
                      "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" $apiTLS -}}
   {{- $_ := set $cfg "controllerObservations" (dict "nodeName" $observationNode "owner" $owner) -}}
+  {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
+    {{- $_ := set $cfg.controllerObservations "jobTargetId" "native-jobs" -}}
+  {{- end -}}
   {{- $apiPeer := dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-api" | fromJson)) -}}
   {{- $egress = append $egress (dict "to" (list $apiPeer) "ports" (list (dict "protocol" "TCP" "port" 11443))) -}}
 {{- else -}}
@@ -871,7 +874,7 @@ spec:
 ---
 {{ include "iori.routeReferenceRBAC" (dict "profile" $route "serviceAccount" $name) }}
 {{- end -}}
-{{- if $fence }}
+{{- if and $fence (not $fence.config.controllerObservations) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -879,13 +882,7 @@ metadata:
   name: {{ $fence.name }}
 rules:
   - apiGroups: [""]
-    {{- if not $guard }}
-    resources: [namespaces, serviceaccounts]
-    {{- else if $fence.config.controllerObservations }}
-    resources: [namespaces, serviceaccounts, pods]
-    {{- else }}
-    resources: [namespaces, serviceaccounts, pods, configmaps]
-    {{- end }}
+    resources: {{ ternary "[namespaces, serviceaccounts, pods, configmaps]" "[namespaces, serviceaccounts]" (not (empty $guard)) }}
     verbs: [get]
   - apiGroups: [apps]
     resources: {{ ternary "[deployments, replicasets]" "[deployments]" (not (empty $guard)) }}

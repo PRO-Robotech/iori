@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/podshape"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -142,6 +144,78 @@ func TestApprovalObserverChecksDeploymentPodWitness(t *testing.T) {
 				got.Scope.NamespaceUID != witness.NamespaceUID || got.Scope.ServiceAccountUID != witness.ServiceAccountUID ||
 				f.fenceReads != 2 || f.projectionReads != 2) {
 				t.Fatalf("approved Pod returned different evidence: %#v", got)
+			}
+		})
+	}
+}
+
+func TestApprovalObserverConfirmsWitnessedDeploymentPodRemotely(t *testing.T) {
+	public, signing, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		missing       bool
+		matched       bool
+		confirmErr    error
+		wantConfirmed bool
+		wantErr       error
+	}{
+		{name: "confirmed", matched: true, wantConfirmed: true},
+		{name: "persisted Pod differs"},
+		{name: "unconfirmed controller result", matched: true, confirmErr: ErrApprovalDenied, wantErr: ErrApprovalUnavailable},
+		{name: "no signed CREATE witness", missing: true, matched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProvenanceFixture(t)
+			f.onKubeRead = func(path string) { t.Errorf("unexpected local Kubernetes read %s", path) }
+			witness := witnessForDeploymentPod(t, f)
+			signed, err := launchadmission.SignDeploymentPodWitness(witness, signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := f.config(t)
+			cfg.ServiceAccountID, cfg.ClientID = witnessKanameServiceAccount, witnessKanameClient
+			cfg.Audit, cfg.AuditWebhook, cfg.PodCreator = nil, "", ""
+			calls := 0
+			cfg.PodWitness = &DeploymentPodWitnessConfig{PublicKey: public,
+				Reader: deploymentPodWitnessRead(func(context.Context, string, string, string) ([]byte, error) {
+					if tc.missing {
+						return nil, nil
+					}
+					return signed, nil
+				}),
+				Confirm: func(_ context.Context, q kubeobserve.PodProvenanceQuery, launch *deploymentrender.ApprovedLaunch) (bool, error) {
+					calls++
+					candidate := witness.Candidate
+					want := kubeobserve.PodProvenanceQuery{Name: f.query.PodName, UID: kubeobserve.UID(f.query.PodUID),
+						ServiceAccountName: f.key.Address.ApplicationID, ServiceAccountUID: kubeobserve.UID(witness.ServiceAccountUID),
+						Owner: kubeobserve.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Controller: true,
+							Name: candidate.Query.ReplicaSetName, UID: kubeobserve.UID(candidate.Query.ReplicaSetUID)},
+						FinalCreateDigest: candidate.ShapeDigest}
+					if q != want || !launch.IsDeployment(cfg.Kubernetes.Deployment.Name, witness.DeploymentUID) ||
+						f.projectionReads != 1 || f.fenceReads != 1 {
+						t.Fatalf("confirmation received a different Deployment Pod or ran outside the opening checks: %+v", q)
+					}
+					return tc.matched, tc.confirmErr
+				}}
+			if _, err := NewApprovalObserver(cfg); !errors.Is(err, ErrApprovalUnavailable) {
+				t.Fatalf("accepted both the local transport and remote confirmation: %v", err)
+			}
+			cfg.Kubernetes.Config = kubeobserve.Config{Namespace: cfg.Kubernetes.Namespace, MatchLabels: cfg.Kubernetes.MatchLabels}
+			observer, err := NewApprovalObserver(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observer.CloseIdleConnections()
+			got, err := observer.ObserveDelivery(t.Context(), f.query)
+			if (got != nil) != tc.wantConfirmed || !errors.Is(err, tc.wantErr) || (calls == 0) != tc.missing || calls > 1 {
+				t.Fatalf("approval = %#v, error = %v, confirmations = %d", got, err, calls)
+			}
+			if got != nil && (got.AuditID != witness.Candidate.AdmissionUID || got.PodOwnerUID != witness.Candidate.Query.ReplicaSetUID ||
+				got.RootControllerUID != witness.DeploymentUID || f.projectionReads != 2 || f.fenceReads != 2) {
+				t.Fatalf("approval did not retain the exact CREATE evidence and closing checks: %#v", got)
 			}
 		})
 	}

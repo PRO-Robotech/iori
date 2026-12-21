@@ -180,6 +180,9 @@ func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProve
 	} else {
 		observation, err = r.readDeploymentPod(ctx, credential, query, verify)
 	}
+	if ctx.Err() != nil {
+		return PodProvenance{}, unavailable(ctx)
+	}
 	// Finish the identity bracket before returning a parent-only version conflict.
 	if err != nil && err != errParentResourceVersionChanged {
 		return PodProvenance{}, err
@@ -275,6 +278,12 @@ func verifyPodShape(raw []byte, approved string, check *podReadCheck) error {
 		return ErrPodShapeMismatch
 	}
 	return nil
+}
+
+// ValidCreateWitness checks an exact live read pinned by a final CREATE
+// observation. The controller selects the current persisted resource version.
+func (q PodProvenanceQuery) ValidCreateWitness() bool {
+	return q.ResourceVersion == "" && q.FinalCreateDigest != "" && q.valid()
 }
 
 func (q PodProvenanceQuery) valid() bool {

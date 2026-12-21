@@ -149,7 +149,9 @@ func NewApprovalObserver(cfg ApprovalObserverConfig) (*ApprovalObserver, error) 
 
 // CloseIdleConnections releases the request-local Kubernetes connections.
 func (o *ApprovalObserver) CloseIdleConnections() {
-	o.pods.pods.CloseIdleConnections()
+	if o != nil && o.pods != nil && o.pods.pods != nil {
+		o.pods.pods.CloseIdleConnections()
+	}
 }
 
 func installedApprovalReaders(readers ...any) bool {

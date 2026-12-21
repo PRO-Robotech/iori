@@ -157,22 +157,40 @@ func (o *nativeJobObservation) readPlan(ctx context.Context, run jobledger.Activ
 	return client.ReadCurrentJobDelivery(ctx)
 }
 
+func (r *nativeJobRead) confirmPod(ctx context.Context, query kubeobserve.PodProvenanceQuery,
+	launch *deploymentrender.ApprovedJobLaunch,
+) (bool, error) {
+	run, pod := r.receipt.Run, r.receipt.Query
+	if query.Name != pod.PodName || string(query.UID) != pod.PodUID || query.FinalCreateDigest != r.receipt.Admission.ShapeDigest ||
+		query.Owner.Name != run.Slot.Name || string(query.Owner.UID) != run.JobUID {
+		return false, workloadfederation.ErrApprovalDenied
+	}
+	approval, err := launch.PodObservationApproval()
+	if err != nil {
+		return false, err
+	}
+	return r.workloadFacts.persistedPod(ctx, workloadPodRequest{Target: run.Gate.Scope.TargetID, Address: run.Key.Address,
+		NamespaceUID: pod.NamespaceUID, ServiceAccountUID: pod.ServiceAccountUID, Approval: approval}, query)
+}
+
 func (r *nativeJobRead) observer(identity workloadPreparationSelection) (*workloadfederation.JobApprovalObserver, error) {
 	run, pod, render := r.receipt.Run, r.receipt.Query, r.config.Render
 	labels := map[string]string{assignmentWorkloadEnvironmentLabel: run.Key.Address.EnvironmentID}
-	return workloadfederation.NewJobApprovalObserver(workloadfederation.JobApprovalObserverConfig{
+	cfg := workloadfederation.JobApprovalObserverConfig{
 		Scope: run.Gate.Scope, ControllerID: run.Gate.ControllerID, ComponentID: run.Key.ComponentID, ClusterID: r.cluster,
 		ProfileID: r.profile.ID, ProfileDigest: r.profile.Digest, ServiceAccountID: identity.serviceAccountID,
 		ServiceAccountUID: pod.ServiceAccountUID, ClientID: identity.clientID, FederationTokenAudience: r.issuer,
 		VaultAudience: r.profile.VaultAudience, Vault: r.endpoint, AuditWebhook: kubeobserve.NativeJobPodWebhookName,
 		Plans: r, ActiveJobs: r, Projection: r, LiveTargets: r, Material: r.verifyMaterial, NativeAdmission: r.readAdmission,
-		Kubernetes: kubeobserve.PodProvenanceConfig{Config: kubeobserve.Config{Origin: r.config.Kubernetes.Origin, RootCAs: r.kubernetesCA,
-			Namespace: pod.Namespace, MatchLabels: labels, Credentials: effectTokenFile(r.config.Kubernetes.ReadTokenFile, true), Timeout: r.timeout},
-			NamespaceUID: kubeobserve.UID(pod.NamespaceUID)},
+		Kubernetes: r.podIdentity(pod.Namespace, pod.NamespaceUID, labels),
 		Runtime: deploymentrender.JobPodRuntime{CarrierImage: render.CarrierImage, RuntimeClassName: render.RuntimeClassName,
 			PodCreator: kubeobserve.NativeJobPodCreator, PodCreatorUID: r.jobs.creator, Labels: labels,
 			RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup)},
-	})
+	}
+	if r.workloadFacts != nil {
+		cfg.ConfirmRegisteredPod = r.confirmPod
+	}
+	return workloadfederation.NewJobApprovalObserver(cfg)
 }
 
 func (r *nativeJobRead) ReadCurrentJobDelivery(ctx context.Context) (*jobplatform.ProtectedJobDelivery, error) {

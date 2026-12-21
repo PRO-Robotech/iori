@@ -20,11 +20,12 @@ import (
 )
 
 func TestDatabaseDataBrokerChecksFederatedIdentityAndFullDeclaration(t *testing.T) {
-	for _, scenario := range []string{"approved", "different service account", "different OAuth client", "different installation", "stale revision",
+	for _, scenario := range []string{"approved", "different service account", "different OAuth client", "different installation", "different cluster", "stale revision",
 		"slot removed", "revoked", "stale sibling", "changed enrollment", "wrong digest", "expired", "unavailable"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newDatabaseMetadataProviderFixture(t)
 			s := metadataDispatchWorkload(f.selection.Scope).Query.Scope
+			s.ClusterID = f.selection.ClusterID
 			source := databaseidentity.SourceID(s.InstallationID, s.AccountID, s.ProjectID, s.ApplicationID, s.EnvironmentID, "primary")
 			version := databaseidentity.RegisteredVersion(time.Unix(1735000000, 1000))
 			selectors := []referencemeta.DatabaseWorkloadSelector{
@@ -54,6 +55,8 @@ func TestDatabaseDataBrokerChecksFederatedIdentityAndFullDeclaration(t *testing.
 				request.ClientID = "soc00000000000000007"
 			case "different installation":
 				request.Scope.InstallationID = "foreign"
+			case "different cluster":
+				request.Scope.ClusterID = "another-cluster"
 			case "stale revision":
 				request.Scope.Revision = "2"
 			case "slot removed":

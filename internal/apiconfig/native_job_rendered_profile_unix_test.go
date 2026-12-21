@@ -80,6 +80,7 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if guard.NativeObservation == nil || guard.NativeObservation.Job == nil || delivery.NativeObservation == nil ||
+		guard.NativeObservation.Kubernetes != (workloadKubernetesReader{}) || delivery.NativeObservation.Kubernetes != (workloadKubernetesReader{}) ||
 		guard.NativeObservation.WorkloadFenceConfigFile != installedWorkloadFenceFile ||
 		delivery.NativeObservation.WorkloadFenceConfigFile != installedWorkloadFenceFile ||
 		delivery.NativeObservation.Job == nil || delivery.JobIssuance == nil ||

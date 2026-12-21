@@ -6,7 +6,10 @@ package workloadfederation
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -19,6 +22,7 @@ import (
 type DeploymentPodObserver struct {
 	namespace        string
 	namespaceUID     kubeobserve.UID
+	matchLabels      map[string]string
 	deployment       kubeobserve.DeploymentProvenancePin
 	list             *kubeobserve.Reader
 	pods             *kubeobserve.PodProvenanceReader
@@ -45,11 +49,9 @@ func NewDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig, audit PodCre
 }
 
 func newDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig) (*DeploymentPodObserver, error) {
-	if kube.Deployment == nil || !jwsv1.ValidJTI(string(kube.NamespaceUID)) ||
-		!jwsv1.ValidApplicationID(kube.Deployment.ServiceAccountName) ||
-		!jwsv1.ValidJTI(string(kube.Deployment.ServiceAccountUID)) ||
-		!jwsv1.ValidJTI(string(kube.Deployment.UID)) {
-		return nil, ErrApprovalUnavailable
+	observer, err := newDeploymentPodIdentity(kube)
+	if err != nil {
+		return nil, err
 	}
 	list, err := kubeobserve.New(kube.Config)
 	if err != nil {
@@ -59,14 +61,30 @@ func newDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig) (*Deployment
 	if err != nil || !pods.SameCollection(list) {
 		return nil, ErrApprovalUnavailable
 	}
+	observer.list, observer.pods = list, pods
+	return observer, nil
+}
+
+func newDeploymentPodIdentity(kube kubeobserve.PodProvenanceConfig) (*DeploymentPodObserver, error) {
+	if kube.Deployment == nil || !jwsv1.ValidJTI(string(kube.NamespaceUID)) ||
+		!jwsv1.ValidApplicationID(kube.Deployment.ServiceAccountName) ||
+		!jwsv1.ValidJTI(string(kube.Deployment.ServiceAccountUID)) ||
+		!jwsv1.ValidJTI(string(kube.Deployment.UID)) {
+		return nil, ErrApprovalUnavailable
+	}
 	return &DeploymentPodObserver{namespace: kube.Namespace, namespaceUID: kube.NamespaceUID, deployment: *kube.Deployment,
-		list: list, pods: pods}, nil
+		matchLabels: maps.Clone(kube.MatchLabels)}, nil
+}
+
+func validRemotePodObservationConfig(cfg kubeobserve.Config) bool {
+	return nameform.OK(cfg.Namespace) && len(cfg.MatchLabels) != 0 &&
+		cfg.Origin == "" && cfg.RootCAs == nil && cfg.Credentials == nil && cfg.Timeout == 0
 }
 
 // MatchesLaunch checks that the renderer selected this exact collection and
 // Deployment. The broker also checks it before beginning projection reads.
 func (o *DeploymentPodObserver) MatchesLaunch(approved *deploymentrender.ApprovedLaunch) bool {
-	return o != nil && o.list != nil && o.list.Matches(o.namespace, approved.SelectorLabels()) &&
+	return o != nil && maps.Equal(o.matchLabels, approved.SelectorLabels()) &&
 		approved.IsDeployment(o.deployment.Name, string(o.deployment.UID))
 }
 
@@ -75,7 +93,7 @@ func (o *DeploymentPodObserver) MatchesLaunch(approved *deploymentrender.Approve
 // A missing or mismatched Pod returns nil. An uncertain read returns an error.
 func (o *DeploymentPodObserver) Observe(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
 ) (*kubeobserve.AdmittedPodProvenance, error) {
-	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) || o.audit == nil || o.selector == nil {
+	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) || o.audit == nil || o.selector == nil || o.list == nil || o.pods == nil {
 		return nil, ErrApprovalUnavailable
 	}
 	if !validReviewDNS(query.PodName) || !jwsv1.ValidJTI(query.PodUID) {

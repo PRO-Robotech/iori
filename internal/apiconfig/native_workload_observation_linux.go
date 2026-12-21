@@ -89,7 +89,7 @@ func (cfg nativeVaultWorkloadObservation) registryMaterialFiles() []string {
 func (cfg nativeVaultWorkloadObservation) workloadSource(ctx context.Context, installation, cluster string) (*workloadObservationClient, error) {
 	var fence *deploymentReadbackConfiguration
 	if path := cfg.WorkloadFenceConfigFile; path != "" {
-		if path != installedWorkloadFenceFile {
+		if path != installedWorkloadFenceFile || cfg.Kubernetes != (workloadKubernetesReader{}) {
 			return nil, workloadfence.ErrInvalid
 		}
 		installed, err := loadKubernetesReadbackConfiguration(path)
@@ -131,15 +131,16 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(deliveryCA); err != nil {
 		return nil, errors.New("invalid native workload delivery CA")
 	}
-	kubernetesCA, err := LoadRoots(cfg.Kubernetes.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	if !validMaterialPath(cfg.Kubernetes.ReadTokenFile) {
-		return nil, errors.New("invalid native Kubernetes workload identity token path")
-	}
+	var kubernetesCA *x509.CertPool
 	var materialReader *kubeobserve.ProfileIdentityReader
 	if facts == nil {
+		kubernetesCA, err = LoadRoots(cfg.Kubernetes.CAFile)
+		if err != nil {
+			return nil, err
+		}
+		if !validMaterialPath(cfg.Kubernetes.ReadTokenFile) {
+			return nil, errors.New("invalid native Kubernetes workload identity token path")
+		}
 		materialReader, err = kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
 			ClusterID: cluster, Origin: cfg.Kubernetes.Origin, RootCAs: kubernetesCA, Timeout: budget,
 			Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
@@ -439,20 +440,46 @@ func (r *nativeDeploymentRead) ReadWorkloadProjection(ctx context.Context, q wor
 	return &workloadfederation.WorkloadProjection{Query: q, Expected: applied, Applied: applied}, nil
 }
 
+func (o *nativeWorkloadObservation) podIdentity(namespace, namespaceUID string, labels map[string]string) kubeobserve.PodProvenanceConfig {
+	cfg := kubeobserve.Config{Namespace: namespace, MatchLabels: labels}
+	if o.workloadFacts == nil {
+		cfg.Origin, cfg.RootCAs, cfg.Timeout = o.config.Kubernetes.Origin, o.kubernetesCA, o.timeout
+		cfg.Credentials = effectTokenFile(o.config.Kubernetes.ReadTokenFile, true)
+	}
+	return kubeobserve.PodProvenanceConfig{Config: cfg, NamespaceUID: kubeobserve.UID(namespaceUID)}
+}
+
+func (r *nativeDeploymentRead) confirmPod(ctx context.Context, query kubeobserve.PodProvenanceQuery,
+	approved *deploymentrender.ApprovedLaunch,
+) (bool, error) {
+	w := r.witness
+	if !approved.IsDeployment(r.key.Address.EnvironmentID, w.DeploymentUID) || query.Name != w.Candidate.PodName ||
+		string(query.UID) != w.Candidate.PodUID || query.FinalCreateDigest != w.Candidate.ShapeDigest ||
+		query.Owner.Name != w.Candidate.Query.ReplicaSetName || string(query.Owner.UID) != w.Candidate.Query.ReplicaSetUID {
+		return false, workloadfence.ErrDenied
+	}
+	approval, err := approved.PodObservationApproval()
+	if err != nil {
+		return false, err
+	}
+	repository, manifest, _ := approved.OCI()
+	return r.workloadFacts.persistedPod(ctx, workloadPodRequest{Target: r.key.TargetID, Address: r.key.Address, NamespaceUID: w.NamespaceUID,
+		ServiceAccountUID: w.ServiceAccountUID, DeploymentUID: w.DeploymentUID, ApplicationImage: repository + "@" + manifest, Approval: approval}, query)
+}
+
 func (r *nativeDeploymentRead) observer() (*workloadfederation.ApprovalObserver, error) {
 	address, w := r.key.Address, r.witness
+	identity := r.podIdentity(address.AccountID, w.NamespaceUID, map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID})
+	identity.Deployment = &kubeobserve.DeploymentProvenancePin{Name: address.EnvironmentID, UID: kubeobserve.UID(w.DeploymentUID),
+		ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(w.ServiceAccountUID)}
+	witness := &workloadfederation.DeploymentPodWitnessConfig{Reader: r.plans, PublicKey: r.publicKey}
+	if r.workloadFacts != nil {
+		witness.Confirm = r.confirmPod
+	}
 	return workloadfederation.NewApprovalObserver(workloadfederation.ApprovalObserverConfig{
 		Key: r.key, ClusterID: r.cluster, ComponentID: r.selection.ComponentID,
 		ServiceAccountID: w.KanameServiceAccountID, ClientID: w.KanameClientID, FederationTokenAudience: r.issuer,
 		Vault: r.endpoint, Renderer: r.renderer, Authority: r, Targets: r.targets, Fence: r, Projection: r,
-		Kubernetes: kubeobserve.PodProvenanceConfig{
-			Config: kubeobserve.Config{Origin: r.config.Kubernetes.Origin, RootCAs: r.kubernetesCA,
-				Namespace: address.AccountID, MatchLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID},
-				Credentials: effectTokenFile(r.config.Kubernetes.ReadTokenFile, true), Timeout: r.timeout},
-			NamespaceUID: kubeobserve.UID(w.NamespaceUID),
-			Deployment: &kubeobserve.DeploymentProvenancePin{Name: address.EnvironmentID, UID: kubeobserve.UID(w.DeploymentUID),
-				ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(w.ServiceAccountUID)},
-		},
-		PodWitness: &workloadfederation.DeploymentPodWitnessConfig{Reader: r.plans, PublicKey: r.publicKey},
+		Kubernetes: identity, PodWitness: witness,
 	})
 }

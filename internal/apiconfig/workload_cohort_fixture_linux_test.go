@@ -4,14 +4,12 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -22,7 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/podshape"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -33,8 +31,8 @@ import (
 
 func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 	const (
-		accountUID = "sa-a"
-		rsUID      = "rs-a"
+		accountUID = "63fe95fd-beba-4082-94ce-1089e2398735"
+		rsUID      = "8bc6a537-2cf9-4336-8b2c-b3f535fa10cd"
 		podUID     = "35fc0342-f568-46e7-81fc-b32fa33e59a1"
 		nodeUID    = "node-a"
 		appID      = "containerd://app-attempt"
@@ -44,6 +42,8 @@ func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 		hash       = "6748cdd5cc"
 	)
 	q := workloadFactFixture()
+	q.Deployment.NamespaceUID = "7ce87369-99f9-454c-bcbc-21370c6b5adc"
+	q.Deployment.DeploymentUID = "39bc295c-d330-4119-9254-d876c71c93ff"
 	key, object := q.objects()
 	address := key.Address
 	labels := map[string]string{envLabel: object.Name}
@@ -172,6 +172,11 @@ func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 	if err := launch.VerifyPod(cohortFixtureJSON(t, pod)); err != nil {
 		t.Fatalf("admitted Pod fixture failed local approval: %v", err)
 	}
+	rawPod := cohortFixtureJSON(t, pod)
+	shape, err := podshape.Persisted(rawPod)
+	if err != nil {
+		t.Fatal(err)
+	}
 	podLists := []json.RawMessage{list("v1", "PodList", "91", pod)}
 	podSpec["runtimeClassName"] = "other-restricted"
 	podLists = append(podLists, list("v1", "PodList", "91", pod))
@@ -184,7 +189,9 @@ func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 	core := "/api/v1/namespaces/" + object.Namespace
 	apps := "/apis/apps/v1/namespaces/" + object.Namespace
 	responses := map[string]json.RawMessage{
-		core: cohortFixtureJSON(t, namespace),
+		core:                               cohortFixtureJSON(t, namespace),
+		core + "/pods/" + rsName + "-abcd": rawPod,
+		apps + "/replicasets/" + rsName:    cohortFixtureJSON(t, replicaSet),
 		core + "/serviceaccounts/" + address.ApplicationID: cohortFixtureJSON(t, objectJSON("v1", "ServiceAccount",
 			map[string]any{"name": address.ApplicationID, "namespace": object.Namespace, "uid": accountUID, "resourceVersion": "24"})),
 		apps + "/deployments/" + object.Name: cohortFixtureJSON(t, deployment),
@@ -220,6 +227,34 @@ func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(reply)
 	}))
+	t.Run("persisted Pod for admitted CREATE", func(t *testing.T) {
+		read := &nativeDeploymentRead{key: key, nativeWorkloadObservation: &nativeWorkloadObservation{workloadFacts: client}}
+		w := &read.witness
+		w.NamespaceUID, w.ServiceAccountUID, w.DeploymentUID = object.NamespaceUID, accountUID, object.UID
+		w.Candidate.PodName, w.Candidate.PodUID, w.Candidate.ShapeDigest = rsName+"-abcd", podUID, shape
+		w.Candidate.Query.ReplicaSetName, w.Candidate.Query.ReplicaSetUID = rsName, rsUID
+		proof := kubeobserve.PodProvenanceQuery{Name: w.Candidate.PodName, UID: podUID,
+			ServiceAccountName: address.ApplicationID, ServiceAccountUID: accountUID, FinalCreateDigest: shape,
+			Owner: kubeobserve.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rsName, UID: rsUID, Controller: true}}
+		if ok, err := read.confirmPod(t.Context(), proof, launch); err != nil || !ok {
+			t.Fatalf("admitted Pod: %v, %v", ok, err)
+		}
+		// A replay cannot supply an unauthenticated resource version, or
+		// select a different parent with the authenticated Pod's name.
+		unbound := proof
+		unbound.ResourceVersion = "99"
+		if ok, err := read.confirmPod(t.Context(), unbound, launch); !errors.Is(err, workloadfence.ErrDenied) || ok {
+			t.Fatalf("unbound version: %v, %v", ok, err)
+		}
+		proof.Owner.UID = "b434dd94-76f8-40b7-b23d-ce7fd66811df"
+		if ok, err := read.confirmPod(t.Context(), proof, launch); !errors.Is(err, workloadfence.ErrDenied) || ok {
+			t.Fatalf("changed parent: %v, %v", ok, err)
+		}
+		w.Candidate.Query.ReplicaSetUID = string(proof.Owner.UID)
+		if ok, err := read.confirmPod(t.Context(), proof, launch); err != nil || ok {
+			t.Fatalf("replaced ReplicaSet: %v, %v", ok, err)
+		}
+	})
 	source, err := client.bind(key, object, accountUID)
 	if err != nil {
 		t.Fatal(err)
@@ -275,59 +310,5 @@ func admitCohortFixturePod(t *testing.T, launch *deploymentrender.ApprovedLaunch
 	if approval == nil {
 		t.Fatal("missing direct Deployment approval")
 	}
-	handler, err := launchadmission.New(launchadmission.Config{Namespaces: []string{approval.Namespace}, CarrierImage: carrier,
-		DirectApprovals: []launchadmission.DirectApproval{*approval}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw := cohortFixtureJSON(t, map[string]any{"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
-		"request": map[string]any{"uid": "fixture", "operation": "CREATE", "namespace": approval.Namespace, "object": pod,
-			"kind":     map[string]string{"version": "v1", "kind": "Pod"},
-			"resource": map[string]string{"version": "v1", "resource": "pods"}},
-	})
-	request := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(raw))
-	request.Header.Set("Content-Type", "application/json")
-	reply := httptest.NewRecorder()
-	handler.ServeHTTP(reply, request)
-	var review struct {
-		Response struct {
-			Allowed   bool
-			PatchType string
-			Patch     []byte
-		}
-	}
-	if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &review) != nil ||
-		!review.Response.Allowed || review.Response.PatchType != "JSONPatch" {
-		t.Fatalf("admission refused fixture Pod: %s", reply.Body.String())
-	}
-
-	var operations []struct {
-		Op, Path string
-		Value    any
-	}
-	if err := json.Unmarshal(review.Response.Patch, &operations); err != nil || len(operations) == 0 {
-		t.Fatalf("invalid admission patch: %s", review.Response.Patch)
-	}
-	spec := pod["spec"].(map[string]any)
-	app := spec["containers"].([]any)[0].(map[string]any)
-	init := spec["initContainers"].([]any)[0].(map[string]any)
-	for _, operation := range operations {
-		if operation.Op != "add" {
-			t.Fatalf("unexpected admission operation %q", operation.Op)
-		}
-		switch operation.Path {
-		case "/spec/initContainers/0/command":
-			init["command"] = operation.Value
-		case "/spec/initContainers/0/args":
-			init["args"] = operation.Value
-		case "/spec/initContainers/0/volumeMounts/-":
-			init["volumeMounts"] = append(init["volumeMounts"].([]any), operation.Value)
-		case "/spec/volumes/-":
-			spec["volumes"] = append(spec["volumes"].([]any), operation.Value)
-		case "/spec/containers/0/volumeMounts/-":
-			app["volumeMounts"] = append(app["volumeMounts"].([]any), operation.Value)
-		default:
-			t.Fatalf("unexpected admission path %q", operation.Path)
-		}
-	}
+	admitWorkloadFixturePod(t, *approval, carrier, pod)
 }

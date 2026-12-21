@@ -265,6 +265,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
     "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
 {{- if $fence.config.controllerObservations -}}
+  {{- $_ := unset $cfg.nativeObservation "kubernetes" -}}
   {{- $_ := set $cfg.nativeObservation "workloadFenceConfigFile" (printf "%s/config.json" $fence.mount) -}}
 {{- end -}}
 {{- if not $bao -}}
@@ -274,7 +275,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- $sources = concat $sources $zot.projectedSources -}}
 {{- $api := include "iori.kubernetesAPI" .Values.proxy.fence.kubernetes | fromJson -}}
-{{- $egress := $api.egress -}}
+{{- $egress := ternary (list) $api.egress (not (empty $fence.config.controllerObservations)) -}}
 {{- range list
     (dict "namespace" "prt-kaname" "labels" (dict "app" "kaname") "ports" (list 9091 9097))
     (dict "namespace" "prt-openbao" "labels" (dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server") "ports" (list 8200))
@@ -295,6 +296,6 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- $egress = append $egress (dict "to" (list $target) "ports" $ports) -}}
 {{- end -}}
 {{- merge $public (dict "name" $name "mode" "openbao-workload" "image" .Values.proxy.image "revision" $walOwner.sourceRevision
-          "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true "egress" $egress) | toJson -}}
+          "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" (empty $fence.config.controllerObservations) "egress" $egress) | toJson -}}
 {{- end -}}
 {{- end -}}

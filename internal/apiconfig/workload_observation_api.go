@@ -37,10 +37,12 @@ type workloadObservationSettings struct {
 // from the installed placement. The Deployment writer has no publication role.
 type workloadFactScope struct {
 	Installation, Target, Controller, SystemAccount, Cluster, Node string
+	JobTarget                                                      string `json:",omitempty"`
 }
 
 func (s workloadFactScope) valid() bool {
 	return s.Installation == "iori-mvp" && s.Target == "initial-workload" && s.Cluster == kindDeliveryCluster &&
+		(s.JobTarget == "" || s.JobTarget == "native-jobs") &&
 		ids.IsValid(s.Controller, "sva") && ids.IsValid(s.SystemAccount, "acc") && cnpgKindWriterFenceNode.MatchString(s.Node)
 }
 
@@ -54,11 +56,11 @@ func (c Config) workloadObservationScope() (workloadFactScope, error) {
 		!slices.Contains(projection.CallerURIs, apiruntime.WorkloadObservationCaller) {
 		return workloadFactScope{}, workloadfence.ErrInvalid
 	}
-	s := workloadFactScope{Installation: c.InstallationID, Target: placement.WorkloadTargetID, Controller: placement.ControllerID,
+	s := workloadFactScope{Installation: c.InstallationID, Target: placement.WorkloadTargetID, JobTarget: placement.JobTargetID, Controller: placement.ControllerID,
 		SystemAccount: placement.AccountID, Cluster: readback.ClusterID, Node: c.WorkloadObservations.NodeName}
 	native := projection.NativeWorkloads
 	if !s.valid() || enrollment.ClusterID != s.Cluster || native.ControllerHomeAccountID != s.SystemAccount ||
-		native.ControllerSubjectID != s.Controller || native.TargetID != s.Target || native.ProofCallerURI != apiruntime.WorkloadObservationCaller ||
+		native.ControllerSubjectID != s.Controller || native.TargetID != s.Target || native.JobTargetID != s.JobTarget || native.ProofCallerURI != apiruntime.WorkloadObservationCaller ||
 		(c.CNPGKindWriterFence != nil && c.CNPGKindWriterFence.ControlPlaneNode != s.Node) {
 		return workloadFactScope{}, workloadfence.ErrDenied
 	}
@@ -73,6 +75,7 @@ type workloadFactRequest struct {
 	Scope      workloadFactScope
 	Nonce      string
 	ExpiresAt  time.Time
+	Pod        *workloadPodRequest        `json:",omitempty"`
 	Collection *workloadCollectionRequest `json:",omitempty"`
 	Deployment *workloadFactDeployment    `json:",omitempty"`
 }
@@ -83,6 +86,7 @@ type workloadFactDeployment struct {
 }
 
 type workloadFactPublication struct {
+	Persisted     *bool                     `json:",omitempty"`
 	Collection    *workloadCollectionResult `json:",omitempty"`
 	RequestSHA256 [sha256.Size]byte
 	State         *workloadfence.ObjectState `json:",omitempty"`
@@ -92,6 +96,9 @@ func (q workloadFactRequest) valid(scope workloadFactScope, now time.Time) bool 
 	if q.Version != 1 || q.Scope != scope || !scope.valid() || !jwsv1.ValidJTI(q.Nonce) ||
 		!now.Before(q.ExpiresAt) || q.ExpiresAt.After(now.Add(q.lifetime())) {
 		return false
+	}
+	if q.Pod != nil {
+		return q.Deployment == nil && q.Collection == nil && q.Pod.valid(scope)
 	}
 	d := q.Deployment
 	if d == nil || (q.Collection != nil && !q.Collection.valid(*d)) {
@@ -117,7 +124,13 @@ func (q workloadFactRequest) digest() [sha256.Size]byte {
 }
 
 func (p workloadFactPublication) matches(q workloadFactRequest, now time.Time) bool {
-	if q.Deployment == nil || !now.Before(q.ExpiresAt) || p.RequestSHA256 == ([sha256.Size]byte{}) || p.RequestSHA256 != q.digest() {
+	if !now.Before(q.ExpiresAt) || p.RequestSHA256 == ([sha256.Size]byte{}) || p.RequestSHA256 != q.digest() {
+		return false
+	}
+	if q.Pod != nil || p.Persisted != nil {
+		return q.Pod != nil && p.Persisted != nil && q.Deployment == nil && q.Collection == nil && p.State == nil && p.Collection == nil
+	}
+	if q.Deployment == nil {
 		return false
 	}
 	if q.Collection != nil || p.Collection != nil {
@@ -148,6 +161,10 @@ func (c *workloadFactReconciler) observe(ctx context.Context, q workloadFactRequ
 	p := workloadFactPublication{RequestSHA256: q.digest()}
 	var err error
 	switch {
+	case q.Pod != nil:
+		var matched bool
+		matched, err = c.confirmPod(ctx, *q.Pod)
+		p.Persisted = &matched
 	case q.Collection != nil:
 		p.Collection, err = c.collect(ctx, q)
 	case c.physical != nil:

@@ -20,8 +20,9 @@ import (
 )
 
 type workloadObservationEndpoint struct {
-	NodeName string    `json:"nodeName"`
-	Owner    ReadOwner `json:"owner"`
+	JobTargetID string    `json:"jobTargetId,omitempty"`
+	NodeName    string    `json:"nodeName"`
+	Owner       ReadOwner `json:"owner"`
 }
 
 type workloadObservationClient struct {
@@ -37,7 +38,7 @@ func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope
 		!validMaterialPath(p.Owner.TLS.CAFile) || !validMaterialPath(p.Owner.TLS.CertificateFile) || !validMaterialPath(p.Owner.TLS.KeyFile) {
 		return workloadFactScope{}, workloadfence.ErrInvalid
 	}
-	s := workloadFactScope{Installation: cfg.InstallationID, Target: cfg.TargetID, Controller: f.ControllerID,
+	s := workloadFactScope{Installation: cfg.InstallationID, Target: cfg.TargetID, JobTarget: p.JobTargetID, Controller: f.ControllerID,
 		SystemAccount: f.Install.SystemAccountID, Cluster: f.Install.ClusterID, Node: p.NodeName}
 	if !s.valid() {
 		return workloadFactScope{}, workloadfence.ErrInvalid
@@ -87,13 +88,17 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 }
 
 func (c *workloadObservationClient) read(ctx context.Context, deployment *workloadFactDeployment, collection *workloadCollectionRequest) (workloadFactPublication, error) {
+	return c.exchange(ctx, workloadFactRequest{Deployment: deployment, Collection: collection})
+}
+
+func (c *workloadObservationClient) exchange(ctx context.Context, q workloadFactRequest) (workloadFactPublication, error) {
 	var empty workloadFactPublication
-	if c == nil || c.post == nil || ctx.Err() != nil {
+	if c == nil || c.post == nil || ctx == nil || ctx.Err() != nil {
 		return empty, workloadfence.ErrUnavailable
 	}
-	q := workloadFactRequest{Version: 1, Scope: c.scope, Deployment: deployment, Collection: collection}
+	q.Version, q.Scope = 1, c.scope
 	budget := c.timeout
-	if collection != nil && collection.Watch != nil {
+	if q.Collection != nil && q.Collection.Watch != nil {
 		budget = q.lifetime()
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)

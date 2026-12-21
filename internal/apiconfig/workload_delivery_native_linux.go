@@ -7,10 +7,10 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
-	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"net/http"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
@@ -23,6 +23,22 @@ func (cfg workloadDeliveryOwnerConfiguration) clusterID() string {
 	return cfg.Observation.Slot.ClusterID
 }
 
+// With controller observations the only Kubernetes endpoint in the delivery
+// profile authenticates the submitted token. Guard and observation have no
+// Kubernetes transport or fallback credential.
+func (r workloadDeliveryTokenReview) validForNative(obs *nativeVaultWorkloadObservation) bool {
+	if !exactHTTPSOrigin(r.Issuer) {
+		return false
+	}
+	if obs.WorkloadFenceConfigFile != "" {
+		const mount = "/var/run/iori/workload-delivery-owner/"
+		return obs.WorkloadFenceConfigFile == installedWorkloadFenceFile && obs.Kubernetes == (workloadKubernetesReader{}) &&
+			exactHTTPSOrigin(r.Origin) && r.CAFile == mount+"kube-ca.crt" && r.CredentialFile == mount+"kube-token"
+	}
+	return r.Origin == "" && r.CAFile == "" && validMaterialPath(obs.Kubernetes.ReadTokenFile) &&
+		(r.CredentialFile == "" || (validMaterialPath(r.CredentialFile) && r.CredentialFile != obs.Kubernetes.ReadTokenFile))
+}
+
 func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
 	obs := cfg.NativeObservation
 	if !exactHTTPSOrigin(cfg.KanameIssuer) || !validMaterialPath(cfg.KanameTokenCAFile) ||
@@ -31,9 +47,7 @@ func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
 		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 0 ||
 		cfg.Observation.WorkloadOwnerID != "" || cfg.Observation.Slot.ClusterID != "" ||
 		cfg.Observation.ServiceAccountID != "" || cfg.Observation.ClientID != "" || cfg.Observation.Job != nil ||
-		!validMaterialPath(obs.Kubernetes.ReadTokenFile) ||
-		(cfg.TokenReview.CredentialFile != "" &&
-			(!validMaterialPath(cfg.TokenReview.CredentialFile) || cfg.TokenReview.CredentialFile == obs.Kubernetes.ReadTokenFile)) {
+		!cfg.TokenReview.validForNative(obs) {
 		return errors.New("native workload delivery requires a Kubernetes credential, exact issuer and dynamic client admission")
 	}
 	if (obs.Job == nil) != (cfg.JobIssuance == nil) || (obs.Job != nil && (cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" ||
@@ -77,11 +91,18 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	// A stock proxy Pod uses one Kubernetes ServiceAccount for its point reads
-	// and TokenReviews. Installations with a dedicated reviewer can pin it.
+	origin, roots := observation.config.Kubernetes.Origin, observation.kubernetesCA
 	readToken := observation.config.Kubernetes.ReadTokenFile
 	credential := effectTokenFile(readToken, true)
-	if cfg.TokenReview.CredentialFile != "" {
+	if observation.workloadFacts != nil {
+		origin = cfg.TokenReview.Origin
+		roots, err = LoadRoots(cfg.TokenReview.CAFile)
+		if err != nil {
+			observation.close()
+			return nil, err
+		}
+		credential = effectTokenFile(cfg.TokenReview.CredentialFile, true)
+	} else if cfg.TokenReview.CredentialFile != "" {
 		credential = distinctWorkloadReviewCredential(cfg.TokenReview.CredentialFile, readToken)
 	}
 	if token, err := credential(ctx); err != nil || token == "" {
@@ -89,8 +110,8 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 		return nil, errors.New("could not load the native workload Kubernetes TokenReview credential")
 	}
 	reviewer, err := workloadfederation.NewTokenReviewer(workloadfederation.TokenReviewConfig{
-		Origin: observation.config.Kubernetes.Origin, Issuer: cfg.TokenReview.Issuer,
-		RootCAs: observation.kubernetesCA, Credential: credential, Timeout: budget,
+		Origin: origin, Issuer: cfg.TokenReview.Issuer,
+		RootCAs: roots, Credential: credential, Timeout: budget,
 	})
 	if err != nil {
 		observation.close()

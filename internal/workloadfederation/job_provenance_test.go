@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
@@ -107,6 +109,94 @@ func TestJobApprovalObserverJoinsBirthRunAndFreshACL(t *testing.T) {
 	}
 }
 
+func TestJobApprovalObserverConfirmsRegisteredPodRemotely(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		change     func(*jobledger.NativeJobPodReceipt)
+		matched    bool
+		confirmErr error
+		wantCalls  int
+		wantErr    error
+	}{
+		{name: "confirmed with migration evidence", matched: true, wantCalls: 1},
+		{name: "persisted Pod differs", wantCalls: 1},
+		{name: "unconfirmed controller result", confirmErr: ErrApprovalDenied, wantCalls: 1, wantErr: ErrApprovalUnavailable},
+		{name: "different registered Pod", change: func(r *jobledger.NativeJobPodReceipt) { r.Query.PodUID = brokerUID("9") }},
+		{name: "incomplete registered shape", change: func(r *jobledger.NativeJobPodReceipt) { r.Admission.ShapeDigest = "" }, wantErr: ErrApprovalUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection := workloaddelivery.JobMigrationSelection{DecisionID: brokerUID("8"), ApprovalDigest: provenanceDigest("6")}
+			f := newJobProvenanceFixtureForInstallation(t, true, true, selection)
+			f.onKubeRead = func(path string) { t.Errorf("unexpected local Kubernetes read %s", path) }
+			cfg := f.config(t)
+			cfg.ServiceAccountID, cfg.ClientID = witnessKanameServiceAccount, witnessKanameClient
+			cfg.Audit, cfg.AuditWebhook = nil, kubeobserve.NativeJobPodWebhookName
+			run, address := f.delivery.Run, cfg.Scope.Address
+			expires := timestamppb.New(time.Now().Add(time.Minute))
+			cfg.LiveTargets = dynamicPrepareTarget(func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+				return nativeJobTestTarget(cfg, run, f.snapshot, expires), nil
+			})
+			raw, err := json.Marshal(f.pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, err := podshape.FinalCreate(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := jobledger.NativeJobPodReceipt{
+				Query: jobledger.NativeJobPodQuery{Namespace: address.AccountID, NamespaceUID: f.namespaceUID,
+					ServiceAccount: address.ApplicationID, ServiceAccountUID: f.serviceAccountUID, PodName: f.query.PodName, PodUID: f.query.PodUID},
+				Run: run, ImageDigest: f.delivery.ImageDigest, ManifestDigest: f.delivery.ManifestDigest,
+				Admission: jobledger.PodAttemptCandidate{CreatorName: cfg.Runtime.PodCreator, CreatorUID: cfg.Runtime.PodCreatorUID,
+					PodName: f.query.PodName, PodUID: f.query.PodUID, AdmissionUID: brokerUID("4"), ShapeDigest: digest},
+			}
+			receipt.Run.JobUID = f.jobUID
+			if tc.change != nil {
+				tc.change(&receipt)
+			}
+			admissions, calls := 0, 0
+			cfg.NativeAdmission = func(_ context.Context, q ApprovalQuery, selected jobledger.ActiveRunQuery) (*jobledger.NativeJobPodReceipt, error) {
+				admissions++
+				if q != f.query || selected != run || f.materialReads != 1 {
+					t.Fatal("registration read did not use the exact approved Pod and Job run")
+				}
+				return &receipt, nil
+			}
+			cfg.ConfirmRegisteredPod = func(_ context.Context, q kubeobserve.PodProvenanceQuery, launch *deploymentrender.ApprovedJobLaunch) (bool, error) {
+				calls++
+				want := kubeobserve.PodProvenanceQuery{Name: f.query.PodName, UID: kubeobserve.UID(f.query.PodUID),
+					ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(f.serviceAccountUID),
+					Owner: kubeobserve.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Controller: true,
+						Name: run.Slot.Name, UID: kubeobserve.UID(f.jobUID)},
+					FinalCreateDigest: digest}
+				if q != want || launch.Plan.Slot != run.Slot || admissions != 1 || f.activeReads != 0 || f.projectionReads != 0 {
+					t.Fatalf("confirmation received a different Job Pod or ran outside the registration checks: %+v", q)
+				}
+				return tc.matched, tc.confirmErr
+			}
+			if _, err := NewJobApprovalObserver(cfg); !errors.Is(err, ErrApprovalUnavailable) {
+				t.Fatalf("accepted both the local transport and remote confirmation: %v", err)
+			}
+			cfg.Kubernetes.Config = kubeobserve.Config{Namespace: cfg.Kubernetes.Namespace, MatchLabels: cfg.Kubernetes.MatchLabels}
+			observer, err := NewJobApprovalObserver(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observer.CloseIdleConnections()
+			got, err := observer.ObserveDelivery(t.Context(), f.query)
+			if (got != nil) != tc.matched || !errors.Is(err, tc.wantErr) || admissions != 1 || calls != tc.wantCalls {
+				t.Fatalf("approval = %#v, error = %v, admissions = %d, confirmations = %d", got, err, admissions, calls)
+			}
+			if got != nil && (!got.jobMigration.valid(got.Approval) || got.jobMigration.TemplateDigest != digest ||
+				got.Job.UID != f.jobUID || got.AuditID != receipt.Admission.AdmissionUID ||
+				f.activeReads != 1 || f.projectionReads != 2) {
+				t.Fatalf("approval did not retain the exact registration and closing checks: %#v", got)
+			}
+		})
+	}
+}
+
 type jobProvenanceFixture struct {
 	*provenanceFixture
 	delivery         jobplatform.ProtectedJobDelivery
@@ -123,9 +213,20 @@ type jobProvenanceFixture struct {
 
 func newJobProvenanceFixture(t *testing.T, empty bool, migration ...workloaddelivery.JobMigrationSelection) *jobProvenanceFixture {
 	t.Helper()
+	return newJobProvenanceFixtureForInstallation(t, empty, false, migration...)
+}
+
+func newJobProvenanceFixtureForInstallation(t *testing.T, empty, native bool, migration ...workloaddelivery.JobMigrationSelection) *jobProvenanceFixture {
+	t.Helper()
 	f := newProvenanceFixture(t)
 	plan := f.plan
-	plan.Target.Kind = "jobs"
+	creatorUID := "native-job-controller"
+	if native {
+		f.key.InstallationID, f.key.OwnerID, f.key.TargetID = "iori-mvp", "native-jobs", "native-jobs"
+		plan.ClusterID = "iori-kind"
+		creatorUID = brokerUID("6")
+	}
+	plan.Target = store.FenceTarget{Kind: "jobs", TargetID: f.key.TargetID}
 	inventory, digest, _ := store.CanonicalFenceTargets([]store.FenceTarget{plan.Target})
 	plan.Scope.ProtectedTargetsDigest = digest
 	application := proto.CloneOf(f.target.Current.Spec)
@@ -155,7 +256,7 @@ func newJobProvenanceFixture(t *testing.T, empty bool, migration ...workloaddeli
 	image.ConfigDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(image.Config))
 	job := &jobProvenanceFixture{provenanceFixture: f, snapshot: query.Current, jobUID: brokerUID("5"),
 		runtime: deploymentrender.JobPodRuntime{CarrierImage: "registry.test/tools/launcher@" + provenanceDigest("2"),
-			RuntimeClassName: "guarded", PodCreator: jobProofCreator, PodCreatorUID: "native-job-controller", Labels: f.labels, RunAsUser: 10001, RunAsGroup: 10002}}
+			RuntimeClassName: "guarded", PodCreator: jobProofCreator, PodCreatorUID: creatorUID, Labels: f.labels, RunAsUser: 10001, RunAsGroup: 10002}}
 	plan.LaunchPlanDigest, err = deploymentrender.ProtectedJobLaunchPlanDigest(query, image, job.runtime.CarrierImage, plan.Render,
 		[]string{"/worker"}, *plan.DirectDelivery, plan.VaultAudience)
 	if err != nil {
@@ -215,7 +316,7 @@ func (f *jobProvenanceFixture) config(t *testing.T) JobApprovalObserverConfig {
 		brokerUID("4"), "/api/v1/namespaces/"+address.AccountID+"/pods", f.runtime.PodCreator, f.runtime.PodCreatorUID, address.AccountID,
 		provenanceWebhook+"/"+podshape.AuditAnnotationKeyForPod(f.query.PodUID), fingerprint)
 	return JobApprovalObserverConfig{Scope: f.delivery.Run.Gate.Scope, ControllerID: f.delivery.Run.Gate.ControllerID,
-		ComponentID: base.ComponentID, ClusterID: base.ClusterID, ProfileID: "profile-11", ProfileDigest: provenanceDigest("4"),
+		ComponentID: base.ComponentID, ClusterID: f.plan.ClusterID, ProfileID: "profile-11", ProfileDigest: provenanceDigest("4"),
 		ServiceAccountID: base.ServiceAccountID, ServiceAccountUID: f.serviceAccountUID, ClientID: base.ClientID,
 		FederationTokenAudience: base.FederationTokenAudience, VaultAudience: f.plan.VaultAudience, Vault: base.Vault,
 		Kubernetes: base.Kubernetes, Runtime: f.runtime, AuditWebhook: provenanceWebhook, Plans: f, ActiveJobs: f, Projection: f,

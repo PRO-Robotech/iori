@@ -76,6 +76,15 @@
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $cfg "mount" $mount "paths" $material.paths) -}}
 {{- $_ := unset $material "paths" -}}
 {{- $_ := set $cfg "nativeObservation" $guard.nativeObservation -}}
+{{- $reviewEgress := list -}}
+{{- if $guard.nativeObservation.workloadFenceConfigFile -}}
+  {{- $api := include "iori.kubernetesAPI" $root.Values.proxy.fence.kubernetes | fromJson -}}
+  {{- $_ := set $cfg.tokenReview "origin" $api.origin -}}
+  {{- $_ := set $cfg.tokenReview "caFile" (printf "%s/kube-ca.crt" $mount) -}}
+  {{- $_ := set $cfg.tokenReview "credentialFile" (printf "%s/kube-token" $mount) -}}
+  {{- $_ := set $material "kubernetesToken" true -}}
+  {{- $reviewEgress = $api.egress -}}
+{{- end -}}
 {{- if include "iori.nativeJobsEnabled" $root -}}
   {{- $_ := set $cfg "jobIssuance" (dict "database" (include "iori.nativeJobDatabase" "issuance" | mustFromJson)
       "wal" $guard.nativeObservation.wal) -}}
@@ -86,7 +95,7 @@
 {{- end -}}
 {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname"))
                  "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
-{{- $egress := list (dict "to" (list $peer) "ports" (list (dict "protocol" "TCP" "port" 9096))) -}}
+{{- $egress := append $reviewEgress (dict "to" (list $peer) "ports" (list (dict "protocol" "TCP" "port" 9096))) -}}
 {{- merge (dict "name" $name "mode" "workload-delivery" "image" $root.Values.proxy.image "revision" $root.Values.walOwner.sourceRevision
                 "mount" $mount "config" $cfg "egress" $egress) $material | toJson -}}
 {{- end -}}
@@ -161,7 +170,7 @@
 {{- define "iori.workloadDeliveryLegacyMaterial" -}}
 {{- $files := deepCopy .delivery.materialFiles -}}
 {{- $binary := deepCopy .delivery.materialBinaryFiles -}}
-{{- $reserved := list "config.json" "kaname-token-ca.crt" -}}
+{{- $reserved := list "config.json" "kaname-token-ca.crt" "kube-ca.crt" "kube-token" -}}
 {{- if not (and (kindIs "map" $files) (kindIs "map" $binary)) -}}
   {{- fail "proxy.workloadDelivery materialFiles and materialBinaryFiles must map filenames to contents" -}}
 {{- end -}}

@@ -26,13 +26,26 @@ type DeploymentPodWitnessReader interface {
 type DeploymentPodWitnessConfig struct {
 	Reader    DeploymentPodWitnessReader
 	PublicKey ed25519.PublicKey
+	// Confirm uses the authenticated controller to check the persisted Pod and
+	// its approved launch. A false result without an error is a verified mismatch.
+	// With Confirm set, the Kubernetes configuration supplies only identity.
+	Confirm func(context.Context, kubeobserve.PodProvenanceQuery, *deploymentrender.ApprovedLaunch) (bool, error)
 }
 
 func newDeploymentPodWitnessObserver(kube kubeobserve.PodProvenanceConfig, witness DeploymentPodWitnessConfig) (*DeploymentPodObserver, error) {
 	if !installedApprovalReaders(witness.Reader) || len(witness.PublicKey) != ed25519.PublicKeySize {
 		return nil, ErrApprovalUnavailable
 	}
-	observer, err := newDeploymentPodObserver(kube)
+	var observer *DeploymentPodObserver
+	var err error
+	if witness.Confirm == nil {
+		observer, err = newDeploymentPodObserver(kube)
+	} else {
+		if !validRemotePodObservationConfig(kube.Config) || kube.Deployment == nil || !validReviewDNS(kube.Deployment.Name) {
+			return nil, ErrApprovalUnavailable
+		}
+		observer, err = newDeploymentPodIdentity(kube)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -86,27 +99,38 @@ func (o *DeploymentPodObserver) observeWitnessedPod(ctx context.Context, approve
 	if ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
 	}
-	// The signed final shape includes the injected material. VerifyPod also
-	// independently checks that material against the current approved launch.
 	candidate := witness.Candidate
 	owner := kubeobserve.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Controller: true,
 		Name: candidate.Query.ReplicaSetName, UID: kubeobserve.UID(candidate.Query.ReplicaSetUID)}
-	birth, err := o.pods.VerifyPersistedDeploymentPod(ctx, kubeobserve.PodProvenanceQuery{
+	query := kubeobserve.PodProvenanceQuery{
 		Name: candidate.PodName, UID: kubeobserve.UID(candidate.PodUID), Owner: owner,
 		ServiceAccountName: o.deployment.ServiceAccountName, ServiceAccountUID: kubeobserve.UID(witness.ServiceAccountUID),
 		FinalCreateDigest: candidate.ShapeDigest,
-	}, approved.VerifyPod)
-	if ctx.Err() != nil {
-		return nil, ErrApprovalUnavailable
 	}
-	if errors.Is(err, kubeobserve.ErrPodProvenanceMismatch) || errors.Is(err, kubeobserve.ErrPodShapeMismatch) {
-		return nil, nil
+	if confirm := o.witness.Confirm; confirm != nil {
+		matched, err := confirm(ctx, query, approved)
+		if err != nil || ctx.Err() != nil {
+			return nil, ErrApprovalUnavailable
+		}
+		if !matched {
+			return nil, nil
+		}
+	} else {
+		// The signed final shape includes the injected material. VerifyPod also
+		// independently checks that material against the current approved launch.
+		_, err := o.pods.VerifyPersistedDeploymentPod(ctx, query, approved.VerifyPod)
+		if ctx.Err() != nil {
+			return nil, ErrApprovalUnavailable
+		}
+		if errors.Is(err, kubeobserve.ErrPodProvenanceMismatch) || errors.Is(err, kubeobserve.ErrPodShapeMismatch) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, ErrApprovalUnavailable
+		}
 	}
-	if err != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	return &observedDeploymentPod{correlationID: candidate.AdmissionUID, replicaSetUID: string(birth.Controller.UID),
-		deploymentUID: string(birth.Deployment.UID)}, nil
+	return &observedDeploymentPod{correlationID: candidate.AdmissionUID, replicaSetUID: candidate.Query.ReplicaSetUID,
+		deploymentUID: witness.DeploymentUID}, nil
 }
 
 func witnessMatchesLaunch(w launchadmission.DeploymentPodWitness, query ApprovalQuery, plan WorkloadProjectionQuery) bool {
