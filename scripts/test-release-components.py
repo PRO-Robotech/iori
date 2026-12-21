@@ -1206,6 +1206,8 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.remove_component(ADAPTER)
+        self.restore_oci_component(ADAPTER, cmd=("--help",))
         self.remove_last_migration(HELM_INVENTORY["DATABASE_BINDING_CONTROL_MIGRATION"], "databaseBindingControlSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_PUBLICATION_READS_MIGRATION"], "databasePublicationReadsSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION"], "databasePublicationActivationsSQL")
@@ -6759,6 +6761,78 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         self.remove_component("iori-notes")
         self.update_bundle()
         self.assertNotEqual(self.verify().returncode, 0)
+
+    def adapter_image(self):
+        index = self.image_index(ADAPTER)
+        descriptor, = index["manifests"]
+        manifest = json.loads(self.image_blob(ADAPTER, descriptor).read_bytes())
+        config = json.loads(self.image_blob(ADAPTER, manifest["config"]).read_bytes())
+        return index, manifest, config
+
+    def test_adapter_contains_the_same_notes_oci_in_its_single_layer(self):
+        _, manifest, config = self.adapter_image()
+        layer, = manifest["layers"]
+        self.assertEqual(config["rootfs"]["diff_ids"], [layer["digest"]])
+        prefix = "usr/share/iori/examples/notes/"
+        layout = self.bundle / "oci/iori-notes"
+        expected = {prefix + path.relative_to(layout).as_posix(): path
+                    for path in layout.rglob("*") if path.is_file()}
+        self.assertEqual(len(expected), 5)
+        with tarfile.open(self.image_blob(ADAPTER, layer), "r:") as archive:
+            executable, *payload = archive.getmembers()
+            self.assertEqual((executable.name, executable.mode), (ADAPTER, 0o755))
+            self.assertEqual({member.name for member in payload}, set(expected))
+            self.assertEqual(len(payload), len(expected))
+            for member in payload:
+                self.assertEqual((member.type, member.mode, member.uid, member.gid), (tarfile.REGTYPE, 0o444, 0, 0))
+                with archive.extractfile(member) as content:
+                    self.assertEqual(content.read(), expected[member.name].read_bytes())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        builder = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))
+        rebuilt = builder["write_image"](
+            self.root / "repacked", ADAPTER, self.root / "binaries" / ADAPTER,
+            REVISION, 1796360000, config["created"], cmd=("--help",), notes_layout=layout,
+        )
+        self.assertEqual(rebuilt["digest"], self.metadata["components"][ADAPTER]["digest"])
+
+    def test_rehashed_adapter_layer_cannot_replace_add_or_make_notes_files_writable(self):
+        _, manifest, _ = self.adapter_image()
+        original = self.image_blob(ADAPTER, manifest["layers"][0]).read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(original), mode="r:") as archive:
+            item = archive.getmember("usr/share/iori/examples/notes/index.json")
+        offset = item.offset_data
+        changed_bytes = original[:offset] + bytes([original[offset] ^ 1]) + original[offset + 1:]
+        item.mode = 0o644
+        writable = original[:item.offset] + item.tobuf(tarfile.USTAR_FORMAT) + original[offset:]
+        item.mode = 0o444
+        item.name = "usr/share/iori/examples/notes/oci-layout"
+        duplicate = original[:item.offset] + item.tobuf(tarfile.USTAR_FORMAT) + original[offset:]
+        cases = (
+            ("mutated payload", changed_bytes, "adapter Notes layout bytes mismatch"),
+            ("writable payload", writable, "invalid adapter Notes layout header"),
+            ("duplicate name", duplicate, "invalid adapter Notes layout header"),
+            ("extra tar after end padding", original + original, "unexpected data after the adapter Notes layout"),
+        )
+        for name, content, error in cases:
+            with self.subTest(name):
+                index, manifest, config = self.adapter_image()
+                layer, = manifest["layers"]
+                self.replace_image_blob(ADAPTER, layer, content)
+                config["rootfs"]["diff_ids"] = [layer["digest"]]
+                self.update_image(ADAPTER, index, manifest, config)
+                result = self.verify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+
+    def test_standalone_notes_layout_metadata_is_bounded_before_reuse(self):
+        path = self.bundle / "oci/iori-notes/oci-layout"
+        path.write_bytes(path.read_bytes() + b" " * (16 << 10))
+        self.update_bundle()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid Notes OCI metadata size", result.stderr)
 
     def test_notes_sbom_requires_the_exact_example_module(self):
         inventory = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["go_inventory"]

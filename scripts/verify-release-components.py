@@ -24,10 +24,15 @@ V38_HELM_SITE_DIRECTORIES = HELM_INVENTORY.get("V38_HELM_SITE_DIRECTORIES", ())
 
 
 SHA256 = r"[0-9a-f]{64}"
+IMAGE_INDEX = "application/vnd.oci.image.index.v1+json"
 IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 IMAGE_CONFIG = "application/vnd.oci.image.config.v1+json"
 IMAGE_LAYER = "application/vnd.oci.image.layer.v1.tar"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+NOTES = "iori-notes"
+NOTES_LAYER_DIRECTORY = "usr/share/iori/examples/notes"
+MAX_NOTES_METADATA = 16 << 10
+MAX_NOTES_LAYER = 64 << 20
 LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
@@ -144,7 +149,7 @@ IMAGES = {
     75: (*V32_IMAGES, "iori-admin"),
     76: (*V32_IMAGES, "iori-admin"),
     77: (*V32_IMAGES, "iori-admin"),
-    78: (*V32_IMAGES, "iori-admin", "iori-notes"),
+    78: (*V32_IMAGES, "iori-admin", NOTES),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -338,14 +343,38 @@ def verify_checksums(root):
     return checksums
 
 
-def verify_image(root, name, component, revision, checksums, version):
+def verify_embedded_notes(archive, layout, files, epoch):
+    stream = archive.fileobj
+    stream.seek(archive.offset)
+    for path in files:
+        member = tarfile.TarInfo(f"{NOTES_LAYER_DIRECTORY}/{path.relative_to(layout).as_posix()}")
+        member.size = path.stat().st_size
+        member.mode = 0o444
+        member.uid = member.gid = 0
+        member.mtime = epoch
+        # Compare canonical headers without parsing untrusted tar extensions.
+        require(stream.read(tarfile.BLOCKSIZE) == member.tobuf(tarfile.USTAR_FORMAT),
+                f"invalid adapter Notes layout header: {member.name}")
+        with path.open("rb") as standalone:
+            for chunk in iter(lambda: standalone.read(1 << 20), b""):
+                require(stream.read(len(chunk)) == chunk, f"adapter Notes layout bytes mismatch: {member.name}")
+        padding = -member.size % tarfile.BLOCKSIZE
+        require(stream.read(padding) == bytes(padding), f"invalid adapter Notes layout padding: {member.name}")
+
+    # Require the complete USTAR end padding, including the end of the file.
+    padding = 2 * tarfile.BLOCKSIZE
+    padding += (-(stream.tell() + padding)) % tarfile.RECORDSIZE
+    require(stream.read(padding + 1) == bytes(padding), "unexpected data after the adapter Notes layout")
+
+
+def verify_image(root, name, component, revision, checksums, version, notes_files=()):
     help_command = name in (
         API_COMPONENT,
         PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER,
         VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER, ADAPTER,
     )
     admin = name == "iori-admin"
-    strict_image = admin or help_command or name == "iori-notes" or name in (
+    strict_image = admin or help_command or name == NOTES or name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
     ) or (name == WAL_OWNER and version >= 31)
     if strict_image:
@@ -355,7 +384,11 @@ def verify_image(root, name, component, revision, checksums, version):
     relative = f"oci/{name}"
     require(component["path"] == relative, f"invalid layout path: {name}")
     layout = root / relative
-    require(read_json(layout / "oci-layout")["imageLayoutVersion"] == "1.0.0",
+    layout_version, layout_index = layout / "oci-layout", layout / "index.json"
+    if name == NOTES:
+        for metadata in (layout_version, layout_index):
+            require(0 < metadata.stat().st_size <= MAX_NOTES_METADATA, f"invalid Notes OCI metadata size: {metadata.name}")
+    require(read_json(layout_version)["imageLayoutVersion"] == "1.0.0",
             f"invalid OCI layout: {name}")
 
     def blob(descriptor, media_type):
@@ -367,17 +400,26 @@ def verify_image(root, name, component, revision, checksums, version):
         require(checksums.get(path) == hex_digest, f"OCI blob digest mismatch: {name}")
         result = root / path
         require(result.stat().st_size == descriptor["size"], f"OCI blob size mismatch: {name}")
+        if name == NOTES:
+            limit = MAX_NOTES_LAYER if media_type == IMAGE_LAYER else MAX_NOTES_METADATA
+            require(type(descriptor["size"]) is int and 0 < descriptor["size"] <= limit, "invalid Notes OCI blob size")
         return result
 
-    index = read_json(layout / "index.json")
+    index = read_json(layout_index)
     require(index["schemaVersion"] == 2 and len(index["manifests"]) == 1, f"invalid OCI index: {name}")
+    if name == NOTES:
+        require(index.get("mediaType") == IMAGE_INDEX, "invalid Notes OCI index media type")
     descriptor, = index["manifests"]
     require(descriptor["digest"] == component["digest"] and descriptor["platform"] == PLATFORM and
             descriptor["annotations"]["org.opencontainers.image.ref.name"] == name,
             f"OCI index does not match release: {name}")
-    manifest = read_json(blob(descriptor, IMAGE_MANIFEST))
+    manifest_path = blob(descriptor, IMAGE_MANIFEST)
+    manifest = read_json(manifest_path)
     require(manifest["schemaVersion"] == 2 and len(manifest["layers"]) == 1, f"invalid OCI manifest: {name}")
-    config = read_json(blob(manifest["config"], IMAGE_CONFIG))
+    if name == NOTES:
+        require(manifest.get("mediaType") == IMAGE_MANIFEST, "invalid Notes OCI manifest media type")
+    config_path = blob(manifest["config"], IMAGE_CONFIG)
+    config = read_json(config_path)
     require(all(config[key] == value for key, value in PLATFORM.items()), f"invalid OCI platform: {name}")
     runtime = config["config"]
     launcher_init = name == LAUNCH_INIT
@@ -401,8 +443,8 @@ def verify_image(root, name, component, revision, checksums, version):
     diff_id = manifest["layers"][0]["digest"]
     require(config["rootfs"] == {"type": "layers", "diff_ids": [diff_id]}, f"invalid root filesystem: {name}")
     with tarfile.open(layer, "r:") as archive:
-        executable, *extra = archive.getmembers()
-        require(not extra and executable.isfile() and executable.name.removeprefix("./") == filename and
+        executable = archive.next()
+        require(executable is not None and executable.isfile() and executable.name.removeprefix("./") == filename and
                 executable.mode == 0o755 and executable.uid == executable.gid == 0,
                 f"invalid image executable: {name}")
         if strict_image:
@@ -414,6 +456,21 @@ def verify_image(root, name, component, revision, checksums, version):
                 )
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == checksums[f"bin/{filename}"],
                         mismatch)
+        if name == ADAPTER and version == 78:
+            require(notes_files, "missing verified Notes layout for the adapter")
+            require(executable.type == tarfile.REGTYPE and executable.offset == 0 and
+                    executable.offset_data == tarfile.BLOCKSIZE and not executable.pax_headers,
+                    "invalid adapter executable tar header")
+            verify_embedded_notes(archive, root / "oci" / NOTES, notes_files, executable.mtime)
+        else:
+            require(archive.next() is None, f"invalid image executable: {name}")
+
+    if name == NOTES:
+        require({path.name for path in layout.iterdir()} == {"oci-layout", "index.json", "blobs"} and
+                {path.name for path in (layout / "blobs").iterdir()} == {"sha256"} and
+                set((layout / "blobs/sha256").iterdir()) == {manifest_path, config_path, layer},
+                "unexpected file in the standalone Notes OCI layout")
+        return layout_version, layout_index, *sorted((manifest_path, config_path, layer))
 
 
 def verify_evidence(entry, name, checksums):
@@ -680,8 +737,10 @@ def verify(root, revision):
         carrier = components[LAUNCH_INIT]
         require(carrier["buildInfo"]["sha256"] == components["iori-launch"]["buildInfo"]["sha256"],
                 "launcher image build information does not match native launcher")
+    notes_files = verify_image(root, NOTES, components[NOTES], revision, checksums, version) if NOTES in images else ()
     for name in images:
-        verify_image(root, name, components[name], revision, checksums, version)
+        if name != NOTES:
+            verify_image(root, name, components[name], revision, checksums, version, notes_files)
     verify_contracts(release["contracts"], checksums, version)
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
