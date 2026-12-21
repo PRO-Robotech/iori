@@ -29,6 +29,8 @@ const (
 	applicationAudience     = "https://" + destinationHost + "/publisher"
 	applicationIssuer       = "https://kubernetes.default.svc.cluster.local"
 	applicationAnnotation   = "iori.application-image"
+	notesImportRepository   = applicationSourcePrefix + "notes"
+	notesLayoutDirectory    = "/usr/share/iori/examples/notes"
 )
 
 var workloadUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -59,24 +61,11 @@ func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
 	if err != nil {
 		return err
 	}
-	ca, err := readLocal(sourceCA, 64<<10)
-	if err != nil {
-		return errors.New("could not read the bootstrap registry CA")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(ca) {
-		return errors.New("invalid bootstrap registry CA")
-	}
-	config, err := verifyApplicationSource(ctx, cfg.Registry, expected, roots)
+	image, closeSource, err := openApplicationSource(ctx, cfg.Registry, expected)
 	if err != nil {
 		return err
 	}
-	source, closeSource := openPublisherRegistry(cfg.Registry, "", roots, authn.Anonymous)
 	defer closeSource()
-	image, err := source.applicationImage(ctx, expected, config)
-	if err != nil {
-		return err
-	}
 	publisher, release, err := openImagePublisher(kindidentity.VerifyApplicationPublisherCertificate, func(token []byte) error {
 		return validateApplicationToken(token, cfg.AccountID+"--"+cfg.ApplicationID, cfg.ServiceAccountUID)
 	})
@@ -85,6 +74,32 @@ func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
 	}
 	defer release()
 	return publisher.publishApplication(ctx, expected, image)
+}
+
+func openApplicationSource(ctx context.Context, authority string, expected subject) (v1.Image, func(), error) {
+	if expected.source == authority+"/"+notesImportRepository+"@"+expected.digest {
+		image, err := loadNotesImage(ctx, notesLayoutDirectory, expected.digest, true)
+		return image, func() {}, err
+	}
+	ca, err := readLocal(sourceCA, 64<<10)
+	if err != nil {
+		return nil, nil, errors.New("could not read the bootstrap registry CA")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return nil, nil, errors.New("invalid bootstrap registry CA")
+	}
+	config, err := verifyApplicationSource(ctx, authority, expected, roots)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, closeSource := openPublisherRegistry(authority, "", roots, authn.Anonymous)
+	image, err := source.applicationImage(ctx, expected, config)
+	if err != nil {
+		closeSource()
+		return nil, nil, err
+	}
+	return image, closeSource, nil
 }
 
 func (cfg ApplicationConfig) subject() (subject, error) {

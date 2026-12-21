@@ -46,26 +46,35 @@ func verifyCarrierInput(ctx context.Context, digest string) error {
 }
 
 func validateCarrierLayout(ctx context.Context, path, digest string, requireReadOnly bool) error {
+	sha, ref, err := openOCIReleaseLayout(path, digest, carrierName, requireReadOnly)
+	if err != nil {
+		return err
+	}
+	defer sha.Close()
+	return validateCarrierBlobs(ctx, sha, ref)
+}
+
+func openOCIReleaseLayout(path, digest, imageName string, requireReadOnly bool) (*os.File, carrierDescriptor, error) {
 	dir, err := openCarrierDirectory(path)
 	if err != nil {
-		return errors.New("could not open the pinned carrier OCI layout")
+		return nil, carrierDescriptor{}, errors.New("could not open the pinned OCI layout")
 	}
 	defer dir.Close()
 	// Keep the verified release image on the read-only mount during publication.
 	if requireReadOnly {
 		var stat unix.Statfs_t
 		if unix.Fstatfs(int(dir.Fd()), &stat) != nil || stat.Flags&unix.ST_RDONLY == 0 {
-			return errors.New("the pinned carrier OCI layout must be mounted read-only")
+			return nil, carrierDescriptor{}, errors.New("the pinned OCI layout must be mounted read-only")
 		}
 	}
 	if !carrierEntries(dir, "oci-layout", "index.json", "blobs") {
-		return errors.New("unexpected files in the pinned carrier OCI layout")
+		return nil, carrierDescriptor{}, errors.New("unexpected files in the pinned OCI layout")
 	}
 	var layout struct {
 		Version string `json:"imageLayoutVersion"`
 	}
-	if !readCarrierMetadata(dir, "oci-layout", carrierDescriptor{}, &layout) || layout.Version != "1.0.0" {
-		return errors.New("invalid OCI layout version for the pinned carrier")
+	if _, ok := readCarrierMetadata(dir, "oci-layout", carrierDescriptor{}, &layout); !ok || layout.Version != "1.0.0" {
+		return nil, carrierDescriptor{}, errors.New("invalid OCI layout version")
 	}
 
 	var index struct {
@@ -79,51 +88,62 @@ func validateCarrierLayout(ctx context.Context, path, digest string, requireRead
 			} `json:"annotations"`
 		} `json:"manifests"`
 	}
-	if !readCarrierMetadata(dir, "index.json", carrierDescriptor{}, &index) ||
+	if _, ok := readCarrierMetadata(dir, "index.json", carrierDescriptor{}, &index); !ok ||
 		index.SchemaVersion != 2 || index.MediaType != carrierIndexType || len(index.Manifests) != 1 {
-		return errors.New("the pinned carrier requires an OCI index with exactly one manifest")
+		return nil, carrierDescriptor{}, errors.New("the pinned OCI layout requires an index with exactly one manifest")
 	}
 	ref := index.Manifests[0]
 	if ref.MediaType != carrierManifestType || !carrierSHA256.MatchString(ref.Digest) || ref.Digest != digest ||
-		ref.Size <= 0 || ref.Size > maxCarrierMetadata || ref.Annotations.Name != carrierName ||
+		ref.Size <= 0 || ref.Size > maxCarrierMetadata || ref.Annotations.Name != imageName ||
 		ref.Platform != (carrierPlatform{Architecture: "amd64", OS: "linux"}) {
-		return errors.New("the carrier index does not select the pinned Linux/amd64 manifest")
+		return nil, carrierDescriptor{}, errors.New("the OCI index does not select the pinned Linux/amd64 manifest")
 	}
 
 	blobs, err := openCarrierSubdirectory(dir, "blobs")
 	if err != nil {
-		return errors.New("could not open the carrier blob directory")
+		return nil, carrierDescriptor{}, errors.New("could not open the OCI blob directory")
 	}
 	defer blobs.Close()
 	if !carrierEntries(blobs, "sha256") {
-		return errors.New("the carrier blob directory must contain only SHA-256 blobs")
+		return nil, carrierDescriptor{}, errors.New("the OCI blob directory must contain only SHA-256 blobs")
 	}
 	sha, err := openCarrierSubdirectory(blobs, "sha256")
 	if err != nil {
-		return errors.New("could not open the carrier SHA-256 directory")
+		return nil, carrierDescriptor{}, errors.New("could not open the OCI SHA-256 directory")
 	}
-	defer sha.Close()
-	return validateCarrierBlobs(ctx, sha, ref.carrierDescriptor)
+	return sha, ref.carrierDescriptor, nil
 }
 
-func validateCarrierBlobs(ctx context.Context, dir *os.File, ref carrierDescriptor) error {
-	var manifest struct {
-		SchemaVersion int                 `json:"schemaVersion"`
-		MediaType     string              `json:"mediaType"`
-		Config        carrierDescriptor   `json:"config"`
-		Layers        []carrierDescriptor `json:"layers"`
-		Annotations   map[string]string   `json:"annotations"`
-	}
-	if !readCarrierMetadata(dir, ref.filename(), ref, &manifest) ||
+type releaseImageManifest struct {
+	SchemaVersion int                 `json:"schemaVersion"`
+	MediaType     string              `json:"mediaType"`
+	Config        carrierDescriptor   `json:"config"`
+	Layers        []carrierDescriptor `json:"layers"`
+	Annotations   map[string]string   `json:"annotations"`
+}
+
+func readReleaseImageManifest(dir *os.File, ref carrierDescriptor) ([]byte, releaseImageManifest, error) {
+	var manifest releaseImageManifest
+	raw, ok := readCarrierMetadata(dir, ref.filename(), ref, &manifest)
+	if !ok ||
 		manifest.SchemaVersion != 2 || manifest.MediaType != carrierManifestType || len(manifest.Layers) != 1 ||
 		!manifest.Config.valid(carrierConfigType, maxCarrierMetadata) ||
 		!manifest.Layers[0].valid(carrierLayerType, maxCarrierLayer) {
-		return errors.New("invalid manifest or blob descriptors for the pinned carrier")
+		return nil, releaseImageManifest{}, errors.New("invalid OCI manifest or blob descriptors")
 	}
 	cfg, layer := manifest.Config, manifest.Layers[0]
 	if !carrierEntries(dir, ref.filename(), cfg.filename(), layer.filename()) {
-		return errors.New("unexpected or missing blobs in the pinned carrier")
+		return nil, releaseImageManifest{}, errors.New("unexpected or missing blobs in the pinned OCI image")
 	}
+	return raw, manifest, nil
+}
+
+func validateCarrierBlobs(ctx context.Context, dir *os.File, ref carrierDescriptor) error {
+	_, manifest, err := readReleaseImageManifest(dir, ref)
+	if err != nil {
+		return err
+	}
+	cfg, layer := manifest.Config, manifest.Layers[0]
 	if err := verifyCarrierBlob(ctx, dir, cfg, maxCarrierMetadata); err != nil {
 		return errors.Join(errors.New("invalid configuration blob for the pinned carrier"), err)
 	}
@@ -193,24 +213,27 @@ func openCarrierFile(dir *os.File, name string, size, limit int64) (*os.File, er
 	return file, nil
 }
 
-func readCarrierMetadata(dir *os.File, name string, ref carrierDescriptor, value any) bool {
+func readCarrierMetadata(dir *os.File, name string, ref carrierDescriptor, value any) ([]byte, bool) {
 	file, err := openCarrierFile(dir, name, ref.Size, maxCarrierMetadata)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, maxCarrierMetadata+1))
 	if err != nil || len(raw) > maxCarrierMetadata || !utf8.Valid(raw) ||
 		(ref.Size != 0 && (int64(len(raw)) != ref.Size || "sha256:"+hashBytes(raw) != ref.Digest)) {
-		return false
+		return nil, false
 	}
 	// Проверяем уникальность ключей перед типизированным разбором OCI JSON.
 	if _, err := jcs.Transform(raw); err != nil {
-		return false
+		return nil, false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(value) == nil
+	if decoder.Decode(value) != nil {
+		return nil, false
+	}
+	return raw, true
 }
 
 func verifyCarrierBlob(ctx context.Context, dir *os.File, desc carrierDescriptor, limit int64) error {
