@@ -348,37 +348,16 @@ func assertGatewayProbe(t *testing.T, server http.Handler, path string, status i
 	}
 }
 
-func TestGatewayRuntimeWaitsOnlyForMissingOAuthClientIDs(t *testing.T) {
-	t.Run("published after startup", func(t *testing.T) {
-		f := newRuntimeFixture(t)
-		before := f.materials(20)
-		delete(before, "registration.id")
-		f.publish(before)
-		if _, err := loadGatewayMaterial(f.dir); !errors.Is(err, gatewayClientsPending) {
-			t.Fatalf("missing client ID returned %v", err)
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		done := make(chan error, 1)
-		go func() {
-			_, err := awaitGatewayMaterial(ctx, f.dir)
-			done <- err
-		}()
-		f.publish(f.materials(30))
-		if err := <-done; err != nil {
-			t.Fatalf("startup did not accept the newly published ID: %v", err)
-		}
-	})
+func TestGatewayRuntimeRequiresCompleteProjection(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		edit func(map[string][]byte)
 	}{
 		{"missing CA", func(files map[string][]byte) { delete(files, "login-ca.crt") }},
 		{"missing leaf", func(files map[string][]byte) { delete(files, "server.crt") }},
-		{"invalid ID while other is missing", func(files map[string][]byte) {
-			delete(files, "registration.id")
-			files["primary.id"] = []byte("synthetic invalid client identifier")
-		}},
+		{"missing primary ID", func(files map[string][]byte) { delete(files, "primary.id") }},
+		{"missing registration ID", func(files map[string][]byte) { delete(files, "registration.id") }},
+		{"invalid ID", func(files map[string][]byte) { files["primary.id"] = []byte("synthetic invalid client identifier") }},
 		{"duplicated IDs", func(files map[string][]byte) { files["registration.id"] = files["primary.id"] }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -386,9 +365,9 @@ func TestGatewayRuntimeWaitsOnlyForMissingOAuthClientIDs(t *testing.T) {
 			raw := f.materials(20)
 			test.edit(raw)
 			f.publish(raw)
-			if _, err := loadGatewayMaterial(f.dir); err == nil || errors.Is(err, gatewayClientsPending) ||
+			if _, err := loadGatewayMaterial(f.dir); err == nil ||
 				strings.Contains(err.Error(), "synthetic invalid client identifier") {
-				t.Fatalf("invalid material was accepted, treated as pending, or disclosed: %v", err)
+				t.Fatalf("invalid material was accepted or disclosed: %v", err)
 			}
 		})
 	}
@@ -422,7 +401,7 @@ func TestGatewayRuntimeRejectsUnsafeProjectedFiles(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := loadGatewayMaterial(f.dir); err == nil || errors.Is(err, gatewayClientsPending) {
+			if _, err := loadGatewayMaterial(f.dir); err == nil {
 				t.Fatalf("unsafe projected files accepted: %v", err)
 			}
 		})

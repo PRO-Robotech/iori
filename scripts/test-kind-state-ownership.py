@@ -36,6 +36,7 @@ SHELL_WRITE = re.compile(
 RETIRED_STAGE = re.compile(
     r"(?<![a-z0-9-])(?:initialize-platform-keys|initialize-d5-lease-key|wait-platform-key-consumer|"
     r"verify-bao-certificates|openbao-authorization-controller|gateway-oauth|kind-publisher|"
+    r"prepare-gateway|wait-database-clients|--require-wal|"
     r"openbao-binding-enrollment|kaname-publication-receipt|portal-enroll|controller-enroll)(?![a-z0-9-])"
 )
 RBAC_WRITE = {"create", "patch", "update", "delete", "deletecollection", "bind", "escalate", "impersonate", "*"}
@@ -241,7 +242,7 @@ VENDOR_DIAGNOSTICS = {
 def startup_command_violation(argv, *, diagnostic=False):
     command = " ".join(argv)
     if RETIRED_STAGE.search(command):
-        return "retired installation writer"
+        return "retired installation stage"
     if SHELL_WRITE.search(command):
         return "imperative Kubernetes write command"
     if re.search(r"\b(?:bao|vault)\s+(?:write|delete|auth|secrets|policy|operator|token|kv)\b", command):
@@ -364,8 +365,7 @@ def ownership_violations(docs):
         permissions = list(access.permissions(doc.namespace, account))
         writes = set().union(*(write_rules(rule) for _, rule in permissions))
         # The role grants a patch of one ConfigMap. The exact Fail/Deny policy
-        # prohibits every persisted UPDATE and DELETE on it for this actor,
-        # including the token used by the existing SQL migration init.
+        # prohibits every persisted UPDATE and DELETE on it for this actor.
         if writes and cnpg_fence_canary_is_sealed(docs, doc, pod, permissions):
             writes = set()
         for stage in ("initContainers", "containers", "ephemeralContainers"):
@@ -387,6 +387,12 @@ def ownership_violations(docs):
                     if unsafe_host_mount(doc, container, volumes.get(mount["name"], {}), mount):
                         violations.append(f"{name} mounts Kubernetes host credentials or a runtime socket through {mount['name']}")
                 credential = access.credentials(doc, pod, container)
+                if doc.namespace == "prt-iori" and (
+                        doc.name == "iori-gateway" or (doc.name == "iori-api" and container["name"] == "iori-migrate")):
+                    if credential:
+                        violations.append(f"{name} receives Kubernetes credentials for application startup")
+                    if doc.name == "iori-gateway" and stage != "containers":
+                        violations.append(f"{name} runs a gateway bootstrap container")
                 if (credential and writes and not lasting_owner(doc, pod, stage, container)
                         and not upstream_dry_run(doc, pod, stage, container, writes)):
                     violations.append(f"{name} has write or token issuance access through {account}: {', '.join(sorted(writes))}")
@@ -494,7 +500,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         for argv in (["/bin/bash", "-ec", "setup"], ["/usr/bin/bao", "policy", "write", "p", "data"],
                      ["vault", "kv", "put", "a"], ["helm", "upgrade", "a"], ["psql", "-f", "config.sql"],
                      ["curl", "-XPOST", "https://example.invalid"], ["python3", "-c", "setup()"],
-                     ["/bin/busybox", "sh", "-c", "setup"], ["openbao-binding-enrollment"]):
+                     ["/bin/busybox", "sh", "-c", "setup"], ["openbao-binding-enrollment"],
+                     ["prepare-gateway"], ["wait-database-clients"], ["migrate", "--require-wal"]):
             with self.subTest(tool=argv[0]):
                 self.assertTrue(check({"command": argv[:1], "args": argv[1:]}, "initContainers"))
                 self.assertTrue(check({"lifecycle": {"postStart": {"exec": {"command": argv}}}}))
@@ -505,6 +512,23 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertFalse(check(mount, data={"config.yaml": "mode: reconcile"}))
         self.assertFalse(check({"command": ["/usr/bin/bao"], "args": ["agent", "-config=a"]}))
         self.assertFalse(check({"readinessProbe": {"exec": {"command": ["/bin/busybox", "test", "-S", "/agent"]}}}))
+
+    def test_application_startup_cannot_receive_a_read_only_kubernetes_token(self):
+        for name, container, stage in (("iori-api", "iori-migrate", "initContainers"),
+                                       ("iori-gateway", "iori-gateway", "containers")):
+            with self.subTest(name=name):
+                pod = {"automountServiceAccountToken": False, "serviceAccountName": name,
+                       stage: [{"name": container, "volumeMounts": [{"name": "inputs", "mountPath": "/inputs"}]}],
+                       "volumes": [{"name": "inputs", "projected": {"sources": [
+                           {"configMap": {"name": "public"}},
+                           {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
+                       ]}}]}
+                workload = Manifest("iori", "prt-iori", "iori/templates/api.yaml",
+                                    {"kind": "Pod", "metadata": {"name": name}, "spec": pod})
+                self.assertTrue(any("Kubernetes credentials for application startup" in reason
+                                    for reason in ownership_violations([workload])))
+                pod["volumes"][0]["projected"]["sources"].pop()
+                self.assertFalse(ownership_violations([workload]))
 
     def test_active_release_ownership(self):
         for native in (False, True):
@@ -546,8 +570,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         for case, changed in cases.items():
             with self.subTest(canary=case):
                 violations = [problem for problem in ownership_violations(changed) if "prt-iori/Deployment/iori-api " in problem]
-                for container in ("initContainers/iori-migrate", "containers/iori-api"):
-                    self.assertTrue(any(container in problem for problem in violations), violations)
+                self.assertTrue(any("containers/iori-api" in problem for problem in violations), violations)
+                self.assertFalse(any("initContainers/iori-migrate" in problem for problem in violations), violations)
 
     def test_kyverno_registry_helper_isolates_the_api_token(self):
         docs = self.render_release("kyverno", False)
@@ -588,7 +612,8 @@ def kyverno_guard_fixture():
 
 def load_tests(loader, tests, pattern):
     names = ["test_active_release_ownership", "test_kyverno_registry_helper_isolates_the_api_token",
-             "test_no_setup_interpreters_or_cli_in_any_stage"]
+             "test_no_setup_interpreters_or_cli_in_any_stage",
+             "test_application_startup_cannot_receive_a_read_only_kubernetes_token"]
     return unittest.TestSuite(KindStateOwnershipTests(name) for name in names)
 
 

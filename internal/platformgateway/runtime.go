@@ -41,16 +41,14 @@ const (
 	loginPeer = "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"
 	iamPeer   = "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway"
 
-	gatewayClientWait  = 90 * time.Second
 	gatewayPolicyLimit = 3 * time.Second
 	gatewayDrainLimit  = 10 * time.Second
 )
 
 var (
-	gatewayGeneration     = regexp.MustCompile(`^\.\.[0-9]{4}(_[0-9]{2}){5}\.[0-9]+$`)
-	gatewayOAuthID        = regexp.MustCompile(`^oic-[0-9a-hjkmnp-tv-z]{17}$`)
-	gatewayMaterialError  = errors.New("invalid platform gateway projected material")
-	gatewayClientsPending = errors.New("platform gateway OAuth client IDs are pending")
+	gatewayGeneration    = regexp.MustCompile(`^\.\.[0-9]{4}(_[0-9]{2}){5}\.[0-9]+$`)
+	gatewayOAuthID       = regexp.MustCompile(`^oic-[0-9a-hjkmnp-tv-z]{17}$`)
+	gatewayMaterialError = errors.New("invalid platform gateway projected material")
 )
 
 type gatewayTrust struct {
@@ -87,9 +85,7 @@ type gatewayIdentities [len(gatewayIdentityProfiles)]tls.Certificate
 
 // Run starts the fixed Kind gateway and its private health listener.
 func Run(ctx context.Context) error {
-	startup, cancel := context.WithTimeout(ctx, gatewayClientWait)
-	material, err := awaitGatewayMaterial(startup, gatewayMount)
-	cancel()
+	material, err := loadGatewayMaterial(gatewayMount)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -284,25 +280,6 @@ func (m gatewayMaterial) upstreams() map[Backend]Upstream {
 	}
 }
 
-func awaitGatewayMaterial(ctx context.Context, directory string) (gatewayMaterial, error) {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return gatewayMaterial{}, errors.New("platform gateway OAuth client IDs did not become available")
-		}
-		material, err := loadGatewayMaterial(directory)
-		if !errors.Is(err, gatewayClientsPending) {
-			return material, err
-		}
-		select {
-		case <-ctx.Done():
-			return gatewayMaterial{}, errors.New("platform gateway OAuth client IDs did not become available")
-		case <-ticker.C:
-		}
-	}
-}
-
 func loadGatewayMaterial(directory string) (gatewayMaterial, error) {
 	material := gatewayMaterial{directory: directory}
 	err := withGatewayGeneration(directory, func(projection, generation *os.Root) error {
@@ -315,13 +292,8 @@ func loadGatewayMaterial(directory string) (gatewayMaterial, error) {
 		}
 		primary, primaryErr := gatewayClientID(projection, generation, "primary.id")
 		registration, registrationErr := gatewayClientID(projection, generation, "registration.id")
-		for _, idErr := range []error{primaryErr, registrationErr} {
-			if idErr != nil && !errors.Is(idErr, os.ErrNotExist) {
-				return errors.New("invalid platform gateway OAuth client ID")
-			}
-		}
 		if primaryErr != nil || registrationErr != nil {
-			return gatewayClientsPending
+			return errors.New("invalid platform gateway OAuth client ID")
 		}
 		if primary == registration {
 			return errors.New("platform gateway OAuth client IDs must be distinct")
@@ -382,9 +354,6 @@ func withGatewayGeneration(directory string, read func(*os.Root, *os.Root) error
 func readGatewayFile(projection, generation *os.Root, name string, secret bool, limit int) ([]byte, error) {
 	target, err := projection.Readlink(name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
-		}
 		return nil, gatewayMaterialError
 	}
 	if target != "..data/"+name {
@@ -392,9 +361,6 @@ func readGatewayFile(projection, generation *os.Root, name string, secret bool, 
 	}
 	info, err := generation.Lstat(name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
-		}
 		return nil, gatewayMaterialError
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(limit) || info.Mode().Perm()&0022 != 0 {

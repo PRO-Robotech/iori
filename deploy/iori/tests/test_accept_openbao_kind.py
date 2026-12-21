@@ -523,6 +523,46 @@ class CertificateInventoryTest(unittest.TestCase):
             spec[field] = old
 
 
+class APIMigrationIsolationTest(unittest.TestCase):
+    def test_migration_has_only_sql_material_and_no_cluster_preflight(self):
+        projection = {"defaultMode": 0o440, "sources": [
+            {"configMap": {"name": "iori-api-postgres-connections", "items": [{"key": "dsn", "path": "dsn"}]}},
+            {"configMap": {"name": "trust-iori-postgres-anchor", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+            {"secret": {"name": "tls-iori-migrator-to-postgres-client", "items": [
+                {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"}]}},
+        ]}
+        migration = {"name": "iori-migrate", "image": "api",
+                     "args": ["migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt"],
+                     "volumeMounts": [{"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True}]}
+        pod = {"metadata": {"uid": "one"}, "spec": {
+            "serviceAccountName": "iori-api", "automountServiceAccountToken": False,
+            "containers": [{"name": "iori-api", "image": "api"}],
+            "initContainers": [{"name": "openbao-agent"}, migration],
+            "volumes": [{"name": "migration-material", "projected": projection}]},
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                       "initContainerStatuses": [{"name": "iori-migrate", "state": {"terminated": {"exitCode": 0}}}]}}
+        def read(*args):
+            self.assertEqual(args, ("-n", "prt-iori", "get", "pods", "-l", acceptance.IORI_API_LABELS))
+            return {"items": [pod, other]}
+        other = deepcopy(pod)
+        other["metadata"]["uid"] = "two"
+        acceptance.verify_api_migrations(read)
+        for fault in (
+            lambda s: s["initContainers"][-1]["args"].append("--require-wal"),
+            lambda s: s["initContainers"].insert(0, {"name": "wait-database-clients"}),
+            lambda s: s["initContainers"][-1].update(envFrom=[{"secretRef": {"name": "foreign"}}]),
+            lambda s: s["initContainers"][-1]["volumeMounts"].append({"name": "kube-api"}),
+            lambda s: s["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {"path": "token"}}),
+            lambda s: s["volumes"].append({"name": "database-clients"}),
+            lambda s: s.update(automountServiceAccountToken=True),
+        ):
+            other = deepcopy(pod)
+            other["metadata"]["uid"] = "two"
+            fault(other["spec"])
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_api_migrations(read)
+
+
 class PublicGatewayTest(unittest.TestCase):
     group = "gateway.networking.k8s.io"
     version = group + "/v1"
@@ -568,11 +608,6 @@ class PublicGatewayTest(unittest.TestCase):
         for replica in range(2):
             pod = self.resource("Pod", f"iori-gateway-{replica}", "prt-iori", "iori", replica + 3, {
                 "serviceAccountName": "kacho-iori-gateway", "automountServiceAccountToken": False,
-                "initContainers": [
-                    {"name": "prepare-gateway", "volumeMounts": [
-                        mount("kube-api", "/var/run/iori/kind-identity/kubernetes", True),
-                    ]},
-                ],
                 "containers": [{"name": "iori-gateway", "args": ["public-gateway"],
                                 "env": [
                                     {"name": "IORI_GATEWAY_READER_ID", "value": "svadb6b252c4ed0dc58f"},
@@ -589,9 +624,6 @@ class PublicGatewayTest(unittest.TestCase):
                     source("secret", "tls-iori-gateway-to-kaname-login-client", **{"tls.crt": "login.crt", "tls.key": "login.key"}),
                     source("configMap", "iori-api-oauth-primary-receipt", **{"client-id": "primary.id"}),
                     source("configMap", "iori-api-oauth-registration-receipt", **{"client-id": "registration.id"}),
-                ]}}, {"name": "kube-api", "projected": {"sources": [
-                    source("configMap", "kube-root-ca.crt", **{"ca.crt": "ca.crt"}),
-                    {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
                 ]}}],
             })
             pod["metadata"]["labels"].update(labels, **{"controller-revision-hash": "gateway-2"})
@@ -599,8 +631,6 @@ class PublicGatewayTest(unittest.TestCase):
                 {"kind": "StatefulSet", "apiVersion": "apps/v1", "name": "iori-gateway", "uid": sts["metadata"]["uid"], "controller": True}
             ]
             pod["status"] = {"phase": "Running", "conditions": [{"type": kind, "status": "True"} for kind in ("Ready", "Initialized")],
-                             "initContainerStatuses": [{"name": name, "state": {"terminated": {"exitCode": 0}}}
-                                                       for name in ("prepare-gateway",)],
                              "containerStatuses": [{"name": "iori-gateway", "state": {"running": {}}, "ready": True}]}
             pods.append(pod)
         selector = "app.kubernetes.io/name=iori-gateway,app.kubernetes.io/instance=iori-gateway"
@@ -684,14 +714,15 @@ class PublicGatewayTest(unittest.TestCase):
         self.assertEqual(len(self.runner.read_kube.mock_calls), len(self.documents))
         self.assertEqual({c.args for c in self.runner.read_kube.mock_calls}, set(self.documents))
 
-    def test_rejects_stale_or_unisolated_runtime_and_failed_init(self):
+    def test_rejects_stale_or_unisolated_runtime_and_any_init(self):
         for fault, expected in (
             (lambda: self.sts["status"].update(readyReplicas=1), "ready replicas"),
             (lambda: self.pods[1]["metadata"]["ownerReferences"][0].update(uid="foreign"), "foreign owner"),
-            (lambda: self.pods[1]["status"]["initContainerStatuses"][0]["state"]["terminated"].update(exitCode=1), "did not succeed"),
-            (lambda: self.pods[1]["spec"]["initContainers"].append({"name": "gateway-oauth"}), "did not succeed"),
-            (lambda: self.pods[0]["spec"]["volumes"].append({"name": "enrollment"}), "two isolated volumes"),
-            (lambda: self.pods[1]["spec"]["volumes"][1]["projected"]["sources"].pop(), "API credentials"),
+            (lambda: self.pods[1]["status"].update(initContainerStatuses=[{"name": "prepare-gateway"}]), "bootstrap containers"),
+            (lambda: self.pods[1]["spec"].update(initContainers=[{"name": "gateway-oauth"}]), "bootstrap containers"),
+            (lambda: self.pods[0]["spec"]["volumes"].append({"name": "kube-api"}), "only its runtime volume"),
+            (lambda: self.pods[1]["spec"]["volumes"][0]["projected"]["sources"][-1]["configMap"].update(optional=True),
+             "mandatory runtime projections"),
             (lambda: self.pods[1]["spec"].update(automountServiceAccountToken=True), "exposes installation credentials"),
             (lambda: self.pods[0]["spec"]["containers"][0]["volumeMounts"].append({"name": "agent-auth"}), "unexpected volume access"),
             (lambda: self.pods[0]["spec"]["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {}}), "unexpected credentials"),

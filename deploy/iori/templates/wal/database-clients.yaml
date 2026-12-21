@@ -26,8 +26,6 @@
 {{- end -}}
 {{- $peerCount := add (len $clientSelectors) (len $external) -}}
 {{- $mount := "/var/run/iori/database-clients" -}}
-{{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
-{{- $apiAccount := include "iori.apiServiceAccount" (dict "root" . "cliLogin" $cliLogin) -}}
 {{- $cluster := .Values.postgresql.name -}}
 {{- $intakeAnnotation := "iori.pro-robotech.io/wal-genesis-intake" -}}
 {{- $config := dict "origin" $owner.genesis.origin "caFile" (printf "%s/ca.crt" $mount) "tokenFile" (printf "%s/token" $mount)
@@ -159,27 +157,17 @@ spec:
     namespace: {{ $namespace | quote }}
     parameterNotFoundAction: Deny
   validationActions: [Deny]
-{{- if eq $apiAccount "iori-api-database-clients" }}
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $apiAccount }}
-  namespace: {{ $namespace | quote }}
-automountServiceAccountToken: false
-{{- end }}
-{{- range $access := list (dict "name" "reader" "account" $apiAccount "verbs" (list "get")) (dict "name" "opener" "account" $publisher "verbs" (list "get" "update")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ printf "%s-%s" $name $access.name }}
+  name: {{ $name }}-opener
   namespace: {{ $namespace | quote }}
 rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     resourceNames: [{{ $name | quote }}]
-    verbs: {{ $access.verbs | toJson }}
+    verbs: [get, update]
   - apiGroups: [iori.pro-robotech.io]
     resources: [waladmissions]
     resourceNames: [{{ $admission | quote }}]
@@ -188,15 +176,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ printf "%s-%s" $name $access.name }}
+  name: {{ $name }}-opener
   namespace: {{ $namespace | quote }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ printf "%s-%s" $name $access.name }}
+  name: {{ $name }}-opener
 subjects:
-  - {kind: ServiceAccount, name: {{ $access.account }}, namespace: {{ $namespace | quote }}}
-{{- end }}
+  - {kind: ServiceAccount, name: {{ $publisher }}, namespace: {{ $namespace | quote }}}
 {{- if $capture }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

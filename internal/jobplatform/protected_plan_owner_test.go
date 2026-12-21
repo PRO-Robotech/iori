@@ -34,7 +34,8 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 		ManifestDigest: testManifest, DefinitionDigest: input.DefinitionDigest,
 		SnapshotDigest: input.Snapshot.SnapshotDigest, ChangeDigest: ticket.ChangeDigest,
 	}
-	var changed atomic.Bool
+	var changed, versionMismatch atomic.Bool
+	var versionChecks atomic.Int64
 	var observations atomic.Int64
 	var trustedCalls atomic.Int64
 	const acceptedActivation = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
@@ -58,6 +59,13 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	reader, publisher, err := NewProtectedPlanOwner(ProtectedPlanOwnerConfig{
 		Scope: query.Gate.Scope, ControllerID: query.Gate.ControllerID, ComponentID: query.Key.ComponentID,
 		ReaderURI: readerURI, PublisherURI: publisherURI, KubernetesVersion: ProtectedJobTemplateKubernetesVersion,
+		VerifyKubernetesVersion: func(context.Context) error {
+			versionChecks.Add(1)
+			if versionMismatch.Load() {
+				return jobledger.ErrDenied
+			}
+			return nil
+		},
 		Timeout: time.Second,
 		Definitions: activatedPlanDefinition{planDefinitionFunc: readDefinition, verify: func(_ context.Context, admission jobledger.PolicyAdmission) error {
 			if admission.ActivationBundleDigest != "" && (admission.ActivationBundleDigest != acceptedActivation || admission.PolicyGeneration != 3) {
@@ -82,12 +90,15 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if versionChecks.Load() != 0 {
+		t.Fatal("opening the plan owner contacted Kubernetes")
+	}
 	client := authorityHandlerClient(t, ownerPeer, readerURI, ProtectedPlanPath, true, reader)
 	if result, err := client.ReadJobPlan(t.Context(), query); err != nil || result == nil || result.Plan.Slot != ticket.Slot {
 		t.Fatalf("read sealed Job plan = %+v, %v", result, err)
 	}
-	if err := client.VerifyRunTemplate(t.Context(), ticket, native); err != nil {
-		t.Fatalf("verify full Job template = %v", err)
+	if err := client.VerifyRunTemplate(t.Context(), ticket, native); err != nil || versionChecks.Load() != 2 {
+		t.Fatalf("verify full Job template = %v, version checks = %d", err, versionChecks.Load())
 	}
 	if observations.Load() != 4 {
 		t.Fatalf("read and exact verification did not re-read the declaration, got %v", observations.Load())
@@ -112,6 +123,7 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	if err := client.VerifyRunTemplate(t.Context(), ticket, modified); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("admitted modified argv = %v", err)
 	}
+	checked := versionChecks.Load()
 	wrongReader := authorityHandlerClient(t, ownerPeer, publisherURI, ProtectedPlanPath, true, reader)
 	if _, err := wrongReader.ReadJobPlan(t.Context(), query); !errors.Is(err, jobledger.ErrUnavailable) {
 		t.Fatalf("publisher could read a plan = %v", err)
@@ -120,6 +132,15 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	if err := wrongPublisher.PublishProtectedPlan(t.Context(), query, []byte(`{}`)); !errors.Is(err, jobledger.ErrUnavailable) {
 		t.Fatalf("reader could submit a plan = %v", err)
 	}
+	if versionChecks.Load() != checked {
+		t.Fatal("an unauthorized request contacted Kubernetes")
+	}
+	versionMismatch.Store(true)
+	observed := observations.Load()
+	if err := client.VerifyRunTemplate(t.Context(), ticket, native); !errors.Is(err, jobledger.ErrDenied) || observations.Load() != observed {
+		t.Fatalf("different Kubernetes version reached template authorization: %v", err)
+	}
+	versionMismatch.Store(false)
 	changed.Store(true)
 	if _, err := client.ReadJobPlan(t.Context(), query); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("did not deny changed snapshot = %v", err)

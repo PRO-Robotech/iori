@@ -23,7 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformgateway"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|managed-https-issuer-ready|openbao-binding-lease|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|public-gateway> | iori-adapter <openbao-platform-controller|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kind-zot-trust sync|ready | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|managed-https-issuer-ready|openbao-binding-lease|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|public-gateway> | iori-adapter openbao-platform-controller KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kind-zot-trust sync|ready | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -44,24 +44,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := args[0]
-	if mode == "public-gateway" || mode == "prepare-gateway" {
-		if (mode == "prepare-gateway" && len(args) != 2) || (mode != "prepare-gateway" && len(args) != 1) {
+	if mode == "public-gateway" {
+		if len(args) != 1 {
 			fmt.Fprintln(stderr, usage)
 			return 2
 		}
-		var err error
-		switch mode {
-		case "prepare-gateway":
-			attempt, cancel := context.WithTimeout(ctx, 4*time.Minute)
-			defer cancel()
-			err = kindidentity.WaitForPlatformKeyConsumer(attempt, "prt-iori", &args[1])
-			if err == nil {
-				err = apiconfig.WaitForGatewayOAuthReceipts(attempt, args[1])
-			}
-		case "public-gateway":
-			err = platformgateway.Run(ctx)
-		}
-		if err != nil {
+		if err := platformgateway.Run(ctx); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

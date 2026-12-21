@@ -6,8 +6,6 @@ package apiconfig
 import (
 	"context"
 	"errors"
-	"fmt"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
@@ -30,15 +28,8 @@ type databaseClientsConfig struct {
 	MigrationIssuer      bool                `json:"migrationIssuer,omitempty"`
 }
 
-// WaitForKindDatabaseClients is the read-only gate used by SQL migrations.
-func WaitForKindDatabaseClients(ctx context.Context) error {
-	return reconcileKindDatabaseClients(ctx, nil)
-}
-
-func reconcileKindDatabaseClients(ctx context.Context, pinned *genesisIntake) error {
-	ctx, cancel := context.WithTimeout(ctx, genesisDeadline)
-	defer cancel()
-
+// Only the WAL controller holds the intake and the Kubernetes credentials.
+func reconcileKindDatabaseClients(ctx context.Context, pinned genesisIntake) error {
 	config, err := readGenesisJSON[databaseClientsConfig](kindDatabaseClientsPath)
 	if err != nil {
 		return errors.New("Kind PostgreSQL client policy configuration is invalid")
@@ -54,7 +45,7 @@ func reconcileKindDatabaseClients(ctx context.Context, pinned *genesisIntake) er
 		return err
 	}
 	var intake genesisIntake
-	if pinned != nil && config.TemplateIdentity != "" {
+	if config.TemplateIdentity != "" {
 		intake, err = genesis.openIntake(ctx, admission, false)
 	} else {
 		intake, err = genesis.pinnedIntake()
@@ -62,7 +53,7 @@ func reconcileKindDatabaseClients(ctx context.Context, pinned *genesisIntake) er
 	if err != nil {
 		return err
 	}
-	if pinned != nil && *pinned != intake {
+	if pinned != intake {
 		return errors.New("PostgreSQL client policy does not match the WAL installation")
 	}
 	admission.UID = intake.AdmissionUID
@@ -73,21 +64,5 @@ func reconcileKindDatabaseClients(ctx context.Context, pinned *genesisIntake) er
 		QualificationCapture: config.QualificationCapture,
 		MigrationIssuer:      config.MigrationIssuer,
 	}
-	// Only the controller may submit a CAS, once per observed state.
-	if pinned != nil {
-		return kubeobserve.EnsureKindDatabaseClients(ctx, policy, true)
-	}
-	poll := time.NewTicker(genesisRetry)
-	defer poll.Stop()
-	for {
-		err = kubeobserve.EnsureKindDatabaseClients(ctx, policy, false)
-		if err == nil || errors.Is(err, kubeobserve.ErrInvalidConfig) || errors.Is(err, kubeobserve.ErrInvalidResponse) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("Kind PostgreSQL client policy not confirmed: %w", err)
-		case <-poll.C:
-		}
-	}
+	return kubeobserve.EnsureKindDatabaseClients(ctx, policy)
 }

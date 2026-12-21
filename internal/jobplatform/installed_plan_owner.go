@@ -43,6 +43,7 @@ type InstalledJobPlanOwnerConfig struct {
 	PublisherURI            string
 	DeliveryReaderURIs      []string
 	KubernetesVersion       string
+	VerifyKubernetesVersion func(context.Context) error
 	Timeout                 time.Duration
 	Plans                   ProtectedJobPlanStore
 	MigrationApprovals      JobMigrationApprovalStore
@@ -76,7 +77,7 @@ func NewInstalledJobPlanOwner(cfg InstalledJobPlanOwnerConfig) (http.Handler, ht
 	if cfg.ReadRetainedIdentity != nil && cfg.ReaderURI != installedJobPlanControllerURI {
 		return nil, nil, jobledger.ErrInvalid
 	}
-	owner := protectedPlanOwner{config: ProtectedPlanOwnerConfig{Timeout: cfg.Timeout}}
+	owner := protectedPlanOwner{config: ProtectedPlanOwnerConfig{Timeout: cfg.Timeout, VerifyKubernetesVersion: cfg.VerifyKubernetesVersion}}
 	readOperations := map[string]planOperation{
 		readProtectedPlan: cfg.operation(readProtectedPlan, (*protectedPlanOwner).read),
 		verifyProtected:   cfg.operation(verifyProtected, (*protectedPlanOwner).verify),

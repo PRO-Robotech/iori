@@ -35,7 +35,10 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
         self.assertNotIn("restartPolicy", migration)
         self.assertTrue({"startupProbe", "readinessProbe", "ports"}.isdisjoint(migration))
         self.assertEqual(migration["args"], [
-            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt", "--require-wal",
+            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt",
+        ])
+        self.assertEqual(migration["volumeMounts"], [
+            {"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True},
         ])
         self.assertEqual(main["args"], ["--config", "/var/run/iori/api/config.json", "--kubernetes"])
         self.assertEqual([container["name"] for container in pod["initContainers"]],

@@ -73,6 +73,7 @@ type walOwner struct {
 	reader         AdmissionReader
 	observer       StreamObserver
 	activity       *OwnerActivity
+	kindBackend    *kindOwnerBackend
 
 	mu         sync.Mutex
 	latest     Admission
@@ -84,12 +85,24 @@ type walOwner struct {
 // require and verify client certificates against the installation's trusted
 // client CA and bound HTTP header and body read times.
 func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserver) (http.Handler, error) {
+	if reader == nil || observer == nil {
+		return nil, errInvalidConfig
+	}
+	owner, err := newOwner(config)
+	if err != nil {
+		return nil, err
+	}
+	owner.reader, owner.observer = reader, observer
+	return owner, nil
+}
+
+func newOwner(config OwnerConfig) (*walOwner, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
 	if !wireID.MatchString(config.InstallationID) || !config.Profile.Valid() ||
 		!ownerhttp.ValidPeerURI(config.CallerURI) || config.CallerURI == QualificationCaptureURI || config.CallerURI == MigrationStageIssuerURI ||
-		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
+		config.Timeout < 0 || config.Timeout > maxTimeout {
 		return nil, errInvalidConfig
 	}
 	if len(config.AllowedCallers) > maxPinnedOwnerCallers+1 {
@@ -117,7 +130,7 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 	}
 	return &walOwner{
 		installationID: config.InstallationID, profile: config.Profile, callerURI: config.CallerURI,
-		allowedCallers: slices.Clone(config.AllowedCallers), timeout: config.Timeout, reader: reader, observer: observer,
+		allowedCallers: slices.Clone(config.AllowedCallers), timeout: config.Timeout,
 		activity: activity,
 	}, nil
 }
@@ -163,6 +176,10 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if o.kindBackend != nil {
+		stop := context.AfterFunc(o.kindBackend.ctx, cancel)
+		defer stop()
+	}
 	if o.activity != nil {
 		role := "primary"
 		if caller > 0 {
@@ -180,7 +197,8 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := json.Marshal(reply)
-	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) {
+	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) ||
+		(o.kindBackend != nil && o.kindBackend.ctx.Err() != nil) {
 		logWALOwnerFailure(ctx, packet, "response_finalize", started)
 		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
 		return
@@ -275,6 +293,9 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 	reject := func(stage string) (wireResponse, bool) {
 		logWALOwnerFailure(ctx, packet, stage, started)
 		return wireResponse{}, false
+	}
+	if o.kindBackend != nil && !o.kindBackend.prepare(ctx, o) {
+		return reject("kind_placement")
 	}
 	admission, ok := o.readAdmission(ctx)
 	if !ok {

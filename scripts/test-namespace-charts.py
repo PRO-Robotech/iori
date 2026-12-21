@@ -1285,7 +1285,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual([init["name"] for init in api["initContainers"]],
                          ["openbao-agent", "iori-migrate"])
         self.assertNotIn("restartPolicy", api["initContainers"][-1])
-        self.assertIn("--require-wal", api["initContainers"][-1]["args"])
+        self.assertEqual(api["initContainers"][-1]["args"], [
+            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt"])
+        self.assertEqual(api["initContainers"][-1]["volumeMounts"], [
+            {"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True}])
         self.assertNotIn("--authorize-clients", api["initContainers"][-1]["args"])
         controller = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
         proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
@@ -1294,7 +1297,7 @@ class NamespaceChartTests(unittest.TestCase):
         protected = {"genesis-material", "database-clients"}
         self.assertTrue(protected <= {m["name"] for m in controller["containers"][0]["volumeMounts"] if m.get("readOnly")})
         self.assertTrue(protected.isdisjoint({v["name"] for v in proxy["volumes"]}))
-        self.assertTrue(protected.isdisjoint({m["name"] for m in api["containers"][0]["volumeMounts"]}))
+        self.assertTrue(protected.isdisjoint({v["name"] for v in api["volumes"]}))
         for spec in (api, controller, proxy):
             self.assertFalse(spec.get("automountServiceAccountToken", True))
             for init in spec.get("initContainers", []):
@@ -1307,7 +1310,8 @@ class NamespaceChartTests(unittest.TestCase):
             matches = docs["ValidatingAdmissionPolicy", guard]["spec"]["matchConditions"]
             self.assertIn("request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller'",
                           [m["expression"] for m in matches])
-        self.assertTrue(all(r["verbs"] == ["get"] for r in docs["Role", "iori-postgres-clients-reader"]["rules"]))
+        for kind in ("Role", "RoleBinding"):
+            self.assertNotIn((kind, "iori-postgres-clients-reader"), docs)
         self.assertTrue(all(r["verbs"] == ["get"] for r in docs["Role", "iori-wal-admission-reader"]["rules"]))
         genesis, = [json.loads(cm["data"]["config.json"]) for (kind, name), cm in docs.items()
                     if kind == "ConfigMap" and name.startswith("iori-wal-genesis-config-")]
@@ -1319,6 +1323,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn("!has(object.spec.ingress) || size(object.spec.ingress) == 0", transitions[1]["expression"])
         self.assertTrue(all(v["expression"].startswith("!params.spec.active ||") for v in transitions[2:]))
         self.assertTrue(genesis["assignmentController"])
+        self.assertNotIn("waitForController", json.dumps([v.get("data", {}) for (k, _), v in docs.items() if k == "ConfigMap"]))
         self.assertEqual(genesis["ownerWorkload"], "iori-proxy")
         self.assertEqual(api["initContainers"][-1]["args"][0], "migrate")
         self.assertEqual(api["initContainers"][-1]["image"], api["containers"][0]["image"])
@@ -2943,7 +2948,12 @@ class NamespaceChartTests(unittest.TestCase):
         gateway = iori["StatefulSet", "iori-gateway"]["spec"]["template"]
         server = bao["StatefulSet", "openbao"]["spec"]["template"]
         self.assertEqual(gateway["spec"]["serviceAccountName"], "kacho-iori-gateway")
-        self.assertEqual([item["name"] for item in gateway["spec"]["initContainers"]], ["prepare-gateway"])
+        self.assertFalse(gateway["spec"].get("initContainers"))
+        self.assertFalse(gateway["spec"]["automountServiceAccountToken"])
+        self.assertEqual([v["name"] for v in gateway["spec"]["volumes"]], ["gateway"])
+        self.assertNotIn("serviceAccountToken", json.dumps(gateway["spec"]["volumes"]))
+        for kind in ("Role", "RoleBinding"):
+            self.assertNotIn((kind, "kacho-iori-gateway"), iori)
         gateway_labels = {"app.kubernetes.io/name": "iori-gateway", "app.kubernetes.io/instance": "iori-gateway"}
         server_labels = {"app.kubernetes.io/name": "openbao", "app.kubernetes.io/instance": "openbao",
                          "component": "server"}

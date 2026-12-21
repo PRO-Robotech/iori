@@ -106,9 +106,6 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	}
 	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	if err := native.VerifyServerVersion(startup, cfg.KubernetesVersion); err != nil {
-		return nil, nil, err
-	}
 	materials := []string{cfg.Database.DSNFile, cfg.Activation.Database.DSNFile, c.Database.DSNFile,
 		cfg.Material.Kubernetes.ReadTokenFile, c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile}
 	images, err := cfg.Registry.open(budget, registryMaterialTLS(materials, cfg.Target.TLS, c.WAL.Owner.TLS, cfg.Activation.WAL.Owner.TLS)...)
@@ -163,7 +160,8 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	read, publish, err := jobplatform.NewInstalledJobPlanOwner(jobplatform.InstalledJobPlanOwnerConfig{
 		ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
 		ReaderURI: installationControllerProxyURI, PublisherURI: installationControllerProxyURI, DeliveryReaderURIs: []string{installationProxyInternalURI},
-		KubernetesVersion: cfg.KubernetesVersion, Timeout: budget, Plans: plans, MigrationApprovals: plans,
+		KubernetesVersion: cfg.KubernetesVersion, VerifyKubernetesVersion: jobPlanVersionVerifier(native, cfg.KubernetesVersion),
+		Timeout: budget, Plans: plans, MigrationApprovals: plans,
 		ReadRetainedIdentity: native.ReadInstalledProfileIdentity,
 		Resolve: func(ctx context.Context, selection jobplatform.InstalledJobPlanSelection) (jobplatform.InstalledJobPlanScope, error) {
 			var empty jobplatform.InstalledJobPlanScope

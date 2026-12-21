@@ -36,8 +36,9 @@ POSTGRES_COMPONENT_LOGINS = {
         "iori_workload_fence_reader", "iori_workload_readback",
     )),
 }
-POSTGRES_ORDER_LOGINS = {"iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease",
-                         "iori_db_order_lease_manager"}
+# Standalone bootstrap grants these two logins in SQL. The installer is
+# NOLOGIN and the publication manager is confined to the native profile.
+POSTGRES_ORDER_LOGINS = {"iori_db_order_reader", "iori_db_order_lease"}
 OPENBAO_KEY_DIR = "/var/run/iori/openbao-keys"
 KIND_OPENBAO_IMAGE = (
     "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:"
@@ -740,6 +741,8 @@ class ProxyRenderTests(unittest.TestCase):
         kind, database, members, address, method = direct.split()
         self.assertEqual((kind, database, address, method), ("hostssl", "iori", "all", "cert"))
         self.assertEqual(set(members.split(",")), direct_logins)
+        self.assertNotIn("iori_db_order_installer", direct_logins)
+        self.assertNotIn("iori_db_order_lease_manager", direct_logins)
         self.assertEqual(fallback, "host all all all reject")
         self.assertEqual(replication, "host replication all all reject")
         self.assertEqual(postgres.get("pg_ident", []), expected_ident)
@@ -1603,7 +1606,7 @@ data:
         reconcile["configurationJSON"] = json.dumps(config)
         self.render(values, release="iori", expected="ACL controller requires its exact proxy.fence reader role")
 
-    def test_one_iori_release_creates_closed_clients_and_orders_both_pods(self):
+    def test_one_iori_release_confines_closed_client_policy_to_the_wal_controller(self):
         from bao_materials import install_bao_adapter_materials
         from cold_install_values import runtime_values
 
@@ -1619,26 +1622,23 @@ data:
         self.assertFalse(proxy.get("initContainers"))
         self.assertEqual([c["name"] for c in api["initContainers"]],
                          ["openbao-agent", "iori-migrate"])
-        self.assertIn("--require-wal", api["initContainers"][1]["args"])
+        self.assertNotIn("--require-wal", api["initContainers"][1]["args"])
         self.assertNotIn("--authorize-clients", api["initContainers"][1]["args"])
         self.assertEqual(proxy["containers"][0]["args"][-2:], ["--wal-controller", "--wal-clients"])
-        for stage in (proxy["containers"][0], api["initContainers"][1]):
-            access, = [m for m in stage["volumeMounts"] if m["name"] == "database-clients"]
-            self.assertEqual(access, {"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
-        for container in api["containers"]:
+        access, = [m for m in proxy["containers"][0]["volumeMounts"] if m["name"] == "database-clients"]
+        self.assertEqual(access, {"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
+        self.assertNotIn("database-clients", {v["name"] for v in api["volumes"]})
+        for container in api["containers"] + api["initContainers"]:
             self.assertNotIn("database-clients", [m["name"] for m in container["volumeMounts"]])
-        for pod in api, proxy:
-            sources = next(v for v in pod["volumes"] if v["name"] == "database-clients")["projected"]["sources"]
-            self.assertEqual([list(source)[0] for source in sources],
-                             ["configMap", "configMap", "configMap", "serviceAccountToken"])
+        sources = next(v for v in proxy["volumes"] if v["name"] == "database-clients")["projected"]["sources"]
+        self.assertEqual([list(source)[0] for source in sources],
+                         ["configMap", "configMap", "configMap", "serviceAccountToken"])
         self.assertEqual(docs["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
-        for role, verbs in (("reader", ["get"]), ("opener", ["get", "update"])):
-            rule = docs["Role", f"iori-postgres-clients-{role}"]["rules"][0]
-            self.assertEqual(rule, {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
-                                    "resourceNames": ["iori-postgres-clients"], "verbs": verbs})
-        reader = docs["RoleBinding", "iori-postgres-clients-reader"]
-        self.assertEqual(reader["subjects"], [{"kind": "ServiceAccount", "name": api["serviceAccountName"],
-                                                "namespace": NAMESPACE}])
+        rule = docs["Role", "iori-postgres-clients-opener"]["rules"][0]
+        self.assertEqual(rule, {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
+                                "resourceNames": ["iori-postgres-clients"], "verbs": ["get", "update"]})
+        for kind in ("Role", "RoleBinding"):
+            self.assertNotIn((kind, "iori-postgres-clients-reader"), docs)
         binding = docs["ValidatingAdmissionPolicyBinding", "iori-kind-database-clients"]["spec"]
         self.assertEqual(binding["paramRef"], {"name": "iori-mvp", "namespace": NAMESPACE,
                                                "parameterNotFoundAction": "Deny"})

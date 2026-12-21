@@ -43,10 +43,6 @@ true
 {{- end -}}
 
 {{- define "iori.databaseClientsVolume" -}}
-{{- $root := . -}}
-{{- if hasKey . "root" -}}
-  {{- $root = .root -}}
-{{- end -}}
 - name: database-clients
   projected:
     defaultMode: 288
@@ -56,7 +52,7 @@ true
           items: [{key: config.json, path: config.json}]
       - configMap:
           name: iori-wal-genesis-intake
-          {{- if and (hasKey . "root") (include "iori.kindUnifiedWALInstallation" $root) }}
+          {{- if include "iori.kindUnifiedWALInstallation" . }}
           optional: true
           {{- end }}
           items: [{key: intake.json, path: intake.json}]

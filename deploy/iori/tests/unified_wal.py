@@ -91,7 +91,8 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
         self.assertEqual("database-clients" in [m["name"] for m in bootstrap["volumeMounts"]], api)
         if api:
             migration = api_pod["initContainers"][-1]
-            self.assertIn("--require-wal", migration["args"])
+            self.assertNotIn("--require-wal", migration["args"])
+            self.assertNotIn("database-clients", {v["name"] for v in api_pod["volumes"]})
             self.assertNotIn("restartPolicy", migration)
             self.assertNotIn("--authorize-clients", migration["args"])
         for volume in proxy_pod["volumes"]:

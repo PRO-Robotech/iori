@@ -19,6 +19,27 @@ const (
 	profileNS404     = `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404,"details":{"kind":"namespaces","name":"account-a"}}`
 )
 
+func TestProfileIdentityChecksExactLiveServerVersion(t *testing.T) {
+	const expected = "v1.34.13+k3s1"
+	reader, requests, credentials := profileIdentityFixture(t, []provenanceResponse{
+		{path: "/version", body: `{"gitVersion":"v1.34.13+k3s1"}`},
+		{path: "/version", body: `{"gitVersion":"v1.34.13+k3s2"}`},
+		{path: "/version", status: http.StatusForbidden},
+	})
+	if err := reader.VerifyServerVersion(t.Context(), expected); err != nil {
+		t.Fatalf("exact server version: %v", err)
+	}
+	if err := reader.VerifyServerVersion(t.Context(), expected); !errors.Is(err, ErrProfileIdentityMismatch) {
+		t.Fatalf("changed server version: %v", err)
+	}
+	if err := reader.VerifyServerVersion(t.Context(), expected); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unavailable server version: %v", err)
+	}
+	if requests.Load() != 3 || credentials.Load() != 3 {
+		t.Fatalf("server version was not checked with the current credential for every operation, got %d requests and %d credential reads", requests.Load(), credentials.Load())
+	}
+}
+
 func TestProfileIdentityChecksLiveExactPair(t *testing.T) {
 	responses := profileIdentityResponses()
 	responses[2].body = strings.Replace(responses[2].body, `"16"`, `"17"`, 1)

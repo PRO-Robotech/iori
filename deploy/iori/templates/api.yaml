@@ -18,7 +18,6 @@
 {{- end }}
 {{- include "iori.validateApiPublicFiles" . }}
 {{- if $api.enabled }}
-{{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
 {{- $databaseMigration := include "iori.apiDatabaseMigrationEnabled" . }}
 {{- $cnpgWriterFence := include "iori.apiCNPGKindWriterFenceEnabled" . }}
@@ -196,7 +195,7 @@ spec:
         - name: iori-migrate
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt{{ if $singleReleaseKind }}, --require-wal{{ end }}]
+          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt]
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests:
@@ -206,9 +205,6 @@ spec:
               cpu: 500m
               memory: 128Mi
           volumeMounts:
-            {{- if $singleReleaseKind }}
-            - {name: database-clients, mountPath: /var/run/iori/database-clients, readOnly: true}
-            {{- end }}
             - name: migration-material
               mountPath: /var/run/iori/migrate
               readOnly: true
@@ -292,9 +288,6 @@ spec:
         {{- include "iori.apiCNPGKindWriterFenceVolume" . | nindent 8 }}
         {{- end }}
         {{- $agent.volumes | toYaml | nindent 8 }}
-        {{- if $singleReleaseKind }}
-        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
-        {{- end }}
         {{- if $cliLogin }}
         {{- range $mode := $cliLogin.modes }}
         {{- $profile := get $cliLogin $mode }}

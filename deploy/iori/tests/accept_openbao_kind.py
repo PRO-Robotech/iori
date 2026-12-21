@@ -1939,9 +1939,6 @@ PUBLIC_GATEWAY = "iori-gateway"
 PUBLIC_GATEWAY_CONTROLLER = "gateway.envoyproxy.io/prt-envoy"
 PUBLIC_GATEWAY_LABELS = {"app.kubernetes.io/name": PUBLIC_GATEWAY, "app.kubernetes.io/instance": PUBLIC_GATEWAY}
 PUBLIC_GATEWAY_ROUTE_NAMES = {"primary": "iori-api", "registration": "iori-registration-login", "vault": "iori-vault-login"}
-PUBLIC_GATEWAY_INIT_MOUNTS = {
-    "prepare-gateway": {"kube-api": ("/var/run/iori/kind-identity/kubernetes", True)},
-}
 
 
 def installed_object(obj, version, kind, namespace, name, release=None):
@@ -2071,6 +2068,42 @@ def verify_kyverno_startup(read):
                     ("iori-zot-helper", "/run/iori/registry-helper", False)}
                 and {v["name"] for v in spec.get("volumes", []) if "emptyDir" in v} >= {m["name"] for m in mounts},
                 "Kyverno registry helper can access material outside the local emptyDir volumes")
+
+
+def verify_api_migrations(read):
+    pods = read("-n", "prt-iori", "get", "pods", "-l", IORI_API_LABELS).get("items", [])
+    require(len(pods) == 2 and len({p["metadata"]["uid"] for p in pods}) == 2,
+            "expected two distinct API Pods after migration")
+    sources = [
+        {"configMap": {"name": "iori-api-postgres-connections", "items": [{"key": "dsn", "path": "dsn"}]}},
+        {"configMap": {"name": "trust-iori-postgres-anchor", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+        {"secret": {"name": "tls-iori-migrator-to-postgres-client", "items": [
+            {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"}]}},
+    ]
+    for pod in pods:
+        spec, status = pod["spec"], pod["status"]
+        init = spec.get("initContainers", [])
+        main = [c for c in spec.get("containers", []) if c.get("name") == "iori-api"]
+        require(not pod["metadata"].get("deletionTimestamp") and spec.get("automountServiceAccountToken") is False
+                and spec.get("serviceAccountName") == "iori-api" and len(main) == 1
+                and [c.get("name") for c in init] == ["openbao-agent", "iori-migrate"],
+                "unexpected API bootstrap or identity")
+        migration = init[-1]
+        require(migration.get("image") == main[0]["image"]
+                and migration.get("args") == ["migrate", "--dsn-file", "/var/run/iori/migrate/dsn",
+                                               "--ca-file", "/var/run/iori/migrate/ca.crt"]
+                and not any(migration.get(k) for k in ("command", "env", "envFrom", "restartPolicy", "lifecycle"))
+                and migration.get("volumeMounts") == [
+                    {"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True}],
+                "SQL migration must consume only its mounted PostgreSQL material")
+        vols = [v for v in spec.get("volumes", []) if v.get("name") == "migration-material"]
+        require(len(vols) == 1 and vols[0].get("projected") == {"defaultMode": 0o440, "sources": sources}
+                and not any(v.get("name") in {"database-clients", "genesis-material"} for v in spec["volumes"]),
+                "API Pod has unexpected migration sources or WAL controller materials")
+        done = [c for c in status.get("initContainerStatuses", []) if c.get("name") == "iori-migrate"]
+        require(len(done) == 1 and done[0].get("state", {}).get("terminated", {}).get("exitCode") == 0
+                and status.get("phase") == "Running" and managed_https_condition(pod, "Ready").get("status") == "True",
+                "API migration has not completed successfully on a ready Pod")
 
 
 def verify_no_installation_jobs(read):
@@ -2250,6 +2283,7 @@ def verify_public_gateway_runtime_projection(volume):
     for source in sources:
         require(len(source) == 1, "public gateway runtime has an unexpected projection")
         kind, reference = next(iter(source.items()))
+        require(not reference.get("optional"), "public gateway requires mandatory runtime projections")
         wanted = expected.pop((kind, reference.get("name")), None)
         items = reference.get("items", [])
         require(wanted is not None and len(items) == len(wanted)
@@ -2296,14 +2330,8 @@ def verify_public_gateway_pods(read):
         require(pod_status.get("phase") == "Running" and
                 all(managed_https_condition(pod, name).get("status") == "True" for name in ("Ready", "Initialized")),
                 "public gateway Pod is not ready")
-        init = pod_spec.get("initContainers", [])
-        init_statuses = pod_status.get("initContainerStatuses", [])
-        require([container.get("name") for container in init] == list(PUBLIC_GATEWAY_INIT_MOUNTS)
-                and len(init_statuses) == len(init) and {item.get("name") for item in init_statuses} == set(PUBLIC_GATEWAY_INIT_MOUNTS)
-                and all(item.get("state", {}).get("terminated", {}).get("exitCode") == 0 for item in init_statuses),
-                "public gateway read-only init did not succeed")
-        for container in init:
-            verify_public_gateway_mounts(container, PUBLIC_GATEWAY_INIT_MOUNTS[container["name"]])
+        require(not pod_spec.get("initContainers") and not pod_status.get("initContainerStatuses"),
+                "public gateway must not run bootstrap containers")
         containers = pod_spec.get("containers", [])
         container_statuses = pod_status.get("containerStatuses", [])
         require(len(containers) == len(container_statuses) == 1 and containers[0].get("name") == PUBLIC_GATEWAY
@@ -2322,13 +2350,8 @@ def verify_public_gateway_pods(read):
         verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True)})
         volumes = pod_spec.get("volumes", [])
         runtime_volumes = [volume for volume in volumes if volume.get("name") == "gateway"]
-        require(len(runtime_volumes) == 1 and len(volumes) == 2 and {v.get("name") for v in volumes} == {"kube-api", "gateway"},
-                "public gateway does not have exactly two isolated volumes")
-        kube, = [v for v in volumes if v["name"] == "kube-api"]
-        require(kube.get("projected", {}).get("sources") == [
-            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-            {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
-        ], "unexpected gateway API credentials")
+        require(len(runtime_volumes) == len(volumes) == 1,
+                "public gateway requires only its runtime volume")
         verify_public_gateway_runtime_projection(runtime_volumes[0])
     require(len(pod_uids) == 2, "public gateway Pod identities are not distinct")
 
@@ -3213,6 +3236,7 @@ class Acceptance:
 
     def verify_controller_state(self):
         verify_no_installation_jobs(self.read_kube)
+        verify_api_migrations(self.read_kube)
         verify_kyverno_startup(self.read_kube)
         verify_platform_keys(self.read_kube)
         verify_kaname_publication(self.read_kube, self.registry)

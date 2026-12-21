@@ -834,7 +834,7 @@ spec:
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
         {{- end }}
         {{- if and (include "iori.singleReleaseKindDatabase" .) (not $wal.genesis.assignmentController) }}
-        {{- include "iori.databaseClientsVolume" (dict "root" .) | nindent 8 }}
+        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
         {{- end }}
         {{- $volumes | toYaml | nindent 8 }}
 {{- if $route }}

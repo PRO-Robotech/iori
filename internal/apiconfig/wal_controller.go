@@ -41,7 +41,7 @@ func RunWithKindWALController(ctx context.Context, clients bool, serve func(cont
 		if clients {
 			// This path reads the same installation and published placement
 			// again before comparing the exact installed client selectors.
-			return reconcileKindDatabaseClients(ctx, &pinned)
+			return reconcileKindDatabaseClients(ctx, pinned)
 		}
 		admission, err := config.kubernetesAdmission(pinned)
 		if err != nil {

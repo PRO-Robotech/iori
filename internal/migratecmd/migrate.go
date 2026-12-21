@@ -26,7 +26,7 @@ import (
 
 // Run handles the trusted operator entry point for schema migrations.
 func Run(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: iori-api migrate --dsn-file ABSOLUTE_PATH [--ca-file ABSOLUTE_PATH] [--timeout DURATION] [--require-wal]"
+	const usage = "Usage: iori-api migrate --dsn-file ABSOLUTE_PATH [--ca-file ABSOLUTE_PATH] [--timeout DURATION]"
 	flags := flag.NewFlagSet("iori-api migrate", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dsnFile := flags.String("dsn-file", "", "path to the migration role PostgreSQL DSN file")
@@ -39,7 +39,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return nil
 	})
 	timeout := flags.Duration("timeout", 2*time.Minute, "maximum migration time")
-	requireWAL := flags.Bool("require-wal", false, "verify the installed WAL admission and PostgreSQL client policy before connecting")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, usage)
 		return 0
@@ -49,14 +48,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if *requireWAL {
-		// The API ServiceAccount has read-only access to the single
-		// installed policy. Do not even open the DSN before this succeeds.
-		if err := apiconfig.WaitForKindDatabaseClients(ctx); err != nil {
-			fmt.Fprintln(stderr, "Cannot confirm PostgreSQL access for the Iori migration:", err)
-			return 1
-		}
-	}
 	if err := run(ctx, *dsnFile, caFile, *timeout); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

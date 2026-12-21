@@ -76,10 +76,6 @@
     {{- fail "the OpenBao CLI login profiles must use the same Kubernetes API coordinates" -}}
   {{- end -}}
 {{- end -}}
-{{- $dns := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "kube-system"))
-      "podSelector" (dict "matchLabels" (dict "k8s-app" "kube-dns")) -}}
-{{- $egress := append $enrollmentEgress
-      (dict "to" (list $dns) "ports" (list (dict "protocol" "UDP" "port" 53) (dict "protocol" "TCP" "port" 53))) -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
@@ -88,30 +84,6 @@ metadata:
   name: {{ $account }}
   namespace: {{ $namespace }}
 automountServiceAccountToken: false
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $account }}
-  namespace: {{ $namespace }}
-rules:
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: {{ $names | toJson }}
-    verbs: [get]
-  - apiGroups: [apps]
-    resources: [deployments]
-    resourceNames: [iori-api]
-    verbs: [get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $account }}
-  namespace: {{ $namespace }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $account }}}
-subjects:
-  - {kind: ServiceAccount, name: {{ $account }}, namespace: {{ $namespace }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -135,14 +107,13 @@ subjects:
 {{- $gateway := "iori-gateway" -}}
 {{- $tags := dict "app.kubernetes.io/name" $gateway "app.kubernetes.io/instance" $gateway -}}
 {{- $adapter := $profiles.primary.enrollment.image -}}
-{{- $primaryInit := get .init $profiles.primary.name -}}
 {{- range $purpose := $profiles.modes }}
 {{- $profile := get $profiles $purpose }}
-{{- $init := get $.init $profile.name }}
+{{- $enrollment := get $.init $profile.name }}
 {{- if ne $adapter $profile.enrollment.image }}
   {{- fail "all OAuth profiles must use the same pinned gateway adapter" }}
 {{- end }}
-{{- $receipt := include "iori.apiBaoOAuthReceipt" (dict "root" $root "profile" $profile "config" ($init.config | mustFromJson)) | fromJson }}
+{{- $receipt := include "iori.apiBaoOAuthReceipt" (dict "root" $root "profile" $profile "config" ($enrollment.config | mustFromJson)) | fromJson }}
 ---
 {{ $receipt | toYaml }}
 {{- end }}
@@ -169,7 +140,12 @@ spec:
               gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy
       ports: [{port: 8443, protocol: TCP}]
   egress:
-    {{- $egress | toYaml | nindent 4 }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
     - to:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
@@ -180,8 +156,10 @@ spec:
           podSelector:
             matchLabels: {app: kaname}
       ports:
+        - {port: 9091, protocol: TCP}
         - {port: 9096, protocol: TCP}
         - {port: 9097, protocol: TCP}
+        - {port: 9098, protocol: TCP}
         - {port: 9100, protocol: TCP}
 ---
 apiVersion: v1
@@ -226,17 +204,6 @@ spec:
       {{- with $root.Values.api.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      initContainers:
-        - name: prepare-gateway
-          image: {{ $adapter | quote }}
-          imagePullPolicy: IfNotPresent
-          args: [prepare-gateway, {{ $primaryInit.apiOrigin | quote }}]
-          securityContext: {{ $security | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 25m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 128Mi}
-          volumeMounts:
-            - {name: kube-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
       containers:
         - name: iori-gateway
           image: {{ $adapter | quote }}
@@ -279,21 +246,12 @@ spec:
                   name: {{ include "iori.baoCertificateSecret" $role }}
                   items: [{key: tls.crt, path: {{ $peer }}.crt}, {key: tls.key, path: {{ $peer }}.key}]
               {{- end }}
-              {{- /* Kubelet mounts every volume before running init containers.
-                     The keys appear after enrollment, before serving traffic. */}}
+              {{- /* The controller publishes client-id when it seals the receipt.
+                     Kubelet mounts only that key before starting the gateway. */}}
               {{- range $purpose := list "primary" "registration" }}
               - configMap:
                   name: {{ (get $profiles $purpose).receiptName }}
-                  optional: true
                   items: [{key: client-id, path: {{ $purpose }}.id}]
               {{- end }}
-        - name: kube-api
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-              - serviceAccountToken: {expirationSeconds: 600, path: token}
 {{ printf "\n---\n" -}}
 {{- end -}}

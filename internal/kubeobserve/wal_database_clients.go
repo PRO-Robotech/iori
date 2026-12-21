@@ -22,10 +22,7 @@ const (
 	maxKindDatabaseClients = 7
 )
 
-var (
-	ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is closed")
-	ErrKindWALWithdrawn      = errors.New("original Kind WAL admission was withdrawn")
-)
+var ErrKindWALWithdrawn = errors.New("original Kind WAL admission was withdrawn")
 
 // KindDatabaseClientsConfig binds a Helm-owned NetworkPolicy to the original
 // admission, its installed CNPG cluster, and the exact permitted Pod selectors.
@@ -45,7 +42,7 @@ type KindDatabaseClientsConfig struct {
 // EnsureKindDatabaseClients verifies the published WAL and the same-release
 // policy. Only the controller reconciles the ingress field, using the observed
 // resourceVersion. An explicit withdrawal closes it even after a restart.
-func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig, controller bool) error {
+func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig) error {
 	c := cfg.Admission
 	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) ||
 		(cfg.QualificationCapture || cfg.MigrationIssuer) && (cfg.TemplateIdentity == "" || cfg.ClusterName != "iori-postgres" || c.Namespace != "prt-iori") {
@@ -53,7 +50,7 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 	}
 	admissionErr := cfg.verifyPublished(ctx)
 	withdrawn := errors.Is(admissionErr, ErrKindWALWithdrawn)
-	if admissionErr != nil && !(controller && withdrawn) {
+	if admissionErr != nil && !withdrawn {
 		return admissionErr
 	}
 	endpoint, client, err := newPinnedKubernetesClient(c.Origin, c.RootCAs, c.Credentials, c.Timeout)
@@ -89,9 +86,6 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 	}
 	if !sameGenesisJSON(current.spec, string(previous)) {
 		return ErrInvalidResponse
-	}
-	if !controller {
-		return ErrDatabaseClientsClosed
 	}
 
 	body, err := json.Marshal(walGenesisResource{

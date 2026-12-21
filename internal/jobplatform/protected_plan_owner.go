@@ -61,6 +61,7 @@ type ProtectedPlanOwnerConfig struct {
 	ReaderURI, PublisherURI   string
 	DeliveryReaderURIs        []string
 	KubernetesVersion         string
+	VerifyKubernetesVersion   func(context.Context) error
 	Timeout                   time.Duration
 	Definitions               JobDefinitionReader
 	TrustedAdmission          TrustedJobAdmissionVerifier
@@ -182,7 +183,14 @@ func (o *protectedPlanOwner) handler(path string, peers []string, limit int64, o
 			http.Error(w, "invalid operation", http.StatusBadRequest)
 			return
 		}
-		data, err := operation(ctx, packet.Input)
+		// Every plan operation, including retained reads, uses the live version pinned by the owner.
+		var data json.RawMessage
+		if o.config.VerifyKubernetesVersion != nil {
+			err = o.config.VerifyKubernetesVersion(ctx)
+		}
+		if err == nil {
+			data, err = operation(ctx, packet.Input)
+		}
 		reply := receipt{Version: wireVersion, Operation: packet.Operation, RequestDigest: sha256Digest(body),
 			ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Outcome: "approved", Data: data}
 		switch {

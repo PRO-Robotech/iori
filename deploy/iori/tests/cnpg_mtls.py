@@ -110,6 +110,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         inventory_path = PREREQUISITES / "helm/bao-certificates/files/inventory.yaml"
         inventory = yaml.safe_load(inventory_path.read_text())[fixture.NAMESPACE]["certificates"]
         unified_only = {
+            "iori-postgres-db-order-lease-manager": "iori_db_order_lease_manager",
             "iori-postgres-db-order-qualification": "iori_database_qualification",
             "iori-postgres-db-order-qualification-directory": "iori_database_qualification_directory",
             "iori-postgres-db-order-proxy-qualification": "iori_database_qualification_proxy",

@@ -10,20 +10,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
 const (
 	platformKeyState         = "bao-agent-keys-state"
-	platformKeyPollPeriod    = time.Second
-	platformAgentStartup     = time.Minute
-	platformAgentProbePeriod = time.Second
 	platformReaderAgentImage = "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 	platformEnvoyNamespace   = "prt-envoy"
 	platformEnvoyStockDigest = "@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"
@@ -36,41 +31,7 @@ var (
 	platformEnvoyDigestImage      = regexp.MustCompile(`^[^/@[:space:]]+/[^@[:space:]]+@sha256:[a-f0-9]{64}$`)
 )
 
-// WaitForPlatformKeyConsumer waits for the Helm consumer Deployment to have
-// a current replica. It does not require the consumer or its Agent to be Ready.
-func WaitForPlatformKeyConsumer(ctx context.Context, namespace string, origin *string) error {
-	consumer, err := platformKeyConsumer(namespace)
-	if err != nil {
-		return err
-	}
-	var api *kubernetesAPI
-	if origin == nil {
-		api, err = openPlatformKeyAPI()
-	} else {
-		api, err = openPlatformAPIOrigin(*origin)
-	}
-	if err != nil {
-		return err
-	}
-	defer api.client.CloseIdleConnections()
-	envoyImage, err := api.platformConsumerImage(ctx, namespace)
-	if err != nil {
-		return err
-	}
-	return api.waitForPlatformKeyConsumer(ctx, consumer.Reader, envoyImage)
-}
-
-func platformKeyConsumer(namespace string) (FoundationConsumer, error) {
-	for _, consumer := range FoundationConsumers() {
-		if consumer.Reader.Namespace == namespace {
-			return consumer, nil
-		}
-	}
-	return FoundationConsumer{}, errors.New("invalid namespace for platform key initialization")
-}
-
-// A Job with a pinned egress rule must dial the IP and port selected by the chart. The service
-// VIP can be translated to a different host outside the allowed egress rule.
+// The controller must dial the IP and port selected by the chart's egress rule.
 // TLS still validates the Kubernetes server name and the projected cluster CA.
 func platformAPIAuthority(origin string) (string, error) {
 	authority, https := strings.CutPrefix(origin, "https://")
@@ -90,17 +51,6 @@ func openPlatformAPIOrigin(origin string) (*kubernetesAPI, error) {
 	return openAPIAddress(authority)
 }
 
-// The platform key initialization Job uses the Kubernetes Service. Jobs
-// with a chart-pinned origin must not fall back to the Service on error.
-func openPlatformKeyAPI() (*kubernetesAPI, error) {
-	host := os.Getenv("KUBERNETES_SERVICE_HOST")
-	addr, err := netip.ParseAddr(host)
-	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
-		return nil, errors.New("invalid Kubernetes Service IP for platform key initialization")
-	}
-	return openAPI(host)
-}
-
 func (api *kubernetesAPI) platformConsumerImage(ctx context.Context, namespace string) (string, error) {
 	if namespace != platformEnvoyNamespace {
 		return "", nil
@@ -116,22 +66,6 @@ func (api *kubernetesAPI) platformConsumerImage(ctx context.Context, namespace s
 		return "", errors.New("the Helm Envoy Gateway HMAC image pin is missing or invalid")
 	}
 	return image, nil
-}
-
-func (api *kubernetesAPI) waitForPlatformKeyConsumer(ctx context.Context, reader FoundationRole, envoyImage string) error {
-	probe := time.NewTicker(platformKeyPollPeriod)
-	defer probe.Stop()
-	for {
-		_, err := api.platformKeyConsumerUID(ctx, reader, envoyImage)
-		if !errors.Is(err, errPlatformKeyConsumerPending) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for platform key consumer Deployment %s/%s: %w", reader.Namespace, reader.ServiceAccount, ctx.Err())
-		case <-probe.C:
-		}
-	}
 }
 
 type platformKeyContainer struct {

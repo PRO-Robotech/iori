@@ -84,25 +84,6 @@ type walReplicationClient struct {
 	Serial    string `json:"serial"`
 }
 
-func (c *walOwnerConfiguration) awaitKindWALPlacement(ctx context.Context) error {
-	if !c.KindInstallation.WaitForController {
-		return c.loadKindWALPlacement(ctx)
-	}
-	ctx, cancel := context.WithTimeout(ctx, genesisDeadline)
-	defer cancel()
-	for {
-		err := c.loadKindWALPlacement(ctx)
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wait for WAL controller placement: %w", err)
-		case <-time.After(2 * time.Second):
-		}
-	}
-}
-
 // OpenWALOwner assembles the independent operator's mTLS listener using an
 // exact-key admission reader and read-only PostgreSQL connections.
 func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error, error) {
@@ -136,49 +117,67 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if err != nil {
 		return nil, nil, err
 	}
+	var activity *walauthority.OwnerActivity
+	if cfg.Profile == walauthority.ProfileKindSingleNode {
+		activity = new(walauthority.OwnerActivity)
+	}
+	ownerConfig := walauthority.OwnerConfig{
+		InstallationID: cfg.InstallationID, Profile: cfg.Profile, CallerURI: cfg.CallerURI, AllowedCallers: callers, Timeout: timeout,
+		Activity: activity,
+	}
+	var release func() error
 	if cfg.KindInstallation != nil {
-		if err := cfg.awaitKindWALPlacement(ctx); err != nil {
+		if err := cfg.validateKindWALPlacement(); err != nil {
 			return nil, nil, err
 		}
+		server.Handler, release, err = walauthority.NewLazyKindOwner(ctx, ownerConfig, cfg.openBackend)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		reader, observer, closeBackend, openErr := cfg.openBackend(ctx)
+		if openErr != nil {
+			return nil, nil, openErr
+		}
+		server.Handler, err = walauthority.NewOwner(ownerConfig, reader, observer)
+		if err != nil {
+			_ = closeBackend()
+			return nil, nil, err
+		}
+		release = closeBackend
 	}
+	if activity == nil {
+		return server, release, nil
+	}
+	stopActivity := activity.StartLogging(ctx)
+	return server, func() error {
+		stopActivity()
+		return release()
+	}, nil
+}
 
-	reader, err := cfg.openAdmissionReader(timeout)
-	if err != nil {
-		return nil, nil, fmt.Errorf("configure WAL quorum: %w", err)
+func (c walOwnerConfiguration) openBackend(ctx context.Context) (walauthority.AdmissionReader, walauthority.StreamObserver, func() error, error) {
+	if c.KindInstallation != nil {
+		if err := c.loadKindWALPlacement(ctx); err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	observer, err := cfg.Postgres.open(ctx, reader, cfg.Profile)
+	reader, err := c.openAdmissionReader(c.Timeout.Value())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("configure WAL quorum: %w", err)
+	}
+	observer, err := c.Postgres.open(ctx, reader, c.Profile)
 	if err != nil {
 		_ = reader.Close()
-		return nil, nil, fmt.Errorf("configure PostgreSQL observation: %w", err)
+		return nil, nil, nil, fmt.Errorf("configure PostgreSQL observation: %w", err)
 	}
-	var stopActivity func()
-	closeOwner := func() error {
-		if stopActivity != nil {
-			stopActivity()
-		}
+	return reader, observer, func() error {
 		defer observer.Close()
 		if reader.Close() != nil {
 			return errors.New("could not close WAL quorum connections")
 		}
 		return nil
-	}
-	var activity *walauthority.OwnerActivity
-	if cfg.Profile == walauthority.ProfileKindSingleNode {
-		activity = new(walauthority.OwnerActivity)
-	}
-	handler, err := walauthority.NewOwner(walauthority.OwnerConfig{
-		InstallationID: cfg.InstallationID, Profile: cfg.Profile, CallerURI: cfg.CallerURI, AllowedCallers: callers, Timeout: timeout,
-		Activity: activity,
-	}, reader, observer)
-	if err != nil {
-		_ = closeOwner()
-		return nil, nil, err
-	}
-	if activity != nil {
-		stopActivity = activity.StartLogging(ctx)
-	}
-	server.Handler = handler
-	return server, closeOwner, nil
+	}, nil
 }
 
 func (c walOwnerConfiguration) pinnedCallers() ([]walauthority.OwnerCaller, error) {

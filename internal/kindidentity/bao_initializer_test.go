@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
@@ -199,53 +198,28 @@ func TestPlatformKeyInitializationFailsClosedOnUnverifiedKeys(t *testing.T) {
 
 const testEnvoyHMACImage = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-func TestPlatformKeyWaitUsesCurrentReplicaBeforeReadiness(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newPlatformKeyFixture(t, FoundationConsumers()[0])
-		deployment := f.deployment
-		f.onDeploymentRead = func() {
-			switch f.deploymentGets {
-			case 1:
-				f.deployment = platformKeyDeployment{}
-			case 2:
-				f.deployment = deployment
-				f.deployment.Status.Replicas = 0
-			case 3:
-				f.deployment = deployment
-				f.deployment.Metadata.Generation++
-			case 4:
-				f.deployment = deployment
-				f.deployment.Status.UpdatedReplicas = 0
-			case 5:
-				f.deployment = deployment
-			default:
-				t.Fatal("did not accept a current replica")
+func TestPlatformKeyControllerRequiresCurrentReplica(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*platformKeyDeployment)
+	}{
+		{"missing deployment", func(d *platformKeyDeployment) { *d = platformKeyDeployment{} }},
+		{"missing replica", func(d *platformKeyDeployment) { d.Status.Replicas = 0 }},
+		{"stale generation", func(d *platformKeyDeployment) { d.Metadata.Generation++ }},
+		{"outdated replicas", func(d *platformKeyDeployment) { d.Status.UpdatedReplicas = 0 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPlatformKeyFixture(t, FoundationConsumers()[0])
+			test.mutate(&f.deployment)
+			err := f.run(t.Context(), func(context.Context, platformsecrets.Key, platformsecrets.Mode) error {
+				t.Fatal("controller acted before observing a current replica")
+				return nil
+			})
+			if !errors.Is(err, errPlatformKeyConsumerPending) || f.patches != 0 {
+				t.Fatalf("unexpected reconciliation result: %v", err)
 			}
-		}
-		api := f.api()
-		if err := api.waitForPlatformKeyConsumer(t.Context(), f.consumer.Reader, testEnvoyHMACImage); err != nil {
-			t.Fatal(err)
-		}
-		if f.deploymentGets != 5 || f.gets != 0 || f.patches != 0 {
-			t.Fatal("waiter did not restrict itself to the consumer Deployment")
-		}
-	})
-}
-
-func TestPlatformKeyWaitTimesOutWithoutReplica(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newPlatformKeyFixture(t, FoundationConsumers()[2])
-		f.deployment.Status.Replicas = 0
-		api := f.api()
-		ctx, cancel := context.WithTimeout(t.Context(), 2*platformKeyPollPeriod)
-		defer cancel()
-		if err := api.waitForPlatformKeyConsumer(ctx, f.consumer.Reader, testEnvoyHMACImage); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("unexpected wait result: %v", err)
-		}
-		if f.deploymentGets < 2 || f.gets != 0 || f.patches != 0 {
-			t.Fatal("waiter did not poll only the Envoy Deployment")
-		}
-	})
+		})
+	}
 }
 
 func TestPlatformKeyInitializationRejectsUnqualifiedConsumer(t *testing.T) {
@@ -330,32 +304,20 @@ func TestPlatformKeyReconciliationRechecksConsumerBeforePublication(t *testing.T
 	}
 }
 
-func TestWaitForPlatformKeyConsumerRejectsUnpinnedInputs(t *testing.T) {
-	t.Setenv("KUBERNETES_SERVICE_HOST", "kubernetes.example.test")
-	if err := WaitForPlatformKeyConsumer(t.Context(), "default", nil); err == nil || !strings.Contains(err.Error(), "namespace") {
-		t.Fatal("unexpected result for a foreign namespace")
-	}
-
-	if err := WaitForPlatformKeyConsumer(t.Context(), FoundationConsumers()[0].Reader.Namespace, nil); err == nil || !strings.Contains(err.Error(), "Service IP") {
-		t.Fatal("waiter accepted a DNS hostname")
-	}
-}
-
 type platformKeyCall struct {
 	key  platformsecrets.Key
 	mode platformsecrets.Mode
 }
 
 type platformKeyFixture struct {
-	t                *testing.T
-	consumer         FoundationConsumer
-	state            publishedConfigMap
-	deployment       platformKeyDeployment
-	deploymentGets   int
-	gets             int
-	patches          int
-	onDeploymentRead func()
-	onPatch          func() (int, error)
+	t              *testing.T
+	consumer       FoundationConsumer
+	state          publishedConfigMap
+	deployment     platformKeyDeployment
+	deploymentGets int
+	gets           int
+	patches        int
+	onPatch        func() (int, error)
 }
 
 func newPlatformKeyFixture(t *testing.T, consumer FoundationConsumer) *platformKeyFixture {
@@ -452,9 +414,6 @@ func (f *platformKeyFixture) RoundTrip(r *http.Request) (*http.Response, error) 
 			f.t.Fatal("unexpected operation on the platform key consumer Deployment")
 		}
 		f.deploymentGets++
-		if f.onDeploymentRead != nil {
-			f.onDeploymentRead()
-		}
 		status := http.StatusOK
 		if f.deployment.Kind == "" {
 			status = http.StatusNotFound

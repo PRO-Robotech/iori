@@ -109,22 +109,25 @@ func (c genesisConfig) verifyPublished(ctx context.Context, cfg kubeobserve.WALA
 }
 
 type walOwnerKindInstallation struct {
-	WaitForController bool   `json:"waitForController,omitempty"`
-	TemplateIdentity  string `json:"templateIdentity"`
-	Cluster           string `json:"cluster"`
-	NodeName          string `json:"nodeName"`
+	TemplateIdentity string `json:"templateIdentity"`
+	Cluster          string `json:"cluster"`
+	NodeName         string `json:"nodeName"`
 }
 
-func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error {
-	kube := c.Kubernetes
-	kind := c.KindInstallation
-	primary, primaryOK := c.Postgres.Peers["primary"]
-	standby, standbyOK := c.Postgres.Peers["standby"]
-	if c.Profile != walauthority.ProfileKindSingleNode || c.Quorum != nil || kube == nil || kube.UID != "" ||
-		kind.TemplateIdentity == "" || c.Postgres.CNPG != nil || c.Postgres.KindPlacement != nil ||
+func (c walOwnerConfiguration) validateKindWALPlacement() error {
+	_, primaryOK := c.Postgres.Peers["primary"]
+	_, standbyOK := c.Postgres.Peers["standby"]
+	if c.Profile != walauthority.ProfileKindSingleNode || c.Quorum != nil || c.Kubernetes == nil || c.Kubernetes.UID != "" ||
+		c.KindInstallation == nil || c.KindInstallation.TemplateIdentity == "" || c.Postgres.CNPG != nil || c.Postgres.KindPlacement != nil ||
 		len(c.Postgres.Peers) != 2 || !primaryOK || !standbyOK {
 		return errors.New("invalid unified Kind WAL owner configuration")
 	}
+	return nil
+}
+
+func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error {
+	kube := *c.Kubernetes
+	kind := c.KindInstallation
 	genesis := genesisConfig{
 		Origin: kube.Origin, CAFile: kube.CAFile, TokenFile: kube.TokenFile,
 		Namespace: kube.Namespace, Admission: kube.Name, Cluster: kind.Cluster, NodeName: kind.NodeName,
@@ -155,11 +158,12 @@ func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error 
 		return errors.New("current Kind topology does not confirm the original WAL placement")
 	}
 	kube.UID = intake.AdmissionUID
+	c.Kubernetes = &kube
 	c.Postgres.CNPG = &placement.Topology
 	c.Postgres.KindPlacement = &placement.Placement
 	c.Postgres.Peers = map[string]walPeer{
-		string(placement.Topology.Primary.PeerIdentity): primary,
-		string(placement.Topology.Standby.PeerIdentity): standby,
+		string(placement.Topology.Primary.PeerIdentity): c.Postgres.Peers["primary"],
+		string(placement.Topology.Standby.PeerIdentity): c.Postgres.Peers["standby"],
 	}
 	return nil
 }

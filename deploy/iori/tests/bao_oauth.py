@@ -29,9 +29,10 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
 
     def assert_read_only_gateway(self, docs):
         pod = self.gateway(docs)
-        self.assertEqual({v["name"] for v in pod["volumes"]}, {"gateway", "kube-api"})
-        self.assertEqual([c["name"] for c in pod["initContainers"]], ["prepare-gateway"])
-        self.assertTrue(all(rule["verbs"] == ["get"] for rule in docs["Role", ACCOUNT]["rules"]))
+        self.assertEqual({v["name"] for v in pod["volumes"]}, {"gateway"})
+        self.assertNotIn("initContainers", pod)
+        self.assertNotIn(("Role", ACCOUNT), docs)
+        self.assertNotIn(("RoleBinding", ACCOUNT), docs)
         self.assertFalse(any(secret in json.dumps(pod) for secret in ENROLLMENT_TLS))
         self.assertEqual(docs["RoleBinding", "openbao-platform-oauth"]["subjects"], [
             {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
@@ -89,22 +90,12 @@ data:
                 self.render(values, release="iori", chart=chart,
                             expected="OpenBao JWT profile does not match its immutable trust source and configuration digests")
 
-    def test_gateway_reads_three_profiles_with_isolated_permissions(self):
+    def test_gateway_receives_only_public_oauth_ids_and_tls_material(self):
         values = self.oauth_values()
         docs = self.render(values, release="iori")
         self.assert_read_only_gateway(docs)
         self.assertFalse(docs["ServiceAccount", ACCOUNT]["automountServiceAccountToken"])
         self.assertNotIn(("ServiceAccount", "iori-oauth-initializer"), docs)
-        self.assertEqual(docs["Role", ACCOUNT]["rules"], [
-            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
-             "resourceNames": [f"iori-api-oauth-{purpose}-receipt" for purpose in PURPOSES]},
-            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"], "resourceNames": ["iori-api"]},
-        ])
-        self.assertEqual(docs["RoleBinding", ACCOUNT]["subjects"], [
-            {"kind": "ServiceAccount", "name": ACCOUNT, "namespace": "prt-iori"},
-        ])
-        self.assertEqual(docs["RoleBinding", ACCOUNT]["roleRef"],
-                         {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": ACCOUNT})
         self.assertFalse(any(kind in {"Secret", "Job"} and name.startswith("iori-api-oauth-") for kind, name in docs))
         statefulset = docs["StatefulSet", GATEWAY]
         self.assertNotIn("helm.sh/hook", statefulset["metadata"].get("annotations", {}))
@@ -122,33 +113,21 @@ data:
         self.assertFalse(pod["enableServiceLinks"])
         self.assertFalse(pod.get("hostNetwork", False))
         self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
-        prepare, = pod["initContainers"]
         main, = pod["containers"]
-        self.assertEqual([prepare["name"], main["name"]], ["prepare-gateway", GATEWAY])
-        self.assertEqual([prepare["image"], main["image"]], [fixture.IMAGE, fixture.IMAGE])
-        self.assertEqual(prepare["args"], ["prepare-gateway", "https://10.96.0.1:443"])
-        self.assertNotIn("restartPolicy", prepare)
+        self.assertEqual(main["name"], GATEWAY)
+        self.assertEqual(main["image"], fixture.IMAGE)
         self.assertEqual(main["args"], ["public-gateway"])
         self.assertEqual(main["ports"], [{"name": "public", "containerPort": 8443, "protocol": "TCP"},
                                          {"name": "ops", "containerPort": 18081, "protocol": "TCP"}])
         for name, path in (("startupProbe", "/readyz"), ("readinessProbe", "/readyz"), ("livenessProbe", "/livez")):
             self.assertEqual(main[name]["httpGet"], {"path": path, "port": "ops"})
-        self.assertEqual(prepare["volumeMounts"], [
-            {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes", "readOnly": True}])
         self.assertEqual(main["volumeMounts"], [
             {"name": "gateway", "mountPath": "/var/run/iori/gateway", "readOnly": True},
         ])
-        for container in (prepare, main):
-            self.assertEqual(container["securityContext"], {
-                "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": True,
-            })
-        volumes = {item["name"]: item for item in pod["volumes"]}
-        self.assertEqual(volumes["kube-api"]["projected"]["sources"], [
-            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-            {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
-        ])
-
-        gateway = volumes["gateway"]["projected"]
+        self.assertEqual(main["securityContext"], {
+            "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": True,
+        })
+        gateway = pod["volumes"][0]["projected"]
         self.assertEqual(gateway["defaultMode"], 0o440)
         self.assertCountEqual(gateway["sources"], [
             *[{"configMap": {"name": f"trust-{authority}", "items": [{"key": "ca.crt", "path": path}]}}
@@ -159,7 +138,7 @@ data:
             ]}} for peer, name in (("server", "tls-iori-gateway-server"),
                                    ("login", "tls-iori-gateway-to-kaname-login-client"),
                                    ("iam", "tls-iori-gateway-to-kaname-client"))],
-            *[{"configMap": {"name": f"iori-api-oauth-{purpose}-receipt", "optional": True,
+            *[{"configMap": {"name": f"iori-api-oauth-{purpose}-receipt",
                             "items": [{"key": "client-id", "path": f"{purpose}.id"}]}}
               for purpose in ("primary", "registration")],
         ])
@@ -213,8 +192,7 @@ data:
         channels = {}
         for rule in policy["egress"]:
             peer, = rule["to"]
-            if "ipBlock" in peer:
-                continue
+            self.assertNotIn("ipBlock", peer)
             namespace = peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name", "prt-iori")
             labels = peer["podSelector"]["matchLabels"]
             channels.setdefault((namespace, tuple(sorted(labels.items()))), set()).update(

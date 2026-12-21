@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jobplatform"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
@@ -96,12 +97,6 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	native, err := job.Material.Kubernetes.load(slot.ClusterID, budget)
 	if err != nil {
 		return nil, err
-	}
-	check, cancel := context.WithTimeout(ctx, budget)
-	err = native.VerifyServerVersion(check, job.KubernetesVersion)
-	cancel()
-	if err != nil {
-		return nil, errors.New("protected Job plan owner Kubernetes version is unavailable or differs from the pinned version")
 	}
 	material, err := job.Material.load(cfg.InstallationID, budget)
 	if err != nil {
@@ -191,7 +186,8 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	closeSteps = append(closeSteps, plans.Close)
 	reader.Handler, publisher.Handler, err = jobplatform.NewProtectedPlanOwner(jobplatform.ProtectedPlanOwnerConfig{
 		Scope: scope, ControllerID: job.Controller.ID, ComponentID: slot.ComponentID, ReaderURI: job.ReaderURI,
-		PublisherURI: job.PublisherURI, KubernetesVersion: job.KubernetesVersion, Timeout: budget, Definitions: definitions,
+		PublisherURI: job.PublisherURI, KubernetesVersion: job.KubernetesVersion,
+		VerifyKubernetesVersion: jobPlanVersionVerifier(native, job.KubernetesVersion), Timeout: budget, Definitions: definitions,
 		Material: material, Renderer: renderer, Plans: plans, DeliveryReaderURIs: job.DeliveryReaderURIs, TrustedAdmission: definitions,
 	})
 	if err != nil {
@@ -199,4 +195,14 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	}
 	reader.TLSConfig.MinVersion, publisher.TLSConfig.MinVersion = tls.VersionTLS13, tls.VersionTLS13
 	return cleanup, nil
+}
+
+func jobPlanVersionVerifier(reader *kubeobserve.ProfileIdentityReader, expected string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		err := reader.VerifyServerVersion(ctx, expected)
+		if errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) {
+			return jobledger.ErrDenied
+		}
+		return err
+	}
 }

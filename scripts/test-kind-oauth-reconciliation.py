@@ -34,16 +34,26 @@ class KindOAuthReconciliationTests(certificate_tests.KindCertificatePublicationT
             self.assertNotIn(("ServiceAccount", "openbao-authorization-controller"), resources)
 
         gateway = iori["StatefulSet", "iori-gateway"]["spec"]["template"]["spec"]
-        init, = gateway["initContainers"]
-        self.assertEqual(init["args"][0], "prepare-gateway")
-        self.assertEqual([mount["name"] for mount in init["volumeMounts"]], ["kube-api"])
-        self.assertFalse(any(volume["name"] in ("agent-auth", "agent-socket", "enrollment") for volume in gateway["volumes"]))
-        self.assertNotIn("prt-openbao", json.dumps(iori["NetworkPolicy", "iori-gateway"]["spec"]["egress"]))
+        self.assertNotIn("initContainers", gateway)
+        self.assertFalse(gateway["automountServiceAccountToken"])
+        main, = gateway["containers"]
+        self.assertEqual(main["args"], ["public-gateway"])
+        projected, = gateway["volumes"]
+        self.assertEqual(projected["name"], "gateway")
+        sources = projected["projected"]["sources"]
+        self.assertTrue(all("serviceAccountToken" not in source for source in sources))
+        self.assertCountEqual([source["configMap"] for source in sources
+                               if source.get("configMap", {}).get("name") in RECEIPTS], [
+            {"name": RECEIPTS[0], "items": [{"key": "client-id", "path": "primary.id"}]},
+            {"name": RECEIPTS[1], "items": [{"key": "client-id", "path": "registration.id"}]},
+        ])
+        gateway_egress = iori["NetworkPolicy", "iori-gateway"]["spec"]["egress"]
+        self.assertNotIn("ipBlock", json.dumps(gateway_egress))
+        self.assertNotIn("prt-openbao", json.dumps(gateway_egress))
         self.assertNotIn("iori-gateway", json.dumps(bao["NetworkPolicy", "openbao-iori-ingress"]["spec"]["ingress"]))
+        self.assertNotIn(("Role", "kacho-iori-gateway"), iori)
+        self.assertNotIn(("RoleBinding", "kacho-iori-gateway"), iori)
 
-        gateway_reader = iori["Role", "kacho-iori-gateway"]
-        self.assertTrue(all(rule["verbs"] == ["get"] for rule in gateway_reader["rules"]))
-        self.assertCountEqual(gateway_reader["rules"][0]["resourceNames"], RECEIPTS)
         oauth = iori["Role", "openbao-platform-oauth"]["rules"]
         rule, = oauth
         self.assertEqual(rule["resources"], ["configmaps"])

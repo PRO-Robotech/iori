@@ -110,27 +110,6 @@ func gatewayOAuthPreparation(prepare kubeobserve.PreparePortalClient) kubeobserv
 	}
 }
 
-// WaitForGatewayOAuthReceipts is the gateway's read-only startup check.
-func WaitForGatewayOAuthReceipts(ctx context.Context, origin string) error {
-	delivery, err := gatewayOAuthDelivery(origin)
-	if err != nil {
-		return err
-	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		pending, err := pendingGatewayOAuthReceipts(ctx, delivery)
-		if err != nil || len(pending) == 0 {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return kubeobserve.ErrPortalOAuthReceiptPending
-		case <-ticker.C:
-		}
-	}
-}
-
 func pendingGatewayOAuthReceipts(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) ([]gatewayEnrollmentProfile, error) {
 	clients := make(map[string]bool, len(gatewayEnrollmentProfiles))
 	var pending []gatewayEnrollmentProfile

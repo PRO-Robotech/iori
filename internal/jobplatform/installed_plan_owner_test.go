@@ -166,6 +166,13 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 		approved.ReadAt = time.Now().UTC()
 		var identityReads atomic.Int32
 		var changeAt atomic.Int32
+		var versionMismatch atomic.Bool
+		config.VerifyKubernetesVersion = func(context.Context) error {
+			if versionMismatch.Load() {
+				return jobledger.ErrDenied
+			}
+			return nil
+		}
 		config.ReadRetainedIdentity = func(_ context.Context, account, app string) (kubeobserve.ProfileIdentityQuery, error) {
 			if account != address.AccountID || app != address.ApplicationID {
 				t.Fatal("history tried to look up another workload identity")
@@ -191,6 +198,13 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 			plan.SnapshotDigest != approved.SnapshotDigest || !plan.ApprovedAt.Equal(approved.ApprovedAt) || identityReads.Load() != 2 {
 			t.Fatalf("retained read returned the wrong plan or lacked the identity bracket: %v", err)
 		}
+
+		versionMismatch.Store(true)
+		if got, err := client.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||
+			!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 {
+			t.Fatalf("historical read survived a Kubernetes version mismatch: %v", err)
+		}
+		versionMismatch.Store(false)
 
 		foreignPeer := authorityHandlerClient(t, ownerPeer, deliveryURI, ProtectedPlanPath, true, reader)
 		if got, err := foreignPeer.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||

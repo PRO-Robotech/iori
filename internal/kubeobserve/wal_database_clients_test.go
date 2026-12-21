@@ -18,22 +18,19 @@ func TestEnsureKindDatabaseClients(t *testing.T) {
 	intake := strings.Repeat("a", 64)
 	const closedVersion = "wal-original"
 	for _, tc := range []struct {
-		name, existing                  string
-		controller, wrongWAL, withdrawn bool
-		puts                            int32
-		err                             error
+		name, existing      string
+		wrongWAL, withdrawn bool
+		puts                int32
+		err                 error
 	}{
-		{name: "read-only API waits", existing: "closed", err: ErrDatabaseClientsClosed},
-		{name: "controller recovers lost update response", existing: "closed", controller: true, puts: 1},
-		{name: "controller restart reads committed policy", existing: "open", controller: true},
-		{name: "API observes open policy", existing: "open"},
-		{name: "active generation for another intake", existing: "closed", controller: true, wrongWAL: true, err: ErrUnavailable},
-		{name: "unsafe policy fails closed", existing: "bad", controller: true, err: ErrInvalidResponse},
-		{name: "controller closes after confirmed withdrawal", existing: "open", controller: true, withdrawn: true, puts: 1, err: ErrKindWALWithdrawn},
-		{name: "controller observes already withdrawn policy", existing: "closed", controller: true, withdrawn: true, err: ErrKindWALWithdrawn},
-		{name: "withdrawal from another intake cannot trigger a write", existing: "open", controller: true, withdrawn: true, wrongWAL: true, err: ErrUnavailable},
-		{name: "withdrawal forbids even a previously authorized migration", existing: "open", withdrawn: true, err: ErrKindWALWithdrawn},
-		{name: "controller refuses unexpected policy during withdrawal", existing: "bad", controller: true, withdrawn: true, err: ErrInvalidResponse},
+		{name: "controller recovers lost update response", existing: "closed", puts: 1},
+		{name: "controller restart reads committed policy", existing: "open"},
+		{name: "active generation for another intake", existing: "closed", wrongWAL: true, err: ErrUnavailable},
+		{name: "unsafe policy fails closed", existing: "bad", err: ErrInvalidResponse},
+		{name: "controller closes after confirmed withdrawal", existing: "open", withdrawn: true, puts: 1, err: ErrKindWALWithdrawn},
+		{name: "controller observes already withdrawn policy", existing: "closed", withdrawn: true, err: ErrKindWALWithdrawn},
+		{name: "withdrawal from another intake cannot trigger a write", existing: "open", withdrawn: true, wrongWAL: true, err: ErrUnavailable},
+		{name: "controller refuses unexpected policy during withdrawal", existing: "bad", withdrawn: true, err: ErrInvalidResponse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := KindDatabaseClientsConfig{
@@ -113,7 +110,7 @@ func TestEnsureKindDatabaseClients(t *testing.T) {
 				Namespace: "prt-iori", Name: "iori-mvp", InstallationID: "iori-mvp", UID: walBootstrapUID,
 				Profile: walauthority.ProfileKindSingleNode, ResourceVersion: closedVersion, Generation: "0",
 			}
-			err := EnsureKindDatabaseClients(t.Context(), binding, tc.controller)
+			err := EnsureKindDatabaseClients(t.Context(), binding)
 			if puts.Load() != tc.puts || !errors.Is(err, tc.err) {
 				t.Fatalf("policy result = %v with %d updates; want %v with %d updates", err, puts.Load(), tc.err, tc.puts)
 			}
@@ -136,7 +133,7 @@ func fullKindDatabaseClients() []map[string]string {
 
 func TestQualificationCaptureSQLPeerRemainsClosedUntilWALPublication(t *testing.T) {
 	cfg := KindDatabaseClientsConfig{ClusterName: "iori-postgres", Clients: fullKindDatabaseClients(), QualificationCapture: true}
-	if err := EnsureKindDatabaseClients(t.Context(), cfg, true); !errors.Is(err, ErrInvalidConfig) {
+	if err := EnsureKindDatabaseClients(t.Context(), cfg); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("non-unified capture policy returned %v", err)
 	}
 	closed, opened := cfg.policySpecs()
@@ -164,7 +161,7 @@ func TestMigrationIssuerSQLRequiresPinnedNamespaceAndPublishedWAL(t *testing.T) 
 		cfg := KindDatabaseClientsConfig{ClusterName: "iori-postgres", Clients: fullKindDatabaseClients(), QualificationCapture: capture}
 		closed, plain := cfg.policySpecs()
 		cfg.MigrationIssuer = true
-		if err := EnsureKindDatabaseClients(t.Context(), cfg, true); !errors.Is(err, ErrInvalidConfig) {
+		if err := EnsureKindDatabaseClients(t.Context(), cfg); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("unbound issuer: %v", err)
 		}
 		unchanged, extended := cfg.policySpecs()

@@ -391,7 +391,6 @@
   {{- $_ := set $genesisConfig "templateIdentity" $templateIdentity -}}
   {{- if include "iori.assignmentWALController" . -}}
     {{- $_ := set $genesisConfig "assignmentController" true -}}
-    {{- $_ := set $config.kindInstallation "waitForController" true -}}
   {{- end -}}
 {{- end -}}
 {{- if eq $workload "iori-proxy" -}}
