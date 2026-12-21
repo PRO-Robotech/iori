@@ -52,19 +52,28 @@ func workLoop(ctx context.Context, path string, handle Handler) {
 const (
 	confirmAvailable = iota
 	confirmCalling
-	confirmUsed
+	confirmSucceeded
+	confirmRejected
 	handlerFinished
 )
 
 func runJob(parent context.Context, conn *net.UnixConn, handle Handler) bool {
 	defer conn.Close()
-	if conn.SetDeadline(time.Now().Add(idleTimeout)) != nil {
+	// Allow the API to send the idle frame or a job near the idle limit.
+	if conn.SetDeadline(time.Now().Add(idleTimeout+exchangeTimeout)) != nil {
 		return false
 	}
 	s := startSession(parent, conn, true)
 	defer s.cancel()
 	message, err := s.receive(parent)
-	if err != nil || (message.kind != job && message.kind != jobWithConfirm) {
+	if err != nil {
+		return false
+	}
+	switch message.kind {
+	case idleExpired:
+		return true
+	case job, jobWithConfirm:
+	default:
 		return false
 	}
 	deadline := time.Unix(0, int64(binary.BigEndian.Uint64(message.body[:deadlineSize])))
@@ -83,19 +92,27 @@ func runJob(parent context.Context, conn *net.UnixConn, handle Handler) bool {
 			if !state.CompareAndSwap(confirmAvailable, confirmCalling) {
 				return "", time.Time{}, time.Time{}, ErrUnavailable
 			}
-			defer state.CompareAndSwap(confirmCalling, confirmUsed)
-			return requestConfirmation(ctx, call, s, value, digest)
+			confirmation, issued, expires, err := requestConfirmation(ctx, call, s, value, digest)
+			if err != nil {
+				state.CompareAndSwap(confirmCalling, confirmRejected)
+				return "", time.Time{}, time.Time{}, err
+			}
+			if !state.CompareAndSwap(confirmCalling, confirmSucceeded) {
+				return "", time.Time{}, time.Time{}, ErrUnavailable
+			}
+			return confirmation, issued, expires, nil
 		}
 	}
 	if ctx.Err() != nil {
 		return false
 	}
 	response, err := handle(ctx, message.body[deadlineSize:], confirm)
-	if state.Swap(handlerFinished) == confirmCalling || ctx.Err() != nil {
+	confirmation := state.Swap(handlerFinished)
+	if confirmation == confirmCalling || ctx.Err() != nil {
 		return false
 	}
 	kind := byte(result)
-	if err != nil || len(response) > maxResponseSize {
+	if err != nil || len(response) > maxResponseSize || (confirm != nil && confirmation != confirmSucceeded) {
 		kind, response = resultFailed, nil
 	}
 	if writeFrame(conn, kind, response) != nil {

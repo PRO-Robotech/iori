@@ -24,5 +24,6 @@ var (
 // callback must honor cancellation, including before issuing a confirmation.
 type Confirm func(context.Context, string, [32]byte) (string, time.Time, time.Time, error)
 
-// Handler processes a job. If present, confirm can be called while Handler runs.
+// Handler processes a job. If confirm is present, a successful result requires
+// one successful call to confirm while Handler runs.
 type Handler func(context.Context, []byte, Confirm) ([]byte, error)

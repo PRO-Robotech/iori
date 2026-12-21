@@ -9,10 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/controlpull"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
@@ -110,5 +113,78 @@ func TestInfrastructureExchangeRejectsWrongScopeAndStaleController(t *testing.T)
 	}
 	if _, _, _, err := confirmDuringReconciliation(t.Context(), "iori-mvp", sha256.Sum256([]byte("binding"))); err == nil {
 		t.Fatal("confirmed outside a pending operation")
+	}
+}
+
+func TestFenceResponseMustUseTheSameSQLConfirmation(t *testing.T) {
+	const id = "13651b25-4f9a-4735-bfd2-c5bd0e12e561"
+	start := time.Now().UTC().Add(-time.Second)
+	until := start.Add(2 * time.Minute)
+	for _, change := range []string{"", "omit", "deny", "id", "start", "end", "mechanism", "earlier", "expired"} {
+		t.Run(change, func(t *testing.T) {
+			queue := startInfrastructureAPI(t, func(ctx context.Context, data []byte, confirm controlpull.Confirm) ([]byte, error) {
+				if change != "omit" {
+					_, _, _, _ = confirm(ctx, "iori-mvp", [32]byte{7})
+				}
+				interval := dbordereffect.CNPGWriterGuardFenceInterval{Mechanism: dbordereffect.CNPGWriterGuardOperationalFence, ID: id, ActiveSince: start, ValidUntil: until}
+				when := start.Add(time.Second)
+				switch change {
+				case "id":
+					interval.ID = "13651b25-4f9a-4735-bfd2-c5bd0e12e562"
+				case "start":
+					interval.ActiveSince = start.Add(time.Nanosecond)
+				case "end":
+					interval.ValidUntil = until.Add(-time.Nanosecond)
+				case "mechanism":
+					interval.Mechanism = "other"
+				case "earlier":
+					when = start.Add(-time.Nanosecond)
+				case "expired":
+					when = until
+				}
+				return json.Marshal(infrastructureResult{Operation: controlFence, Serving: [32]byte{1},
+					Fence: &cnpgKindWriterFenceResponse{Version: 1, Observation: dbordereffect.CNPGWriterGuardFenceObservation{Interval: interval, ObservedAt: when}}})
+			})
+			a := cnpgKindWriterFenceAuthority{lifetime: t.Context(), servingPin: [32]byte{1}, tasks: queue,
+				confirmInterval: func(_ context.Context, installation string, digest [32]byte) (string, time.Time, time.Time, error) {
+					if change == "deny" || installation != "iori-mvp" || digest != ([32]byte{7}) {
+						return "", time.Time{}, time.Time{}, dborderowner.ErrDenied
+					}
+					return id, start, until, nil
+				}}
+			out, err := a.reconcile(t.Context(), infrastructureRequest{Operation: controlFence})
+			if (err == nil) != (change == "") || (err != nil && out.Fence != nil) {
+				t.Fatalf("result accepted=%t, error=%v", out.Fence != nil, err)
+			}
+		})
+	}
+}
+
+func TestControllerEpochRequiresCompleteCoverage(t *testing.T) {
+	start := time.Now().Add(-time.Minute).UTC()
+	e := cnpgKindWriterFenceEpoch{Version: 1, APIServer: cnpgAuditAPIServerFile{Origin: "https://kubernetes.default.svc", UID: "13651b25-4f9a-4735-bfd2-c5bd0e12e561", SPKISHA256: strings.Repeat("9", 64)},
+		Namespace:           cnpgAuditNamespaceFile{InstallationID: "iori-mvp", ClusterID: "iori-kind", Name: "prt-cnpg", UID: "13651b25-4f9a-4735-bfd2-c5bd0e12e562"},
+		ConfigurationSHA256: strings.Repeat("a", 64), CreateWebhookName: dbordereffect.CNPGKindWriterFenceWebhook,
+		ProcessStart: start.Format(time.RFC3339Nano), CoveredFrom: start.Add(time.Second).Format(time.RFC3339Nano)}
+	e.Node.Name, e.Node.UID = "iori-control-plane", "13651b25-4f9a-4735-bfd2-c5bd0e12e563"
+	profile := cnpgKindWriterFenceProfile{APIServer: e.APIServer, ControlPlaneNode: e.Node.Name}
+	if got, err := e.verifiedStart(profile); err != nil || !got.Equal(start) {
+		t.Fatal(got, err)
+	}
+	for i, change := range []func(*cnpgKindWriterFenceEpoch){
+		func(e *cnpgKindWriterFenceEpoch) { e.Version = 0 },
+		func(e *cnpgKindWriterFenceEpoch) { e.Namespace = cnpgAuditNamespaceFile{} },
+		func(e *cnpgKindWriterFenceEpoch) { e.Node.UID = "" },
+		func(e *cnpgKindWriterFenceEpoch) { e.ProcessStart = "" },
+		func(e *cnpgKindWriterFenceEpoch) { e.CoveredFrom = "" },
+		func(e *cnpgKindWriterFenceEpoch) { e.CoveredFrom = start.Add(-time.Second).Format(time.RFC3339Nano) },
+		func(e *cnpgKindWriterFenceEpoch) { e.ConfigurationSHA256 = "" },
+		func(e *cnpgKindWriterFenceEpoch) { e.CreateWebhookName = "" },
+	} {
+		bad := e
+		change(&bad)
+		if _, err := bad.verifiedStart(profile); err == nil {
+			t.Errorf("accepted incomplete epoch %d", i)
+		}
 	}
 }

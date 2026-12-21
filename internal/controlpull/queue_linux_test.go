@@ -131,29 +131,88 @@ func TestConfirmation(t *testing.T) {
 func TestErrorsStayLocal(t *testing.T) {
 	path := testPath(t)
 	q := testQueue(t, path)
+	confirmationErrors := make(chan error, 1)
 	testWorker(t, path, 1, func(ctx context.Context, payload []byte, confirm Confirm) ([]byte, error) {
-		if string(payload) == "oversize" {
+		switch string(payload) {
+		case "oversize":
 			return make([]byte, maxResponseSize+1), nil
+		case "skip confirmation":
+			return []byte("unconfirmed"), nil
 		}
 		if confirm == nil {
 			return nil, errors.New("private worker failure")
 		}
 		_, _, _, err := confirm(ctx, "challenge", [32]byte{})
-		if err != ErrRemote {
-			return nil, errors.New("received unexpected confirmation failure")
-		}
-		return []byte("worker observed generic confirmation error"), nil
+		confirmationErrors <- err
+		return []byte("unconfirmed"), nil
 	})
 	for _, request := range []string{"handler error", "oversize"} {
 		if _, err := q.Exchange(t.Context(), []byte(request), nil); err != ErrRemote {
 			t.Fatalf("%s leaked error to API: %v", request, err)
 		}
 	}
-	response, err := q.Exchange(t.Context(), nil, func(context.Context, string, [32]byte) (string, time.Time, time.Time, error) {
+	reject := func(context.Context, string, [32]byte) (string, time.Time, time.Time, error) {
 		return "", time.Time{}, time.Time{}, errors.New("private API failure")
-	})
-	if err != nil || string(response) != "worker observed generic confirmation error" {
-		t.Fatalf("confirmation error handling returned %q, %v", response, err)
+	}
+	for _, request := range []string{"skip confirmation", "failed confirmation"} {
+		if response, err := q.Exchange(t.Context(), []byte(request), reject); response != nil || err != ErrRemote {
+			t.Fatalf("%s returned %q, %v", request, response, err)
+		}
+	}
+	if err := waitValue(t, confirmationErrors); err != ErrRemote {
+		t.Fatalf("confirmation returned %v to the worker", err)
+	}
+}
+
+func TestQueueRejectsUnconfirmedResult(t *testing.T) {
+	for _, attempt := range []bool{false, true} {
+		name := "missing confirmation"
+		if attempt {
+			name = "failed confirmation"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := testPath(t)
+			q := testQueue(t, path)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			peer, err := dial(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			deadline, _ := ctx.Deadline()
+			if err := peer.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			completed := make(chan outcome, 1)
+			var calls atomic.Int32
+			go func() {
+				response, err := q.Exchange(ctx, nil, func(context.Context, string, [32]byte) (string, time.Time, time.Time, error) {
+					calls.Add(1)
+					return "", time.Time{}, time.Time{}, errors.New("private API failure")
+				})
+				completed <- outcome{response: response, err: err}
+			}()
+			if message, err := readFrame(peer, true); err != nil || message.kind != jobWithConfirm {
+				t.Fatalf("expected jobWithConfirm, received frame %v, %v", message.kind, err)
+			}
+			var wantCalls int32
+			if attempt {
+				wantCalls = 1
+				if err := writeFrame(peer, confirmRequest, make([]byte, digestSize)); err != nil {
+					t.Fatal(err)
+				}
+				if message, err := readFrame(peer, true); err != nil || message.kind != confirmFailed {
+					t.Fatalf("expected confirmFailed, received frame %v, %v", message.kind, err)
+				}
+			}
+			if err := writeFrame(peer, result, []byte("unconfirmed")); err != nil {
+				t.Fatal(err)
+			}
+			if got := waitValue(t, completed); got.response != nil || got.err != ErrUnavailable || calls.Load() != wantCalls {
+				t.Fatalf("Exchange returned %q, %v after %d confirmation calls", got.response, got.err, calls.Load())
+			}
+		})
 	}
 }
 
@@ -285,6 +344,65 @@ func TestConcurrentJobs(t *testing.T) {
 	close(blocked)
 	if result := waitValue(t, first); result.err != nil || string(result.response) != "blocked" {
 		t.Fatalf("first Exchange returned %q, %v", result.response, result.err)
+	}
+}
+
+func TestIdleExpiryIsNormalWorkerCompletion(t *testing.T) {
+	path := testPath(t)
+	q, err := listen(t.Context(), path, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	conn, err := dial(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !runJob(ctx, conn, func(context.Context, []byte, Confirm) ([]byte, error) {
+		t.Error("idle worker received a job")
+		return nil, nil
+	}) {
+		t.Fatal("idle expiry was treated as a worker failure")
+	}
+}
+
+func TestUnexpectedEOFBacksOff(t *testing.T) {
+	path := testPath(t)
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	testWorker(t, path, 1, func(context.Context, []byte, Confirm) ([]byte, error) {
+		t.Error("worker received a job")
+		return nil, nil
+	})
+	first, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := time.Now()
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if elapsed := time.Since(closed); elapsed < 100*time.Millisecond {
+		t.Fatalf("worker reconnected %s after unexpected EOF", elapsed)
 	}
 }
 

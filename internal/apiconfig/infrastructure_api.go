@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/controlpull"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -40,6 +42,7 @@ func (a *cnpgKindWriterFenceAuthority) reconcile(ctx context.Context, q infrastr
 		return infrastructureResult{}, dborderowner.ErrUnavailable
 	}
 	q.ServingPin = a.servingPin
+	var confirmed dbordereffect.CNPGWriterGuardFenceInterval
 	var confirm controlpull.Confirm
 	if q.Operation == controlFence {
 		if a.confirmInterval == nil {
@@ -49,12 +52,32 @@ func (a *cnpgKindWriterFenceAuthority) reconcile(ctx context.Context, q infrastr
 			if installation != "iori-mvp" || fingerprint == ([sha256.Size]byte{}) || ctx.Err() != nil || a.lifetime.Err() != nil {
 				return "", time.Time{}, time.Time{}, dborderowner.ErrDenied
 			}
-			return a.confirmInterval(ctx, installation, fingerprint)
+			id, since, until, err := a.confirmInterval(ctx, installation, fingerprint)
+			if err != nil || !jwsv1.ValidJTI(id) || since.IsZero() || !since.Before(until) {
+				return "", time.Time{}, time.Time{}, dborderowner.ErrUnavailable
+			}
+			confirmed = dbordereffect.CNPGWriterGuardFenceInterval{
+				Mechanism: dbordereffect.CNPGWriterGuardOperationalFence, ID: id,
+				ActiveSince: since.UTC(), ValidUntil: until.UTC(),
+			}
+			return id, since, until, nil
 		}
 	}
 	out, err := publishedInfrastructure(ctx, a.tasks, q, confirm)
 	if err != nil || a.lifetime.Err() != nil {
 		return infrastructureResult{}, dborderowner.ErrUnavailable
+	}
+	// On success Exchange has received the result from the same goroutine
+	// that ran confirm. A canceled exchange never reads its pending receipt.
+	if q.Operation == controlFence {
+		if confirmed.ID == "" || out.Fence == nil || out.Fence.Observation.Interval != confirmed {
+			return infrastructureResult{}, dborderowner.ErrDenied
+		}
+		observation := out.Fence.Observation
+		if observation.ObservedAt.Before(confirmed.ActiveSince) || !observation.ObservedAt.Before(confirmed.ValidUntil) ||
+			!time.Now().Before(confirmed.ValidUntil) {
+			return infrastructureResult{}, dborderowner.ErrDenied
+		}
 	}
 	return out, nil
 }
@@ -83,9 +106,10 @@ func (a *cnpgKindWriterFenceAuthority) guardStatePeer(ctx context.Context) (cnpg
 		return zero, err
 	}
 	pins, err := observed.clientPins()
-	if err != nil || observed.Epoch == nil || observed.Epoch.APIServer != a.profile.APIServer ||
-		observed.Epoch.Node.Name != a.profile.ControlPlaneNode || observed.Target == ([sha256.Size]byte{}) ||
-		observed.Target == a.servingPin {
+	if err != nil || observed.Epoch == nil || observed.Target == ([sha256.Size]byte{}) || observed.Target == a.servingPin {
+		return zero, dborderowner.ErrDenied
+	}
+	if _, err := observed.Epoch.verifiedStart(a.profile); err != nil {
 		return zero, dborderowner.ErrDenied
 	}
 	lease, e1 := decodeProofKey(a.profile.LeasePublicKey)

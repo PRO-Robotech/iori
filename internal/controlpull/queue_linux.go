@@ -49,6 +49,10 @@ type outcome struct {
 // Listen owns the socket until Close or until ctx is canceled. The enclosing
 // volume must already exist. The socket directory can survive an API restart.
 func Listen(ctx context.Context, path string) (*Queue, error) {
+	return listen(ctx, path, idleTimeout)
+}
+
+func listen(ctx context.Context, path string, idle time.Duration) (*Queue, error) {
 	if !validPath(path) {
 		return nil, ErrConfiguration
 	}
@@ -103,7 +107,7 @@ func Listen(ctx context.Context, path string) (*Queue, error) {
 	}
 	ready = true
 	context.AfterFunc(ctx, func() { _ = q.Close() })
-	go q.accept()
+	go q.accept(idle)
 	return q, nil
 }
 
@@ -159,7 +163,7 @@ func (q *Queue) Exchange(ctx context.Context, request []byte, confirm Confirm) (
 	}
 }
 
-func (q *Queue) accept() {
+func (q *Queue) accept(idle time.Duration) {
 	slots := make(chan struct{}, maxConnections)
 	for {
 		conn, err := q.listener.AcceptUnix()
@@ -175,7 +179,7 @@ func (q *Queue) accept() {
 		case slots <- struct{}{}:
 			go func() {
 				defer func() { <-slots }()
-				q.serve(conn)
+				q.serve(conn, idle)
 			}()
 		default:
 			_ = conn.Close()
@@ -183,17 +187,21 @@ func (q *Queue) accept() {
 	}
 }
 
-func (q *Queue) serve(conn *net.UnixConn) {
+func (q *Queue) serve(conn *net.UnixConn, idle time.Duration) {
 	defer conn.Close()
-	if conn.SetDeadline(time.Now().Add(idleTimeout)) != nil {
-		return
-	}
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
 	s := startSession(q.ctx, conn, false)
 	defer s.cancel()
 	select {
 	case <-s.ctx.Done():
 	case <-s.frames:
 		// The worker has nothing to send until the API gives it a job.
+	case <-timer.C:
+		if conn.SetDeadline(time.Now().Add(exchangeTimeout)) == nil && writeFrame(conn, idleExpired, nil) == nil {
+			// Let the worker receive the signal before it closes the stream.
+			_, _ = s.receive(q.ctx)
+		}
 	case work := <-q.jobs:
 		response, err := transfer(s, work)
 		work.done <- outcome{response: response, err: err}
@@ -232,6 +240,7 @@ func transfer(s *session, work *exchange) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	confirmed := false
 	if message.kind == confirmRequest {
 		if work.confirm == nil || ctx.Err() != nil || s.ctx.Err() != nil {
 			return nil, ErrUnavailable
@@ -253,6 +262,7 @@ func transfer(s *session, work *exchange) ([]byte, error) {
 		if writeFrame(s.conn, kind, body) != nil {
 			return nil, ErrUnavailable
 		}
+		confirmed = kind == confirmOK
 		message, err = s.receive(ctx)
 		if err != nil {
 			return nil, err
@@ -260,6 +270,9 @@ func transfer(s *session, work *exchange) ([]byte, error) {
 	}
 	switch message.kind {
 	case result:
+		if work.confirm != nil && !confirmed {
+			return nil, ErrUnavailable
+		}
 		return message.body, nil
 	case resultFailed:
 		return nil, ErrRemote

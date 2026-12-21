@@ -623,18 +623,28 @@ func (cfg workloadEffectConfiguration) signerTrust() (workloadfence.BarrierTrust
 }
 
 func effectTokenFile(path string, kubernetes bool) func(context.Context) (string, error) {
+	var readProjection func(string, int) ([]byte, error)
+	if kubernetes {
+		readProjection = readProjectedKubernetesToken
+	}
 	return func(ctx context.Context) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		raw, err := readMaterial(path, 16<<10, true)
-		if err != nil && kubernetes && validMaterialPath(path) {
-			raw, err = readProjectedKubernetesToken(path, 16<<10)
-		}
+		raw, err := readEffectTokenMaterial(path, readProjection)
 		defer clear(raw)
 		if err != nil {
 			return "", errors.New("could not read the pinned effect owner credential")
 		}
 		return string(bytes.TrimSpace(raw)), nil
 	}
+}
+
+func readEffectTokenMaterial(path string, readProjection func(string, int) ([]byte, error)) ([]byte, error) {
+	const limit = 16 << 10
+	raw, err := readMaterial(path, limit, true)
+	if err != nil && readProjection != nil && validMaterialPath(path) {
+		return readProjection(path, limit)
+	}
+	return raw, err
 }

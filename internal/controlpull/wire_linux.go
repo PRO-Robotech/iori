@@ -26,6 +26,7 @@ const (
 	confirmFailed
 	result
 	resultFailed
+	idleExpired
 )
 
 type frame struct {
@@ -49,7 +50,7 @@ func readFrame(reader io.Reader, fromAPI bool) (frame, error) {
 			valid = size >= deadlineSize && size <= maxRequestSize+deadlineSize
 		case confirmOK:
 			valid = size >= 2 && size <= maxResponseSize
-		case confirmFailed:
+		case confirmFailed, idleExpired:
 			valid = size == 0
 		}
 	} else {

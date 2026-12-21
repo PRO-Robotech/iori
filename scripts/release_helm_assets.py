@@ -1695,6 +1695,7 @@ V78_HELM_ADDITIONS = (
     "deploy/postgresql/20261220234000_job_migration_api_readback.sql",
     "deploy/postgresql/20261220234100_job_migration_job_observations.sql",
     "deploy/postgresql/20261220234200_job_migration_broker_work.sql",
+    "docs/deployment/cnpg-writer-fence.md",
     "docs/deployment/kind-certificates.md",
     "examples/config-secret-postgres/README.md",
     "examples/config-secret-postgres/config.go",

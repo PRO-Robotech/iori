@@ -291,6 +291,25 @@ func (a *cnpgKindWriterFenceAuthority) ServeHTTP(w http.ResponseWriter, r *http.
 	_, _ = w.Write(body)
 }
 
+// verifiedStart validates the epoch carried on the wire. Only the
+// controller reads the corresponding Kubernetes object and source digest.
+func (epoch cnpgKindWriterFenceEpoch) verifiedStart(profile cnpgKindWriterFenceProfile) (time.Time, error) {
+	var empty [sha256.Size]byte
+	auditPin, auditErr := ownerFingerprint(epoch.ConfigurationSHA256)
+	start, startErr := time.Parse(time.RFC3339Nano, epoch.ProcessStart)
+	covered, coveredErr := time.Parse(time.RFC3339Nano, epoch.CoveredFrom)
+	ns := epoch.Namespace
+	if auditErr != nil || auditPin == empty || startErr != nil || start.IsZero() ||
+		coveredErr != nil || covered.Before(start) || covered.After(time.Now()) || epoch.Version != 1 || epoch.APIServer != profile.APIServer ||
+		epoch.Node.Name != profile.ControlPlaneNode || !jwsv1.ValidJTI(epoch.Node.UID) || epoch.Node.UID == epoch.APIServer.UID ||
+		ns.InstallationID != "iori-mvp" || ns.Name != "prt-cnpg" || ns.ClusterID != "iori-kind" || !jwsv1.ValidJTI(ns.UID) ||
+		ns.AccountID != "" || ns.ProjectID != "" || ns.EnvironmentID != "" || ns.ApplicationID != "" ||
+		epoch.CreateWebhookName != dbordereffect.CNPGKindWriterFenceWebhook {
+		return time.Time{}, dborderowner.ErrDenied
+	}
+	return start, nil
+}
+
 func (a *cnpgFenceController) open(ctx context.Context) (*dbordereffect.CNPGKindWriterFence, [sha256.Size]byte, error) {
 	var empty [sha256.Size]byte
 	token, err := a.credentials(ctx)
@@ -306,19 +325,12 @@ func (a *cnpgFenceController) open(ctx context.Context) (*dbordereffect.CNPGKind
 		decodeStrictJSON([]byte(record.Data["authority.json"]), &epoch, cnpgKindFenceEpochRecord) != nil {
 		return nil, empty, dborderowner.ErrDenied
 	}
-	auditPin, auditErr := ownerFingerprint(epoch.ConfigurationSHA256)
 	sourcePin, sourceErr := ownerFingerprint(record.Data["source.sha256"])
-	start, startErr := time.Parse(time.RFC3339Nano, epoch.ProcessStart)
-	covered, coveredErr := time.Parse(time.RFC3339Nano, epoch.CoveredFrom)
-	ns := epoch.Namespace
-	if auditErr != nil || auditPin == empty || sourceErr != nil || sourcePin == empty || startErr != nil || start.IsZero() ||
-		coveredErr != nil || covered.Before(start) || covered.After(time.Now()) || epoch.Version != 1 || epoch.APIServer != a.profile.APIServer ||
-		epoch.Node.Name != a.profile.ControlPlaneNode || !jwsv1.ValidJTI(epoch.Node.UID) || epoch.Node.UID == epoch.APIServer.UID ||
-		ns.InstallationID != "iori-mvp" || ns.Name != "prt-cnpg" || ns.ClusterID != "iori-kind" || !jwsv1.ValidJTI(ns.UID) ||
-		ns.AccountID != "" || ns.ProjectID != "" || ns.EnvironmentID != "" || ns.ApplicationID != "" ||
-		epoch.CreateWebhookName != dbordereffect.CNPGKindWriterFenceWebhook {
+	start, startErr := epoch.verifiedStart(a.profile)
+	if sourceErr != nil || sourcePin == empty || startErr != nil {
 		return nil, empty, dborderowner.ErrDenied
 	}
+	ns := epoch.Namespace
 	peer, err := a.configMap(ctx, token, cnpgKindFencePinsRecord)
 	if err != nil {
 		return nil, empty, err
@@ -367,11 +379,11 @@ func (a *cnpgFenceController) open(ctx context.Context) (*dbordereffect.CNPGKind
 }
 
 func (a *cnpgFenceController) credentials(ctx context.Context) (string, error) {
-	raw, err := readMaterial(a.tokenFile, 16<<10, true)
+	raw, err := readEffectTokenMaterial(a.tokenFile, readProjectedKubernetesToken)
+	defer clear(raw)
 	if err != nil || ctx.Err() != nil {
 		return "", dborderowner.ErrUnavailable
 	}
-	defer clear(raw)
 	token := strings.TrimSuffix(string(raw), "\n")
 	if !cnpgKindWriterFenceBearer.MatchString(token) {
 		return "", dborderowner.ErrUnavailable
