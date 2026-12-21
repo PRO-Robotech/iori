@@ -457,7 +457,9 @@ def v74_inputs():
 
 
 def v74_source_bytes(path):
-    inputs = v77_inputs() | v76_inputs() | v75_inputs() | v74_inputs()
+    # A delta stores only changed files. Preserve the newest archived
+    # baseline even when all older releases used the identical bytes.
+    inputs = v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs() | v74_inputs()
     return inputs[path] if path in inputs else (SCRIPTS.parent / path).read_bytes()
 
 
@@ -2425,10 +2427,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         self.assertIn("docs/deployment/project-file.md", assets)
         for name, entry in assets.items():
             with self.subTest(name=name):
-                # The v77 walkthrough replaced the old project guide. Use the
-                # byte-pinned guide restored by the v76 fixture for older releases.
-                content = (v76_inputs()[name] if name == "docs/deployment/project-file.md"
-                           else (SCRIPTS.parent / name).read_bytes())
+                content = v74_source_bytes(name)
                 self.assertEqual((self.bundle / name).read_bytes(), content)
                 self.assertEqual(entry, {"path": name, "sha256": hashlib.sha256(content).hexdigest()})
         result = self.verify()
@@ -2656,7 +2655,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         for name, mode in V29_SITE_ASSETS.items():
             with self.subTest(asset=name):
                 artifact = self.bundle / name
-                original = (SCRIPTS.parent / name).read_bytes()
+                original = v74_source_bytes(name)
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, mode)
                 self.assertEqual(self.metadata["siteAssets"][name], {
@@ -2676,7 +2675,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         for name, mode in V33_PROJECT_BUILD_ASSETS.items():
             with self.subTest(asset=name):
                 artifact = self.bundle / name
-                original = (SCRIPTS.parent / name).read_bytes()
+                original = v74_source_bytes(name)
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, mode)
                 self.assertEqual(self.metadata["siteAssets"][name], {
@@ -2710,7 +2709,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         for name, mode in V35_ADMISSION_ASSETS.items():
             with self.subTest(asset=name):
                 artifact = self.bundle / name
-                original = (SCRIPTS.parent / name).read_bytes()
+                original = v74_source_bytes(name)
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, mode)
                 self.assertEqual(self.metadata["siteAssets"][name], {
@@ -6771,6 +6770,24 @@ class ReleaseComponentsV79Test(ReleaseComponentsFixture):
         self.assertNotEqual(current, archived)
         self.downgrade_to_v78()
         self.assert_packaged_renderer(archived)
+
+    def test_v79_publisher_and_archived_publisher_each_match_their_inputs(self):
+        path = "scripts/publish-project-image.sh"
+        current = (SCRIPTS.parent / path).read_bytes()
+        archived = v78_inputs()[path]
+        self.assertNotEqual(current, archived)
+        self.assertIn(b"IORI_BUILD_REGISTRY_TLS_DIR", current)
+        for version, expected in ((79, current), (78, archived)):
+            with self.subTest(version=version):
+                if version == 78:
+                    self.downgrade_to_v78()
+                self.assertEqual(self.metadata["version"], version)
+                self.assertEqual((self.bundle / path).read_bytes(), expected)
+                self.assertEqual((self.bundle / path).stat().st_mode & 0o777, 0o755)
+                self.assertEqual(self.metadata["siteAssets"][path],
+                                 {"path": path, "sha256": hashlib.sha256(expected).hexdigest()})
+                verification = self.verify()
+                self.assertEqual(verification.returncode, 0, verification.stderr)
 
     def test_v79_retires_remote_execution_without_dropping_native_journals(self):
         self.assertEqual(self.metadata["version"], 79)
