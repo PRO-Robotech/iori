@@ -144,6 +144,7 @@ RENDERABLE_IMAGES = {
     77: V32_IMAGES | {"iori-admin"},
     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
     79: (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}) | {"iori-admin", "iori-notes"},
+    80: (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}) | {"iori-admin", "iori-notes"},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -207,6 +208,7 @@ NATIVE_COMPONENTS = {
     77: V17_NATIVE_COMPONENTS - {"iori-admin"},
     78: V17_NATIVE_COMPONENTS - {"iori-admin"},
     79: V17_NATIVE_COMPONENTS - {"iori-admin"},
+    80: V17_NATIVE_COMPONENTS - {"iori-admin"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"

@@ -160,7 +160,7 @@ func executeAppOnboarding(ctx context.Context, session profileSession, catalog *
 	if err != nil {
 		return appOnboardingError(ctx, stderr, "checking the registered environment", meta, err, repeat)
 	}
-	assignment, meta, err := assignFirstApply(ctx, session, target, plan.accounts.ControllerID, prefix+"-assignment.json", stderr)
+	assignment, meta, err := assignFirstApply(ctx, session, target, plan.accounts.ControllerID, prefix+"-assignment.json", 0, stderr)
 	if err != nil {
 		return appOnboardingError(ctx, stderr, "requesting the first controller assignment", meta, err,
 			fmt.Sprintf("Check get assignment --env env/%s. %s", target.EnvironmentID, repeat))

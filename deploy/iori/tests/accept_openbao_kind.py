@@ -341,6 +341,26 @@ WAITING_STATES = {
 
 REPLAY_RESULTS = {"wait", "ready", "attempt_failed", "superseded"}
 REPLAY_STATES = WAITING_STATES | {"spec_absent", "ready", "needs_intervention", "superseded"}
+JOB_APPLY_STAGE = re.compile(
+    rb"First deployment stopped while (preparing the deployment|reserving the environment|checking the environment grants|"
+    rb"confirming the registration|checking the environment declaration|checking for an existing controller assignment before saving the Job|"
+    rb"validating the declaration in the new environment|saving revision 1|reporting the saved Job|requesting the first controller assignment for the saved Job|"
+    rb"checking the first revision status|waiting for revision readiness)\."
+)
+JOB_APPLY_INTENT = re.compile(
+    rb"Iori intent file /(?:[a-zA-Z0-9_.-]+/)+apply-[a-f0-9]{64}"
+    rb"(?P<declaration>-[a-f0-9]{64})?-(?P<kind>environment|revision|assignment)\.json"
+)
+JOB_APPLY_NOTICE = re.compile(
+    rb"(?:Iori reservation operation ior[0-9a-hjkmnp-tv-z]{17}|"
+    rb"Submitting grant step iori\.(?:operator/usr|controller/sva)[0-9a-hjkmnp-tv-z]{17} for Project prj[0-9a-hjkmnp-tv-z]{17}|"
+    rb"Kaname project grant operation iop[0-9a-hjkmnp-tv-z]{17}|"
+    rb"Check iori\.(?:operator|controller) with get grant/acb[0-9a-hjkmnp-tv-z]{17} --project prj[0-9a-hjkmnp-tv-z]{17}|"
+    rb"Iori is about to send the write\. Save this operation ID to check the outcome after reconnecting as the same user\.|"
+    rb"A missing operation leaves the outcome unknown while the request may still be running\.|"
+    rb"If the console disconnects, sign in again as the same user and run these commands\.|"
+    rb"  operation get --id ior[0-9a-hjkmnp-tv-z]{17}|  status --env ien-[0-9a-hjkmnp-tv-z]{17} --revision 1)"
+)
 
 
 class AcceptanceFailure(Exception):
@@ -725,6 +745,40 @@ def reservation_reply(body, intent):
     require(isinstance(operation, dict) and operation.get("id") == notice[1].decode("ascii")
             and operation.get("done") is True and "error" not in operation and "error" not in result,
             "reservation notice does not match a successful receipt")
+    return result
+
+
+def first_job_apply_reply(body, confirmation, *, replay):
+    require(body.endswith(b"\n") and b"\r" not in body, "incomplete first Job apply reply")
+    lines = body[:-1].split(b"\n")
+    for line in lines:
+        if stage := JOB_APPLY_STAGE.fullmatch(line):
+            raise AcceptanceFailure("first Job apply stopped while " + stage[1].decode("ascii"))
+    require(lines[-1].startswith(b"{") and lines[-1].endswith(b"}"), "first Job apply has no result")
+    result = console_json_object(lines[-1])
+    env, operation = result.get("environmentId"), result.get("operationId")
+    require(set(result) == {"environmentId", "operationId", "revision", "state", "result"}
+            and catalog_id(env, r"ien-[0-9a-hjkmnp-tv-z]{17}") and catalog_id(operation, CATALOG_OPERATION_ID)
+            and type(result["revision"]) is int and result["revision"] == 1
+            and result["state"] == result["result"] == "ready", "first Job apply did not return Ready for revision 1")
+    receipt = f"Iori accepted operation {operation} for environment {env} at revision 1.".encode()
+    steps = []
+    for line in lines[:-1]:
+        if line == receipt:
+            steps.append(b"saved")
+        elif intent := JOB_APPLY_INTENT.fullmatch(line):
+            kind = intent["kind"]
+            require(intent["declaration"] == (None if kind == b"environment" else b"-" + confirmation.encode()),
+                    "first Job apply used a journal from a different confirmation")
+            steps.append(kind)
+        else:
+            state = re.fullmatch(rb"Revision 1 is ([a-z_]+)\.", line)
+            require(JOB_APPLY_NOTICE.fullmatch(line) or (state is not None and state[1].decode() in WAITING_STATES),
+                    "unexpected first Job apply output")
+    # cliwait reports intermediate states on stderr. The terminal Ready
+    # result is the exact JSON object validated above.
+    expected = [b"saved"] if replay else [b"environment", b"revision", b"saved", b"assignment"]
+    require(steps == expected, "first Job apply did not verify the saved revision before its assignment or replayed a write")
     return result
 
 
@@ -1565,8 +1619,13 @@ NOTES_SCENARIO = "notes"
 NOTES_MIGRATION_MARKER = "iori-notes migration committed"
 NOTES_MIGRATION_LOG = re.compile(r"[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} "
                                  + re.escape(NOTES_MIGRATION_MARKER))
+JOB_SCENARIO = "job"
+JOB_APPLICATION = "alpine-job"
+JOB_ENVIRONMENT = "one-shot"
+JOB_MANIFEST = "first-job.json"
+JOB_APPLY_TIMEOUT = 600
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation",
-                        "database", NOTES_SCENARIO)
+                        "database", JOB_SCENARIO, NOTES_SCENARIO)
 ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
 ENV_GRANT_SCENARIO = "env-grant"
 DATABASE_SCENARIO = "database"
@@ -3433,11 +3492,15 @@ class Acceptance:
         require(again.get("operation") == confirmation, "registration recovery changed its confirmed operation")
         return result
 
-    def assign_initial_environment(self, console, account, project_id, app, env, *, intent=ASSIGNMENT_INTENT):
+    def assign_initial_environment(self, console, account, project_id, app, env, *, intent=ASSIGNMENT_INTENT,
+                                   expected_revision=None):
+        if expected_revision is not None:
+            require(catalog_id(expected_revision, r"[1-9][0-9]{0,18}"), "invalid expected assignment revision")
+        revision_args = () if expected_revision is None else ("--expected-spec-revision", expected_revision)
         try:
             result = self.command(
                 console, "assign the environment for the first time", "env", "assign", "--env", env,
-                "--controller", KIND_CONTROLLER, "--expected-generation", "0", "--intent-file", intent,
+                "--controller", KIND_CONTROLLER, "--expected-generation", "0", *revision_args, "--intent-file", intent,
                 assignment_intent=intent,
             )
         except AssignmentUnavailable as error:
@@ -3592,7 +3655,7 @@ class Acceptance:
         # A plain deployment must not create or refresh a Vault session.
         # The worker, catalog, revocation and Notes flows exercise the KV login.
         if portals is None:
-            portals = PORTALS[:2] if self.scenario in ("web", "web-update", "promote", DATABASE_SCENARIO) else PORTALS
+            portals = PORTALS[:2] if self.scenario in ("web", "web-update", "promote", DATABASE_SCENARIO, JOB_SCENARIO) else PORTALS
         self.session_portals = portals
         self.browser = browser
         self.login_expiries.clear()
@@ -3914,6 +3977,8 @@ class Acceptance:
         return operation, grants
 
     def deploy(self, console, project, *, reservation=None):
+        if self.scenario == JOB_SCENARIO:
+            return self.job_trial(console, project)
         if self.scenario == NOTES_SCENARIO:
             return self.notes_trial(console, project)
         project_id, account = project["projectId"], project["accountId"]
@@ -3943,11 +4008,7 @@ class Acceptance:
         if self.scenario == "catalog":
             self.catalog_trial(console, created["initialEnvironment"])
             return
-        source = f"{self.registry}/iori/imports/alpine@{ALPINE_DIGEST}"
-        image = self.command(console, "import and publish the signed OCI manifest", "image", "import",
-                             "--app", app, "--source", source, timeout=265)["image"]
-        require(image == f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{ALPINE_DIGEST}",
-                "published image address or digest differs")
+        image = self.import_alpine(console, account, app)
 
         self.phase("stage the application in the private console")
         web = self.scenario in ("web", "web-update", "account-replay")
@@ -4008,6 +4069,163 @@ class Acceptance:
             return self.verify_deployment_replay(console, created["initialEnvironment"], deployment_receipt)
         if self.scenario == "web-update":
             self.web_update(console, created["initialEnvironment"], image, revision)
+
+    def import_alpine(self, console, account, app):
+        source = f"{self.registry}/iori/imports/alpine@{ALPINE_DIGEST}"
+        image = self.command(console, "import and publish the signed OCI manifest", "image", "import",
+                             "--app", app, "--source", source, timeout=265)["image"]
+        require(image == f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{ALPINE_DIGEST}",
+                "published image address or digest differs")
+        return image
+
+    def job_trial(self, console, project):
+        subject, account, project_id = self.admin_context_identity(console)
+        require((project.get("accountId"), project.get("projectId")) == (account, project_id),
+                "the Job must use the fresh user's personal project")
+        self.use_admin_context(console, account, project_id)
+        reservation, _ = self.reserve_application(console, project, name=JOB_APPLICATION)
+        initial = reservation["response"]["initialEnvironment"]
+        app = initial["applicationId"]
+        registration = self.register_reservation(console, initial, "first.intent.json")
+        require("user:" + registration["operation"]["principalId"] == subject,
+                "the Job application registration belongs to a different user")
+        image = self.import_alpine(console, account, app)
+        run_key = "job-" + secrets.token_hex(16)
+        marker = "iori-" + run_key
+        declaration = {"schemaVersion": "1", "components": [{
+            "componentId": "job", "kind": "job", "image": image, "runKey": run_key,
+            "command": {"values": ["/bin/busybox"]}, "args": {"values": ["echo", marker]},
+        }]}
+        self.phase("stage the single ordinary Job declaration in the private console")
+        console.put(JOB_MANIFEST, {"apiVersion": "iori.kacho.cloud/v1", "kind": "EnvironmentDeployment",
+                                   "metadata": {"application": JOB_APPLICATION, "name": JOB_ENVIRONMENT},
+                                   "spec": declaration})
+        apply = ("apply", "-f", JOB_MANIFEST)
+        plan = self.command(console, "preview the first Job and its exact environment grants",
+                            *apply, "--plan", "-o", "json", notices=None)
+        confirmation = plan.get("confirmGrant")
+        operator = subject.removeprefix("user:")
+        scope = {"accountId": account, "projectId": project_id, "applicationId": app}
+        require(catalog_id(confirmation, r"[a-f0-9]{64}") and plan == {
+            **scope, "newEnvironment": JOB_ENVIRONMENT, "environmentOperatorUserId": operator,
+            "environmentControllerServiceAccountId": KIND_CONTROLLER,
+            "components": [{"name": "job", "kind": "job"}], "confirmGrant": confirmation,
+        }, "the Job plan changed the target, controller, operator or component")
+        confirmed = (*apply, "--confirm-grant", confirmation, "--timeout", f"{JOB_APPLY_TIMEOUT}s", "-o", "json")
+        original = self.confirm_first_job(console, confirmed, confirmation, replay=False)
+        env = original["environmentId"]
+        require(env != initial["environmentId"], "the Job apply reused the application's initial environment")
+        address = {**scope, "environmentId": env}
+        operation = self.command(console, "read the exact saved revision 1 operation",
+                                 "operation", "get", "--id", original["operationId"], "-o", "json", notices=None)
+        receipt = self.verify_replace_receipt({**operation, "revision": "1"}, address, "1", "saved")
+        require(receipt["id"] == original["operationId"] and receipt["principalId"] == operator,
+                "the Job revision belongs to a different operation or user")
+        committed_at = verified_instant(receipt["response"]["committedAt"])
+        first = self.verify_first_job_revision(console, address, declaration, committed_at)
+        repeated = self.confirm_first_job(console, confirmed, confirmation, replay=True)
+        require(repeated == original, "the repeated Job apply changed the environment, operation or revision")
+        final = self.verify_first_job_revision(console, address, declaration, committed_at)
+        require(final[:2] == first[:2], "the repeated Job apply changed the saved declaration or completion")
+        self.verify_first_job_audit(console, address, receipt, committed_at)
+        self.verify_first_job_logs(console, env, marker, committed_at, final[2])
+
+    def confirm_first_job(self, console, args, confirmation, *, replay):
+        phase = "repeat the confirmed first Job in the same console" if replay else "confirm and wait for the first Job"
+        self.phase(phase)
+        self.ensure_sign_in(console, self.session_portals)
+        console.command(*args)
+        return first_job_apply_reply(console.reply_body(timeout=JOB_APPLY_TIMEOUT + 15), confirmation, replay=replay)
+
+    def verify_first_job_revision(self, console, address, declaration, committed_at):
+        env = address["environmentId"]
+        snapshot = self.command(console, "read back the saved Job declaration", "spec", "show", "--env", env,
+                                "--revision", "1")
+        digest = snapshot.get("specDigest")
+        require(snapshot.get("revision") == "1" and snapshot.get("spec") == declaration
+                and catalog_id(digest, r"sha256:[0-9a-f]{64}"), "saved Job differs from the confirmed declaration")
+        history = self.replay_history(console, env)
+        require(len(history) == 1 and isinstance(history[0], dict)
+                and history[0].get("revision") == "1" and history[0].get("specDigest") == digest
+                and verified_instant(history[0].get("createdAt")) == committed_at, "the Job did not retain exactly revision 1")
+
+        status = self.command(console, "verify Ready and the successful Job outcome", "status", "--env", env,
+                              "--revision", "1", notices=None)
+        require(status.get("address") == address and status.get("revision") == status.get("desiredRevision") == "1"
+                and status.get("currentAssignmentGeneration") == "1"
+                and status.get("state") == status.get("result") == "ready", "the Job status did not confirm Ready on revision 1")
+        run_key = declaration["components"][0]["runKey"]
+        completion = None
+        for field in ("lastObservation", "lastVerified"):
+            evidence = status.get(field)
+            require(isinstance(evidence, dict) and evidence.get("assignmentGeneration") == "1"
+                    and evidence.get("specRevision") == "1" and evidence.get("readyComponents") == ["job"],
+                    "the Job status evidence belongs to a different revision, assignment or component")
+            components = evidence.get("components")
+            require(isinstance(components, list) and len(components) == 1 and isinstance(components[0], dict),
+                    "the Job status did not report exactly one component")
+            component = components[0]
+            images = component.get("observedImages")
+            require(component.get("componentId") == component.get("kind") == "job"
+                    and component.get("state") == "succeeded" and component.get("runKey") == run_key
+                    and component.get("expectedImageDigest") == ALPINE_DIGEST
+                    and isinstance(images, list) and len(images) == 1 and isinstance(images[0], dict)
+                    and images[0].get("imageDigest") == ALPINE_DIGEST
+                    and catalog_id(images[0].get("runtimeImageDigest"), r"sha256:[0-9a-f]{64}"),
+                    "the status did not prove that the exact Job run and image succeeded")
+            observed_at = verified_instant(evidence.get("observedAt"))
+            completed_at = verified_instant(component.get("jobCompletedAt"))
+            # The Kubernetes Job completion timestamp is only precise to the second.
+            require(committed_at.replace(microsecond=0) <= completed_at <= observed_at
+                    and completion in (None, completed_at),
+                    "the Job status changed the completion time or reported it outside the run")
+            completion = completed_at
+        return digest, completion, observed_at
+
+    def verify_first_job_audit(self, console, address, operation, committed_at):
+        audit = self.command(console, "verify the Job revision was recorded before its only controller assignment",
+                             "audit", "list", "--env", address["environmentId"], "--page-size", "100", notices=None)
+        events = audit.get("auditEvents")
+        require(set(audit) == {"auditEvents"} and isinstance(events, list)
+                and all(isinstance(event, dict) and event.get("address") == address for event in events),
+                "the Job audit history is incomplete or changed scope")
+        writes = [event for event in events if event.get("action") == "ReplaceSpec"]
+        assignments = [event for event in events if event.get("action") == "AssignController"]
+        require(len(writes) == len(assignments) == 1, "the Job must have one revision write and one controller assignment")
+        written, assigned = writes[0], assignments[0]
+        require(written.get("operationId") == operation["id"] and written.get("revision") == "1"
+                and written.get("outcome") == "saved" and verified_instant(written.get("eventAt")) == committed_at
+                and assigned.get("outcome") == "requested" and assigned.get("assignmentGeneration") == "1"
+                and written.get("subjectId") == assigned.get("subjectId") == operation["principalId"]
+                and committed_at < verified_instant(assigned.get("eventAt")),
+                "the Job audit does not confirm the exact revision and initial assignment in order")
+
+    def verify_first_job_logs(self, console, env, marker, committed_at, observed_at):
+        start, end, limit = int(committed_at.timestamp()), int(observed_at.timestamp()) + 1, 20
+        require(0 < start < end <= start + 900, "invalid first Job application log window")
+        args = ("logs", "env/" + env, "--source", "app", "--start", str(start), "--end", str(end),
+                "--limit", str(limit), "-o", "json")
+        deadline = time.monotonic() + 210
+        message = "timed out waiting for the first Job stdout marker through Iori"
+        while (remaining := end - time.time()) > 0:
+            time.sleep(min(remaining, seconds_left(deadline, message)))
+        while True:
+            page = self.command(console, "read the first Job stdout through Iori", *args, notices=None,
+                                timeout=min(45, seconds_left(deadline, message)))
+            events = page.get("events")
+            require(set(page) == {"start", "end", "limit", "events"}
+                    and (page["start"], page["end"], page["limit"]) == (start, end, limit)
+                    and all(type(page[key]) is int for key in ("start", "end", "limit"))
+                    and isinstance(events, list) and len(events) <= 1, "unexpected first Job application log page")
+            if events:
+                event = events[0]
+                require(isinstance(event, dict) and set(event) == {"podName", "container", "stream", "timestamp", "message"}
+                        and catalog_id(event["podName"], r"iori-job-[a-z0-9]+(?:-[a-z0-9]+)?")
+                        and event["container"] == "app" and event["stream"] == "stdout" and event["message"] == marker
+                        and committed_at <= verified_instant(event["timestamp"]) <= observed_at,
+                        "the first Job log did not contain the exact stdout marker in its run window")
+                return
+            time.sleep(min(5, seconds_left(deadline, message)))
 
     def verify_project_readers(self, console, project, grants):
         # A binding is a grant record. The follow-up app registration and
@@ -5506,7 +5724,8 @@ class Acceptance:
         }]}, "rendered migration does not target the exact Notes image and database registration")
         self.apply_notes(console, job, "migration", "1", "--if-empty")
         account, project, app = (address[key] for key in ("accountId", "projectId", "applicationId"))
-        self.assign_initial_environment(console, account, project, app, job_env, intent=SECOND_ASSIGNMENT_INTENT)
+        self.assign_initial_environment(console, account, project, app, job_env, intent=SECOND_ASSIGNMENT_INTENT,
+                                        expected_revision="1")
         require(self.wait_notes_assignment(console, job) == controller, "Notes source and Job use different controllers")
         snapshot = self.command(console, "read the exact saved migration declaration",
                                 "spec", "show", "--env", job_env, "--revision", "1")
@@ -6458,7 +6677,7 @@ def arguments():
     parser.add_argument("--notes-source", metavar="IMAGE",
                         help="test a pinned Notes image with notes, or append it after the packaged Notes trial in all")
     parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
-                        default="worker", help="one trial, or all nine standard trials in order plus an optional project build")
+                        default="worker", help="one trial, or all ten standard trials in order plus an optional project build")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")

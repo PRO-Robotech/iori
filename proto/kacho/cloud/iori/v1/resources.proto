@@ -325,6 +325,8 @@ message SpecSnapshot {
 message AssignmentInput {
   string controller_subject_id = 1;
   optional int64 expected_generation = 2;
+  // When supplied, the current specification must still have this positive revision.
+  optional int64 expected_spec_revision = 3;
 }
 
 message AssignmentEntry {

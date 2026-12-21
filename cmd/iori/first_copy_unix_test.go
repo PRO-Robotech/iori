@@ -28,7 +28,8 @@ const firstCopyTestCommand = "copy env/" + copySourceEnv + " --revision 5 --to a
 func TestFirstCopyOptionsAndDestinationChoices(t *testing.T) {
 	var help, stderr bytes.Buffer
 	if code := showHelp([]string{"copy"}, attachedConsoleHelp, &help, &stderr); code != 0 ||
-		!strings.Contains(help.String(), "(--plan | --confirm-grant PLAN)") || !strings.Contains(help.String(), "--into env/DEST") {
+		!strings.Contains(help.String(), "(--plan | --confirm-grant PLAN)") || !strings.Contains(help.String(), "--into env/DEST") ||
+		!strings.Contains(help.String(), "Save revision 1 with deploy --if-empty, then request the first controller assignment") {
 		t.Fatal("missing first copy or staged copy help")
 	}
 	for _, suffix := range []string{

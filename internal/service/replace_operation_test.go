@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/replaceoperation"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -100,13 +101,26 @@ func TestReplaceSpecOperationCanBeReadAfterLostResponse(t *testing.T) {
 	if _, err := read(actor, candidate); err == nil || repo.replaces != 1 {
 		t.Fatalf("revoked caller got a receipt or caused a write: %v", err)
 	}
+	t.Run("assignment_conflict_on_first_job", func(t *testing.T) {
+		grants = true
+		repo.replaceErr = store.ErrAssignmentConflict
+		job := proto.CloneOf(input)
+		component := job.Input.Spec.Components[0]
+		component.Kind, component.Replicas, component.RunKey = "job", nil, proto.String("first")
+		next := WithAttempt(t.Context(), actor, "job-request", "f3fd6078-6d70-4a07-93fe-b35061be932a", store.PublicAudience)
+		result, err := svc.ReplaceSpec(next, job)
+		if result != nil || !apierror.IsAssignmentConflict(status.Convert(err)) || repo.replaces != 2 || repo.receipt.ID != candidate {
+			t.Fatalf("first Job against a conflicting assignment returned %v (%v)", result, err)
+		}
+	})
 }
 
 type replaceOperationRepository struct {
 	Repository
-	env      store.Environment
-	receipt  *store.Receipt
-	replaces int
+	env        store.Environment
+	receipt    *store.Receipt
+	replaces   int
+	replaceErr error
 }
 
 func (r *replaceOperationRepository) GetEnvironment(context.Context, string) (store.Environment, error) {
@@ -128,6 +142,9 @@ func (r *replaceOperationRepository) Replace(_ context.Context, request store.Re
 	decision, err := decide(nil, nil)
 	if err != nil {
 		return nil, err
+	}
+	if r.replaceErr != nil {
+		return nil, r.replaceErr
 	}
 	r.receipt = &store.Receipt{
 		ID: request.OperationID, Key: request.Key, RPC: store.ReplaceSpecRPC, Result: store.ResultSaved, Revision: 1,

@@ -414,6 +414,121 @@ func TestW3StoreJobRuns(t *testing.T) {
 		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.audit_events WHERE environment_id = 'orders-env'`)
 		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.spec_heads WHERE environment_id = 'orders-env' AND revision = 2`)
 	})
+
+	t.Run("first_job_and_initial_workload_placement_are_mutually_exclusive", func(t *testing.T) {
+		newTarget := func(t *testing.T, name string) Address {
+			t.Helper()
+			address := Address{target.AccountID, target.ProjectID, target.ApplicationID, name}
+			if _, err := admin.Exec(t.Context(), `INSERT INTO iori.environments
+				(account_id, project_id, application_id, environment_id, name, confirmed)
+				VALUES ($1,$2,$3,$4,$4,true)`, address.args()...); err != nil {
+				t.Fatal(err)
+			}
+			return address
+		}
+		snapshot := func(t *testing.T, component *ioriv1.ComponentSpec) *Snapshot {
+			t.Helper()
+			normalized, err := spec.NormalizeV1(&ioriv1.ApplicationSpec{
+				SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{component},
+			}, spec.Version3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &Snapshot{NormalizationVersion: spec.Version3, Digest: normalized.Digest, Spec: normalized.JSON,
+				ComponentFingerprints: normalized.ComponentFingerprints}
+		}
+		workloadAssignment := func(address Address, home string) AssignmentRequest {
+			request := assignmentFixtureRequest(address, "installation-controller", address.EnvironmentID+"-workload", 0)
+			request.InitialWorkloadPlacement = true
+			request.ControllerHomeAccountID = home
+			request.Targets, request.TargetsDigest, _ = CanonicalFenceTargets([]FenceTarget{{Kind: "workloads", TargetID: "initial-workload"}})
+			return request
+		}
+		assertCounts := func(t *testing.T, address Address, want [5]int) {
+			t.Helper()
+			var counts [5]int
+			err := admin.QueryRow(t.Context(), `SELECT
+				(SELECT count(*) FROM iori.spec_heads WHERE environment_id=$1),
+				(SELECT count(*) FROM iori.spec_revisions WHERE environment_id=$1),
+				(SELECT count(*) FROM iori.job_runs WHERE environment_id=$1),
+				(SELECT count(*) FROM iori.operation_receipts WHERE environment_id=$1),
+				(SELECT count(*) FROM iori.audit_events WHERE environment_id=$1)`,
+				address.EnvironmentID).Scan(&counts[0], &counts[1], &counts[2], &counts[3], &counts[4])
+			if err != nil || counts != want {
+				t.Fatalf("head, revisions, runs, receipts and audit for %s = %v, want %v: %v", address.EnvironmentID, counts, want, err)
+			}
+		}
+		const home = "installation-home"
+		ordinary := job("task", "confirmed", "run")
+		migration := proto.CloneOf(ordinary)
+		migration.DatabaseMigration = &ioriv1.JobDatabaseMigration{
+			EnvironmentId: "ien-0123456789abcdefg", RequestId: "postgres", RegisteredVersion: "initial-1796389931234567",
+		}
+		worker := &ioriv1.ComponentSpec{ComponentId: "task", Kind: "worker", Image: jobRunsFixtureImage}
+		for _, test := range []struct {
+			name      string
+			component *ioriv1.ComponentSpec
+			placement string
+			conflict  bool
+		}{
+			{"ordinary-job", ordinary, "installation", true},
+			{"migration-job", migration, "installation", true},
+			{"worker", worker, "installation", false},
+			{"web", jobRunsFixtureWeb("task", 1), "installation", false},
+			{"existing-plan", ordinary, "generic", false},
+			{"home-plan", ordinary, "home", false},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				address := newTarget(t, "placement-"+test.name)
+				candidate := snapshot(t, test.component)
+				state, err := repo.ReadAssignment(t.Context(), address)
+				if err != nil || state.Current != nil || state.Latest != nil {
+					t.Fatalf("first writer must start from a fresh empty Environment: %+v (%v)", state, err)
+				}
+				request := workloadAssignment(address, home)
+				switch test.placement {
+				case "generic":
+					request = assignmentFixtureRequest(address, "external-controller", address.EnvironmentID+"-generic", 0)
+				case "home":
+					request = workloadAssignment(address, "")
+				}
+				if receipt, err := repo.RequestAssignment(t.Context(), request); err != nil || receipt.AssignmentGeneration != 1 {
+					t.Fatalf("place controller between original read and declaration write: %+v (%v)", receipt, err)
+				}
+				key := address.EnvironmentID + "-write"
+				if test.conflict {
+					if receipt, err := replace(t, address, 0, key, "request-"+key, candidate); receipt != nil || !errors.Is(err, ErrAssignmentConflict) {
+						t.Fatalf("first Job after workload placement = %+v (%v)", receipt, err)
+					}
+					assertCounts(t, address, [5]int{0, 0, 0, 1, 1})
+					return
+				}
+				saveFixture(t, address, 0, key, candidate, ResultSaved)
+			})
+		}
+
+		t.Run("job_commits_first_and_receipt_replays_after_assignment", func(t *testing.T) {
+			address := newTarget(t, "placement-job-first")
+			stale := workloadAssignment(address, home)
+			candidate := snapshot(t, ordinary)
+			saved := saveFixture(t, address, 0, "placement-job-first-write", candidate, ResultSaved)
+			if receipt, err := repo.RequestAssignment(t.Context(), stale); receipt != nil || !errors.Is(err, ErrRevisionConflict) {
+				t.Fatalf("stale workload assignment after first Job = %+v (%v)", receipt, err)
+			}
+			request := assignmentFixtureRequest(address, "installation-controller", "placement-job-first-assign", 0)
+			request.ExpectedRevision, request.ExpectedSpecDigest = 1, candidate.Digest
+			request.InitialJobComponent, request.ControllerHomeAccountID = ordinary.GetComponentId(), home
+			request.Targets, request.TargetsDigest, _ = CanonicalFenceTargets([]FenceTarget{{Kind: "jobs", TargetID: "native-jobs"}})
+			if receipt, err := repo.RequestAssignment(t.Context(), request); err != nil || receipt.AssignmentGeneration != 1 {
+				t.Fatalf("first Job placement = %+v (%v)", receipt, err)
+			}
+			replayed := saveFixture(t, address, 0, "placement-job-first-write", candidate, ResultSaved)
+			if replayed.ID != saved.ID || replayed.Revision != saved.Revision || !replayed.CommittedAt.Equal(saved.CommittedAt) {
+				t.Fatalf("placement changed first receipt: saved=%+v replayed=%+v", saved, replayed)
+			}
+			assertCounts(t, address, [5]int{1, 1, 1, 2, 2})
+		})
+	})
 }
 
 const jobRunsFixtureImage = "registry.example/fixture@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

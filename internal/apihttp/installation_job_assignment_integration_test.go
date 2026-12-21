@@ -159,10 +159,17 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 			`","image":"registry.example.com/shop/catalog@sha256:` + strings.Repeat("a", 64) + `"}]}`
 	}
 	replace(job("first"), "first")
-	assign := func() httpResult {
-		return callHTTP(ctx, public.Client(), public.URL, http.MethodPost, assignPath,
-			`{"controllerSubjectId":"controller-a","expectedGeneration":"0"}`, "installation-job-assignment", fixtureToken)
+	assignRevision := func(revision string) httpResult {
+		t.Helper()
+		body := `{"controllerSubjectId":"controller-a","expectedGeneration":"0"`
+		if revision != "" {
+			body += `,"expectedSpecRevision":"` + revision + `"`
+		}
+		return callHTTP(ctx, public.Client(), public.URL, http.MethodPost, assignPath, body+"}", "installation-job-assignment", fixtureToken)
 	}
+	assign := func() httpResult { return assignRevision("1") }
+	assignRevision("0").fail(t, http.StatusBadRequest, codes.InvalidArgument, "BAD_REQUEST")
+	assignRevision("2").fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
 	authorities.denyTarget.Store(true)
 	assign().fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
 	authorities.denyTarget.Store(false)
@@ -193,6 +200,13 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 		t.Fatalf("Job target disclosed to another controller: %v", err)
 	}
 	replace(job("second"), "second")
+	assignRevision("2").fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+	assignRevision("").fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+	replayedAfterChange := new(operation.Operation)
+	assign().decode(t, replayedAfterChange)
+	if !proto.Equal(assignment, replayedAfterChange) {
+		t.Fatal("replay after a specification change did not recover the first assignment")
+	}
 	submit := func(key string, report *ioriv1.ReportAssignmentBarrierRequest) error {
 		_, err := controller.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "installation-"+key), report)
 		return err

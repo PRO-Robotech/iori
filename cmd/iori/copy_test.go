@@ -210,7 +210,7 @@ func TestCopyCLIAppUsesTheSelectedEnvironmentAndReportsNameConflicts(t *testing.
 	mu.Unlock()
 	conflictPath := filepath.Join(dir, "conflict.json")
 	out, diag := executeCopyTestCommand(t, 6, append(args, "--intent-file", conflictPath)...)
-	if out != "" || !strings.Contains(diag, "different destination name") {
+	if out != "" || !strings.Contains(diag, "resume with the original intent") || !strings.Contains(diag, "Keep the same name") {
 		t.Fatal("a name conflict reused an existing destination or lacked a next step")
 	}
 	executeCopyTestCommand(t, 6, "resume", "--intent-file", conflictPath)
@@ -358,6 +358,18 @@ func TestCopyCLIRecoveryGuidanceUsesTheDestinationAndOriginalRevision(t *testing
 		if err := writeCopyReport(&out, cmd, report); err != nil || !strings.Contains(out.String(), want) {
 			t.Errorf("missing exact %s continuation: %v", phase, err)
 		}
+	}
+	report.saveJobBeforeAssignment = true
+	report.Phase = "prepared"
+	var out bytes.Buffer
+	if err := writeCopyReport(&out, cmd, report); err != nil {
+		t.Fatal(err)
+	}
+	deploy := strings.Index(out.String(), "deploy --env env/"+reservationEnv+" --spec PATH --if-empty\n")
+	assign := strings.Index(out.String(), "env assign --env env/"+reservationEnv+" --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --expected-spec-revision 1")
+	watch := strings.Index(out.String(), "status env/"+reservationEnv+" --revision 1 --watch")
+	if deploy < 0 || assign <= deploy || watch <= assign {
+		t.Fatalf("the first Job must be saved before assignment and status watch: %q", &out)
 	}
 }
 

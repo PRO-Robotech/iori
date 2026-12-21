@@ -1,0 +1,80 @@
+{
+  "source": "1a22314bff9253855a95e5d76b7e38dc96277573",
+  "kindUID": "02e4de54-9843-4a77-8014-e0efce3c00e9",
+  "cluster": "iam-rollout",
+  "ci": 50880797510,
+  "archive": "80e31a2a65d6faa4c1cd6650f7dd27a5fb0e439fdd5abc954dceb13f08b07221",
+  "deployed": [
+    {
+      "namespace": "prt-cert-manager",
+      "name": "cert-manager",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T22:48:32+03:00",
+      "finish": "2026-12-21T22:48:46+03:00"
+    },
+    {
+      "namespace": "prt-trust-manager",
+      "name": "trust-manager",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T22:48:54+03:00",
+      "finish": "2026-12-21T22:49:04+03:00"
+    },
+    {
+      "namespace": "prt-openbao",
+      "name": "openbao",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T23:04:56+03:00",
+      "finish": "2026-12-21T23:08:11+03:00"
+    },
+    {
+      "namespace": "prt-cnpg",
+      "name": "cnpg",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T23:08:14+03:00",
+      "finish": "2026-12-21T23:08:47+03:00"
+    },
+    {
+      "namespace": "prt-zot",
+      "name": "zot",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T23:08:50+03:00",
+      "finish": "2026-12-21T23:09:05+03:00"
+    },
+    {
+      "namespace": "prt-envoy",
+      "name": "envoy",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T23:09:08+03:00",
+      "finish": "2026-12-21T23:09:18+03:00"
+    },
+    {
+      "namespace": "prt-observability",
+      "name": "iori-observability",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T23:09:22+03:00",
+      "finish": "2026-12-21T23:10:07+03:00"
+    },
+    {
+      "namespace": "prt-kyverno",
+      "name": "iori-kyverno",
+      "revision": 1,
+      "status": "deployed",
+      "start": "2026-12-21T23:10:12+03:00",
+      "finish": "2026-12-21T23:10:49+03:00"
+    }
+  ],
+  "failedBootstrap": "prt-kaname/kaname-postgres-1",
+  "cause": "sql-cause.json",
+  "notStarted": [
+    "application-publisher",
+    "iori"
+  ],
+  "completedScenarios": []
+}

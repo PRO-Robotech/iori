@@ -140,7 +140,7 @@ func testNotesMigrationRenderThroughAttachedAdmin(t *testing.T, image, imageFlag
 		return fileRender + fileRender
 	}, func() string {
 		if out.Len() != 0 || strings.Count(diag.String(), "\napply env/"+notesMigrationTestEnv+" -f migration.yaml --if-empty\n") != 2 ||
-			!strings.Contains(diag.String(), "\nenv assign --env env/"+notesMigrationTestEnv+" --controller "+adminProjectControl+" --expected-generation 0\n") ||
+			!strings.Contains(diag.String(), "\nenv assign --env env/"+notesMigrationTestEnv+" --controller "+adminProjectControl+" --expected-generation 0 --expected-spec-revision 1\n") ||
 			!strings.Contains(diag.String(), "\nget assignment --env env/"+notesMigrationTestEnv+"\n") ||
 			!strings.Contains(diag.String(), "\ndatabase migration preview --env env/"+notesMigrationTestEnv+"\n") ||
 			!strings.Contains(diag.String(), "\ndatabase migration approve --env env/"+notesMigrationTestEnv+" --target-digest sha256:DIGEST\n") ||

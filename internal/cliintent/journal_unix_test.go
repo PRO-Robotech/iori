@@ -258,26 +258,30 @@ func TestJournalLockUsesCanonicalIntentAcrossFilenames(t *testing.T) {
 }
 
 func TestJournalConflictRetainsKeyAndOnlyAllowedCorrelation(t *testing.T) {
-	path := filepath.Join(protectedFixtureDir(t), "intent.json")
-	intent := newTestIntent(t)
-	j := createTestJournal(t, path, intent)
-	if err := j.SaveAttempt(Attempt{Conflict: "SPEC_CONFLICT", RequestID: "raw-sensitive-response"}); !errors.Is(err, ErrInvalidAttempt) {
-		t.Fatalf("invalid correlation error = %v", err)
-	}
-	conflict := Attempt{Conflict: "SPEC_CONFLICT", RequestID: testRequestID}
-	if err := j.SaveAttempt(conflict); err != nil {
-		t.Fatal(err)
-	}
-	if err := j.Close(); err != nil {
-		t.Fatal(err)
-	}
-	resumed, err := Open(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resumed.Close()
-	if record := resumed.Record(); record.Attempt == nil || *record.Attempt != conflict || record.IdempotencyKey != intent.IdempotencyKey {
-		t.Fatal("saved conflict did not preserve the original intent")
+	for _, reason := range []string{"SPEC_CONFLICT", "ASSIGNMENT_CONFLICT"} {
+		t.Run(reason, func(t *testing.T) {
+			path := filepath.Join(protectedFixtureDir(t), "intent.json")
+			intent := newTestIntent(t)
+			j := createTestJournal(t, path, intent)
+			if err := j.SaveAttempt(Attempt{Conflict: reason, RequestID: "raw-sensitive-response"}); !errors.Is(err, ErrInvalidAttempt) {
+				t.Fatalf("invalid correlation error = %v", err)
+			}
+			conflict := Attempt{Conflict: reason, RequestID: testRequestID}
+			if err := j.SaveAttempt(conflict); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := Open(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resumed.Close()
+			if record := resumed.Record(); record.Attempt == nil || *record.Attempt != conflict || record.IdempotencyKey != intent.IdempotencyKey {
+				t.Fatal("saved conflict did not preserve the original intent")
+			}
+		})
 	}
 }
 

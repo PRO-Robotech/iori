@@ -162,7 +162,7 @@ func runNotesMigrationRender(ctx context.Context, cmd command, selected selected
 	}
 	env := job.EnvironmentID
 	fmt.Fprintf(stderr, "Apply the migration Job.\napply env/%s -f %s --if-empty\n", env, file)
-	fmt.Fprintf(stderr, "Request the first assignment after saving the Job.\nenv assign --env env/%s --controller %s --expected-generation 0\n", env, controller)
+	fmt.Fprintf(stderr, "Request the first assignment after saving the Job.\nenv assign --env env/%s --controller %s --expected-generation 0 --expected-spec-revision 1\n", env, controller)
 	fmt.Fprintf(stderr, "Check that the assignment is active.\nget assignment --env env/%s\n", env)
 	fmt.Fprintf(stderr, "Inspect the saved Job once assigned. Check that it targets database/%s in env/%s.\n", source, id)
 	fmt.Fprintf(stderr, "database migration preview --env env/%s\n", env)

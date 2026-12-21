@@ -1,0 +1,18 @@
+{
+  "cluster": "iam-rollout",
+  "container": "bootstrap-instance",
+  "database": "kaname",
+  "error": "syntax error at or near \"$\"",
+  "inlineBytes": 1322,
+  "inlineSHA256": "cd74cf16b2ee016f3f63a52575f99e20560487bb8a67d3032556994d5b9ce5ac",
+  "kindUID": "02e4de54-9843-4a77-8014-e0efce3c00e9",
+  "position": 499,
+  "queryTimeUTC": "2026-12-21 20:17:14.361 UTC",
+  "receivedBytes": 1320,
+  "receivedSHA256": "cc9e22e572d1b86027aa8626b1348501309862d774f54e64c621755ebf71b73e",
+  "revision": "1a22314bff9253855a95e5d76b7e38dc96277573",
+  "sourceDelimiterCount": 2,
+  "sqlState": "42601",
+  "statementMatchesAfterKubeletDollarExpansion": true,
+  "targetDoubleDelimiterCount": 0
+}

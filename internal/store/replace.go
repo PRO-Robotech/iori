@@ -194,6 +194,11 @@ func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snaps
 			return nil, errors.New("database request migration is required")
 		}
 	}
+	if base == 0 && initialJobComponent(decision.Snapshot) != "" {
+		if err := checkInitialJobPlacement(ctx, tx, request.Address); err != nil {
+			return nil, err
+		}
+	}
 
 	committedAt, err := databaseCommitTime(ctx, tx)
 	if err != nil {

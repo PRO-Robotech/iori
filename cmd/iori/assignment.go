@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,10 +19,11 @@ var errAssignmentWait = errors.New("Iori assignment recovery returns the request
 
 func parseAssignmentCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	var input ioriclient.AssignmentInput
-	var generation string
+	var generation, revision string
 	flags.StringVar(&input.EnvironmentID, "env", "", "Iori environment ID")
 	flags.StringVar(&input.ControllerSubjectID, "controller", "", "Kaname controller ServiceAccount ID")
 	flags.StringVar(&generation, "expected-generation", "", "current assignment generation, 0 for the first assignment")
+	flags.StringVar(&revision, "expected-spec-revision", "", "require this positive specification revision before assigning")
 	flags.StringVar(&cmd.intentFile, "intent-file", "", "assignment recovery file")
 	if err := flags.parse(args); err != nil {
 		return *cmd, err
@@ -31,13 +31,7 @@ func parseAssignmentCommand(cmd *command, flags *commandFlags, args []string) (c
 	if err := flags.validateOutput(cmd.output, "json"); err != nil {
 		return *cmd, err
 	}
-	var emptyIntentFlag bool
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "intent-file" && cmd.intentFile == "" {
-			emptyIntentFlag = true
-		}
-	})
-	if emptyIntentFlag {
+	if flagWasSet(flags, "intent-file") && cmd.intentFile == "" {
 		return *cmd, errors.New("an explicit Iori intent file flag requires a path")
 	}
 	expected, err := strconv.ParseInt(generation, 10, 64)
@@ -46,6 +40,12 @@ func parseAssignmentCommand(cmd *command, flags *commandFlags, args []string) (c
 	}
 	input.EnvironmentID = resourceArgument("env", input.EnvironmentID)
 	input.ExpectedGeneration = expected
+	if flagWasSet(flags, "expected-spec-revision") {
+		input.ExpectedSpecRevision = parseRevisionNumber(revision)
+		if input.ExpectedSpecRevision == 0 {
+			return *cmd, errors.New("provide a positive Iori specification revision")
+		}
+	}
 	cmd.assignment, err = ioriclient.PrepareAssignment(input)
 	return *cmd, err
 }

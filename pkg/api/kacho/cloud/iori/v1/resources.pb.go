@@ -2715,11 +2715,12 @@ func (x *SpecSnapshot) GetComponentFingerprints() []*ComponentFingerprint {
 }
 
 type AssignmentInput struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	ControllerSubjectId string                 `protobuf:"bytes,1,opt,name=controller_subject_id,json=controllerSubjectId,proto3" json:"controller_subject_id,omitempty"`
-	ExpectedGeneration  *int64                 `protobuf:"varint,2,opt,name=expected_generation,json=expectedGeneration,proto3,oneof" json:"expected_generation,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	ControllerSubjectId  string                 `protobuf:"bytes,1,opt,name=controller_subject_id,json=controllerSubjectId,proto3" json:"controller_subject_id,omitempty"`
+	ExpectedGeneration   *int64                 `protobuf:"varint,2,opt,name=expected_generation,json=expectedGeneration,proto3,oneof" json:"expected_generation,omitempty"`
+	ExpectedSpecRevision *int64                 `protobuf:"varint,3,opt,name=expected_spec_revision,json=expectedSpecRevision,proto3,oneof" json:"expected_spec_revision,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *AssignmentInput) Reset() {
@@ -2762,6 +2763,13 @@ func (x *AssignmentInput) GetControllerSubjectId() string {
 func (x *AssignmentInput) GetExpectedGeneration() int64 {
 	if x != nil && x.ExpectedGeneration != nil {
 		return *x.ExpectedGeneration
+	}
+	return 0
+}
+
+func (x *AssignmentInput) GetExpectedSpecRevision() int64 {
+	if x != nil && x.ExpectedSpecRevision != nil {
+		return *x.ExpectedSpecRevision
 	}
 	return 0
 }
@@ -7260,11 +7268,13 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"specDigest\x123\n" +
 	"\x15normalization_version\x18\x04 \x01(\x03R\x14normalizationVersion\x128\n" +
 	"\x04spec\x18\x05 \x01(\v2$.kacho.cloud.iori.v1.ApplicationSpecR\x04spec\x12`\n" +
-	"\x16component_fingerprints\x18\x06 \x03(\v2).kacho.cloud.iori.v1.ComponentFingerprintR\x15componentFingerprints\"\x93\x01\n" +
+	"\x16component_fingerprints\x18\x06 \x03(\v2).kacho.cloud.iori.v1.ComponentFingerprintR\x15componentFingerprints\"\xe9\x01\n" +
 	"\x0fAssignmentInput\x122\n" +
 	"\x15controller_subject_id\x18\x01 \x01(\tR\x13controllerSubjectId\x124\n" +
-	"\x13expected_generation\x18\x02 \x01(\x03H\x00R\x12expectedGeneration\x88\x01\x01B\x16\n" +
-	"\x14_expected_generation\"\xe3\x01\n" +
+	"\x13expected_generation\x18\x02 \x01(\x03H\x00R\x12expectedGeneration\x88\x01\x01\x129\n" +
+	"\x16expected_spec_revision\x18\x03 \x01(\x03H\x01R\x14expectedSpecRevision\x88\x01\x01B\x16\n" +
+	"\x14_expected_generationB\x19\n" +
+	"\x17_expected_spec_revision\"\xe3\x01\n" +
 	"\x0fAssignmentEntry\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +

@@ -102,13 +102,19 @@ func reportRevisionCandidateGuidance(ctx context.Context, stderr io.Writer, oper
 
 // The caller has verified the server receipt.
 func reportRevisionReceiptGuidance(ctx context.Context, stderr io.Writer, operationID, environmentID string, revision int64) {
-	if !revisionRecoveryInteractive(ctx, stderr) || !ids.IsValid(operationID, "ior") || !jwsv1.ValidEnvironmentID(environmentID) || revision <= 0 {
+	if !revisionRecoveryInteractive(ctx, stderr) || !reportSavedRevision(stderr, operationID, environmentID, revision) {
 		return
 	}
-	fmt.Fprintf(stderr, "Iori accepted operation %s for environment %s at revision %d.\n"+
-		"If the console disconnects, sign in again as the same user and run these commands.\n"+
-		"  operation get --id %s\n  status --env %s --revision %d\n",
-		operationID, environmentID, revision, operationID, environmentID, revision)
+	fmt.Fprintf(stderr, "If the console disconnects, sign in again as the same user and run these commands.\n"+
+		"  operation get --id %s\n  status --env %s --revision %d\n", operationID, environmentID, revision)
+}
+
+func reportSavedRevision(stderr io.Writer, operationID, environmentID string, revision int64) bool {
+	if !ids.IsValid(operationID, "ior") || !jwsv1.ValidEnvironmentID(environmentID) || revision <= 0 {
+		return false
+	}
+	_, err := fmt.Fprintf(stderr, "Iori accepted operation %s for environment %s at revision %d.\n", operationID, environmentID, revision)
+	return err == nil
 }
 
 // A repeated confirmation is not evidence that the environment still
@@ -132,12 +138,15 @@ func reportFirstAssignment(ctx context.Context, out io.Writer, record cliintent.
 		return
 	}
 	fmt.Fprintf(out, "Check the current assignment with get assignment --env %s\n", env)
-	fmt.Fprintln(out, "If this environment is still unassigned, run the following command to select the installed controller.")
+	fmt.Fprintln(out, "For a single ordinary Job in schema 1, save revision 1 and verify its receipt before assigning the controller.")
+	fmt.Fprintln(out, "For a migration Job, save the declaration first and obtain database migration approval after assignment.")
+	fmt.Fprintf(out, "  env assign --env %s --controller %s --expected-generation 0 --expected-spec-revision 1\n", env, controller)
+	fmt.Fprintln(out, "For web or worker, assign the controller while the environment is empty.")
 	fmt.Fprintf(out, "  env assign --env %s --controller %s --expected-generation 0\n", env, controller)
 	app := record.Receipt.ReservationTarget.ApplicationID
 	if record.Kind == cliintent.ReserveApplication && jwsv1.ValidApplicationID(app) {
 		fmt.Fprintf(out, "Import an approved digest-pinned image with image import --app app/%s --source SOURCE_IMAGE.\n", app)
-		fmt.Fprintf(out, "Use the returned image in FILE and run apply env/%s -f FILE --if-empty --wait.\n", env)
+		fmt.Fprintf(out, "For web or worker, put the returned image in FILE and run apply env/%s -f FILE --if-empty --wait after assignment.\n", env)
 	}
 }
 

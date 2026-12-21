@@ -246,6 +246,81 @@ func TestPortalHTTPConfirmsAndConsumesExactSession(t *testing.T) {
 	bridgeRequest(t, b.client, http.MethodPost, endpoint, "application/json", data, http.StatusNotFound)
 }
 
+type portalRequestBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *portalRequestBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestPortalHTTPBodyLimit(t *testing.T) {
+	const origin = "https://portal.test"
+	sessions, err := NewSessionStore(SessionConfig{PortalOrigin: origin, APIOrigins: []string{httpFixtureAPI}, AllowedACRs: []string{"2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewLoginHandler(origin, sessions, newBridgeBackend("fixture-token", time.Now().Add(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback := "http://127.0.0.1:12345/iori-cli/" + s256("body limit callback")
+	payload := fmt.Sprintf(`{"apiOrigin":%q,"callback":%q,"state":%q,"codeChallenge":%q,"acr":"2"}`,
+		httpFixtureAPI, callback, s256("body limit state"), s256("body limit challenge"))
+	atLimit := payload + strings.Repeat(" ", maxPortalInput-len(payload))
+	overLimit := atLimit + strings.Repeat(" ", 64)
+	for _, tc := range []struct {
+		name          string
+		input         string
+		contentLength int64
+		changeHeader  func(http.Header)
+		status        int
+		read          int
+	}{
+		{name: "below the limit", input: payload, contentLength: int64(len(payload)), status: http.StatusCreated, read: len(payload)},
+		{name: "exact declared limit", input: atLimit, contentLength: maxPortalInput, status: http.StatusCreated, read: maxPortalInput},
+		{name: "exact chunked limit", input: atLimit, contentLength: -1, status: http.StatusCreated, read: maxPortalInput},
+		{name: "oversized declaration", input: payload, contentLength: maxPortalInput + 1, status: http.StatusBadRequest},
+		{name: "oversized chunked body", input: overLimit, contentLength: -1, status: http.StatusBadRequest, read: maxPortalInput + 1},
+		{name: "duplicate content type", input: payload, contentLength: -1, status: http.StatusBadRequest,
+			changeHeader: func(h http.Header) { h.Add("Content-Type", "application/json") }},
+		{name: "encoded body", input: payload, contentLength: -1, status: http.StatusBadRequest,
+			changeHeader: func(h http.Header) { h.Set("Content-Encoding", "gzip") }},
+		{name: "unsupported charset", input: payload, contentLength: -1, status: http.StatusBadRequest,
+			changeHeader: func(h http.Header) { h.Set("Content-Type", "application/json; charset=latin1") }},
+		{name: "invalid UTF-8", input: payload + "\xff", contentLength: -1, status: http.StatusBadRequest, read: len(payload) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &portalRequestBody{Reader: strings.NewReader(tc.input)}
+			req := httptest.NewRequest(http.MethodPost, origin+sessionsPath, body)
+			req.ContentLength = tc.contentLength
+			if tc.contentLength < 0 {
+				req.TransferEncoding = []string{"chunked"}
+			}
+			req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+			if tc.changeHeader != nil {
+				tc.changeHeader(req.Header)
+			}
+			reply := httptest.NewRecorder()
+			handler.ServeHTTP(reply, req)
+			if reply.Code != tc.status || reply.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status = %d, cache policy = %q, want %d and no-store", reply.Code, reply.Header().Get("Cache-Control"), tc.status)
+			}
+			if tc.status == http.StatusBadRequest && reply.Body.String() != "invalid CLI sign-in request\n" {
+				t.Errorf("unexpected portal error body %q", reply.Body.String())
+			}
+			if got := len(tc.input) - body.Len(); got != tc.read {
+				t.Errorf("read %d bytes, want %d", got, tc.read)
+			}
+			if body.closed || req.Body != body {
+				t.Error("request body must remain available for the caller to close")
+			}
+		})
+	}
+}
+
 func TestPortalOAuthExchangeFailureRequiresFreshSignIn(t *testing.T) {
 	backend := newBridgeBackend("test-secret-access-token", time.Now().UTC().Add(4*time.Minute))
 	backend.exchangeErr = ErrKanameUnavailable

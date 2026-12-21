@@ -54,6 +54,7 @@ V29_COMPONENTS = V25_COMPONENTS - {"iori-admin", "iori-migrate"}
 V30_COMPONENTS = (V29_COMPONENTS - {"iori-registry-owner", "iori-vault-route", "iori-workload-delivery-owner"}) | {"iori-adapter"}
 V31_COMPONENTS = V30_COMPONENTS - {"iori-kaname-history-owner"}
 V32_COMPONENTS = V31_COMPONENTS - {"iori-launch-admission"}
+V79_COMPONENTS = (V32_COMPONENTS - {"iori-vault-role-owner", "iori-workload-effect-owner", "iori-job-effect-owner"}) | {"iori-admin", "iori-notes"}
 COMPONENTS = {
     2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V5_COMPONENTS,
     6: V6_COMPONENTS, 7: V7_COMPONENTS, 8: V8_COMPONENTS, 9: V9_COMPONENTS,
@@ -110,8 +111,8 @@ COMPONENTS = {
     76: V32_COMPONENTS | {"iori-admin"},
     77: V32_COMPONENTS | {"iori-admin"},
     78: (V32_COMPONENTS - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
-    79: (V32_COMPONENTS - {"iori-vault-role-owner", "iori-workload-effect-owner", "iori-job-effect-owner"})
-        | {"iori-admin", "iori-notes"},
+    79: V79_COMPONENTS,
+    80: V79_COMPONENTS,
 }
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",

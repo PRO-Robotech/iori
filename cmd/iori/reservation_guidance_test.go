@@ -164,7 +164,10 @@ func TestFirstAssignmentHintUsesOnlyTheConfirmedSessionTarget(t *testing.T) {
 		var b bytes.Buffer
 		reportFirstAssignment(ctx, &b, record)
 		expected := "env assign --env " + reservationEnv + " --controller " + controller + " --expected-generation 0\n"
-		if want && !strings.Contains(b.String(), expected) || !want && b.Len() != 0 {
+		jobOrder := strings.Index(b.String(), "save revision 1 and verify its receipt before assigning the controller")
+		assignment := strings.Index(b.String(), expected)
+		jobAssignment := strings.Index(b.String(), "--expected-generation 0 --expected-spec-revision 1\n")
+		if want && (jobOrder < 0 || jobAssignment <= jobOrder || assignment <= jobAssignment) || !want && b.Len() != 0 {
 			t.Errorf("incorrect assignment guidance for this stage: %q", b.String())
 		}
 	}

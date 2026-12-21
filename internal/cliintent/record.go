@@ -424,7 +424,7 @@ func (i Intent) AllowsConflict(reason string) bool {
 	case "SPEC_CONFLICT":
 		return i.Kind == Deploy || i.Kind == Rollback || i.Kind == Promote || i.Kind == Stop || i.Kind == Start
 	case "ASSIGNMENT_CONFLICT":
-		return i.Kind == AssignController
+		return i.Kind == AssignController || i.Kind == Deploy || i.Kind == Promote
 	case "VAULT_VERSION_CONFLICT":
 		return i.Kind == Secret || i.Kind == Config
 	case "NAME_CONFLICT":

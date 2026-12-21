@@ -1265,6 +1265,194 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                 acceptance.verify_usage_snapshot(dict(reply, **changed), self.address, 2)
 
 
+class FirstJobAcceptanceTest(unittest.TestCase):
+    confirmation = "a" * 64
+    account, project, app, env = (prefix + "1" * 17 for prefix in ("acc", "prj", "iap-", "ien-"))
+    scope = {"accountId": account, "projectId": project, "applicationId": app}
+    address = {**scope, "environmentId": env}
+    operator, operation_id = "usr" + "2" * 17, "ior" + "3" * 17
+    image = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{acceptance.ALPINE_DIGEST}"
+    digest = "sha256:" + "b" * 64
+    run_key = "job-" + "f" * 32
+    marker = "iori-" + run_key
+    committed = "2026-12-20T10:00:00Z"
+    assigned = "2026-12-20T10:00:01Z"
+    completed = "2026-12-20T10:00:02Z"
+    observed = "2026-12-20T10:00:03Z"
+    result = {"environmentId": env, "operationId": operation_id, "revision": 1, "state": "ready", "result": "ready"}
+    apply = ("apply", "-f", acceptance.JOB_MANIFEST)
+    confirm = (*apply, "--confirm-grant", confirmation, "--timeout", "600s", "-o", "json")
+
+    def setUp(self):
+        self.runner, self.console = acceptance.Acceptance(), Mock()
+        self.runner.phase = Mock()
+        self.runner.ensure_sign_in = Mock()
+        self.declaration = {"schemaVersion": "1", "components": [{
+            "componentId": "job", "kind": "job", "image": self.image, "runKey": self.run_key,
+            "command": {"values": ["/bin/busybox"]}, "args": {"values": ["echo", self.marker]},
+        }]}
+        self.evidence = {"assignmentGeneration": "1", "specRevision": "1", "readyComponents": ["job"],
+                         "observedAt": self.observed, "components": [{
+                             "componentId": "job", "kind": "job", "state": "succeeded", "runKey": self.run_key,
+                             "expectedImageDigest": acceptance.ALPINE_DIGEST,
+                             "observedImages": [{"imageDigest": acceptance.ALPINE_DIGEST, "runtimeImageDigest": self.digest}],
+                             "jobCompletedAt": self.completed,
+                         }]}
+        self.status = {"address": self.address, "revision": "1", "desiredRevision": "1",
+                       "currentAssignmentGeneration": "1", "state": "ready", "result": "ready",
+                       "lastObservation": deepcopy(self.evidence), "lastVerified": deepcopy(self.evidence)}
+        self.operation = {"id": self.operation_id, "done": True, "principalType": "user",
+                          "createdBy": self.operator, "principalId": self.operator, "response": {
+                              "@type": acceptance.REPLACE_RECEIPT, "address": self.address,
+                              "revision": "1", "result": "saved", "committedAt": self.committed,
+                          }}
+        self.audit = {"auditEvents": [
+            {"address": self.address, "subjectId": self.operator, "eventAt": self.assigned,
+             "assignmentGeneration": "1", "action": "AssignController", "outcome": "requested"},
+            {"address": self.address, "subjectId": self.operator, "eventAt": self.committed,
+             "operationId": self.operation_id, "action": "ReplaceSpec", "revision": "1", "outcome": "saved"},
+        ]}
+        self.plan = {**self.scope, "newEnvironment": acceptance.JOB_ENVIRONMENT, "environmentOperatorUserId": self.operator,
+                     "environmentControllerServiceAccountId": acceptance.KIND_CONTROLLER, "confirmGrant": self.confirmation,
+                     "components": [{"name": "job", "kind": "job"}]}
+
+    def frame_lines(self, *, replay=False):
+        base = "Iori intent file /workspace/session/iori/apply-" + "1" * 64
+        deployment = base + "-" + self.confirmation
+        lines = [
+            f"Iori accepted operation {self.operation_id} for environment {self.env} at revision 1.",
+            "If the console disconnects, sign in again as the same user and run these commands.",
+            f"  operation get --id {self.operation_id}",
+            f"  status --env {self.env} --revision 1",
+            json.dumps(self.result),
+        ]
+        if replay:
+            return lines
+        return [
+            base + "-environment.json", "Iori reservation operation ior" + "4" * 17,
+            f"Submitting grant step iori.operator/{self.operator} for Project {self.project}",
+            "Kaname project grant operation iop" + "4" * 17,
+            f"Check iori.operator with get grant/acb{'4' * 17} --project {self.project}",
+            deployment + "-revision.json", *lines[:4], deployment + "-assignment.json",
+            "Revision 1 is waiting_first_report.", *lines[4:],
+        ]
+
+    def body(self, lines):
+        return ("\n".join(lines) + "\n").encode()
+
+    def test_plan_and_same_console_replay_keep_one_verified_job_run(self):
+        runner, console = self.runner, self.console
+        initial = {**self.address, "environmentId": "ien-" + "5" * 17}
+        runner.registry = "192.0.2.1:5050"
+        runner.admin_context_identity = Mock(return_value=("user:" + self.operator, self.account, self.project))
+        runner.use_admin_context = Mock()
+        runner.reserve_application = Mock(return_value=({"response": {"initialEnvironment": initial}}, []))
+        runner.register_reservation = Mock(return_value={"operation": {"principalId": self.operator}})
+        now = acceptance.verified_instant(self.observed).timestamp() + 10
+        log_start = int(acceptance.verified_instant(self.committed).timestamp())
+        log_end = int(acceptance.verified_instant(self.observed).timestamp()) + 1
+        page = {"start": log_start, "end": log_end, "limit": 20, "events": [{
+            "podName": "iori-job-" + "a" * 49 + "abc12", "container": "app", "stream": "stdout",
+            "timestamp": self.completed, "message": self.marker,
+        }]}
+        responses = {
+            ("image", "import"): {"image": self.image},
+            self.apply: self.plan,
+            ("operation", "get"): {"operation": self.operation},
+            ("spec", "show"): {"revision": "1", "specDigest": self.digest, "spec": self.declaration},
+            ("spec", "history"): {"specRevisions": [{"revision": "1", "specDigest": self.digest, "createdAt": self.committed}]},
+            ("status", "--env"): self.status,
+            ("audit", "list"): self.audit,
+            ("logs", "env/" + self.env): page,
+        }
+        runner.command = Mock(side_effect=lambda _, phase, *args, **kwargs: responses[
+            self.apply if args[:3] == self.apply else args[:2]])
+        console.reply_body.side_effect = [self.body(self.frame_lines()), self.body(self.frame_lines(replay=True))]
+        with patch.object(acceptance.secrets, "token_hex", return_value="f" * 32), patch.object(
+                acceptance.time, "time", return_value=now):
+            runner.job_trial(console, self.scope)
+        runner.reserve_application.assert_called_once_with(console, self.scope, name=acceptance.JOB_APPLICATION)
+        runner.register_reservation.assert_called_once_with(console, initial, "first.intent.json")
+        console.put.assert_called_once_with(acceptance.JOB_MANIFEST, {
+            "apiVersion": "iori.kacho.cloud/v1", "kind": "EnvironmentDeployment", "spec": self.declaration,
+            "metadata": {"application": acceptance.JOB_APPLICATION, "name": acceptance.JOB_ENVIRONMENT},
+        })
+        self.assertEqual(console.command.call_args_list, [call(*self.confirm), call(*self.confirm)])
+        self.assertEqual([command.args[2:] for command in runner.command.call_args_list], [
+            ("image", "import", "--app", self.app, "--source",
+             runner.registry + "/iori/imports/alpine@" + acceptance.ALPINE_DIGEST),
+            (*self.apply, "--plan", "-o", "json"),
+            ("operation", "get", "--id", self.operation_id, "-o", "json"),
+            ("spec", "show", "--env", self.env, "--revision", "1"),
+            ("spec", "history", "--env", self.env, "--page-size", "2"),
+            ("status", "--env", self.env, "--revision", "1"),
+            ("spec", "show", "--env", self.env, "--revision", "1"),
+            ("spec", "history", "--env", self.env, "--page-size", "2"),
+            ("status", "--env", self.env, "--revision", "1"),
+            ("audit", "list", "--env", self.env, "--page-size", "100"),
+            ("logs", "env/" + self.env, "--source", "app", "--start", str(log_start), "--end", str(log_end),
+             "--limit", "20", "-o", "json"),
+        ])
+
+    def test_apply_rejects_reordered_steps_new_replay_journal_or_private_output(self):
+        ordered = self.frame_lines()
+        reversed_assignment = list(ordered)
+        reversed_assignment[6], reversed_assignment[10] = reversed_assignment[10], reversed_assignment[6]
+        different_receipt = list(ordered)
+        different_receipt[6] = different_receipt[6].replace(self.operation_id, "ior" + "9" * 17)
+        wrong_revision = [*ordered[:-1], json.dumps({**self.result, "revision": True})]
+        wrong_result = [*ordered[:-1], json.dumps({**self.result, "result": "unknown"})]
+        for frame, replay in ((reversed_assignment, False), (different_receipt, False), (wrong_revision, False),
+                              (wrong_result, False), ([*ordered[:-1], "Revision 1 is ready.", ordered[-1]], False),
+                              (ordered, True), ([*ordered[:-1], "private-canary", ordered[-1]], False)):
+            with self.subTest(replay=replay), self.assertRaises(acceptance.AcceptanceFailure) as error:
+                acceptance.first_job_apply_reply(self.body(frame), self.confirmation, replay=replay)
+            self.assertNotIn("private-canary", str(error.exception))
+
+    def test_audit_rejects_assignment_before_the_write_or_a_second_assignment(self):
+        committed_at = acceptance.verified_instant(self.committed)
+        for mutate in (lambda audit: audit["auditEvents"][0].update(eventAt=self.committed),
+                       lambda audit: audit["auditEvents"].append(audit["auditEvents"][0])):
+            audit = deepcopy(self.audit)
+            mutate(audit)
+            self.runner.command = Mock(return_value=audit)
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.verify_first_job_audit(self.console, self.address, self.operation, committed_at)
+
+    def test_failed_latest_or_verified_status_cannot_pass_as_ready(self):
+        self.runner.replay_history = Mock(return_value=[{"revision": "1", "specDigest": self.digest,
+                                                       "createdAt": self.committed}])
+        snapshot = {"revision": "1", "specDigest": self.digest, "spec": self.declaration}
+        for field, key, value in (("lastObservation", "state", "failed"), ("lastVerified", "runKey", "wrong"),
+                                  ("lastVerified", "jobCompletedAt", self.observed)):
+            with self.subTest(field=field, key=key):
+                status = deepcopy(self.status)
+                status[field]["components"][0][key] = value
+                self.runner.command = Mock(side_effect=[snapshot, status])
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.verify_first_job_revision(self.console, self.address, self.declaration,
+                                                          acceptance.verified_instant(self.committed))
+
+    def test_log_projection_retries_an_empty_page_and_rejects_another_stream_or_marker(self):
+        committed = acceptance.verified_instant(self.committed)
+        observed = acceptance.verified_instant(self.observed)
+        empty = {"start": int(committed.timestamp()), "end": int(observed.timestamp()) + 1, "limit": 20, "events": []}
+        event = {"podName": "iori-job-" + "a" * 49 + "abc12", "container": "app",
+                 "stream": "stdout", "timestamp": self.completed, "message": self.marker}
+        with patch.object(acceptance.time, "time", return_value=observed.timestamp() + 2), patch.object(
+                acceptance.time, "sleep") as sleep:
+            self.runner.command = Mock(side_effect=[empty, {**empty, "events": [event]}])
+            self.runner.verify_first_job_logs(self.console, self.env, self.marker, committed, observed)
+            self.assertEqual(self.runner.command.call_count, 2)
+            sleep.assert_called_once()
+            for changed in ({"stream": "stderr"}, {"message": "private-canary"}, {"podName": "unrelated-job"},
+                            {"timestamp": "2026-12-20T09:59:59Z"}):
+                with self.subTest(changed=changed), self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    self.runner.command = Mock(return_value={**empty, "events": [{**event, **changed}]})
+                    self.runner.verify_first_job_logs(self.console, self.env, self.marker, committed, observed)
+                self.assertNotIn("private-canary", str(error.exception))
+
+
 class NotesAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.runner = acceptance.Acceptance()
@@ -1362,7 +1550,7 @@ class NotesAcceptanceTest(unittest.TestCase):
             call.write_revision(self.console, ANY, "apply", self.job_ref, "-f", "notes-migration.json", "--if-empty",
                                 intent="notes-migration.intent.json", timeout=110),
             call.assign_initial_environment(self.console, self.account, self.project, self.app, self.job_env,
-                                            intent=acceptance.SECOND_ASSIGNMENT_INTENT),
+                                            intent=acceptance.SECOND_ASSIGNMENT_INTENT, expected_revision="1"),
             call.command(self.console, ANY, "get", "assignment", "--env", self.job_ref, "-o", "json", notices=None, timeout=ANY),
             call.command(self.console, ANY, "spec", "show", "--env", self.job_env, "--revision", "1"),
             call.command(self.console, ANY, *self.preview_command, notices=None),
@@ -1960,11 +2148,11 @@ class WorkerSpecTest(unittest.TestCase):
 
 class PrivateConsoleCleanupTest(unittest.TestCase):
     def test_plain_deployments_do_not_open_or_renew_the_vault_portal(self):
-        for scenario in ("web", "web-update", "promote", "worker", "catalog", "revocation"):
+        for scenario in ("web", "web-update", "promote", "job", "worker", "catalog", "revocation"):
             with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
                 runner, console = acceptance.Acceptance(), Mock()
                 runner.scenario, runner.sign_in = scenario, Mock()
-                expected = acceptance.PORTALS[:2] if scenario in ("web", "web-update", "promote") else acceptance.PORTALS
+                expected = acceptance.PORTALS[:2] if scenario in ("web", "web-update", "promote", "job") else acceptance.PORTALS
                 with patch.object(acceptance, "running", return_value=nullcontext(Mock())), \
                         patch.object(acceptance, "AdminStream", return_value=console):
                     with runner.open_console(("client",), object()) as stream:
@@ -4929,6 +5117,19 @@ class AssignmentTest(unittest.TestCase):
             runner.assign_initial_environment(console, *self.address.values(), intent="another.intent.json")
         self.assertEqual(console.command.call_count, 2)
 
+    def test_job_assignment_pins_the_saved_revision_and_resumes_the_same_intent(self):
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.ensure_sign_in = Mock()
+        console.reply.side_effect = [acceptance.AssignmentUnavailable("temporary outage"), self.result()]
+        intent = acceptance.SECOND_ASSIGNMENT_INTENT
+        with redirect_stdout(io.StringIO()):
+            runner.assign_initial_environment(console, *self.address.values(), intent=intent, expected_revision="1")
+        self.assertEqual([call.args for call in console.command.call_args_list], [
+            ("env", "assign", "--env", "env", "--controller", acceptance.KIND_CONTROLLER,
+             "--expected-generation", "0", "--expected-spec-revision", "1", "--intent-file", intent),
+            ("resume", "--intent-file", intent),
+        ])
+
     def test_repeat_failure_and_mismatched_receipt_stop_acceptance(self):
         transient = acceptance.AssignmentUnavailable("temporary outage")
         wrong_scope = self.result(address={**self.address, "projectId": "different"})
@@ -6433,7 +6634,7 @@ class AcceptanceInputTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.admission_readiness(runner, baseline)
 
-    def test_all_runs_nine_scenarios_and_rechecks_confirmed_routes_and_databases(self):
+    def test_all_runs_ten_scenarios_and_rechecks_confirmed_routes_and_databases(self):
         self.check_all_trials(None)
 
     def test_all_keeps_the_packaged_trial_and_checks_a_separate_ci_image_and_database(self):
@@ -6492,7 +6693,7 @@ class AcceptanceInputTest(unittest.TestCase):
               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
             runner.run(*parsed[:4], (prior,), parsed[5])
         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
-        checks = 11 if extra_source else 10
+        checks = 12 if extra_source else 11
         self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * checks)
         existing_routes = (prior, web, left, right, update)
         first_database = {"database-postgres": "database-uid"}
@@ -6510,6 +6711,7 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "web-update"), ("inventory", existing_routes, {}),
             ("scenario", "revocation"), ("inventory", existing_routes, {}),
             ("scenario", "database"), ("inventory", existing_routes, first_database),
+            ("scenario", "job"), ("inventory", existing_routes, first_database),
             ("scenario", "notes"), ("inventory", (*existing_routes, notes), {**first_database, "notes-postgres": "notes-uid"}),
             *extra_events,
         ])

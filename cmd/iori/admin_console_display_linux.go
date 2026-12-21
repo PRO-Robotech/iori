@@ -290,6 +290,8 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "controller-id", true
 		case adminConsoleWord(flag, "--expected-generation", partial):
 			return "assignment-generation", true
+		case adminConsoleWord(flag, "--expected-spec-revision", partial):
+			return "spec-revision", true
 		}
 	}
 	if (verb == "app" || verb == "env") && subcommand == "create" {
@@ -459,6 +461,8 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 		return spec.ValidComponentID(word) || partial && strings.HasSuffix(word, "-") && spec.ValidComponentID(word+"a")
 	case "controller-id":
 		return ids.IsValid(word, "sva")
+	case "spec-revision":
+		return parseRevisionNumber(word) != 0
 	case "assignment-generation":
 		generation, err := strconv.ParseInt(word, 10, 64)
 		return err == nil && generation >= 0 && generation < math.MaxInt64 && strconv.FormatInt(generation, 10) == word

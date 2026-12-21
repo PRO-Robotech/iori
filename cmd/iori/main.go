@@ -85,7 +85,7 @@ const usage = `Usage:
   iori copy env/SOURCE --revision N --to app/DEST --name NAME [--intent-file PATH] [--reserve-only] [-o table|name|json]
   iori copy app/SOURCE --from-env env/SOURCE_ENV --revision N --to project/DEST --name NAME [--env-name NAME] [--intent-file PATH] [--reserve-only] [-o table|name|json]
   iori copy env/SOURCE --revision N --into env/DEST --out-file PATH [--if-revision N] [--reuse-image] [--copy-command] [--connections FILE] [-o table|name|json]
-  iori env assign --env ID --controller ID --expected-generation N [--intent-file PATH]
+  iori env assign --env ID --controller ID --expected-generation N [--expected-spec-revision N] [--intent-file PATH]
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N

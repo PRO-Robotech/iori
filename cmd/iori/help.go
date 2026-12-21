@@ -224,7 +224,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "deploy", "apply":
 		if prefix == "apply" {
 			fmt.Fprintln(stdout, "For a new environment in an existing application, select its project with context use. Preview an EnvironmentDeployment manifest with apply -f MANIFEST --plan.")
-			fmt.Fprintln(stdout, "Copy the printed apply command to confirm the two environment grants, register the environment, assign its controller and wait for revision 1. Repeat the same command in this session to recover an interrupted request.")
+			fmt.Fprintln(stdout, "Copy the printed apply command to confirm the two environment grants, register the environment and wait for revision 1. For a single ordinary Job in schema 1, the command saves revision 1 before assigning the controller. Repeat the same command in this session to recover an interrupted request.")
 		}
 		fmt.Fprintln(stdout, "To replace a declaration in an existing environment, use env/ENV_ID or --env ENV_ID and exactly one of -f, --filename or --spec.")
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
@@ -243,8 +243,10 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Use --reuse-image to select the saved image pins and --copy-command to allow source command and args. Supply destination choices in --connections FILE. Copy the command printed by the plan to confirm the two grants and wait for revision 1.")
 		fmt.Fprintln(stdout, "Reserve a new environment or application from an exact source revision. For an application, select the environment to place first with --from-env. Copy other environments individually.")
 		fmt.Fprintln(stdout, "For Kaname registration use the destination grants and resume with the original reservation. Save its operation ID before closing the console.")
-		fmt.Fprintln(stdout, "After registration and assignment, use --into and --out-file to prepare a private declaration. Explicitly select --reuse-image and --copy-command for reviewed source fields, or supply destination fields in --connections.")
-		fmt.Fprintln(stdout, "Then use deploy --if-empty --wait with that file. Use a new route, Secret and Config bindings, database orders and Job run key where required.")
+		fmt.Fprintln(stdout, "After registration, use --into and --out-file to prepare a private declaration. Explicitly select --reuse-image and --copy-command for reviewed source fields, or supply destination fields in --connections.")
+		fmt.Fprintln(stdout, "For web and worker, assign the controller before deploy --if-empty --wait. Use a new route, Secret and Config bindings and database orders where required.")
+		fmt.Fprintln(stdout, "For a single ordinary Job in schema 1, supply a new runKey in --connections. Save revision 1 with deploy --if-empty, then request the first controller assignment after verifying the receipt.")
+		fmt.Fprintln(stdout, "For a migration Job, also supply a new explicit databaseMigration in --connections and obtain a new database migration approval after assignment.")
 		fmt.Fprintln(stdout, "If you already prepared the destination in a separate revision, pass its number with --if-revision to both copy and deploy.")
 	case "stop", "start":
 		fmt.Fprintln(stdout, "Change the current ordinary worker or web declaration while retaining its configured replica count. Use --revision N to require a specific current revision.")

@@ -43,6 +43,12 @@ type firstApplyPlan struct {
 
 var errFirstApplyConflict = errors.New("the first deployment conflicts with existing Iori state")
 
+func isInitialOrdinaryJob(declaration *ioriv1.ApplicationSpec) bool {
+	components := declaration.GetComponents()
+	return declaration.GetSchemaVersion() == "1" && len(declaration.GetDatabaseRequests()) == 0 &&
+		len(components) == 1 && components[0].GetKind() == "job" && components[0].GetDatabaseMigration() == nil
+}
+
 func flagWasSet(flags *commandFlags, name string) bool {
 	var provided bool
 	flags.Visit(func(f *flag.Flag) {
@@ -109,6 +115,9 @@ func readEnvironmentDeployment(path string) (environmentDeployment, error) {
 		return manifest, err
 	}
 	for _, component := range manifest.spec.GetComponents() {
+		if component.GetDatabaseMigration() != nil {
+			return manifest, errors.New("databaseMigration needs a separate approval. Save the Job in a confirmed environment with apply env/ID -f FILE --if-empty, request the first assignment with --expected-spec-revision 1, then preview and approve the migration")
+		}
 		if component.GetSuspended() {
 			return manifest, errors.New("a first deployment must start the workload. Remove the suspended field and preview the manifest again")
 		}
@@ -354,7 +363,11 @@ func (p firstApplyPlan) write(out io.Writer, cmd command) error {
 		p.manifest.environment, p.appID, p.manifest.application, p.project.ID, p.project.AccountID); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(out, "Grant iori.operator to user/%s and iori.controller to service-account/%s on that environment.\nConfirm registration, request controller generation 1 and deploy revision 1.\n", p.operator, p.controller); err != nil {
+	steps := "Confirm registration, request controller generation 1 and deploy revision 1."
+	if isInitialOrdinaryJob(p.manifest.spec) {
+		steps = "Confirm registration, save Job revision 1, request controller generation 1 and wait for Ready."
+	}
+	if _, err := fmt.Fprintf(out, "Grant iori.operator to user/%s and iori.controller to service-account/%s on that environment.\n%s\n", p.operator, p.controller, steps); err != nil {
 		return err
 	}
 	table := resourceTable{header: []string{"COMPONENT", "KIND", "REPLICAS"}}

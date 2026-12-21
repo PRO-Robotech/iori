@@ -537,6 +537,9 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) && apierror.SourceOf(orderErr) != "" {
 			return nil, orderErr
 		}
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			return nil, assignmentError(err)
+		}
 		var binding *store.VaultBindingUnavailableError
 		if errors.As(err, &binding) {
 			for i, component := range input.GetSpec().GetComponents() {

@@ -846,6 +846,23 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
 
+    def test_kaname_package_bootstraps_the_publication_reader_from_sql_file(self):
+        docs = self.render("kaname", values={"kaname": {"image": IMAGE}})
+        initdb = docs["Cluster", "kaname-postgres"]["spec"]["bootstrap"]["initdb"]
+        self.assertNotIn("postInitApplicationSQL", initdb)
+        name, key = "kaname-publication-reader-bootstrap", "publication-reader.sql"
+        self.assertEqual(initdb["postInitApplicationSQLRefs"], {
+            "configMapRefs": [{"name": name, "key": key}],
+        })
+        config = docs["ConfigMap", name]
+        self.assertIs(config["immutable"], True)
+        self.assertEqual(config["metadata"]["namespace"], "prt-kaname")
+        self.assertNotIn("helm.sh/hook", config["metadata"].get("annotations", {}))
+        sql = (SOURCE / "deploy/platform/kaname/files" / key).read_bytes()
+        self.assertEqual({key: sql}, {name: value.encode() for name, value in config["data"].items()})
+        self.assertIn(b"AS $$", sql)
+        self.assertIn(b"$$;", sql)
+
     def test_acceptance_binds_the_native_kaname_receipt_to_the_live_helm_release(self):
         self.iori_inputs()
         docs = self.server.documents

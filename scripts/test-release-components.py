@@ -336,15 +336,22 @@ V78_PLATFORM_ADDITIONS = (
 
 
 @cache
+def v79_inputs():
+    # Recover the exact inputs of 1a22314b, including the archived Kaname parent.
+    previous = archived_inputs(79, {})
+    return checked_inputs(previous, "c5b7d1108d6bb3e6e0b5fa43855338ad03c80f52b512c1d473d3a163642bc7c5")
+
+
+@cache
 def v78_inputs():
-    previous = archived_inputs(78, {})
+    previous = archived_inputs(78, v79_inputs())
     return checked_inputs(previous, "d1d937585b6658807fb0dd675d784f8af1fac7246147793f6aff4fa061e1a66b")
 
 
 @cache
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
-    previous = archived_inputs(77, v78_inputs())
+    previous = archived_inputs(77, v79_inputs() | v78_inputs())
     return checked_inputs(previous, "a2c6bac1020ef20a740d9f27484e34ca73aad740b3168bd22e6c7bedf0bfae29")
 
 
@@ -386,7 +393,7 @@ def v77_charts():
 @cache
 def v76_inputs():
     # Recover the installed v76 sources at 03eaead72f035f1133f982fd45a5a8fb89554987.
-    previous = archived_inputs(76, v77_inputs())
+    previous = archived_inputs(76, v79_inputs() | v78_inputs() | v77_inputs())
     return checked_inputs(previous, "5b4d78cde0c94759f0e146315255add21a823139d662b263f4be806643ebc59f")
 
 
@@ -442,14 +449,14 @@ def v76_charts():
 @cache
 def v75_inputs():
     # Reverse the exact delta from 8d2da9c60c902499aee0a45be8b41069a445b957.
-    previous = archived_inputs(75, v77_inputs() | v76_inputs())
+    previous = archived_inputs(75, v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs())
     return checked_inputs(previous, "df830ed75121ef26c73417e7d1a779d4bd1f2f5177af833e4cd0ea81efe063d6")
 
 
 @cache
 def v74_inputs():
     # Recover 8c4cde42d5b3f9a69966d884dd0f7f0d67926579 from its direct successor.
-    previous = archived_inputs(74, v77_inputs() | v76_inputs() | v75_inputs())
+    previous = archived_inputs(74, v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs())
     # The receipt-read patch appends to the complete v74 Kaname runtime patch.
     # Read the verified v77 input, since v78 also changes files inside that prefix.
     previous[KANAME_RUNTIME_PATCH] = v77_inputs()[KANAME_RUNTIME_PATCH][:976488]
@@ -459,7 +466,7 @@ def v74_inputs():
 def v74_source_bytes(path):
     # A delta stores only changed files. Preserve the newest archived
     # baseline even when all older releases used the identical bytes.
-    inputs = v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs() | v74_inputs()
+    inputs = v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs() | v74_inputs()
     return inputs[path] if path in inputs else (SCRIPTS.parent / path).read_bytes()
 
 
@@ -563,7 +570,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         v76 = v76_inputs()[KIND_RUNBOOK]
         v77 = v77_inputs()[KIND_RUNBOOK]
         components["iori-notes"] = {"digest": "sha256:" + "e" * 64}
-        for version in range(61, 79):
+        for version in range(61, 81):
             expected = (current if version >= 78 else v77 if version >= 77 else v76 if version >= 75
                         else previous if version >= 73 else archived)
             with self.subTest(version=version):
@@ -1253,7 +1260,31 @@ class ReleaseComponentsFixture(unittest.TestCase):
             self.assertEqual(archive.extractfile("iori-kaname/files/migration-version").read(), migration)
             self.assertEqual(archive.extractfile("iori-kaname/files/kaname/PROVENANCE").read(), provenance)
 
+    def downgrade_to_v79(self):
+        self.assertEqual(self.metadata["version"], 80)
+        previous = v79_inputs()
+        for path in (previous.keys() & self.metadata["siteAssets"].keys()) - {KIND_RUNBOOK}:
+            self.replace_site_asset(path, previous[path])
+        restored = HELM_INVENTORY["kind_runbook"](
+            previous[KIND_RUNBOOK].decode("utf-8"), REVISION, self.metadata["components"], 79,
+        )
+        self.replace_site_asset(KIND_RUNBOOK, restored.encode("utf-8"))
+        with tarfile.open(self.bundle / PLATFORM_KANAME_CHART, mode="r:gz") as archive:
+            members = {entry.name.removeprefix("iori-kaname/"): archive.extractfile(entry).read()
+                       for entry in archive if entry.isfile()}
+        for member in members:
+            path = KANAME_PLATFORM_ROOT + member
+            if path in previous:
+                members[member] = previous[path]
+        chart = NAMESPACE_CHARTS["package_members"]("iori-kaname", members)
+        self.assertEqual(hashlib.sha256(chart).hexdigest(), HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][79][PLATFORM_KANAME_CHART])
+        self.replace_site_asset(PLATFORM_KANAME_CHART, chart)
+        self.metadata["version"] = 79
+        self.update_bundle()
+
     def downgrade_to_v78(self):
+        if self.metadata["version"] == 80:
+            self.downgrade_to_v79()
         self.assertEqual(self.metadata["version"], 79)
         self.restore_oci_component(WORKLOAD_EFFECT_OWNER)
         self.restore_oci_component(JOB_EFFECT_OWNER)
@@ -1275,7 +1306,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v77(self):
-        if self.metadata["version"] == 79:
+        if self.metadata["version"] in (79, 80):
             self.downgrade_to_v78()
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
@@ -1331,7 +1362,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v76(self):
-        if self.metadata["version"] in (78, 79):
+        if self.metadata["version"] in (78, 79, 80):
             self.downgrade_to_v77()
         self.assertEqual(self.metadata["version"], 77)
         self.remove_last_migration(HELM_INVENTORY["WORKLOAD_USAGE_MIGRATION"], "workloadUsageObservationsSQL")
@@ -1355,7 +1386,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v75(self):
-        if self.metadata["version"] in (77, 78, 79):
+        if self.metadata["version"] in (77, 78, 79, 80):
             self.downgrade_to_v76()
         self.assertEqual(self.metadata["version"], 76)
         previous = v75_inputs()
@@ -1378,7 +1409,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v74(self):
-        if self.metadata["version"] in (76, 77, 78, 79):
+        if self.metadata["version"] in (76, 77, 78, 79, 80):
             self.downgrade_to_v75()
         self.assertEqual(self.metadata["version"], 75)
         previous = v74_inputs()
@@ -6761,24 +6792,62 @@ class LauncherReleaseRendererTest(unittest.TestCase):
                 self.assertIn("oldObject", validate["matchConditions"][0]["expression"])
 
 
-class ReleaseComponentsV79Test(ReleaseComponentsFixture):
-    def test_v79_renderer_matches_source_and_v78_retains_its_pinned_renderer(self):
+class ReleaseComponentsV80Test(ReleaseComponentsFixture):
+    def test_only_the_pinned_kaname_chart_changes_from_v79(self):
+        pins = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
+        self.assertEqual(pins[79].keys(), pins[80].keys())
+        self.assertEqual({path for path, pin in pins[80].items() if pin != pins[79][path]},
+                         {PLATFORM_KANAME_CHART})
+        evidence = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
+        self.assertEqual(evidence[79], evidence[80])
+        self.assertEqual(set(self.metadata["components"]), evidence[80])
+        for check in (self.verify, self.render):
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v79_and_v80_can_only_use_their_own_kaname_chart(self):
+        self.assertEqual(self.metadata["version"], 80)
+        self.metadata["version"] = 79
+        self.update_bundle()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(PLATFORM_KANAME_CHART, result.stderr)
+        self.metadata["version"] = 80
+        self.downgrade_to_v79()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.metadata["version"] = 80
+        self.update_bundle()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(PLATFORM_KANAME_CHART, result.stderr)
+
+    def test_current_and_archived_renderers_each_match_their_inputs(self):
         path = "scripts/render-release-components.py"
         current = (SCRIPTS.parent / path).read_bytes()
         self.assert_packaged_renderer(current)
-        archived = v78_inputs()[path]
-        self.assertNotEqual(current, archived)
+        v79 = v79_inputs()[path]
+        self.assertNotEqual(current, v79)
+        self.downgrade_to_v79()
+        self.assert_packaged_renderer(v79)
+        v78 = v78_inputs()[path]
+        self.assertNotEqual(v79, v78)
         self.downgrade_to_v78()
-        self.assert_packaged_renderer(archived)
+        self.assert_packaged_renderer(v78)
 
-    def test_v79_publisher_and_archived_publisher_each_match_their_inputs(self):
+    def test_current_and_archived_publishers_each_match_their_inputs(self):
         path = "scripts/publish-project-image.sh"
         current = (SCRIPTS.parent / path).read_bytes()
-        archived = v78_inputs()[path]
-        self.assertNotEqual(current, archived)
+        v79 = v79_inputs().get(path, current)
+        self.assertEqual(hashlib.sha256(v79).hexdigest(),
+                         "864b416f68c7b8ec116a884d5e3c774ffc1c68b7958fc0a4055dd9a55828ffc7")
+        v78 = v78_inputs()[path]
+        self.assertNotEqual(v79, v78)
         self.assertIn(b"IORI_BUILD_REGISTRY_TLS_DIR", current)
-        for version, expected in ((79, current), (78, archived)):
+        for version, expected in ((80, current), (79, v79), (78, v78)):
             with self.subTest(version=version):
+                if version == 79:
+                    self.downgrade_to_v79()
                 if version == 78:
                     self.downgrade_to_v78()
                 self.assertEqual(self.metadata["version"], version)
@@ -6789,8 +6858,9 @@ class ReleaseComponentsV79Test(ReleaseComponentsFixture):
                 verification = self.verify()
                 self.assertEqual(verification.returncode, 0, verification.stderr)
 
+class ReleaseComponentsV79Test(ReleaseComponentsFixture):
     def test_v79_retires_remote_execution_without_dropping_native_journals(self):
-        self.assertEqual(self.metadata["version"], 79)
+        self.downgrade_to_v79()
         expected = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
         self.assertEqual(expected[78] - expected[79], {WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
         self.assertEqual(set(self.metadata["components"]), expected[79])
@@ -6830,7 +6900,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         self.assertFalse((self.bundle / "oci" / OWNER).exists())
         self.assertFalse((self.bundle / "evidence" / f"{OWNER}.go-version-m.txt").exists())
         archived = self.render("vault-role-owner")
-        self.assertIn(f"{OWNER} is absent from component release metadata version 79", archived.stderr)
+        self.assertIn(f"{OWNER} is absent from component release metadata version 80", archived.stderr)
         self.assertNotEqual(archived.returncode, 0)
         self.assertEqual(archived.stdout, "")
         for operation, options, reason in (
@@ -6951,7 +7021,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.assertEqual(packaged.read(), source)
 
     def test_pins_withdrawal_and_native_job_storage(self):
-        self.assertEqual(self.metadata["version"], 79)
+        self.assertEqual(self.metadata["version"], 80)
         self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261221140000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
@@ -6965,7 +7035,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         })
         assets = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))["SITE_ASSETS"]
         self.assertEqual(self.metadata["siteAssets"].keys(), set(assets))
-        self.assertEqual(set(self.metadata["components"]), runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"][79])
+        self.assertEqual(set(self.metadata["components"]), runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"][80])
         members = self.iori_chart_members()
         for group, paths in NAMESPACE_CHARTS["IORI_JOB_SQL"].items():
             self.assertEqual(members[f"files/kind/sql/job-{group}.sql"],

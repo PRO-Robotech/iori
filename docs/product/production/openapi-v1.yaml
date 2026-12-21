@@ -936,7 +936,9 @@ paths:
         требует useImageRepository на Application этого Environment. Новая
         заявка на БД требует доступного класса и права requestDatabase на этом
         Environment. Сохранение ранее принятых заявок требует обычного права
-        записи декларации.
+        записи декларации. Первая запись одиночного Job без заказов баз
+        получает 409 ASSIGNMENT_CONFLICT, если контроллер установки из
+        другого аккаунта уже назначен пустому окружению для workloads.
       x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec
       x-kaname-action: writeSpec
       x-kaname-permission: iori.environments.replaceSpec
@@ -1604,6 +1606,13 @@ paths:
     post:
       operationId: EnvironmentService_AssignController
       summary: Условно запросить назначение контроллера
+      description: >-
+        expectedGeneration сравнивается с текущим поколением. При наличии
+        expectedSpecRevision должна совпасть и текущая ревизия декларации.
+        Нарушение предусловия даёт 409 ASSIGNMENT_CONFLICT.
+        Точный повтор принятого запроса с тем же ключом восстанавливает
+        квитанцию после смены ревизии. Изменение предусловия с тем же
+        ключом даёт 409 IDEMPOTENCY_CONFLICT.
       x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/AssignController
       x-kaname-action: assignController
       x-kaname-permission: iori.environments.assignController
@@ -3874,6 +3883,8 @@ components:
           $ref: '#/components/schemas/KanameId'
         expectedGeneration:
           $ref: '#/components/schemas/AssignmentBase'
+        expectedSpecRevision:
+          $ref: '#/components/schemas/PositiveNumber'
     AssignmentEntry:
       type: object
       additionalProperties: false

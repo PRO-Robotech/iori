@@ -307,7 +307,19 @@ data:
             "hostssl kaname kaname_publication_reader all cert",
             "host all all all reject", "host replication all all reject",
         ])
-        sql, = cluster["bootstrap"]["initdb"]["postInitApplicationSQL"]
+        initdb = cluster["bootstrap"]["initdb"]
+        self.assertNotIn("postInitApplicationSQL", initdb)
+        name, key = "kaname-publication-reader-bootstrap", "publication-reader.sql"
+        self.assertEqual(initdb["postInitApplicationSQLRefs"], {
+            "configMapRefs": [{"name": name, "key": key}],
+        })
+        script = docs["ConfigMap", name]
+        self.assertEqual(script["metadata"]["namespace"], NAMESPACE)
+        self.assertIs(script["immutable"], True)
+        sql = (CHART / "files" / key).read_text()
+        self.assertEqual(script["data"], {key: sql})
+        self.assertIn("AS $$", sql)
+        self.assertIn("$$;", sql)
         self.assertIn("GRANT EXECUTE ON FUNCTION public.kaname_installation_database_identity()", sql)
         self.assertIn("REVOKE TEMPORARY ON DATABASE kaname FROM PUBLIC", sql)
         authority = docs["ConfigMap", AUTHORITY_DELIVERY]["data"]

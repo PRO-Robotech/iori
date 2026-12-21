@@ -72,9 +72,10 @@ func validAssignmentEntry(entry *ioriv1.AssignmentEntry) bool {
 }
 
 type AssignmentInput struct {
-	EnvironmentID       string `json:"environmentId"`
-	ControllerSubjectID string `json:"controllerSubjectId"`
-	ExpectedGeneration  int64  `json:"expectedGeneration"`
+	EnvironmentID        string `json:"environmentId"`
+	ControllerSubjectID  string `json:"controllerSubjectId"`
+	ExpectedGeneration   int64  `json:"expectedGeneration"`
+	ExpectedSpecRevision int64  `json:"expectedSpecRevision,omitempty"`
 }
 
 type AssignmentWrite struct {
@@ -85,12 +86,15 @@ type AssignmentWrite struct {
 
 func PrepareAssignment(input AssignmentInput) (AssignmentWrite, error) {
 	if !environmentID.MatchString(input.EnvironmentID) || !kanameID.MatchString(input.ControllerSubjectID) ||
-		input.ExpectedGeneration < 0 || input.ExpectedGeneration == math.MaxInt64 {
-		return AssignmentWrite{}, inputError("invalid Iori assignment target, controller or generation")
+		input.ExpectedGeneration < 0 || input.ExpectedGeneration == math.MaxInt64 || input.ExpectedSpecRevision < 0 {
+		return AssignmentWrite{}, inputError("invalid Iori assignment target, controller, generation or specification revision")
 	}
 	request := &ioriv1.AssignmentInput{
 		ControllerSubjectId: input.ControllerSubjectID,
 		ExpectedGeneration:  proto.Int64(input.ExpectedGeneration),
+	}
+	if input.ExpectedSpecRevision > 0 {
+		request.ExpectedSpecRevision = proto.Int64(input.ExpectedSpecRevision)
 	}
 	raw, err := protojson.Marshal(request)
 	if err != nil {

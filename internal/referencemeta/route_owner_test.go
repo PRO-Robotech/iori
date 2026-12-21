@@ -11,12 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
@@ -268,6 +270,91 @@ func TestRouteOwnerRejectsInexactRequestsBeforeAuthorization(t *testing.T) {
 			handler.ServeHTTP(response, request)
 			if response.Code != tc.status || response.Body.Len() != 0 || response.Header().Get("Cache-Control") != "no-store" {
 				t.Errorf("got status %d, %d response bytes, cache policy %q", response.Code, response.Body.Len(), response.Header().Get("Cache-Control"))
+			}
+		})
+	}
+}
+
+func TestRouteOwnerBodyReadStatus(t *testing.T) {
+	peer, connection := routeOwnerTestPeer(t, newTLSFixture(t), ioriIdentity)
+	var authorizations, probes int
+	handler, err := NewRouteOwnerHandler(RouteOwnerConfig{
+		InstallationID: testInstallation, Peers: []RouteOwnerPeer{peer},
+		AuthorizeSubject: func(context.Context, string, string, string) (bool, error) {
+			authorizations++
+			return true, nil
+		},
+		Probe: func(_ context.Context, request RouteRequest) ([]RouteProbeResult, error) {
+			probes++
+			results := make([]RouteProbeResult, len(request.Queries))
+			for i, query := range request.Queries {
+				results[i] = RouteProbeResult{Query: query, State: RouteAdmitted}
+			}
+			return results, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := json.Marshal(routeOwnerTestPacket(t, testActor()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	atLimit := string(packet) + strings.Repeat(" ", maxPacketBytes-len(packet))
+	overLimit := atLimit + strings.Repeat(" ", 64)
+	for _, tc := range []struct {
+		name          string
+		input         string
+		contentLength int64
+		readError     error
+		canceled      bool
+		status        int
+		read          int
+	}{
+		{name: "exact declared limit", input: atLimit, contentLength: maxPacketBytes, status: http.StatusOK, read: maxPacketBytes},
+		{name: "exact chunked limit", input: atLimit, contentLength: -1, status: http.StatusOK, read: maxPacketBytes},
+		{name: "oversized declared body", input: overLimit, contentLength: int64(len(overLimit)), status: http.StatusRequestEntityTooLarge, read: maxPacketBytes + 1},
+		{name: "oversized chunked body", input: overLimit, contentLength: -1, status: http.StatusRequestEntityTooLarge, read: maxPacketBytes + 1},
+		{name: "oversized declaration with truncated body", input: string(packet), contentLength: maxPacketBytes + 1,
+			readError: io.ErrUnexpectedEOF, status: http.StatusBadRequest, read: len(packet)},
+		{name: "oversized declaration after cancellation", input: string(packet), contentLength: maxPacketBytes + 1,
+			readError: io.ErrUnexpectedEOF, canceled: true, status: http.StatusServiceUnavailable, read: len(packet)},
+		{name: "oversized stream after cancellation", input: overLimit, contentLength: -1, canceled: true,
+			status: http.StatusRequestEntityTooLarge, read: maxPacketBytes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authorizations, probes = 0, 0
+			body := strings.NewReader(tc.input)
+			var input io.Reader = body
+			if tc.readError != nil {
+				input = io.MultiReader(body, iotest.ErrReader(tc.readError))
+			}
+			req := httptest.NewRequest(http.MethodPost, RoutePath, input)
+			req.TLS = connection
+			req.ContentLength = tc.contentLength
+			if tc.contentLength < 0 {
+				req.TransferEncoding = []string{"chunked"}
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if tc.canceled {
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				req = req.WithContext(ctx)
+			}
+			reply := httptest.NewRecorder()
+			handler.ServeHTTP(reply, req)
+			if reply.Code != tc.status || reply.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status = %d, cache policy = %q, want %d and no-store", reply.Code, reply.Header().Get("Cache-Control"), tc.status)
+			}
+			if tc.status == http.StatusOK {
+				if authorizations != 2 || probes != 1 {
+					t.Errorf("valid packet reached authorization %d times and probe %d times", authorizations, probes)
+				}
+			} else if authorizations != 0 || probes != 0 || reply.Body.Len() != 0 {
+				t.Errorf("rejected packet reached authorization %d times and probe %d times and returned %d bytes", authorizations, probes, reply.Body.Len())
+			}
+			if got := len(tc.input) - body.Len(); got != tc.read {
+				t.Errorf("read %d bytes, want %d", got, tc.read)
 			}
 		})
 	}

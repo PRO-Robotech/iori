@@ -371,6 +371,10 @@ func TestW4Assignments(t *testing.T) {
 	for _, bad := range []string{`"0"`, `{"controllerSubjectId":"controller-a","expectedGeneration":0}`, `{"controllerSubjectId":"controller-a","expectedGeneration":"00"}`} {
 		post(assignPath, bad, "w4-invalid-wire-shape").fail(t, http.StatusBadRequest, codes.InvalidArgument, "INVALID_BODY")
 	}
+	post(assignPath, `{"controllerSubjectId":"controller-a","expectedGeneration":"0","expectedSpecRevision":1}`,
+		"w4-invalid-revision-type").fail(t, http.StatusBadRequest, codes.InvalidArgument, "INVALID_BODY")
+	post(assignPath, `{"controllerSubjectId":"controller-a","expectedGeneration":"0","expectedSpecRevision":"1"}`,
+		"w4-missing-required-revision").fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
 	post(assignPath, body(controllerA, 1), "w4-conflict-initial-generation").fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
 	authorities.denyAssign.Store(true)
 	post(assignPath, body(controllerA, 0), "w4-forbidden-assignment").fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")

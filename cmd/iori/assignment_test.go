@@ -21,11 +21,32 @@ import (
 )
 
 func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
+	t.Run("without-revision", func(t *testing.T) { testAssignmentCLIRecovery(t, false) })
+	t.Run("with-revision", func(t *testing.T) { testAssignmentCLIRecovery(t, true) })
+}
+
+func TestAssignmentCLIRejectsInvalidRevision(t *testing.T) {
+	for _, raw := range []string{"", "0", "-1", "01", "+1", "1.0", "9223372036854775808"} {
+		_, err := parseCommand([]string{"env", "assign", "--env", reservationEnv, "--controller", "sva-controller-a",
+			"--expected-generation", "0", "--expected-spec-revision=" + raw})
+		if err == nil || !strings.Contains(err.Error(), "positive Iori specification revision") {
+			t.Fatalf("revision %q produced %v", raw, err)
+		}
+	}
+}
+
+func testAssignmentCLIRecovery(t *testing.T, pinned bool) {
+	t.Helper()
 	directory := protectedFixtureDir(t)
 	intentPath := filepath.Join(directory, "assign.json")
 	operationID := ids.NewID("ior")
 	const controller = "sva-controller-a"
-	const expectedBody = `{"controllerSubjectId":"sva-controller-a","expectedGeneration":"0"}`
+	var expectedRevision int64
+	expectedBody := `{"controllerSubjectId":"sva-controller-a","expectedGeneration":"0"}`
+	if pinned {
+		expectedRevision = 1
+		expectedBody = `{"controllerSubjectId":"sva-controller-a","expectedGeneration":"0","expectedSpecRevision":"1"}`
+	}
 	path := "/iori/v1/environments/" + reservationEnv + ":assignController"
 	var posts, reads atomic.Int32
 	var key atomic.Pointer[string]
@@ -52,6 +73,7 @@ func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
 		var record cliintent.Record
 		if err != nil || json.Unmarshal(raw, &record) != nil || record.IdempotencyKey != requestKey ||
 			record.Kind != cliintent.AssignController || record.Assignment == nil || record.Assignment.ControllerSubjectID != controller ||
+			record.Assignment.ExpectedSpecRevision != expectedRevision ||
 			record.Actor.SubjectID != "user:fixture-user" || record.Path != path || record.Receipt != nil {
 			t.Error("the exact assignment intent must be durable before transmission")
 		}
@@ -68,6 +90,9 @@ func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
 	})
 
 	args := []string{"env", "assign", "--env", "env/" + reservationEnv, "--controller", controller, "--intent-file", intentPath}
+	if pinned {
+		args = append(args, "--expected-spec-revision", "1")
+	}
 	resumeArgs := []string{"resume", "--intent-file", intentPath}
 	var out, diagnostic bytes.Buffer
 	if code := run(t.Context(), args, &out, &diagnostic); code != 2 || posts.Load() != 0 {

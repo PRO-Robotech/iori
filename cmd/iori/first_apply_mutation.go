@@ -59,7 +59,11 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 			"Check both sessions with auth status. "+repeat)
 	}
 
-	specPath := prefix + "-" + plan.confirmation + "-revision.json"
+	job := isInitialOrdinaryJob(plan.manifest.spec)
+	deploymentPath := prefix + "-" + plan.confirmation
+	specPath := deploymentPath + "-revision.json"
+	assignmentPath := prefix + "-assignment.json"
+	assignmentHint := fmt.Sprintf("Inspect the assignment with get assignment --env env/%s.", target.EnvironmentID)
 	revisionJournal, err := cliintent.Open(ctx, specPath)
 	if err != nil && !errors.Is(err, cliintent.ErrNotFound) {
 		return firstApplyError(ctx, stderr, "reading the revision intent", ioriclient.ResponseMeta{}, err, "")
@@ -82,6 +86,12 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 		return firstApplyError(ctx, stderr, "checking the environment declaration", meta, err,
 			fmt.Sprintf("Inspect the target with describe env/%s.", target.EnvironmentID))
 	}
+	if job && view.GetSpecState() == "absent" {
+		// An older invocation could have requested workload placement while the environment was empty.
+		if meta, err := checkFirstJobUnassigned(ctx, session.client, target); err != nil {
+			return firstApplyError(ctx, stderr, "checking for an existing controller assignment before saving the Job", meta, err, assignmentHint)
+		}
+	}
 	if revisionJournal == nil {
 		validated, meta, err := session.client.ValidateSpec(ctx, target.EnvironmentID, plan.manifest.spec)
 		if err == nil && plan.source.Copy != nil &&
@@ -93,10 +103,10 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 				"Check the image and required references. Preview the deployment again after editing its inputs.")
 		}
 	}
-	_, meta, err = assignFirstApply(ctx, session, target, plan.controller, prefix+"-assignment.json", stderr)
-	if err != nil {
-		return firstApplyError(ctx, stderr, "requesting the first controller assignment", meta, err,
-			fmt.Sprintf("Inspect the assignment with get assignment --env env/%s.", target.EnvironmentID))
+	if !job {
+		if _, meta, err := assignFirstApply(ctx, session, target, plan.controller, assignmentPath, 0, stderr); err != nil {
+			return firstApplyError(ctx, stderr, "requesting the first controller assignment", meta, err, assignmentHint)
+		}
 	}
 	if revisionJournal != nil {
 		result, err = resumeSpecIntent(ctx, session, revisionJournal, revisionJournal.Record(), plan.manifest.spec, stderr)
@@ -111,16 +121,100 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 		}
 	}
 	if err == nil && (result.receipt.GetRevision() != 1 || result.operation.GetPrincipalType() != "user" ||
-		result.operation.GetPrincipalId() != plan.operator) {
+		result.operation.GetPrincipalId() != plan.operator || job && result.receipt.GetResult() != "saved") {
 		err = fmt.Errorf("%w. The revision receipt did not confirm this user's first deployment", errFirstApplyConflict)
 	}
 	if err != nil {
-		return firstApplyError(ctx, stderr, "saving revision 1", result.meta, err, repeat)
+		hint := repeat
+		if job {
+			var remote *ioriclient.APIError
+			var attempt *cliintent.Attempt
+			if revisionJournal != nil {
+				attempt = revisionJournal.Record().Attempt
+			}
+			switch {
+			case errors.As(err, &remote) && remote.Reason == "ASSIGNMENT_CONFLICT",
+				attempt != nil && attempt.Conflict == "ASSIGNMENT_CONFLICT":
+				hint = assignmentHint
+			case errors.Is(err, errFirstApplyConflict):
+				hint = fmt.Sprintf("Verify the first revision with status env/%s --revision 1.", target.EnvironmentID)
+			}
+		}
+		return firstApplyError(ctx, stderr, "saving revision 1", result.meta, err, hint)
 	}
-	reportRevisionReceiptGuidance(ctx, stderr, result.operation.GetId(), target.EnvironmentID, 1)
+	if job && !revisionRecoveryInteractive(ctx, stderr) {
+		// The assignment is a second write. A non-interactive caller also needs
+		// the verified revision receipt if it loses the subsequent reply.
+		if !reportSavedRevision(stderr, result.operation.GetId(), target.EnvironmentID, 1) {
+			return firstApplyError(ctx, stderr, "reporting the saved Job", result.meta, errors.New("cannot report the saved Job revision"), repeat)
+		}
+	} else {
+		reportRevisionReceiptGuidance(ctx, stderr, result.operation.GetId(), target.EnvironmentID, 1)
+	}
+	if job {
+		// The original assignment path may contain a request made before the Job was saved.
+		meta, err := assignFirstApplyJob(ctx, session, target, plan, deploymentPath+"-assignment.json", stderr)
+		if err != nil {
+			hint := assignmentHint
+			if !errors.Is(err, errFirstApplyConflict) && ioriclient.ExitCode(err) != 6 {
+				hint += " " + repeat
+			}
+			return firstApplyError(ctx, stderr, "requesting the first controller assignment for the saved Job", meta, err, hint)
+		}
+	}
 	_ = revisionJournal.Close()
 	_ = journal.Close()
 	return waitFirstApply(ctx, session.client, result, cmd, stdout, stderr)
+}
+
+func checkFirstJobUnassigned(ctx context.Context, client *ioriclient.Client, target cliintent.Target) (ioriclient.ResponseMeta, error) {
+	assignment, meta, err := client.GetControllerAssignment(ctx, target.EnvironmentID)
+	if err == nil && (cliintent.TargetFrom(assignment.GetAddress()) != target || assignment.GetState() != "not_requested") {
+		err = fmt.Errorf("%w. The Job environment already has a controller assignment", errFirstApplyConflict)
+	}
+	return meta, err
+}
+
+func assignFirstApplyJob(ctx context.Context, session profileSession, target cliintent.Target, plan firstApplyPlan, path string,
+	stderr io.Writer,
+) (ioriclient.ResponseMeta, error) {
+	journal, err := cliintent.Open(ctx, path)
+	switch {
+	case errors.Is(err, cliintent.ErrNotFound):
+		if meta, err := checkFirstJobUnassigned(ctx, session.client, target); err != nil {
+			return meta, err
+		}
+	case err != nil:
+		return ioriclient.ResponseMeta{}, err
+	default:
+		// A lost reply may have committed before another writer advanced
+		// the declaration. Recover only the original, revision-bound request.
+		defer journal.Close()
+		_, meta, err := resumeFirstAssignment(ctx, session, target, plan.controller, 1, journal, stderr)
+		if err != nil {
+			return meta, err
+		}
+	}
+
+	version := spec.WriteVersion(plan.manifest.spec)
+	expected, err := spec.NormalizeV1(plan.manifest.spec, version)
+	if err != nil {
+		return ioriclient.ResponseMeta{}, err
+	}
+	view, meta, err := session.client.GetEnvironment(ctx, target.EnvironmentID)
+	if err != nil {
+		return meta, err
+	}
+	current := view.GetCurrent()
+	if !firstApplyEnvironmentMatches(view, target, plan.manifest.environment) ||
+		current.GetRevision() != 1 || current.GetNormalizationVersion() != version ||
+		current.GetSpecDigest() != expected.Digest || !proto.Equal(current.GetSpec(), expected.Spec) {
+		return meta, fmt.Errorf("%w. The current declaration differs from the confirmed first Job revision", errFirstApplyConflict)
+	}
+	if journal == nil {
+		_, meta, err = assignFirstApply(ctx, session, target, plan.controller, path, current.GetRevision(), stderr)
+	}
+	return meta, err
 }
 
 func reserveFirstApply(ctx context.Context, session profileSession, plan firstApplyPlan, path string, stderr io.Writer,
@@ -254,9 +348,11 @@ func checkFirstApplySpec(session profileSession, plan firstApplyPlan, record cli
 }
 
 func assignFirstApply(ctx context.Context, session profileSession, target cliintent.Target, controller, path string,
-	stderr io.Writer,
+	expectedRevision int64, stderr io.Writer,
 ) (string, ioriclient.ResponseMeta, error) {
-	write, err := ioriclient.PrepareAssignment(ioriclient.AssignmentInput{EnvironmentID: target.EnvironmentID, ControllerSubjectID: controller, ExpectedGeneration: 0})
+	write, err := ioriclient.PrepareAssignment(ioriclient.AssignmentInput{
+		EnvironmentID: target.EnvironmentID, ControllerSubjectID: controller, ExpectedGeneration: 0, ExpectedSpecRevision: expectedRevision,
+	})
 	if err != nil {
 		return "", ioriclient.ResponseMeta{}, err
 	}
@@ -268,12 +364,21 @@ func assignFirstApply(ctx context.Context, session profileSession, target cliint
 		return "", ioriclient.ResponseMeta{}, err
 	}
 	defer journal.Close()
+	return resumeFirstAssignment(ctx, session, target, controller, expectedRevision, journal, stderr)
+}
+
+func resumeFirstAssignment(ctx context.Context, session profileSession, target cliintent.Target, controller string,
+	expectedRevision int64, journal *cliintent.Journal, stderr io.Writer,
+) (string, ioriclient.ResponseMeta, error) {
 	record := journal.Record()
 	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
 		return "", ioriclient.ResponseMeta{}, err
 	}
 	saved, err := record.AssignmentRequest()
-	if err != nil || saved.Input() != write.Input() {
+	expected := ioriclient.AssignmentInput{
+		EnvironmentID: target.EnvironmentID, ControllerSubjectID: controller, ExpectedSpecRevision: expectedRevision,
+	}
+	if err != nil || saved.Input() != expected {
 		return "", ioriclient.ResponseMeta{}, cliintent.ErrBodyMismatch
 	}
 	result, err := resumeAssignment(ctx, session, journal, record, stderr)
@@ -292,7 +397,7 @@ func assignFirstApply(ctx context.Context, session profileSession, target cliint
 	if view.GetState() == "pending_barrier" {
 		entry = view.GetPending()
 	}
-	if cliintent.TargetFrom(view.GetAddress()) != target || view.GetLastGeneration() != 1 ||
+	if cliintent.TargetFrom(view.GetAddress()) != target || view.GetLastGeneration() != 1 || view.GetPlanState() != "usable" ||
 		entry.GetGeneration() != 1 || entry.GetControllerSubjectId() != controller {
 		return "", meta, fmt.Errorf("%w. The current assignment differs from the confirmed controller generation", errFirstApplyConflict)
 	}

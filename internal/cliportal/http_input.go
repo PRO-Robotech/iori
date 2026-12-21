@@ -14,20 +14,24 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/httpbody"
 )
 
 const maxPortalInput = 4 << 10
 
 func readPortalBody(w http.ResponseWriter, r *http.Request, want string) ([]byte, error) {
 	content := r.Header.Values("Content-Type")
-	if len(content) != 1 || len(r.Header.Values("Content-Encoding")) != 0 || r.ContentLength > maxPortalInput {
+	// Keep the original body on the request for its caller to close.
+	bounded := *r
+	if len(content) != 1 || len(r.Header.Values("Content-Encoding")) != 0 || httpbody.Cap(w, &bounded, maxPortalInput) {
 		return nil, ErrInvalidSessionRequest
 	}
 	kind, params, err := mime.ParseMediaType(content[0])
 	if err != nil || kind != want || (len(params) != 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "UTF-8"))) {
 		return nil, ErrInvalidSessionRequest
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPortalInput))
+	data, err := io.ReadAll(bounded.Body)
 	if err != nil || !utf8.Valid(data) {
 		return nil, ErrInvalidSessionRequest
 	}
