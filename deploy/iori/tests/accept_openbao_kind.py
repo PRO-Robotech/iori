@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 from urllib import parse, request
+from uuid import uuid4
 
 
 RELEASES = {
@@ -503,10 +504,11 @@ def catalog_operation(result, response_type):
     return op
 
 
-def check_catalog_item(item, address, kind, key, item_id, version, registration, *, deleted=False):
+def check_catalog_item(item, address, kind, key, item_id, version, registration, *, deleted=False, name=None):
     deleted_at = item.get("deletedAt") if isinstance(item, dict) else None
     require(isinstance(item, dict) and set(item) <= CATALOG_ITEM_FIELDS
-            and item.get("address") == address and item.get("kind") == kind and item.get("name") == "smoke-" + kind
+            and item.get("address") == address and item.get("kind") == kind
+            and item.get("name") == (name if name is not None else "smoke-" + kind)
             and item.get("id") == item_id and item.get("version") == version and item.get("keys") == [key]
             and item.get("registration") == registration
             and ((isinstance(deleted_at, str) and deleted_at) if deleted else "deletedAt" not in item),
@@ -998,6 +1000,13 @@ class AdminStream:
         self.send(json.dumps(document, separators=(",", ":")) + "\n.")
         self.expect(CONSOLE_PROMPT)
 
+    def put_notes_token(self, token):
+        require(catalog_id(token, r"[0-9a-f]{64}"), "invalid synthetic Notes token")
+        self.command("put", "notes-token")
+        self.expect(PUT_PROMPT)
+        self.send(token + "\n.")
+        require(self.reply_body(timeout=15) == b"", "private Notes token file was not written")
+
     def put_invitee(self, email):
         require(isinstance(email, str) and re.fullmatch(r"iori-[0-9a-f]{32}@kaname-helm\.test", email),
                 "invalid verified mailbox address")
@@ -1225,7 +1234,7 @@ def database_source_id(address):
 def verified_instant(value):
     require(isinstance(value, str) and value.endswith("Z"), "expected a UTC sampling time")
     try:
-        return datetime.fromisoformat(value)
+        return datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError:
         raise AcceptanceFailure("invalid sampling timestamp") from None
 
@@ -1550,7 +1559,9 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
     "IncorrectIssuer", "SecretMismatch", "InvalidCertificate", "InvalidRequest", "Expired",
 })
 MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
-ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation", "database")
+NOTES_SCENARIO = "notes"
+ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation",
+                        "database", NOTES_SCENARIO)
 ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
 ENV_GRANT_SCENARIO = "env-grant"
 DATABASE_SCENARIO = "database"
@@ -2632,11 +2643,12 @@ def verify_public_gateway(runner):
     verify_public_gateway_routes(runner.read_kube)
 
 
-def wait_envoy_response(deadline, connect, port, wire, marker, revision):
+def wait_envoy_response(deadline, connect, port, wire, marker, revision, *, previous=None):
     # Gateway Programmed can precede activation of the listener and its
     # endpoints. A readiness sample never counts towards the two final GETs.
     message = "managed HTTPS did not become ready before the deadline (stage=envoy_response)"
-    previous = {"2": b"iori-ready", "3": b"iori-next2"}.get(revision)
+    if previous is None:
+        previous = {"2": b"iori-ready", "3": b"iori-next2"}.get(revision)
     reported = False
     while True:
         remaining = seconds_left(deadline, message)
@@ -3184,7 +3196,7 @@ class Acceptance:
         self.login_expiries = {}
         self.session_portals = PORTALS
         self.confirmed_managed_https_routes = {}
-        self.confirmed_database = None
+        self.confirmed_databases = {}
 
     def phase(self, name):
         self.stage = name
@@ -3390,7 +3402,7 @@ class Acceptance:
     def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
         self.scenario = scenario
         self.confirmed_managed_https_routes.clear()
-        self.confirmed_database = None
+        self.confirmed_databases.clear()
         self.kubectl = ("kubectl", "--context", context)
         self.registry = registry
         self.phase("verify the isolated Kind context")
@@ -3447,13 +3459,13 @@ class Acceptance:
                     self.env_grant(attach, browser_settings)
                 else:
                     self.deploy_as_fresh_user(attach, Browser(*browser_settings))
-                if scenario in ("all", "revocation", DATABASE_SCENARIO) or self.confirmed_managed_https_routes:
+                if scenario in ("all", "revocation", DATABASE_SCENARIO, NOTES_SCENARIO) or self.confirmed_managed_https_routes:
                     self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
                 if scenario == "all":
                     self.phase("verify continuous admission controller readiness after " + current)
                     admission_readiness(self, controller)
         if scenario == "all":
-            self.phase("verify admission TLS and controller readiness after all eight scenarios")
+            self.phase("verify admission TLS and controller readiness after all nine scenarios")
             verify_admission_transport(self)
             admission_readiness(self, controller)
         print("PASS OpenBao Kind acceptance", flush=True)
@@ -3461,8 +3473,7 @@ class Acceptance:
     def verify_certificate_inventory(self, managed_https_routes):
         self.phase("verify the managed database PKI, platform identities and trust-manager webhook")
         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
-        if self.confirmed_database is not None:
-            cluster, uid = self.confirmed_database
+        for cluster, uid in self.confirmed_databases.items():
             live = self.read_kube("-n", "prt-cnpg", "get", "clusters.postgresql.cnpg.io", cluster)
             matches = [obj for obj in certificates if obj["metadata"].get("namespace") == "prt-cnpg"
                        and obj["metadata"].get("name") == cluster + "-server-tls"]
@@ -3504,7 +3515,7 @@ class Acceptance:
     @contextmanager
     def open_console(self, attach, browser, *, portals=None, check_fresh=False):
         # A plain deployment must not create or refresh a Vault session.
-        # The worker, catalog and revocation flows exercise the KV login.
+        # The worker, catalog, revocation and Notes flows exercise the KV login.
         if portals is None:
             portals = PORTALS[:2] if self.scenario in ("web", "web-update", "promote", DATABASE_SCENARIO) else PORTALS
         self.session_portals = portals
@@ -3581,20 +3592,20 @@ class Acceptance:
         console.send("session marker\n.")
         require(console.reply_body(timeout=15) == b"", "a new console inherited the prior private file")
 
-    def admin_context_identity(self, console):
-        status = self.command(console, "verify the actual browser user and ACR for both portals",
+    def admin_context_identity(self, console, *, portals=PORTALS[:2]):
+        status = self.command(console, "verify the actual browser user and ACR",
                               "auth", "status", "-o", "json", notices=None)
         subject = status.get("iori", {}).get("subjectId")
         require(status.get("profile") == "default" and status.get("verification") == "local"
                 and catalog_id(subject, r"user:usr[0-9a-hjkmnp-tv-z]{17}"),
                 "admin auth status did not report the signed-in user")
-        for name, field in (("primary", "iori"), ("registration", "registration")):
-            credential = status.get(field, {})
+        for name, _ in portals:
+            credential = status.get("iori" if name == "primary" else name, {})
             expires = datetime.fromtimestamp(self.login_expiries[name], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             require(credential.get("source") == "browser" and credential.get("state") == "verified"
                     and credential.get("subjectId") == subject and credential.get("acr") in ("2", "3")
                     and credential.get("expiresAt") == expires,
-                    "admin console did not verify the same MFA browser user on both portals")
+                    "admin console did not verify the same MFA browser user on all requested portals")
 
         accounts = self.team_read(console, ("get", "accounts")).get("accounts")
         require(isinstance(accounts, list) and len(accounts) == 1 and isinstance(accounts[0], dict),
@@ -3799,7 +3810,7 @@ class Acceptance:
                 print("CHECK renew OAuth and PKCE sign-in for the " + name + " portal", flush=True)
                 self.sign_in(console, name, origin, deadline=deadline)
 
-    def reserve_application(self, console, project):
+    def reserve_application(self, console, project, *, name="alpine-smoke"):
         project_id, account = project["projectId"], project["accountId"]
         require(re.fullmatch(r"prj[a-z0-9]{17}", project_id) and re.fullmatch(r"acc[a-z0-9]{17}", account),
                 "unexpected project or account ID")
@@ -3812,7 +3823,7 @@ class Acceptance:
             self.verify_project_readers(console, project_id, grants)
         operation = self.command(
             console, "reserve the application and environment", "app", "create", "--project", project_id,
-            "--name", "alpine-smoke", "--env-name", "staging", "--reserve-only", "--intent-file", "first.intent.json",
+            "--name", name, "--env-name", "staging", "--reserve-only", "--intent-file", "first.intent.json",
         )["operation"]
         created = operation["response"]
         app, env = created["application"]["applicationId"], created["initialEnvironment"]["environmentId"]
@@ -3828,6 +3839,8 @@ class Acceptance:
         return operation, grants
 
     def deploy(self, console, project, *, reservation=None):
+        if self.scenario == NOTES_SCENARIO:
+            return self.notes_trial(console, project)
         project_id, account = project["projectId"], project["accountId"]
         if reservation is None:
             operation, grants = self.reserve_application(console, project)
@@ -4719,13 +4732,16 @@ class Acceptance:
                 "managed HTTPS resources did not adopt the current backend port")
         return tuple(uids)
 
-    def verify_web(self, account, app, env, revision, image, marker=b"iori-ready", *, app_port=8080):
-        self.phase("verify the private web response")
+    def current_web_target(self, account, app, env, revision, image, app_port):
         pods = self.read_kube("-n", account, "get", "pods")["items"]
         ready = [pod for pod in pods if current_web_pod(pod, account, app, env, revision, image, app_port)]
         require(len(ready) == 1, "expected a unique ready web Pod")
         meta = ready[0]["metadata"]
-        pod = ReadyWebPod(account, meta["name"], meta["uid"], image, app_port)
+        return ReadyWebPod(account, meta["name"], meta["uid"], image, app_port)
+
+    def verify_web(self, account, app, env, revision, image, marker=b"iori-ready", *, app_port=8080):
+        self.phase("verify the private web response")
+        pod = self.current_web_target(account, app, env, revision, image, app_port)
         with port_forward(self.kubectl, account, "pod/" + pod.name, app_port) as port:
             # Open two independent connections before reading either response.
             # A single-use socket can pass a readiness probe and lose the next GET.
@@ -4941,7 +4957,8 @@ class Acceptance:
                 "managed HTTPS Namespace or Deployment changed while waiting for its backend")
         return None
 
-    def verify_managed_https(self, console, address, revision, marker, pod, *, backend_uids=None):
+    def verify_managed_https(self, console, address, revision, marker, pod, *, backend_uids=None,
+                             path="/ready", component=None, previous_marker=None):
         scope = "/".join(address[key] for key in ADDRESS_KEYS)
         managed_https_address(scope)
         self.phase("wait for managed HTTPS issuance and the exact current Envoy backend")
@@ -4952,7 +4969,7 @@ class Acceptance:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.hostname_checks_common_name = False
         context.load_verify_locations(cadata=root)
-        wire = f"GET /ready HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
+        wire = f"GET {path} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
         def connect(stack, port, timeout):
             tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=timeout))
             conn = stack.enter_context(context.wrap_socket(tcp, server_hostname=dns))
@@ -4964,7 +4981,8 @@ class Acceptance:
         self.phase("wait for the managed HTTPS response from the current Envoy configuration")
         try:
             with port_forward(self.kubectl, MANAGED_HTTPS_ENVOY_NAMESPACE, f"svc/{route}", 443) as port, ExitStack() as stack:
-                wait_envoy_response(deadline, connect, port, wire, marker, revision)
+                previous = {"previous": previous_marker} if previous_marker is not None else {}
+                wait_envoy_response(deadline, connect, port, wire, marker, revision, **previous)
                 self.phase("verify the managed HTTPS response on two connections")
                 connections = [connect(stack, port, 10) for _ in range(2)]
                 for conn in connections:
@@ -4978,14 +4996,16 @@ class Acceptance:
                     self.verify_web_observation(console, address["environmentId"], connect, port, dns)
         except (OSError, http.client.HTTPException) as error:
             raise AcceptanceFailure("managed HTTPS transport failed: " + type(error).__name__) from None
+        component_args = ("--component", component) if component else ()
         checked = self.command(console, "check the live application URL from the private console",
-                               "web", "check", "--env", address["environmentId"])
-        require(checked == {"url": "https://" + dns + "/ready", "revision": revision, "httpStatus": 200},
+                               "web", "check", "--env", address["environmentId"], *component_args)
+        require(checked == {"url": "https://" + dns + path, "revision": revision, "httpStatus": 200},
                 "admin web check did not report the current HTTPS address, revision and response")
         require(self.confirmed_managed_https_routes.get(scope, dns) == dns, "managed HTTPS hostname changed for the same address")
         if scope not in self.confirmed_managed_https_routes:
             self.confirmed_managed_https_routes[scope] = dns
             print("MANAGED_HTTPS_ROUTE", scope, dns, flush=True)
+        return checked["url"]
 
     def web_observation_read(self, console, deadline, *args):
         message = "timed out reading the web observations from Iori"
@@ -5043,8 +5063,8 @@ class Acceptance:
         require(observed is not None, "the bounded ingress log queries did not contain the HTTPS observation probe")
         raise AcceptanceFailure("no fresh top sample paired positive requests with a measured zero HTTP 5xx rate")
 
-    def create_destination(self, console, account, project, app, source):
-        op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", "production",
+    def register_second_environment(self, console, account, project, app, source, *, name):
+        op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", name,
                           "--reserve-only", "--intent-file", "second.intent.json")["operation"]
         address = op["response"]["environment"]
         env = address["environmentId"]
@@ -5060,6 +5080,11 @@ class Acceptance:
                         g["targets"] == [{"type": "iori.environment", "id": env}] for g in grants),
                 "unexpected destination grants")
         self.register_reservation(console, address, "second.intent.json")
+        return address
+
+    def create_destination(self, console, account, project, app, source):
+        address = self.register_second_environment(console, account, project, app, source, name="production")
+        env = address["environmentId"]
         self.assign_initial_environment(console, account, project, app, env, intent=SECOND_ASSIGNMENT_INTENT)
         apps = self.command(console, "verify the application catalog", "app", "list", "--project", project)["applications"]
         require(any(row["id"] == app and row["registration"] == "confirmed" for row in apps), "missing application")
@@ -5077,10 +5102,10 @@ class Acceptance:
                 and snap["spec"]["components"][0]["image"] == image, "historical revision does not match")
         return snap["specDigest"]
 
-    def verify_database_delivery(self, address, revision, image, grant, uid):
+    def verify_database_controller(self, address, revision, grant, uid):
         self.phase("check the primary, scoped network access and TLS for this database")
         prefix = "iori.pro-robotech.io/"
-        account, app, env = address["accountId"], address["applicationId"], address["environmentId"]
+        account, env = address["accountId"], address["environmentId"]
         policies = self.read_kube("-n", "prt-cnpg", "get", "networkpolicies", "-l",
                                   prefix + "cnpg-workload-ingress=true")["items"]
         candidates = [p for p in policies if p["metadata"]["annotations"].get(prefix + "database-network-account") == account
@@ -5090,8 +5115,15 @@ class Acceptance:
         live = self.read_kube("-n", "prt-cnpg", "get", "clusters.postgresql.cnpg.io", cluster)
         cert = self.read_kube("-n", "prt-cnpg", "get", "certificates.cert-manager.io", cluster + "-server-tls")
         verify_database_certificate(cluster, cluster_uid, live, cert)
-        self.confirmed_database = (cluster, cluster_uid)
-        self.verify_delivery(account, app, env, revision, image, database_label=label)
+        require(self.confirmed_databases.get(cluster, cluster_uid) == cluster_uid,
+                "confirmed PostgreSQL cluster changed identity")
+        self.confirmed_databases[cluster] = cluster_uid
+        return label
+
+    def verify_database_delivery(self, address, revision, image, grant, uid):
+        label = self.verify_database_controller(address, revision, grant, uid)
+        self.verify_delivery(address["accountId"], address["applicationId"], address["environmentId"],
+                             revision, image, database_label=label)
 
     def verify_live_usage(self, console, address, revision):
         env = "env/" + address["environmentId"]
@@ -5131,8 +5163,8 @@ class Acceptance:
                 return
             time.sleep(min(5, seconds_left(deadline, message)))
 
-    def database_trial(self, console, address, image, first):
-        env, app = address["environmentId"], address["applicationId"]
+    def wait_database_order(self, console, address, revision):
+        env = address["environmentId"]
         request, source = POSTGRES_ORDER["id"], database_source_id(address)
         catalog = self.command(console, "check the accepted database order", "get", "databases", "--env", "env/" + env,
                                "-o", "json", notices=None)
@@ -5145,12 +5177,15 @@ class Acceptance:
             status = self.command(console, "read the owner-confirmed PostgreSQL status",
                                   "describe", "database/" + source, "--env", "env/" + env, "-o", "json",
                                   timeout=min(60, seconds_left(deadline, message)), notices=None)
-            if verified_database_status(status, address, first):
-                break
+            if verified_database_status(status, address, revision):
+                return source
             if status["reason"] != previous:
                 previous = status["reason"]
                 self.phase("database provisioning " + previous)
             time.sleep(min(10, seconds_left(deadline, message)))
+    def database_trial(self, console, address, image, first):
+        env, app = address["environmentId"], address["applicationId"]
+        source = self.wait_database_order(console, address, first)
         target = ("--app", "app/" + app, "--env", "env/" + env, "--database", "database/" + source)
         grant = self.command(console, "grant the federated application access to this database",
                              "workload", "grant", *target)
@@ -5178,6 +5213,327 @@ class Acceptance:
         self.verify_live_usage(console, address, revision)
         self.verify_live_database_metrics(console, address, revision)
         self.import_notes(console, address)
+
+    def notes_trial(self, console, project):
+        subject, account, project_id = self.admin_context_identity(console, portals=PORTALS)
+        require((project.get("accountId"), project.get("projectId")) == (account, project_id),
+                "Notes must use the fresh user's personal project")
+        context = self.use_admin_context(console, account, project_id)
+        operation, _ = self.reserve_application(console, project, name="notes")
+        address = operation["response"]["initialEnvironment"]
+        app, env = address["applicationId"], address["environmentId"]
+        env_ref = "env/" + env
+        registration = self.register_reservation(console, address, "first.intent.json")
+        require("user:" + registration["operation"]["principalId"] == subject,
+                "the Notes registration belongs to a different user")
+        context["applicationId"] = app
+        require(self.command(console, "select the exact Notes application", "context", "use", "--app", "app/" + app,
+                             "-o", "json", notices=None) == context
+                and self.command(console, "read back the Notes context", "context", "current", "-o", "json",
+                                 notices=None) == context, "selected Notes context differs from the registration")
+
+        self.assign_initial_environment(console, account, project_id, app, env)
+        controller = self.wait_notes_assignment(console, address)
+        self.verify_undeclared(console, address)
+        image = self.import_notes(console, address)
+        order = self.render_notes(console, env_ref, "order", expected_apply="--if-empty")
+        require(order == {"schemaVersion": "2", "databaseRequests": [POSTGRES_ORDER], "components": [
+            {"componentId": "app", "kind": "worker", "image": image, "replicas": 1, "suspended": True}
+        ]}, "rendered Notes order did not contain the single suspended component and PostgreSQL request")
+        self.apply_notes(console, address, "order", "1", "--if-empty")
+        source = self.wait_database_order(console, address, "1")
+        database_grant = self.notes_grant(console, address, "database", source)
+        database_version = database_grant["databaseVersion"]
+
+        job = self.register_second_environment(console, account, project_id, app, env, name="migration")
+        self.verify_worker_assignment(console, account, project_id, app, job["environmentId"], active=False)
+        self.run_notes_migration(console, address, job, image, source, database_version, controller)
+
+        token = secrets.token_hex(32)
+        markers = ("notes-v1", "notes-v2")
+        config_id = self.create_notes_item(console, address, "config", "notes-config", "marker", markers[0])
+        secret_id = self.create_notes_item(console, address, "secret", "notes-writer", "write_token", token)
+        config_grant = self.notes_grant(console, address, "config", config_id)
+        secret_grant = self.notes_grant(console, address, "secret", secret_id)
+        grants = (database_grant, config_grant, secret_grant)
+        require(len({grant["serviceAccountId"] for grant in grants}) == 1
+                and len({grant["bindingId"] for grant in grants}) == 3,
+                "Notes requires three distinct grants to one enrolled ServiceAccount")
+
+        declaration = self.render_notes(
+            console, env_ref, "application", "--config", "config/" + config_id,
+            "--secret", "secret/" + secret_id, "--config-version", "1", "--secret-version", "1",
+            expected_apply="--if-revision 1 --wait",
+        )
+        components = declaration.get("components")
+        require(declaration.get("schemaVersion") == "2" and declaration.get("databaseRequests") == [POSTGRES_ORDER]
+                and isinstance(components, list) and len(components) == 1, "unexpected Notes web declaration")
+        component = components[0]
+        bindings = component.get("bindings")
+        expected_bindings = {
+            "APP_MARKER": ("config", "marker", config_id, "1"),
+            "APP_WRITE_TOKEN": ("secret", "write_token", secret_id, "1"),
+            "DATABASE_URL": ("database", "dsn", source, database_version),
+            "DATABASE_CA": ("database", "ca", source, database_version),
+        }
+        require(component.get("image") == image and component.get("kind") == "web"
+                and component.get("componentId") == "app" and component.get("replicas") == 1
+                and component.get("containerPort") == 8080 and component.get("readinessProbe") == {"port": 8080, "path": "/readyz"}
+                and isinstance(bindings, list) and len(bindings) == len(expected_bindings)
+                and {entry["envName"]: (entry["kind"], entry["key"], entry["ref"]["id"], entry["ref"]["version"])
+                     for entry in bindings} == expected_bindings, "Notes renderer changed its image, route or versioned bindings")
+        self.apply_notes(console, address, "application", "2", "--if-revision", "1")
+        initial_url = self.verify_notes_route(console, address, "2", image, markers[0])
+        uid = self.service_account_uid(account, app)
+        self.verify_database_controller(address, "2", database_grant, uid)
+
+        console.put_notes_token(token)
+        del token
+        note_ref = self.check_notes_record(console, env, "2", initial_url, "--notes-token-file", "notes-token")
+        self.check_notes_record(console, env, "2", initial_url, "--note-ref", note_ref)
+        initial_digest = self.history_digest(console, env, "2", image)
+        backend_uids = self.managed_https_backend_uids(address, 8080)
+
+        self.update_notes_marker(console, address, config_id, markers[1])
+        self.phase("export the complete current Notes declaration")
+        self.ensure_sign_in(console, self.session_portals)
+        console.command("spec", "export", env_ref)
+        export = console.reply_body(timeout=75)
+        guidance = (f"Iori declaration {env_ref} revision 2.\n"
+                    "Use --if-revision 2 when applying edits to this declaration.\n").encode()
+        require(export.endswith(guidance), "Notes export did not confirm revision 2")
+        edited = console_json_object(export.removesuffix(guidance))
+        require(edited == declaration, "exported Notes declaration differs from the applied application stage")
+        marker_binding, = (entry for entry in edited["components"][0]["bindings"] if entry["envName"] == "APP_MARKER")
+        marker_binding["ref"]["version"] = "2"
+        console.put("notes-update.json", edited)
+        self.apply_notes(console, address, "update", "3", "--if-revision", "2")
+        updated_url = self.verify_notes_route(console, address, "3", image, markers[1],
+                                              previous=markers[0], backend_uids=backend_uids)
+        self.check_notes_record(console, env, "3", updated_url, "--note-ref", note_ref)
+        updated_digest = self.history_digest(console, env, "3", image)
+        require(updated_digest != initial_digest, "updating the Notes marker left the declaration digest unchanged")
+
+        rolled_back = self.write_revision(console, "restore the first Notes application declaration",
+                                          "rollback", "--env", env, "--to", "2",
+                                          intent="notes-rollback.intent.json", timeout=110)
+        self.verify_replace_receipt(rolled_back, address, "4", "saved")
+        restored_url = self.verify_notes_route(console, address, "4", image, markers[0],
+                                               previous=markers[1], backend_uids=backend_uids)
+        self.check_notes_record(console, env, "4", restored_url, "--note-ref", note_ref)
+        require(self.history_digest(console, env, "4", image) == initial_digest,
+                "Notes rollback did not restore the first application digest")
+        require(self.service_account_uid(account, app) == uid, "Notes changed the enrolled workload ServiceAccount")
+        self.verify_database_controller(address, "4", database_grant, uid)
+        self.verify_notes_observation(console, address, "4")
+
+    def render_notes(self, console, env_ref, stage, *options, expected_apply):
+        self.phase("render the Notes " + stage + " declaration")
+        self.ensure_sign_in(console, self.session_portals)
+        console.command("spec", "render", "notes", env_ref, "--stage", stage, *options, "-o", "json")
+        raw, separator, guidance = console.reply_body(timeout=75).rpartition(b"\n}\n")
+        filename = f"notes-{stage}.json"
+        hint = f"apply {env_ref} -f FILE {expected_apply}".encode()
+        pending_apply = [line for line in guidance.splitlines() if re.match(rb"\s*(?:iori\s+)?apply(?:\s|$)", line)]
+        require(separator and pending_apply == [hint],
+                "Notes renderer did not report the expected target and apply precondition")
+        declaration = console_json_object(raw + b"\n}")
+        console.put(filename, declaration)
+        return declaration
+
+    def apply_notes(self, console, address, stage, revision, *conditions):
+        applied = self.write_revision(console, "apply the Notes " + stage + " declaration",
+                                      "apply", "env/" + address["environmentId"], "-f", f"notes-{stage}.json",
+                                      *conditions, intent=f"notes-{stage}.intent.json", timeout=110)
+        self.verify_replace_receipt(applied, address, revision, "saved")
+
+    def wait_notes_assignment(self, console, address):
+        deadline = time.monotonic() + 180
+        message = "the initial Notes controller assignment did not become active"
+        while True:
+            assignment = self.command(
+                console, "check the exact Notes controller assignment", "get", "assignment",
+                "--env", "env/" + address["environmentId"], "-o", "json", notices=None,
+                timeout=min(45, seconds_left(deadline, message)),
+            )
+            state = assignment.get("state")
+            require(assignment.get("address") == address and assignment.get("lastGeneration") == "1"
+                    and assignment.get("planState") == "usable" and state in {"active", "pending_barrier"},
+                    "Notes controller assignment changed its target, generation or plan")
+            current, other = ("active", "pending") if state == "active" else ("pending", "active")
+            entry = assignment.get(current)
+            require(assignment.get(other) is None and isinstance(entry, dict)
+                    and entry.get("controllerSubjectId") == KIND_CONTROLLER
+                    and entry.get("generation") == "1", "Notes was assigned to an unexpected controller")
+            if state == "active":
+                require(verified_instant(entry.get("requestedAt")) <= verified_instant(entry.get("activatedAt")),
+                        "invalid Notes assignment activation time")
+                return entry["controllerSubjectId"]
+            time.sleep(min(3, seconds_left(deadline, message)))
+
+    def notes_grant(self, console, address, kind, item_id):
+        selector = POSTGRES_ORDER["id"] if kind == "database" else f"{kind}/{item_id}"
+        target = ("--app", "app/" + address["applicationId"], "--env", "env/" + address["environmentId"],
+                  "--" + kind, selector)
+        grant = self.command(console, "grant the Notes workload access to " + kind, "workload", "grant", *target)
+        identity = {key: value for key, value in grant.items() if key != "databaseVersion"}
+        check_catalog_grant(identity, address, kind, item_id, "ACTIVE")
+        require(catalog_id(grant.get("operationId"), TEAM_OPERATION_ID), "invalid Notes workload grant operation")
+        if kind == "database":
+            require(catalog_id(grant.get("databaseVersion"), r"initial-[1-9][0-9]{0,18}"),
+                    "the Notes database registration version was not issued")
+        checked = self.command(console, "read back the exact Notes " + kind + " binding", "workload", "get", *target)
+        require(checked == {key: value for key, value in grant.items() if key != "operationId"},
+                "Notes workload binding identity or registration version changed")
+        return grant
+
+    def run_notes_migration(self, console, address, job, image, source, version, controller):
+        job_env, db_env = job["environmentId"], address["environmentId"]
+        job_ref = "env/" + job_env
+        run_key = "notes-schema-001"
+        declaration = self.render_notes(console, job_ref, "migration", "--database-env", "env/" + db_env,
+                                        expected_apply="--if-empty")
+        require(declaration == {"schemaVersion": "1", "components": [{
+            "componentId": "migrate", "kind": "job", "image": image, "runKey": run_key,
+            "args": {"values": ["migrate"]},
+            "databaseMigration": {"environmentId": db_env, "requestId": POSTGRES_ORDER["id"], "registeredVersion": version},
+        }]}, "rendered migration does not target the exact Notes image and database registration")
+        self.apply_notes(console, job, "migration", "1", "--if-empty")
+        account, project, app = (address[key] for key in ("accountId", "projectId", "applicationId"))
+        self.assign_initial_environment(console, account, project, app, job_env, intent=SECOND_ASSIGNMENT_INTENT)
+        require(self.wait_notes_assignment(console, job) == controller, "Notes source and Job use different controllers")
+        snapshot = self.command(console, "read the exact saved migration declaration",
+                                "spec", "show", "--env", job_env, "--revision", "1")
+        digest = snapshot.get("specDigest")
+        require(snapshot.get("revision") == "1" and snapshot.get("spec") == declaration
+                and catalog_id(digest, r"sha256:[0-9a-f]{64}"), "saved Notes migration differs from the rendered declaration")
+
+        preview = self.command(console, "review the authorized Notes database migration",
+                               "database", "migration", "preview", "--env", job_ref, "-o", "json", notices=None)
+        target = preview.get("targetDigest")
+        image_digest = image.rsplit("@", 1)[1]
+        require(catalog_id(target, r"sha256:[0-9a-f]{64}") and preview == {
+            "environmentId": job_env, "componentId": "migrate", "runKey": run_key, "revision": "1",
+            "specDigest": digest, "imageDigest": image_digest, "databaseEnvironmentId": db_env,
+            "requestId": POSTGRES_ORDER["id"], "sourceId": source, "registeredVersion": version, "targetDigest": target,
+        }, "migration preview changed the Job revision, image or registered database target")
+
+        decision = str(uuid4())
+        notice = re.compile(re.escape(f"Migration decision ID {decision} for {job_ref} and target {target}".encode()))
+        approval = self.command(console, "approve the exact Notes migration target as its owner",
+                                "database", "migration", "approve", "--env", job_ref, "--target-digest", target,
+                                "--decision-id", decision, "-o", "json", timeout=135, notices=notice)
+        require(set(approval) == {"environmentId", "targetDigest", "decisionId", "issuedAt", "expiresAt"}
+                and approval["environmentId"] == job_env and approval["targetDigest"] == target
+                and approval["decisionId"] == decision, "migration approval receipt changed the decision or target")
+        issued = verified_instant(approval["issuedAt"])
+        require(issued <= datetime.now(timezone.utc) < verified_instant(approval["expiresAt"]),
+                "Notes migration approval was not current")
+
+        status = self.observe(console, job_env, "1")
+        require(status.get("address") == job, "migration status changed the Job environment")
+        for field in ("lastObservation", "lastVerified"):
+            evidence = status.get(field, {})
+            components = evidence.get("components")
+            require(evidence.get("assignmentGeneration") == "1" and evidence.get("specRevision") == "1"
+                    and evidence.get("readyComponents") == ["migrate"] and isinstance(components, list)
+                    and len(components) == 1, "migration status did not confirm the exact Job revision")
+            component = components[0]
+            images = component.get("observedImages")
+            require(component.get("componentId") == "migrate" and component.get("kind") == "job"
+                    and component.get("state") == "succeeded" and component.get("runKey") == run_key
+                    and component.get("expectedImageDigest") == image_digest
+                    and isinstance(images, list) and len(images) == 1 and isinstance(images[0], dict)
+                    and images[0].get("imageDigest") == image_digest
+                    and catalog_id(images[0].get("runtimeImageDigest"), r"sha256:[0-9a-f]{64}")
+                    and issued <= verified_instant(component.get("jobCompletedAt")) <= verified_instant(evidence.get("observedAt")),
+                    "migration status did not prove the Notes Job succeeded after approval")
+
+    def create_notes_item(self, console, address, kind, name, key, value):
+        filename = name + "-v1.json"
+        console.put(filename, {key: value})
+        creation = self.command(console, "create private version 1 of the Notes " + kind,
+                                kind, "create", "--env", address["environmentId"], "--name", name,
+                                "--values-file", filename, "--intent-file", name + "-v1.intent.json",
+                                timeout=VAULT_MUTATION_TIMEOUT, notices=VAULT_MUTATION_NOTICE)
+        operation = catalog_operation(creation, "VaultItemMutationReceipt")
+        receipt = operation["response"]
+        item = receipt.get("item", {})
+        item_id = item.get("id")
+        require(catalog_id(item_id, ("icf-" if kind == "config" else "ise-") + r"[0-9a-hjkmnp-tv-z]{17}")
+                and receipt.get("result") == "created", "Notes catalog item creation was not confirmed")
+        check_catalog_item(item, address, kind, key, item_id, "1", "pending", name=name)
+        confirmed = self.retry_catalog_command(console, "confirm registration of the Notes " + kind,
+                                               kind, "confirm-registration", "--operation", operation["id"])
+        registered = catalog_operation(confirmed, "VaultItemRegistrationReceipt")["response"]
+        require(registered.get("address") == address and registered.get("kind") == kind
+                and registered.get("itemId") == item_id and registered.get("createOperationId") == operation["id"],
+                "Notes catalog confirmation changed the resource scope or operation")
+        return item_id
+
+    def update_notes_marker(self, console, address, config_id, marker):
+        console.put("notes-config-v2.json", {"marker": marker})
+        updated = self.command(console, "save version 2 of the Notes Config marker",
+                               "config", "update", "--config", config_id, "--expected-version", "1",
+                               "--values-file", "notes-config-v2.json", "--intent-file", "notes-config-v2.intent.json",
+                               timeout=VAULT_MUTATION_TIMEOUT, notices=VAULT_MUTATION_NOTICE)
+        receipt = catalog_operation(updated, "VaultItemMutationReceipt")["response"]
+        require(receipt.get("result") == "updated", "Notes Config update was not committed")
+        check_catalog_item(receipt.get("item"), address, "config", "marker", config_id, "2", "registered",
+                           name="notes-config")
+
+    def verify_notes_route(self, console, address, revision, image, marker, *, previous=None, backend_uids=None):
+        status = self.observe(console, address["environmentId"], revision)
+        require(status.get("address") == address, "Notes web status changed its environment")
+        pod = self.current_web_target(address["accountId"], address["applicationId"], address["environmentId"],
+                                      revision, image, 8080)
+        # The HTTPS readiness body proves the mounted Config value. The CLI
+        # reports only the validated URL and status, so read this body without any bearer.
+        def ready_body(value):
+            return (json.dumps({"marker": value, "status": "ready"}, separators=(",", ":")) + "\n").encode()
+        return self.verify_managed_https(console, address, revision, ready_body(marker), pod,
+                                         backend_uids=backend_uids, path="/readyz", component="app",
+                                         previous_marker=ready_body(previous) if previous else b"")
+
+    def check_notes_record(self, console, env, revision, url, flag, value):
+        require((flag, value) == ("--notes-token-file", "notes-token") or
+                (flag == "--note-ref" and catalog_id(value, r"[A-Z2-7]{26,80}@sha256:[0-9a-f]{64}")),
+                "invalid Notes check, expected a private token file or an exact note reference")
+        checked = self.command(console, "confirm a Notes record through the ready HTTPS route",
+                               "web", "check", "--env", env, "--component", "app", flag, value)
+        reference, note_id = checked.get("noteRef"), checked.get("noteId")
+        require(catalog_id(note_id, r"[A-Z2-7]{26,80}")
+                and catalog_id(reference, re.escape(note_id) + r"@sha256:[0-9a-f]{64}")
+                and (flag != "--note-ref" or reference == value)
+                and checked == {"url": url, "revision": revision, "httpStatus": 200,
+                                "noteId": note_id, "noteRef": reference},
+                "Notes record identity, digest or serving revision changed")
+        return reference
+
+    def verify_notes_observation(self, console, address, revision):
+        env = address["environmentId"]
+        observed = self.command(console, "describe the current Notes observability",
+                                "describe", "env/" + env, "--observability", "--since", "5m", "-o", "json",
+                                timeout=100, notices=None)
+        environment = observed.get("environment", {})
+        report = observed.get("observability", {})
+        require(environment.get("id") == env and environment.get("registration") == "confirmed"
+                and all(environment.get(key) == address[key] for key in ("accountId", "projectId", "applicationId"))
+                and (observed.get("revision"), observed.get("desiredRevision"), observed.get("state"),
+                     observed.get("result")) == (revision, revision, "ready", "ready")
+                and report.get("state") == "collected", "Notes observability changed the authorized scope or revision")
+        sources = {item["source"]: item["state"] for item in report["sources"]}
+        require(sources.get("ingress logs") in {"available", "empty", "limit_reached"}
+                and all(sources.get(source) in {"available", "empty"} for source in ("request-rate", "http-5xx-rate")),
+                "an installed Notes observation source is unavailable")
+        db_logs = self.command(console, "read the ordered Notes PostgreSQL logs",
+                               "logs", "env/" + env, "--source", "db", "--database", POSTGRES_ORDER["id"],
+                               "--since", "5m", "--limit", "20", "-o", "json", notices=None)
+        require(set(db_logs) == {"start", "end", "limit", "events"} and type(db_logs["start"]) is int
+                and type(db_logs["end"]) is int and db_logs["end"] - db_logs["start"] == 300
+                and db_logs["limit"] == 20 and isinstance(db_logs["events"], list) and len(db_logs["events"]) <= 20,
+                "Notes PostgreSQL logs did not report the requested scoped window")
+        self.verify_live_database_metrics(console, address, revision)
 
     def import_notes(self, console, address):
         app = address["applicationId"]
@@ -5940,7 +6296,7 @@ def arguments():
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
     parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
-                        default="worker", help="one trial, or all eight standard trials in installation order")
+                        default="worker", help="one trial, or all nine standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")

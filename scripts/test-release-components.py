@@ -338,7 +338,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "0c9d2bc4532ef0f641c6666adb6f83ab8ea2a58f79ae29d83ca1c5045b8eebf0")
+    return checked_inputs(previous, "9f4ae98419c044dde92d8395ae05786e670e959165a8651c6be40f5d2f77dc9d")
 
 
 @cache
@@ -1267,13 +1267,15 @@ class ReleaseComponentsFixture(unittest.TestCase):
         (self.bundle / "examples/config-secret-postgres").rmdir()
         (self.bundle / "examples").rmdir()
         previous = v77_inputs()
-        for path in HELM_INVENTORY["V78_HELM_REMOVALS"]:
+        archived = HELM_INVENTORY["V78_ARCHIVED_ASSETS"]
+        for path in HELM_INVENTORY["V78_HELM_REMOVALS"] + archived:
             self.assertNotIn(path, site)
             target = self.bundle / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(previous[path])
+            raw = (SCRIPTS.parent / path).read_bytes() if path in archived and path not in previous else previous[path]
+            target.write_bytes(raw)
             target.chmod(0o644)
-            site[path] = {"path": path, "sha256": hashlib.sha256(previous[path]).hexdigest()}
+            site[path] = {"path": path, "sha256": hashlib.sha256(raw).hexdigest()}
         for path in (previous.keys() & site.keys()) - {KIND_RUNBOOK}:
             self.replace_site_asset(path, previous[path])
         book = HELM_INVENTORY["kind_runbook"](
@@ -6862,7 +6864,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
             V78_KANAME_INSTALLATION, *HELM_INVENTORY["V78_HELM_ADDITIONS"],
         })
         self.assertEqual(set(inventory(77)) - set(inventory(78)), {
-            V75_KANAME_INSTALLATION, *HELM_INVENTORY["V78_HELM_REMOVALS"],
+            V75_KANAME_INSTALLATION, *HELM_INVENTORY["V78_HELM_REMOVALS"], *HELM_INVENTORY["V78_ARCHIVED_ASSETS"],
         })
         assets = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))["SITE_ASSETS"]
         self.assertEqual(self.metadata["siteAssets"].keys(), set(assets))
@@ -6874,6 +6876,17 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         for check in (self.verify, self.render):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_standalone_bootstrap_and_legacy_hook_inputs_are_absent(self):
+        retired = HELM_INVENTORY["V78_ARCHIVED_ASSETS"]
+        self.assertTrue(set(retired) <= set(HELM_INVENTORY["helm_assets_for_version"](77)))
+        self.assertFalse(set(retired) & set(self.metadata["siteAssets"]))
+        for path in retired:
+            self.assertFalse((self.bundle / path).exists(), path)
+        pins = HELM_INVENTORY["kind_chart_pins"](78)
+        self.assertEqual({Path(path).name for path in pins}, {"openbao-0.30.8.tgz", "zot-0.1.124.tgz"})
+        for path, digest in pins.items():
+            self.assertEqual(hashlib.sha256((self.bundle / path).read_bytes()).hexdigest(), digest)
 
     def test_notes_is_a_standalone_application_image_with_its_own_module(self):
         self.assertEqual(self.metadata["components"]["iori-notes"]["path"], "oci/iori-notes")

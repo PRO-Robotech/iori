@@ -19,11 +19,10 @@ def render_fixture_namespace_chart(test, item, chart_bytes, values, *, release=N
     chart.write_bytes(chart_bytes)
     overrides = Path(test.work.name) / "fixture-values.json"
     overrides.write_text(json.dumps(values))
-    options = ["--no-hooks"] if item.domain == "envoy" else []
     return subprocess.run([
         "helm", "template", release or item.release, str(chart), "--namespace", item.namespace,
         "--kubeconfig", str(test.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
-        "--kube-version", "1.37.0", "--values", str(overrides), *options, *flags,
+        "--kube-version", "1.37.0", "--values", str(overrides), *flags,
     ], text=True, capture_output=True, timeout=30, check=False)
 
 

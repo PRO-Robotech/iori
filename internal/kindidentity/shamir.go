@@ -14,11 +14,13 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -27,6 +29,10 @@ const (
 
 	openBaoNamespace   = "prt-openbao"
 	shamirName         = "openbao-shamir"
+	unsealStateMap     = "openbao-unseal-state"
+	unsealSecretUID    = "iori.pro-robotech.io/shamir-secret-uid"
+	unsealClusterFile  = "cluster-id"
+	unsealDirectory    = "/var/run/iori/openbao-unseal"
 	secretCollection   = "/api/v1/namespaces/" + openBaoNamespace + "/secrets"
 	shamirPath         = secretCollection + "/" + shamirName
 	shamirOwnerLabel   = "app.kubernetes.io/managed-by"
@@ -74,25 +80,15 @@ func requireTrustManagerProfile(source publishedConfigMap, profile kindPKIProfil
 	return errors.New("OpenBao and trust-manager certificate profiles differ")
 }
 
-// OpenBaoPostStart uses only the local listener and the original Shamir Secret.
-// A first install leaves the listener available for the platform controller.
+// OpenBaoPostStart consumes the kubelet projection and contacts only the
+// loopback listener. The controller owns all Kubernetes reads and writes.
 func OpenBaoPostStart(ctx context.Context) error {
-	host := os.Getenv("KUBERNETES_SERVICE_HOST")
-	addr, err := netip.ParseAddr(host)
-	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
-		return errors.New("invalid kubernetes Service IP for OpenBao")
-	}
-	api, err := openAPI(host)
-	if err != nil {
-		return err
-	}
-	defer api.client.CloseIdleConnections()
 	bao, err := openBootstrapListener(OpenBaoBootstrapOrigin, "/etc/iory-tls/ca.crt", "")
 	if err != nil {
 		return err
 	}
 	defer bao.http.CloseIdleConnections()
-	return bao.restore(ctx, api)
+	return bao.restore(ctx, unsealDirectory)
 }
 
 func (b baoClient) waitSealStatus(ctx context.Context) (baoStatus, error) {
@@ -111,42 +107,76 @@ func (b baoClient) waitSealStatus(ctx context.Context) (baoStatus, error) {
 	}
 }
 
-func (b baoClient) restore(ctx context.Context, api *kubernetesAPI) error {
+func canonicalUnsealID(value string) bool {
+	id, err := uuid.Parse(value)
+	return err == nil && id != uuid.Nil && id.String() == value
+}
+
+// A cold start has no receipt. In particular, the hook must not unseal with
+// pending shares while the controller is establishing the initial trust.
+// If a restart sees a stale projection, the startup probe keeps the sealed
+// server out of service until kubelet retries with the completed projection.
+func (b baoClient) restore(ctx context.Context, dir string) error {
+	cluster, err := readProjected(filepath.Join(dir, unsealClusterFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !canonicalUnsealID(string(cluster)) {
+		return errors.New("invalid projected OpenBao cluster identity")
+	}
 	s, err := b.waitSealStatus(ctx)
 	if err != nil {
 		return err
 	}
-	record, err := api.readShares(ctx)
-	if errors.Is(err, errKubernetesNotFound) && !s.Initialized {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer record.Data.wipe()
-
-	phase := record.Metadata.Annotations[shamirPhase]
-	attempt := record.Metadata.Annotations[shamirAttempt]
-	cluster := record.Metadata.Annotations[shamirCluster]
-	switch {
-	case !s.Initialized && !record.Immutable && len(record.Data) == 0 && cluster == "" &&
-		((phase == "" && attempt == "") || (phase == "initializing" && attempt != "")):
-		return nil
-	case s.Initialized && cluster == "" && attempt != "" &&
-		((phase == "initializing" && !record.Immutable && len(record.Data) == 0) ||
-			(phase == "pending" && record.Immutable && validShares(record.Data))):
-		// The platform controller may still be provisioning the first installation.
-		return nil
-	case !s.Initialized:
+	if !s.Initialized {
 		return errors.New("the existing Shamir Secret requires initialized storage")
-	case !completedShamirSecret(record):
-		return errors.New("initialized OpenBao requires its original completed Shamir Secret")
 	}
-	unsealed, err := b.unseal(ctx, record.Data)
+	if s.Sealed {
+		data := make(projectedFiles, threshold)
+		defer data.wipe()
+		for i := range threshold {
+			name := shareName(i)
+			raw, err := readProjectedShare(filepath.Join(dir, name))
+			if err != nil {
+				return err
+			}
+			data[name] = raw
+		}
+		if !validShareSet(data, threshold) {
+			return errors.New("expected three distinct projected Shamir shares")
+		}
+		s, err = b.submitShares(ctx, s, data)
+		if err != nil {
+			return err
+		}
+	}
+	return verifyShamirCluster(s, string(cluster))
+}
+
+func readProjectedShare(path string) ([]byte, error) {
+	invalid := errors.New("expected three distinct projected Shamir shares")
+	file, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, invalid
 	}
-	return verifyShamirCluster(unsealed, record)
+	defer file.Close()
+	// Read the exact fixed-width value, with one byte for rejecting trailing data.
+	raw := make([]byte, 34)
+	n, err := io.ReadFull(file, raw)
+	if n != 33 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		clear(raw)
+		return nil, invalid
+	}
+	return raw[:n], nil
+}
+
+func (api *kubernetesAPI) publishUnsealState(ctx context.Context, record projectionSecret) error {
+	cluster := record.Metadata.Annotations[shamirCluster]
+	if !completedShamirSecret(record) || !canonicalUnsealID(record.Metadata.UID) || !canonicalUnsealID(cluster) {
+		return errors.New("cannot publish an incomplete OpenBao storage identity")
+	}
+	return api.sealPublicTrust(ctx, unsealStateMap, map[string]string{unsealClusterFile: cluster},
+		map[string]string{unsealSecretUID: record.Metadata.UID})
 }
 
 func completedShamirSecret(record projectionSecret) bool {
@@ -154,8 +184,8 @@ func completedShamirSecret(record projectionSecret) bool {
 		record.Metadata.Annotations[shamirAttempt] != "" && record.Metadata.Annotations[shamirCluster] != ""
 }
 
-func verifyShamirCluster(s baoStatus, record projectionSecret) error {
-	if s.Sealed || s.Cluster == "" || s.Cluster != record.Metadata.Annotations[shamirCluster] {
+func verifyShamirCluster(s baoStatus, expected string) error {
+	if s.Sealed || s.Cluster == "" || s.Cluster != expected {
 		return errors.New("Shamir Secret belongs to different OpenBao storage")
 	}
 	return nil
@@ -293,10 +323,14 @@ func (api *kubernetesAPI) claimShares(ctx context.Context, current projectionSec
 func shareName(i int) string { return fmt.Sprintf("share-%d", i+1) }
 
 func validShares(data projectedFiles) bool {
-	if len(data) != shares {
+	return validShareSet(data, shares)
+}
+
+func validShareSet(data projectedFiles, count int) bool {
+	if len(data) != count {
 		return false
 	}
-	for i := range shares {
+	for i := range count {
 		k := data[shareName(i)]
 		if len(k) != 33 {
 			return false
@@ -375,11 +409,17 @@ func (b baoClient) unseal(ctx context.Context, data projectedFiles) (baoStatus, 
 	if !s.Initialized {
 		return s, errors.New("the existing Shamir Secret requires initialized storage")
 	}
-	for i := 0; s.Sealed && i < shares; i++ {
+	return b.submitShares(ctx, s, data)
+}
+
+func (b baoClient) submitShares(ctx context.Context, s baoStatus, data projectedFiles) (baoStatus, error) {
+	for i := 0; s.Sealed && i < len(data); i++ {
 		raw := data[shareName(i)]
-		body := append([]byte(`{"key":"`), hex.EncodeToString(raw)...)
+		body := make([]byte, 0, 10+hex.EncodedLen(len(raw)))
+		body = append(body, `{"key":"`...)
+		body = hex.AppendEncode(body, raw)
 		body = append(body, '"', '}')
-		err = b.call(ctx, http.MethodPut, "sys/unseal", "", body, nil)
+		err := b.call(ctx, http.MethodPut, "sys/unseal", "", body, nil)
 		clear(body)
 		if err != nil {
 			return s, err
@@ -415,10 +455,22 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func()
 		if !completedShamirSecret(rec) {
 			return errors.New("initialized OpenBao requires its original completed Shamir Secret")
 		}
+		if !s.Sealed {
+			if err := verifyShamirCluster(s, rec.Metadata.Annotations[shamirCluster]); err != nil {
+				return err
+			}
+		}
+		// Repair a lost publication even when a restart has left Bao sealed.
+		if err := api.publishUnsealState(ctx, rec); err != nil {
+			return err
+		}
 		if s.Sealed {
 			return errors.New("waiting for the local OpenBao restart hook to unseal storage")
 		}
-		return verifyShamirCluster(s, rec)
+		return nil
+	}
+	if !missing && (rec.Immutable || len(rec.Data) != 0 || rec.Metadata.Annotations[shamirCluster] != "") {
+		return errors.New("the existing Shamir Secret requires initialized storage")
 	}
 	setup, err := prepare()
 	if err != nil {
@@ -493,6 +545,9 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func()
 		return errors.Join(setupErr, revokeErr)
 	}
 	ready, err := api.recordShares(ctx, saved, data, unsealed.Cluster)
-	ready.Data.wipe()
-	return err
+	if err != nil {
+		return err
+	}
+	defer ready.Data.wipe()
+	return api.publishUnsealState(ctx, ready)
 }

@@ -136,27 +136,125 @@ subjects:
     name: openbao-platform-controller
     namespace: prt-openbao
 ---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-openbao-unseal-state
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [configmaps]
+        scope: Namespaced
+  matchConditions:
+    - name: exact-unseal-state
+      expression: >-
+        request.namespace == 'prt-openbao' &&
+        (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-unseal-state'
+  variables:
+    - name: reservationAnnotations
+      expression: >-
+        {'helm.sh/resource-policy': 'keep', 'meta.helm.sh/release-name': 'openbao',
+         'meta.helm.sh/release-namespace': 'prt-openbao'}
+    - name: safeShape
+      expression: >-
+        object.metadata.namespace == 'prt-openbao' &&
+        (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
+        (!has(object.binaryData) || size(object.binaryData) == 0) &&
+        has(object.metadata.labels) && object.metadata.labels == {'app.kubernetes.io/managed-by': 'Helm'} &&
+        has(object.metadata.annotations)
+    - name: uuidPattern
+      expression: "'^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'"
+    - name: nilUUID
+      expression: "'00000000-0000-0000-0000-000000000000'"
+    - name: uidAnnotation
+      expression: "'iori.pro-robotech.io/shamir-secret-uid'"
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (variables.safeShape && object.metadata.annotations == variables.reservationAnnotations &&
+         (!has(object.immutable) || !object.immutable) && (!has(object.data) || size(object.data) == 0))
+      message: OpenBao unseal state must be reserved as an empty Helm ConfigMap.
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' &&
+         variables.safeShape && has(oldObject.metadata.labels) && oldObject.metadata.labels == object.metadata.labels &&
+         (!has(oldObject.metadata.generateName) || oldObject.metadata.generateName == '') &&
+         (!has(oldObject.metadata.ownerReferences) || size(oldObject.metadata.ownerReferences) == 0) &&
+         (!has(oldObject.metadata.finalizers) || size(oldObject.metadata.finalizers) == 0) &&
+         has(oldObject.metadata.annotations) &&
+         oldObject.metadata.annotations == variables.reservationAnnotations &&
+         (!has(oldObject.immutable) || !oldObject.immutable) &&
+         (!has(oldObject.data) || size(oldObject.data) == 0) &&
+         (!has(oldObject.binaryData) || size(oldObject.binaryData) == 0) &&
+         size(object.metadata.annotations) == size(variables.reservationAnnotations) + 1 &&
+         variables.reservationAnnotations.all(key, key in object.metadata.annotations &&
+           object.metadata.annotations[key] == variables.reservationAnnotations[key]) &&
+         variables.uidAnnotation in object.metadata.annotations &&
+         object.metadata.annotations[variables.uidAnnotation] != variables.nilUUID &&
+         object.metadata.annotations[variables.uidAnnotation].matches(variables.uuidPattern) &&
+         has(object.immutable) && object.immutable && has(object.data) && size(object.data) == 1 &&
+         'cluster-id' in object.data && object.data['cluster-id'] != variables.nilUUID &&
+         object.data['cluster-id'].matches(variables.uuidPattern))
+      message: Only the OpenBao platform controller may seal the reserved cluster ID and Shamir Secret UID once.
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || (namespaceObject != null && namespaceObject.status.phase == 'Terminating')
+      message: Deleting the OpenBao unseal state requires a terminating namespace.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-openbao-unseal-state
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: iori-openbao-unseal-state
+  validationActions: [Deny]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-unseal-state
+  namespace: prt-openbao
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/resource-policy: keep
+    meta.helm.sh/release-name: openbao
+    meta.helm.sh/release-namespace: prt-openbao
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: openbao-shamir-unseal
+  name: openbao-unseal-state
   namespace: prt-openbao
 rules:
   - apiGroups: [""]
-    resources: [secrets]
-    resourceNames: [openbao-shamir]
-    verbs: [get]
+    resources: [configmaps]
+    resourceNames: [openbao-unseal-state]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: openbao-shamir-unseal
+  name: openbao-unseal-state
   namespace: prt-openbao
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: openbao-shamir-unseal
+  name: openbao-unseal-state
 subjects:
   - kind: ServiceAccount
-    name: openbao
+    name: openbao-platform-controller
     namespace: prt-openbao

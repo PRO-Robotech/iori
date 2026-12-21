@@ -31,6 +31,8 @@ ENDPOINT_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kub
 CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 POLICY = "iori-openbao-shamir-create"
 CONTROLLER = "openbao-platform-controller"
+UNSEAL_STATE = "openbao-unseal-state"
+UNSEAL_POLICY = "iori-openbao-unseal-state"
 
 
 class OpenBaoBootstrapTest(unittest.TestCase):
@@ -174,6 +176,10 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(docs["RuntimeClass", "iori-openbao"]["handler"], pod["runtimeClassName"])
         self.assertEqual(server["command"], ["/usr/bin/bao"])
         self.assertEqual(server["args"], ["server", "-config=/openbao/config/extraconfig-from-values.hcl"])
+        self.assertEqual(server["startupProbe"], {
+            "httpGet": {"scheme": "HTTPS", "path": "/v1/sys/health", "port": 8200},
+            "periodSeconds": 5, "timeoutSeconds": 3, "failureThreshold": 60,
+        })
         self.assertEqual(set(server["lifecycle"]["preStop"]), {"sleep"})
         for name, role, authority, port, trust in [
             ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
@@ -594,6 +600,111 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         decisions = len(cases) + sum(case["request"]["subResource"] == "token" for case in cases)
         self.assertIn(f"evaluated {len(policies)} policies and {decisions} decisions", result.stdout)
 
+    def test_unseal_projection_is_restricted_to_openbao_with_token_review_access(self):
+        docs = self.render()
+        pod = docs["StatefulSet", RELEASE]["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertNotIn("hook-access", volumes)
+        self.assertEqual(volumes["openbao-unseal"], {
+            "name": "openbao-unseal",
+            "projected": {
+                "defaultMode": 0o440,
+                "sources": [
+                    {"secret": {
+                        "name": "openbao-shamir", "optional": True,
+                        "items": [{"key": f"share-{i}", "path": f"share-{i}"} for i in (1, 2, 3)],
+                    }},
+                    {"configMap": {
+                        "name": UNSEAL_STATE, "optional": True,
+                        "items": [{"key": "cluster-id", "path": "cluster-id"}],
+                    }},
+                ],
+            },
+        })
+        all_containers = pod["containers"] + pod.get("initContainers", [])
+        mount_path = "/var/run/iori/openbao-unseal"
+        mounts = [(container["name"], mount) for container in all_containers
+                  for mount in container.get("volumeMounts", [])]
+        self.assertEqual([(container, mount) for container, mount in mounts
+                          if mount["name"] == "openbao-unseal" or mount["mountPath"] == mount_path], [
+            ("openbao", {"name": "openbao-unseal", "mountPath": mount_path, "readOnly": True}),
+        ])
+        self.assertFalse([mount for _, mount in mounts if mount["name"] == "hook-access" or
+                          mount["mountPath"] == "/var/run/iori/kind-identity/kubernetes"])
+        for kind in ("Role", "RoleBinding"):
+            self.assertNotIn((kind, "openbao-shamir-unseal"), docs)
+        self.assertEqual(pod["serviceAccountName"], "openbao")
+        self.assertIsNot(pod.get("automountServiceAccountToken"), False)
+        self.assertIsNot(docs["ServiceAccount", "openbao"].get("automountServiceAccountToken"), False)
+        self.assertFalse([mount for container, mount in mounts if container == "openbao" and
+                          mount["mountPath"] == "/var/run/secrets/kubernetes.io/serviceaccount"])
+        review = "prt-openbao-token-review"
+        self.assertEqual(docs["ClusterRole", review]["rules"], [{
+            "apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"],
+        }])
+        binding = docs["ClusterRoleBinding", review]
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": review})
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "openbao", "namespace": NAMESPACE}])
+
+    def test_unseal_state_is_an_empty_helm_reservation_with_named_write_access(self):
+        docs = self.render()
+        self.assertEqual(docs["ConfigMap", UNSEAL_STATE], {
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {
+                "name": UNSEAL_STATE, "namespace": NAMESPACE,
+                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                "annotations": {
+                    "helm.sh/resource-policy": "keep",
+                    "meta.helm.sh/release-name": RELEASE,
+                    "meta.helm.sh/release-namespace": NAMESPACE,
+                },
+            },
+        })
+        self.assertEqual(docs["Role", UNSEAL_STATE]["rules"], [{
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [UNSEAL_STATE], "verbs": ["get", "patch"],
+        }])
+        binding = docs["RoleBinding", UNSEAL_STATE]
+        self.assertEqual(binding["roleRef"], {
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": UNSEAL_STATE,
+        })
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE}])
+        policy = docs["ValidatingAdmissionPolicy", UNSEAL_POLICY]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertEqual(policy["matchConstraints"], {"matchPolicy": "Exact", "resourceRules": [{
+            "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
+            "resources": ["configmaps"], "scope": "Namespaced",
+        }]})
+        self.assertEqual(policy["matchConditions"], [{
+            "name": "exact-unseal-state",
+            "expression": f"request.namespace == '{NAMESPACE}' && "
+                          f"(request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == '{UNSEAL_STATE}'",
+        }])
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", UNSEAL_POLICY]["spec"], {
+            "policyName": UNSEAL_POLICY, "validationActions": ["Deny"],
+        })
+
+    def test_unseal_state_admission_uses_pinned_api_server_cel(self):
+        docs = self.render()
+        policy = docs["ValidatingAdmissionPolicy", UNSEAL_POLICY]
+        binding = docs["ValidatingAdmissionPolicyBinding", UNSEAL_POLICY]
+        self.assertEqual(binding["spec"], {"policyName": UNSEAL_POLICY, "validationActions": ["Deny"]})
+        for resource in (policy, binding):
+            self.assertEqual(resource["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+
+        with TemporaryDirectory(prefix="iori-openbao-unseal-cel.") as directory:
+            payload = Path(directory) / "admission.json"
+            payload.write_text(json.dumps({
+                "policy": policy["spec"], "reservation": docs["ConfigMap", UNSEAL_STATE],
+            }), encoding="utf-8")
+            result = subprocess.run(
+                ["go", "test", "-mod=readonly", "-p", "1", "-count=1", "-run", "^TestUnsealStateAdmission$", "-v", "."],
+                cwd=Path(__file__).with_name("admission"),
+                env={**os.environ, "IORI_TEST_UNSEAL_STATE_FIXTURE": str(payload)},
+                capture_output=True, text=True, timeout=180, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--- PASS: TestUnsealStateAdmission", result.stdout)
+
     def test_shamir_create_is_guarded_and_has_exact_policy_readback_rights(self):
         docs = self.render()
         inspect = docs["ClusterRole", "iori-openbao-shamir-admission"]
@@ -616,14 +727,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         })
         for name in ("openbao-ca", "openbao-bootstrap-ca", "openbao-pki"):
             self.assertNotIn(("ConfigMap", name), docs)
-        for role, actor, verbs in (("openbao-shamir", CONTROLLER, ["get", "patch", "create"]),
-                                  ("openbao-shamir-unseal", "openbao", ["get"])):
-            self.assertEqual(docs["Role", role]["rules"], [{
-                "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["openbao-shamir"], "verbs": verbs,
-            }])
-            self.assertEqual(docs["RoleBinding", role]["subjects"], [
-                {"kind": "ServiceAccount", "name": actor, "namespace": NAMESPACE},
-            ])
+        self.assertEqual(docs["Role", "openbao-shamir"]["rules"], [{
+            "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["openbao-shamir"], "verbs": ["get", "patch", "create"],
+        }])
+        self.assertEqual(docs["RoleBinding", "openbao-shamir"]["subjects"], [
+            {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE},
+        ])
         self.assertEqual(docs["RoleBinding", "openbao-login-profile"]["subjects"], [
             {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE},
         ])

@@ -252,8 +252,52 @@ V77_BUILD_REGISTRY_SHA256 = {
     DATABASE_WORKLOAD_TEMPLATE: "4e0eca6444acb221006c5aa9e1c3028f79f0133a21a015173d80dd2a40b54719",
     KIND_PKI_INVENTORY: "fc0afb64d6e21599784859ff98d07c58e61ce555213ee0468b93a9f196d95d55",
 }
+# Only the pre-v78 release fixtures use the old values, bootstrap charts
+# and the two standalone test archives. Never ship them with the parents.
+V78_ARCHIVED_ASSETS = (
+    f"{PREREQUISITES}/helm/acceptance/openbao-0.30.8.tgz",
+    f"{PREREQUISITES}/helm/acceptance/zot-0.1.124.tgz",
+    f"{PREREQUISITES}/helm/bao-cnpg-profile/Chart.yaml",
+    f"{PREREQUISITES}/helm/bao-cnpg-profile/templates/profile.yaml",
+    f"{PREREQUISITES}/helm/bao-cnpg-profile/tests/render.py",
+    f"{PREREQUISITES}/helm/bao-cnpg-profile/values.yaml",
+    f"{PREREQUISITES}/helm/bao-kyverno-profile/Chart.yaml",
+    f"{PREREQUISITES}/helm/bao-kyverno-profile/templates/profile.yaml",
+    f"{PREREQUISITES}/helm/bao-kyverno-profile/tests/render.py",
+    f"{PREREQUISITES}/helm/bao-kyverno-profile/values.yaml",
+    f"{PREREQUISITES}/helm/bao-platform-controller/.helmignore",
+    f"{PREREQUISITES}/helm/bao-platform-controller/Chart.yaml",
+    f"{PREREQUISITES}/helm/bao-platform-controller/templates/controller.yaml",
+    f"{PREREQUISITES}/helm/bao-platform-controller/tests/render.py",
+    f"{PREREQUISITES}/helm/bao-platform-controller/values.yaml",
+    f"{PREREQUISITES}/helm/kind-identity/Chart.yaml",
+    f"{PREREQUISITES}/helm/kind-identity/README.md",
+    f"{PREREQUISITES}/helm/kind-identity/kaname-publication.yaml",
+    f"{PREREQUISITES}/helm/kind-identity/templates/install.yaml",
+    f"{PREREQUISITES}/helm/kind-identity/tests/render.py",
+    f"{PREREQUISITES}/helm/kind-identity/values.yaml",
+    f"{PREREQUISITES}/helm/openbao-jwt-bootstrap/Chart.yaml",
+    f"{PREREQUISITES}/helm/openbao-jwt-bootstrap/README.md",
+    f"{PREREQUISITES}/helm/openbao-jwt-bootstrap/templates/prepare.yaml",
+    f"{PREREQUISITES}/helm/openbao-jwt-bootstrap/templates/validate.yaml",
+    f"{PREREQUISITES}/helm/openbao-jwt-bootstrap/tests/render.py",
+    f"{PREREQUISITES}/helm/openbao-jwt-bootstrap/values.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/Chart.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/README.md",
+    f"{PREREQUISITES}/helm/provider-materials/templates/kyverno.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/templates/materials.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/templates/zot-public.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/tests/verify-envoy.py",
+    f"{PREREQUISITES}/helm/provider-materials/tests/verify-kyverno.py",
+    f"{PREREQUISITES}/helm/provider-materials/tests/verify-zot-workload-identity.py",
+    f"{PREREQUISITES}/helm/provider-materials/values.schema.json",
+    f"{PREREQUISITES}/helm/provider-materials/values.yaml",
+    f"{PREREQUISITES}/openbao-kind.yaml",
+    "scripts/build-kind-hook-charts.py",
+    "scripts/test-kind-hook-charts.py",
+)
 V78_BUILD_REGISTRY_SHA256 = {
-    **{path: pin for path, pin in V77_BUILD_REGISTRY_SHA256.items() if path not in STANDALONE_HTTPS_ISSUER_ASSETS},
+    **{path: pin for path, pin in V77_BUILD_REGISTRY_SHA256.items() if path not in STANDALONE_HTTPS_ISSUER_ASSETS + V78_ARCHIVED_ASSETS},
     "deploy/observability/templates/backends.yaml": "2f90244827c9efbefbf872fe631199d50c4b91d079c81a85570889eb2f3b348d",
     "deploy/observability/templates/query.yaml": "c32ecdb04cb64125da4ffbf0d7b142ba271e751c978b753da46a8ca99b915649",
     "deploy/kind-mvp/prerequisites/kind-openbao.yaml": "cbe9232601788a39ff068f92517ccb93595cee91747e1f7e52fec211062732f8",
@@ -398,7 +442,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "45472ebd9adb1a3f5f79bc60db06c479292fdc1ee932ef8beb51ccdbbeeebfe3",
+    78: "003369a930f3553fa7d395cc4621d3ebedd2e9e40b986c44722679bca43c54ce",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -539,10 +583,10 @@ V77_PLATFORM_CHARTS = {
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "f1c8761105499ce91bab5319032f752853fa4114ccb4a5d16da6f8354c5838f2",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "e714020f6bd8058027b70e6926297c6c1fd7975673e0506df1e5a8d1bcf4d374",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "59c4192e8f5a0bf0f42547380a113eb67a8bee1be7dadfd1fad5c6a411381405",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "be17801d0164613c711f429023653f7725b38413bcd68f9e56924c240e576b5d",
-    "deploy/platform/helm/iori-zot-0.2.0.tgz": "d909fa604fd5905e018f43d7b728dcb6c32bf60960112d83782de685be8dc7d1",
-    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "ded567c0dc63367922783680091bc2df83e1dce654dc60d77aa9d15f8e30d63c",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "d830a5ac0fc465a3db5777ec0a519c59e5615764498932d4a2845f956b8c9814",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "9e2f5a6b791e146597dced704ddb06ecc4661f5d65d783f1a02da37b3164ab96",
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "0592c182d3a26821926650b311cf68a4d55e10b1023c784a5b03dcf6625f112e",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "a1fc8f8b43be0b268ff405b0ec1150e02554794d1bbc37db74ff560048ae09f4",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "b4cd37e263d6a1bb897d782724241b7661e33fe1337dd149ac8d55c3b1d7ceb4",
@@ -1731,6 +1775,12 @@ V78_HELM_ADDITIONS = (
 )
 
 
+def kind_chart_pins(version):
+    if version < 78:
+        return KIND_HOOK_CHARTS
+    return {path: pin for path, pin in KIND_HOOK_CHARTS.items() if path not in V78_ARCHIVED_ASSETS}
+
+
 def helm_assets_for_version(version):
     archive = kaname_installation_for_version(version)
     if version >= 40:
@@ -1784,7 +1834,7 @@ def helm_assets_for_version(version):
     if version >= 77:
         assets += V77_HELM_ADDITIONS
     if version >= 78:
-        assets = tuple(asset for asset in assets if asset not in V78_HELM_REMOVALS) + V78_HELM_ADDITIONS
+        assets = tuple(asset for asset in assets if asset not in V78_HELM_REMOVALS + V78_ARCHIVED_ASSETS) + V78_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

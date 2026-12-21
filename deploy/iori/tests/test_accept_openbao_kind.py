@@ -1246,6 +1246,476 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                 acceptance.verify_usage_snapshot(dict(reply, **changed), self.address, 2)
 
 
+class NotesAcceptanceTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.scenario = "notes"
+        self.runner.phase = Mock()
+        self.runner.ensure_sign_in = Mock()
+        self.console = Mock()
+        self.account, self.project, self.app, self.env, self.job_env = (
+            prefix + digit * 17 for prefix, digit in zip(("acc", "prj", "iap-", "ien-", "ien-"), "12345")
+        )
+        self.address = dict(accountId=self.account, projectId=self.project, applicationId=self.app, environmentId=self.env)
+        self.job = dict(self.address, environmentId=self.job_env)
+        self.image_digest = "sha256:" + "a" * 64
+        self.runtime_digest = "sha256:" + "d" * 64
+        self.image = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{self.account}--{self.app}@{self.image_digest}"
+        self.source = acceptance.database_source_id(self.address)
+        self.version = "initial-1797730000000000"
+        self.decision = "c4f89570-b814-49c0-99af-451b2ca8da0f"
+        self.run_key = "notes-schema-001"
+        self.job_ref = "env/" + self.job_env
+        self.job_spec = {"schemaVersion": "1", "components": [{
+            "componentId": "migrate", "kind": "job", "image": self.image, "runKey": self.run_key,
+            "args": {"values": ["migrate"]}, "databaseMigration": {
+                "environmentId": self.env, "requestId": "notes-db", "registeredVersion": self.version,
+            },
+        }]}
+        self.target = "sha256:" + "b" * 64
+        self.spec_digest = "sha256:" + "c" * 64
+        self.preview = dict(environmentId=self.job_env, componentId="migrate", runKey=self.run_key, revision="1",
+                            specDigest=self.spec_digest, imageDigest=self.image_digest, databaseEnvironmentId=self.env,
+                            requestId="notes-db", sourceId=self.source, registeredVersion=self.version, targetDigest=self.target)
+        self.approval = dict(environmentId=self.job_env, targetDigest=self.target, decisionId=self.decision,
+                             issuedAt="2026-12-20T10:00:00Z", expiresAt="2026-12-20T10:10:00Z")
+        component = dict(componentId="migrate", kind="job", state="succeeded", runKey=self.run_key,
+                         expectedImageDigest=self.image_digest,
+                         observedImages=[{"imageDigest": self.image_digest, "runtimeImageDigest": self.runtime_digest}],
+                         jobCompletedAt="2026-12-20T10:02:00Z")
+        observed = dict(assignmentGeneration="1", specRevision="1", readyComponents=["migrate"], components=[component],
+                        observedAt="2026-12-20T10:03:00Z")
+        self.job_status = dict(address=self.job, lastObservation=observed, lastVerified=deepcopy(observed))
+
+    def replace_receipt(self, address, revision):
+        principal = "usr" + "6" * 17
+        return dict(revision=revision, operation=dict(done=True, id="ior" + "7" * 17, principalType="user",
+                    principalId=principal, createdBy=principal, response={
+                        "@type": acceptance.REPLACE_RECEIPT, "address": address, "revision": revision,
+                        "result": "saved", "committedAt": self.approval["issuedAt"],
+                    }))
+
+    def active_assignment(self, address):
+        return dict(address=address, state="active", planState="usable", lastGeneration="1", active={
+            "generation": "1", "controllerSubjectId": acceptance.KIND_CONTROLLER,
+            "requestedAt": "2026-12-20T09:59:00Z", "activatedAt": "2026-12-20T09:59:30Z",
+        })
+
+    def prepare_migration(self):
+        self.preview_command = ("database", "migration", "preview", "--env", self.job_ref, "-o", "json")
+        self.approve_command = ("database", "migration", "approve", "--env", self.job_ref, "--target-digest", self.target,
+                                "--decision-id", self.decision, "-o", "json")
+        self.replies = {
+            ("get", "assignment", "--env", self.job_ref, "-o", "json"): self.active_assignment(self.job),
+            ("spec", "show", "--env", self.job_env, "--revision", "1"):
+                {"spec": self.job_spec, "specDigest": self.spec_digest, "revision": "1"},
+            self.preview_command: self.preview,
+            self.approve_command: self.approval,
+        }
+        self.runner.command = Mock(side_effect=lambda _, phase, *args, **options: self.replies[args])
+        self.runner.assign_initial_environment = Mock()
+        self.runner.write_revision = Mock(return_value=self.replace_receipt(self.job, "1"))
+        self.runner.observe = Mock(return_value=self.job_status)
+        guidance = f"Apply the migration Job.\napply {self.job_ref} -f FILE --if-empty\n".encode()
+        self.console.reply_body.return_value = (json.dumps(self.job_spec, indent=2).encode() + b"\n" + guidance)
+
+    def migrate(self):
+        instant = acceptance.verified_instant("2026-12-20T10:01:00Z")
+        with (patch.object(acceptance, "uuid4", return_value=self.decision),
+              patch.object(acceptance, "datetime", wraps=acceptance.datetime) as clock):
+            clock.now.return_value = instant
+            self.runner.run_notes_migration(self.console, self.address, self.job, self.image,
+                                            self.source, self.version, acceptance.KIND_CONTROLLER)
+
+    def test_migration_saves_before_assignment_and_pins_preview_and_approval(self):
+        self.prepare_migration()
+        steps = Mock()
+        for name in ("write_revision", "assign_initial_environment", "command", "observe"):
+            steps.attach_mock(getattr(self.runner, name), name)
+        steps.attach_mock(self.console.command, "render")
+        steps.attach_mock(self.console.put, "put")
+        self.migrate()
+        self.assertEqual(steps.mock_calls, [
+            call.render("spec", "render", "notes", self.job_ref, "--stage", "migration",
+                        "--database-env", "env/" + self.env, "-o", "json"),
+            call.put("notes-migration.json", self.job_spec),
+            call.write_revision(self.console, ANY, "apply", self.job_ref, "-f", "notes-migration.json", "--if-empty",
+                                intent="notes-migration.intent.json", timeout=110),
+            call.assign_initial_environment(self.console, self.account, self.project, self.app, self.job_env,
+                                            intent=acceptance.SECOND_ASSIGNMENT_INTENT),
+            call.command(self.console, ANY, "get", "assignment", "--env", self.job_ref, "-o", "json", notices=None, timeout=ANY),
+            call.command(self.console, ANY, "spec", "show", "--env", self.job_env, "--revision", "1"),
+            call.command(self.console, ANY, *self.preview_command, notices=None),
+            call.command(self.console, ANY, *self.approve_command, timeout=135, notices=ANY),
+            call.observe(self.console, self.job_env, "1"),
+        ])
+        notice = self.runner.command.call_args.kwargs["notices"]
+        self.assertIsNotNone(notice.fullmatch(f"Migration decision ID {self.decision} for {self.job_ref} and target {self.target}".encode()))
+        self.assertIsNone(notice.fullmatch(f"Migration decision ID {self.decision} for {self.job_ref} and target {self.spec_digest}".encode()))
+
+    def test_migration_stops_before_saving_when_render_guidance_is_wrong_or_ambiguous(self):
+        correct = f"apply {self.job_ref} -f FILE --if-empty\n"
+        other_environment = f"apply env/{self.env} -f FILE --if-empty\n"
+        other_precondition = f"apply {self.job_ref} -f FILE --if-revision 1\n"
+        for commands in (other_environment, other_precondition, correct + correct,
+                         correct + other_environment, other_precondition + correct,
+                         correct + "  iori " + other_environment):
+            with self.subTest(commands=commands):
+                self.prepare_migration()
+                guidance = ("\nApply the migration Job.\n" + commands).encode()
+                self.console.reply_body.return_value = json.dumps(self.job_spec, indent=2).encode() + guidance
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "renderer did not report the expected target"):
+                    self.migrate()
+                self.console.put.assert_not_called()
+                self.runner.write_revision.assert_not_called()
+                self.runner.assign_initial_environment.assert_not_called()
+
+    def test_notes_assignment_waits_for_activation_and_rejects_a_different_controller(self):
+        active = self.active_assignment(self.job)
+        pending = {k: v for k, v in active.items() if k != "active"}
+        pending.update(state="pending_barrier", pending={k: v for k, v in active["active"].items() if k != "activatedAt"})
+        self.runner.command = Mock(side_effect=[pending, active])
+        with patch.object(acceptance.time, "sleep") as sleep:
+            self.assertEqual(self.runner.wait_notes_assignment(self.console, self.job), acceptance.KIND_CONTROLLER)
+        sleep.assert_called_once()
+        self.assertEqual(self.runner.command.call_args_list, [call(
+            self.console, ANY, "get", "assignment", "--env", self.job_ref, "-o", "json", notices=None, timeout=ANY
+        )] * 2)
+        for status in ({**active, "address": self.address}, {**active, "lastGeneration": "2"},
+                       {**active, "active": {**active["active"], "controllerSubjectId": "sva" + "7" * 17}}):
+            with self.subTest(status=status):
+                self.runner.command = Mock(return_value=status)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.wait_notes_assignment(self.console, self.job)
+                self.runner.command.assert_called_once()
+        for both in ({**active, "pending": pending["pending"]}, {**pending, "active": active["active"]}):
+            with self.subTest(state=both["state"]), patch.object(acceptance.time, "sleep") as sleep:
+                self.runner.command = Mock(side_effect=[both, active])
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.wait_notes_assignment(self.console, self.job)
+                self.runner.command.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_migration_rejects_a_preview_for_any_other_saved_target_before_approval(self):
+        for field in self.preview:
+            with self.subTest(field=field):
+                self.prepare_migration()
+                self.replies[self.preview_command] = {**self.preview, field: "different"}
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "migration preview"):
+                    self.migrate()
+                self.assertEqual(self.runner.command.call_args.args[2:], self.preview_command)
+                self.runner.observe.assert_not_called()
+
+    def test_migration_rejects_foreign_or_expired_approval_before_observation(self):
+        for bad in (dict(environmentId=self.env), dict(targetDigest=self.spec_digest),
+                    dict(decisionId="c4f89570-b814-49c0-99af-451b2ca8da0e"),
+                    dict(expiresAt="2026-12-20T10:00:59Z"), dict(issuedAt="2026-12-20T10:01:01Z")):
+            with self.subTest(bad=bad):
+                self.prepare_migration()
+                self.replies[self.approve_command] = {**self.approval, **bad}
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "migration approval"):
+                    self.migrate()
+                self.runner.observe.assert_not_called()
+
+    def test_migration_requires_both_observations_of_the_exact_job_completed_after_approval(self):
+        reported_image = {"imageDigest": self.image_digest, "runtimeImageDigest": self.runtime_digest}
+        for evidence in ("lastObservation", "lastVerified"):
+            for container, field, wrong in (
+                ("evidence", "specRevision", "2"), ("evidence", "assignmentGeneration", "0"),
+                ("evidence", "readyComponents", []), ("component", "state", "running"),
+                ("component", "runKey", "notes-schema-002"), ("component", "kind", "worker"),
+                ("component", "expectedImageDigest", self.spec_digest),
+                ("component", "observedImages", [{**reported_image, "imageDigest": self.spec_digest}]),
+                ("component", "observedImages", [{"imageDigest": self.image_digest}]),
+                ("component", "observedImages", [{**reported_image, "runtimeImageDigest": "sha256:invalid"}]),
+                ("component", "observedImages", [reported_image, reported_image]),
+                ("component", "observedImages", [reported_image, {**reported_image, "imageDigest": self.spec_digest}]),
+                ("component", "jobCompletedAt", "2026-12-20T09:59:59Z"),
+                ("component", "jobCompletedAt", "2026-12-20T10:03:01Z"),
+            ):
+                with self.subTest(evidence=evidence, field=field, wrong=wrong):
+                    self.prepare_migration()
+                    status = deepcopy(self.job_status)
+                    row = status[evidence]
+                    (row if container == "evidence" else row["components"][0])[field] = wrong
+                    self.runner.observe.return_value = status
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "migration status"):
+                        self.migrate()
+
+    def test_three_browser_mfa_logins_are_required_for_the_same_notes_user(self):
+        runner, browser = acceptance.Acceptance(), Mock()
+        runner.scenario = "notes"
+        subject = "user:usr" + "6" * 17
+        expiry = "2099-12-20T10:10:00Z"
+        credential = dict(source="browser", state="verified", subjectId=subject, expiresAt=expiry, acr="2")
+        status = dict(profile="default", verification="local", iori=credential, registration=credential, vault=credential)
+        runner.command = Mock(return_value=status)
+        runner.team_read = Mock(side_effect=[{"accounts": [{"accountId": self.account, "name": "personal"}]},
+                                             {"projects": [{"accountId": self.account, "projectId": self.project,
+                                                            "accountName": "personal", "name": "default"}]}])
+        login_prompts = [f"Open {origin}/authorize\nConfirm the browser sign-in with code login-{name}.\n".encode()
+                         for name, origin in acceptance.PORTALS]
+        self.console.expect.side_effect = [b"iori> ", *login_prompts]
+        self.console.reply.return_value = {"profile": "default", "expiresAt": expiry}
+        with (redirect_stdout(io.StringIO()), patch.object(acceptance, "running", return_value=nullcontext(Mock())),
+              patch.object(acceptance, "AdminStream", return_value=self.console)):
+            with runner.open_console(("client",), browser) as stream:
+                self.assertEqual(runner.admin_context_identity(stream, portals=acceptance.PORTALS),
+                                 (subject, self.account, self.project))
+                for portal in ("iori", "registration", "vault"):
+                    for bad in (dict(acr="1"), dict(subjectId="user:usr" + "8" * 17), dict(state="not-signed-in")):
+                        with self.subTest(portal=portal, bad=bad):
+                            runner.command.return_value = {**status, portal: {**credential, **bad}}
+                            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "same MFA browser user"):
+                                runner.admin_context_identity(stream, portals=acceptance.PORTALS)
+        self.assertEqual(self.console.command.call_args_list, [
+            call("auth", "login", "--acr", "2", timeout=15),
+            call("auth", "login", "--acr", "2", "--registration", timeout=15),
+            call("auth", "login", "--acr", "2", "--vault", timeout=15),
+            call("exit"),
+        ])
+        self.assertEqual(browser.approve.call_args_list, [
+            call(origin + "/authorize", "login-" + name, origin, deadline=None) for name, origin in acceptance.PORTALS
+        ])
+
+    def test_notes_checks_the_new_job_then_writes_once_and_reads_the_same_record_through_rollback(self):
+        runner, console = self.runner, self.console
+        token = "deadbeef" * 8
+        config, secret = "icf-" + "8" * 17, "ise-" + "9" * 17
+        context = dict(profile="default", accountId=self.account, projectId=self.project)
+        principal = "usr" + "6" * 17
+        runner.admin_context_identity = Mock(return_value=("user:" + principal, self.account, self.project))
+        runner.use_admin_context = Mock(return_value=context)
+        runner.reserve_application = Mock(return_value=({"response": {"initialEnvironment": self.address}}, ()))
+        runner.register_reservation = Mock(return_value={"operation": {"principalId": principal}})
+        runner.assign_initial_environment = Mock()
+        runner.wait_notes_assignment = Mock(return_value=acceptance.KIND_CONTROLLER)
+        runner.verify_undeclared = Mock()
+        runner.import_notes = Mock(return_value=self.image)
+        runner.wait_database_order = Mock(return_value=self.source)
+        runner.run_notes_migration = Mock()
+        runner.service_account_uid = Mock(return_value="enrolled-workload-uid")
+        runner.verify_database_controller = Mock()
+        runner.managed_https_backend_uids = Mock(return_value=("namespace-uid", "deployment-uid"))
+        runner.create_notes_item = Mock(side_effect=[config, secret])
+        runner.update_notes_marker = Mock()
+        runner.verify_notes_observation = Mock()
+        reservation = {"id": "ior" + "7" * 17, "done": True, "response": {"environment": self.job}}
+        destination_grants = [dict(roleId=role, bindingId="acb" + str(number) * 17, projectId=self.project,
+                                   targets=[{"type": "iori.environment", "id": self.job_env}])
+                              for number, role in enumerate(("role02c272c55c094e54", "rol862867c9af78ae1ff"), start=1)]
+        spec = {"schemaVersion": "2", "databaseRequests": [{"id": "notes-db", "class": "postgres-small"}]}
+        order = {**spec, "components": [{"componentId": "app", "kind": "worker", "image": self.image,
+                                         "replicas": 1, "suspended": True}]}
+        bindings = [dict(envName=env_name, kind=kind, key=key, ref={"id": ref, "version": version})
+                    for env_name, kind, key, ref, version in (
+                        ("APP_MARKER", "config", "marker", config, "1"),
+                        ("APP_WRITE_TOKEN", "secret", "write_token", secret, "1"),
+                        ("DATABASE_CA", "database", "ca", self.source, self.version),
+                        ("DATABASE_URL", "database", "dsn", self.source, self.version),
+                    )]
+        declaration = {**spec, "components": [{"componentId": "app", "kind": "web", "image": self.image, "replicas": 1,
+                                               "containerPort": 8080, "readinessProbe": {"port": 8080, "path": "/readyz"},
+                                               "bindings": bindings}]}
+        edited = deepcopy(declaration)
+        edited["components"][0]["bindings"][0]["ref"]["version"] = "2"
+        env_ref = "env/" + self.env
+        console.reply_body.side_effect = [
+            json.dumps(order, indent=2).encode() + f"\nApply the PostgreSQL order.\napply {env_ref} -f FILE --if-empty\n".encode(),
+            json.dumps(declaration, indent=2).encode() + f"\nApply the Notes workload.\napply {env_ref} -f FILE --if-revision 1 --wait\n".encode(),
+            json.dumps(declaration, indent=2).encode() + (f"\nIori declaration {env_ref} revision 2.\n"
+                "Use --if-revision 2 when applying edits to this declaration.\n").encode(),
+        ]
+        note_id = "A" * 26
+        note_ref = note_id + "@sha256:" + "e" * 64
+        url = "https://fixture.test/readyz"
+        def note_receipt(revision):
+            return dict(url=url, revision=revision, httpStatus=200, noteId=note_id, noteRef=note_ref)
+
+        runner.observe = Mock(return_value={"address": self.address})
+        runner.current_web_target = Mock()
+        runner.verify_managed_https = Mock(return_value=url)
+        runner.history_digest = Mock(side_effect=[self.spec_digest, self.target, self.spec_digest])
+        runner.write_revision = Mock(side_effect=[self.replace_receipt(self.address, str(i)) for i in range(1, 5)])
+        replies = {
+            ("context", "use", "--app", "app/" + self.app, "-o", "json"): dict(context, applicationId=self.app),
+            ("context", "current", "-o", "json"): dict(context, applicationId=self.app),
+            ("env", "create", "--app", self.app, "--name", "migration", "--reserve-only", "--intent-file", "second.intent.json"):
+                {"operation": reservation},
+            ("operation", "get", "--id", reservation["id"]): {"operation": reservation},
+            ("project", "grant", "--project", self.project, "--confirm", self.project, "--reservation", reservation["id"],
+             "--app", self.app): {"grants": destination_grants},
+            ("get", "assignment", "--env", self.job_env, "-o", "json"):
+                {"address": self.job, "state": "not_requested", "lastGeneration": "0"},
+        }
+        grants = {}
+        for number, kind, item in ((1, "config", config), (2, "secret", secret), (3, "database", self.source)):
+            target = ("--app", "app/" + self.app, "--env", env_ref, "--" + kind,
+                      "notes-db" if kind == "database" else f"{kind}/{item}")
+            binding = dict(environmentId=self.env, projectId=self.project, roleId=acceptance.WORKLOAD_USE_ROLE,
+                           status="ACTIVE", bindingId="acb" + str(number) * 17, serviceAccountId="sva" + "7" * 17,
+                           target={"type": "iori." + kind, "id": item})
+            if kind == "database":
+                binding["databaseVersion"] = self.version
+            grants[kind] = dict(binding, operationId="iop" + str(number) * 17)
+            replies[("workload", "grant", *target)] = grants[kind]
+            replies[("workload", "get", *target)] = binding
+        web = ("web", "check", "--env", self.env, "--component", "app")
+        writes = ("--notes-token-file", "notes-token")
+        reads = ("--note-ref", note_ref)
+        replies[(*web, *writes)] = note_receipt("2")
+        note_reads = iter(note_receipt(revision) for revision in ("2", "3", "4"))
+        def read_command(_, phase, *args, **options):
+            return next(note_reads) if args == (*web, *reads) else replies[args]
+
+        runner.command = Mock(side_effect=read_command)
+        steps = Mock()
+        for name in ("admin_context_identity", "register_reservation", "command", "run_notes_migration",
+                     "update_notes_marker", "write_revision", "verify_managed_https"):
+            steps.attach_mock(getattr(runner, name), name)
+        steps.attach_mock(console.put_notes_token, "put_notes_token")
+        steps.attach_mock(console.command, "console_command")
+        steps.attach_mock(console.put, "put")
+        output, errors = io.StringIO(), io.StringIO()
+        with (patch.object(acceptance.secrets, "token_hex", return_value=token),
+              redirect_stdout(output), redirect_stderr(errors)):
+            runner.deploy(console, {"accountId": self.account, "projectId": self.project})
+        runner.admin_context_identity.assert_called_once_with(console, portals=acceptance.PORTALS)
+        registration = call.register_reservation(console, self.job, "second.intent.json")
+        job_read = call.command(console, ANY, "get", "assignment", "--env", self.job_env, "-o", "json", notices=None)
+        migration = call.run_notes_migration(console, self.address, self.job, self.image, self.source,
+                                            self.version, acceptance.KIND_CONTROLLER)
+        self.assertLess(steps.mock_calls.index(registration), steps.mock_calls.index(job_read))
+        self.assertLess(steps.mock_calls.index(job_read), steps.mock_calls.index(migration))
+        runner.wait_database_order.assert_called_once_with(console, self.address, "1")
+        self.assertEqual(runner.verify_database_controller.call_args_list, [
+            call(self.address, revision, grants["database"], "enrolled-workload-uid") for revision in ("2", "4")
+        ])
+        revision_writes = {
+            "1": call.write_revision(console, ANY, "apply", env_ref, "-f", "notes-order.json", "--if-empty",
+                                     intent="notes-order.intent.json", timeout=110),
+            "2": call.write_revision(console, ANY, "apply", env_ref, "-f", "notes-application.json", "--if-revision", "1",
+                                     intent="notes-application.intent.json", timeout=110),
+            "3": call.write_revision(console, ANY, "apply", env_ref, "-f", "notes-update.json", "--if-revision", "2",
+                                     intent="notes-update.intent.json", timeout=110),
+            "4": call.write_revision(console, ANY, "rollback", "--env", self.env, "--to", "2",
+                                     intent="notes-rollback.intent.json", timeout=110),
+        }
+        self.assertEqual(console.put.call_args_list, [call("notes-order.json", order), call("notes-application.json", declaration),
+                                                     call("notes-update.json", edited)])
+        self.assertEqual(console.command.call_args_list, [
+            call("spec", "render", "notes", env_ref, "--stage", "order", "-o", "json"),
+            call("spec", "render", "notes", env_ref, "--stage", "application", "--config", "config/" + config,
+                 "--secret", "secret/" + secret, "--config-version", "1", "--secret-version", "1", "-o", "json"),
+            call("spec", "export", env_ref),
+        ])
+        expected = [revision_writes["1"]]
+        previous = b""
+        for revision, marker in (("2", b"notes-v1"), ("3", b"notes-v2"), ("4", b"notes-v1")):
+            if revision == "2":
+                expected.append(migration)
+            elif revision == "3":
+                expected.append(call.update_notes_marker(console, self.address, config, "notes-v2"))
+            expected.append(revision_writes[revision])
+            body = b'{"marker":"' + marker + b'","status":"ready"}\n'
+            expected.append(call.verify_managed_https(console, self.address, revision, body, runner.current_web_target.return_value,
+                backend_uids=None if revision == "2" else runner.managed_https_backend_uids.return_value,
+                path="/readyz", component="app", previous_marker=previous))
+            if revision == "2":
+                expected.extend([call.put_notes_token(token), call.command(console, ANY, *web, *writes)])
+            expected.append(call.command(console, ANY, *web, *reads))
+            previous = body
+        flow_steps = {"run_notes_migration", "update_notes_marker", "write_revision", "verify_managed_https", "put_notes_token"}
+        actual = [step for step in steps.mock_calls if step[0] in flow_steps
+                  or (step[0] == "command" and step.args[2:4] == ("web", "check"))]
+        self.assertEqual(actual, expected)
+        runner.create_notes_item.assert_any_call(console, self.address, "secret", "notes-writer", "write_token", token)
+        runner.update_notes_marker.assert_called_once_with(console, self.address, config, "notes-v2")
+        runner.verify_notes_observation.assert_called_once_with(console, self.address, "4")
+        self.assertNotIn(token, repr(runner.command.mock_calls + console.command.mock_calls + console.put.mock_calls))
+        self.assertNotIn(token, output.getvalue() + errors.getvalue())
+
+    def test_existing_note_reads_refuse_a_changed_identity_digest_route_or_revision(self):
+        url = "https://fixture.test/readyz"
+        note_id = "A" * 26
+        note_ref = note_id + "@sha256:" + "e" * 64
+        receipt = dict(url=url, revision="3", httpStatus=200, noteId=note_id, noteRef=note_ref)
+        for change in (dict(noteRef=note_ref[:-1] + "f"), dict(noteId="B" * 26), dict(revision="2"),
+                       dict(url="https://other.test/readyz"), dict(httpStatus=201), dict(token="private")):
+            with self.subTest(change=change):
+                self.runner.command = Mock(return_value={**receipt, **change})
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "Notes record identity"):
+                    self.runner.check_notes_record(self.console, self.env, "3", url, "--note-ref", note_ref)
+                self.runner.command.assert_called_once_with(self.console, ANY, "web", "check", "--env", self.env,
+                                                             "--component", "app", "--note-ref", note_ref)
+
+    def test_notes_web_check_rejects_invalid_flags_and_raw_tokens_before_console_dispatch(self):
+        token = "deadbeef" * 8
+        invalid_requests = (
+            ("--notes-token", token), ("--notes-token-file", token), ("--notes-token-file", "other-file"),
+            ("--note-ref", token), ("--note-ref", "a" * 26 + "@sha256:" + "e" * 64),
+            ("--note-ref", "A" * 26 + "@sha256:" + "g" * 64),
+        )
+        for flag, value in invalid_requests:
+            with self.subTest(flag=flag):
+                self.runner.command = Mock(return_value={})
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    self.runner.check_notes_record(self.console, self.env, "2", "https://fixture.test/readyz", flag, value)
+                self.runner.command.assert_not_called()
+                self.assertNotIn(token, str(error.exception))
+
+    def test_notes_token_uses_private_input_and_a_reflected_token_is_never_reported(self):
+        token = "deadbeef" * 8
+        stream = acceptance.AdminStream.__new__(acceptance.AdminStream)
+        trace = Mock()
+        for name in ("command", "expect", "send", "reply_body"):
+            setattr(stream, name, getattr(trace, name))
+        stream.reply_body.return_value = b""
+        stream.put_notes_token(token)
+        self.assertEqual(trace.mock_calls, [call.command("put", "notes-token"), call.expect(acceptance.PUT_PROMPT),
+                                            call.send(token + "\n."), call.reply_body(timeout=15)])
+        stream.reply_body.return_value = token.encode() + b"\n"
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "private Notes token file was not written") as error:
+            stream.put_notes_token(token)
+        self.assertNotIn(token, str(error.exception))
+        trace.reset_mock()
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "invalid synthetic Notes token"):
+            stream.put_notes_token(token + "\nexit")
+        self.assertEqual(trace.mock_calls, [])
+
+    def test_notes_secret_passes_the_raw_token_only_as_a_private_file_value(self):
+        token = "deadbeef" * 8
+        secret = "ise-" + "9" * 17
+        created = "ior" + "7" * 17
+        actor = "usr" + "6" * 17
+
+        def operation(operation_id, receipt_type, **receipt):
+            return {"operation": {"id": operation_id, "done": True, "principalType": "user", "principalId": actor,
+                                  "createdBy": actor, "response": {
+                                      "@type": "type.googleapis.com/kacho.cloud.iori.v1." + receipt_type, **receipt,
+                                  }}}
+
+        self.runner.command = Mock(return_value=operation(created, "VaultItemMutationReceipt", result="created", item={
+            "address": self.address, "kind": "secret", "id": secret, "name": "notes-writer", "version": "1",
+            "registration": "pending", "keys": ["write_token"],
+        }))
+        self.runner.retry_catalog_command = Mock(return_value=operation(
+            "ior" + "8" * 17, "VaultItemRegistrationReceipt", address=self.address, kind="secret",
+            itemId=secret, createOperationId=created,
+        ))
+        self.assertEqual(self.runner.create_notes_item(self.console, self.address, "secret", "notes-writer",
+                                                        "write_token", token), secret)
+        self.console.put.assert_called_once_with("notes-writer-v1.json", {"write_token": token})
+        self.console.command.assert_not_called()
+        self.runner.command.assert_called_once_with(
+            self.console, ANY, "secret", "create", "--env", self.env, "--name", "notes-writer",
+            "--values-file", "notes-writer-v1.json", "--intent-file", "notes-writer-v1.intent.json",
+            timeout=acceptance.VAULT_MUTATION_TIMEOUT, notices=acceptance.VAULT_MUTATION_NOTICE,
+        )
+        self.runner.retry_catalog_command.assert_called_once_with(self.console, ANY, "secret", "confirm-registration",
+                                                                  "--operation", created)
+
+
 class WorkerSpecTest(unittest.TestCase):
     def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
         check = acceptance.Acceptance()
@@ -5753,12 +6223,12 @@ class AcceptanceInputTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.admission_readiness(runner, baseline)
 
-    def test_all_runs_eight_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
+    def test_all_runs_nine_scenarios_and_rechecks_confirmed_routes_and_databases(self):
         def address(number):
             suffix = str(number) * 17
             return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
 
-        prior, web, left, right, update = (address(number) for number in range(1, 6))
+        prior, web, left, right, update, notes = (address(number) for number in range(1, 7))
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
                 "--registry", "192.0.2.1:5050", "--scenario", "all", "--managed-https-route", prior,
                 "--managed-https-route", web]
@@ -5770,12 +6240,16 @@ class AcceptanceInputTest(unittest.TestCase):
         runner.verify_controller_state = Mock()
         runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
         events = []
-        runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(("inventory", targets)))
+        runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(
+            ("inventory", targets, dict(runner.confirmed_databases))))
 
         def trial(*_):
             events.append(("scenario", runner.scenario))
-            for scope in {"web": (web,), "account-replay": (left, right), "web-update": (update,)}.get(runner.scenario, ()):
+            routes = {"web": (web,), "account-replay": (left, right), "web-update": (update,), "notes": (notes,)}
+            for scope in routes.get(runner.scenario, ()):
                 runner.confirmed_managed_https_routes[scope] = "verified hostname"
+            if runner.scenario in ("database", "notes"):
+                runner.confirmed_databases[runner.scenario + "-postgres"] = runner.scenario + "-uid"
         runner.deploy_as_fresh_user = Mock(side_effect=trial)
         runner.account_replay = Mock(side_effect=trial)
         runner.admin_auth_context = Mock()
@@ -5794,28 +6268,57 @@ class AcceptanceInputTest(unittest.TestCase):
               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
             runner.run(*parsed[:4], (prior,))
         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
-        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 9)
+        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 10)
+        existing_routes = (prior, web, left, right, update)
+        first_database = {"database-postgres": "database-uid"}
         self.assertEqual(events, [
-            ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
-            ("scenario", "web"), ("inventory", (prior, web)),
-            ("scenario", "promote"), ("inventory", (prior, web)),
-            ("scenario", "catalog"), ("inventory", (prior, web)),
-            ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
-            ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
-            ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
-            ("scenario", "database"), ("inventory", (prior, web, left, right, update)),
+            ("inventory", (prior,), {}), ("scenario", "worker"), ("inventory", (prior,), {}),
+            ("scenario", "web"), ("inventory", (prior, web), {}),
+            ("scenario", "promote"), ("inventory", (prior, web), {}),
+            ("scenario", "catalog"), ("inventory", (prior, web), {}),
+            ("scenario", "account-replay"), ("inventory", (prior, web, left, right), {}),
+            ("scenario", "web-update"), ("inventory", existing_routes, {}),
+            ("scenario", "revocation"), ("inventory", existing_routes, {}),
+            ("scenario", "database"), ("inventory", existing_routes, first_database),
+            ("scenario", "notes"), ("inventory", (*existing_routes, notes), {**first_database, "notes-postgres": "notes-uid"}),
         ])
         runner.admin_auth_context.assert_not_called()
         runner.env_grant.assert_not_called()
 
-    def test_database_scenario_can_be_selected_individually(self):
-        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
-                "--registry", "192.0.2.1:5050", "--scenario", "database"]
-        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
-              patch.object(sys, "argv", argv)):
-            parsed = acceptance.arguments()
-        self.assertEqual(parsed[3:], ("database", ()))
-        self.assertEqual(acceptance.ACCEPTANCE_SCENARIOS[-1], "database")
+    def test_database_and_notes_each_run_one_fresh_user_and_recheck_pki(self):
+        releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
+                    for ns, names in acceptance.RELEASES.items() for name in names]
+        for scenario in ("database", "notes"):
+            with self.subTest(scenario=scenario):
+                argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                        "--registry", "192.0.2.1:5050", "--scenario", scenario]
+                with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+                      patch.object(sys, "argv", argv)):
+                    parsed = acceptance.arguments()
+                self.assertEqual(parsed[3:], (scenario, ()))
+                runner = acceptance.Acceptance()
+                runner.verify_controller_state = Mock()
+                trial = Mock(side_effect=lambda *_: runner.confirmed_databases.update(postgres="verified-uid"))
+                runner.deploy_as_fresh_user = trial
+                runner.account_replay = Mock()
+                seen = []
+                runner.verify_certificate_inventory = Mock(side_effect=lambda routes: seen.append(
+                    (routes, dict(runner.confirmed_databases))))
+                with (redirect_stdout(io.StringIO()),
+                      patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+                      patch.object(acceptance, "verify_kaname_federation"),
+                      patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
+                      patch.object(acceptance, "verify_carrier_publication"), patch.object(acceptance, "read_bundle_ca"),
+                      patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
+                      patch.object(acceptance, "verify_managed_https_issuer_admission"),
+                      patch.object(acceptance, "admission_readiness") as readiness, patch.object(acceptance, "Browser") as browser,
+                      patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
+                    runner.run(*parsed)
+                trial.assert_called_once_with(("/fixture/bin/iori", "admin", "attach", "--port", "1234"), browser.return_value)
+                self.assertEqual(runner.scenario, scenario)
+                self.assertEqual(seen, [((), {}), ((), {"postgres": "verified-uid"})])
+                runner.account_replay.assert_not_called()
+                readiness.assert_not_called()
 
     def test_environment_grant_scenario_is_opt_in(self):
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",

@@ -478,11 +478,16 @@ def verify_evidence(entry, name, checksums):
             f"release evidence does not match bundle: {name}")
 
 
-def verify_kind_test_charts(root, checksums):
+def verify_kind_test_charts(root, checksums, version):
     # Check both pins before opening either archive. No file is extracted to disk.
-    pins = HELM_INVENTORY["KIND_HOOK_CHARTS"]
+    pins = HELM_INVENTORY["kind_chart_pins"](version)
     for path, expected_digest in pins.items():
         require(checksums.get(path) == expected_digest, f"unexpected Kind chart digest: {path}")
+
+    if version >= 78:
+        # No derived standalone test archives. Parent archives are pinned
+        # separately, including their narrowed upstream dependencies.
+        return
 
     def members(path):
         files = {}
@@ -550,7 +555,7 @@ def verify_site_assets(root, assets, checksums, version):
         require(checksums.get(chart) == HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart],
                 "release requires the pinned Kaname installation chart")
     if version >= 58:
-        verify_kind_test_charts(root, checksums)
+        verify_kind_test_charts(root, checksums, version)
     if version >= 59:
         for path, expected_digest in HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][version].items():
             require(checksums.get(path) == expected_digest, f"unexpected Kind build registry input digest: {path}")

@@ -24,6 +24,8 @@ def test_hook_state(status, release):
     for hook in status.get("hooks", []):
         if "test" in hook["events"]:
             name = hook["name"]
+            if name not in CHECKS[release]:
+                raise ValueError(f"unexpected Helm test {name} in prt-{release}")
             if name in hooks:
                 raise ValueError(f"duplicate Helm test {name}")
             hooks[name] = hook

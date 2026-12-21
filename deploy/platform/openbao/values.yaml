@@ -171,18 +171,18 @@ openbao:
       - name: iori-hook
         emptyDir:
           sizeLimit: 128Mi
-      - name: hook-access
+      - name: openbao-unseal
         projected:
           defaultMode: 288
           sources:
-            - serviceAccountToken:
-                path: token
-                expirationSeconds: 600
+            - secret:
+                name: openbao-shamir
+                optional: true
+                items: [{key: share-1, path: share-1}, {key: share-2, path: share-2}, {key: share-3, path: share-3}]
             - configMap:
-                name: kube-root-ca.crt
-                items:
-                  - key: ca.crt
-                    path: ca.crt
+                name: openbao-unseal-state
+                optional: true
+                items: [{key: cluster-id, path: cluster-id}]
     volumeMounts:
       - name: mvp-tls
         mountPath: /etc/iory-tls
@@ -195,8 +195,8 @@ openbao:
       - name: iori-hook
         mountPath: /var/run/iori/hook
         readOnly: true
-      - name: hook-access
-        mountPath: /var/run/iori/kind-identity/kubernetes
+      - name: openbao-unseal
+        mountPath: /var/run/iori/openbao-unseal
         readOnly: true
     updateStrategyType: RollingUpdate
     extraInitContainers:

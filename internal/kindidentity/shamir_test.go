@@ -16,12 +16,25 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+)
+
+const (
+	fixtureStorageCluster = "d0745a11-6048-4c00-8286-13af0820310d"
+	fixtureForeignCluster = "21f6d3cc-1124-4ea2-acf8-414d2e9ed540"
+	fixtureShamirUID      = "fd774c67-36c3-4e2d-ba81-39f08a12070b"
+	fixtureForeignUID     = "f6aec94f-740f-4e0b-a882-cd5cde49ed90"
+	fixtureUnsealState    = "openbao-unseal-state"
+	fixtureEscrowPin      = "iori.pro-robotech.io/shamir-secret-uid"
+	fixtureUnsealPath     = "/api/v1/namespaces/prt-openbao/configmaps/" + fixtureUnsealState
+	fixtureZeroUUID       = "00000000-0000-0000-0000-000000000000"
 )
 
 func TestOpenBaoPlatformInitializesAndPostStartRestores(t *testing.T) {
@@ -39,10 +52,11 @@ func TestOpenBaoPlatformInitializesAndPostStartRestores(t *testing.T) {
 			if err != nil {
 				t.Fatal("the fixture bootstrap plan was rejected")
 			}
-			if err := bao.restore(t.Context(), api); err != nil {
+			if err := bao.restore(t.Context(), t.TempDir()); err != nil {
 				t.Fatal(err)
 			}
 			f.checkEvents(t, nil)
+			f.checkUnsealState(t, nil, false)
 			if err := runBaoStart(t, bao, api, plan); err != nil {
 				f.checkError(t, err, "")
 				t.Fatal("initial start failed")
@@ -59,34 +73,42 @@ func TestOpenBaoPlatformInitializesAndPostStartRestores(t *testing.T) {
 			}
 			want = append(want, "revoke", "patch ready", "read ready")
 			f.checkEvents(t, want)
+			f.checkUnsealState(t, []string{"GET", "PATCH", "GET"}, true)
 			f.mu.Lock()
 			bound := f.secret.Immutable && f.secret.Metadata.Annotations[shamirCluster] == f.storageCluster &&
 				maps.EqualFunc(f.secret.Data, f.issued, bytes.Equal)
 			f.sealed = true
 			f.unsealedWith = 0
 			f.events = nil
+			f.unsealStateEvents = nil
 			f.mu.Unlock()
 			if !bound {
 				t.Fatal("the five original shares were not sealed to the actual storage identity")
 			}
-			prepare := func() (initialSetup, error) {
-				t.Fatal("starting from persisted shares must not read application setup")
-				return nil, nil
-			}
+			prepare := unusedBootstrap(t)
 			f.checkError(t, bao.start(t.Context(), api, prepare), "waiting for the local OpenBao restart hook")
 			f.checkEvents(t, []string{"read ready"})
-			if err := bao.restore(t.Context(), api); err != nil {
+			f.checkUnsealState(t, []string{"GET"}, true)
+			kubernetesRequests := f.kubernetesRequestCount()
+			projection := writeShamirProjection(t, fixtureShamirProjection(f.storageCluster, f.issued))
+			if err := bao.restore(t.Context(), projection); err != nil {
 				t.Fatal(err)
+			}
+			f.checkEvents(t, []string{"read ready", "unseal 1", "unseal 2", "unseal 3"})
+			f.checkUnsealState(t, []string{"GET"}, true)
+			if f.kubernetesRequestCount() != kubernetesRequests {
+				t.Fatal("the local restart hook contacted Kubernetes")
 			}
 			if err := bao.start(t.Context(), api, prepare); err != nil {
 				t.Fatal(err)
 			}
-			f.checkEvents(t, []string{"read ready", "read ready", "unseal 1", "unseal 2", "unseal 3", "read ready"})
+			f.checkEvents(t, []string{"read ready", "unseal 1", "unseal 2", "unseal 3", "read ready"})
+			f.checkUnsealState(t, []string{"GET", "GET"}, true)
 		})
 	}
 }
 
-func TestOpenBaoPostStartRefusesIncompleteForeignOrUnmatchedShares(t *testing.T) {
+func TestOpenBaoControllerRefusesIncompleteForeignOrUnmatchedShares(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(*shamirFixture)
@@ -96,6 +118,8 @@ func TestOpenBaoPostStartRefusesIncompleteForeignOrUnmatchedShares(t *testing.T)
 		{"pending", func(f *shamirFixture) { f.secret.Metadata.Annotations[shamirPhase] = "pending" },
 			"requires its original completed", []string{"read pending"}},
 		{"missing share", func(f *shamirFixture) { delete(f.secret.Data, "share-5") },
+			"requires its original completed", []string{"read ready"}},
+		{"extra share", func(f *shamirFixture) { f.secret.Data["share-6"] = make([]byte, 33) },
 			"requires its original completed", []string{"read ready"}},
 		{"mutable share set", func(f *shamirFixture) { f.secret.Immutable = false },
 			"requires its original completed", []string{"read ready"}},
@@ -107,27 +131,176 @@ func TestOpenBaoPostStartRefusesIncompleteForeignOrUnmatchedShares(t *testing.T)
 			"unexpected owner, type or version", []string{"read ready"}},
 		{"no resource version", func(f *shamirFixture) { f.secret.Metadata.ResourceVersion = "" },
 			"unexpected owner, type or version", []string{"read ready"}},
-		{"supplied share rejected by OpenBao", func(f *shamirFixture) { f.secret.Data["share-1"][0] ^= 1 },
-			"OpenBao sys/unseal returned HTTP 400", []string{"read ready", "bad share"}},
-		{"wrong storage binding", func(f *shamirFixture) { f.secret.Metadata.Annotations[shamirCluster] = "foreign-storage" },
-			"belongs to different OpenBao storage", []string{"read ready", "unseal 1", "unseal 2", "unseal 3"}},
+		{"invalid escrow UID", func(f *shamirFixture) { f.secret.Metadata.UID = "not-a-uuid" },
+			"cannot publish an incomplete OpenBao storage identity", []string{"read ready"}},
+		{"noncanonical escrow UID", func(f *shamirFixture) { f.secret.Metadata.UID = strings.ToUpper(fixtureShamirUID) },
+			"cannot publish an incomplete OpenBao storage identity", []string{"read ready"}},
+		{"zero escrow UID", func(f *shamirFixture) { f.secret.Metadata.UID = fixtureZeroUUID },
+			"cannot publish an incomplete OpenBao storage identity", []string{"read ready"}},
+		{"invalid storage identity", func(f *shamirFixture) { f.secret.Metadata.Annotations[shamirCluster] = "not-a-uuid" },
+			"cannot publish an incomplete OpenBao storage identity", []string{"read ready"}},
+		{"noncanonical storage identity", func(f *shamirFixture) {
+			f.secret.Metadata.Annotations[shamirCluster] = strings.ToUpper(fixtureStorageCluster)
+		},
+			"cannot publish an incomplete OpenBao storage identity", []string{"read ready"}},
+		{"zero storage identity", func(f *shamirFixture) { f.secret.Metadata.Annotations[shamirCluster] = fixtureZeroUUID },
+			"cannot publish an incomplete OpenBao storage identity", []string{"read ready"}},
+		{"wrong storage binding", func(f *shamirFixture) {
+			f.sealed = false
+			f.secret.Metadata.Annotations[shamirCluster] = fixtureForeignCluster
+		}, "belongs to different OpenBao storage", []string{"read ready"}},
 		{"shares already exist for uninitialized storage", func(f *shamirFixture) { f.initialized = false },
 			"requires initialized storage", []string{"read ready"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, bao, api := newShamirFixture(t)
 			f.mu.Lock()
-			f.initialized = true
-			f.hasSecret = true
-			f.secret.Immutable = true
-			f.secret.Data = cloneFixtureShares(f.issued)
-			f.secret.Metadata.Annotations[shamirPhase] = "ready"
-			f.secret.Metadata.Annotations[shamirAttempt] = "fixture-attempt"
-			f.secret.Metadata.Annotations[shamirCluster] = f.storageCluster
+			f.setReadyEscrow()
 			tc.change(f)
 			f.mu.Unlock()
-			f.checkError(t, bao.restore(t.Context(), api), tc.want)
+			f.checkError(t, bao.start(t.Context(), api, unusedBootstrap(t)), tc.want)
 			f.checkEvents(t, tc.events)
+			f.checkUnsealState(t, nil, false)
+		})
+	}
+}
+
+func TestOpenBaoPostStartSkipsPendingProjectionWithoutClusterIdentity(t *testing.T) {
+	f, bao, _ := newShamirFixture(t)
+	f.mu.Lock()
+	f.initialized, f.hasSecret, f.secret.Immutable = true, true, true
+	f.secret.Metadata.Annotations[shamirPhase] = "pending"
+	f.secret.Data = cloneFixtureShares(f.issued)
+	f.mu.Unlock()
+
+	files := fixtureShamirProjection(f.storageCluster, f.issued)
+	delete(files, "cluster-id")
+	if err := bao.restore(t.Context(), writeShamirProjection(t, files)); err != nil {
+		t.Fatal(err)
+	}
+	f.checkEvents(t, nil)
+	f.checkUnsealState(t, nil, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.baoStatusReads != 0 || f.kubernetesRequests != 0 {
+		t.Fatal("the hook accessed a listener without a projected cluster identity")
+	}
+}
+
+func TestOpenBaoPostStartRefusesInvalidProjectedIdentityOrShares(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*shamirFixture, projectedFiles)
+		want   string
+		events []string
+	}{
+		{"empty identity", func(_ *shamirFixture, files projectedFiles) { files["cluster-id"] = nil },
+			"invalid projected OpenBao cluster identity", nil},
+		{"malformed identity", func(_ *shamirFixture, files projectedFiles) { files["cluster-id"] = []byte("not-a-uuid") },
+			"invalid projected OpenBao cluster identity", nil},
+		{"noncanonical identity", func(_ *shamirFixture, files projectedFiles) {
+			files["cluster-id"] = []byte(strings.ToUpper(fixtureStorageCluster))
+		}, "invalid projected OpenBao cluster identity", nil},
+		{"zero identity", func(_ *shamirFixture, files projectedFiles) { files["cluster-id"] = []byte(fixtureZeroUUID) },
+			"invalid projected OpenBao cluster identity", nil},
+		{"missing share", func(f *shamirFixture, files projectedFiles) {
+			delete(files, "share-2")
+			files["share-4"] = f.issued["share-4"]
+		}, "expected three distinct projected Shamir shares", nil},
+		{"short share", func(_ *shamirFixture, files projectedFiles) { files["share-1"] = files["share-1"][:32] },
+			"expected three distinct projected Shamir shares", nil},
+		{"long share", func(_ *shamirFixture, files projectedFiles) { files["share-1"] = append(files["share-1"], 0) },
+			"expected three distinct projected Shamir shares", nil},
+		{"repeated share index", func(_ *shamirFixture, files projectedFiles) { files["share-3"][32] = files["share-2"][32] },
+			"expected three distinct projected Shamir shares", nil},
+		{"supplied share rejected by OpenBao", func(_ *shamirFixture, files projectedFiles) { files["share-1"][0] ^= 1 },
+			"OpenBao sys/unseal returned HTTP 400", []string{"bad share"}},
+		{"unseal cannot fall back to extra files", func(f *shamirFixture, files projectedFiles) {
+			f.staySealed = true
+			files["share-4"], files["share-5"] = f.issued["share-4"], f.issued["share-5"]
+		}, "could not confirm OpenBao unseal", []string{"unseal 1", "unseal 2", "unseal 3"}},
+		{"wrong storage identity", func(_ *shamirFixture, files projectedFiles) { files["cluster-id"] = []byte(fixtureForeignCluster) },
+			"Shamir Secret belongs to different OpenBao storage", []string{"unseal 1", "unseal 2", "unseal 3"}},
+		{"wrong identity when already unsealed", func(f *shamirFixture, files projectedFiles) {
+			f.sealed = false
+			files["cluster-id"] = []byte(fixtureForeignCluster)
+		}, "Shamir Secret belongs to different OpenBao storage", nil},
+		{"projected shares for uninitialized storage", func(f *shamirFixture, _ projectedFiles) { f.initialized = false },
+			"the existing Shamir Secret requires initialized storage", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, bao, _ := newShamirFixture(t)
+			f.mu.Lock()
+			f.setReadyEscrow()
+			files := fixtureShamirProjection(f.storageCluster, f.issued)
+			tc.change(f, files)
+			f.mu.Unlock()
+			f.checkError(t, bao.restore(t.Context(), writeShamirProjection(t, files)), tc.want)
+			f.checkEvents(t, tc.events)
+			f.checkUnsealState(t, nil, false)
+			if f.kubernetesRequestCount() != 0 {
+				t.Fatal("the local restart hook contacted Kubernetes")
+			}
+		})
+	}
+}
+
+func TestOpenBaoControllerPublishesReadyEscrowBeforeWaitingForRestartHook(t *testing.T) {
+	f, bao, api := newShamirFixture(t)
+	f.mu.Lock()
+	f.setReadyEscrow()
+	f.loseUnsealStateResponse = true
+	f.mu.Unlock()
+
+	prepare := unusedBootstrap(t)
+	f.checkError(t, bao.start(t.Context(), api, prepare), "waiting for the local OpenBao restart hook")
+	f.checkEvents(t, []string{"read ready"})
+	f.checkUnsealState(t, []string{"GET", "PATCH", "GET"}, true)
+	f.checkError(t, bao.start(t.Context(), api, prepare), "waiting for the local OpenBao restart hook")
+	f.checkEvents(t, []string{"read ready", "read ready"})
+	f.checkUnsealState(t, []string{"GET", "PATCH", "GET", "GET"}, true)
+}
+
+func TestOpenBaoControllerRejectsUnsealStateConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*shamirFixture)
+		want   string
+		events []string
+	}{
+		{"missing Helm reservation", func(f *shamirFixture) { f.unsealStateReadStatus = http.StatusNotFound },
+			"resource was not found", []string{"GET"}},
+		{"wrong Helm owner", func(f *shamirFixture) { f.unsealState.Metadata.Annotations["meta.helm.sh/release-name"] = "foreign" },
+			"unexpected owner or type", []string{"GET"}},
+		{"conflicting storage binding", func(f *shamirFixture) {
+			f.unsealState.Immutable = true
+			f.unsealState.Data = map[string]string{"cluster-id": fixtureForeignCluster}
+			f.unsealState.Metadata.Annotations[fixtureEscrowPin] = fixtureShamirUID
+		}, "already contains a different publication", []string{"GET"}},
+		{"conflicting escrow UID", func(f *shamirFixture) {
+			f.unsealState.Immutable = true
+			f.unsealState.Data = map[string]string{"cluster-id": f.storageCluster}
+			f.unsealState.Metadata.Annotations[fixtureEscrowPin] = fixtureForeignUID
+		}, "already contains a different publication", []string{"GET"}},
+		{"rejected compare and swap", func(f *shamirFixture) { f.unsealStatePatchConflict = true },
+			"could not confirm the OpenBao public CA publication", []string{"GET", "PATCH", "GET"}},
+		{"ConfigMap replaced after PATCH", func(f *shamirFixture) {
+			f.mutateUnsealState = func(cm *publishedConfigMap) { cm.Metadata.UID = fixtureForeignUID }
+		}, "could not confirm the OpenBao public CA publication", []string{"GET", "PATCH", "GET"}},
+		{"escrow UID changed after PATCH", func(f *shamirFixture) {
+			f.mutateUnsealState = func(cm *publishedConfigMap) { cm.Metadata.Annotations[fixtureEscrowPin] = fixtureForeignUID }
+		}, "could not confirm the OpenBao public CA publication", []string{"GET", "PATCH", "GET"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, bao, api := newShamirFixture(t)
+			f.mu.Lock()
+			f.setReadyEscrow()
+			tc.change(f)
+			f.mu.Unlock()
+
+			f.checkError(t, bao.start(t.Context(), api, unusedBootstrap(t)), tc.want)
+			f.checkEvents(t, []string{"read ready"})
+			f.checkUnsealStateEvents(t, tc.events)
 		})
 	}
 }
@@ -192,7 +365,7 @@ func TestOpenBaoPostStartRejectsSecretReplacementAndContradictionAfterPatch(t *t
 		change func(*projectionSecret)
 		want   string
 	}{
-		{"changed UID", func(s *projectionSecret) { s.Metadata.UID = "different-uid" }, "was replaced"},
+		{"changed UID", func(s *projectionSecret) { s.Metadata.UID = fixtureForeignUID }, "was replaced"},
 		{"changed share", func(s *projectionSecret) { s.Data["share-1"][0] ^= 1 }, "contradictory Shamir Secret update"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,9 +386,30 @@ func TestOpenBaoPostStartRevokesRootAfterConfigurationFailure(t *testing.T) {
 	f.mu.Unlock()
 	f.checkError(t, runBaoStart(t, bao, api, fixtureBaoRequests()), "OpenBao sys/mounts/iori-kv returned HTTP 500")
 	f.checkEvents(t, []string{"create", "patch initializing", "read initializing", "init", "patch pending", "read pending", "unseal 1", "unseal 2", "unseal 3", "POST sys/mounts/iori-kv", "revoke"})
+	f.checkUnsealState(t, nil, false)
 	// A later start cannot claim the failed configuration or run it again.
 	f.checkError(t, runBaoStart(t, bao, api, fixtureBaoRequests()), "requires its original completed")
 	f.checkEvents(t, []string{"create", "patch initializing", "read initializing", "init", "patch pending", "read pending", "unseal 1", "unseal 2", "unseal 3", "POST sys/mounts/iori-kv", "revoke", "read pending"})
+	f.checkUnsealState(t, nil, false)
+}
+
+func TestOpenBaoPostStartLeavesPendingSharesWhenRevokeFails(t *testing.T) {
+	f, bao, api := newShamirFixture(t)
+	f.mu.Lock()
+	f.failRevoke = true
+	f.mu.Unlock()
+	prepare := func() (initialSetup, error) {
+		return func(context.Context, string) error { return nil }, nil
+	}
+
+	f.checkError(t, bao.start(t.Context(), api, prepare), "OpenBao auth/token/revoke-self returned HTTP 500")
+	f.checkEvents(t, []string{"create", "patch initializing", "read initializing", "init", "patch pending", "read pending", "unseal 1", "unseal 2", "unseal 3", "revoke"})
+	f.checkUnsealState(t, nil, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.secret.Metadata.Annotations[shamirPhase] != "pending" || f.secret.Metadata.Annotations[shamirCluster] != "" {
+		t.Fatal("a failed revocation advanced the pending Shamir escrow")
+	}
 }
 
 func TestOpenBaoPostStartRevokesRootWithCanceledConfigurationContext(t *testing.T) {
@@ -228,6 +422,7 @@ func TestOpenBaoPostStartRevokesRootWithCanceledConfigurationContext(t *testing.
 	f.mu.Unlock()
 	f.checkError(t, bao.start(ctx, api, fixtureSetup(bao, fixtureBaoRequests())), "local OpenBao listener unavailable")
 	f.checkEvents(t, []string{"create", "patch initializing", "read initializing", "init", "patch pending", "read pending", "unseal 1", "unseal 2", "unseal 3", "POST sys/mounts/iori-kv", "revoke"})
+	f.checkUnsealState(t, nil, false)
 }
 
 func runBaoStart(t *testing.T, bao baoClient, api *kubernetesAPI, plan []baoRequest) error {
@@ -243,31 +438,68 @@ func fixtureSetup(bao baoClient, plan []baoRequest) func() (initialSetup, error)
 	}
 }
 
+func unusedBootstrap(t *testing.T) func() (initialSetup, error) {
+	t.Helper()
+	return func() (initialSetup, error) {
+		t.Fatal("starting from persisted shares must not read application setup")
+		return nil, nil
+	}
+}
+
+func fixtureShamirProjection(cluster string, escrow projectedFiles) projectedFiles {
+	return projectedFiles{
+		"cluster-id": []byte(cluster),
+		"share-1":    bytes.Clone(escrow["share-1"]),
+		"share-2":    bytes.Clone(escrow["share-2"]),
+		"share-3":    bytes.Clone(escrow["share-3"]),
+	}
+}
+
+func writeShamirProjection(t *testing.T, files projectedFiles) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
 type shamirFixture struct {
-	nativeStorage       *baoClient
-	restoreCredential   string
-	t                   *testing.T
-	mu                  sync.Mutex
-	secret              projectionSecret
-	admission           map[string]map[string]any
-	hasSecret           bool
-	readStatus          int
-	createCollision     bool
-	claimCollision      bool
-	loseInitResponse    bool
-	issued              projectedFiles
-	rootToken           string
-	serviceToken        string
-	storageCluster      string
-	initialized         bool
-	sealed              bool
-	revoked             bool
-	unsealedWith        int
-	events              []string
-	loseAcknowledgments bool
-	mutatePending       func(*projectionSecret)
-	failPath            string
-	cancelConfiguration context.CancelFunc
+	nativeStorage            *baoClient
+	t                        *testing.T
+	mu                       sync.Mutex
+	secret                   projectionSecret
+	unsealState              publishedConfigMap
+	unsealStateEvents        []string
+	unsealStateReadStatus    int
+	unsealStatePatchConflict bool
+	loseUnsealStateResponse  bool
+	mutateUnsealState        func(*publishedConfigMap)
+	kubernetesRequests       int
+	baoStatusReads           int
+	admission                map[string]map[string]any
+	hasSecret                bool
+	readStatus               int
+	createCollision          bool
+	claimCollision           bool
+	loseInitResponse         bool
+	issued                   projectedFiles
+	rootToken                string
+	serviceToken             string
+	storageCluster           string
+	initialized              bool
+	sealed                   bool
+	revoked                  bool
+	failRevoke               bool
+	staySealed               bool
+	unsealedWith             int
+	events                   []string
+	loseAcknowledgments      bool
+	mutatePending            func(*projectionSecret)
+	failPath                 string
+	cancelConfiguration      context.CancelFunc
 }
 
 func newShamirFixture(t *testing.T) (*shamirFixture, baoClient, *kubernetesAPI) {
@@ -278,12 +510,22 @@ func newShamirFixture(t *testing.T) (*shamirFixture, baoClient, *kubernetesAPI) 
 		return base64.RawURLEncoding.EncodeToString(raw)
 	}
 	f := &shamirFixture{
-		t: t, rootToken: newToken(), serviceToken: newToken(), storageCluster: "fixture-storage-cluster", sealed: true,
+		t: t, rootToken: newToken(), serviceToken: newToken(), storageCluster: fixtureStorageCluster, sealed: true,
 		secret: projectionSecret{
 			APIVersion: "v1", Kind: "Secret", Type: "Opaque",
-			Metadata: configMetadata{Name: "openbao-shamir", Namespace: "prt-openbao", UID: "fixture-secret-uid", ResourceVersion: "1",
+			Metadata: configMetadata{Name: "openbao-shamir", Namespace: "prt-openbao", UID: fixtureShamirUID, ResourceVersion: "1",
 				Labels:      map[string]string{"app.kubernetes.io/managed-by": "iori-openbao"},
 				Annotations: map[string]string{"iori.pro-robotech.io/shamir-format": "1"}},
+		},
+		unsealState: publishedConfigMap{
+			APIVersion: "v1", Kind: "ConfigMap",
+			Metadata: configMetadata{Name: fixtureUnsealState, Namespace: "prt-openbao",
+				UID: "e1ab96d7-7a79-428a-83b9-be71b7859caa", ResourceVersion: "1",
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+				Annotations: map[string]string{
+					"meta.helm.sh/release-name":      "openbao",
+					"meta.helm.sh/release-namespace": "prt-openbao",
+				}},
 		},
 		issued:    projectedFiles{},
 		admission: shamirAdmissionFixture(t),
@@ -305,6 +547,15 @@ func newShamirFixture(t *testing.T) (*shamirFixture, baoClient, *kubernetesAPI) 
 	return f, baoClient{origin: bao.URL, http: bao.Client()}, &kubernetesAPI{origin: *origin, client: kube.Client(), token: f.serviceToken}
 }
 
+func (f *shamirFixture) setReadyEscrow() {
+	f.initialized, f.hasSecret, f.revoked = true, true, true
+	f.secret.Immutable = true
+	f.secret.Data = cloneFixtureShares(f.issued)
+	f.secret.Metadata.Annotations[shamirPhase] = "ready"
+	f.secret.Metadata.Annotations[shamirAttempt] = "fixture-attempt"
+	f.secret.Metadata.Annotations[shamirCluster] = f.storageCluster
+}
+
 func cloneFixtureShares(source projectedFiles) projectedFiles {
 	cloned := make(projectedFiles, len(source))
 	for name, data := range source {
@@ -316,21 +567,21 @@ func cloneFixtureShares(source projectedFiles) projectedFiles {
 func (f *shamirFixture) checkError(t *testing.T, err error, want string) {
 	t.Helper()
 	if err == nil {
-		t.Fatal("expected postStart to reject the operation")
+		t.Fatal("expected the OpenBao operation to fail")
 	}
 	text := err.Error()
 	for _, token := range []string{f.rootToken, f.serviceToken} {
 		if strings.Contains(text, token) {
-			t.Fatal("postStart error contains a credential")
+			t.Fatal("OpenBao error contains a credential")
 		}
 	}
 	for _, raw := range f.issued {
 		if strings.Contains(text, hex.EncodeToString(raw)) || strings.Contains(text, base64.StdEncoding.EncodeToString(raw)) {
-			t.Fatal("postStart error contains a Shamir share")
+			t.Fatal("OpenBao error contains a Shamir share")
 		}
 	}
 	if !strings.Contains(text, want) {
-		t.Fatalf("postStart error did not match %q", want)
+		t.Fatalf("OpenBao error did not match %q", want)
 	}
 }
 
@@ -343,14 +594,97 @@ func (f *shamirFixture) checkEvents(t *testing.T, want []string) {
 	}
 }
 
+func (f *shamirFixture) kubernetesRequestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.kubernetesRequests
+}
+
+func (f *shamirFixture) checkUnsealStateEvents(t *testing.T, want []string) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.unsealStateEvents, want) {
+		t.Fatalf("unseal state ConfigMap operations: got %v, want %v", f.unsealStateEvents, want)
+	}
+}
+
+func (f *shamirFixture) checkUnsealState(t *testing.T, events []string, published bool) {
+	t.Helper()
+	f.checkUnsealStateEvents(t, events)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cm := f.unsealState
+	if published {
+		if !cm.Immutable || !maps.Equal(cm.Data, map[string]string{"cluster-id": f.storageCluster}) ||
+			cm.Metadata.Annotations[fixtureEscrowPin] != f.secret.Metadata.UID {
+			t.Fatal("the immutable unseal state was not bound to the escrow UID and OpenBao cluster")
+		}
+	} else if cm.Immutable || len(cm.Data) != 0 || cm.Metadata.Annotations[fixtureEscrowPin] != "" {
+		t.Fatal("unseal state was published before the OpenBao escrow was ready")
+	}
+}
+
+func (f *shamirFixture) handleUnsealState(w http.ResponseWriter, r *http.Request) {
+	f.unsealStateEvents = append(f.unsealStateEvents, r.Method)
+	cm := &f.unsealState
+	if r.Method == http.MethodGet && r.URL.RawQuery == "" {
+		if f.unsealStateReadStatus != 0 {
+			w.WriteHeader(f.unsealStateReadStatus)
+			return
+		}
+		writeBaoFixtureJSON(w, cm)
+		return
+	}
+
+	var patch struct {
+		Metadata struct {
+			UID             string            `json:"uid"`
+			ResourceVersion string            `json:"resourceVersion"`
+			Annotations     map[string]string `json:"annotations"`
+		} `json:"metadata"`
+		Immutable bool              `json:"immutable"`
+		Data      map[string]string `json:"data"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if r.Method != http.MethodPatch || r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/merge-patch+json" ||
+		decoder.Decode(&patch) != nil || patch.Metadata.UID != cm.Metadata.UID || patch.Metadata.ResourceVersion != cm.Metadata.ResourceVersion ||
+		cm.Immutable || len(cm.Data) != 0 || !patch.Immutable ||
+		!maps.Equal(patch.Data, map[string]string{"cluster-id": f.storageCluster}) ||
+		!maps.Equal(patch.Metadata.Annotations, map[string]string{fixtureEscrowPin: f.secret.Metadata.UID}) ||
+		f.secret.Metadata.Annotations[shamirPhase] != "ready" || !f.revoked || len(f.events) == 0 || f.events[len(f.events)-1] != "read ready" {
+		f.t.Error("invalid or premature unseal state ConfigMap patch")
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	if f.unsealStatePatchConflict {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	cm.Immutable, cm.Data, cm.Metadata.ResourceVersion = true, patch.Data, "2"
+	maps.Copy(cm.Metadata.Annotations, patch.Metadata.Annotations)
+	if f.mutateUnsealState != nil {
+		f.mutateUnsealState(cm)
+	}
+	if f.loseAcknowledgments || f.loseUnsealStateResponse {
+		f.dropResponse(w)
+		return
+	}
+	writeBaoFixtureJSON(w, cm)
+}
+
 func (f *shamirFixture) handleKubernetes(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	credential := r.Header.Get("Authorization")
-	readOnly := f.restoreCredential != "" && credential == "Bearer "+f.restoreCredential
-	if (credential != "Bearer "+f.serviceToken && (!readOnly || r.Method != http.MethodGet || r.URL.Path != shamirPath)) || r.Header.Get("X-Vault-Token") != "" {
+	f.kubernetesRequests++
+	if r.Header.Get("Authorization") != "Bearer "+f.serviceToken || r.Header.Get("X-Vault-Token") != "" {
 		f.t.Error("unexpected Kubernetes credential")
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.URL.Path == fixtureUnsealPath {
+		f.handleUnsealState(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.RawQuery == "" && (r.URL.Path == shamirPolicyPath || r.URL.Path == shamirBindingPath) {
@@ -512,6 +846,7 @@ func (f *shamirFixture) handleBao(w http.ResponseWriter, r *http.Request) {
 	}
 	switch path {
 	case "sys/seal-status":
+		f.baoStatusReads++
 		if r.Method != http.MethodGet || token != "" {
 			f.t.Error("seal status must be read without credentials")
 		}
@@ -555,14 +890,18 @@ func (f *shamirFixture) handleBao(w http.ResponseWriter, r *http.Request) {
 		}
 		f.events = append(f.events, "unseal "+index)
 		f.unsealedWith++
-		f.sealed = f.unsealedWith < 3
+		f.sealed = f.staySealed || f.unsealedWith < 3
 		w.WriteHeader(http.StatusNoContent)
 	case "auth/token/revoke-self":
 		if r.Method != http.MethodPost || token != f.rootToken || f.revoked || f.sealed {
 			f.t.Error("unexpected root token revocation")
 		}
-		f.revoked = true
 		f.events = append(f.events, "revoke")
+		if f.failRevoke {
+			f.rejectWithSensitiveBody(w, http.StatusInternalServerError)
+			return
+		}
+		f.revoked = true
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		if f.sealed || f.revoked || token != f.rootToken {

@@ -22,7 +22,7 @@ import helm_service_checks as acceptance
 
 REPO = Path(__file__).resolve().parents[3]
 CHECKS = acceptance.CHECKS
-VENDOR = {"openbao": {"openbao-server-test"}, "zot": {"zot-test-connection", "zot-test-connection-fails"}}
+
 AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/acceptance"
 
 sys.path.insert(0, str(REPO / "deploy/iori/tests"))
@@ -117,7 +117,9 @@ class ServiceHooksTest(unittest.TestCase):
             with tarfile.open(fileobj=BytesIO(data)) as archive:
                 for vendor in item.dependencies:
                     upstream = (REPO / charts.VENDOR / vendor).read_bytes()
-                    expected = charts.openbao_v78_dependency(upstream) if vendor == charts.OPENBAO_ARCHIVE else upstream
+                    build = {charts.OPENBAO_ARCHIVE: charts.openbao_v78_dependency,
+                             charts.ZOT_ARCHIVE: charts.zot_v78_dependency}.get(vendor)
+                    expected = build(upstream) if build else upstream
                     if archive.extractfile(f"{item.chart}/charts/{vendor}").read() != expected:
                         raise AssertionError(f"the packaged {vendor} dependency changed")
             chart = Path(cls.work.name) / item.archive
@@ -294,7 +296,9 @@ class ServiceHooksTest(unittest.TestCase):
             namespace = "prt-" + release
             hooks = {doc["metadata"]["name"]: doc for doc in docs
                      if doc["metadata"].get("annotations", {}).get("helm.sh/hook") == "test"}
-            self.assertEqual(hooks.keys(), CHECKS[release].keys() | VENDOR[release])
+            self.assertEqual(hooks.keys(), CHECKS[release].keys())
+            self.assertEqual(len(hooks), sum("helm.sh/hook" in doc["metadata"].get("annotations", {})
+                                             for doc in docs))
             for name in CHECKS[release]:
                 with self.subTest(name=name):
                     doc = hooks[name]
@@ -349,11 +353,10 @@ class ServiceHooksTest(unittest.TestCase):
         release = "zot"
         hooks = [{"name": name, "path": f"iori-zot/templates/tests/{template}", "kind": "Pod", "events": ["test"]}
                  for name, template in CHECKS[release].items()]
-        hooks.append({"name": "zot-test-connection", "events": ["test"]})
         before = {"name": release, "namespace": "prt-zot", "info": {"status": "deployed"}, "version": 1, "hooks": hooks}
         after = deepcopy(before)
         success = {"phase": "Succeeded", "started_at": "2026-12-18T18:00:00Z", "completed_at": "2026-12-18T18:00:01Z"}
-        for hook in after["hooks"][:2]:
+        for hook in after["hooks"]:
             hook["last_run"] = success.copy()
         acceptance.verify_test_run(release, before, after)
         with self.assertRaisesRegex(ValueError, "exactly the selected"):
@@ -363,9 +366,11 @@ class ServiceHooksTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fresh successful"):
             acceptance.verify_test_run(release, before, wrong)
         wrong = deepcopy(after)
-        wrong["hooks"][-1]["last_run"] = success.copy()
-        with self.assertRaisesRegex(ValueError, "exactly the selected"):
+        wrong["hooks"].append({"name": "zot-test-connection", "events": ["test"], "last_run": success.copy()})
+        with self.assertRaisesRegex(ValueError, "unexpected Helm test"):
             acceptance.verify_test_run(release, before, wrong)
+        with self.assertRaisesRegex(ValueError, "unexpected Helm test"):
+            acceptance.test_hook_state(wrong, release)
         wrong = deepcopy(after)
         wrong["hooks"][0]["path"] = "iori-zot/charts/zot/templates/tests/test-connection.yaml"
         with self.assertRaisesRegex(ValueError, "missing parent Helm test"):

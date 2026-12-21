@@ -292,6 +292,11 @@ def check_named_ports(case, obj):
                 check((container.get(probe) or {}).get(method, {}).get("port"))
 
 
+def archive_contents(data):
+    with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
+        return {entry.name: archive.extractfile(entry).read() for entry in archive}
+
+
 class OpenBaoPackageTests(unittest.TestCase):
     def test_openbao_runtime_disables_core_dumps_before_server_start(self):
         prerequisites = SOURCE / "deploy/kind-mvp/prerequisites"
@@ -336,13 +341,10 @@ class OpenBaoPackageTests(unittest.TestCase):
                 with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:gz") as archive:
                     self.assertEqual(archive.extractfile(f"{item.chart}/{member}").read(), upstream)
 
-        def contents(data):
-            with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
-                return {entry.name: archive.extractfile(entry).read() for entry in archive}
-
-        # Limit the vendor delta to the guarded, non-dumping server and its lifecycle.
-        source = contents(upstream)
-        derived = contents(patched)
+        # The vendor test inherits server volumes. The guarded StatefulSet is the sole edited member.
+        source = archive_contents(upstream)
+        del source["openbao/templates/tests/server-test.yaml"]
+        derived = archive_contents(patched)
         self.assertEqual(derived.keys(), source.keys())
         template = "openbao/templates/server-statefulset.yaml"
         self.assertEqual([name for name in source if source[name] != derived[name]], [template])
@@ -354,6 +356,85 @@ class OpenBaoPackageTests(unittest.TestCase):
             charts.openbao_v78_dependency(upstream + b"\n")
         with self.assertRaisesRegex(ValueError, "requires the pinned openbao-0.30.8.tgz dependency"):
             charts.package(SOURCE, replace(item, dependencies={"openbao-0.30.9.tgz": "0" * 64}))
+
+
+class ZotPackageTests(unittest.TestCase):
+    def test_only_v78_omits_the_zot_catalog_tests(self):
+        item = PLAN["zot"]
+        name = "zot-0.1.124.tgz"
+        member = f"{item.chart}/charts/{name}"
+        upstream = (VENDOR / name).read_bytes()
+        self.assertEqual(sha256(upstream).hexdigest(),
+                         "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965")
+        self.assertEqual(item.dependencies, {name: sha256(upstream).hexdigest()})
+
+        packaged = charts.package(SOURCE, item, release_version=78)
+        self.assertEqual(packaged, charts.package(SOURCE, item))
+        current = archive_contents(packaged)
+        self.assertEqual(current[member], charts.zot_v78_dependency(upstream))
+        pinned = archive_contents(upstream)
+        for path in ("zot/templates/tests/test-connection.yaml", "zot/templates/tests/test-connection-fails.yaml"):
+            del pinned[path]
+        self.assertEqual(archive_contents(current[member]), pinned)
+        for version in (76, 77):
+            with self.subTest(version=version):
+                self.assertEqual(archive_contents(charts.package(SOURCE, item, release_version=version)),
+                                 {**current, member: upstream})
+
+        with self.assertRaisesRegex(ValueError, "unexpected upstream Zot dependency digest"):
+            charts.zot_v78_dependency(upstream + b"\n")
+        with self.assertRaisesRegex(ValueError, "requires the pinned zot-0.1.124.tgz dependency"):
+            charts.package(SOURCE, replace(item, dependencies={}))
+
+
+class EnvoyPackageTests(unittest.TestCase):
+    def test_only_v78_omits_the_envoy_certgen_templates(self):
+        item = PLAN["envoy"]
+        name = "gateway-helm-v1.10.1.tgz"
+        member = f"{item.chart}/charts/{name}"
+        upstream = (VENDOR / name).read_bytes()
+        self.assertEqual(sha256(upstream).hexdigest(),
+                         "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148")
+        self.assertEqual(item.dependencies[name], sha256(upstream).hexdigest())
+
+        packaged = charts.package(SOURCE, item, release_version=78)
+        self.assertEqual(packaged, charts.package(SOURCE, item))
+        current = archive_contents(packaged)
+        pinned = archive_contents(upstream)
+        for path in ("gateway-helm/templates/certgen.yaml", "gateway-helm/templates/certgen-rbac.yaml"):
+            del pinned[path]
+        self.assertEqual(archive_contents(current[member]), pinned)
+        for version in (76, 77):
+            with self.subTest(version=version):
+                self.assertEqual(archive_contents(charts.package(SOURCE, item, release_version=version)),
+                                 {**current, member: upstream})
+
+        with self.assertRaisesRegex(ValueError, "unexpected upstream Envoy dependency digest"):
+            charts.envoy_v78_dependency(upstream + b"\n")
+        other_dependencies = {key: digest for key, digest in item.dependencies.items() if key != name}
+        with self.assertRaisesRegex(ValueError, "requires the pinned gateway-helm-v1.10.1.tgz dependency"):
+            charts.package(SOURCE, replace(item, dependencies=other_dependencies))
+
+    def test_v78_rejects_unexpected_envoy_dependency_members(self):
+        for path, kind, size in (
+            ("other/Chart.yaml", tarfile.REGTYPE, 0),
+            ("gateway-helm/../Chart.yaml", tarfile.REGTYPE, 0),
+            ("gateway-helm/Chart.yaml", tarfile.REGTYPE, 0),
+            ("gateway-helm/link", tarfile.SYMTYPE, 0),
+            ("gateway-helm/oversize", tarfile.REGTYPE, 4 * 1024 * 1024 + 1),
+        ):
+            with self.subTest(path=path):
+                buf = BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+                    archive.addfile(tarfile.TarInfo("gateway-helm/Chart.yaml"))
+                    entry = tarfile.TarInfo(path)
+                    entry.type = kind
+                    entry.size = size
+                    archive.addfile(entry, BytesIO(b"\0" * size))
+                data = buf.getvalue()
+                with patch.object(charts, "ENVOY_ARCHIVE_SHA256", sha256(data).hexdigest()):
+                    with self.assertRaisesRegex(ValueError, "unexpected Envoy dependency member"):
+                        charts.envoy_v78_dependency(data)
 
 
 class NamespaceChartTests(unittest.TestCase):
@@ -455,7 +536,7 @@ class NamespaceChartTests(unittest.TestCase):
         args = ["helm", "template", release or item.release, str(path), "--namespace", item.namespace,
                 "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
                 "--kube-version", "1.37.0"]
-        if domain == "envoy":
+        if domain == "envoy" and release_version < 78:
             args.append("--no-hooks")
         without_adapter = {"cert-manager", "openbao", "observability"}
         if release_version >= 78:
@@ -2970,6 +3051,11 @@ class NamespaceChartTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 legacy = self.render_openbao(profile, release_version=77)
                 current = self.render_openbao(profile)
+                vendor_test = "Pod", "openbao-server-test"
+                self.assertEqual(legacy.pop(vendor_test)["metadata"]["annotations"]["helm.sh/hook"], "test")
+                self.assertNotIn(vendor_test, current)
+                self.assertEqual(current["Pod", "iori-openbao-https-health"]["metadata"]["annotations"]["helm.sh/hook"],
+                                 "test")
                 config_map = "ConfigMap", "openbao-config"
                 self.assertEqual(current[config_map], legacy[config_map])
                 hcl = current[config_map]["data"]["extraconfig-from-values.hcl"]
@@ -2996,6 +3082,12 @@ class NamespaceChartTests(unittest.TestCase):
                 old_server["command"] = new_server["command"]
                 old_server["args"] = new_server["args"]
                 old_server["lifecycle"]["preStop"] = new_server["lifecycle"]["preStop"]
+                self.assertNotIn("startupProbe", old_server)
+                self.assertEqual(new_server["startupProbe"], {
+                    "httpGet": {"scheme": "HTTPS", "path": "/v1/sys/health", "port": 8200},
+                    "periodSeconds": 5, "timeoutSeconds": 3, "failureThreshold": 60,
+                })
+                old_server["startupProbe"] = new_server["startupProbe"]
                 self.assertEqual(current, legacy)
 
     def test_openbao_v78_rejects_unsupported_server_profiles(self):
@@ -3712,10 +3804,33 @@ class NamespaceChartTests(unittest.TestCase):
     def test_envoy(self):
         docs = self.render("envoy", values={"gateway-helm": {"global": {"images": {"envoyGateway": {"image": IMAGE}}}}})
         self.assertIn(("GatewayClass", "envoy"), docs)
-        self.assertIn(("Gateway", "public-gw"), docs)
         self.assertIn(("ConfigMap", "bao-agent-keys-state"), docs)
-        self.assertIn(("Deployment", "envoy-gateway"), docs)
-        self.assertFalse([n for k, n in docs if "certgen" in n])
+        for (kind, name), obj in docs.items():
+            self.assertNotEqual(kind, "Job", name)
+            self.assertNotIn("certgen", name)
+            self.assertNotIn("helm.sh/hook", obj["metadata"].get("annotations") or {}, (kind, name))
+
+        for name, role, secret in (
+            ("tls-envoy-gateway-peer", "envoy-gateway", "envoy-gateway"),
+            ("tls-envoy-peer", "envoy", "envoy"),
+            ("tls-envoy-rate-limit-peer", "envoy-rate-limit", "envoy-rate-limit"),
+            ("tls-public-gateway-server", "public-gateway", "tls-public-gateway"),
+        ):
+            with self.subTest(certificate=name):
+                certificate = docs["Certificate", name]["spec"]
+                issuer = "bao-" + role
+                self.assertEqual(certificate["secretName"], secret)
+                self.assertEqual(certificate["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": issuer})
+                self.assertIn(("Issuer", issuer), docs)
+        deployment = docs["Deployment", "envoy-gateway"]["spec"]["template"]["spec"]
+        self.assertIn({"name": "certs", "secret": {"secretName": "envoy-gateway"}}, deployment["volumes"])
+        listeners = docs["Gateway", "public-gw"]["spec"]["listeners"]
+        self.assertEqual(len(listeners), 4)
+        for listener in listeners:
+            self.assertEqual(listener["protocol"], "HTTPS")
+            self.assertEqual(listener["tls"], {"mode": "Terminate", "certificateRefs": [
+                {"group": "", "kind": "Secret", "name": "tls-public-gateway"},
+            ]})
 
     def test_kyverno(self):
         item = PLAN["kyverno"]
@@ -3746,6 +3861,10 @@ class NamespaceChartTests(unittest.TestCase):
     def test_zot(self):
         docs = self.render("zot", values={"carrierDigest": applications.CARRIER_DIGEST})
         self.assertIn(("Service", "zot"), docs)
+        self.assertEqual({(kind, name) for (kind, name), obj in docs.items()
+                          if (obj["metadata"].get("annotations") or {}).get("helm.sh/hook") == "test"}, {
+            ("Pod", "iori-zot-anonymous-authentication"), ("Pod", "iori-zot-carrier-read"),
+        })
         self.assertNotIn(("Job", "iori-launch-publisher"), docs)
         self.assertFalse(docs["ConfigMap", "iori-launch-publisher"].get("data"))
         self.assertEqual(docs["ConfigMap", "iori-launch-publisher-config"]["data"],

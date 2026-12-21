@@ -44,7 +44,7 @@ func validSPKIHash(value string) bool {
 
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
-	case platformLoginMap, databaseV2PublicMap, databaseV2EndpointMap, databaseAuditClientMap, nativeJobSigningMap:
+	case platformLoginMap, unsealStateMap, databaseV2PublicMap, databaseV2EndpointMap, databaseAuditClientMap, nativeJobSigningMap:
 		return openBaoNamespace, "openbao", openBaoConfigMaps + name
 	case cnpgCaptureClientsMap, CNPGKindAuditEpochMap, CNPGKindPublicMap:
 		return "prt-cnpg", "cnpg", "/api/v1/namespaces/prt-cnpg/configmaps/" + name

@@ -23,6 +23,10 @@ CHART_VERSION = "0.2.0"
 CURRENT_RELEASE_VERSION = 78
 OPENBAO_ARCHIVE = "openbao-0.30.8.tgz"
 OPENBAO_ARCHIVE_SHA256 = "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b"
+ZOT_ARCHIVE = "zot-0.1.124.tgz"
+ZOT_ARCHIVE_SHA256 = "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965"
+ENVOY_ARCHIVE = "gateway-helm-v1.10.1.tgz"
+ENVOY_ARCHIVE_SHA256 = "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148"
 IORI_SQL = {
     "walObservationSQL": "wal-observation-functions.sql",
     "walGenesisSQL": "wal-genesis.sql",
@@ -121,25 +125,39 @@ def _kaname_dependency(data, add):
             add(target, archive.extractfile(entry).read())
 
 
-def openbao_v78_dependency(raw):
-    """Derive the v78 subchart from the OpenBao archive pinned by OPENBAO_ARCHIVE_SHA256.
-
-    Only the server StatefulSet changes. Bao starts directly with the pinned
-    standalone HCL, and kubelet preserves the drain delay before signaling Bao.
-    """
-    if sha256(raw).hexdigest() != OPENBAO_ARCHIVE_SHA256:
-        raise ValueError("unexpected upstream OpenBao dependency digest")
+def _pinned_dependency_members(raw, chart, upstream, expected_digest):
+    if sha256(raw).hexdigest() != expected_digest:
+        raise ValueError(f"unexpected upstream {upstream} dependency digest")
     files = {}
-    prefix = "openbao/"
+    prefix = f"{chart}/"
     with tar_open(fileobj=BytesIO(raw), mode="r:gz") as archive:
         for entry in archive:
             name = entry.name.removeprefix(prefix)
-            if (not entry.name.startswith(prefix) or not entry.isfile() or entry.size > 4 * 1024 * 1024
+            if (not entry.name.startswith(prefix) or not entry.isfile() or not 0 <= entry.size <= 4 * 1024 * 1024
                     or name in files or "\\" in name or any(part in ("", ".", "..") for part in name.split("/"))):
-                raise ValueError(f"unexpected OpenBao dependency member: {entry.name}")
+                raise ValueError(f"unexpected {upstream} dependency member: {entry.name}")
             with archive.extractfile(entry) as contents:
                 files[name] = contents.read()
+    return files
 
+
+def _remove_pinned_templates(files, upstream, *names):
+    for name in names:
+        if name not in files:
+            raise ValueError(f"missing pinned {upstream} dependency member: {name}")
+        del files[name]
+
+
+def openbao_v78_dependency(raw):
+    """Derive the v78 subchart from the OpenBao archive pinned by OPENBAO_ARCHIVE_SHA256.
+
+    Bao starts directly with the pinned standalone HCL. Kubelet retries a sealed
+    start with a refreshed projection and preserves the drain delay before
+    signaling Bao. The parent HTTPS test uses no server volumes.
+    """
+    files = _pinned_dependency_members(raw, "openbao", "OpenBao", OPENBAO_ARCHIVE_SHA256)
+    # The upstream test inherits all server volumes, including the Shamir shares.
+    _remove_pinned_templates(files, "OpenBao", "templates/tests/server-test.yaml")
     template = "templates/server-statefulset.yaml"
     statefulset = files[template]
     old_mode = b'{{ template "openbao.mode" . }}\n'
@@ -163,6 +181,11 @@ def openbao_v78_dependency(raw):
 '''
     direct_command = b'''          command: ["/usr/bin/bao"]
           args: ["server", "-config=/openbao/config/extraconfig-from-values.hcl"]
+          startupProbe:
+            httpGet: {scheme: HTTPS, path: /v1/sys/health, port: 8200}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
 '''
     old_shutdown = b'''            # openbao container doesn't receive SIGTERM from Kubernetes
             # and after the grace period ends, Kube sends SIGKILL.  This
@@ -191,6 +214,22 @@ def openbao_v78_dependency(raw):
         statefulset = statefulset.replace(upstream, replacement, 1)
     files[template] = statefulset
     return package_members("openbao", files)
+
+
+def zot_v78_dependency(raw):
+    """Remove the upstream catalog probes in favor of the parent's registry authentication tests."""
+    files = _pinned_dependency_members(raw, "zot", "Zot", ZOT_ARCHIVE_SHA256)
+    _remove_pinned_templates(files, "Zot", "templates/tests/test-connection.yaml", "templates/tests/test-connection-fails.yaml")
+    return package_members("zot", files)
+
+
+def envoy_v78_dependency(raw):
+    """Remove the upstream certgen hooks because cert-manager issues the Envoy TLS Secrets."""
+    chart = "gateway-helm"
+    files = _pinned_dependency_members(raw, chart, "Envoy", ENVOY_ARCHIVE_SHA256)
+    # The pinned templates render even when certgen.enabled is false.
+    _remove_pinned_templates(files, "Envoy", "templates/certgen.yaml", "templates/certgen-rbac.yaml")
+    return package_members(chart, files)
 
 
 def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL, release_version=CURRENT_RELEASE_VERSION):
@@ -279,6 +318,12 @@ def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL, release
     direct_openbao = item.domain == "openbao" and release_version == 78
     if direct_openbao and item.dependencies.keys() != {OPENBAO_ARCHIVE}:
         raise ValueError(f"OpenBao v78 requires the pinned {OPENBAO_ARCHIVE} dependency")
+    zot_v78 = item.domain == "zot" and release_version == 78
+    if zot_v78 and item.dependencies.keys() != {ZOT_ARCHIVE}:
+        raise ValueError(f"Zot v78 requires the pinned {ZOT_ARCHIVE} dependency")
+    envoy_v78 = item.domain == "envoy" and release_version == 78
+    if envoy_v78 and ENVOY_ARCHIVE not in item.dependencies:
+        raise ValueError(f"Envoy v78 requires the pinned {ENVOY_ARCHIVE} dependency")
     for name, expected in item.dependencies.items():
         raw = _read(source / VENDOR / name)
         if sha256(raw).hexdigest() != expected:
@@ -290,6 +335,10 @@ def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL, release
         else:
             if direct_openbao:
                 raw = openbao_v78_dependency(raw)
+            elif zot_v78:
+                raw = zot_v78_dependency(raw)
+            elif envoy_v78 and name == ENVOY_ARCHIVE:
+                raw = envoy_v78_dependency(raw)
             put("charts/" + name, raw)
     return files
 

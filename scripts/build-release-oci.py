@@ -289,7 +289,7 @@ def main():
     chart = HELM_INVENTORY["kaname_installation_for_version"](RELEASE_VERSION)
     if site[chart]["sha256"] != HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart]:
         raise ValueError("release requires the pinned Kaname installation chart")
-    for path, expected in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
+    for path, expected in HELM_INVENTORY["kind_chart_pins"](RELEASE_VERSION).items():
         if site[path]["sha256"] != expected:
             raise ValueError(f"unexpected Kind chart digest: {path}")
     for path, expected in HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][RELEASE_VERSION].items():

@@ -4,9 +4,10 @@
 package kindidentity
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -32,11 +33,8 @@ func TestOpenBaoPlatformBootstrapOnPersistentStorage(t *testing.T) {
 	f, _, kube := newShamirFixture(t)
 	f.mu.Lock()
 	f.nativeStorage = &bao
-	f.restoreCredential = "fixture-read-only"
-	localAPI := *kube
-	localAPI.token = f.restoreCredential
 	f.mu.Unlock()
-	if err := bao.restore(ctx, &localAPI); err != nil {
+	if err := bao.restore(ctx, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	var firstRoot string
@@ -49,11 +47,17 @@ func TestOpenBaoPlatformBootstrapOnPersistentStorage(t *testing.T) {
 	if err := bao.start(ctx, kube, prepare); err != nil {
 		t.Fatal(err)
 	}
+	f.checkUnsealState(t, []string{"GET", "PATCH", "GET"}, true)
 	snapshot, err := kube.readShares(ctx)
 	if err != nil || !completedShamirSecret(snapshot) {
 		t.Fatal("native bootstrap did not persist the original completed shares")
 	}
 	defer snapshot.Data.wipe()
+	f.mu.Lock()
+	projectionFiles := fixtureShamirProjection(f.unsealState.Data["cluster-id"], snapshot.Data)
+	f.mu.Unlock()
+	defer projectionFiles.wipe()
+	projection := writeShamirProjection(t, projectionFiles)
 	if err := bao.call(ctx, http.MethodGet, "auth/token/lookup-self", firstRoot, nil, nil); err == nil || !strings.HasSuffix(err.Error(), "HTTP 403") {
 		t.Fatal("native bootstrap left its initial root active")
 	}
@@ -61,19 +65,26 @@ func TestOpenBaoPlatformBootstrapOnPersistentStorage(t *testing.T) {
 	stop()
 	bao.http.CloseIdleConnections()
 	stop = start()
-	unrequested := func() (initialSetup, error) { return nil, errors.New("bootstrap was invoked for persisted storage") }
+	unrequested := unusedBootstrap(t)
 	if err := bao.start(ctx, kube, unrequested); err == nil || !strings.Contains(err.Error(), "waiting for the local OpenBao restart hook") {
 		t.Fatal("remote controller did not defer existing-storage unseal to the local hook")
 	}
-	if err := bao.restore(ctx, &localAPI); err != nil {
+	f.checkUnsealState(t, []string{"GET", "PATCH", "GET", "GET"}, true)
+	kubernetesRequests := f.kubernetesRequestCount()
+	if err := bao.restore(ctx, projection); err != nil {
 		t.Fatal(err)
+	}
+	if f.kubernetesRequestCount() != kubernetesRequests {
+		t.Fatal("the native restart hook contacted Kubernetes")
 	}
 	if err := bao.start(ctx, kube, unrequested); err != nil {
 		t.Fatal(err)
 	}
+	f.checkUnsealState(t, []string{"GET", "PATCH", "GET", "GET", "GET"}, true)
 	current, err := kube.readShares(ctx)
 	if err != nil || current.Metadata.UID != snapshot.Metadata.UID || current.Metadata.ResourceVersion != snapshot.Metadata.ResourceVersion ||
-		current.Metadata.Annotations[shamirCluster] != snapshot.Metadata.Annotations[shamirCluster] {
+		current.Metadata.Annotations[shamirCluster] != snapshot.Metadata.Annotations[shamirCluster] ||
+		!maps.EqualFunc(current.Data, snapshot.Data, bytes.Equal) {
 		t.Fatal("restart changed the persistent Shamir identity")
 	}
 	defer current.Data.wipe()

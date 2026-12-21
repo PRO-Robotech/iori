@@ -240,16 +240,7 @@ class RenderedKubernetesAccess:
                    for volume in pod.get("volumes", []))
 
 
-# Limit the two vendor diagnostics to their test hooks. They are never run
-# by Helm install. Do not exempt vendor init containers or install hooks.
-VENDOR_DIAGNOSTICS = {
-    ("openbao", "openbao-server-test"),
-    ("zot", "zot-test-connection"),
-    ("zot", "zot-test-connection-fails"),
-}
-
-
-def startup_command_violation(argv, *, diagnostic=False):
+def startup_command_violation(argv):
     command = " ".join(argv)
     if RETIRED_STAGE.search(command):
         return "retired installation stage"
@@ -257,7 +248,7 @@ def startup_command_violation(argv, *, diagnostic=False):
         return "imperative Kubernetes write command"
     if re.search(r"\b(?:bao|vault)\s+(?:write|delete|auth|secrets|policy|operator|token|kv)\b", command):
         return "configuration CLI"
-    if not argv or diagnostic:
+    if not argv:
         return None
     tool = Path(argv[0]).name
     if tool == "busybox" and argv[1:2] == ["test"]:
@@ -409,9 +400,7 @@ def ownership_violations(docs):
                 name = f"{doc.location} {stage}/{container['name']}"
                 arguments = (container.get("command", []) or []) + (container.get("args", []) or [])
                 configs = access.configs[doc.namespace]
-                diagnostic = (doc.vendor and doc.hook in {"test", "test-success", "test-failure"}
-                              and (doc.domain, doc.name) in VENDOR_DIAGNOSTICS and stage == "containers")
-                if violation := startup_command_violation(arguments, diagnostic=diagnostic):
+                if violation := startup_command_violation(arguments):
                     violations.append(f"{name} has a {violation}")
                 for script in mounted_scripts(container, volumes, configs):
                     violations.append(f"{name} mounts setup script {script}")
