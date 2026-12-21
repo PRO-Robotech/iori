@@ -233,6 +233,12 @@
   {{- end -}}
   {{- $enrollmentPinRecordUID = include "iori.apiCNPGKindGuardClientPinsUID" . -}}
   {{- $runtime := get $config "databaseOrderRuntime" -}}
+  {{- if hasKey $runtime "publishedBindingProof" -}}
+    {{- fail "the installed CNPG migration profile owns databaseOrderRuntime.publishedBindingProof" -}}
+  {{- end -}}
+  {{- if include "iori.kindMigrationBrokerCustody" . -}}
+    {{- $_ := set $runtime "publishedBindingProof" true -}}
+  {{- end -}}
   {{- $openBao := get $runtime "openBao" | default dict -}}
   {{- range $key, $value := $databaseV2.runtime -}}
     {{- if and (hasKey $openBao $key) (not (deepEqual (get $openBao $key) $value)) -}}

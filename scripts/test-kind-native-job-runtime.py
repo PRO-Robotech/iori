@@ -241,6 +241,9 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                          "publicCaFile": "/var/run/iori/database-workload/openbao-root.crt", "caDerSha256": self.server_ca["rootDerSha256"]})
         api_config = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertIs(api_config["cnpgKindWriterFence"]["migrationBroker"], True)
+        controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in rendered.items()
+                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        self.assertIs(controller["databaseOrderRuntime"]["publishedBindingProof"], True)
         runtime = rendered["ConfigMap", "iori-cnpg-qualification-runtime"]["data"]
         self.assertEqual(json.loads(runtime["migration-broker.json"]), {"version": 1, "recipientUid": delivery["brokerHolder"]["recipientUid"],
                                                                        "openBaoServerSpkiSha256": NATIVE["pin"]("openbao-server")})

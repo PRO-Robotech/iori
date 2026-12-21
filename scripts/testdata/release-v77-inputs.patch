@@ -1995,7 +1995,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..428e4c1dbca6e496bbb18033f33a668f
  {{- end }}
  {{- end }}
 diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
-index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd136505026e02e459 100644
+index 309311be205fcca91f3805fba5220f61f6db4436..11283e1be875d3209e5754a03a802706e75e0f43 100644
 --- a/deploy/iori/templates/assignment-controller.yaml
 +++ b/deploy/iori/templates/assignment-controller.yaml
 @@ -4,6 +4,7 @@
@@ -2015,7 +2015,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
      {{- fail "assignmentController cold start requires empty target enrollments, no owner proofs and no effect journal" -}}
    {{- end -}}
  {{- else -}}
-@@ -223,8 +224,14 @@
+@@ -223,9 +224,21 @@
    {{- fail "databaseOrderDirectory.statusPeer requires an installed database order directory and API metadata owner" -}}
  {{- end -}}
  {{- $databaseV2 := dict -}}
@@ -2028,9 +2028,16 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
 +  {{- end -}}
 +  {{- $enrollmentPinRecordUID = include "iori.apiCNPGKindGuardClientPinsUID" . -}}
    {{- $runtime := get $config "databaseOrderRuntime" -}}
++  {{- if hasKey $runtime "publishedBindingProof" -}}
++    {{- fail "the installed CNPG migration profile owns databaseOrderRuntime.publishedBindingProof" -}}
++  {{- end -}}
++  {{- if include "iori.kindMigrationBrokerCustody" . -}}
++    {{- $_ := set $runtime "publishedBindingProof" true -}}
++  {{- end -}}
    {{- $openBao := get $runtime "openBao" | default dict -}}
    {{- range $key, $value := $databaseV2.runtime -}}
-@@ -247,6 +254,52 @@
+     {{- if and (hasKey $openBao $key) (not (deepEqual (get $openBao $key) $value)) -}}
+@@ -247,6 +260,52 @@
    {{- end -}}
    {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
  {{- end -}}
@@ -2083,7 +2090,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  {{- $report := hasKey $directory "enrollmentReport" -}}
  {{- $kubernetesReport := false -}}
  {{- if $report -}}
-@@ -268,12 +321,21 @@
+@@ -268,12 +327,21 @@
  {{- if and $databaseV2 (not $kubernetesReport) -}}
    {{- fail "databaseOrderRuntime requires the installed Kubernetes enrollment report" -}}
  {{- end -}}
@@ -2105,7 +2112,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  {{- range $peer := $profile.egressPeers }}
    {{- if not (and (kindIs "map" $peer) (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` $peer.namespace)
                     (kindIs "map" $peer.podLabels) $peer.podLabels (regexMatch `^[1-9][0-9]{0,4}$` (toString $peer.port))
-@@ -290,6 +352,10 @@
+@@ -290,6 +358,10 @@
    {{- $egress = append $egress (dict "to" (list $peer) "ports" (list
        (dict "protocol" "TCP" "port" (include "iori.databaseMetadataPort" . | int)))) -}}
  {{- end -}}
@@ -2116,7 +2123,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  {{- if $ordinaryWorkloadStatus -}}
    {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadStatusLabels" . | fromJson)) -}}
    {{- $egress = append $egress (dict "to" (list $peer) "ports" (list
-@@ -369,9 +435,15 @@ metadata:
+@@ -369,9 +441,15 @@ metadata:
    namespace: {{ .Release.Namespace | quote }}
  immutable: true
  data: {{ $materialFiles | toYaml | nindent 2 }}
@@ -2134,7 +2141,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  ---
  apiVersion: v1
  kind: ConfigMap
-@@ -390,6 +462,28 @@ immutable: true
+@@ -390,6 +468,28 @@ immutable: true
  data: {{ $databaseV2.platformData | toYaml | nindent 2 }}
  {{- include "iori.databaseOpenBaoV2RBAC" . | nindent 0 }}
  {{- end }}
@@ -2163,7 +2170,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  {{- with $journalConnections }}
  ---
  apiVersion: v1
-@@ -443,15 +537,17 @@ spec:
+@@ -443,15 +543,17 @@ spec:
              matchLabels: {{ include "iori.workloadStatusLabels" . | fromJson | toJson }}
        ports: [{protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}}]
      {{- end }}
@@ -2185,7 +2192,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
      {{- if include "iori.kindNativeDatabaseOrders" . }}
      - to:
          - {{ include "iori.cnpgQualificationCapturePeer" . | mustFromJson | toJson }}
-@@ -465,13 +561,13 @@ spec:
+@@ -465,13 +567,13 @@ spec:
      {{- end }}
      {{- if $databaseV2 }}
      {{- $port := include "iori.databaseOpenBaoV2Port" . }}
@@ -2201,7 +2208,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
      - to:
          - namespaceSelector:
              matchLabels: {kubernetes.io/metadata.name: prt-openbao}
-@@ -483,14 +579,6 @@ spec:
+@@ -483,14 +585,6 @@ spec:
        ports: [{protocol: TCP, port: 8200}]
      {{- end }}
      {{- if $managedHTTPS }}
@@ -2216,7 +2223,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
      - to:
          - namespaceSelector:
              matchLabels: {kubernetes.io/metadata.name: {{ $managedHTTPS.envoyNamespace | quote }}}
-@@ -507,7 +595,7 @@ spec:
+@@ -507,7 +601,7 @@ spec:
      - to:
          - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
        ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
@@ -2225,7 +2232,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
      - to:
          - podSelector:
              matchLabels:
-@@ -650,6 +738,16 @@ webhooks:
+@@ -650,6 +744,16 @@ webhooks:
            request.userInfo.username == {{ $writer | toJson }} ||
            (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
             object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))
@@ -2242,7 +2249,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
      rules:
        # Match each served version. The webhook admits only the pinned version
        # without CRD version conversion.
-@@ -705,6 +803,9 @@ webhooks:
+@@ -705,6 +809,9 @@ webhooks:
      rules:
        - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
        - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}
@@ -2252,7 +2259,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  ---
  apiVersion: admissionregistration.k8s.io/v1
  kind: MutatingWebhookConfiguration
-@@ -732,6 +833,9 @@ webhooks:
+@@ -732,6 +839,9 @@ webhooks:
          expression: {{ printf $deploymentPod "object" | quote }}
      rules:
        - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
@@ -2262,7 +2269,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
    {{- end }}
  ---
  apiVersion: rbac.authorization.k8s.io/v1
-@@ -748,6 +852,10 @@ rules:
+@@ -748,6 +858,10 @@ rules:
    - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
    - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
    {{- end }}
@@ -2273,7 +2280,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
    {{- if $managedHTTPS }}
    - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
    - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
-@@ -776,6 +884,10 @@ subjects:
+@@ -776,6 +890,10 @@ subjects:
    - kind: ServiceAccount
      name: {{ $name }}
      namespace: {{ .Release.Namespace | quote }}
@@ -2284,7 +2291,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
  {{- end }}
  ---
  apiVersion: apps/v1
-@@ -809,27 +921,15 @@ spec:
+@@ -809,27 +927,15 @@ spec:
        {{- with $profile.imagePullSecrets }}
        imagePullSecrets: {{ toYaml . | nindent 8 }}
        {{- end }}
@@ -2315,7 +2322,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
                   {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
            securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
            {{- if $nativeCreate }}
-@@ -865,6 +965,9 @@ spec:
+@@ -865,6 +971,9 @@ spec:
              - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
              {{- if $workloadJournal }}
              - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
@@ -2325,7 +2332,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
              {{- if $localWorkloadPlan }}
              - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
              {{- end }}
-@@ -872,7 +975,9 @@ spec:
+@@ -872,7 +981,9 @@ spec:
              - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
              {{- if $databaseV2 }}
              - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
@@ -2336,7 +2343,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
              {{- end }}
              {{- if $qualificationSQL }}
              - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
-@@ -884,13 +989,26 @@ spec:
+@@ -884,13 +995,26 @@ spec:
              - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
              {{- end }}
              {{- if not $coldStart }}
@@ -2365,7 +2372,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
          {{- end }}
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
-@@ -914,6 +1032,9 @@ spec:
+@@ -914,6 +1038,9 @@ spec:
                {{- $baoMaterials.sources | toYaml | nindent 14 }}
          {{- if $workloadJournal }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
@@ -2375,7 +2382,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..50859648a2549f443b5391dd13650502
          {{- if $localWorkloadPlan }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
          {{- end }}
-@@ -1408,22 +1529,7 @@ spec:
+@@ -1408,22 +1535,7 @@ spec:
              (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
      {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
    {{- end -}}
@@ -22481,7 +22488,7 @@ index be635bbc415db867274032321ccf7e0b6b8f15ae..6218956d2a5dea0a2d1e065dd7e9ecf5
  ## Проверка установки
 
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index b113688c4d4b4ecec3e2ffccaa892367487251c3..bc29ff0a76aec9f837a5911db3a8f0b912174499 100644
+index b113688c4d4b4ecec3e2ffccaa892367487251c3..306c763f1eda9b0c8d8841bf0d79b1e2edb3dd7d 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
 @@ -57,22 +57,24 @@ source <(iori completion bash)
@@ -22683,7 +22690,7 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..bc29ff0a76aec9f837a5911db3a8f0b9
  ```
 
 -Каждый запрос проверяет право `publishImageRepository` на App. Внешний издатель вычисляет репозиторий по подтверждённому адресу, сохраняет digest, подписывает образ и проверяет результат в Zot. В команду передаются только исходная ссылка и ID приложения. Токен реестра и закрытый ключ подписи доступны исключительно в задании издателя.
-+Если в поставляемой консоли настроен пример с заметками, выполните `image import --example notes`. Команда использует выбранный App и точную закреплённую ссылку `iori/imports/notes@sha256:…` этой установки. Для другого доступного приложения укажите `--app app/NAME` или `--app app/APP_ID`. Для собственного образа или при отсутствии настроенного примера используйте `--source` с разрешённой закреплённой ссылкой. [Пример приложения с заметками и PostgreSQL](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
++Если в поставляемой консоли настроен пример с заметками, выполните `image import --example notes`. Команда использует выбранный App и точную закреплённую ссылку `iori/imports/notes@sha256:…` этой установки. В поставке Kind имя `iori/imports/notes` закреплено за проверенным примером внутри образа издателя. Для собственного образа выберите другое имя репозитория. Для другого доступного приложения укажите `--app app/NAME` или `--app app/APP_ID`. Для собственного образа или при отсутствии настроенного примера используйте `--source` с разрешённой закреплённой ссылкой. [Пример приложения с заметками и PostgreSQL](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
 +
 +Каждый запрос проверяет право `publishImageRepository` на App. Внешний издатель вычисляет репозиторий по подтверждённому адресу, сохраняет digest, подписывает образ и проверяет результат в Zot. Издатель получает только исходную ссылку и ID приложения. Токен реестра и закрытый ключ подписи доступны исключительно в задании издателя.
 
@@ -23822,7 +23829,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7e281dfbb8a51407ebae940617cf266e
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1cf2fbcfe 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..35dfe6fa8f8fa4534c7cf94b2a1189532b316d4c 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,6 +1,10 @@
@@ -23851,7 +23858,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
  В Pod приложения единственный `iori-launch-init` устанавливает обёртку и запрашивает допущенные значения. Реплики приложения используют один федеративный ServiceAccount Kaname. Проверка обеих проекций привязывает запрос к живому Pod. Токены остаются в init, само приложение читает только подготовленный комплект из ограниченного тома в памяти. [Доставка и проверка времени запуска](launcher-admission.md#измерить-время-запуска-pod)
 
 -В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Тридцатый манифест `iori/imports/alpine` нужен для проверки пользовательского импорта. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
-+В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Для приёмки нужны ещё два манифеста, `iori/imports/alpine` и `iori/imports/notes`. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
++В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Для проверки импорта из реестра нужен также `iori/imports/alpine`. Образ Notes входит в комплект. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
 
  Для повторной сборки `044eca45` в ветке поставки доступен [архив Kaname](../../.github/inputs/kaname-f564026b-source.tar). [Инструкция сборки](platform.md#1-собрать-и-проверить-контракт-локально) описывает проверку дерева и загрузку модуля из архива. Для установки готового пакета Go и этот архив не требуются.
 
@@ -23882,7 +23889,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
  * Остальные образы, необходимые до запуска внутрикластерного Zot, должны быть доступны через отдельный TLS-реестр. [Сборочный реестр на отдельном Kind](../../deploy/kind-mvp/prerequisites/README.md#сборочный-реестр-на-отдельном-kind) использует [профиль с привязкой к мосту Docker](../../deploy/kind-mvp/prerequisites/kind-build-registry.yaml). В этой сети его постоянный адрес — `172.18.0.1:30555`. Перед установкой сверьте адрес моста, IP SAN сертификата и доступность digest образов, загружаемых из этого реестра. В `IORI_BOOTSTRAP_REGISTRY` укажите адрес реестра в формате `IPv4:порт`. В `IORI_BOOTSTRAP_REGISTRY_IP` укажите его IP, в `IORI_BOOTSTRAP_REGISTRY_CA` путь к открытому сертификату его CA. Каталог `certs.d` рядом с распакованным пакетом содержит настройки публичного доверия узла к этому реестру. Для строк с репозиторием добавьте префикс реестра и косую черту. В строке `IORI_CARRIER_DIGEST` скопируйте только значение `sha256:…`. Ключи, пароли и пользовательские токены в параметры Helm не передаются.
 
  | Переменная | Образ или digest linux/amd64 |
-@@ -58,13 +64,15 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -58,13 +64,17 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
  | `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67` |
  | `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858` |
@@ -23896,11 +23903,13 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
 -| `KANAME_IMAGE` | `iori/kaname@sha256:8ec8960bdda96f3d5ef8d8bfea7d34ce70a647eb78d1b839f49edfd712fa5686` |
 +| `KANAME_IMAGE` | `iori/kaname@sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979` |
 +
-+Перед созданием Kind издатель помещает образ примера из `oci/iori-notes` в `iori/imports/notes` того же сборочного TLS-реестра. Сверьте дайджест манифеста с полем `components.iori-notes.digest` в `release.json`. В переменную `IORI_NOTES_DIGEST` внесите только дайджест из таблицы. Чарт Iori возьмёт адрес из установленного `application-publisher` и передаст готовую ссылку в консоль. После входа пользователь может выполнить `image import --app app/APP_ID --example notes`. Пример проходит ту же проверку прав, публикацию и подписание в Zot, что и собственный образ пользователя. Для подключения PostgreSQL нужны заказ базы, допуск на миграцию, конфигурация и секрет приложения.
++В профиле v78 имя `iori/imports/notes` зарезервировано для примера из комплекта. В `IORI_NOTES_DIGEST` укажите дайджест `components.iori-notes.digest` из `release.json`. Этой переменной соответствует строка в таблице выше. Сборщик помещает копию `oci/iori-notes` в файловую систему образа издателя. Проверка комплекта сравнивает содержимое двух копий. Отдельная загрузка примера в сборочный Zot не нужна.
++
++После входа пользователь выполняет `image import --app app/APP_ID --example notes`. Издатель получает допуск обычного импорта и проверяет дайджест встроенного манифеста, конфигурацию и слой. При несовпадении запрос завершается ошибкой. Для публикации в Zot, подписи, проверки и записи результата действует тот же порядок, что для собственного образа пользователя. Для подключения PostgreSQL нужны заказ базы, допуск на миграцию, конфигурация и секрет приложения.
 
  Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
-@@ -111,6 +119,8 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -111,6 +121,8 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  | `docker.io/victoriametrics/operator:v0.76.0` | [`sha256:c0655485e33b4bcac00839f4842778fa807a9344d33729684a14f26e5a1e2755`](../../deploy/kind-mvp/prerequisites/upstream/victoria-operator.index.json) | [`sha256:6ac82f92bf6a0985432147663a9fef3891b8181ac233dbf8430ae86467bdc2aa`](../../deploy/kind-mvp/prerequisites/upstream/victoria-operator.manifest.json) | [`172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/operator:v0.76.0@sha256:6ac82f92bf6a0985432147663a9fef3891b8181ac233dbf8430ae86467bdc2aa`](../../deploy/kind-mvp/prerequisites/upstream/victoria-operator.manifest.json) |
  | `docker.io/victoriametrics/victoria-logs` | [`sha256:66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673`](../../deploy/kind-mvp/prerequisites/upstream/victoria-logs.index.json) | [`sha256:7d586655fd870c28e8b7625227fd3f95b60b49fe51a57e8ac9c07a7f2b718c0a`](../../deploy/kind-mvp/prerequisites/upstream/victoria-logs.manifest.json) | [`172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/victoria-logs@sha256:7d586655fd870c28e8b7625227fd3f95b60b49fe51a57e8ac9c07a7f2b718c0a`](../../deploy/kind-mvp/prerequisites/upstream/victoria-logs.manifest.json) |
  | `docker.io/victoriametrics/victoria-metrics` | [`sha256:ba4d76cc1259e3cd11333778b303a9ba3e0929c7d6331888596abb056b31e4af`](../../deploy/kind-mvp/prerequisites/upstream/victoria-metrics.index.json) | [`sha256:91d2db57e6bdb694e3131ab906c183d9c9e9ae48a4653331268e32f3d7eecd14`](../../deploy/kind-mvp/prerequisites/upstream/victoria-metrics.manifest.json) | [`172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/victoria-metrics@sha256:91d2db57e6bdb694e3131ab906c183d9c9e9ae48a4653331268e32f3d7eecd14`](../../deploy/kind-mvp/prerequisites/upstream/victoria-metrics.manifest.json) |
@@ -23909,7 +23918,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
  | `ghcr.io/kyverno/readiness-checker:v1.20.0` | [`sha256:6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c`](../../deploy/kind-mvp/prerequisites/upstream/kyverno-tests.index.json) | [`sha256:db5b8331335ff4b799daf3b6f112a744ed2891a1ef8507ee4e42669a8b576e18`](../../deploy/kind-mvp/prerequisites/upstream/kyverno-tests.manifest.json) | [`ghcr.io/kyverno/readiness-checker:v1.20.0@sha256:6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c`](../../deploy/kind-mvp/prerequisites/upstream/kyverno-tests.index.json) |
 
  При старте узла kubeadm читает шесть деклараций из смонтированного только для чтения каталога `node/bootstrap`. Для четырёх статических Pod, DaemonSet kube-proxy и Deployment CoreDNS kubeadm проверяет исходный образ перед заменой. Несовпадение прерывает создание узла. Используются [встроенные цели kubeadm 1.37.0](https://github.com/kubernetes/kubernetes/blob/v1.37.0/cmd/kubeadm/app/util/patches/patches.go). Проверка доступа kubelet остаётся в режиме `AlwaysVerify`.
-@@ -119,43 +129,50 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -119,43 +131,50 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
 
  ## Последовательность установки
 
@@ -23948,19 +23957,19 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
 +В [штатном чарте Kyverno 3.10.0](https://github.com/kyverno/kyverno/blob/v1.20.0/charts/kyverno/templates/admission-controller/deployment.yaml) есть обязательный init-контейнер `kyverno-pre`. Он [выбирает лидера и очищает данные старой установки](https://github.com/kyverno/kyverno/blob/v1.20.0/cmd/kyverno-init/main.go). На чистом Kind старая установка отсутствует. Вместе с защитой служебных учётных записей Helm в релизе OpenBao устанавливает политики `iori-kyverno-fresh-install` и `iori-kyverno-init-isolation` с их привязками. Перед установкой Kyverno его родительский чарт читает все четыре объекта и сверяет владельца и спецификации. При создании Pod только для `prt-kyverno/kyverno-admission-controller` встроенная [MutatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/) исключает из шаблона закреплённую версию `kyverno-pre`. ValidatingAdmissionPolicy требует единственный локальный помощник реестра с двумя томами `emptyDir`. В Deployment остаётся исходный шаблон вендора. Приёмка проверяет запущенные Pod и отсутствие Lease `kyvernopre` и `kyvernopre-lock`. Этот профиль предназначен только для новой установки.
 +
 +У Envoy флаг `--no-hooks` отключает штатную генерацию закрытых ключей. TLS Secret заполняет cert-manager. Helm создаёт CRD, закрытый `WALAdmission` поколения 0, исходную NetworkPolicy и единственный Cluster Iori из двух экземпляров PostgreSQL. `iori-controller` сверяет UID кластера, дисков и экземпляров, подтверждает репликацию исходного WAL и меняет список разрешённых клиентов. `iori-migrate --require-wal` в Pod API читает допуск, выполняет SQL и завершается. У него нет полномочий изменять объекты Kubernetes. [Условия допуска и поведение при отказе](openbao-bootstrap-calls.md#как-открывается-доступ-к-postgresql). В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
-+
-+Две реплики `iori-gateway` стартуют последовательно. Единственный init-контейнер `prepare-gateway` читает Deployment Iori и три подтверждения регистрации, проверяет их и подготавливает локальные файлы. Регистрацию клиентов, сверку прав и активацию JWT в OpenBao выполняет `openbao-platform-controller`. Envoy направляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
 
 -У Envoy параметр `--no-hooks` отключает штатную генерацию закрытых ключей. Имена TLS Secret заполняет cert-manager. Релиз `iori` объявляет CRD, закрытый `WALAdmission` поколения 0 и единственный Cluster с двумя экземплярами PostgreSQL. Штатный init-контейнер прокси связывает запись допуска с реальными UID кластера, дисков и реплик. Клиенты получают сетевой доступ к БД после подтверждения исходного WAL. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
-+Объекты Kubernetes создаёт Helm, дальнейшие изменения выполняют контроллеры при сверке состояния. Init-контейнеры и проверки готовности могут читать входные данные, готовить локальные файлы и выполнять миграции БД. Изменять через них политики, RBAC, допуски, Secret или ConfigMap запрещено. Повторное развёртывание проходит через Helm либо согласованный GitOps-контроллер. Для этой чистой приёмки используются только приведённые команды Helm.
++Две реплики `iori-gateway` стартуют последовательно. Единственный init-контейнер `prepare-gateway` читает Deployment Iori и три подтверждения регистрации, проверяет их и подготавливает локальные файлы. Регистрацию клиентов, сверку прав и активацию JWT в OpenBao выполняет `openbao-platform-controller`. Envoy направляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
 
 -Два Pod прикладного шлюза `iori-gateway` стартуют последовательно. Перед первым запуском процесса инициализатор сверяет Deployment Iori и регистрирует в Kaname клиентов `primary`, `registration` и `vault` в этом порядке. Сохранённые квитанции и значения в OpenBao проверяются при каждом следующем старте. Для отдельного клиента Job не создаётся. Секреты и права регистрации доступны только на этапе инициализации. Envoy отправляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
-+### Публикация образов в Zot
++Объекты Kubernetes создаёт Helm, дальнейшие изменения выполняют контроллеры при сверке состояния. Init-контейнеры и проверки готовности могут читать входные данные, готовить локальные файлы и выполнять миграции БД. Изменять через них политики, RBAC, допуски, Secret или ConfigMap запрещено. Повторное развёртывание проходит через Helm либо согласованный GitOps-контроллер. Для этой чистой приёмки используются только приведённые команды Helm.
 
 -Инициализатор `gateway-oauth` читает три профиля из `/run/iori/portal-enrollment` и токен Kubernetes из `/run/iori/portal-enrollment-kubernetes`. В закреплённом образе OpenBao каталог `/var/run` является символьной ссылкой на `/run`. Загрузчик допускает штатные ссылки внутри проекции Kubernetes, но запрещает их в пути к точке монтирования. Сообщение `missing or unsafe projection` означает, что нужно сверить прямые пути, режим доступа и наличие файлов. При `invalid JSON configuration` проверьте схему профиля, не выводя токены и ключи. Дочерний OpenBao Agent получает только `HOME=/etc/iori/bao-agent`. В этой проекции доступны только для чтения `agent.hcl` и публичный `ca.crt`. Для входа Agent читает отдельный проецируемый токен Kubernetes. Если `openbao-access` сопровождается `Agent stopped unexpectedly`, проверьте на тестовых данных окружение запуска и доступ к этим файлам. Пока нет квитанций OAuth, прокси ожидает разрешения запуска, а PostgreSQL ожидает файл `intake.json` от прокси.
-+В релизе `application-publisher` один контейнер `/iori-adapter`. При старте издатель сверяет в Zot служебный образ лаунчера, его digest и подпись. Для импорта приложения по запросу пользователя он запускает Job с одним контейнером из того же образа. У лаунчера и приложения разные ключи подписи. Приватный ключ монтируется только нужному процессу через Secret cert-manager.
++### Публикация образов в Zot
 
 -При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
++В релизе `application-publisher` один контейнер `/iori-adapter`. При старте издатель сверяет в Zot служебный образ лаунчера, его digest и подпись. Для импорта приложения по запросу пользователя он запускает Job с одним контейнером из того же образа. У лаунчера и приложения разные ключи подписи. Приватный ключ монтируется только нужному процессу через Secret cert-manager.
++
 +Издатель вызывает OCI Distribution API по HTTPS. Он сверяет исходный манифест, копирует образ по digest, формирует подпись DSSE в Sigstore Bundle v0.3 и проверяет запись через OCI Referrers API. При повторной сверке он переиспользует подпись, если совпадают целевой образ, назначение и доверенный ключ. В рабочих Pod нет отдельных утилит Skopeo и Cosign. Проверка подписи в Kyverno остаётся обязательной.
 +
 +При импорте OCI-образа публичный API сохраняет в PostgreSQL заявку с подтверждением WAL. Контроллер `application-publisher` забирает заявки по mTLS с `iori-api.prt-iori.svc.cluster.local:18443`. Перед созданием Job в `prt-oci-publish` он запрашивает разрешение у API, который заново проверяет допуск. В Job `trust-zot-server` задаёт доверие к HTTPS-адресу Zot, а `trust-openbao-root` и `trust-image-signing` дают два отдельных файла для проверки цепочки подписи. Команда `iori image import` читает сохранённый результат и сверяет адрес и digest. [Контракт импорта](../product/production/image-import.md)
@@ -23978,7 +23987,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
  При недоступности Bundle проверьте `Synced`, UID владельца целевой ConfigMap и `status.conditions` у Issuer. При расхождении отпечатков контроллер снимает готовность, существующие CA не перезаписываются. Текущая схема не предусматривает автоматическую смену корня или замещение утраченного ключа выпуска. Перевыпуск рабочих сертификатов обслуживает cert-manager.
-@@ -164,30 +181,61 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
+@@ -164,30 +183,61 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
  В релизе `iori-observability` сначала запускается оператор Victoria. Его вебхук использует сертификат cert-manager, проверку с `failurePolicy: Fail` и цепочку доверия OpenBao. После готовности оператора Helm создаёт VLSingle и VMSingle через `post-install`. Параметр `--server-side=false` задаёт создание через POST. Если после проверки имени другой процесс успел создать объект с тем же именем, Helm завершится с конфликтом и сохранит появившийся объект. Эти два объекта и ограничивающая входящий трафик NetworkPolicy сохраняются при удалении релиза. Очистка самого кластера Kind уничтожает его локальные тома. Не используйте этот способ для сохранения журналов между разными кластерами.
 
@@ -24008,15 +24017,15 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
 
 -Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Для новых файлов задан интервал поиска в одну секунду. Для этого у него есть доступ только на чтение к каталогу узла `/var/log/pods`, а также `list` и `watch` для Pod и Node. Фильтр выбирает стандартный вывод прокси по меткам. Соседний контейнер `observation-collector` получает по локальному HTTP только разрешённые поля, проверяет привязку и отправляет записи в VictoriaLogs и счётчики в VictoriaMetrics. У этого контейнера нет токена Kubernetes и тома с журналами узла. В записи нет пути, параметров запроса, тела или заголовков HTTP.
 +Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Он получает доступ на чтение к каталогу `/var/log/pods` и операции `list` и `watch` для Pod и Node. Конфигурация Vector сверяет источник, отметку маршрута и привязку из реестра. В VictoriaLogs передаются метод, код ответа, время обработки и объём данных без пути, параметров, тела и заголовков HTTP. Частоту запросов и ошибок за интервал Iori вычисляет по этим записям через `/select/logsql/stats_query_range`.
++
++В том же DaemonSet Vector собирает `stdout` и `stderr` контейнера `app` в пространствах аккаунтов. Для контейнера Deployment контроллер Iori сопоставляет фактическое создание Pod, подписанное свидетельство допуска, подтверждение WAL и текущее назначение. Он публикует краткосрочную привязку UID в существующем реестре. Так можно получить сообщения о сбое запуска до перехода Pod в Ready. API чтения проверяет `readApplicationLogs` и окружение.
++
++Vector берёт сообщения из CRI и сопоставляет путь файла, имя и UID Pod с подтверждённой записью. Он отправляет их напрямую в VictoriaLogs. Номера `AccountID` и `ProjectID` берутся из реестра. Поля внутри сообщения приложения не могут изменить получателя. Для индексации потока используются кластер, аккаунт, проект, приложение, окружение и источник. Имя Pod, UID, контейнер и поток вывода остаются полями записи. Одна запись ограничена 4096 байтами UTF-8 после обработки Vector. Очень длинные исходные строки сверх лимита разбора 32768 байт могут теряться.
 
 -Доставка ConfigMap через kubelet может отставать от первых запросов. Сборщик хранит в памяти до 512 ещё не привязанных событий на узел, до 128 на отметку маршрута, не дольше двух минут от начала запроса. До проверки привязки они не попадают в хранилища. Время события берётся из поля `request_start` Envoy. Время записи CRI служит верхней границей при проверке события. Счётчик обновляется при обработке. Переполнение, перезапуск или недоступность хранилища могут привести к пропускам. В журнале сборщика ищите `observation collector dropped data` и счётчики `invalid_events`, `unbound_events`, `failed_log_events`, `discarded_metric_events`.
-+В том же DaemonSet Vector собирает `stdout` и `stderr` контейнера `app` в пространствах аккаунтов. Для контейнера Deployment контроллер Iori сопоставляет фактическое создание Pod, подписанное свидетельство допуска, подтверждение WAL и текущее назначение. Он публикует краткосрочную привязку UID в существующем реестре. Так можно получить сообщения о сбое запуска до перехода Pod в Ready. API чтения проверяет `readApplicationLogs` и окружение.
++До появления привязки Vector держит ранние сообщения в памяти узла до 90 секунд в пределах 8 МиБ. Затем он один раз проверяет привязку повторно. Без подтверждения владельца запись отбрасывается. Перезапуск Vector и переполнение буфера также могут приводить к пропускам. Сценарий `bindings` сверяет имя проверенного Pod и точную строку запуска через `logs env/ENV_ID --source app`.
 
 -Запросы пользователя идут через Iori API. Для частного сервиса чтения cert-manager выпускает `tls-iori-observability-query-server` от существующего CA `backend-servers`. Сервис проверяет клиентскую цепочку и идентификатор сертификата `tls-iori-api-to-proxy-client`. Пользователю нужны только [команды консоли](cli.md#частота-запросов-и-ошибок-http). В приёмке сценарий `web` сверяет конкретный ответ HTTPS с записью ingress, затем проверяет обе серии HTTP. Сборщик и сервис чтения получают проекции независимо. Проверка отводит две минуты на доставку привязки и ещё два шага по 15 секунд на измерения. Если обе проверки прошли, ожидание сразу завершается. По строкам `TIMING web_observation` видны число событий, точное совпадение с запросом, число точек обеих серий и результат проверки частот. Проверка не охватывает загрузку CPU, памяти, диска и сети.
-+Vector берёт сообщения из CRI и сопоставляет путь файла, имя и UID Pod с подтверждённой записью. Он отправляет их напрямую в VictoriaLogs. Номера `AccountID` и `ProjectID` берутся из реестра. Поля внутри сообщения приложения не могут изменить получателя. Для индексации потока используются кластер, аккаунт, проект, приложение, окружение и источник. Имя Pod, UID, контейнер и поток вывода остаются полями записи. Одна запись ограничена 4096 байтами UTF-8 после обработки Vector. Очень длинные исходные строки сверх лимита разбора 32768 байт могут теряться.
-+
-+До появления привязки Vector держит ранние сообщения в памяти узла до 90 секунд в пределах 8 МиБ. Затем он один раз проверяет привязку повторно. Без подтверждения владельца запись отбрасывается. Перезапуск Vector и переполнение буфера также могут приводить к пропускам. Сценарий `bindings` сверяет имя проверенного Pod и точную строку запуска через `logs env/ENV_ID --source app`.
-+
 +Для PostgreSQL Vector принимает только диагностические сообщения разрешённых типов от экземпляра CNPG, связанного с заказом. Во входной записи проверяются контейнер, UID Pod, пользователь базы и SQLSTATE. Вместо исходного SQL, параметров и текста СУБД сохраняются код и безопасное описание ошибки. При чтении дополнительно проверяются идентификатор базы и интервал владения.
 +
 +После проверки прав пользователя Iori API сам строит селекторы для VictoriaLogs и VictoriaMetrics. Для каждой выборки журналов API читает по имени единственную ConfigMap `iori-observation-registry`, сверяет её UID и проект, затем передаёт пару числовых идентификаторов хранилищу. При ошибке чтения запрос завершается без обращения к общему разделу. Право обновлять реестр остаётся у контроллера. Клиенту доступны [команды консоли](cli.md#частота-запросов-и-ошибок-http). Произвольные запросы LogsQL и MetricsQL через Iori не принимаются.
@@ -24047,7 +24056,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
 
  ### DNS для обращений к владельцу WAL
 
-@@ -205,22 +253,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
+@@ -205,22 +255,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
  В профиле с отдельным [хранилищем аудита OpenBao](../product/production/openbao-platform.md) к StatefulSet подключается PVC `audit` на 2 GiB с доступом ReadWriteOnce. Проверьте состояние `Bound` и отдельный том `data` для PebbleDB. Установочный контейнер создаёт закрытый каталог на диске аудита. Журнал не нужно передавать в консоль пользователя или монтировать вместе с данными OpenBao в Iori.
 
@@ -24081,7 +24090,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
 
  ## Приёмка чартов
 
-@@ -232,7 +279,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
+@@ -232,7 +281,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
  python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout
  ```
 
@@ -24090,7 +24099,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..b9e518061f94eb35930d5b2c81693bf1
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
-@@ -272,11 +319,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -272,11 +321,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Через 45 секунд после успешной проверки всего списка контроллер при очередном опросе начинает следующую полную проверку назначений. Одно чтение списка не продлевает готовность. Ошибка получения списка снимает готовность и останавливает выдачу новых задач. При подтверждённой смене ревизии контроллер приостанавливает выдачу задач для затронутого приложения на время повторного обхода. Остальные приложения продолжают свои проверки. Маркер готовности действует две минуты.
 
@@ -24960,6 +24969,28 @@ index 1aa73dc1934dc34bebc10fc3579ba2ced4489f45..9c7cdd0407c380851262655129de8fe3
 
  ```text
  web check --env ENVIRONMENT_ID --component app --notes-token-file notes-token
+diff --git a/internal/dborderowner/effects.sql b/internal/dborderowner/effects.sql
+index 8ec9b0e2ced041013d73b16ec2e113ec45667b79..9201bde1e69a2db02d8771aecbaf291093af772d 100644
+--- a/internal/dborderowner/effects.sql
++++ b/internal/dborderowner/effects.sql
+@@ -187,6 +187,8 @@ CREATE TABLE iori_db_order.effect_resolutions (
+     disposition text COLLATE "C" NOT NULL CHECK (disposition IN ('applied', 'rejected')),
+     native_digest text COLLATE "C" NOT NULL CHECK (native_digest ~ '^sha256:[0-9a-f]{64}$'),
+     proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
++    published_material_digest text COLLATE "C" CHECK (published_material_digest IS NULL OR
++        (operation = 'create_binding' AND disposition = 'applied' AND published_material_digest ~ '^sha256:[0-9a-f]{64}$')),
+     resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+     PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation),
+     FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation)
+@@ -281,7 +283,7 @@ GRANT INSERT (installation_id, account_id, project_id, application_id, environme
+     expires_at, proof_digest, binding_payload_digest)
+     ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime;
+ GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
+-    operation, disposition, native_digest, proof_digest)
++    operation, disposition, native_digest, proof_digest, published_material_digest)
+     ON iori_db_order.effect_resolutions TO iori_db_order_effect_runtime;
+ GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, proof_digest)
+     ON iori_db_order.effect_closures TO iori_db_order_effect_runtime;
 diff --git a/internal/dborderowner/qualification.sql b/internal/dborderowner/qualification.sql
 index 32f16b0a8cd91f9620322e03ca32cd2f3ee641dd..d551df57b05e95939cff2ec940ac0f3e9802c414 100644
 --- a/internal/dborderowner/qualification.sql

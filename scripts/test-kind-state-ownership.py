@@ -411,7 +411,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                release_version=FIXTURE["charts"].CURRENT_RELEASE_VERSION):
         item = FIXTURE["PLAN"][domain]
         archive = FIXTURE["charts"].package(FIXTURE["SOURCE"], item, release_version=release_version)
-        result = render_fixture_namespace_chart(self, item, archive, {"adapterImage": FIXTURE["IMAGE"], **(values or {})},
+        defaults = {} if domain == "observability" and release_version >= 78 else {"adapterImage": FIXTURE["IMAGE"]}
+        result = render_fixture_namespace_chart(self, item, archive, defaults | (values or {}),
                                                  release=release, flags=flags)
         if error is not None:
             self.assertNotEqual(result.returncode, 0)

@@ -637,7 +637,7 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
-        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 62)
+        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 63)
         # Publisher and managed HTTPS both pull from the same API.
         for namespace, role in (("prt-oci-publish", "application-publisher-client"),
                                 ("prt-openbao", "managed-https-issuer-client")):

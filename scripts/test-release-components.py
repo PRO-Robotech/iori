@@ -335,7 +335,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "9a1fa0051c864a03acd3203f869a8f73e677d0d41c0b291acaceb2fcefa83c93")
+    return checked_inputs(previous, "6da1153044dd55a8c3599945d70c528fc9c53e3e5c66567105c75d21b0bbda73")
 
 
 @cache
@@ -2491,8 +2491,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         previous = self.v70_observability_templates()
         for name in paths:
             with self.subTest(name=name):
-                original = source / name
-                expected = previous[name] if name in previous else original.read_bytes()
+                expected = previous[name] if name in previous else v74_source_bytes(name)
                 artifact = self.bundle / name
                 self.assertEqual(artifact.read_bytes(), expected)
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o755 if name in executables else 0o644)

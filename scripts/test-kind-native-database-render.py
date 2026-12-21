@@ -223,6 +223,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                          {"policyName": ingress, "validationActions": ["Deny"]})
         self.assertIn(fixture.CNPG_NAMESPACE_UID, active["ValidatingAdmissionPolicy", ingress]["spec"]["validations"][0]["expression"])
         native = controller_config["databaseOrderRuntime"]
+        self.assertNotIn("publishedBindingProof", native)
         platform_runtime = active["ConfigMap", "openbao-database-v2-runtime"]["data"]
         platform_authority = json.loads(platform_runtime["authority.json"])
         audit_profile = json.loads(platform_runtime["audit.json"])

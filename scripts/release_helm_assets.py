@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "5ae2dafc6aabb155ba39840b5943f6a0f09f92be2e7af7b3166792ee02f64b33",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "c11e6231cd19b9e660aa1d9b31483b9cde22bd59ff68320aca3217705346581a",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "e14759cdac0a2dd5c00de1da02b7574447abc6644b7fd6bc9e60e7852fa3bd2c",
-    "deploy/platform/helm/iori-0.2.0.tgz": "c6ad3f2a021628064ba59566135cb053ea89e8377f3f80e6813867b86a0b0b7e",
+    "deploy/platform/helm/iori-0.2.0.tgz": "cc353e99b9ced842857935a18f89373b03e97edd13e9d5a1fb621982fdb16d03",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -624,6 +624,7 @@ V77_DATABASE_ORDER_WAL_SQL_SHA256 = {
 }
 V78_DATABASE_ORDER_WAL_SQL_SHA256 = {
     **V77_DATABASE_ORDER_WAL_SQL_SHA256,
+    "effects.sql": "c1b36d1d028abd6838c512636ae922dae98c14d76e97582c63b5fe75c595fec8",
     "qualification.sql": "bda7ed16c370756c725c1f590e3c1fd2578fba39cec5f5c2b22e0b74b322e1c5",
 }
 OPENBAO_BINDING_LEASE_SQL = "deploy/postgresql/openbao-binding-leases.sql"
