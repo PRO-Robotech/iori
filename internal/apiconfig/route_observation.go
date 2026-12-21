@@ -26,28 +26,43 @@ const (
 	nativeRouteObservationInput = infrastructureInput + "native-route-observation.json"
 )
 
+// The optional node controller runs in the host PID namespace as root.
+// Its API remains unprivileged and shares only the socket directory.
+type routeNodeIdentity struct {
+	APIUID  uint32 `json:"apiUID"`
+	GroupID uint32 `json:"groupID"`
+}
+
+func (p *routeNodeIdentity) valid() bool {
+	return p != nil && p.APIUID != 0 && p.GroupID != 0 && p.APIUID != ^uint32(0) && p.GroupID != ^uint32(0)
+}
+
 // Only the public binding is shared by the observation API and controller.
 // They hold different credentials and independently derive the installation
 // pin. A change of physical slot, allowed peer, or mode invalidates the pair.
 type routeObservationBinding struct {
-	Native           bool       `json:"native"`
-	InstallationID   string     `json:"installationId"`
-	WorkloadOwnerID  string     `json:"workloadOwnerId"`
-	SlotTargetID     string     `json:"slotTargetId"`
-	EvidenceTargetID string     `json:"evidenceTargetId"`
-	ControllerID     string     `json:"controllerId"`
-	Slot             effectSlot `json:"slot"`
-	RouteTargetID    string     `json:"routeTargetId"`
-	RouteID          string     `json:"routeId"`
-	RouteVersion     string     `json:"routeVersion"`
-	CallerURI        string     `json:"callerUri"`
-	ListenerURI      string     `json:"listenerUri"`
-	Timeout          Duration   `json:"timeout"`
+	Native           bool               `json:"native"`
+	Node             *routeNodeIdentity `json:"node,omitempty"`
+	InstallationID   string             `json:"installationId"`
+	WorkloadOwnerID  string             `json:"workloadOwnerId"`
+	SlotTargetID     string             `json:"slotTargetId"`
+	EvidenceTargetID string             `json:"evidenceTargetId"`
+	ControllerID     string             `json:"controllerId"`
+	Slot             effectSlot         `json:"slot"`
+	RouteTargetID    string             `json:"routeTargetId"`
+	RouteID          string             `json:"routeId"`
+	RouteVersion     string             `json:"routeVersion"`
+	CallerURI        string             `json:"callerUri"`
+	ListenerURI      string             `json:"listenerUri"`
+	Timeout          Duration           `json:"timeout"`
 }
 
 func (b routeObservationBinding) compile() (rolloutbridge.NativeSampleScope, [sha256.Size]byte, error) {
 	var zero rolloutbridge.NativeSampleScope
 	var empty [sha256.Size]byte
+	if (b.Native && !b.Node.valid()) || (!b.Native && b.Node != nil) {
+		return zero, empty, errors.New("only native route observation requires an exact node API UID and socket GID")
+	}
 	slot := b.Slot
 	scope := rolloutbridge.NativeSampleScope{
 		Route: routeledger.Scope{InstallationID: b.InstallationID, TargetID: b.RouteTargetID,
@@ -76,8 +91,8 @@ type routeObservationAPIConfig struct {
 	Listen  ControllerListener      `json:"listen"`
 }
 
-// OpenRouteObservationAPI exposes a scoped workload API. A controller on the
-// same Pod owns the Kubernetes readers, audit and journal publication.
+// OpenRouteObservationAPI exposes a scoped workload API. Only the local
+// controller owns the Kubernetes readers, audit and journal publication.
 func OpenRouteObservationAPI(ctx context.Context, path string) (*http.Server, func(), error) {
 	return openRouteObservationAPI(ctx, path, routeObservationSocket)
 }
@@ -109,7 +124,12 @@ func openRouteObservationAPI(ctx context.Context, path, socket string) (*http.Se
 	if leaf == nil || len(leaf.URIs) != 1 || !ownerhttp.MatchesPeerURI(leaf, b.ListenerURI) {
 		return nil, nil, errors.New("route observation API requires the pinned listener identity")
 	}
-	tasks, err := controlpull.Listen(ctx, socket)
+	var tasks *controlpull.Queue
+	if b.Native {
+		tasks, err = controlpull.ListenNode(ctx, socket, b.Node.APIUID, b.Node.GroupID)
+	} else {
+		tasks, err = controlpull.Listen(ctx, socket)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -123,17 +143,13 @@ func openRouteObservationAPI(ctx context.Context, path, socket string) (*http.Se
 }
 
 func runRouteObservationController(ctx context.Context, path string) error {
-	var handler controlpull.Handler
-	var closeReaders func()
-	var err error
-	switch path {
-	case routeObservationInput:
-		handler, closeReaders, err = openRoutedObservationController(path)
-	case nativeRouteObservationInput:
-		handler, closeReaders, err = openNativeRouteObservationController(path)
-	default:
+	if path == nativeRouteObservationInput {
+		return runNativeRouteObservationController(ctx, path)
+	}
+	if path != routeObservationInput {
 		return errors.New("invalid route observation controller profile")
 	}
+	handler, closeReaders, err := openRoutedObservationController(path)
 	if err != nil {
 		return err
 	}

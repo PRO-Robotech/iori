@@ -5,8 +5,12 @@
 
 package apiconfig
 
-import "github.com/PRO-Robotech/iori/internal/controlpull"
+import (
+	"context"
 
-func openNativeRouteObservationController(string) (controlpull.Handler, func(), error) {
-	return nil, nil, controlpull.ErrUnsupported
+	"github.com/PRO-Robotech/iori/internal/controlpull"
+)
+
+func runNativeRouteObservationController(context.Context, string) error {
+	return controlpull.ErrUnsupported
 }

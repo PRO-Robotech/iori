@@ -14,7 +14,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -323,13 +322,4 @@ func TestAssignmentDatabaseAdmissionUsesTheEnrolledProvider(t *testing.T) {
 func assignmentAdmissionProviderTestListener(files MTLS) ControllerListener {
 	return ControllerListener{Address: "127.0.0.1:1", CertificateFile: files.CertificateFile,
 		KeyFile: files.KeyFile, ClientCAFile: files.CAFile}
-}
-
-func assignmentAdmissionProviderTestServe(t *testing.T, server *http.Server) *httptest.Server {
-	t.Helper()
-	endpoint := httptest.NewUnstartedServer(server.Handler)
-	endpoint.TLS, endpoint.Config.ErrorLog = server.TLSConfig, server.ErrorLog
-	endpoint.StartTLS()
-	t.Cleanup(endpoint.Close)
-	return endpoint
 }

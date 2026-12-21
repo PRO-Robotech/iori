@@ -28,6 +28,7 @@ type Queue struct {
 	listener *net.UnixListener
 	address  string
 	socket   os.FileInfo
+	profile  socketProfile
 	jobs     chan *exchange
 	admitted chan struct{}
 	close    sync.Once
@@ -52,14 +53,32 @@ func Listen(ctx context.Context, path string) (*Queue, error) {
 	return listen(ctx, path, idleTimeout)
 }
 
+// ListenNode owns a local socket for a root node controller with the configured
+// effective GID. The API must run with the configured effective UID and GID.
+func ListenNode(ctx context.Context, path string, apiUID, groupID uint32) (*Queue, error) {
+	profile, err := nodeSocketProfile(apiUID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if err := profile.requireProcess(apiUID); err != nil {
+		return nil, err
+	}
+	q, err := profile.listen(ctx, path, idleTimeout)
+	return q, nodePathError(err)
+}
+
 func listen(ctx context.Context, path string, idle time.Duration) (*Queue, error) {
+	return (socketProfile{apiUID: uint32(os.Geteuid())}).listen(ctx, path, idle)
+}
+
+func (p socketProfile) listen(ctx context.Context, path string, idle time.Duration) (*Queue, error) {
 	if !validPath(path) {
 		return nil, ErrConfiguration
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dir, err := openDirectory(path, true)
+	dir, err := p.openDirectory(path, true)
 	if err != nil {
 		return nil, err
 	}
@@ -76,22 +95,8 @@ func listen(ctx context.Context, path string, idle time.Duration) (*Queue, error
 	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, fmt.Errorf("lock local controller socket directory: %w", err)
 	}
-	if err := clearStaleSocket(ctx, address); err != nil {
-		return nil, err
-	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: address, Net: "unix"})
+	listener, socket, err := p.bindSocket(ctx, dir, address)
 	if err != nil {
-		return nil, err
-	}
-	listener.SetUnlinkOnClose(false)
-	socket, err := ownedSocket(address)
-	if err != nil {
-		_ = listener.Close()
-		return nil, err
-	}
-	if err := os.Chmod(address, 0600); err != nil {
-		_ = listener.Close()
-		_ = unlinkSocket(address, socket)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -102,6 +107,7 @@ func listen(ctx context.Context, path string, idle time.Duration) (*Queue, error
 		listener: listener,
 		address:  address,
 		socket:   socket,
+		profile:  p,
 		jobs:     make(chan *exchange),
 		admitted: make(chan struct{}, maxConnections),
 	}
@@ -114,7 +120,7 @@ func listen(ctx context.Context, path string, idle time.Duration) (*Queue, error
 func (q *Queue) Close() error {
 	q.close.Do(func() {
 		q.cancel()
-		q.closeErr = errors.Join(q.listener.Close(), unlinkSocket(q.address, q.socket), q.dir.Close())
+		q.closeErr = errors.Join(q.listener.Close(), q.profile.unlinkSocket(q.address, q.socket), q.dir.Close())
 	})
 	return q.closeErr
 }
@@ -165,13 +171,17 @@ func (q *Queue) Exchange(ctx context.Context, request []byte, confirm Confirm) (
 
 func (q *Queue) accept(idle time.Duration) {
 	slots := make(chan struct{}, maxConnections)
+	controllerUID := q.profile.apiUID
+	if q.profile.node() {
+		controllerUID = 0
+	}
 	for {
 		conn, err := q.listener.AcceptUnix()
 		if err != nil {
 			_ = q.Close()
 			return
 		}
-		if !sameUser(conn) {
+		if !q.profile.peerMatches(conn, controllerUID) {
 			_ = conn.Close()
 			continue
 		}

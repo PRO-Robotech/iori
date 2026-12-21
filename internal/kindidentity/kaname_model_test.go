@@ -26,6 +26,8 @@ type kanameModelFixture struct {
 	deploymentMeta        *configMetadata
 	containers            []kanameModelContainer
 	initContainers        []kanameModelContainer
+	volumes               []map[string]any
+	projection            map[string]any
 	discovery             *discovery
 	view                  kanameDatabaseView
 	receipt               kanameModelReceipt
@@ -82,14 +84,28 @@ func newKanameModelFixture(t *testing.T) *kanameModelFixture {
 	f.initContainers = []kanameModelContainer{
 		{Name: "openbao-private-agent", Image: "example.test/bao@sha256:" + digest(nil), RestartPolicy: "Always"},
 		{Name: "migrate", Image: plan.KanameImage, Env: []kanameModelEnv{{Name: "MIGRATOR_DSN", Value: "postgres://kaname-postgres/kaname"}}},
-		{Name: "publish-model", Image: plan.KanameImage, Env: []kanameModelEnv{
-			fixtureKanameModelConfigEnv("IORI_MODEL_INSTALLATION_STATE", kanameModelRecord, "state.json", false),
-			{Name: "MIGRATOR_DSN", Value: "postgres://kaname-postgres/kaname"},
-			fixtureKanameModelConfigEnv("BOOTSTRAP_PUBLIC_KEY_SHA256", kanamePublicMap, kanamePublicDigest, false),
-			fixtureKanameModelConfigEnv("INITIAL_FEDERATION_SHA256", ConfigMapName, intentDigest, false),
-		}},
+		{
+			Name: "publish-model", Image: plan.KanameImage,
+			Env: []kanameModelEnv{
+				{Name: "MIGRATOR_DSN", Value: "postgres://kaname-postgres/kaname"},
+				fixtureKanameModelConfigEnv("BOOTSTRAP_PUBLIC_KEY_SHA256", kanamePublicMap, kanamePublicDigest, false),
+				fixtureKanameModelConfigEnv("INITIAL_FEDERATION_SHA256", ConfigMapName, intentDigest, false),
+			},
+			VolumeMounts: []platformKeyVolumeMount{
+				{Name: "publication-state", MountPath: "/etc/kaname/publication", ReadOnly: true},
+				{Name: "publication-input", MountPath: "/etc/kaname/publication-input", ReadOnly: true},
+			},
+		},
 	}
-	pod := map[string]any{"serviceAccountName": "kaname", "containers": f.containers, "initContainers": f.initContainers}
+	f.projection = map[string]any{"defaultMode": 288, "sources": []map[string]any{
+		{"configMap": map[string]any{"name": kanameModelRecord, "optional": false, "items": []map[string]any{{"key": "state.json", "path": "state.json"}}}},
+		{"configMap": map[string]any{"name": kanameModelRecord, "optional": true, "items": []map[string]any{{"key": "receipt.json", "path": "receipt.json"}}}},
+	}}
+	f.volumes = []map[string]any{
+		{"name": "publication-state", "projected": f.projection},
+		{"name": "publication-input", "configMap": map[string]any{"name": ConfigMapName}},
+	}
+	pod := map[string]any{"serviceAccountName": "kaname", "containers": f.containers, "initContainers": f.initContainers, "volumes": &f.volumes}
 	deploy := map[string]any{"kind": "Deployment", "apiVersion": "apps/v1", "metadata": &dm, "spec": map[string]any{"template": map[string]any{"metadata": meta("template"), "spec": pod}}}
 	delivery := kanameModelDelivery{kanameModelProfile, manifest, f.cms[kanamePublicMap].Data[kanamePublicDigest], intent[intentDigest]}
 	origin := kanameModelRevision{1, "sha256:" + digest([]byte("model")), digest([]byte("catalog")), ""}
@@ -161,6 +177,10 @@ func fixtureKanameModelConfigEnv(env, configMap, key string, optional bool) kana
 	return kanameModelEnv{Name: env, ValueFrom: map[string]json.RawMessage{"configMapKeyRef": json.RawMessage(kanameModelJSON(ref))}}
 }
 
+func (f *kanameModelFixture) publicationSource(index int) map[string]any {
+	return f.projection["sources"].([]map[string]any)[index]["configMap"].(map[string]any)
+}
+
 func (f *kanameModelFixture) run(t *testing.T) error {
 	t.Helper()
 	return f.api.reconcileKanameModel(t.Context(), func(context.Context) (kanameDatabaseView, error) { return f.view, nil })
@@ -207,62 +227,64 @@ func TestKanameModelBootstrapResumesWithoutWritingToTheDatabase(t *testing.T) {
 	}
 }
 
-func TestKanameModelRejectsInvalidPublicationGates(t *testing.T) {
-	reject := func(t *testing.T, f *kanameModelFixture) {
-		t.Helper()
-		err := f.api.reconcileKanameModel(t.Context(), func(context.Context) (kanameDatabaseView, error) {
-			t.Fatal("accepted an invalid publication gate before reading PostgreSQL")
-			return kanameDatabaseView{}, nil
-		})
-		if err == nil || !strings.Contains(err.Error(), "publication environment") || len(f.writes) != 0 {
-			t.Fatalf("invalid publication gate: writes %v, err %v", f.writes, err)
-		}
+func (f *kanameModelFixture) assertRejectedBeforeDatabase(t *testing.T, expectedError string) {
+	t.Helper()
+	err := f.api.reconcileKanameModel(t.Context(), func(context.Context) (kanameDatabaseView, error) {
+		t.Fatal("read PostgreSQL with an invalid publication configuration")
+		return kanameDatabaseView{}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), expectedError) || len(f.writes) != 0 {
+		t.Fatalf("invalid publication configuration: writes %v, err %v", f.writes, err)
 	}
-	for name, key := range map[string]string{kanameModelReceiptEnv: kanameModelReceiptKey, kanameModelStateEnv: kanameModelStateKey} {
-		valueAndRef := fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false)
-		valueAndRef.Value = "{}"
-		multipleSources := fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false)
-		multipleSources.ValueFrom["fieldRef"] = json.RawMessage(`{"fieldPath":"metadata.name"}`)
-		for scenario, bindings := range map[string][]kanameModelEnv{
-			"missing":          nil,
-			"literal":          {{Name: name, Value: "{}"}},
-			"empty":            {{Name: name}},
-			"optional":         {fixtureKanameModelConfigEnv(name, kanameModelRecord, key, true)},
-			"wrong map":        {fixtureKanameModelConfigEnv(name, kanameModelDB, key, false)},
-			"empty map":        {fixtureKanameModelConfigEnv(name, "", key, false)},
-			"wrong key":        {fixtureKanameModelConfigEnv(name, kanameModelRecord, "database.json", false)},
-			"empty key":        {fixtureKanameModelConfigEnv(name, kanameModelRecord, "", false)},
-			"wrong name":       {fixtureKanameModelConfigEnv("ALIAS", kanameModelRecord, key, false)},
-			"literal and ref":  {valueAndRef},
-			"multiple sources": {multipleSources},
-			"duplicate": {
-				fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false),
-				fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false),
-			},
-			"shadowing literal": {
-				fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false),
-				{Name: name, Value: "{}"},
-			},
-		} {
-			t.Run(name+"/"+scenario, func(t *testing.T) {
-				f := newKanameModelFixture(t)
-				c := &f.containers[0]
-				if name == kanameModelStateEnv {
-					c = &f.initContainers[2]
-				}
-				c.Env = append(c.Env[1:], bindings...)
-				reject(t, f)
-			})
-		}
+}
+
+func TestKanameModelRejectsInvalidPublicationGates(t *testing.T) {
+	name, key := kanameModelReceiptEnv, kanameModelReceiptKey
+	valueAndRef := fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false)
+	valueAndRef.Value = "{}"
+	multipleSources := fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false)
+	multipleSources.ValueFrom["fieldRef"] = json.RawMessage(`{"fieldPath":"metadata.name"}`)
+	for scenario, bindings := range map[string][]kanameModelEnv{
+		"missing":          nil,
+		"literal":          {{Name: name, Value: "{}"}},
+		"empty":            {{Name: name}},
+		"optional":         {fixtureKanameModelConfigEnv(name, kanameModelRecord, key, true)},
+		"wrong map":        {fixtureKanameModelConfigEnv(name, kanameModelDB, key, false)},
+		"empty map":        {fixtureKanameModelConfigEnv(name, "", key, false)},
+		"wrong key":        {fixtureKanameModelConfigEnv(name, kanameModelRecord, "database.json", false)},
+		"empty key":        {fixtureKanameModelConfigEnv(name, kanameModelRecord, "", false)},
+		"wrong name":       {fixtureKanameModelConfigEnv("ALIAS", kanameModelRecord, key, false)},
+		"literal and ref":  {valueAndRef},
+		"multiple sources": {multipleSources},
+		"duplicate": {
+			fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false),
+			fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false),
+		},
+		"shadowing literal": {
+			fixtureKanameModelConfigEnv(name, kanameModelRecord, key, false),
+			{Name: name, Value: "{}"},
+		},
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newKanameModelFixture(t)
+			c := &f.containers[0]
+			c.Env = append(c.Env[1:], bindings...)
+			f.assertRejectedBeforeDatabase(t, "publication environment")
+		})
 	}
 	for _, name := range []string{"openbao-private-agent", "migrate", "publish-model", "kaname"} {
 		for scenario, change := range map[string]func(*kanameModelContainer){
-			"misplaced gate": func(c *kanameModelContainer) {
-				env, key := kanameModelReceiptEnv, kanameModelReceiptKey
-				if c.Name == kanameRelease {
-					env, key = kanameModelStateEnv, kanameModelStateKey
-				}
-				c.Env = append(c.Env, fixtureKanameModelConfigEnv(env, kanameModelRecord, key, false))
+			"receipt gate": func(c *kanameModelContainer) {
+				c.Env = append(c.Env, fixtureKanameModelConfigEnv(kanameModelReceiptEnv, kanameModelRecord, kanameModelReceiptKey, false))
+			},
+			"old state gate": func(c *kanameModelContainer) {
+				c.Env = append(c.Env, fixtureKanameModelConfigEnv("IORI_MODEL_INSTALLATION_STATE", kanameModelRecord, kanameModelStateKey, false))
+			},
+			"old state env with literal": func(c *kanameModelContainer) {
+				c.Env = append(c.Env, kanameModelEnv{Name: "IORI_MODEL_INSTALLATION_STATE", Value: "{}"})
+			},
+			"state alias": func(c *kanameModelContainer) {
+				c.Env = append(c.Env, fixtureKanameModelConfigEnv("ALIAS", kanameModelRecord, kanameModelStateKey, false))
 			},
 			"receipt alias": func(c *kanameModelContainer) {
 				c.Env = append(c.Env, fixtureKanameModelConfigEnv("ALIAS", kanameModelRecord, kanameModelReceiptKey, false))
@@ -282,20 +304,97 @@ func TestKanameModelRejectsInvalidPublicationGates(t *testing.T) {
 						}
 					}
 				}
-				reject(t, f)
+				f.assertRejectedBeforeDatabase(t, "publication environment")
 			})
 		}
 	}
 }
 
-func TestKanameModelAcceptsPublicationGateWhenOptionalIsOmitted(t *testing.T) {
+func TestKanameModelAcceptsRequiredPublicationReferencesWithOptionalOmitted(t *testing.T) {
 	f := newKanameModelFixture(t)
 	f.containers[0].Env[0].ValueFrom["configMapKeyRef"] = json.RawMessage(`{"name":"kaname-publication-receipt","key":"receipt.json"}`)
+	delete(f.publicationSource(0), "optional")
 	var source kanameModelEnvFrom
 	source.ConfigMapRef.Name = "other-config"
 	f.initContainers[0].EnvFrom = []kanameModelEnvFrom{source}
 	if err := f.run(t); !errors.Is(err, errKanameModelPending) || len(f.writes) != 2 {
 		t.Fatalf("required gate with default optional: writes %v, err %v", f.writes, err)
+	}
+}
+
+func TestKanameModelRejectsInvalidPublicationProjection(t *testing.T) {
+	for name, change := range map[string]func(*kanameModelFixture){
+		"missing volume": func(f *kanameModelFixture) { f.volumes = f.volumes[1:] },
+		"duplicate volume": func(f *kanameModelFixture) {
+			f.volumes = append(f.volumes, f.volumes[0])
+		},
+		"plain ConfigMap": func(f *kanameModelFixture) {
+			f.volumes[0] = map[string]any{"name": "publication-state", "configMap": map[string]any{"name": kanameModelRecord}}
+		},
+		"wrong mode": func(f *kanameModelFixture) { f.projection["defaultMode"] = 0o644 },
+		"missing receipt source": func(f *kanameModelFixture) {
+			f.projection["sources"] = f.projection["sources"].([]map[string]any)[:1]
+		},
+		"extra source": func(f *kanameModelFixture) {
+			sources := f.projection["sources"].([]map[string]any)
+			f.projection["sources"] = append(sources, sources[0])
+		},
+		"reversed sources": func(f *kanameModelFixture) {
+			sources := f.projection["sources"].([]map[string]any)
+			sources[0], sources[1] = sources[1], sources[0]
+		},
+		"required receipt": func(f *kanameModelFixture) { f.publicationSource(1)["optional"] = false },
+		"optional state":   func(f *kanameModelFixture) { f.publicationSource(0)["optional"] = true },
+		"wrong ConfigMap":  func(f *kanameModelFixture) { f.publicationSource(0)["name"] = kanameModelDB },
+		"missing items":    func(f *kanameModelFixture) { delete(f.publicationSource(0), "items") },
+		"substituted path": func(f *kanameModelFixture) {
+			f.publicationSource(1)["items"].([]map[string]any)[0]["path"] = "state.json"
+		},
+		"substituted key": func(f *kanameModelFixture) {
+			f.publicationSource(0)["items"].([]map[string]any)[0]["key"] = "receipt.json"
+		},
+		"missing mount": func(f *kanameModelFixture) { f.initContainers[2].VolumeMounts = nil },
+		"mount wrong path": func(f *kanameModelFixture) {
+			f.initContainers[2].VolumeMounts[0].MountPath = "/etc/kaname/other"
+		},
+		"read-write mount": func(f *kanameModelFixture) { f.initContainers[2].VolumeMounts[0].ReadOnly = false },
+		"subPath mount":    func(f *kanameModelFixture) { f.initContainers[2].VolumeMounts[0].SubPath = "other" },
+		"subPathExpr mount": func(f *kanameModelFixture) {
+			f.initContainers[2].VolumeMounts[0].SubPathExpr = "$(OTHER)"
+		},
+		"shadowed mount file": func(f *kanameModelFixture) {
+			f.initContainers[2].VolumeMounts = append(f.initContainers[2].VolumeMounts,
+				platformKeyVolumeMount{Name: "publication-input", MountPath: "/etc/kaname/publication/state.json", ReadOnly: true})
+		},
+		"mount in migrate": func(f *kanameModelFixture) {
+			f.initContainers[1].VolumeMounts = f.initContainers[2].VolumeMounts
+			f.initContainers[2].VolumeMounts = nil
+		},
+		"extra mount in kaname": func(f *kanameModelFixture) {
+			f.containers[0].VolumeMounts = f.initContainers[2].VolumeMounts
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKanameModelFixture(t)
+			change(f)
+			f.assertRejectedBeforeDatabase(t, "publication projection")
+		})
+	}
+}
+
+func TestKanameModelRejectsProjectionChangeBeforeSealing(t *testing.T) {
+	f := newKanameModelFixture(t)
+	if err := f.run(t); !errors.Is(err, errKanameModelPending) {
+		t.Fatal(err)
+	}
+	f.view.Receipt = []byte(kanameModelJSON(f.receipt))
+	err := f.api.reconcileKanameModel(t.Context(), func(context.Context) (kanameDatabaseView, error) {
+		f.publicationSource(1)["optional"] = false
+		return f.view, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "inputs or primary changed") ||
+		len(f.writes) != 2 || f.cms[kanameModelRecord].Immutable || f.cms[kanameModelRecord].Data["receipt.json"] != "" {
+		t.Fatalf("accepted changed projection when sealing: writes %v, err %v", f.writes, err)
 	}
 }
 

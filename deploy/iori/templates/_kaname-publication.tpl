@@ -167,7 +167,7 @@
   {{- fail "Kaname requires its pinned native serve, finite Goose, model startup and single private Agent" -}}
 {{- end -}}
 {{- include "iori.kanameCheckProjectedPublicationEnv" $model -}}
-{{- $gates := dict "publish-model" (list "IORI_MODEL_INSTALLATION_STATE" "state.json") "kaname" (list "IORI_MODEL_PUBLICATION_RECEIPT" "receipt.json") -}}
+{{- $gates := dict "kaname" (list "IORI_MODEL_PUBLICATION_RECEIPT" "receipt.json") -}}
 {{- range $stage := list $agent $goose $model $serve -}}
   {{- $found := list -}}
   {{- range $source := $stage.envFrom | default list -}}
@@ -198,8 +198,25 @@
   {{- if hasKey $mounts $mount.name -}}{{- fail "duplicate Kaname model mount" -}}{{- end -}}
   {{- $_ := set $mounts $mount.name $mount -}}
 {{- end -}}
-{{- $required := dict "publication-state" (list "kaname-publication-receipt" "/etc/kaname/publication")
-                        "publication-database" (list "kaname-model-database" "/etc/kaname/database")
+{{- $stateProjection := dig "publication-state" "projected" (dict) $volumes -}}
+{{- $keys := get $stateProjection "sources" | default list -}}
+{{- if not (and (eq (toString $stateProjection.defaultMode) "288") (eq (len $keys) 2)) -}}
+  {{- fail "Kaname needs the initial state and optional receipt in one projected volume" -}}
+{{- end -}}
+{{- range $i, $key := list "state.json" "receipt.json" -}}
+  {{- $entry := index $keys $i -}}
+  {{- $cm := get $entry "configMap" | default dict -}}
+  {{- if not (and (eq (len $entry) 1) (eq $cm.name "kaname-publication-receipt")
+                   (eq (dig "optional" false $cm) (eq $i 1))
+                   (deepEqual $cm.items (list (dict "key" $key "path" $key)))) -}}
+    {{- fail (printf "Kaname requires the exact publication projection of %s" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $mount := get $mounts "publication-state" | default dict -}}
+{{- if not (and (eq $mount.mountPath "/etc/kaname/publication") $mount.readOnly (empty $mount.subPath) (empty $mount.subPathExpr)) -}}
+  {{- fail "Kaname requires the exact read-only model projection publication-state" -}}
+{{- end -}}
+{{- $required := dict "publication-database" (list "kaname-model-database" "/etc/kaname/database")
                         "publication-input" (list "iori-kind-identity" "/etc/kaname/publication-input") -}}
 {{- range $name, $binding := $required -}}
   {{- if not (and (eq (dig $name "configMap" "name" "" $volumes) (index $binding 0))

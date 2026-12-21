@@ -15,7 +15,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -345,32 +344,5 @@ func TestCNPGMigrationStateReaderChecksCurrentJobOnBothSidesOfTheDatabase(t *tes
 				t.Fatalf("conflicting read produced a migration target: %v", err)
 			}
 		})
-	}
-}
-
-func cnpgMigrationProofFixture() (dbordereffect.CNPGMigrationApproval, func() dborderbridge.NativeMigrationDatabaseObservation) {
-	scope := directoryWireSelection().Scope
-	addr := scope.Address
-	now := time.Now().UTC().Truncate(time.Second)
-	digest := func(ch string) string { return "sha256:" + strings.Repeat(ch, 64) }
-	ns := dbordereffect.NamespaceTarget{Scope: scope, ClusterID: "iori-kind", Namespace: "prt-cnpg", NamespaceUID: uuid.NewString()}
-	order := dborderowner.EffectOrder{Key: dborderowner.Key{Scope: scope, RequestID: "primary"}, AttemptID: uuid.NewString(), DecisionID: uuid.NewString()}
-	database := dbordereffect.CNPGMigrationDatabase{
-		Order: order, Namespace: ns, Resources: dborderowner.Resources{NamespaceUID: ns.NamespaceUID, ClusterID: ns.ClusterID,
-			DatabaseClusterUID: uuid.NewString(), DatabaseUID: uuid.NewString(), RuntimeRoleUID: uuid.NewString()},
-		SourceID:          databaseidentity.SourceID(scope.InstallationID, addr.AccountID, addr.ProjectID, addr.ApplicationID, addr.EnvironmentID, order.Key.RequestID),
-		RegisteredVersion: databaseidentity.RegisteredVersion(now.Add(-time.Minute)), SourceRevision: "1", SourceDigest: digest("a"), ProviderPlanDigest: digest("b"),
-	}
-	addr.EnvironmentID = "ien-00000000000000002"
-	key := jobledger.Key{InstallationID: scope.InstallationID, Address: addr, ComponentID: "migrate", RunKey: "migration.1"}
-	job := dbordereffect.CNPGMigrationJob{Key: key, SpecDigest: digest("c"), DefinitionDigest: digest("d"), ImageDigest: digest("e"),
-		Gate: jobledger.Gate{Scope: jobledger.Scope{InstallationID: scope.InstallationID, Address: addr, OwnerID: "owner", TargetID: "native-jobs"},
-			ControllerID: "controller", Open: true, Pair: jobledger.Pair{Generation: 2, Revision: 3, TargetsDigest: digest("f")}}}
-	approval := dbordereffect.CNPGMigrationApproval{Target: dbordereffect.CNPGMigrationTarget{Job: job, Database: database},
-		DecisionID: uuid.NewString(), SubjectID: "user:usr00000000000000001", IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute)}
-	return approval, func() dborderbridge.NativeMigrationDatabaseObservation {
-		now := time.Now().UTC()
-		return dborderbridge.NativeMigrationDatabaseObservation{Database: database, ServerLeafDERSHA256: digest("1"),
-			ObservedAt: now, FreshUntil: now.Add(time.Second), ValidUntil: now.Add(3 * time.Minute)}
 	}
 }

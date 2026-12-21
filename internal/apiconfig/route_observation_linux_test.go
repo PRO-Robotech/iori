@@ -22,13 +22,17 @@ import (
 
 func routeObservationInputFixture(native bool) map[string]any {
 	r := fixedDeploymentFixtureConfig().Platform.Evidence.KubernetesReadback[1]
-	return map[string]any{
+	binding := map[string]any{
 		"native": native, "installationId": "iori-mvp", "workloadOwnerId": r.WorkloadOwnerID,
 		"slotTargetId": r.WorkloadTargetID, "evidenceTargetId": r.EvidenceTargetID, "controllerId": "controller-a",
 		"slot": r.Slot, "routeTargetId": r.RouteTargetID, "routeId": r.RouteID, "routeVersion": r.RouteVersion,
 		"callerUri": "spiffe://test/route/assignment", "listenerUri": "spiffe://test/route/status",
 		"timeout": "2s",
 	}
+	if native {
+		binding["node"] = routeNodeIdentity{APIUID: 65532, GroupID: 65531}
+	}
+	return binding
 }
 
 func routeObservationTestFile(t *testing.T, cfg any) string {
@@ -50,7 +54,6 @@ func TestRouteObservationAPIHasNoInfrastructureMaterial(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(local)
-	socket := filepath.Join(local, "control", "api.sock")
 	for _, tc := range []struct {
 		name        string
 		native      bool
@@ -60,9 +63,19 @@ func TestRouteObservationAPIHasNoInfrastructureMaterial(t *testing.T) {
 		{"native", true, rolloutbridge.NativeSamplePath, rolloutbridge.SamplePath},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			socket := filepath.Join(local, tc.name, "api.sock")
 			binding := routeObservationInputFixture(tc.native)
+			if tc.native && os.Geteuid() > 0 && os.Getegid() > 0 {
+				binding["node"] = routeNodeIdentity{APIUID: uint32(os.Geteuid()), GroupID: uint32(os.Getegid())}
+			}
 			cfg := map[string]any{"version": 1, "binding": binding, "listen": listen}
 			server, release, err := openRouteObservationAPI(t.Context(), routeObservationTestFile(t, cfg), socket)
+			if tc.native && (os.Geteuid() == 0 || os.Getegid() == 0) {
+				if err == nil || server != nil || release != nil {
+					t.Fatal("privileged process could serve the native API")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,6 +117,43 @@ func TestRouteObservationAPIHasNoInfrastructureMaterial(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRouteObservationNodePeersArePinned(t *testing.T) {
+	var b routeObservationBinding
+	raw, err := json.Marshal(routeObservationInputFixture(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		t.Fatal(err)
+	}
+	_, pin, err := b.compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := *b.Node
+	for _, p := range []*routeNodeIdentity{nil, {}, {APIUID: original.APIUID}, {GroupID: original.GroupID},
+		{APIUID: ^uint32(0), GroupID: original.GroupID}, {APIUID: original.APIUID, GroupID: ^uint32(0)}} {
+		b.Node = p
+		if _, _, err := b.compile(); err == nil {
+			t.Fatalf("accepted invalid node identity %+v", p)
+		}
+	}
+	for _, p := range []routeNodeIdentity{{APIUID: original.APIUID - 1, GroupID: original.GroupID}, {APIUID: original.APIUID, GroupID: original.GroupID - 1}} {
+		b.Node = &p
+		if _, other, err := b.compile(); err != nil || pin == other {
+			t.Fatalf("identity not pinned: %+v %v", p, err)
+		}
+	}
+	b.Native = false
+	if _, _, err := b.compile(); err == nil {
+		t.Fatal("slot accepted node privileges")
+	}
+	b.Node = nil
+	if _, other, err := b.compile(); err != nil || pin == other {
+		t.Fatal("incorrect ordinary slot binding")
 	}
 }
 

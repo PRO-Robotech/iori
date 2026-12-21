@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package controlpull exchanges one job per private Unix stream between the API
-// and a controller running with the same UID in the same Pod.
+// and a local controller. Each socket profile specifies which peers may connect.
 package controlpull
 
 import (

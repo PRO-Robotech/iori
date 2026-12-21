@@ -28,7 +28,6 @@ import (
 )
 
 const (
-	cnpgNetworkPolicyNamespace       = "prt-cnpg"
 	cnpgNetworkPolicyPrefix          = "iori-cnpg-workload-"
 	cnpgNetworkPolicyAPI             = "networking.k8s.io/v1"
 	cnpgNetworkPolicyPath            = "/apis/" + cnpgNetworkPolicyAPI + "/namespaces/" + cnpgNetworkPolicyNamespace + "/networkpolicies"

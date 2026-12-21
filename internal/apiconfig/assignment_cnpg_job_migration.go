@@ -11,11 +11,14 @@ import (
 	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
 
@@ -37,6 +40,39 @@ type cnpgMigrationNetworkJournal interface {
 	ConfirmIssuedWithNetworkIntent(context.Context, dbordereffect.CNPGMigrationLeaseRecord, uint32, json.RawMessage) (dbordereffect.CNPGMigrationLeaseRecord, error)
 	ReadNetworkIntent(context.Context, string) (json.RawMessage, error)
 	ListNetworkIntents(context.Context, string, int) ([]dbordereffect.CNPGMigrationNetworkRow, error)
+}
+
+const cnpgNetworkPolicyNamespace = "prt-cnpg"
+
+// The persisted locators are public. The reconciler re-reads the private plan,
+// exact admitted Pod, committed migration lease and database authority.
+type cnpgMigrationNetworkIntent struct {
+	Lease     dbordereffect.CNPGMigrationLeaseRequest
+	Witness   workloadfederation.JobMigrationWitness
+	AttemptID string
+	Prepare   jobissuance.Receipt
+}
+
+func (i cnpgMigrationNetworkIntent) valid() bool {
+	return validCNPGIngressMigration(i.Lease, i.Witness) && jwsv1.ValidJTI(i.AttemptID) &&
+		workloaddelivery.ValidMaterialDigest(i.Prepare.Digest) && !i.Prepare.RecordedAt.IsZero()
+}
+
+func validCNPGIngressMigration(lease dbordereffect.CNPGMigrationLeaseRequest, witness workloadfederation.JobMigrationWitness) bool {
+	job, pod, key := witness.Run, witness.Pod, lease.Key
+	account := lease.Job.Address.AccountID
+	return lease.Valid() && lease.Job.InstallationID == "iori-mvp" && key.Database.Namespace.Namespace == cnpgNetworkPolicyNamespace &&
+		key.Database.Namespace.ClusterID == "iori-kind" && ids.IsValid(account, "acc") &&
+		job.Key == lease.Job && job.Gate.Open && job.Gate.Scope.InstallationID == "iori-mvp" &&
+		job.Gate.Scope.OwnerID == "native-jobs" && job.Gate.Scope.TargetID == "native-jobs" && job.Gate.Scope.Address == job.Key.Address &&
+		job.Slot.ClusterID == "iori-kind" && job.Slot.Namespace == account && jwsv1.ValidJTI(job.Slot.NamespaceUID) &&
+		job.JobUID == key.JobUID && pod.PodUID == key.PodUID && workloaddelivery.ValidConfigMapName(pod.PodName) &&
+		jwsv1.ValidID(pod.ProfileID) && workloaddelivery.ValidMaterialDigest(pod.LaunchPlanDigest) &&
+		workloaddelivery.ValidMaterialDigest(pod.MaterialDigest) && witness.Selection.Valid() &&
+		witness.Selection.DecisionID == key.DecisionID && witness.Selection.ApprovalDigest == key.ApprovalDigest &&
+		jwsv1.ValidJTI(witness.ServiceAccountUID) && jwsv1.ValidJTI(witness.AuditID) &&
+		workloaddelivery.ValidMaterialDigest(witness.SpecDigest) && workloaddelivery.ValidMaterialDigest(witness.ImageDigest) &&
+		workloaddelivery.ValidMaterialDigest(witness.TemplateDigest)
 }
 
 type cnpgMigrationIssuanceJournal struct {

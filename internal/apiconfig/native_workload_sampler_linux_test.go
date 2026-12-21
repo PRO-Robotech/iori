@@ -9,8 +9,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
+
+func openNativeRouteObservationController(path string) (controlpull.Handler, func(), error) {
+	cfg, err := loadNativeWorkloadSamplerConfig(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg.openObservationController()
+}
 
 func TestOpenNativeRouteObservationController(t *testing.T) {
 	dir := protectedFixtureDir(t)
@@ -53,6 +62,7 @@ func TestOpenNativeRouteObservationController(t *testing.T) {
 		listenerURI = "spiffe://installed.test/server/native-sampler"
 	)
 	config := map[string]any{
+		"node":      routeNodeIdentity{APIUID: 65532, GroupID: 65531},
 		"callerUri": callerURI, "listenerUri": listenerURI,
 		"managedRoute": nativeWorkloadRoute{TargetID: "route-target", RouteID: "route-a", RouteVersion: "version-a"},
 		"version":      1, "installationId": scope.InstallationID, "workloadOwnerId": "workload-owner", "slotTargetId": "slot-a",
@@ -73,6 +83,19 @@ func TestOpenNativeRouteObservationController(t *testing.T) {
 		return writeFile(t, protectedFixtureDir(t), "native-sampler.json", raw, 0600)
 	}
 
+	t.Run("node peers required", func(t *testing.T) {
+		for _, bad := range []any{nil, routeNodeIdentity{APIUID: 65532}, routeNodeIdentity{GroupID: 65531}} {
+			changed := maps.Clone(config)
+			if bad == nil {
+				delete(changed, "node")
+			} else {
+				changed["node"] = bad
+			}
+			if _, err := loadNativeWorkloadSamplerConfig(writeConfig(t, changed)); err == nil || !strings.Contains(err.Error(), "node API UID") {
+				t.Fatalf("invalid node identity %+v: %v", bad, err)
+			}
+		}
+	})
 	cfg, err := loadNativeWorkloadSamplerConfig(writeConfig(t, config))
 	if err != nil {
 		t.Fatal(err)

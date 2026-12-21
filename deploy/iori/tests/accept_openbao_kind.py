@@ -2299,17 +2299,31 @@ def verify_kaname_publication(read, registry):
             and init[2].get("command") == ["/usr/local/bin/kaname-migrator"]
             and init[2].get("args", [])[:2] == ["model", "startup"]
             and main[0].get("command") == ["/usr/local/bin/kaname", "serve"], "unready or foreign Kaname Pod template")
-    gates = {"publish-model": ("IORI_MODEL_INSTALLATION_STATE", "state.json"),
-             "kaname": ("IORI_MODEL_PUBLICATION_RECEIPT", "receipt.json")}
     source = "kaname-publication-receipt"
+    volumes = [v for v in spec.get("volumes", []) if v.get("name") == "publication-state"]
+    require(len(volumes) == 1, "missing or duplicated Kaname model state volume")
+    volume, = volumes
+    projection = volume.get("projected", {})
+    sources = projection.get("sources", [])
+    require(projection.get("defaultMode") == 0o440 and len(sources) == 2,
+            "Kaname needs state and receipt in one projected volume")
+    for item, key, optional in zip(sources, ("state.json", "receipt.json"), (False, True), strict=True):
+        cm = item.get("configMap", {})
+        require(set(item) == {"configMap"} and cm.get("name") == source and cm.get("optional", False) is optional
+                and cm.get("items") == [{"key": key, "path": key}], "incorrect Kaname publication projection")
     for container in [*init, *main]:
-        gate = gates.get(container["name"])
+        path = "/etc/kaname/publication"
+        mounts = [v for v in container.get("volumeMounts", []) if v.get("name") == "publication-state"
+                  or v.get("mountPath") == path]
+        require(mounts == ([{"name": "publication-state", "mountPath": path, "readOnly": True}]
+                           if container["name"] == "publish-model" else []), "incorrect Kaname publication mount")
+        gate = ("IORI_MODEL_PUBLICATION_RECEIPT", "receipt.json") if container["name"] == "kaname" else None
         require(all(v.get("configMapRef", {}).get("name") != source for v in container.get("envFrom", [])),
                 "Kaname publication requires individual ConfigMap keys")
         found = []
         for var in container.get("env", []):
             ref = var.get("valueFrom", {}).get("configMapKeyRef", {})
-            if var.get("name") in {g[0] for g in gates.values()} or ref.get("name") == source:
+            if var.get("name") in ("IORI_MODEL_INSTALLATION_STATE", "IORI_MODEL_PUBLICATION_RECEIPT") or ref.get("name") == source:
                 require(not var.get("value") and set(var.get("valueFrom", {})) == {"configMapKeyRef"}
                         and ref.get("optional", False) is False and ref.get("name") == source,
                         "Kaname publication key must be mandatory")

@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"math"
@@ -30,6 +31,7 @@ import (
 )
 
 type nativeWorkloadSamplerConfig struct {
+	Node                *routeNodeIdentity       `json:"node"`
 	Version             int                      `json:"version"`
 	InstallationID      string                   `json:"installationId"`
 	WorkloadOwnerID     string                   `json:"workloadOwnerId"`
@@ -82,13 +84,22 @@ const nativeEtcdMonotonicPodVersions = "native-etcd-monotonic"
 
 var nativeExecutableHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-func openNativeRouteObservationController(path string) (controlpull.Handler, func(), error) {
+func runNativeRouteObservationController(ctx context.Context, path string) error {
 	cfg, err := loadNativeWorkloadSamplerConfig(path)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
+	handler, closeReaders, err := cfg.openObservationController()
+	if err != nil {
+		return err
+	}
+	defer closeReaders()
+	return controlpull.RunNode(ctx, routeObservationSocket, cfg.Node.APIUID, cfg.Node.GroupID, 8, handler)
+}
+
+func (cfg nativeWorkloadSamplerConfig) openObservationController() (controlpull.Handler, func(), error) {
 	binding := routeObservationBinding{
-		Native: true, InstallationID: cfg.InstallationID, WorkloadOwnerID: cfg.WorkloadOwnerID,
+		Native: true, Node: cfg.Node, InstallationID: cfg.InstallationID, WorkloadOwnerID: cfg.WorkloadOwnerID,
 		SlotTargetID: cfg.SlotTargetID, EvidenceTargetID: cfg.EvidenceTargetID, ControllerID: cfg.Controller.ID,
 		Slot: cfg.Slot, RouteTargetID: cfg.ManagedRoute.TargetID, RouteID: cfg.ManagedRoute.RouteID,
 		RouteVersion: cfg.ManagedRoute.RouteVersion, CallerURI: cfg.CallerURI, ListenerURI: cfg.ListenerURI, Timeout: cfg.Timeout,
@@ -214,6 +225,9 @@ func (cfg nativeWorkloadSamplerConfig) open() (sampler *workloadobservation.Snap
 }
 
 func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
+	if !cfg.Node.valid() {
+		return errors.New("native workload sampler requires an unprivileged node API UID and a dedicated socket GID")
+	}
 	if cfg.ManagedRoute == nil {
 		return errors.New("native workload sampler requires a managed route")
 	}

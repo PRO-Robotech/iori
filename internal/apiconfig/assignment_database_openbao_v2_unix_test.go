@@ -33,6 +33,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *testing.T) {
@@ -42,19 +43,33 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	binding := report.owner.session.Binding
 	sessions := report.owner.workload.databaseWriterSessions
 	sessions.enrollments = report.owner.workload.databaseEnrollments
-	f := newNativeProviderSourceFixture(t)
-	f.session.Scope = receipt.Scope
-	f.session.TargetID = sessions.enrollments.targetID
-	f.session.Vault = vaultkv.Endpoint{Origin: databaseOpenBaoOrigin, Namespace: receipt.Namespace,
-		KVMount: receipt.BindingMount, AuthMode: vaultkv.AuthProtectedOAuth}
+	// This path consumes a writer publication. It never probes the physical provider.
+	profile := dborderbridge.NativeDatabaseProviderProfileSession{
+		Scope: receipt.Scope, TargetID: sessions.enrollments.targetID, ComponentID: "database-client",
+		ClusterID: "cluster", ProviderNamespaceUID: uuid.NewString(), VaultAudience: "writer",
+		Vault: vaultkv.Endpoint{Origin: databaseOpenBaoOrigin, Namespace: receipt.Namespace, KVMount: receipt.BindingMount, AuthMode: vaultkv.AuthProtectedOAuth},
+		ReadTarget: func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error) {
+			t.Error("publication consumer probed the provider target")
+			return nil, dborderowner.ErrDenied
+		},
+		ConfirmWriter: func(context.Context, dborderowner.Scope) error {
+			t.Error("publication consumer probed the writer")
+			return dborderowner.ErrDenied
+		},
+		ReadProvider: func(context.Context) (dborderbridge.NativeDatabaseProviderObservation, error) {
+			t.Error("publication consumer probed the physical provider")
+			return dborderbridge.NativeDatabaseProviderObservation{}, dborderowner.ErrDenied
+		},
+	}
 	transport := fixtureCentralPublicationReader(t, sessions, receipt.Generation)
 
-	publication := publicationDirectoryObservation(f)
 	pin := databaseidentity.OpenBaoEnrollment{Generation: receipt.Generation, NamespaceID: receipt.NamespaceID, MountAccessor: receipt.BindingAccessor}
+	publication := dborderbridge.NativePublicationObservation{
+		Publication: testWriterPublication(profile, pin), DecisionID: uuid.NewString(), AssignmentID: profile.TargetID,
+	}
 	publication.AssignmentGeneration, publication.AssignmentRevision = binding.Generation, binding.Revision
 	publication.WorkloadServiceAccountID, publication.WorkloadClientID = binding.ServiceAccountID, binding.ClientID
 	publication.WALGeneration, publication.ServerSPKISHA256 = report.owner.session.Approval.Generation, report.readback.OpenBaoServerSPKISHA256
-	publication.Publication.Enrollment = pin
 	order := dborderowner.EffectOrder{Key: publication.Publication.Key, AttemptID: publication.Publication.AttemptID, DecisionID: publication.DecisionID}
 	digest := "sha256:" + strings.Repeat("a", 64)
 	accepted := dborderowner.AcceptedOrder{Admission: dborderowner.Admission{
@@ -63,13 +78,13 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 		SpecDigest: digest, ProtectedTargetsDigest: digest,
 	}, AcceptedAt: time.Now().Add(-time.Minute).UTC(), EvidenceDigest: digest}
 	initial := dborderbridge.NativeInitialBindingObservation{Accepted: accepted, Binding: publication.Publication.Binding,
-		Vault: f.session.Vault, ServerSPKISHA256: publication.ServerSPKISHA256, Enrollment: pin, AssignmentID: f.session.TargetID,
+		Vault: profile.Vault, ServerSPKISHA256: publication.ServerSPKISHA256, Enrollment: pin, AssignmentID: profile.TargetID,
 		AssignmentGeneration: binding.Generation, AssignmentRevision: binding.Revision, WorkloadServiceAccountID: binding.ServiceAccountID,
 		WorkloadClientID: binding.ClientID, WALGeneration: publication.WALGeneration}
 	var published atomic.Bool
 	session, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	release, err := sessions.registerOwner(session, f.session,
+	release, err := sessions.registerOwner(session, profile,
 		func(ctx context.Context, key dborderowner.Key) (dborderbridge.NativePublicationObservation, error) {
 			if !published.Load() || key != order.Key {
 				return dborderbridge.NativePublicationObservation{}, dborderowner.ErrUnavailable

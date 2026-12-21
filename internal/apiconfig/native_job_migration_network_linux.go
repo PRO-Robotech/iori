@@ -12,9 +12,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/jobissuance"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
 
@@ -23,20 +20,6 @@ const (
 	cnpgMigrationNetworkPrefix     = "iori-cnpg-migration-"
 	cnpgMigrationJobUIDLabel       = "batch.kubernetes.io/controller-uid"
 )
-
-// The persisted locators are public. The reconciler re-reads the private plan,
-// exact admitted Pod, committed migration lease and database authority.
-type cnpgMigrationNetworkIntent struct {
-	Lease     dbordereffect.CNPGMigrationLeaseRequest
-	Witness   workloadfederation.JobMigrationWitness
-	AttemptID string
-	Prepare   jobissuance.Receipt
-}
-
-func (i cnpgMigrationNetworkIntent) valid() bool {
-	return validCNPGIngressMigration(i.Lease, i.Witness) && jwsv1.ValidJTI(i.AttemptID) &&
-		workloaddelivery.ValidMaterialDigest(i.Prepare.Digest) && !i.Prepare.RecordedAt.IsZero()
-}
 
 func (i cnpgMigrationNetworkIntent) targetNamespaceUID() string {
 	return i.Lease.Key.Database.Namespace.NamespaceUID

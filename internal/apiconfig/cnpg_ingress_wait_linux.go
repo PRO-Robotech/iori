@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -371,23 +370,6 @@ func validCNPGIngressWaitMigration(lease dbordereffect.CNPGMigrationLeaseRequest
 		Run: witness.Run, Pod: dbordereffect.CNPGMigrationPod{Name: witness.Pod.PodName, UID: witness.Pod.PodUID},
 		ServiceAccountUID: witness.ServiceAccountUID, PodAuditID: witness.AuditID, AdmittedTemplateDigest: witness.TemplateDigest,
 	})
-}
-
-func validCNPGIngressMigration(lease dbordereffect.CNPGMigrationLeaseRequest, witness workloadfederation.JobMigrationWitness) bool {
-	job, pod, key := witness.Run, witness.Pod, lease.Key
-	account := lease.Job.Address.AccountID
-	return lease.Valid() && lease.Job.InstallationID == "iori-mvp" && key.Database.Namespace.Namespace == cnpgNetworkPolicyNamespace &&
-		key.Database.Namespace.ClusterID == "iori-kind" && ids.IsValid(account, "acc") &&
-		job.Key == lease.Job && job.Gate.Open && job.Gate.Scope.InstallationID == "iori-mvp" &&
-		job.Gate.Scope.OwnerID == "native-jobs" && job.Gate.Scope.TargetID == "native-jobs" && job.Gate.Scope.Address == job.Key.Address &&
-		job.Slot.ClusterID == "iori-kind" && job.Slot.Namespace == account && jwsv1.ValidJTI(job.Slot.NamespaceUID) &&
-		job.JobUID == key.JobUID && pod.PodUID == key.PodUID && workloaddelivery.ValidConfigMapName(pod.PodName) &&
-		jwsv1.ValidID(pod.ProfileID) && workloaddelivery.ValidMaterialDigest(pod.LaunchPlanDigest) &&
-		workloaddelivery.ValidMaterialDigest(pod.MaterialDigest) && witness.Selection.Valid() &&
-		witness.Selection.DecisionID == key.DecisionID && witness.Selection.ApprovalDigest == key.ApprovalDigest &&
-		jwsv1.ValidJTI(witness.ServiceAccountUID) && jwsv1.ValidJTI(witness.AuditID) &&
-		workloaddelivery.ValidMaterialDigest(witness.SpecDigest) && workloaddelivery.ValidMaterialDigest(witness.ImageDigest) &&
-		workloaddelivery.ValidMaterialDigest(witness.TemplateDigest)
 }
 
 func earlierCNPGIngressDeadline(a, b time.Time) time.Time {

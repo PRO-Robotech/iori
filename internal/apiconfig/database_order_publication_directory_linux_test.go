@@ -10,37 +10,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
-	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 func publicationDirectoryObservation(f *nativeProviderSourceFixture) dborderbridge.NativePublicationObservation {
-	s := f.session.Scope
-	a := s.Address
-	const request = "primary"
-	source := databaseidentity.SourceID(s.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, request)
-	vault := f.session.Vault
-	vault.KVMount = "iori-d5-kv"
-	p := dborderowner.Publication{
-		Key: dborderowner.Key{Scope: s, RequestID: request}, AttemptID: uuid.NewString(),
-		Resources: dborderowner.Resources{ClusterID: f.session.ClusterID, NamespaceUID: f.session.ProviderNamespaceUID,
-			DatabaseClusterUID: uuid.NewString(), DatabaseUID: uuid.NewString(), RuntimeRoleUID: uuid.NewString()},
-		Binding: dborderowner.Binding{SourceID: source, LogicalVersion: "initial", Reference: workloaddelivery.Reference{
-			Path: vault.KVMount + "/data/orders/" + source, Version: "1"}},
-		Vault: vault, Enrollment: f.observation.Enrollment, SourceRevision: "1",
-		SourceDigest: "sha256:" + strings.Repeat("a", 64), EvidenceDigest: "sha256:" + strings.Repeat("b", 64),
-		PublishedAt: time.Now().UTC().Add(-time.Minute),
-	}
+	p := testWriterPublication(f.session, f.observation.Enrollment)
 	return dborderbridge.NativePublicationObservation{Publication: p, DecisionID: uuid.NewString(), AssignmentID: f.session.TargetID,
 		AssignmentGeneration: f.selection.AssignmentGeneration, AssignmentRevision: f.selection.SpecRevision,
 		WorkloadServiceAccountID: f.selection.ServiceAccountID, WorkloadClientID: f.selection.ClientID,

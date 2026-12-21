@@ -545,9 +545,9 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "ded567c0dc63367922783680091bc2df83e1dce654dc60d77aa9d15f8e30d63c",
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "0592c182d3a26821926650b311cf68a4d55e10b1023c784a5b03dcf6625f112e",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "a1fc8f8b43be0b268ff405b0ec1150e02554794d1bbc37db74ff560048ae09f4",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "724238c146673638e68b32c0a746c5cea3f1addc1d950552bb827add6a80a13e",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "b4cd37e263d6a1bb897d782724241b7661e33fe1337dd149ac8d55c3b1d7ceb4",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "725e3bb70df64592b1143eded2a8eb4eafa969a2d614683c0f9b713c4402e6d0",
-    "deploy/platform/helm/iori-0.2.0.tgz": "3b4d5eea7bb0b55e9f2cd1064bbacb1f428eb29ddc98b6ff477dd283a360f83a",
+    "deploy/platform/helm/iori-0.2.0.tgz": "63fa19385b38402fd0957d88715e1bdd9084dc2d2cc502ffe44d0be6c0dd11ee",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,

@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/gowebpki/jcs"
 )
@@ -28,6 +30,8 @@ const (
 	kanameModelStateEnv         = "IORI_MODEL_INSTALLATION_STATE"
 	kanameModelReceiptKey       = "receipt.json"
 	kanameModelStateKey         = "state.json"
+	kanameModelStateVolume      = "publication-state"
+	kanameModelStateMount       = "/etc/kaname/publication"
 	kanameConfigPath            = "/api/v1/namespaces/" + Namespace + "/configmaps/"
 	kanameClusterPath           = "/apis/postgresql.cnpg.io/v1/namespaces/" + Namespace + "/clusters/kaname-postgres"
 	kanameDeploymentPath        = "/apis/apps/v1/namespaces/" + Namespace + "/deployments/kaname"
@@ -157,11 +161,12 @@ func (api *kubernetesAPI) kanameModelInputs(ctx context.Context) (kanameModelSel
 }
 
 type kanameModelContainer struct {
-	Name          string               `json:"name"`
-	Image         string               `json:"image"`
-	RestartPolicy string               `json:"restartPolicy,omitempty"`
-	Env           []kanameModelEnv     `json:"env,omitempty"`
-	EnvFrom       []kanameModelEnvFrom `json:"envFrom,omitempty"`
+	Name          string                   `json:"name"`
+	Image         string                   `json:"image"`
+	RestartPolicy string                   `json:"restartPolicy,omitempty"`
+	Env           []kanameModelEnv         `json:"env,omitempty"`
+	EnvFrom       []kanameModelEnvFrom     `json:"envFrom,omitempty"`
+	VolumeMounts  []platformKeyVolumeMount `json:"volumeMounts,omitempty"`
 }
 
 type kanameModelEnv struct {
@@ -182,8 +187,7 @@ type kanameModelConfigMapKeyRef struct {
 	Optional bool   `json:"optional"`
 }
 
-// An empty name and key identify a container with no publication gate.
-func (c kanameModelContainer) matchesPublicationEnv(name, key string) bool {
+func (c kanameModelContainer) matchesPublicationEnv(requireReceipt bool) bool {
 	for _, source := range c.EnvFrom {
 		if source.ConfigMapRef.Name == kanameModelRecord {
 			return false
@@ -200,13 +204,71 @@ func (c kanameModelContainer) matchesPublicationEnv(name, key string) bool {
 		if !gateName && !gateKey {
 			continue
 		}
-		if found || env.Name != name || env.Value != "" || len(env.ValueFrom) != 1 ||
-			ref.Name != kanameModelRecord || ref.Key != key || ref.Optional {
+		if !requireReceipt || found || env.Name != kanameModelReceiptEnv || env.Value != "" || len(env.ValueFrom) != 1 ||
+			ref.Name != kanameModelRecord || ref.Key != kanameModelReceiptKey || ref.Optional {
 			return false
 		}
 		found = true
 	}
-	return found == (name != "")
+	return found == requireReceipt
+}
+
+func (c kanameModelContainer) matchesPublicationMount(required bool) bool {
+	expected := platformKeyVolumeMount{Name: kanameModelStateVolume, MountPath: kanameModelStateMount, ReadOnly: true}
+	found := false
+	for _, mount := range c.VolumeMounts {
+		mountPath := path.Clean(mount.MountPath)
+		if mount.Name != expected.Name && mountPath != expected.MountPath && !strings.HasPrefix(mountPath, expected.MountPath+"/") {
+			continue
+		}
+		if found || !required || mount != expected {
+			return false
+		}
+		found = true
+	}
+	return found == required
+}
+
+func kanameModelPublicationVolume(volumes []map[string]json.RawMessage) bool {
+	var projection struct {
+		DefaultMode int                          `json:"defaultMode"`
+		Sources     []map[string]json.RawMessage `json:"sources"`
+	}
+	found := false
+	for _, volume := range volumes {
+		var name string
+		if json.Unmarshal(volume["name"], &name) != nil {
+			return false
+		}
+		if name != kanameModelStateVolume {
+			continue
+		}
+		if found || len(volume) != 2 || json.Unmarshal(volume["projected"], &projection) != nil {
+			return false
+		}
+		found = true
+	}
+	if !found || projection.DefaultMode != 0o440 || len(projection.Sources) != 2 {
+		return false
+	}
+	for i, key := range []string{kanameModelStateKey, kanameModelReceiptKey} {
+		source := projection.Sources[i]
+		var ref struct {
+			Name     string `json:"name"`
+			Optional bool   `json:"optional"`
+			Items    []struct {
+				Key  string `json:"key"`
+				Path string `json:"path"`
+				Mode *int   `json:"mode"`
+			} `json:"items"`
+		}
+		if len(source) != 1 || json.Unmarshal(source["configMap"], &ref) != nil ||
+			ref.Name != kanameModelRecord || ref.Optional != (i == 1) || len(ref.Items) != 1 ||
+			ref.Items[0].Key != key || ref.Items[0].Path != key || ref.Items[0].Mode != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (api *kubernetesAPI) kanameModelDeployment(ctx context.Context, image, fingerprint string) (string, error) {
@@ -218,9 +280,10 @@ func (api *kubernetesAPI) kanameModelDeployment(ctx context.Context, image, fing
 			Template struct {
 				Metadata configMetadata `json:"metadata"`
 				Spec     struct {
-					SA         string                 `json:"serviceAccountName"`
-					Init       []kanameModelContainer `json:"initContainers"`
-					Containers []kanameModelContainer `json:"containers"`
+					SA         string                       `json:"serviceAccountName"`
+					Init       []kanameModelContainer       `json:"initContainers"`
+					Containers []kanameModelContainer       `json:"containers"`
+					Volumes    []map[string]json.RawMessage `json:"volumes"`
 				} `json:"spec"`
 			} `json:"template"`
 		} `json:"spec"`
@@ -238,10 +301,14 @@ func (api *kubernetesAPI) kanameModelDeployment(ctx context.Context, image, fing
 		pod.Init[2].Name != "publish-model" || pod.Init[2].Image != image || pod.Init[2].RestartPolicy != "" {
 		return "", errors.New("Kaname deployment does not match the model installation delivery")
 	}
-	if !pod.Containers[0].matchesPublicationEnv(kanameModelReceiptEnv, kanameModelReceiptKey) ||
-		!pod.Init[0].matchesPublicationEnv("", "") || !pod.Init[1].matchesPublicationEnv("", "") ||
-		!pod.Init[2].matchesPublicationEnv(kanameModelStateEnv, kanameModelStateKey) {
+	if !pod.Containers[0].matchesPublicationEnv(true) || !pod.Init[0].matchesPublicationEnv(false) ||
+		!pod.Init[1].matchesPublicationEnv(false) || !pod.Init[2].matchesPublicationEnv(false) {
 		return "", errors.New("Kaname deployment does not match the model publication environment")
+	}
+	if !kanameModelPublicationVolume(pod.Volumes) || !pod.Containers[0].matchesPublicationMount(false) ||
+		!pod.Init[0].matchesPublicationMount(false) || !pod.Init[1].matchesPublicationMount(false) ||
+		!pod.Init[2].matchesPublicationMount(true) {
+		return "", errors.New("Kaname deployment does not match the model publication projection")
 	}
 	return deployment.Metadata.UID, nil
 }

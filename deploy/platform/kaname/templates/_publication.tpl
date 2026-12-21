@@ -8,9 +8,6 @@
 {{- end -}}
 
 {{- define "iori.kaname.publicationPins" -}}
-- name: IORI_MODEL_INSTALLATION_STATE
-  valueFrom:
-    configMapKeyRef: {name: kaname-publication-receipt, key: state.json, optional: false}
 - name: BOOTSTRAP_PUBLIC_KEY_SHA256
   valueFrom:
     configMapKeyRef:
@@ -78,9 +75,17 @@
     defaultMode: 0440
     items: [{key: initial-federation.json, path: initial-federation.json}]
 - name: publication-state
-  configMap:
-    name: kaname-publication-receipt
+  projected:
     defaultMode: 0440
+    sources:
+      - configMap:
+          name: kaname-publication-receipt
+          optional: false
+          items: [{key: state.json, path: state.json}]
+      - configMap:
+          name: kaname-publication-receipt
+          optional: true
+          items: [{key: receipt.json, path: receipt.json}]
 - name: publication-database
   configMap:
     name: kaname-model-database

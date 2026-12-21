@@ -6,7 +6,9 @@ package controlpull
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,24 +18,56 @@ import (
 // job is closed after that job. Disconnected workers reconnect without retrying
 // any job. A handler must honor cancellation of its context.
 func Run(ctx context.Context, path string, concurrency int, handle Handler) error {
+	return (socketProfile{apiUID: uint32(os.Geteuid())}).run(ctx, path, concurrency, handle)
+}
+
+// RunNode maintains worker streams for an API with the configured effective
+// UID and GID. The controller must run with effective UID 0 and that GID.
+func RunNode(ctx context.Context, path string, apiUID, groupID uint32, concurrency int, handle Handler) error {
+	profile, err := nodeSocketProfile(apiUID, groupID)
+	if err != nil {
+		return err
+	}
+	if err := profile.requireProcess(0); err != nil {
+		return err
+	}
+	return profile.run(ctx, path, concurrency, handle)
+}
+
+func (p socketProfile) run(ctx context.Context, path string, concurrency int, handle Handler) error {
 	if !validPath(path) || concurrency < 1 || concurrency > maxConnections || handle == nil {
 		return ErrConfiguration
 	}
+	workCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var workers sync.WaitGroup
 	for range concurrency {
-		workers.Go(func() { workLoop(ctx, path, handle) })
+		workers.Go(func() {
+			if err := p.workLoop(workCtx, path, handle); err != nil {
+				cancel(err)
+			}
+		})
 	}
 	workers.Wait()
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.Cause(workCtx)
 }
 
-func workLoop(ctx context.Context, path string, handle Handler) {
+func (p socketProfile) workLoop(ctx context.Context, path string, handle Handler) error {
 	const minBackoff, maxBackoff = 100 * time.Millisecond, 2 * time.Second
 	backoff := minBackoff
 	for ctx.Err() == nil {
 		dialCtx, cancel := context.WithTimeout(ctx, time.Second)
-		conn, err := dial(dialCtx, path)
+		conn, err := p.dial(dialCtx, path)
 		cancel()
+		if p.node() {
+			err = nodePathError(err)
+			if errors.Is(err, ErrConfiguration) {
+				return err
+			}
+		}
 		if err == nil && runJob(ctx, conn, handle) {
 			backoff = minBackoff
 			continue
@@ -42,11 +76,12 @@ func workLoop(ctx context.Context, path string, handle Handler) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return
+			return nil
 		case <-timer.C:
 		}
 		backoff = min(2*backoff, maxBackoff)
 	}
+	return nil
 }
 
 const (

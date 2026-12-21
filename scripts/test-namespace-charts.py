@@ -785,7 +785,8 @@ class NamespaceChartTests(unittest.TestCase):
         acceptance.verify_kaname_publication(read, "registry.kind")
         for fault in ("uid", "system", "database-oid", "unsealed", "owner", "admin", "manifest", "digest",
                       "agent", "app", "extra-init", "stale", "active", "origin", "migration", "bootstrap",
-                      "optional-receipt", "no-state", "early-receipt", "bulk-receipt"):
+                      "optional-receipt", "no-state", "optional-state", "blocked-start", "state-mount",
+                      "early-receipt", "bulk-receipt"):
             with self.subTest(fault=fault):
                 cases = deepcopy(originals)
                 publish = cases[prefix + "kaname-publication-receipt"]
@@ -816,9 +817,17 @@ class NamespaceChartTests(unittest.TestCase):
                 elif fault == "optional-receipt":
                     gate = next(v for v in pod["containers"][0]["env"] if v["name"] == "IORI_MODEL_PUBLICATION_RECEIPT")
                     gate["valueFrom"]["configMapKeyRef"]["optional"] = True
-                elif fault == "no-state":
-                    model = pod["initContainers"][2]
-                    model["env"] = [v for v in model["env"] if v["name"] != "IORI_MODEL_INSTALLATION_STATE"]
+                elif fault in ("no-state", "optional-state", "blocked-start"):
+                    sources = next(v["projected"]["sources"] for v in pod["volumes"] if v["name"] == "publication-state")
+                    if fault == "no-state":
+                        sources.pop(0)
+                    elif fault == "optional-state":
+                        sources[0]["configMap"]["optional"] = True
+                    else:
+                        sources[1]["configMap"]["optional"] = False
+                elif fault == "state-mount":
+                    mounts = pod["initContainers"][2]["volumeMounts"]
+                    next(v for v in mounts if v["name"] == "publication-state")["subPath"] = "state.json"
                 elif fault == "early-receipt":
                     gate = next(v for v in pod["containers"][0]["env"] if v["name"] == "IORI_MODEL_PUBLICATION_RECEIPT")
                     pod["initContainers"][1]["env"].append(deepcopy(gate))

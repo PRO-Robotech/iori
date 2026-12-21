@@ -271,10 +271,15 @@ data:
             "items": [{"key": name, "path": name} for name in
                       ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml")],
         }}])
-        self.assertEqual(volumes["publication-state"]["configMap"], {"name": RECEIPT, "defaultMode": 0o440})
+        self.assertEqual(volumes["publication-state"]["projected"], {
+            "defaultMode": 0o440, "sources": [
+                {"configMap": {"name": RECEIPT, "optional": optional, "items": [{"key": key, "path": key}]}}
+                for key, optional in (("state.json", False), ("receipt.json", True))]})
         for container in [*stages.values(), *pod["containers"]]:
-            expected = {"kaname": ("IORI_MODEL_PUBLICATION_RECEIPT", "receipt.json"),
-                        "publish-model": ("IORI_MODEL_INSTALLATION_STATE", "state.json")}.get(container["name"])
+            expected = ("IORI_MODEL_PUBLICATION_RECEIPT", "receipt.json") if container["name"] == "kaname" else None
+            mounts = [m for m in container.get("volumeMounts", []) if m["name"] == "publication-state"]
+            self.assertEqual(mounts, [{"name": "publication-state", "mountPath": "/etc/kaname/publication",
+                                       "readOnly": True}] if container is model else [])
             refs = [var for var in container.get("env", [])
                     if var.get("valueFrom", {}).get("configMapKeyRef", {}).get("name") == RECEIPT
                     or var["name"].startswith("IORI_MODEL_")]
@@ -497,6 +502,11 @@ data:
             volume = next(volume for volume in spec["volumes"] if volume["name"] == "module-manifests")
             return volume["projected"]["sources"][0]["configMap"]
 
+        def publication_source(deployment, index):
+            volumes = deployment["spec"]["template"]["spec"]["volumes"]
+            volume = next(v for v in volumes if v["name"] == "publication-state")
+            return volume["projected"]["sources"][index]["configMap"]
+
         def publish_model(deployment):
             spec = deployment["spec"]["template"]["spec"]
             return next(stage for stage in spec["initContainers"] if stage["name"] == "publish-model")
@@ -517,9 +527,13 @@ data:
              lambda obj: next(e for e in obj["spec"]["template"]["spec"]["containers"][0]["env"]
                               if e["name"] == "IORI_MODEL_PUBLICATION_RECEIPT")["valueFrom"]["configMapKeyRef"]
              .update({"optional": True})),
-            (DEPLOYMENT_PATH, "publication keys do not match stage publish-model",
-             lambda obj: next(e for e in publish_model(obj)["env"] if e["name"] == "IORI_MODEL_INSTALLATION_STATE")
-             ["valueFrom"]["configMapKeyRef"].update({"key": "receipt.json"})),
+            (DEPLOYMENT_PATH, "exact publication projection of state.json",
+             lambda obj: publication_source(obj, 0).update({"optional": True})),
+            (DEPLOYMENT_PATH, "exact publication projection of receipt.json",
+             lambda obj: publication_source(obj, 1).update({"optional": False})),
+            (DEPLOYMENT_PATH, "exact read-only model projection publication-state",
+             lambda obj: next(m for m in publish_model(obj)["volumeMounts"] if m["name"] == "publication-state")
+             .update({"subPath": "state.json"})),
             (DEPLOYMENT_PATH, "Kaname Deployment must be ready",
              lambda obj: obj["status"].update({"readyReplicas": 0})),
             (DEPLOYMENT_PATH, "requires the read-only kaname-authority-delivery manifest projection",
