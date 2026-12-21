@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -44,9 +43,16 @@ func TestReconcileLoopRetriesAndStopsOnCancellation(t *testing.T) {
 	}
 }
 
-func TestSingleReconcileReturnsStartupFailure(t *testing.T) {
-	if err := run(t.Context(), "reconcile", filepath.Join(t.TempDir(), "missing.json"), 0, ""); err == nil {
-		t.Fatal("a single reconciliation lost the startup failure")
+func TestProjectionOwnerRequiresPersistentReconciliation(t *testing.T) {
+	const config = "/run/iori/vault-projection-reconcile/config.json"
+	if err := validateReconcileOptions("proof", config, 30*time.Second, "", nil); err == nil {
+		t.Fatal("accepted a standalone Vault proof listener")
+	}
+	if err := validateReconcileOptions("reconcile", config, 0, "", nil); err == nil {
+		t.Fatal("accepted one-shot Vault reconciliation")
+	}
+	if err := validateReconcileOptions("reconcile", config, 30*time.Second, "/run/iori/readiness/ready", nil); err != nil {
+		t.Fatalf("rejected chart reconciliation options: %v", err)
 	}
 }
 

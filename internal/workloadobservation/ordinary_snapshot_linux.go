@@ -32,22 +32,6 @@ type OrdinaryDeploymentSource interface {
 	ProvePodCollectionUnchanged(context.Context, kubeobserve.ResourceVersion, kubeobserve.ResourceVersion) error
 }
 
-// LocalDeploymentSource is used by standalone observers with their own
-// Kubernetes client. The installed API source does not embed such a client.
-type LocalDeploymentSource struct {
-	*kubeobserve.RoutedDeploymentReader
-}
-
-func (r LocalDeploymentSource) ObserveApproved(ctx context.Context, query kubeobserve.RoutedDeploymentQuery,
-	_ *deploymentrender.ApprovedLaunch,
-) (kubeobserve.OrdinaryDeploymentFacts, error) {
-	observed, err := r.Observe(ctx, query)
-	if err != nil {
-		return kubeobserve.OrdinaryDeploymentFacts{}, err
-	}
-	return observed.OrdinaryFacts()
-}
-
 // OrdinaryDeploymentObservation samples a Deployment using the trusted
 // Kubernetes API and kubelet. The installation reserves its selector and
 // controller references and trusts the pinned delivery init and launcher.

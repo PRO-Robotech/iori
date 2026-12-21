@@ -124,7 +124,7 @@ func TestVaultProofThroughInfrastructureController(t *testing.T) {
 			client := infrastructureObservationTestClient(t, api, apiruntime.WorkloadObservationCaller, apiruntime.VaultProofPath)
 			post := client.Post
 			request := func(check vaultprojection.ProofCheck) (vaultprojection.ProofVerdict, error) {
-				return requestVaultProof(t.Context(), 2*time.Second, app, check, post)
+				return requestVaultProof(t.Context(), 2*time.Second, app, check, [sha256.Size]byte{}, post)
 			}
 			if v, err := request(q); err == nil || v != "" || native.reads.Load() != 0 {
 				t.Fatal("missing public profile produced a usable verdict")
@@ -205,11 +205,11 @@ func TestVaultProofThroughInfrastructureController(t *testing.T) {
 
 func TestVaultProofResponseBoundToExactRequest(t *testing.T) {
 	q, app, _, _ := proofFixture(true)
-	for _, name := range []string{"revision", "nonce", "scope", "expiry", "capability", "unknown", "cancelled", "error"} {
+	for _, name := range []string{"revision", "nonce", "scope", "slot", "expiry", "capability", "unknown", "cancelled", "error"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			v, err := requestVaultProof(ctx, time.Second, app, q, func(_ context.Context, wire []byte) ([]byte, error) {
+			v, err := requestVaultProof(ctx, time.Second, app, q, [sha256.Size]byte{}, func(_ context.Context, wire []byte) ([]byte, error) {
 				var req vaultProofRequest
 				if !decodeDatabaseOwnerPacket(wire, &req) || req.Check.Before != q.Before {
 					t.Fatal("changed exact journal revision")
@@ -222,6 +222,8 @@ func TestVaultProofResponseBoundToExactRequest(t *testing.T) {
 					req.Nonce = "c4a97184-4806-4751-a227-cc2f1ad6cacf"
 				case "scope":
 					req.Application.ApplicationID = "iap-1123456789abcdefg"
+				case "slot":
+					req.SlotSHA256[0]++
 				case "expiry":
 					req.ExpiresAt = req.ExpiresAt.Add(time.Millisecond)
 				case "capability":
@@ -304,6 +306,13 @@ func TestVaultProofProxyConfigurationHasNoOpenBaoCredentials(t *testing.T) {
 		if client, err := c.openNative(); client != nil || !errors.Is(err, vaultprojection.ErrProjectionUnavailable) {
 			t.Fatal("proxy tried to open the native reader")
 		}
+		c.Proof.ControllerObservation = false
+		if reader, err := c.openProofReader(&splitTestJournal{}, nil); reader != nil || !errors.Is(err, vaultprojection.ErrProjectionUnavailable) {
+			t.Fatalf("legacy profile attempted to open a proof reader: %v", err)
+		}
+		if client, err := c.openNative(); client != nil || !errors.Is(err, vaultprojection.ErrProjectionUnavailable) {
+			t.Fatalf("legacy profile attempted to open the native reader: %v", err)
+		}
 	}
 	for field, value := range map[string]any{
 		"metadataTokenFile": "/unexpected/metadata", "profileReadTokenFile": "/unexpected/token", "openBaoReadbackFile": "/unexpected/profile.json",
@@ -315,9 +324,26 @@ func TestVaultProofProxyConfigurationHasNoOpenBaoCredentials(t *testing.T) {
 		}
 		delete(v, field)
 	}
+	for field, value := range map[string]any{
+		"scopedObservation": map[string]any{}, "projectionMetadata": map[string]any{}, "workloadCallers": []string{installationProxyInternalURI},
+	} {
+		proof[field] = value
+		reason := "controller Vault projection proof requires one exclusive static Deployment profile"
+		if field == "workloadCallers" {
+			reason = "static Vault proof requires a dedicated controller Deployment profile"
+		}
+		if _, err := load(field); err == nil || !strings.Contains(err.Error(), reason) {
+			t.Errorf("unexpected result for legacy standalone profile with %s: %v", field, err)
+		}
+		delete(proof, field)
+	}
 	delete(proof, "controllerObservation")
 	if _, err := load("legacy"); err == nil || !strings.Contains(err.Error(), "requires Vault proof observation") {
 		t.Fatalf("proxy attempted legacy native lookup: %v", err)
+	}
+	legacy := filepath.Join(dir, "legacy")
+	if _, err := loadVaultProjectionWriter(legacy); err == nil || !strings.Contains(err.Error(), "requires a candidate catalog and no proof listener") {
+		t.Fatalf("writer loaded standalone proof configuration: %v", err)
 	}
 }
 
@@ -353,9 +379,8 @@ func checkRenderedVaultProof(t *testing.T, profiles string, api Config) {
 		proxy.Vault.OpenBao.Issuer != controller.Vault.OpenBao.Issuer || proxy.NativeWorkloads == nil {
 		t.Fatal("rendered proxy Vault proof does not match the selected controller and issuer")
 	}
-	_, closeReader, err := proxy.openProofReader(&splitTestJournal{}, nil)
+	_, err = proxy.openProofReader(&splitTestJournal{}, nil)
 	if err != nil {
 		t.Fatalf("open rendered proxy Vault proof reader: %v", err)
 	}
-	closeReader()
 }

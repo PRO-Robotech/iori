@@ -142,7 +142,7 @@ RENDERABLE_IMAGES = {
     75: V32_IMAGES | {"iori-admin"},
     76: V32_IMAGES | {"iori-admin"},
     77: V32_IMAGES | {"iori-admin"},
-    78: V32_IMAGES | {"iori-admin", "iori-notes"},
+    78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -1376,6 +1376,11 @@ def main():
             args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
+    if args.release_version >= 78:
+        if args.operation in ("vault-projection-proof", "vault-projection-reconcile"):
+            parser.error("standalone Vault projection is retired, install the Iori chart with proxy and ACL controller")
+        if args.operation == "ordinary-workload-sampler":
+            parser.error("standalone ordinary sampler is retired, use the Iori chart with controller observations")
     if args.operation == "workload-profile-owner":
         if args.release_version >= 78 and args.kubernetes_token_audience is not None:
             parser.error("--kubernetes-token-audience is retired for Profile, use the Iori API material authority")

@@ -27,19 +27,6 @@ import (
 // Ready, non-terminating candidate for the installed ServiceAccount.
 var ErrOrdinaryNoReadyInstance = errors.New("ordinary workload observation has no ready candidate")
 
-// NewOrdinarySampleHandler grants the pinned controller access to the
-// observer's begin/finish protocol. Snapshot publication stays server-side.
-func NewOrdinarySampleHandler(pin OrdinarySamplePin, callerURI string, timeout time.Duration,
-	sampler *workloadobservation.SnapshotSampler, publisher *effectreadback.WorkloadPublishClient,
-) (http.Handler, error) {
-	if !matchesOrdinarySampler(sampler, pin) || publisher == nil {
-		return nil, routeledger.ErrInvalid
-	}
-	return newOrdinarySampleHandler(pin, callerURI, timeout, func(ctx context.Context) (nativeSampleBracket, error) {
-		return beginSnapshotBracket(ctx, sampler, publisher)
-	})
-}
-
 // InstallationOrdinarySampler binds one incoming, authenticated selection to
 // the resolved native Deployment, approval, and live observation authority.
 type InstallationOrdinarySampler func(context.Context, OrdinarySamplePin, statusevidence.Scope) (*workloadobservation.SnapshotSampler, error)
@@ -94,19 +81,6 @@ type ordinarySampleHandler struct {
 	mu         sync.Mutex
 	inProgress int
 	windows    map[string]*ordinarySampleEntry
-}
-
-func newOrdinarySampleHandler(pin OrdinarySamplePin, callerURI string, timeout time.Duration,
-	begin func(context.Context) (nativeSampleBracket, error),
-) (http.Handler, error) {
-	if !pin.valid() || begin == nil {
-		return nil, routeledger.ErrInvalid
-	}
-	return newScopedOrdinarySampleHandler(callerURI, timeout, func(want OrdinarySamplePin) bool { return want == pin },
-		func(ctx context.Context, _ OrdinarySamplePin, _ statusevidence.Scope) (nativeSampleBracket, string, error) {
-			bracket, err := begin(ctx)
-			return bracket, "opening_proof", err
-		})
 }
 
 func newScopedOrdinarySampleHandler(callerURI string, timeout time.Duration, allows func(OrdinarySamplePin) bool,

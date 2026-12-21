@@ -58,7 +58,7 @@ func (pod scopedRemotePod) open(observation protectedWorkloadObservation, key wo
 	if err != nil {
 		return nil, nil, err
 	}
-	renderer, err := (nativeWorkloadSamplerConfig{Slot: slot, Render: observation.Render, ManagedRoute: observation.ManagedRoute}).renderer(key, images)
+	renderer, err := renderObservedDeployment(key, slot, observation.Render, observation.ManagedRoute, images)
 	if err != nil {
 		images.Close()
 		return nil, nil, err

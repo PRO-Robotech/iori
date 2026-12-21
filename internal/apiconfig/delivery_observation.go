@@ -33,18 +33,19 @@ const (
 	deliveryObservationLimit    = 4096
 )
 
-// External readers may confirm only an enrolled ServiceAccount lifetime.
-// Explicit names cover older immutable materials which predate digest naming.
+// Delivery readers confirm an enrolled ServiceAccount lifetime and, where
+// granted, immutable delivery material. Proof peers use only the internal check.
 type deliveryReader struct {
-	Caller            string          `json:"callerUri"`
-	SPKI              string          `json:"spkiSha256"`
-	Target            string          `json:"targetId"`
-	Account           string          `json:"accountId"`
-	Application       string          `json:"applicationId"`
-	NamespaceUID      string          `json:"namespaceUid"`
-	ServiceAccountUID string          `json:"serviceAccountUid"`
-	ConfigMaps        []string        `json:"configMaps,omitempty"`
-	Deployment        *scopedPodGrant `json:"deployment,omitempty"`
+	Caller            string            `json:"callerUri"`
+	SPKI              string            `json:"spkiSha256"`
+	Target            string            `json:"targetId"`
+	Account           string            `json:"accountId"`
+	Application       string            `json:"applicationId"`
+	NamespaceUID      string            `json:"namespaceUid"`
+	ServiceAccountUID string            `json:"serviceAccountUid"`
+	ConfigMaps        []string          `json:"configMaps,omitempty"`
+	Deployment        *scopedPodGrant   `json:"deployment,omitempty"`
+	Proof             *scopedProofGrant `json:"proof,omitempty"`
 }
 
 type deliveryReaderKey struct {
@@ -78,6 +79,14 @@ func (c Config) deliveryReaderGrants(scope workloadFactScope) (deliveryReaderGra
 	callers := map[string]string{}
 	for _, e := range c.WorkloadObservations.MaterialReaders {
 		key := deliveryReaderKey{e.Caller, e.Target, e.Account, e.Application, ""}
+		proofCaller := isScopedVaultProofCaller(e.Caller)
+		if proofCaller {
+			if !c.usesControllerProof() || !e.Proof.valid(scope, e) || e.ConfigMaps != nil {
+				return nil, workloadfence.ErrInvalid
+			}
+		} else if e.Proof != nil {
+			return nil, workloadfence.ErrInvalid
+		}
 		if e.Caller == deliveryScopedGuardCaller {
 			if !e.Deployment.valid(scope, e) || e.ConfigMaps != nil {
 				return nil, workloadfence.ErrInvalid
@@ -88,7 +97,7 @@ func (c Config) deliveryReaderGrants(scope workloadFactScope) (deliveryReaderGra
 			return nil, workloadfence.ErrInvalid
 		}
 		pin, err := hex.DecodeString(e.SPKI)
-		if _, found := readers[key]; found || !scope.valid() || !isDeliveryCaller(e.Caller) ||
+		if _, found := readers[key]; found || !scope.valid() || (!isDeliveryCaller(e.Caller) && !proofCaller) ||
 			c.VaultProjectionAuthority == nil || slices.Contains(c.VaultProjectionAuthority.CallerURIs, e.Caller) ||
 			e.Target == "" || (e.Target != scope.Target && (e.Caller != deliveryProjectionCaller || e.Target != scope.JobTarget)) ||
 			!ids.IsValid(e.Account, "acc") || e.Account == scope.SystemAccount || !jwsv1.ValidApplicationID(e.Application) ||
@@ -165,6 +174,9 @@ func (g deliveryReaderGrants) allows(scope workloadFactScope, t deliveryObservat
 		return q.Caller == deliveryScopedGuardCaller && q.Pod != nil && q.Pod.allowed(r) &&
 			q.ConfigMap == "" && q.MaterialDigest == "" && q.Expected == ([sha256.Size]byte{})
 	}
+	if isScopedVaultProofCaller(q.Caller) {
+		return r.Proof != nil && q.ConfigMap == "" && q.MaterialDigest == "" && q.Expected == ([sha256.Size]byte{})
+	}
 	if q.ConfigMap == "" {
 		return q.Caller != deliveryPlanCaller && q.Expected == ([sha256.Size]byte{}) && q.MaterialDigest == ""
 	}
@@ -214,17 +226,21 @@ func (a *workloadObservationAPI) serveDeliveryObservation(w http.ResponseWriter,
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	leaf := r.TLS.PeerCertificates[0]
+	if scopedVaultProofCaller(leaf) != "" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	var q deliveryObservationRequest
 	limit := deliveryObservationLimit
-	if ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], deliveryScopedGuardCaller) {
+	if ownerhttp.MatchesPeerURI(leaf, deliveryScopedGuardCaller) {
 		limit = workloadFactLimit
 	}
 	if !readBoundedCNPGNativeAuditPacket(w, r, &q, int64(limit)) {
 		return
 	}
-	leaf := r.TLS.PeerCertificates[0]
 	task := deliveryObservationTask{Request: q, Pin: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
-	if !ownerhttp.MatchesPeerURI(leaf, q.Caller) || !a.readers.allows(a.scope, task) {
+	if !isDeliveryCaller(q.Caller) || !ownerhttp.MatchesPeerURI(leaf, q.Caller) || !a.readers.allows(a.scope, task) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

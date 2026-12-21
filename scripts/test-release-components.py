@@ -444,7 +444,8 @@ def v74_inputs():
     # Recover 8c4cde42d5b3f9a69966d884dd0f7f0d67926579 from its direct successor.
     previous = archived_inputs(74, v77_inputs() | v76_inputs() | v75_inputs())
     # The receipt-read patch appends to the complete v74 Kaname runtime patch.
-    previous[KANAME_RUNTIME_PATCH] = (SCRIPTS.parent / KANAME_RUNTIME_PATCH).read_bytes()[:976488]
+    # Read the verified v77 input, since v78 also changes files inside that prefix.
+    previous[KANAME_RUNTIME_PATCH] = v77_inputs()[KANAME_RUNTIME_PATCH][:976488]
     return checked_inputs(previous, "6ecdd6b8bfd29030c1e9b3e158c4d368fe5e2be7d8a3dc7233900c360ec97645")
 
 
@@ -1023,7 +1024,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
         (self.bundle / KANAME_REGISTRATION_CONTRACT).write_bytes(b"fixture Kaname registration descriptor\n")
         for name in (*V32_COMPONENTS, "iori-notes"):
-            if name == LAUNCH_INIT:
+            if name in (LAUNCH_INIT, OWNER):
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
@@ -1036,8 +1037,10 @@ class ReleaseComponentsFixture(unittest.TestCase):
         return subprocess.run([sys.executable, "-IB", SCRIPTS / script, *arguments],
                               capture_output=True, text=True, check=False)
 
-    def render(self, operation="vault-role-owner", *options):
+    def render(self, operation=None, *options):
         version = self.metadata["version"]
+        if operation is None:
+            operation = "registry-owner" if version == 78 else "vault-role-owner"
         adapter_profile = type(version) is int and version >= 30
         repository = f"iori-{operation}"
         if adapter_profile and operation in (
@@ -1234,6 +1237,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.restore_oci_component(OWNER)
         self.remove_component(ADAPTER)
         self.restore_oci_component(ADAPTER, cmd=("--help",))
         self.remove_last_migration(HELM_INVENTORY["RUNTIME_READINESS_MIGRATION"], "runtimeObserverReadinessSQL")
@@ -6722,6 +6726,34 @@ class LauncherReleaseRendererTest(unittest.TestCase):
 
 
 class ReleaseComponentsV78Test(ReleaseComponentsFixture):
+    def test_release_excludes_standalone_infrastructure_readers_and_projection_job(self):
+        self.assertNotIn(OWNER, self.metadata["components"])
+        self.assertFalse((self.bundle / "oci" / OWNER).exists())
+        self.assertFalse((self.bundle / "evidence" / f"{OWNER}.go-version-m.txt").exists())
+        archived = self.render("vault-role-owner")
+        self.assertIn(f"{OWNER} is absent from component release metadata version 78", archived.stderr)
+        self.assertNotEqual(archived.returncode, 0)
+        self.assertEqual(archived.stdout, "")
+        for operation, options, reason in (
+            ("vault-projection-proof", (), "standalone Vault projection is retired"),
+            ("vault-projection-reconcile", ("--attempt", "pass-07"), "standalone Vault projection is retired"),
+            ("ordinary-workload-sampler", (
+                "--name", "ordinary-web", "--workload-namespace", "account-a", "--workload-service-account", "application-a",
+                "--workload-deployment", "web-a", "--workload-node", "node-a",
+                "--kubernetes-token-audience", "kube-api", "--peer", "platform:app=iori-controller",
+                "--dns-peer", "kube-system:k8s-app=kube-dns", "--egress-endpoint", "10.43.0.1:443",
+            ), "standalone ordinary sampler is retired"),
+        ):
+            with self.subTest(operation=operation):
+                result = self.render(operation, "--secret", "reader-v1", *options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(result.stdout, "")
+        self.restore_oci_component(OWNER)
+        self.update_bundle()
+        self.assertNotEqual(self.verify().returncode, 0)
+        self.assertIn("unexpected release components", self.render().stderr)
+
     def test_admin_instructions_link_to_packaged_files(self):
         assets = self.metadata["siteAssets"]
         root = self.bundle.resolve()

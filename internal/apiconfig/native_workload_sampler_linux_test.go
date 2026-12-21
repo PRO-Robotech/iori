@@ -7,13 +7,16 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 )
 
-func TestOpenNativeWorkloadSampler(t *testing.T) {
+func TestOpenNativeWorkloadSamplerServer(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	ca, _ := writeInstallationCertificate(t, dir)
 	owner := func(role, endpoint, peer string) ReadOwner {
@@ -49,7 +52,12 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		"kubernetes":       workloadKubernetesReader{Origin: kubernetes.Origin, CAFile: ca, ReadTokenFile: kubernetes.TokenFile},
 		"directProjection": projection,
 	}
+	const listenerURI = "spiffe://installed.test/server/native-sampler"
+	cert, key := writeProfilePlanIdentity(t, listenerURI)
+	listener := workloadReadbackListener{CallerURI: "spiffe://installed.test/client/trigger-native",
+		Listen: ControllerListener{Address: "127.0.0.1:14443", CertificateFile: cert, KeyFile: key, ClientCAFile: ca}}
 	config := map[string]any{
+		"listener": listener, "managedRoute": nativeWorkloadRoute{TargetID: "route-target", RouteID: "route-a", RouteVersion: "version-a"},
 		"version": 1, "installationId": scope.InstallationID, "workloadOwnerId": "workload-owner", "slotTargetId": "slot-a",
 		"evidenceTargetId": "evidence-a", "timeout": "2s", "slot": slot,
 		"render": effectRendering{CarrierImage: "registry.test/images/launcher@sha256:" + hash,
@@ -68,7 +76,11 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		return writeFile(t, protectedFixtureDir(t), "native-sampler.json", raw, 0600)
 	}
 
-	sampler, client, closeSampler, err := OpenNativeWorkloadSampler(writeConfig(t, config))
+	cfg, err := loadNativeWorkloadSamplerConfig(writeConfig(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sampler, client, closeSampler, err := cfg.open(listener.CallerURI, listenerURI)
 	if err != nil || sampler == nil || client == nil || closeSampler == nil {
 		t.Fatalf("open native sampler: %v", err)
 	}
@@ -85,33 +97,64 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 	closeSampler()
 
 	t.Run("protected managed route listener", func(t *testing.T) {
-		changed := maps.Clone(config)
-		changed["managedRoute"] = nativeWorkloadRoute{TargetID: "route-target", RouteID: "route-a", RouteVersion: "version-a"}
-		cert, key := writeProfilePlanIdentity(t, "spiffe://installed.test/server/native-sampler")
-		listener := workloadReadbackListener{CallerURI: "spiffe://installed.test/client/trigger-native",
-			Listen: ControllerListener{Address: "127.0.0.1:14443", CertificateFile: cert, KeyFile: key, ClientCAFile: ca}}
-		changed["listener"] = listener
-		server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
+		server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, config))
 		if release != nil {
-			release()
+			defer release()
 		}
 		if err != nil || server == nil || server.Handler == nil || release == nil || server.Addr != listener.Listen.Address ||
 			server.TLSConfig.MinVersion != tls.VersionTLS13 || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert {
 			t.Fatalf("open native mTLS listener = %v", err)
 		}
-		listener.CallerURI = publisher.PeerURI
-		changed["listener"] = listener
+		for _, tc := range []struct {
+			method, path string
+			status       int
+		}{
+			{http.MethodGet, rolloutbridge.NativeSamplePath, http.StatusMethodNotAllowed},
+			{http.MethodPost, rolloutbridge.NativeSamplePath, http.StatusForbidden},
+			{http.MethodPost, rolloutbridge.OrdinarySamplePath, http.StatusNotFound},
+		} {
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, httptest.NewRequest(tc.method, tc.path, nil))
+			if response.Code != tc.status {
+				t.Errorf("%s %s returned %d, want %d", tc.method, tc.path, response.Code, tc.status)
+			}
+		}
+
+		changed := maps.Clone(config)
+		sharedListener := listener
+		sharedListener.CallerURI = publisher.PeerURI
+		changed["listener"] = sharedListener
 		if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil {
 			release()
 			t.Fatal("native listener accepted the publisher server identity as its caller")
 		}
+	})
 
-		listener.CallerURI = "spiffe://installed.test/client/trigger-native"
-		changed["listener"] = listener
+	t.Run("requires a listener and route in the strict config", func(t *testing.T) {
+		for _, missing := range []string{"listener", "managedRoute"} {
+			changed := maps.Clone(config)
+			delete(changed, missing)
+			if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil || release != nil {
+				t.Fatalf("native server accepted a configuration without %s", missing)
+			}
+		}
+	})
+
+	t.Run("rejects a retired standalone ordinary profile", func(t *testing.T) {
+		changed := maps.Clone(config)
 		delete(changed, "managedRoute")
-		if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil {
-			release()
-			t.Fatal("native listener accepted an unbound route")
+		delete(changed, "runtime")
+		delete(changed, "audit")
+		render := config["render"].(effectRendering)
+		render.RuntimeClassName = ""
+		changed["render"] = render
+		changed["ordinaryCommandOwner"] = owner("ordinary", "standalone", "standalone")
+		server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
+		if release != nil {
+			defer release()
+		}
+		if err == nil || !strings.Contains(err.Error(), "unknown JSON property") || server != nil || release != nil {
+			t.Fatalf("obsolete standalone configuration reached the native server: %v", err)
 		}
 	})
 
@@ -123,7 +166,7 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 			shared := projection
 			shared.Owner.TLS = role.TLS
 			direct["directProjection"] = shared
-			_, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+			_, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
 			if release != nil {
 				release()
 			}
@@ -144,7 +187,7 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 			if !withDirect {
 				delete(legacy, "directProjection")
 			}
-			if _, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed)); err == nil || release != nil {
+			if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil || release != nil {
 				t.Fatal("accepted a legacy Vault Injector profile")
 			}
 		}
@@ -153,7 +196,11 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 	t.Run("native etcd continuity opt-in", func(t *testing.T) {
 		changed := maps.Clone(config)
 		changed["podResourceVersions"] = "native-etcd-monotonic"
-		sampler, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+		cfg, err := loadNativeWorkloadSamplerConfig(writeConfig(t, changed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sampler, _, release, err := cfg.open(listener.CallerURI, listenerURI)
 		if release != nil {
 			defer release()
 		}
@@ -198,11 +245,11 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := maps.Clone(config)
 			changed[tc.field] = tc.value
-			sampler, client, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+			server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
 			if release != nil {
 				defer release()
 			}
-			if err == nil || sampler != nil || client != nil || release != nil {
+			if err == nil || server != nil || release != nil {
 				t.Fatalf("invalid native sampler configuration accepted: %v", err)
 			}
 		})

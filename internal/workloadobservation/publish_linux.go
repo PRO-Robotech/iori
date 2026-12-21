@@ -31,24 +31,6 @@ type snapshotPublisher interface {
 	PublishWorkloadSnapshot(context.Context, effectreadback.WorkloadSnapshot) error
 }
 
-// SampleAndPublish takes one native point observation and returns its receipt
-// after the protected publisher acknowledges it. Both the initial read and
-// subsequent sampling window are bounded.
-func (s *SnapshotSampler) SampleAndPublish(ctx context.Context, publisher *effectreadback.WorkloadPublishClient) (SnapshotReceipt, error) {
-	window, err := s.Begin(ctx)
-	if err != nil {
-		return SnapshotReceipt{}, fmt.Errorf("begin native workload snapshot: %w", err)
-	}
-
-	ctx, cancel := context.WithDeadline(ctx, window.ExpiresAt())
-	defer cancel()
-	at := window.NotBefore()
-	if err := waitForSnapshot(ctx, time.Until(at)); err != nil {
-		return SnapshotReceipt{}, fmt.Errorf("wait for native workload observation point: %w", err)
-	}
-	return s.FinishAndPublish(ctx, window, at, publisher)
-}
-
 // FinishAndPublish verifies the chosen observation point and waits for
 // acknowledgement of its immutable snapshot within the original window.
 func (s *SnapshotSampler) FinishAndPublish(ctx context.Context, window SnapshotWindow, at time.Time,

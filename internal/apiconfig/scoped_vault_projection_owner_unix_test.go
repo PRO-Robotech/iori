@@ -14,13 +14,16 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/scopedprojection"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
@@ -32,7 +35,7 @@ func TestScopedVaultProjectionProofOwnerInstallsBothDeploymentLeaves(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	installed, err := cfg.loadScopedProjectionOwner(t.Context(), server)
+	installed, err := cfg.loadScopedProjectionOwner(t.Context(), server, scopedProjectionWALCertificate(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,8 +52,12 @@ func TestScopedVaultProjectionProofOwnerInstallsBothDeploymentLeaves(t *testing.
 		installed.late.Scope.Layout.After.Profile != 27 || installed.early.Scope.Layout.Before.Plan.Material != 8 {
 		t.Fatal("Projection clients did not derive the exact installed witness layouts")
 	}
-	inert := inertScopedProjectionReaders{}
-	reader, err := vaultprojection.NewReader(cfg.projectionConfig(), inert, inert)
+	cert := scopedProjectionCertificate(t, cfg.Proof.ControllerAuthority.TLS).Leaf
+	runtime := scopedProjectionCertificate(t, cfg.Runtime.TLS).Leaf
+	checkControllerProofTLSSeparation(t, installed.checkControllerIdentity, cert, runtime, guard, server.TLSConfig.Certificates[0].Leaf)
+
+	cfg.checkControllerProofIdentity = installed.checkControllerIdentity
+	reader, err := cfg.openProofReader(inertScopedProjectionJournal{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,11 +99,16 @@ func TestScopedVaultProjectionProofOwnerInstallsBothDeploymentLeaves(t *testing.
 	}
 }
 
-func TestStockVaultProjectionOwnerInstallsDedicatedMetadataClients(t *testing.T) {
-	cfg, _, _ := scopedVaultProjectionFixture(t)
+func vaultProjectionMetadataFixture(t *testing.T) (vaultProjectionOwnerConfig, *x509.Certificate) {
+	t.Helper()
+	cfg, delivery, _ := scopedVaultProjectionFixture(t)
 	guard := cfg.Proof.ScopedObservation
 	cfg.Proof.ScopedObservation = nil
-	cfg.Proof.WorkloadCallers = []string{"spiffe://site.test/delivery-caller"}
+	cfg.Proof.WorkloadCallers = []string{delivery.URIs[0].String()}
+	proofTLS := &cfg.Proof.ControllerAuthority.TLS
+	dir := filepath.Dir(proofTLS.CAFile)
+	*proofTLS = effectTestCertificate(t, dir, proofTLS.CAFile, filepath.Join(dir, "ca-key.pem"),
+		"metadata-to-proof", apiruntime.DeploymentVaultProofCaller, x509.ExtKeyUsageClientAuth, 79)
 	opening := guard.Opening
 	opening.CoordinatorURI = guard.Receipt.OwnerURI
 	opening.Steps = nil
@@ -113,12 +125,18 @@ func TestStockVaultProjectionOwnerInstallsDedicatedMetadataClients(t *testing.T)
 		PrivateClientID: "projection-metadata-client", PrivateAudience: guard.PrivateAudience, BearerFile: guard.BearerFile,
 		Opening: opening, Receipt: guard.Receipt}
 	cfg.Proof.ProjectionMetadata = proof
-	w := cfg.Workloads[0]
+	w := &cfg.Workloads[0]
 	w.Deployment.Controller.Connection = guard.Coordinator
 	w.Deployment.Controller.Connection.TLS = guard.Effect.TLS
 	w.Deployment.Controller.PrivateAudience = guard.PrivateAudience
 	w.PlanOwner = guard.Plan
 	w.PlanOwner.TLS = guard.Profile.TLS
+	return cfg, delivery
+}
+
+func TestStockVaultProjectionOwnerInstallsDedicatedMetadataClients(t *testing.T) {
+	cfg, _ := vaultProjectionMetadataFixture(t)
+	proof, w := cfg.Proof.ProjectionMetadata, cfg.Workloads[0]
 	installed, err := cfg.loadProjectionMetadataClients(t.Context(), w)
 	if err != nil || installed == nil || installed.lifecycle == nil || installed.plans == nil {
 		t.Fatalf("exact stock Projection metadata installation rejected: %v", err)
@@ -127,7 +145,7 @@ func TestStockVaultProjectionOwnerInstallsDedicatedMetadataClients(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peers := []string{guard.Coordinator.PeerURI, guard.Plan.PeerURI}
+	peers := []string{proof.Coordinator.PeerURI, proof.Plan.PeerURI}
 	identities := []vaultRouteIdentity{{&legacy.Certificates[0], x509.ExtKeyUsageClientAuth}}
 	if err := installed.checkSeparation(w, peers, identities); err != nil {
 		t.Fatalf("independent role keys were rejected: %v", err)
@@ -151,6 +169,159 @@ func TestStockVaultProjectionOwnerInstallsDedicatedMetadataClients(t *testing.T)
 	}
 }
 
+func TestControllerVaultProjectionMetadataMountsOnlyWorkloadRoute(t *testing.T) {
+	cfg, delivery := vaultProjectionMetadataFixture(t)
+	server, err := ownerListener(cfg.Proof.Listen, "projection metadata test owner", cfg.Timeout.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.TLSConfig.MinVersion = tls.VersionTLS13
+	wal, err := cfg.WAL.Owner.TLS.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare, closeSlots, err := cfg.prepareControllerDeploymentProof(t.Context(), server, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSlots()
+	proof := scopedProjectionCertificate(t, cfg.Proof.ControllerAuthority.TLS).Leaf
+	runtime := scopedProjectionCertificate(t, cfg.Runtime.TLS).Leaf
+	material := scopedProjectionCertificate(t, cfg.Workloads[0].Material.MaterialAuthority.TLS).Leaf
+	checkControllerProofTLSSeparation(t, cfg.checkControllerProofIdentity, proof, runtime, material,
+		wal.Certificates[0].Leaf, server.TLSConfig.Certificates[0].Leaf)
+	reader, err := cfg.openProofReader(inertScopedProjectionJournal{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Handler, err = prepare(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, trial := range []struct {
+		path string
+		peer *x509.Certificate
+		want int
+	}{
+		{workloadfederation.WorkloadProjectionPath, delivery, http.StatusBadRequest},
+		{workloadfederation.WorkloadProjectionPath, runtime, http.StatusForbidden},
+		{scopedprojection.Path, delivery, http.StatusNotFound},
+		{vaultprojection.WorkloadPlanPolicyPath, delivery, http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodPost, trial.path, strings.NewReader("{}"))
+		req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true,
+			PeerCertificates: []*x509.Certificate{trial.peer}, VerifiedChains: [][]*x509.Certificate{{trial.peer}}}
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		server.Handler.ServeHTTP(w, req)
+		if w.Code != trial.want {
+			t.Errorf("%s returned %d, want %d", trial.path, w.Code, trial.want)
+		}
+	}
+}
+
+func checkControllerProofTLSSeparation(t *testing.T, check func(*x509.Certificate) error, proof *x509.Certificate, peers ...*x509.Certificate) {
+	t.Helper()
+	if check == nil || check(proof) != nil {
+		t.Fatal("independent controller proof identity was rejected")
+	}
+	for _, peer := range peers {
+		reissued := *proof
+		reissued.RawSubjectPublicKeyInfo = peer.RawSubjectPublicKeyInfo
+		if check(&reissued) == nil {
+			t.Fatalf("controller proof certificate reused the key of %s", peer.URIs[0])
+		}
+		reissued = *proof
+		reissued.URIs = peer.URIs
+		if check(&reissued) == nil {
+			t.Fatalf("controller proof certificate reused the URI of %s", peer.URIs[0])
+		}
+	}
+}
+
+func TestControllerVaultProjectionDeploymentProfilesAreExclusive(t *testing.T) {
+	scoped, _, _ := scopedVaultProjectionFixture(t)
+	metadata, _ := vaultProjectionMetadataFixture(t)
+	dir := protectedFixtureDir(t)
+	load := func(test string, c vaultProjectionOwnerConfig) (vaultProjectionOwnerConfig, error) {
+		t.Helper()
+		proof := *c.Proof
+		if proof.Callers == nil {
+			proof.Callers = []string{}
+		}
+		vault := map[string]any{
+			"origin": c.Vault.Origin, "namespace": c.Vault.Namespace, "kvMount": c.Vault.KVMount,
+			"profileDigest": c.Vault.ProfileDigest, "openBao": map[string]string{"issuer": c.Vault.OpenBao.Issuer},
+		}
+		if c.Vault.SubjectEntityIDs != nil {
+			vault["subjectEntityIds"] = c.Vault.SubjectEntityIDs
+		}
+		raw, err := json.Marshal(map[string]any{
+			"version": c.Version, "installationId": c.InstallationID, "timeout": "1s",
+			"proof": proof, "vault": vault, "workloads": c.Workloads, "runtimeBindingAuthority": c.Runtime,
+			"candidateAuthority": c.Authority,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loadVaultProjectionConfig(writeFile(t, dir, test+".json", raw, 0400), true)
+	}
+	for _, trial := range []struct {
+		name string
+		want string
+		cfg  vaultProjectionOwnerConfig
+		edit func(*vaultProjectionOwnerConfig)
+	}{
+		{name: "scoped", cfg: scoped},
+		{name: "metadata", cfg: metadata},
+		{name: "both", want: "requires one exclusive static Deployment profile", cfg: scoped, edit: func(c *vaultProjectionOwnerConfig) {
+			c.Proof.ProjectionMetadata = metadata.Proof.ProjectionMetadata
+		}},
+		{name: "human", want: "requires one exclusive static Deployment profile", cfg: scoped, edit: func(c *vaultProjectionOwnerConfig) {
+			c.Proof.Callers = []string{"spiffe://site.test/human-caller"}
+		}},
+		{name: "job", want: "requires one exclusive static Deployment profile", cfg: metadata, edit: func(c *vaultProjectionOwnerConfig) {
+			c.Proof.PlanPolicyCaller = "spiffe://site.test/job-caller"
+		}},
+		{name: "legacy-identity", want: "requires an enrolled static Deployment", cfg: metadata, edit: func(c *vaultProjectionOwnerConfig) {
+			c.Workloads[0].ServiceAccountID = "fixture-service"
+			c.Vault.SubjectEntityIDs = map[string]string{"service_account:fixture-service": "fixture-entity"}
+		}},
+		{name: "kubernetes", want: "requires an enrolled static Deployment", cfg: metadata, edit: func(c *vaultProjectionOwnerConfig) {
+			c.Workloads[0].Material.Kubernetes.Origin = "https://kubernetes.site.test"
+		}},
+		{name: "outside-material-api", want: "requires the installed Iori API material authority", cfg: metadata, edit: func(c *vaultProjectionOwnerConfig) {
+			owner := *c.Workloads[0].Material.MaterialAuthority
+			owner.Origin = "https://outside.site.test"
+			c.Workloads[0].Material.MaterialAuthority = &owner
+		}},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			cfg := trial.cfg
+			proof := *cfg.Proof
+			cfg.Proof = &proof
+			cfg.Workloads = slices.Clone(cfg.Workloads)
+			if trial.edit != nil {
+				trial.edit(&cfg)
+			}
+			got, err := load(trial.name, cfg)
+			if trial.want != "" {
+				if err == nil || !strings.Contains(err.Error(), trial.want) {
+					t.Fatalf("conflicting static Deployment profile returned %v, want %q", err, trial.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.projectionConfig().HumanPolicies || !got.controllerWorkloadEnrolled(got.Workloads[0]) {
+				t.Fatal("loaded static Deployment profile did not retain its exclusive enrollment")
+			}
+		})
+	}
+}
+
 func TestScopedVaultProjectionProofOwnerRejectsConflictingConfiguration(t *testing.T) {
 	fixture, _, _ := scopedVaultProjectionFixture(t)
 	wrongBearer := writeFile(t, protectedFixtureDir(t), "wrong.bearer", []byte("unrelated-token"), 0400)
@@ -161,7 +332,7 @@ func TestScopedVaultProjectionProofOwnerRejectsConflictingConfiguration(t *testi
 		{"legacy workload fallback", func(cfg *vaultProjectionOwnerConfig, _ *scopedVaultProjectionOwner) {
 			cfg.Proof.WorkloadCallers = []string{"spiffe://site.test/legacy-projection-caller"}
 		}},
-		{"missing OpenBao profile", func(cfg *vaultProjectionOwnerConfig, _ *scopedVaultProjectionOwner) { cfg.Vault.OpenBao = nil }},
+		{"missing public audience pin", func(cfg *vaultProjectionOwnerConfig, _ *scopedVaultProjectionOwner) { cfg.Vault.workloadOpenBao = nil }},
 		{"wrong receipt owner", func(_ *vaultProjectionOwnerConfig, p *scopedVaultProjectionOwner) {
 			p.Receipt.OwnerURI = "spiffe://site.test/wrong-receipt"
 		}},
@@ -202,7 +373,7 @@ func TestScopedVaultProjectionProofOwnerRejectsConflictingConfiguration(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, err := cfg.loadScopedProjectionOwner(t.Context(), server); err == nil || got != nil {
+			if got, err := cfg.loadScopedProjectionOwner(t.Context(), server, scopedProjectionWALCertificate(t, cfg)); err == nil || got != nil {
 				t.Fatal("conflicting scoped Projection configuration admitted")
 			}
 		})
@@ -244,7 +415,8 @@ func scopedVaultProjectionFixture(t *testing.T) (vaultProjectionOwnerConfig, *x5
 	coordinator.Origin += ":9443"
 	runtime := owner("projection-to-runtime", "api", "vault-projection-authority-iori")
 	runtime.Origin += ":11443"
-	const privateClaims = `{"sub":"controller-a","kaname_principal_id":"controller-a","kaname_principal_type":"service_account","kaname_account_id":"account-a","kaname_active_account":"account-a","aud":"private-iori"}`
+	const account = "acc00000000000000000"
+	const privateClaims = `{"sub":"controller-a","kaname_principal_id":"controller-a","kaname_principal_type":"service_account","kaname_account_id":"acc00000000000000000","kaname_active_account":"acc00000000000000000","aud":"private-iori"}`
 	bearer := "header." + base64.RawURLEncoding.EncodeToString([]byte(privateClaims)) + ".signature"
 	digest := "sha256:" + strings.Repeat("a", 64)
 	scoped := &scopedVaultProjectionOwner{
@@ -260,23 +432,55 @@ func scopedVaultProjectionFixture(t *testing.T) (vaultProjectionOwnerConfig, *x5
 		Plan: owner("projection-to-plan", "plan", "plan-server"), Profile: owner("projection-to-profile", "profile", "profile-server"),
 		Effect: owner("projection-to-effect", "effect", "effect-server"),
 	}
-	cfg := vaultProjectionOwnerConfig{Version: 1, InstallationID: "iori-a", Timeout: Duration(time.Second),
+	proofCertificate := identity("projection-to-proof", apiruntime.ScopedVaultProofCaller, x509.ExtKeyUsageClientAuth)
+	proofAuthority := ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer, TLS: proofCertificate}
+	materialCertificate := identity("projection-to-material", deliveryProjectionCaller, x509.ExtKeyUsageClientAuth)
+	materialAuthority := ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer, TLS: materialCertificate}
+	const service = "sva00000000000000000"
+	const client = "soc00000000000000000"
+	const app = "iap-00000000000000001"
+	cfg := vaultProjectionOwnerConfig{Version: 1, InstallationID: "iori-mvp", Timeout: Duration(time.Second),
 		Database: Database{DSNFile: dir + "/reader.dsn"}, Runtime: &runtime,
 		WAL: WALConfig{Owner: owner("projection-to-wal", "wal", "wal-server"), Timeout: Duration(time.Second)},
-		Proof: &projectionOwnerProof{Listen: ControllerListener{Address: "127.0.0.1:8443", CertificateFile: listener.CertificateFile,
-			KeyFile: listener.KeyFile, ClientCAFile: ca}, ScopedObservation: scoped},
-		Vault: projectionOwnerVault{Origin: "https://vault.site.test", KVMount: "config", ProfileDigest: digest,
-			MetadataTokenFile: dir + "/metadata.token", ProfileReadTokenFile: dir + "/profile.token",
-			OpenBao:          &vaultprojection.OpenBaoJWTProfile{Issuer: "https://iam.site.test", Audiences: []string{"https://vault.site.test/workload"}},
-			SubjectEntityIDs: map[string]string{"service_account:service-a": "entity-a"}},
-		Workloads: []projectionWorkloadSlot{{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001",
-			EnvironmentID: "ien-00000000000000001", ClusterID: "cluster-a", ComponentID: "worker", TargetID: "workloads-a", OwnerID: "effect-a",
+		Proof: &projectionOwnerProof{ControllerObservation: true, ControllerAuthority: &proofAuthority,
+			Listen: ControllerListener{Address: "127.0.0.1:8443", CertificateFile: listener.CertificateFile,
+				KeyFile: listener.KeyFile, ClientCAFile: ca}, ScopedObservation: scoped},
+		Vault: projectionOwnerVault{Origin: databaseOpenBaoOrigin, KVMount: "iori-kv", ProfileDigest: digest,
+			OpenBao: &vaultprojection.OpenBaoJWTProfile{Issuer: "https://iam.site.test"}},
+		Workloads: []projectionWorkloadSlot{{AccountID: account, ProjectID: "prj00000000000000000", ApplicationID: app,
+			EnvironmentID: "ien-00000000000000001", ClusterID: kindDeliveryCluster, ComponentID: "worker", TargetID: "initial-workload", OwnerID: "effect-a",
 			NamespaceUID: "e6c6d419-cdcc-4e3d-87a7-c9cd99afe1a3", ServiceAccountUID: "0726ff8f-62fa-4a7b-9123-336503d436b2",
-			ServiceAccountID: "service-a", ClientID: "client-a", ProfileID: "profile-a", ProfileDigest: digest,
-			VaultAudience: "https://vault.site.test/workload", FederationAudience: "https://iam.site.test",
-			Deployment: &projectionWorkloadDeployment{Controller: effectController{ID: "controller-a"}}}},
+			ServiceAccountID: service, ClientID: client, ProfileID: "profile-a", ProfileDigest: digest,
+			VaultAudience: databaseOpenBaoOrigin + "/workload", FederationAudience: "https://iam.site.test",
+			Material: workloadPlanMaterialAuthority{ClusterID: kindDeliveryCluster, MaterialAuthority: &materialAuthority,
+				IoriKVMount: "iori-kv", KanameOrigin: "https://iam.site.test", VaultOrigin: databaseOpenBaoOrigin,
+				Issuer: "https://iam.site.test", KeyID: client, ProtectedOwnerOrigin: "https://delivery.site.test",
+				ProtectedOwnerCADigest: digest, Subjects: map[string]string{account + "/" + app: "service_account:" + service}},
+			PlanOwner: owner("projection-to-stock-plan", "stock-plan", "stock-plan-server"),
+			Deployment: &projectionWorkloadDeployment{Controller: effectController{ID: "controller-a", PrivateAudience: scoped.PrivateAudience,
+				BearerFile: writeFile(t, dir, "stock.bearer", []byte(bearer), 0400),
+				Connection: owner("projection-to-stock-controller", "private-iori", "private-iori")},
+				ProfileOwner: owner("projection-to-stock-profile", "stock-profile", "stock-profile-server"),
+				FenceOwner:   owner("projection-to-stock-fence", "stock-fence", "stock-fence-server")}}},
+	}
+	if err := cfg.loadControllerProofAudience(); err != nil {
+		t.Fatal(err)
 	}
 	return cfg, guard, other
+}
+
+func scopedProjectionWALCertificate(t *testing.T, cfg vaultProjectionOwnerConfig) *tls.Certificate {
+	t.Helper()
+	return scopedProjectionCertificate(t, cfg.WAL.Owner.TLS)
+}
+
+func scopedProjectionCertificate(t *testing.T, material MTLS) *tls.Certificate {
+	t.Helper()
+	config, err := material.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &config.Certificates[0]
 }
 
 func scopedProjectionPublicKey(seed byte) string {
@@ -303,20 +507,8 @@ func scopedProjectionTestSteps() []scopedObservationStepConfig {
 	return steps
 }
 
-type inertScopedProjectionReaders struct{}
+type inertScopedProjectionJournal struct{}
 
-func (inertScopedProjectionReaders) ReadApplied(context.Context, vaultprojection.ProjectionKey) (vaultprojection.Revision, error) {
+func (inertScopedProjectionJournal) ReadApplied(context.Context, vaultprojection.ProjectionKey) (vaultprojection.Revision, error) {
 	return vaultprojection.Revision{}, vaultprojection.ErrProjectionUnavailable
-}
-
-func (inertScopedProjectionReaders) VerifyProfile(context.Context) error {
-	return vaultprojection.ErrProjectionUnavailable
-}
-
-func (inertScopedProjectionReaders) ReadSubject(context.Context, string) (vaultprojection.VaultSubject, bool, error) {
-	return vaultprojection.VaultSubject{}, false, vaultprojection.ErrProjectionUnavailable
-}
-
-func (inertScopedProjectionReaders) ReadPolicy(context.Context, string) (vaultprojection.NativePolicy, error) {
-	return vaultprojection.NativePolicy{}, vaultprojection.ErrProjectionUnavailable
 }

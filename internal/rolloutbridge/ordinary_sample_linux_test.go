@@ -25,6 +25,16 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
+func newPinnedOrdinarySampleTestHandler(pin OrdinarySamplePin, callerURI string, timeout time.Duration,
+	begin func(context.Context) (nativeSampleBracket, error),
+) (http.Handler, error) {
+	return newScopedOrdinarySampleHandler(callerURI, timeout, func(want OrdinarySamplePin) bool { return want == pin },
+		func(ctx context.Context, _ OrdinarySamplePin, _ statusevidence.Scope) (nativeSampleBracket, string, error) {
+			bracket, err := begin(ctx)
+			return bracket, "opening_proof", err
+		})
+}
+
 func TestOrdinarySampleTransportRequiresPinnedPeerFenceAndUnusedWindow(t *testing.T) {
 	nativeScope, request := nativeSampleFixture()
 	nativeScope.ComponentID = "app"
@@ -44,7 +54,7 @@ func TestOrdinarySampleTransportRequiresPinnedPeerFenceAndUnusedWindow(t *testin
 		}
 		return nativeReceiptFixture(nativeScope, request, at), nil
 	}
-	handler, err := newOrdinarySampleHandler(pin, controller, 0, func(context.Context) (nativeSampleBracket, error) {
+	handler, err := newPinnedOrdinarySampleTestHandler(pin, controller, 0, func(context.Context) (nativeSampleBracket, error) {
 		if !ready.Load() {
 			return nativeSampleBracket{}, workloadobservation.ErrLaunchUnavailable
 		}
@@ -185,7 +195,7 @@ func TestOrdinaryOpeningProofLogsOnlyClassifiedDetails(t *testing.T) {
 	pin := OrdinarySamplePin{InstallationID: nativeScope.Route.InstallationID, Address: nativeScope.Route.Address,
 		TargetID: nativeScope.EvidenceTargetID, ComponentID: nativeScope.ComponentID}
 	const private = "private upstream template contents"
-	handler, err := newOrdinarySampleHandler(pin, controller, 0, func(ctx context.Context) (nativeSampleBracket, error) {
+	handler, err := newPinnedOrdinarySampleTestHandler(pin, controller, 0, func(ctx context.Context) (nativeSampleBracket, error) {
 		workloadobservation.MarkOrdinaryProofStep(ctx, "kubernetes_pods_open")
 		upstream := errors.Join(kubeobserve.ErrPodShapeMismatch, errors.New(private))
 		workloadobservation.MarkOrdinaryProofFailure(ctx, upstream)
@@ -266,7 +276,7 @@ func TestOrdinarySampleClosingUsesRPCAndOriginalWindowDeadlines(t *testing.T) {
 				}
 				return nativeReceiptFixture(nativeScope, request, at), nil
 			}
-			handler, err := newOrdinarySampleHandler(pin, controller, budget, func(context.Context) (nativeSampleBracket, error) {
+			handler, err := newPinnedOrdinarySampleTestHandler(pin, controller, budget, func(context.Context) (nativeSampleBracket, error) {
 				return bracket, nil
 			})
 			if err != nil {

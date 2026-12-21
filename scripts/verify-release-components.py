@@ -149,7 +149,7 @@ IMAGES = {
     75: (*V32_IMAGES, "iori-admin"),
     76: (*V32_IMAGES, "iori-admin"),
     77: (*V32_IMAGES, "iori-admin"),
-    78: (*V32_IMAGES, "iori-admin", NOTES),
+    78: (*(image for image in V32_IMAGES if image != "iori-vault-role-owner"), "iori-admin", NOTES),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")

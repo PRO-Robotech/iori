@@ -204,13 +204,14 @@ func (noSnapshotAudit) ReadPodCreateAudit(context.Context, kubeobserve.UID) ([]b
 }
 
 type unusedOrdinaryCommandReader struct{ InstalledDeploymentReader }
+type unusedOrdinaryDeploymentSource struct{ OrdinaryDeploymentSource }
 
 func TestOrdinarySnapshotRequiresAConfirmedLaunch(t *testing.T) {
 	ctx := WithOrdinaryProofDiagnostic(t.Context())
 	sampler := &SnapshotSampler{
 		Renderer: &deploymentrender.Renderer{},
 		OrdinaryDeployment: &OrdinaryDeploymentObservation{
-			Kubernetes: LocalDeploymentSource{&kubeobserve.RoutedDeploymentReader{}},
+			Kubernetes: unusedOrdinaryDeploymentSource{},
 			Command:    unusedOrdinaryCommandReader{},
 		},
 		Authority: snapshotAuthorityFunc(func(context.Context, workloadfence.Key, string, string) error { return nil }),

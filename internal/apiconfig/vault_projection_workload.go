@@ -77,24 +77,31 @@ func usesManagedDeploymentACL(w projectionWorkloadSlot) bool {
 	return w.Deployment != nil && w.Deployment.ManagedACL != nil
 }
 
+func (c vaultProjectionOwnerConfig) controllerWorkloadEnrolled(w projectionWorkloadSlot) bool {
+	profile := c.Vault.workloadOpenBao
+	return profile != nil && profile.Issuer == w.FederationAudience && profile.AllowsAudience(w.VaultAudience) &&
+		w.ClientID != "" && c.Vault.workloadClients["service_account:"+w.ServiceAccountID] == w.ClientID
+}
+
+func (c vaultProjectionOwnerConfig) workloadSlotEnrolled(w projectionWorkloadSlot) bool {
+	if c.Proof != nil && c.Proof.ControllerAuthority != nil ||
+		c.Vault.workloadOpenBao != nil && c.Vault.workloadOpenBao.AllowsAudience(w.VaultAudience) {
+		return c.controllerWorkloadEnrolled(w)
+	}
+	issuer, audienceAllowed := c.Vault.Profile.Issuer, c.Vault.Profile.AllowsAudience(w.VaultAudience)
+	if c.Vault.OpenBao != nil {
+		issuer, audienceAllowed = c.Vault.OpenBao.Issuer, c.Vault.OpenBao.AllowsAudience(w.VaultAudience)
+	}
+	return issuer == w.FederationAudience && audienceAllowed && c.Vault.SubjectEntityIDs["service_account:"+w.ServiceAccountID] != ""
+}
+
 func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, bindings vaultprojection.RuntimeBindingAuthority,
 	database vaultprojection.DatabaseBindingAuthority, runtime ownerhttp.Config, reserved []string, upstreamIdentities []vaultRouteIdentity,
 	metadata *installedVaultProjectionMetadata,
 ) (*vaultprojection.WorkloadSlot, func(), error) {
 	config, pin := c.projectionConfig(), w.slotPin()
 	material := w.Material
-	issuer, audienceAllowed := c.Vault.Profile.Issuer, c.Vault.Profile.AllowsAudience(w.VaultAudience)
-	if c.Vault.OpenBao != nil {
-		issuer, audienceAllowed = c.Vault.OpenBao.Issuer, c.Vault.OpenBao.AllowsAudience(w.VaultAudience)
-	}
-	subject := "service_account:" + w.ServiceAccountID
-	enrolled := c.Vault.SubjectEntityIDs[subject] != ""
-	if c.Vault.workloadOpenBao != nil && c.Vault.workloadOpenBao.AllowsAudience(w.VaultAudience) {
-		issuer, audienceAllowed = c.Vault.workloadOpenBao.Issuer, true
-		enrolled = w.ClientID != "" && c.Vault.workloadClients[subject] == w.ClientID
-	}
-	if (w.Job == nil) == (w.Deployment == nil) || !enrolled ||
-		issuer != w.FederationAudience || !audienceAllowed ||
+	if (w.Job == nil) == (w.Deployment == nil) || !c.workloadSlotEnrolled(w) ||
 		material.VaultOrigin != config.Endpoint.Origin || material.VaultNamespace != config.Endpoint.Namespace ||
 		material.IoriKVMount != config.Endpoint.KVMount || material.ClusterID != w.ClusterID || material.Issuer != w.FederationAudience ||
 		material.KeyID != w.ClientID || material.Subjects[w.AccountID+"/"+w.ApplicationID] != "service_account:"+w.ServiceAccountID ||
@@ -232,16 +239,22 @@ type vaultProjectionMetadataOwner struct {
 }
 
 type installedVaultProjectionMetadata struct {
-	lifecycle         *apigrpc.ProjectionMetadataLifecycleClient
-	plans             *scopedplan.Client
-	coordinator, plan ownerhttp.Config
-	openings          *workloadobservation.ObservationOpeningVerifier
+	lifecycle               *apigrpc.ProjectionMetadataLifecycleClient
+	plans                   *scopedplan.Client
+	coordinator, plan       ownerhttp.Config
+	openings                *workloadobservation.ObservationOpeningVerifier
+	proofPeer               string
+	walTLS                  *tls.Config
+	checkControllerIdentity func(*x509.Certificate) error
 }
 
 func (c vaultProjectionOwnerConfig) loadProjectionMetadataClients(ctx context.Context, w projectionWorkloadSlot) (*installedVaultProjectionMetadata, error) {
+	if err := c.validateControllerDeploymentProof(); err != nil {
+		return nil, err
+	}
 	p := c.Proof.ProjectionMetadata
 	control := w.Deployment.Controller
-	if !jwsv1.ValidID(p.Slot) || !jwsv1.ValidID(p.PrivateClientID) || p.PrivateClientID == w.ClientID ||
+	if p == nil || !c.controllerWorkloadEnrolled(w) || !jwsv1.ValidID(control.ID) || !jwsv1.ValidID(p.Slot) || !jwsv1.ValidID(p.PrivateClientID) || p.PrivateClientID == w.ClientID ||
 		p.PrivateAudience != control.PrivateAudience || p.PrivateAudience == w.VaultAudience || p.PrivateAudience == w.FederationAudience ||
 		!exactHTTPSOrigin(p.Coordinator.Origin) || !exactHTTPSOrigin(p.Plan.Origin) || p.Plan.Origin == p.Coordinator.Origin ||
 		p.Plan.Origin == c.Vault.Origin || p.Coordinator.Origin == c.Vault.Origin ||
@@ -274,7 +287,7 @@ func (c vaultProjectionOwnerConfig) loadProjectionMetadataClients(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	plan.MinTLSVersion = tls.VersionTLS13
+	coordinator.MinTLSVersion, plan.MinTLSVersion = tls.VersionTLS13, tls.VersionTLS13
 	credential, err := controllertransport.NewCredentialCandidateReader(control.ID, w.AccountID,
 		p.PrivateAudience, effectTokenFile(p.BearerFile, false))
 	if err != nil {
@@ -306,7 +319,8 @@ func (c vaultProjectionOwnerConfig) loadProjectionMetadataClients(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	return &installedVaultProjectionMetadata{lifecycle: lifecycle, plans: plans, coordinator: coordinator, plan: plan, openings: openings}, nil
+	return &installedVaultProjectionMetadata{lifecycle: lifecycle, plans: plans, coordinator: coordinator, plan: plan,
+		openings: openings, proofPeer: c.Proof.ControllerAuthority.PeerURI}, nil
 }
 
 func (p vaultProjectionMetadataOwner) loadReceipt(openings *workloadobservation.ObservationOpeningVerifier) (*workloadobservation.OwnerReceiptSigner, error) {
@@ -330,20 +344,20 @@ func (p vaultProjectionMetadataOwner) loadReceipt(openings *workloadobservation.
 }
 
 func (c vaultProjectionOwnerConfig) checkProjectionMetadataFiles(p *vaultProjectionMetadataOwner, w projectionWorkloadSlot) error {
-	protectedFiles := []string{c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile, c.Authority.TLS.KeyFile, c.WAL.Owner.TLS.KeyFile,
+	protectedFiles := []string{c.Proof.Listen.KeyFile, c.WAL.Owner.TLS.KeyFile,
 		c.Database.DSNFile, w.Deployment.Controller.BearerFile,
 		w.Deployment.Controller.Connection.TLS.KeyFile, w.Deployment.FenceOwner.TLS.KeyFile, w.Deployment.ProfileOwner.TLS.KeyFile,
 		w.PlanOwner.TLS.KeyFile}
 	if material := w.Material.MaterialAuthority; material != nil {
 		protectedFiles = append(protectedFiles, material.TLS.KeyFile)
 	}
-	protectedFiles = append(protectedFiles, c.Vault.nativeCredentialFiles()...)
-	for _, upstream := range []*ReadOwner{c.Runtime, c.DatabaseOwner, c.DatabasePreparationOwner} {
+	for _, upstream := range []*ReadOwner{c.Runtime, c.DatabaseOwner} {
 		if upstream != nil {
 			protectedFiles = append(protectedFiles, upstream.TLS.KeyFile)
 		}
 	}
-	for _, file := range []string{p.BearerFile, p.Receipt.SeedFile, p.Coordinator.TLS.KeyFile, p.Plan.TLS.KeyFile} {
+	for _, file := range []string{p.BearerFile, p.Receipt.SeedFile, p.Coordinator.TLS.KeyFile, p.Plan.TLS.KeyFile,
+		c.Proof.ControllerAuthority.TLS.KeyFile} {
 		if !validMaterialPath(file) || slices.Contains(protectedFiles, file) {
 			return errors.New("Vault projection metadata requires distinct protected private credential files")
 		}
@@ -361,8 +375,17 @@ func (m *installedVaultProjectionMetadata) checkSeparation(w projectionWorkloadS
 	} else {
 		peers = append(peers, m.plan.PeerURI)
 	}
+	material, err := w.Material.centralOwner()
+	if err != nil {
+		return err
+	}
+	materialTLS, err := loadKeyPair(material.TLS.CertificateFile, material.TLS.KeyFile)
+	if err != nil {
+		return err
+	}
 	identities = append(identities, vaultRouteIdentity{&m.coordinator.ClientCertificate, x509.ExtKeyUsageClientAuth},
-		vaultRouteIdentity{&m.plan.ClientCertificate, x509.ExtKeyUsageClientAuth})
+		vaultRouteIdentity{&m.plan.ClientCertificate, x509.ExtKeyUsageClientAuth},
+		vaultRouteIdentity{&materialTLS, x509.ExtKeyUsageClientAuth})
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
 		return err
 	}
@@ -370,6 +393,16 @@ func (m *installedVaultProjectionMetadata) checkSeparation(w projectionWorkloadS
 		if key, ok := identity.certificate.Leaf.PublicKey.(ed25519.PublicKey); ok && m.openings.UsesSigningKey(key) {
 			return errors.New("Vault projection metadata requires separate observation signing and TLS keys")
 		}
+	}
+	check := controllerProofIdentitySeparation(append(slices.Clone(peers), m.proofPeer, material.PeerURI), identities)
+	m.checkControllerIdentity = func(leaf *x509.Certificate) error {
+		if err := check(leaf); err != nil {
+			return err
+		}
+		if key, ok := leaf.PublicKey.(ed25519.PublicKey); ok && m.openings.UsesSigningKey(key) {
+			return errors.New("controller Vault proof requires a key separate from metadata signing")
+		}
+		return nil
 	}
 	return nil
 }

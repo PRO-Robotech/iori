@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
-	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
 
@@ -25,40 +24,30 @@ func main() {
 		os.Exit(probeReadiness(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	path := flag.String("config", "", "path to the Vault projection owner's configuration")
-	mode := flag.String("mode", "", "proof or reconcile")
-	interval := flag.Duration("interval", 0, "pause between reconciliation passes (reconcile mode only)")
-	readiness := flag.String("readiness-file", "", "write successful reconciliation readiness to this file (persistent reconcile mode only)")
+	mode := flag.String("mode", "", "reconcile")
+	interval := flag.Duration("interval", 0, "positive pause between reconciliation passes")
+	readiness := flag.String("readiness-file", "", "write successful reconciliation readiness to this absolute path")
 	flag.Parse()
-	if *path == "" || (*mode != "proof" && *mode != "reconcile") || flag.NArg() != 0 ||
-		*interval < 0 || (*mode == "proof" && *interval != 0) {
-		fmt.Fprintln(os.Stderr, "iori-vault-projection-owner requires --mode proof|reconcile and --config. Use --interval only in reconcile mode.")
-		os.Exit(2)
-	}
-	if *readiness != "" && (*mode != "reconcile" || *interval == 0 || !validReadinessPath(*readiness)) {
-		fmt.Fprintln(os.Stderr, "iori-vault-projection-owner --readiness-file requires an absolute path and a reconciliation interval")
+	if err := validateReconcileOptions(*mode, *path, *interval, *readiness, flag.Args()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *mode, *path, *interval, *readiness); err != nil {
+	if err := runPersistentReconciliation(ctx, *path, *interval, *readiness); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, mode, path string, interval time.Duration, readiness string) error {
-	if mode == "reconcile" {
-		if interval == 0 {
-			return apiconfig.ReconcileVaultProjection(ctx, path, nil)
-		}
-		return runPersistentReconciliation(ctx, path, interval, readiness)
+func validateReconcileOptions(mode, path string, interval time.Duration, readiness string, args []string) error {
+	if mode != "reconcile" || path == "" || interval <= 0 || len(args) != 0 {
+		return errors.New("iori-vault-projection-owner requires --mode reconcile, --config and a positive --interval")
 	}
-	server, closeOwner, err := apiconfig.OpenVaultProjectionProofOwner(ctx, path)
-	if err != nil {
-		return err
+	if readiness != "" && !validReadinessPath(readiness) {
+		return errors.New("iori-vault-projection-owner --readiness-file requires an absolute path")
 	}
-	defer closeOwner()
-	return apiserver.ServeOwner(ctx, server, "Vault projection proof owner")
+	return nil
 }
 
 func runPersistentReconciliation(ctx context.Context, path string, interval time.Duration, readiness string) error {

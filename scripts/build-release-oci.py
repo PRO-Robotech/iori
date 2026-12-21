@@ -41,7 +41,7 @@ WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 CONTROLLER = "iori-controller"
 ADMIN = "iori-admin"
 IMAGE_COMPONENTS = (
-    "iori-portal", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+    "iori-portal", "iori-wal-owner", "iori-workload-readback",
     "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner", NOTES,
 )
 # Keep the site asset paths and executable modes in sync with verify-release-components.py.

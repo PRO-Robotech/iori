@@ -6,6 +6,7 @@ package criguard
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,8 +27,10 @@ func TestGuardReadsJobPodCgroupAfterEnrolledNativeStop(t *testing.T) {
 	f := newJobPodCgroupFixture(t, "", nil)
 	f.runAndStop(t, func() {
 		f.requireUnavailable(t)
-		if !slices.Contains(f.policy.paths(), f.policy.jobPath) {
-			t.Fatal("Run returned before trusted Job verification")
+		want := []string{policyTestNodePath, policyTestNamespacePath, policyTestPodPath, f.policy.jobPath,
+			policyTestNamespacePath, policyTestNodePath}
+		if got := f.policy.paths(); !slices.Equal(got, want) {
+			t.Fatalf("Run returned without the exact Kubernetes identity checks: %v, want %v", got, want)
 		}
 	})
 	f.readState(t, JobPodCgroupPopulated)
@@ -120,6 +123,15 @@ func TestGuardPreservesSandboxEffectsWithoutCgroupEvidence(t *testing.T) {
 	}{
 		{name: "missing trusted QoS", change: func(p *policyTestFixture) { p.pod.Status.QoSClass = "" }},
 		{name: "service account differs", change: func(p *policyTestFixture) { p.pod.Spec.ServiceAccountName = "another-sa" }},
+		{name: "replaced node", change: func(p *policyTestFixture) { p.nodeUID = "replacement-node" }},
+		{name: "node replaced during enrollment", change: func(p *policyTestFixture) { p.lastNodeUID = "replacement-node" }},
+		{name: "node differs from Pod assignment", change: func(p *policyTestFixture) { p.pod.Spec.NodeName = "different-node" }},
+		{name: "Job access denied", change: func(p *policyTestFixture) { p.jobStatus = http.StatusForbidden }},
+		{name: "other Pod runtime class", change: func(p *policyTestFixture) { p.pod.Spec.RuntimeClassName = "other" }},
+		{name: "other Job runtime class", change: func(p *policyTestFixture) {
+			template := p.job["spec"].(map[string]any)["template"].(map[string]any)
+			template["spec"].(map[string]any)["runtimeClassName"] = "other"
+		}},
 		{name: "different cgroup parent", mode: "wrong-parent"},
 		{name: "no live sandbox task", mode: "no-task"},
 		{name: "absent before idempotent stop", beforeStop: func(f *jobPodCgroupFixture) { f.upstream.present.Store(false) }},
@@ -127,6 +139,7 @@ func TestGuardPreservesSandboxEffectsWithoutCgroupEvidence(t *testing.T) {
 		{name: "different sandbox incarnation after stop", mode: "recreate-on-stop"},
 		{name: "definitive stop failure", mode: "stop-failure", wantStop: codes.FailedPrecondition},
 		{name: "ordinary handler", mode: "ordinary"},
+		{name: "native handler differs from Run request", mode: "wrong-native-handler"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newJobPodCgroupFixture(t, tt.mode, tt.change)
@@ -216,7 +229,11 @@ func newJobPodCgroupFixture(t *testing.T, mode string, change func(*policyTestFi
 	writePodCgroupFixture(t, events, "populated 1\nfrozen 0\n")
 	writePodCgroupFixture(t, filepath.Join(tree.rootPath, strings.TrimPrefix(leaf, "/"), "cgroup.procs"), pid+"\n")
 	writePodCgroupFixture(t, filepath.Join(tree.proc.Name(), pid, "cgroup"), "0::"+leaf+"\n")
-	upstream := &jobPodCgroupTestRuntime{id: id, metadata: api.sandbox, handler: handler, mode: mode, events: events}
+	nativeHandler := handler
+	if mode == "wrong-native-handler" {
+		nativeHandler = "other"
+	}
+	upstream := &jobPodCgroupTestRuntime{id: id, metadata: api.sandbox, handler: nativeHandler, mode: mode, events: events}
 	upstream.createdAt.Store(12)
 	native := &podCgroupTestTasks{id: id, pid: uint32(os.Getpid())}
 	native.running.Store(mode != "no-task")

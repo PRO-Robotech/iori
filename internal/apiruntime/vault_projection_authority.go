@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -33,6 +34,8 @@ const (
 	DatabaseLoginPath           = "/internal/iori/v1/database-data-login"
 	VaultProofPath              = "/internal/iori/v1/vault-projection-proof"
 	WorkloadObservationCaller   = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
+	ScopedVaultProofCaller      = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-scoped-vault-proof"
+	DeploymentVaultProofCaller  = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-deployment-vault-proof"
 )
 
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
@@ -61,6 +64,9 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	}
 	if cfg.BindProofEnrollment != nil && c.WorkloadEnrollment == nil {
 		return nil, errors.New("Vault projection proof requires application workload enrollment")
+	}
+	if slices.Contains(cfg.Handler.CallerURIs, ScopedVaultProofCaller) || slices.Contains(cfg.Handler.CallerURIs, DeploymentVaultProofCaller) {
+		return nil, errors.New("scoped Vault proof peers require dedicated route grants")
 	}
 	authority, err := vaultgrant.NewProjectionAuthority(vaultgrant.ProjectionAuthorityConfig{
 		Profile: vaultgrant.Profile{AuthMode: profile.Transport.AuthMode, InstallationID: profile.InstallationID,
@@ -150,21 +156,32 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 }
 
 func validObservationPeer(leaf *x509.Certificate, path string) bool {
-	if path != DeliveryObservationPath {
+	switch path {
+	case VaultProofPath:
+		return ownerhttp.MatchesPeerURI(leaf, WorkloadObservationCaller) || scopedVaultProofPeer(leaf)
+	case DeliveryObservationPath:
+		return ownerhttp.MatchesPeerURI(leaf, DeliveryScopedGuardCaller) ||
+			ownerhttp.MatchesPeerURI(leaf, DeliveryPlanCaller) ||
+			ownerhttp.MatchesPeerURI(leaf, DeliveryProjectionCaller) ||
+			ownerhttp.MatchesPeerURI(leaf, DeliveryProfileCaller) || ownerhttp.MatchesPeerURI(leaf, DeliveryScopedProfileCaller)
+	default:
 		return ownerhttp.MatchesPeerURI(leaf, WorkloadObservationCaller)
 	}
-	return ownerhttp.MatchesPeerURI(leaf, DeliveryScopedGuardCaller) ||
-		ownerhttp.MatchesPeerURI(leaf, DeliveryPlanCaller) ||
-		ownerhttp.MatchesPeerURI(leaf, DeliveryProjectionCaller) ||
-		ownerhttp.MatchesPeerURI(leaf, DeliveryProfileCaller) || ownerhttp.MatchesPeerURI(leaf, DeliveryScopedProfileCaller)
+}
+
+func scopedVaultProofPeer(leaf *x509.Certificate) bool {
+	return ownerhttp.MatchesPeerURI(leaf, ScopedVaultProofCaller) || ownerhttp.MatchesPeerURI(leaf, DeploymentVaultProofCaller)
 }
 
 func workloadObservationRoutes(base, observations http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != DeliveryObservationPath && r.TLS != nil && len(r.TLS.PeerCertificates) != 0 &&
-			validObservationPeer(r.TLS.PeerCertificates[0], DeliveryObservationPath) {
-			w.WriteHeader(http.StatusForbidden)
-			return
+		if r.TLS != nil && len(r.TLS.PeerCertificates) != 0 {
+			leaf := r.TLS.PeerCertificates[0]
+			if (r.URL.Path != DeliveryObservationPath && validObservationPeer(leaf, DeliveryObservationPath)) ||
+				(r.URL.Path != VaultProofPath && scopedVaultProofPeer(leaf)) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 		}
 		switch r.URL.Path {
 		case WorkloadObservationPath, DatabaseLoginPath, VaultProofPath, DeliveryObservationPath:

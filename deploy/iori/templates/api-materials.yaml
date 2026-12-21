@@ -217,8 +217,8 @@
   {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) }}
 {{- end }}
 {{- $observationReaders := include "iori.workloadObservationReaders" . | mustFromJson }}
-{{- $deliveryReaders := $observationReaders.grants }}
-{{- if $deliveryReaders }}
+{{- $readerGrants := $observationReaders.grants }}
+{{- if $readerGrants }}
   {{- $projectionListener := dig "vaultProjectionAuthority" "listen" (dict) $config }}
   {{- $initial := dig "placement" "initialWorkload" (dict) $platform }}
   {{- $projectionCallers := dig "vaultProjectionAuthority" "callerUris" (list) $config }}
@@ -229,7 +229,10 @@
                            "keyFile" "/var/run/iori/api/api-projection.key" "clientCAFile" "/var/run/iori/api/candidate-client-ca.crt"))) }}
     {{- fail "api.workloadObservationReaders requires the installed API workload observation and projection mTLS listener" }}
   {{- end }}
-  {{- range $grant := $deliveryReaders }}
+  {{- range $grant := $readerGrants }}
+    {{- if and (hasKey $grant "proof") (not $.Values.vaultProjection.enabled) }}
+      {{- fail "api.workloadObservationReaders Vault proof requires the installed Vault projection" }}
+    {{- end }}
     {{- if or (has $grant.callerUri $projectionCallers) (eq $grant.accountId $initial.accountId)
               (not (or (eq $grant.targetId $initial.workloadTargetId)
                        (and (eq $grant.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-owner")
@@ -238,7 +241,7 @@
     {{- end }}
   {{- end }}
   {{- $observations := get $config "workloadObservations" }}
-  {{- $_ := set $observations "materialReaders" $deliveryReaders }}
+  {{- $_ := set $observations "materialReaders" $readerGrants }}
   {{- if $observationReaders.podAudit }}
     {{- $_ := set $observations "podAudit" (omit $observationReaders.podAudit "claimName") }}
   {{- end }}

@@ -242,13 +242,23 @@ func (a *workloadObservationAPI) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if (r.RequestURI != apiruntime.WorkloadObservationPath && r.RequestURI != apiruntime.DatabaseLoginPath && r.RequestURI != apiruntime.VaultProofPath) ||
-		r.TLS == nil || r.TLS.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
-		!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], apiruntime.WorkloadObservationCaller) {
+		r.RequestURI != r.URL.Path || r.TLS == nil || r.TLS.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	leaf := r.TLS.PeerCertificates[0]
+	proxy := ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller)
 	if r.RequestURI == apiruntime.VaultProofPath {
-		a.serveVaultProof(w, r)
+		caller := scopedVaultProofCaller(leaf)
+		if !proxy && caller == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		a.serveVaultProof(w, r, caller)
+		return
+	}
+	if !proxy {
+		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	if a.slots == nil {

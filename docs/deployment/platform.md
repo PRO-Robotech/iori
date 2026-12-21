@@ -383,52 +383,11 @@ SQL-контракт защищённого перехода `iori.stage_trusted
 
 Журнал подтверждает только выдачу владельцем Prepare. Подтверждение получения ответа Pod, передачи данных процессу и терминального результата требуют отдельного связывания с аттестованным событием среды исполнения. Подключение такого источника и чтение журнала владельцем терминального результата остаются отдельной работой.
 
-### Владелец подтверждения роли Vault
+### Подтверждение прав в OpenBao
 
-Этот компонент обслуживает лабораторный JWT login. Production API использует внешнего владельца проекции на отдельном mTLS-стыке. [Прямой профиль](api.md#прямой-профиль-vault)
+Профиль `protected-oauth` использует Service `iori-vault-projection-proof`. Его обслуживает `iori-proxy`. Прокси передаёт в приватный Iori API запрос для конкретного субъекта и ревизии, сверяет ответ с запросом и с журналом проекций, подтверждённым WAL. Для приложения API проверяет действующую регистрацию в Kaname до и после получения результата. Только инфраструктурный контроллер читает требуемые метаданные OpenBao. Прокси не получает токены или ключи их чтения. При отсутствии контроллера операция завершается ошибкой, сохранённый ответ предыдущей операции использовать нельзя.
 
-`iori-vault-role-owner` принимает `/v1/read-back-role` по mTLS. Он вычисляет роль и ACL из координат запроса и сверяет существующую пару в Vault. Настройте исходящий HTTPS origin именно на авторитетный активный Vault и закрепите CA, namespace и JWT mount. Для отдельного кластера Vault Community укажите пустой `namespace`. Материалы установки должны связать `profileDigest` с подтверждённым кластером, mount accessor, issuer/JWKS, KV mount и изоляцией Identity. Эти статические свойства проверяются при установке. [Контракт владельца](../product/production/vault-adapter.md#интерфейс-владельца-роли-vault)
-
-Выдайте отдельное Vault-удостоверение с `read` на `auth/<jwt-mount>/role/iori-r1-*` и `sys/policies/acl/iori-p1-*` в согласованной области установки. Уберите default policy. Профиль полномочий удостоверения ограничивается двумя путями метаданных. Поместите токен и отдельный 32-байтовый seed Ed25519 в защищённые файлы. Для `projects` перечислите точные пары Account и Project Kaname. Укажите URI сертификата клиента в `callerUri`, URI клиента отдельного стендового издателя в `exchangeCaller` и отдельные аудитории в `exchangeAudience` и `vault.audience`. Публичный ключ владельца закрепите в настройке Iori `platform.vault.roleKey` и у стендового издателя. [ACL API Vault](https://developer.hashicorp.com/vault/api-docs/system/policies#read-acl-policy)
-
-```json
-{
-  "version": 1,
-  "listen": {
-    "address": "0.0.0.0:8443",
-    "certificateFile": "/var/run/iori/vault-role-owner/server.pem",
-    "keyFile": "/var/run/iori/vault-role-owner/server.key",
-    "clientCAFile": "/var/run/iori/vault-role-owner/iori-client-ca.pem"
-  },
-  "installationId": "iori-vault-lab",
-  "callerUri": "spiffe://platform.example.org/iori/vault-role-reader",
-  "exchangeCaller": "spiffe://platform.example.org/iori/vault-exchange-client",
-  "exchangeAudience": "urn:iori:vault-lab:exchange",
-  "projects": [{"accountId": "acc-example", "projectId": "prj-example"}],
-  "signingKey": {
-    "issuer": "iori-vault-role-owner",
-    "keyId": "role-1",
-    "seedFile": "/var/run/iori/vault-role-owner/role.seed"
-  },
-  "timeout": "2s",
-  "vault": {
-    "origin": "https://vault-active.example.org",
-    "namespace": "iori",
-    "jwtMount": "jwt-iori",
-    "kvMount": "kv-iori",
-    "caFile": "/var/run/iori/vault-role-owner/vault-ca.pem",
-    "readTokenFile": "/var/run/iori/vault-role-owner/role-reader.token",
-    "profileDigest": "<sha256:отпечаток установленного профиля>",
-    "audience": "vault:iori-login",
-    "tokenTtlSeconds": 5,
-    "tokenExplicitMaxTtlSeconds": 5
-  }
-}
-```
-
-Для отдельного лабораторного владельца нужен проверенный контур площадки, который поставляет конфигурацию, сертификаты, подпись и сетевой допуск. Штатный профиль Kind использует защищённый маршрут и подтверждение проекции.
-
-Отсутствующую пару готовит отдельный уполномоченный провижионер. После её чтения можно повторить исходное намерение Iori с тем же ключом. Для новой попытки владелец подтверждает роль, а стендовый издатель выпускает свежий JWT для входа в Vault. [Лабораторный JWT login](../product/production/vault-adapter.md#лабораторный-jwt-login) · [Контракт восстановления](../product/production/vault-adapter.md#границы-времени-и-восстановление)
+Чарт запускает длительную сверку политик в `iori-vault-projection-owner` с `--mode reconcile --interval 30s`. Публикация изменений продолжает работать без открытой пользовательской сессии. Установка v78 исключает отдельный процесс `--mode proof`, одноразовую Job записи и лабораторный `iori-vault-role-owner`. Последний относится к [историческому JWT login](../product/production/vault-adapter.md#интерфейс-владельца-роли-vault).
 
 ### Владелец истории workload D6
 
@@ -622,13 +581,30 @@ Guard обращается на тот же приватный HTTP/2 mTLS-вх�
 
 Владельцам Plan и Profile передайте `projectionPeerUri` и `projectionPeerKeySha256` для их собственных входящих соединений от Projection. В Plan эти поля и `guardPeerKeySha256` находятся в `scopedObservation`. У Profile они находятся на верхнем уровне. Закрепите обоих вызывающих в Plan `readers` для точных аккаунта, проекта и цели. Guard допускается к начальной фазе, Projection — к четырём внутренним фазам. Укажите отдельный URI и SHA-256 от DER SPKI для каждого клиента. [Проверка фаз Plan](../../internal/scopedplan/handler.go) · [Проверка фаз Profile](../../internal/scopedprofile/handler.go)
 
-В читателе `vault-projection-proof` заполните `proof.scopedObservation` теми же `slot`, `opening` и публичным профилем `proof`. Укажите входящие `guardPeerUri` и `guardPeerKeySha256`. Приватный профиль Projection привяжите через `claimPeerUri`, `claimPeerKeySha256`, `coordinator`, `privateAudience` и `bearerFile`. В `receipt` задайте отдельного подписанта Projection, а в `plan`, `profile` и `effect` — отдельные `ReadOwner` для физических чтений. Укажите один Deployment в `workloads`, JWT-профиль в `vault.openBao` и `runtimeBindingAuthority`. Если у защищённого Guard другой KV mount, задайте `guardKvMount`. При использовании базы через Vault задайте `databaseBindingAuthority`. [Конфигурация Projection](../../internal/apiconfig/scoped_vault_projection_owner.go)
+#### Внешнее подтверждение прав одного Deployment
+
+В штатной установке Kind дополнительных прав для этого режима нет. Для отдельного Deployment используйте профиль `vault-projection-proof` процесса `iori-proxy`. Выберите ровно один вариант в `proof`.
+
+| Назначение | Параметр профиля | ServiceAccount для подключения к API |
+|---|---|---|
+| Чтение Guard до и после проверки Pod | `scopedObservation` | `iori-scoped-vault-proof` |
+| Подписанное чтение ACL для Deployment | `projectionMetadata` | `iori-deployment-vault-proof` |
+
+В обоих вариантах задайте `controllerObservation: true`. В `proof.controllerAuthority` закрепите `origin` равным `https://iori-api-projection.prt-iori.svc.cluster.local:11443` и `peerUri` равным `spiffe://iori-kind.local/owners/iori-api`. В `tls` задайте пути к CA сервера, отдельному клиентскому сертификату с URI `spiffe://iori-kind.local/ns/prt-iori/sa/<ServiceAccount из таблицы>` и его ключу. Входящие сертификаты, удостоверение для журнала WAL, клиенты чтения материалов и привязки окружения остаются отдельными. Подмена ключа или назначение удостоверения другой роли прерывает чтение.
+
+В `api.workloadObservationReaders[]` укажите `callerUri`, `spkiSha256`, `podInstance`, `targetId: initial-workload`, `accountId`, `applicationId`, `namespaceUid` и `serviceAccountUid`. Вложенный `proof` содержит `projectId`, `environmentId`, `componentId`, `serviceAccountId`, `clientId` и `ruleDigests`. Выберите действующие идентификаторы `sva` и `soc` одной федеративной регистрации Kaname. Не задавайте `configMaps` и `deployment`. Один URI и ключ удостоверяют одну роль. Для неё разрешён один точный выбор на приложение. Для самого читателя используйте метки `app.kubernetes.io/name` с именем роли из таблицы и `app.kubernetes.io/instance` со значением `podInstance`.
+
+Для `ruleDigests` используйте от 1 до 64 уникальных SHA-256 в лексикографическом порядке. Каждый элемент — 64 строчные шестнадцатеричные цифры от полного разрешённого массива правил в формате JSON без пробелов и завершающего перевода строки. Порядок правил должен совпасть с утверждённым запросом. Каждое правило содержит `capability` со значением `read` и затем `path`. Пустому набору соответствует `[]`. Подмножества требуют собственного разрешения. Расширять `vaultProjectionAuthority.callerUris` для этих клиентов запрещено.
+
+Через `POST /internal/iori/v1/vault-projection-proof` API принимает только запрос для утверждённой области, привязанный к ревизии WAL. До чтения ACL и после него API проверяет регистрацию Kaname и получает от инфраструктурного контроллера подтверждение обоих UID. При отказе, истёкшем сроке или смене привязки подтверждение не выдаётся. Клиенту недоступны содержимое политики OpenBao и отдельные операции наблюдения Kubernetes. В `vault.openBao` остаётся только публичный `issuer`. Сведения о прежних сущностях Vault, токены, полномочия чтения профиля и файл подтверждения OpenBao слушателю не передаются. При переходе с прежней политики внешней установки контроллер сначала должен подтвердить в журнале действующую политику клиента `soc`.
+
+В читателе `vault-projection-proof` заполните `proof.scopedObservation` теми же `slot`, `opening` и публичным профилем `proof`. Укажите входящие `guardPeerUri` и `guardPeerKeySha256`. Приватный профиль Projection привяжите через `claimPeerUri`, `claimPeerKeySha256`, `coordinator`, `privateAudience` и `bearerFile`. В `receipt` задайте отдельного подписанта Projection, а в `plan`, `profile` и `effect` — отдельные `ReadOwner` для физических чтений. Укажите один Deployment в `workloads`, публичный `vault.openBao.issuer` и `runtimeBindingAuthority`. Если у защищённого Guard другой KV mount, задайте `guardKvMount`. При использовании базы через Vault задайте `databaseBindingAuthority`. [Конфигурация Projection](../../internal/apiconfig/scoped_vault_projection_owner.go)
 
 `proof.scopedObservation.coordinator` подключается к приватному входу Iori на порту `9443` в Kubernetes. `runtimeBindingAuthority` подключается к отдельному входу `vaultProjectionAuthority` на порту `11443`. Укажите разные `origin` и `peerUri` для этих входов и выделите каждому соединению свой клиентский сертификат. URI клиента `runtimeBindingAuthority` входит в `vaultProjectionAuthority.workloadEnrollments[].callerUris` нужного workload. [Конфигурация входов Iori](../../internal/apiconfig/vault_projection_authority.go)
 
 ### Подписанное окно чтения ACL для Deployment
 
-Включайте профиль одновременно в `iori-api`, `iori-workload-plan-owner`, `iori-workload-effect-owner` и отдельном `iori-vault-projection-owner`, который обслуживает запросы чтения Deployment из `proof.workloadCallers`. Используйте один закреплённый выпуск. Этот экземпляр Projection обслуживает один `workloads[].deployment`. Для чтения Guard используется экземпляр с `proof.scopedObservation`.
+Включайте профиль одновременно в `iori-api`, `iori-workload-plan-owner`, `iori-workload-effect-owner` и выделенном слушателе `vault-projection-proof` в `iori-proxy`, который обслуживает запросы чтения Deployment из `proof.workloadCallers`. Используйте один закреплённый выпуск. Этот экземпляр Projection обслуживает один `workloads[].deployment`. Для чтения Guard используется экземпляр с `proof.scopedObservation`.
 
 | Компонент | Конфигурация |
 |---|---|
@@ -728,9 +704,7 @@ Guard обращается на тот же приватный HTTP/2 mTLS-вх�
 
 Укажите `podResourceVersions: "native-etcd-monotonic"` для квалифицированной установки с одним монотонным доменом ревизий встроенного Pod API в etcd. Дайте выделенному читателю `watch` на `pods` в namespace аккаунта в дополнение к его праву `list`. Ведите LIST и WATCH через один закреплённый origin API в общий домен etcd. Используйте тот же namespace и селектор. Перед восстановлением или переключением на другой домен остановите издателей и закройте незавершённые окна. Возобновляйте публикацию после проверки монотонности и закрытия прежних свидетельств для новых отчётов. Если поле опущено, наблюдатель требует совпадения `resourceVersion` двух полных LIST. [Встроенный versioner kube-apiserver](https://github.com/kubernetes/kubernetes/blob/v1.34.13/staging/src/k8s.io/apiserver/pkg/storage/api_object_versioner.go#L25-L85) · [Версии в Kubernetes 1.34](https://v1-34.docs.kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions) · [Восстановление etcd](https://etcd.io/docs/v3.6/op-guide/recovery/#restoring-with-revision-bump)
 
-Команда печатает квитанцию с `snapshotId`, `observedAt` и `instanceIds` после подтверждения публикации. `instanceIds` содержит точное множество подтверждённых Ready-экземпляров. Оба чтения проверяют полный состав выбранных Pod, включая явно неготовые. Число незавершённых Pod совпадает с числом реплик в декларации. Используйте эту точку для соответствующего `ReportStatus`. Смена узла, состава выборки, UID, версии, готовности Pod или попытки процесса завершает окно отказом. В режиме `native-etcd-monotonic` при разрыве до восьми ревизий включительно наблюдатель перечитывает полную выборку на каждой точной ревизии. Для большего разрыва наблюдатель перечитывает исходную выборку и открывает WATCH метаданных Pod всего namespace. Поток начинается с точной первой версии. Подтверждение требует `BOOKMARK`, покрывающего вторую версию, либо события Pod вне выборки со строго большей версией. Событие с UID исходной выборки или подходящими метками до подтверждения закрывает окно. Метаданные посторонних Pod не попадают в снимок или журнал. При недоступной истории окно завершается отказом. Для отчёта о маршруте из двух слотов требуется отдельная совместная точка с сетевой пробой. [Конфигурация узлового наблюдателя](../../internal/apiconfig/native_workload_sampler_linux.go) · [Наблюдатель двухслотовой выкладки](#наблюдатель-двухслотовой-выкладки)
-
-Для общей точки используйте `--native-sampler-config PATH --native-sampler-window` через доверенный узловой запуск. Закрепите команду, профиль и UID наблюдателя. Передайте координатору только приватные потоки stdin и stdout процесса. Наблюдатель записывает одну JSON-строку с `notBefore`, `expiresAt` и координатами установки, слота, компонента, назначения и ревизии. Координатор сверяет эти поля с действующей парой. Откройте нативное окно перед окном слота. Выберите уже наступившую миллисекунду внутри обоих окон и интервала маршрута. Она должна наступить не раньше времени завершения HTTPS-пробы. Запишите её одной строкой `YYYY-MM-DDTHH:MM:SS.mmmZ` и закройте stdin. Дождитесь квитанции нативного снимка, затем завершите окно слота в ту же точку. Окно одноразовое и действует до 15 секунд. При недоступности или истечении любого окна откройте оба заново. [Режим узлового наблюдателя](../../cmd/iori-workload-readback/native_window_linux.go)
+Для двухслотового маршрута работает длительный слушатель `iori-workload-readback --native-sampler-config PATH --native-sampler-serve`. В конфигурации обязательны `listener` с отдельным mTLS-удостоверением и `managedRoute`. Окна открывает контроллер через `nativeSampler`. Он выбирает общую точку внутри окна слота, узлового окна и срока маршрута после успешной HTTPS-пробы. Если одно из окон закрылось, контроллер повторяет наблюдение целиком. В статус попадает подтверждённая квитанция с `snapshotId`, `observedAt` и точным набором готовых `instanceIds`. Разовый запуск и диалог через стандартные потоки с v78 исключены.
 
 ### Наблюдатель двухслотовой выкладки
 

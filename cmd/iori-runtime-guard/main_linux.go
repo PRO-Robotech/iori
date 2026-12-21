@@ -76,7 +76,7 @@ func run(ctx context.Context, path string) error {
 	}
 	var jobPodCgroup *criguard.JobPodCgroupConfig
 	if profile := cfg.JobPodCgroup; profile != nil {
-		if err := checkJobPodCgroupReadiness(ctx, cfg, runtime); err != nil {
+		if err := checkJobPodCgroupReadiness(ctx, runtime, *profile); err != nil {
 			return err
 		}
 		jobPodCgroup = &criguard.JobPodCgroupConfig{Driver: profile.Driver, RuntimeHandler: profile.RuntimeHandler}

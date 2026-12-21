@@ -59,14 +59,26 @@ func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope
 // proxy-to-API credential can rotate its key. No Kubernetes credential or
 // fallback transport is available to this client.
 func openObservationEndpoint(owner ReadOwner, path string, requestLimit, responseLimit int) (*ownerhttp.Client, error) {
+	return openPinnedObservationEndpoint(owner, path, requestLimit, responseLimit, apiruntime.WorkloadObservationCaller, nil)
+}
+
+// A separate projection identity may only ask the proof endpoint about its
+// pinned Deployment. Check key separation on the very generation we will use.
+func openPinnedObservationEndpoint(owner ReadOwner, path string, requestLimit, responseLimit int, caller string,
+	separate func(*x509.Certificate) error,
+) (*ownerhttp.Client, error) {
+	if caller != apiruntime.WorkloadObservationCaller &&
+		(path != apiruntime.VaultProofPath || !isScopedVaultProofCaller(caller) || separate == nil) {
+		return nil, workloadfence.ErrDenied
+	}
 	if owner.Origin != cnpgKindWriterFenceOrigin || owner.PeerURI != cnpgKindWriterFenceServer {
 		return nil, workloadfence.ErrDenied
 	}
 	transport, err := loadWorkloadOwnerTransport(owner, workloadContinuityLifetime, owner.PeerURI)
 	leaf := transport.ClientCertificate.Leaf
-	if err != nil || !ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller) ||
+	if err != nil || leaf == nil || !ownerhttp.MatchesPeerURI(leaf, caller) ||
 		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
-		!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
+		!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) || (separate != nil && separate(leaf) != nil) {
 		return nil, workloadfence.ErrDenied
 	}
 	transport.Path = path

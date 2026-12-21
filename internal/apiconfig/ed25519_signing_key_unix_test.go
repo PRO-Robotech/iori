@@ -14,9 +14,11 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
 
@@ -130,19 +132,27 @@ func TestWorkloadFencePKCS8SignerRequiresMatchingPin(t *testing.T) {
 }
 
 func TestVaultProjectionActorProofLoadsPKCS8Signer(t *testing.T) {
-	cfg, _, _ := scopedVaultProjectionFixture(t)
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	client := effectTestCertificate(t, dir, ca, caKey, "actor", apiruntime.WorkloadObservationCaller, x509.ExtKeyUsageClientAuth, 745)
+	cfg := vaultProjectionOwnerConfig{Version: 1, InstallationID: "iori-mvp", Timeout: Duration(time.Second),
+		Authority: ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer, TLS: client},
+		Vault: projectionOwnerVault{Origin: databaseOpenBaoOrigin, KVMount: "iori-kv", ProfileDigest: "sha256:" + strings.Repeat("e", 64),
+			OpenBao: &vaultprojection.OpenBaoJWTProfile{Issuer: "https://kaname.example"}}}
 	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{13}, ed25519.SeedSize))
 	path := writeFile(t, protectedFixtureDir(t), "tls.key", signingKeyPEM(t, private), 0400)
-	cfg.Proof = &projectionOwnerProof{
+	cfg.Proof = &projectionOwnerProof{ControllerObservation: true,
 		Audience: "vault-projection", Callers: []string{"spiffe://site.test/api-to-projection"},
 		SigningKey: VaultMetadataKey{Issuer: "projection-owner", KeyID: "v1", SeedFile: path},
 	}
-	transport, err := loadWorkloadOwnerTransport(*cfg.Runtime, time.Second)
+	if err := cfg.loadControllerProofAudience(); err != nil {
+		t.Fatal(err)
+	}
+	transport, err := loadWorkloadOwnerTransport(cfg.Authority, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inert := inertScopedProjectionReaders{}
-	reader, err := vaultprojection.NewReader(cfg.projectionConfig(), inert, inert)
+	reader, err := cfg.openProofReader(&splitTestJournal{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

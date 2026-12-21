@@ -165,6 +165,16 @@ func TestWorkloadObservationRoutesIsolateObservationsFromProjectionAndCNPG(t *te
 	for _, state := range []*tls.ConnectionState{nil, proxy, guard, writer, qualification, projector} {
 		check(t, DeliveryObservationPath, state, false, http.StatusForbidden)
 	}
+	for i, uri := range []string{ScopedVaultProofCaller, DeploymentVaultProofCaller} {
+		reader := peer(uri, int64(60+i))
+		check(t, VaultProofPath, reader, false, http.StatusNoContent)
+		check(t, VaultProofPath, reader, true, http.StatusNotFound)
+		check(t, VaultProofPath+"?extra=1", reader, false, http.StatusNotFound)
+		for _, path := range []string{WorkloadObservationPath, DeliveryObservationPath, DatabaseLoginPath,
+			vaultgrant.ProjectionAuthorityPath, vaultgrant.WorkloadTargetPath, dbordereffect.CNPGKindWriterFencePath, VaultProofPath + "/"} {
+			check(t, path, reader, false, http.StatusForbidden)
+		}
+	}
 	for _, route := range []struct {
 		name, path, escapedPath string
 	}{

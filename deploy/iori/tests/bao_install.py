@@ -119,6 +119,27 @@ def scoped_guard_observation_grant():
     }
 
 
+def vault_proof_observation_grant(service="iori-scoped-vault-proof", pin="e"):
+    return {
+        "callerUri": f"spiffe://iori-kind.local/ns/prt-iori/sa/{service}",
+        "spkiSha256": pin * 64,
+        "targetId": "initial-workload",
+        "accountId": "acc00000000000000001",
+        "applicationId": "iap-00000000000000001",
+        "namespaceUid": "10a16d87-9333-4c0d-9109-e0ea4c68cb2e",
+        "serviceAccountUid": "32e59ca6-301c-4fc1-9bf6-faa195bf1031",
+        "podInstance": f"external-{service}",
+        "proof": {
+            "projectId": "prj00000000000000001",
+            "environmentId": "ien-00000000000000001",
+            "componentId": "worker",
+            "serviceAccountId": "sva00000000000000001",
+            "clientId": "soc00000000000000001",
+            "ruleDigests": [sha256(b"[]").hexdigest()],
+        },
+    }
+
+
 def workload_pod_audit():
     return {"claimName": "installed-pod-create-audit", "webhookName": "validate.launcher.iori.example",
             "podCreator": "system:serviceaccount:kube-system:replicaset-controller"}
@@ -357,6 +378,111 @@ class BaoInstallTests(CNPGMutualTLS):
         for name, entries, error in cases:
             with self.subTest(name=name):
                 self.render_application(values | {"api": {"workloadObservationReaders": entries}}, expected=error)
+
+    def test_vault_proof_observation_readers_change_only_projection_ingress_and_grants(self):
+        values = self.prepare_kind_application()
+        baseline = self.render_application(values)
+        scoped = vault_proof_observation_grant()
+        deployment = vault_proof_observation_grant("iori-deployment-vault-proof", "f")
+        deployment["proof"]["ruleDigests"] = [f"{number:064x}" for number in range(1, 65)]
+        self.assertEqual(self.render_application(values | {"api": {"workloadObservationReaders": []}}), baseline)
+
+        config_key = ("ConfigMap", "iori-api-config")
+        network_key = ("NetworkPolicy", "iori-api")
+        base_config = json.loads(baseline[config_key]["data"]["config.json"])
+        self.assertNotIn("materialReaders", base_config["workloadObservations"])
+        projection_port = [{"port": 11443, "protocol": "TCP"}]
+        base_projection, = [rule for rule in baseline[network_key]["spec"]["ingress"] if rule["ports"] == projection_port]
+        proof_services = {entry["callerUri"].rsplit("/", 1)[-1] for entry in (scoped, deployment)}
+        self.assertTrue(proof_services.isdisjoint(
+            peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/name")
+            for peer in base_projection["from"]
+        ))
+
+        for entries in ([scoped], [deployment], [scoped, deployment]):
+            with self.subTest(callers=[entry["callerUri"] for entry in entries]):
+                docs = self.render_application(values | {"api": {"workloadObservationReaders": entries}})
+                self.assertEqual({key for key in baseline.keys() | docs.keys() if baseline.get(key) != docs.get(key)},
+                                 {config_key, network_key})
+                config = json.loads(docs[config_key]["data"]["config.json"])
+                self.assertEqual(config["workloadObservations"].pop("materialReaders"), [
+                    {key: value for key, value in entry.items() if key != "podInstance"} for entry in entries
+                ])
+                self.assertEqual(config, base_config)
+
+                network = deepcopy(docs[network_key])
+                projection, = [rule for rule in network["spec"]["ingress"] if rule["ports"] == projection_port]
+                for entry in entries:
+                    projection["from"].remove({
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
+                        "podSelector": {"matchLabels": {
+                            "app.kubernetes.io/name": entry["callerUri"].rsplit("/", 1)[-1],
+                            "app.kubernetes.io/instance": entry["podInstance"],
+                        }},
+                    })
+                self.assertEqual(network, baseline[network_key])
+
+    def test_vault_proof_observation_readers_reject_invalid_grants(self):
+        values = self.prepare_kind_application()
+        scoped = vault_proof_observation_grant()
+        deployment = vault_proof_observation_grant("iori-deployment-vault-proof", "f")
+        proof = scoped["proof"]
+        base = {key: value for key, value in scoped.items() if key != "proof"}
+        caller_prefix = scoped["callerUri"].rsplit("/", 1)[0] + "/"
+        exact = "Vault proof requires an exact"
+        reserved = "proof is reserved for Vault proof readers"
+        forbidden = "Vault proof requires initial-workload and forbids configMaps and deployment"
+        cases = (
+            ("missing proof", [base], exact + " proof object"),
+            ("null proof", [scoped | {"proof": None}], exact + " proof object"),
+            ("unexpected proof field", [scoped | {"proof": proof | {"selector": "worker"}}], exact + " proof object"),
+            ("proof for delivery", [scoped | {"callerUri": caller_prefix + "iori-workload-plan-owner"}], reserved),
+            ("proof for Guard", [scoped | {"callerUri": caller_prefix + "iori-scoped-workload-guard"}], reserved),
+            ("proof for projection owner", [scoped | {"callerUri": caller_prefix + "iori-vault-projection-owner"}], reserved),
+            ("proof for proxy", [scoped | {"callerUri": caller_prefix + "iori-proxy-to-api"}], "exact delivery service SPIFFE URI"),
+            ("wrong target", [deployment | {"targetId": "native-jobs"}], forbidden),
+            ("empty ConfigMaps", [scoped | {"configMaps": []}], forbidden),
+            ("empty deployment", [deployment | {"deployment": {}}], forbidden),
+            ("duplicate grant", [scoped, scoped], "requires unique grants"),
+            ("shared proof key", [scoped, deployment | {"spkiSha256": scoped["spkiSha256"]}], "separate SPKI"),
+            ("shared delivery key", [scoped, base | {"callerUri": caller_prefix + "iori-workload-readback"}], "separate SPKI"),
+        )
+        for name, grants, error in cases:
+            with self.subTest(name=name):
+                self.render_application(values | {"api": {"workloadObservationReaders": grants}}, expected=error)
+
+        invalid_identity = {
+            "projectId": "acc00000000000000001",
+            "environmentId": "ien-*",
+            "componentId": "worker/blue",
+            "serviceAccountId": "soc00000000000000001",
+            "clientId": "sva00000000000000001",
+        }
+        for field, wrong_id in invalid_identity.items():
+            for value, error in ((42, exact + " " + field), (wrong_id, exact + " workload identity")):
+                with self.subTest(field=field, value=value):
+                    self.render_application(values | {"api": {"workloadObservationReaders": [
+                        scoped | {"proof": proof | {field: value}},
+                    ]}}, expected=error)
+
+        invalid_count = "Vault proof requires 1 to 64 ruleDigests"
+        invalid_digest = "Vault proof requires strictly sorted, unique, nonzero lowercase SHA-256 ruleDigests"
+        for name, digests, error in (
+            ("empty", [], invalid_count),
+            ("too many", [f"{number:064x}" for number in range(1, 66)], invalid_count),
+            ("not a list", "a" * 64, invalid_count),
+            ("non-string", [123], invalid_digest),
+            ("short", ["a" * 63], invalid_digest),
+            ("zero", ["0" * 64], invalid_digest),
+            ("uppercase", ["A" * 64], invalid_digest),
+            ("non-ASCII", ["ａ" * 64], invalid_digest),
+            ("duplicate", ["a" * 64, "a" * 64], invalid_digest),
+            ("unsorted", ["b" * 64, "a" * 64], invalid_digest),
+        ):
+            with self.subTest(name=name):
+                self.render_application(values | {"api": {"workloadObservationReaders": [
+                    scoped | {"proof": proof | {"ruleDigests": digests}},
+                ]}}, expected=error)
 
     def test_scoped_workload_guard_observation_mounts_audit_only_in_infrastructure_controller(self):
         values = self.prepare_kind_application()

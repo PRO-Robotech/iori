@@ -48,7 +48,8 @@ type scopedVaultProjectionOwner struct {
 }
 
 type installedScopedVaultProjection struct {
-	early, late scopedprojection.HandlerConfig
+	early, late             scopedprojection.HandlerConfig
+	checkControllerIdentity func(*x509.Certificate) error
 }
 
 func (p *installedScopedVaultProjection) handler(reader *vaultprojection.Reader) (http.Handler, error) {
@@ -57,22 +58,19 @@ func (p *installedScopedVaultProjection) handler(reader *vaultprojection.Reader)
 	return scopedprojection.NewDeploymentHandler(early, late)
 }
 
-func (c vaultProjectionOwnerConfig) loadScopedProjectionOwner(ctx context.Context, server *http.Server) (*installedScopedVaultProjection, error) {
-	if c.Proof == nil {
-		return nil, errors.New("scoped Vault projection requires an installed proof owner")
+func (c vaultProjectionOwnerConfig) loadScopedProjectionOwner(ctx context.Context, server *http.Server,
+	wal *tls.Certificate,
+) (*installedScopedVaultProjection, error) {
+	if err := c.validateControllerDeploymentProof(); err != nil {
+		return nil, err
 	}
 	p := c.Proof.ScopedObservation
-	if p == nil || len(c.Proof.Callers)+len(c.Proof.WorkloadCallers) != 0 || c.Proof.Audience != "" ||
-		c.Proof.SigningKey != (VaultMetadataKey{}) || c.Authority != (ReadOwner{}) || len(c.Workloads) != 1 || c.Runtime == nil || c.Vault.OpenBao == nil ||
-		(c.DatabaseOwner == nil) != (len(c.Vault.DatabaseKVMounts) == 0) {
-		return nil, errors.New("scoped Vault projection requires one exclusive read-only Deployment proof owner")
-	}
 	w := c.Workloads[0]
-	if w.Job != nil || w.Deployment == nil || !jwsv1.ValidID(w.Deployment.Controller.ID) || !jwsv1.ValidID(p.Slot) ||
-		p.Proof.ProfileID != w.ProfileID || p.Proof.ProfileDigest != w.ProfileDigest || p.PrivateAudience == w.VaultAudience ||
-		c.Vault.SubjectEntityIDs["service_account:"+w.ServiceAccountID] == "" || c.Vault.OpenBao.Issuer != w.FederationAudience || p.PrivateAudience == w.FederationAudience || p.PrivateAudience == p.Proof.Audience ||
-		!c.Vault.OpenBao.AllowsAudience(w.VaultAudience) {
-		return nil, errors.New("scoped Vault projection requires the exact installed Deployment, OpenBao role and workload identity")
+	if p == nil || !jwsv1.ValidID(w.Deployment.Controller.ID) || !jwsv1.ValidID(p.Slot) ||
+		p.Proof.ProfileID != w.ProfileID || p.Proof.ProfileDigest != w.ProfileDigest ||
+		p.PrivateAudience == w.VaultAudience || p.PrivateAudience == w.FederationAudience || p.PrivateAudience == p.Proof.Audience ||
+		!c.controllerWorkloadEnrolled(w) {
+		return nil, errors.New("scoped Vault projection requires the exact installed Deployment and enrolled workload identity")
 	}
 	pin := w.slotPin()
 	pin.ControllerID = w.Deployment.Controller.ID
@@ -106,7 +104,7 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionOwner(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	transports, guardPin, err := c.loadScopedProjectionTransports(server.TLSConfig, layout.Owners)
+	transports, guardPin, err := c.loadScopedProjectionTransports(&server.TLSConfig.Certificates[0], wal, layout.Owners)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +174,7 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionOwner(ctx context.Contex
 		}
 		return nil
 	}
-	return &installedScopedVaultProjection{early: leaves[0], late: leaves[1]}, nil
+	return &installedScopedVaultProjection{early: leaves[0], late: leaves[1], checkControllerIdentity: transports.checkControllerIdentity}, nil
 }
 
 func (p scopedVaultProjectionOwner) loadProjectionReceipt(layout workloadobservation.DeploymentOpeningLayout,
@@ -199,9 +197,10 @@ func (p scopedVaultProjectionOwner) loadProjectionReceipt(layout workloadobserva
 
 type scopedProjectionTransports struct {
 	coordinator, plan, profile, effect, runtime, database ownerhttp.Config
+	checkControllerIdentity                               func(*x509.Certificate) error
 }
 
-func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls.Config, owners workloadobservation.DeploymentOpeningOwners) (
+func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener, wal *tls.Certificate, owners workloadobservation.DeploymentOpeningOwners) (
 	scopedProjectionTransports, [sha256.Size]byte, error,
 ) {
 	p := c.Proof.ScopedObservation
@@ -233,8 +232,7 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 		upstreams = append(upstreams, upstream{*c.DatabaseOwner, &result.database})
 	}
 	privateFiles := []string{c.Proof.Listen.KeyFile, c.WAL.Owner.TLS.KeyFile, c.Database.DSNFile,
-		p.Receipt.SeedFile, p.BearerFile}
-	privateFiles = append(privateFiles, c.Vault.nativeCredentialFiles()...)
+		p.Receipt.SeedFile, p.BearerFile, c.Proof.ControllerAuthority.TLS.KeyFile}
 	for _, upstream := range upstreams {
 		owner := upstream.address
 		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == c.Vault.Origin {
@@ -248,12 +246,8 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 			return result, guardPin, errors.New("scoped Vault projection requires distinct protected private credential files")
 		}
 	}
-	wal, err := c.WAL.Owner.TLS.Load()
-	if err != nil {
-		return result, guardPin, err
-	}
 	identities := []vaultRouteIdentity{
-		{&listener.Certificates[0], x509.ExtKeyUsageServerAuth}, {&wal.Certificates[0], x509.ExtKeyUsageClientAuth},
+		{listener, x509.ExtKeyUsageServerAuth}, {wal, x509.ExtKeyUsageClientAuth},
 	}
 	for _, upstream := range upstreams {
 		transport, err := loadWorkloadOwnerTransport(upstream.address, c.Timeout.Value(), peers...)
@@ -279,6 +273,7 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 		}
 		tlsPins[key] = true
 	}
+	proofSeparationPins := [][sha256.Size]byte{guardPin}
 	keys := []string{p.Proof.Key.PublicKey, p.Opening.PublicKey}
 	for _, step := range p.Opening.Steps {
 		keys = append(keys, step.PublicKey)
@@ -288,7 +283,11 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 		if !ok || tlsPins[key] {
 			return result, guardPin, errors.New("scoped Vault projection requires separate receipt, proof and TLS keys")
 		}
+		proofSeparationPins = append(proofSeparationPins, key)
 	}
+	result.checkControllerIdentity = controllerProofIdentitySeparation(
+		append(peers, c.Proof.ControllerAuthority.PeerURI), identities, proofSeparationPins...,
+	)
 	return result, guardPin, nil
 }
 

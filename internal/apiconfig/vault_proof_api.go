@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -46,7 +47,7 @@ func (a *vaultProofAuthority) current(ctx context.Context, q vaultProofRequest) 
 
 // Enrollment belongs to the API. Keep SQL credentials out of the controller
 // and bind the read-only observation to the same live selection on both sides.
-func (a *workloadObservationAPI) serveVaultProof(w http.ResponseWriter, r *http.Request) {
+func (a *workloadObservationAPI) serveVaultProof(w http.ResponseWriter, r *http.Request, scopedCaller string) {
 	if a.proof == nil || r.ProtoMajor != 2 || r.TLS.NegotiatedProtocol != "h2" {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -66,17 +67,30 @@ func (a *workloadObservationAPI) serveVaultProof(w http.ResponseWriter, r *http.
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	var identity deliveryObservationTask
+	if scopedCaller != "" {
+		var allowed bool
+		identity, allowed = a.scopedProofIdentityTask(r.TLS.PeerCertificates[0], scopedCaller, q)
+		if !allowed {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	} else if q.SlotSHA256 != ([sha256.Size]byte{}) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	ctx, cancel := context.WithDeadline(r.Context(), q.ExpiresAt)
 	defer cancel()
 	stop := context.AfterFunc(a.lifetime, cancel)
 	defer stop()
 	before, ok := a.proof.current(ctx, q)
-	if !ok || a.lifetime.Err() != nil {
+	if !ok || a.lifetime.Err() != nil || (scopedCaller != "" && !a.confirmScopedProofIdentity(ctx, identity)) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	out, err := publishedInfrastructure(ctx, a.tasks, infrastructureRequest{Operation: controlVaultProof, VaultProof: &q}, nil)
-	if err != nil || out.VaultProof == nil || !out.VaultProof.matches(q, time.Now()) {
+	if err != nil || out.VaultProof == nil || !out.VaultProof.matches(q, time.Now()) ||
+		(scopedCaller != "" && !a.confirmScopedProofIdentity(ctx, identity)) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
