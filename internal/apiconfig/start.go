@@ -71,7 +71,7 @@ func OpenInstalledRuntime(ctx context.Context, path string, kubernetes bool) (*a
 
 func (config Config) openRuntime(ctx context.Context, owners InstalledAuthorities) (_ *apiruntime.Runtime, _ func() error, err error) {
 	var tasks *controlpull.Queue
-	if config.CNPGKindWriterFence != nil || config.Runtime.Victoria != nil {
+	if config.CNPGKindWriterFence != nil || config.Runtime.Victoria != nil || config.WorkloadObservations != nil {
 		tasks, err = controlpull.Listen(ctx, infrastructureSocket)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open local infrastructure API: %w", err)
@@ -119,6 +119,9 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	projection, effectPeer, err := config.loadVaultProjectionAuthority(loaded)
 	if err != nil {
 		return nil, nil, err
+	}
+	if err := config.attachWorkloadObservations(ctx, projection, tasks); err != nil {
+		return nil, nil, fmt.Errorf("configure infrastructure workload observations: %w", err)
 	}
 	if err := config.attachCNPGKindWriterFence(ctx, projection, tasks); err != nil {
 		return nil, nil, fmt.Errorf("configure Kind CNPG writer fence: %w", err)

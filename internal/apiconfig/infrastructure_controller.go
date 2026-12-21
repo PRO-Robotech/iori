@@ -30,12 +30,14 @@ const (
 	controlGuard         = "guard-peer"
 	controlFence         = "writer-fence"
 	controlTenant        = "log-tenant"
+	controlWorkload      = "workload-observation"
 )
 
 // The controller derives endpoints, Kubernetes objects and credentials from
 // its own mounts. Incoming tasks cannot select another object or address.
 type infrastructureRequest struct {
-	Profile                       *cnpgProfileRequest `json:",omitempty"`
+	Workload                      *workloadFactRequest `json:",omitempty"`
+	Profile                       *cnpgProfileRequest  `json:",omitempty"`
 	Operation                     string
 	ServingPin, PeerPin           [sha256.Size]byte
 	Query                         *dbordereffect.CNPGWriterGuardFenceQuery
@@ -44,7 +46,8 @@ type infrastructureRequest struct {
 }
 
 type infrastructureResult struct {
-	Profile                           *cnpgProfilePublication `json:",omitempty"`
+	Workload                          *workloadFactPublication `json:",omitempty"`
+	Profile                           *cnpgProfilePublication  `json:",omitempty"`
 	Operation                         string
 	Serving, Reader, Verifier, Target [sha256.Size]byte
 	Epoch                             *cnpgKindWriterFenceEpoch
@@ -54,6 +57,7 @@ type infrastructureResult struct {
 }
 
 type infrastructureReconciler struct {
+	workloads   *workloadFactReconciler
 	fence       *cnpgFenceController
 	registryUID string
 	tenant      observabilityhttp.TenantResolver
@@ -73,7 +77,7 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 	var cfg Config
 	// Do not resolve the server's key or credential references in this process.
 	if decodeConfig(raw, &cfg) != nil || cfg.Version != 1 || cfg.InstallationID != "iori-mvp" ||
-		(cfg.CNPGKindWriterFence == nil && cfg.Runtime.Victoria == nil) {
+		(cfg.CNPGKindWriterFence == nil && cfg.Runtime.Victoria == nil && cfg.WorkloadObservations == nil) {
 		return dborderowner.ErrInvalid
 	}
 	ctx, stop := context.WithCancel(ctx)
@@ -99,6 +103,25 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 			return err
 		}
 		defer controller.fence.stop()
+	}
+	if cfg.WorkloadObservations != nil {
+		scope, err := cfg.workloadObservationScope()
+		if err != nil {
+			return err
+		}
+		roots, err := LoadRoots(mount + "kube-ca.crt")
+		if err != nil {
+			return err
+		}
+		reader, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
+			ClusterID: scope.Cluster, Origin: "https://kubernetes.default.svc", RootCAs: roots,
+			Credentials: effectTokenFile(mount+"token", true), Timeout: workloadFactLifetime,
+		})
+		if err != nil {
+			return err
+		}
+		defer reader.CloseIdleConnections()
+		controller.workloads = &workloadFactReconciler{scope: scope, physical: reader.Read, node: reader.ReadNodeUID}
 	}
 	if v := cfg.Runtime.Victoria; v != nil {
 		roots, err := LoadRoots(mount + "kube-ca.crt")
@@ -134,11 +157,24 @@ func confirmDuringReconciliation(ctx context.Context, installation string, finge
 
 func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, confirm controlpull.Confirm) ([]byte, error) {
 	var q infrastructureRequest
-	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (q.Profile != nil) != (q.Operation == controlProfile) || (confirm != nil) != (q.Operation == controlFence) {
+	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (q.Profile != nil) != (q.Operation == controlProfile) ||
+		(q.Workload != nil) != (q.Operation == controlWorkload) || (confirm != nil) != (q.Operation == controlFence) {
 		return nil, dborderowner.ErrDenied
 	}
 	result := infrastructureResult{Operation: q.Operation}
 	var empty [sha256.Size]byte
+	if q.Operation == controlWorkload {
+		if c.workloads == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
+			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {
+			return nil, dborderowner.ErrDenied
+		}
+		publication, err := c.workloads.observe(ctx, *q.Workload)
+		if err != nil {
+			return nil, err
+		}
+		result.Workload = &publication
+		return json.Marshal(result)
+	}
 	if q.Operation == controlTenant {
 		if c.tenant == nil || q.RegistryUID == "" || q.RegistryUID != c.registryUID || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
 			!jwsv1.ValidID(q.Account) || !jwsv1.ValidID(q.Project) || !jwsv1.ValidID(q.Application) {

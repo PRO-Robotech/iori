@@ -1,5 +1,5 @@
 diff --git a/deploy/iori/README.md b/deploy/iori/README.md
-index 5562bf9acef70d7f2840ddf03492466f181cd88e..d04d60f7cd12ea94440f476a21dabb7804862cc9 100644
+index 5562bf9acef70d7f2840ddf03492466f181cd88e..62b410034f7dcc5a98c2b192e10f022e40bd0987 100644
 --- a/deploy/iori/README.md
 +++ b/deploy/iori/README.md
 @@ -5,8 +5,8 @@
@@ -70,7 +70,16 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d04d60f7cd12ea94440f476a21dabb78
 
  В конфигурации задайте `vault.origin` и `kaname.audience` равными `https://openbao.prt-openbao.svc.cluster.local:8200`. Укажите `kaname.iamAddress` с портом 9091 и `kaname.introspectionUrl` на порту 9097 сервиса `kaname-internal.prt-kaname.svc.cluster.local`. `projection.owner.origin` указывает на `https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443`. `wal.owner.origin` указывает на `https://iori-wal-owner.prt-iori.svc.cluster.local:443`, `wal.profile` — `kind-single-node`. Для обращений к сверке проекции и WAL внутри proxy используется `tls-iori-proxy-internal-client`. Профиль `walOwner.allowedCallers.proxy` проверяет его URI и SHA-256 SPKI.
 
-@@ -156,49 +170,11 @@ Iori подключается к `prt-envoy/public-gw` через секции `
+@@ -75,6 +89,8 @@ OpenBao Agent получает независимые ключи предпос
+
+ В `kindApplication` включены `proxy.workloadGuard.enabled` и `proxy.workloadDelivery.enabled`. Сервисы `iori-workload-delivery-owner` и `iori-vault-workload-route` обслуживает один контейнер `iori-proxy`. Для сверки барьера, правил выдачи и WAL этот процесс предъявляет `tls-iori-proxy-internal-client`. Его URI закреплён в `proxy.fence.readers.proxy`, `proxy.workloadGuard.planPolicyCallerUri` и `walOwner.allowedCallers.proxy.uri`. Для чтения назначения из API используется `tls-iori-proxy-to-api-client`. Его URI задан в `proxy.workloadGuard.targetCallerUri`.
+
++В объединённом Kind `iori-infrastructure-controller` независимо от автора Deployment подтверждает состояние ограждения и UID узла. Чарт берёт имя узла из `kindApplication.nodeName`. Читатель ограждения использует клиентское удостоверение `tls-iori-proxy-to-api-client` и защищённый маршрут `iori-api-projection:11443`. Профиль ограждения работает без токена Kubernetes. [Порядок чтения и проверки полномочий](../../docs/deployment/kubernetes-readback.md#проверка-открытого-fence-при-синхронизации-acl)
++
+ Для нативных Deployment передайте `nativeWorkloadRuntimeClass.name` и `nativeWorkloadRuntimeClass.handler` основному релизу `prt-iori/iori`. Выберите имя, свободное в кластере, и CRI handler, доступный на каждом узле размещения. Этот релиз создаёт `RuntimeClass` и передаёт его имя контроллеру, обоим профилям Vault Projection и профилям Guard и Delivery. В каждом `render` установите `readOnlyRootFilesystem: true`. Опустите `runtimeClassName` в этих блоках или укажите то же имя. Для закреплённого одноузлового Kind подходит штатный `runc`. [Конфигурация containerd в Kind v0.32.0](https://github.com/kubernetes-sigs/kind/blob/v0.32.0/images/base/files/etc/containerd/config.toml#L13-L22)
+
+ В `proxy.workloadGuard.configurationJSON` передайте профиль `openbao-workload` с `nativeObservation`. Используйте профиль подготовки плана в `proof.profileId` и `proof.profileDigest`, а в `vault.openBao` — JWT mount `iori-workload`, роль `kaname` и её ревизию. `callerUri` закрепляет SPIFFE URI клиента доставки с суффиксом `/ns/prt-iori/sa/iori-proxy-internal`. Аудитория доказательства — `https://iori-vault-workload-route.prt-iori.svc.cluster.local:443`. Закрепите публичный ключ подписи свидетельств Pod в `nativeObservation.witnessPublicKey`, конфигурацию рендера, аудиторию исходного токена и CA слушателя доставки. Для стандартного Kind опустите `registry` в `nativeObservation` и в `nativeWorkloads` профилей проекции. Helm подключит CA и удостоверение чтения из установленного релиза материалов Zot. Для `nativeObservation.fence`, `target` и `projection` передайте точные TLS-идентичности читателей. Чарт подставит адреса сервисов, digest профиля проекции, API Kubernetes и подключения PostgreSQL.
+@@ -156,49 +172,11 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 
  ### Реестр заказов БД и подтверждение OpenBao
 
@@ -1680,10 +1689,77 @@ index 376f539b364210aefcc898bcc842daca33f2065a..67a29c3842f3c658f79c265cd672a995
 +{{- dict "config" ($config | mustToJson) "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_private-adapter.tpl b/deploy/iori/templates/_private-adapter.tpl
-index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b074902af7a 100644
+index a9d47b55bb97b03b4e35de455416e3ee005efbea..57f7e5707c1f566d330a7da29a1c10e10ce213dd 100644
 --- a/deploy/iori/templates/_private-adapter.tpl
 +++ b/deploy/iori/templates/_private-adapter.tpl
-@@ -409,7 +409,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+@@ -228,6 +228,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+ {{- $name := "iori-workload-fence-readback" -}}
+ {{- $namespace := .Release.Namespace -}}
+ {{- $walOwner := .Values.walOwner | default dict -}}
++{{- $observationNode := include "iori.workloadFenceObservationNode" . -}}
+ {{- if not (and $walOwner.enabled (eq (include "iori.walOwnerWorkload" .) "iori-proxy")
+                (hasKey ($walOwner.allowedCallers | default dict) "proxy")) -}}
+   {{- fail "proxy.fence requires the local WAL owner and the pinned internal proxy caller" -}}
+@@ -281,8 +282,12 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+   {{- if $files -}}{{- fail "OpenBao proxy.fence rejects inline materialFiles" -}}{{- end -}}
+   {{- $database := include "iori.baoAdapterDatabase" (dict "root" . "role" "workload-fence-reader" "mount" $mount) | fromJson -}}
+   {{- $files = dict "fence.dsn" $database.dsn -}}
++  {{- $leaves := dict "tls" "iori-proxy-server" "wal-client" "iori-proxy-internal-client" -}}
++  {{- if $observationNode -}}
++    {{- $_ := set $leaves "api-client" "iori-proxy-to-api-client" -}}
++  {{- end -}}
+   {{- $sources = concat $database.sources (include "iori.baoProxyTLS" (dict "root" .
+-      "leaves" (dict "tls" "iori-proxy-server" "wal-client" "iori-proxy-internal-client")
++      "leaves" $leaves
+       "authorities" (dict "client-ca.crt" "proxy-client" "wal-ca.crt" "backend-servers")) | fromJsonArray) -}}
+   {{- $materialKind = "ConfigMap" -}}
+ {{- else -}}
+@@ -301,10 +306,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+   {{- end -}}
+   {{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "fence" "mount" $mount) | fromJsonArray -}}
+ {{- end -}}
+-{{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
+ {{- $listen := dict "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount)
+                     "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
+-{{- $kubernetes := dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount) "tokenFile" (printf "%s/kube-token" $mount) -}}
+ {{- $db := dict "dsnFile" (printf "%s/fence.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount) -}}
+ {{- $walTLS := dict "certificateFile" (printf "%s/wal-client.crt" $mount) "keyFile" (printf "%s/wal-client.key" $mount)
+                     "caFile" (printf "%s/wal-ca.crt" $mount) -}}
+@@ -312,15 +315,29 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+                  "owner" (dict "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local:443" "peerUri" $walPeerURI "tls" $walTLS) -}}
+ {{- $install := dict "clusterId" $fence.clusterId "systemAccountId" $fence.systemAccountId "readerUris" $readerURIs -}}
+ {{- $cfg := dict "version" 1 "installationId" .Values.installationId "targetId" $fence.targetId "timeout" "3s"
+-                  "kubernetes" $kubernetes "listener" (dict "listen" $listen)
++                  "listener" (dict "listen" $listen)
+                   "fence" (dict "controllerId" $fence.controllerId "install" $install "database" $db "wal" $wal) -}}
+ {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name)) -}}
+ {{- $walPeer := dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" . | fromJson)) -}}
+-{{- $egress := concat $api.egress (list
++{{- $egress := list
+   (dict "to" (list $postgresPeer) "ports" (list (dict "protocol" "TCP" "port" 5432)))
+-  (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int))))) -}}
++  (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int)))) -}}
++{{- if $observationNode -}}
++  {{- $apiTLS := dict "caFile" (printf "%s/wal-ca.crt" $mount) "certificateFile" (printf "%s/api-client.crt" $mount)
++                       "keyFile" (printf "%s/api-client.key" $mount) -}}
++  {{- $owner := dict "origin" "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
++                     "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" $apiTLS -}}
++  {{- $_ := set $cfg "controllerObservations" (dict "nodeName" $observationNode "owner" $owner) -}}
++  {{- $apiPeer := dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-api" | fromJson)) -}}
++  {{- $egress = append $egress (dict "to" (list $apiPeer) "ports" (list (dict "protocol" "TCP" "port" 11443))) -}}
++{{- else -}}
++  {{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
++  {{- $_ := set $cfg "kubernetes" (dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount)
++                        "tokenFile" (printf "%s/kube-token" $mount)) -}}
++  {{- $egress = concat $api.egress $egress -}}
++{{- end -}}
+ {{- dict "name" $name "mode" "kubernetes" "image" .Values.proxy.image "revision" $revision "mount" $mount
+-          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true
++          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" (empty $observationNode)
+           "materialKind" $materialKind "tlsLeaf" (ternary "tls-iori-proxy-server" "" $openBao)
+           "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
+ {{- end -}}
+@@ -409,7 +426,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
    {{- $revision = $wal.revision -}}
    {{- $runtime := deepCopy $wal -}}
    {{- $_ := set $runtime "image" $image -}}
@@ -1694,7 +1770,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
    {{- $profiles = append $profiles $runtime -}}
  {{- else -}}
    {{- $image = (first $profiles).image -}}
-@@ -440,6 +442,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+@@ -440,6 +459,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
  {{- $ports := list -}}
  {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
  {{- $volumes := list -}}
@@ -1708,7 +1784,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
  {{- $listeners := list -}}
  {{- $pullSecrets := list -}}
  {{- $egress := list -}}
-@@ -517,6 +526,10 @@ metadata:
+@@ -517,6 +543,10 @@ metadata:
    namespace: {{ $namespace | quote }}
  spec:
    type: ClusterIP
@@ -1719,7 +1795,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
    selector: {{ $selector | toYaml | nindent 4 }}
    ports:
      - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
-@@ -534,6 +547,13 @@ spec:
+@@ -534,6 +564,13 @@ spec:
    {{- $sources := include "iori.privateAdapterSources" (dict "profile" $database "material" $material) | fromJsonArray -}}
    {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
    {{- $mounts = append $mounts (dict "name" $mode "mountPath" $database.mount "readOnly" true) -}}
@@ -1733,7 +1809,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
    {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $database.mount)) -}}
    {{- $ports = append $ports (dict "name" "db-metadata" "containerPort" ($database.port | int) "protocol" "TCP") -}}
    {{- $egress = concat $egress $database.egress }}
-@@ -608,9 +628,15 @@ spec:
+@@ -608,9 +645,15 @@ spec:
  {{- if $wal -}}
    {{- $genesis := $wal.genesis | toJson -}}
    {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
@@ -1750,7 +1826,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
  ---
  apiVersion: v1
  kind: ConfigMap
-@@ -714,6 +740,9 @@ spec:
+@@ -714,6 +757,9 @@ spec:
      {{- end }}
    egress:
      {{- $egress | uniq | toYaml | nindent 4 }}
@@ -1760,7 +1836,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
      {{- if and (or $ingressPorts $fence) (not $proof) }}
      - to:
          - namespaceSelector:
-@@ -761,7 +790,7 @@ spec:
+@@ -761,7 +807,7 @@ spec:
        {{- with $pullSecrets }}
        imagePullSecrets: {{ . | uniq | toYaml | nindent 8 }}
        {{- end }}
@@ -1769,7 +1845,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
        initContainers:
          {{- if $openBaoAgent }}
          {{- list $openBaoAgent.container | toYaml | nindent 8 }}
-@@ -769,18 +798,12 @@ spec:
+@@ -769,18 +815,12 @@ spec:
          {{- if $databaseV2Agent }}
          {{- list $databaseV2Agent.container | toYaml | nindent 8 }}
          {{- end }}
@@ -1789,7 +1865,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
            {{- if (.Values.kindApplication | default dict).enabled }}
            env:
              - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
-@@ -798,7 +821,7 @@ spec:
+@@ -798,7 +838,7 @@ spec:
            startupProbe:
              tcpSocket: {port: {{ $readyPort }}}
              periodSeconds: 2
@@ -1798,7 +1874,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
            readinessProbe:
              tcpSocket: {port: {{ $readyPort }}}
              periodSeconds: 5
-@@ -823,8 +846,8 @@ spec:
+@@ -823,8 +863,8 @@ spec:
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
          {{- end }}
@@ -1809,6 +1885,16 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..155d5fcab0324f9c0b7526a5ada88b07
          {{- end }}
          {{- $volumes | toYaml | nindent 8 }}
  {{- if $route }}
+@@ -860,7 +900,9 @@ kind: ClusterRole
+ metadata:
+   name: iori-workload-observer
+ rules:
++  {{- if not $fence.config.controllerObservations }}
+   - {apiGroups: [""], resources: [nodes], verbs: [get]}
++  {{- end }}
+   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
+   - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
+ ---
 diff --git a/deploy/iori/templates/_vault-projection.tpl b/deploy/iori/templates/_vault-projection.tpl
 index fd8877518cf065bb4ab9d6657a30155697255d1e..6440bb1cf511f3f140867fad528c2467b1eeb83a 100644
 --- a/deploy/iori/templates/_vault-projection.tpl
@@ -1894,6 +1980,24 @@ index 35b6fddef3912c80336c8619566cefce24d4fdc5..9222f887c30aa37c8ff3b98dc84177eb
  {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
      "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
  {{- if not $bao -}}
+diff --git a/deploy/iori/templates/_workload-observation.tpl b/deploy/iori/templates/_workload-observation.tpl
+index 617fe6180f7e7526492139636121a69d8c267678..43435d76ef491e37b9c350a47d900fa2049c4e67 100644
+--- a/deploy/iori/templates/_workload-observation.tpl
++++ b/deploy/iori/templates/_workload-observation.tpl
+@@ -1,3 +1,13 @@
++{{- define "iori.workloadFenceObservationNode" -}}
++{{- if and (.Values.kindApplication | default dict).enabled (include "iori.kindUnifiedWALInstallation" .)
++            (include "iori.singleReleaseKindDatabase" .) .Values.api.baoCertificates.enabled .Values.proxy.workloadObservation.enabled -}}
++  {{- if not (and .Values.proxy.fence.enabled .Values.vaultProjection.enabled) -}}
++    {{- fail "the unified Kind workload fence requires the API projection and proxy fence listeners" -}}
++  {{- end -}}
++  {{- required "the unified Kind workload fence requires kindApplication.nodeName" .Values.kindApplication.nodeName -}}
++{{- end -}}
++{{- end -}}
++
+ {{- define "iori.workloadObservationProfile" -}}
+ {{- $root := .root -}}
+ {{- $values := $root.Values.proxy.workloadObservation -}}
 diff --git a/deploy/iori/templates/admin.yaml b/deploy/iori/templates/admin.yaml
 index 682caff0e594e584dc4097aa02df3015bea7190f..fbcc50e18e419380a827a09a3ec82304ed5e25ab 100644
 --- a/deploy/iori/templates/admin.yaml
@@ -1909,10 +2013,10 @@ index 682caff0e594e584dc4097aa02df3015bea7190f..fbcc50e18e419380a827a09a3ec82304
              {{- range $key, $value := $vars }}
              - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}
 diff --git a/deploy/iori/templates/api-materials.yaml b/deploy/iori/templates/api-materials.yaml
-index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d03942ec4 100644
+index 78372de8bdf22352b6b097610e55d474e6b8a75f..c2abd8288d029d2900c4d6b6eb7f9ec48c405a82 100644
 --- a/deploy/iori/templates/api-materials.yaml
 +++ b/deploy/iori/templates/api-materials.yaml
-@@ -6,6 +6,22 @@
+@@ -6,6 +6,28 @@
  {{- $keyMount := include "iori.openBaoKeysMount" . }}
  {{- $files := deepCopy $api.materialFiles }}
  {{- $config := mustFromJson (get $files "config.json") }}
@@ -1921,6 +2025,12 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d
 +{{- end }}
 +{{- if include "iori.apiCNPGKindWriterFenceEnabled" . }}
 +  {{- $_ := set $config "cnpgKindWriterFence" (include "iori.apiCNPGKindWriterFenceProfile" . | mustFromJson) }}
++{{- end }}
++{{- if hasKey $config "workloadObservations" }}
++  {{- fail "the unified Kind workload fence owns workloadObservations" }}
++{{- end }}
++{{- with include "iori.workloadFenceObservationNode" . }}
++  {{- $_ := set $config "workloadObservations" (dict "nodeName" .) }}
 +{{- end }}
 +{{- $withdrawal := include "iori.apiEnvironmentWithdrawal" . | mustFromJson }}
 +{{- if $withdrawal }}
@@ -1935,7 +2045,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d
  {{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
  {{- if $databaseStatus }}
    {{- $runtime := get $config "runtime" }}
-@@ -13,6 +29,13 @@
+@@ -13,6 +35,13 @@
      {{- fail "the installed database order status transport owns runtime.databaseOrderStatus" }}
    {{- end }}
    {{- $_ := set $runtime "databaseOrderStatus" $databaseStatus.api }}
@@ -1949,7 +2059,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d
  {{- else if and (include "iori.useProjectedPins" .) (hasKey (get $config "runtime" | default dict) "databaseOrderStatus") }}
    {{- fail "runtime.databaseOrderStatus requires an installed database order directory and API metadata owner" }}
  {{- end }}
-@@ -20,8 +43,32 @@
+@@ -20,8 +49,32 @@
    {{- fail "cliLogin in the API configuration requires the api.cliLogin Helm profile" }}
  {{- end }}
  {{- $nativeWorkloads := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $config }}
@@ -1982,7 +2092,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d
  {{- if hasKey $evidence "initialWorkloadReadback" }}
    {{- $profile := get $evidence "initialWorkloadReadback" }}
    {{- $placement := get (get $platform "placement" | default dict) "initialWorkload" | default dict }}
-@@ -138,6 +185,30 @@
+@@ -138,6 +191,30 @@
    {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" .) }}
    {{- $_ := set $nativeWorkloads "fence" $fence }}
  {{- end }}
@@ -2013,7 +2123,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d
  {{- range $field, $key := include "iori.kindRuntimeRings" . | fromJson }}
    {{- $file := printf "%s-v1.key" $key }}
    {{- if hasKey $config $field }}
-@@ -178,11 +249,7 @@
+@@ -178,11 +255,7 @@
  {{- if $publicationImage }}
    {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
    {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}
@@ -2027,7 +2137,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..82e25196c326767004913701da6c9f6d
    {{- if not (and (kindIs "map" $registration) $registration) }}
      {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
 diff --git a/deploy/iori/templates/api.yaml b/deploy/iori/templates/api.yaml
-index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a3570ca21220 100644
+index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5fdf7b524 100644
 --- a/deploy/iori/templates/api.yaml
 +++ b/deploy/iori/templates/api.yaml
 @@ -11,15 +11,13 @@
@@ -2048,19 +2158,20 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
  {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
  {{- $identity := dict "root" . "cliLogin" $cliLogin }}
  {{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
-@@ -67,6 +65,11 @@
+@@ -67,6 +65,12 @@
  {{- if .Values.admin.enabled }}
    {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
  {{- end }}
 +{{- $imageImports := (.Values.kindApplication | default dict).enabled }}
 +{{- $infrastructureController := or $cnpgWriterFence $imageImports }}
++{{- $workloadObservationNode := include "iori.workloadFenceObservationNode" . }}
 +{{- if $imageImports }}
 +  {{- $lanes = append $lanes (dict "name" "image-imports" "port" 18443) }}
 +{{- end }}
  {{- $ingress := list }}
  {{- range $lanes }}
    {{- $sources := list }}
-@@ -87,6 +90,28 @@
+@@ -87,6 +91,28 @@
      {{- if include "iori.kindNativeDatabaseOrders" $ }}
        {{- $sources = append $sources (include "iori.cnpgQualificationCapturePeer" $ | mustFromJson) }}
      {{- end }}
@@ -2089,7 +2200,33 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
    {{- end }}
    {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
      {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}
-@@ -165,26 +190,10 @@ spec:
+@@ -108,6 +134,25 @@ metadata:
+   name: {{ $serviceAccount | quote }}
+   namespace: {{ .Release.Namespace | quote }}
+ automountServiceAccountToken: false
++{{- if $workloadObservationNode }}
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: ClusterRole
++metadata:
++  name: iori-workload-fence-observations
++rules:
++  - {apiGroups: [""], resources: [nodes], resourceNames: [{{ $workloadObservationNode | quote }}], verbs: [get]}
++  - {apiGroups: [""], resources: [namespaces, serviceaccounts], verbs: [get]}
++  - {apiGroups: [apps], resources: [deployments], verbs: [get]}
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: ClusterRoleBinding
++metadata:
++  name: iori-workload-fence-observations
++roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-fence-observations}
++subjects:
++  - {kind: ServiceAccount, name: {{ $serviceAccount | quote }}, namespace: {{ .Release.Namespace | quote }}}
++{{- end }}
+ ---
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+@@ -165,26 +210,10 @@ spec:
        {{- end }}
        initContainers:
          {{- list $agent.container | toYaml | nindent 8 }}
@@ -2117,7 +2254,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
            securityContext: {{ $security | toYaml | nindent 12 }}
            resources:
              requests:
-@@ -211,6 +220,12 @@ spec:
+@@ -211,6 +240,12 @@ spec:
              - name: material
                mountPath: /var/run/iori/api
                readOnly: true
@@ -2130,7 +2267,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
              {{- list $agent.mount | toYaml | nindent 12 }}
              {{- if $cliLogin }}
              {{- range $mode := $cliLogin.modes }}
-@@ -243,16 +258,65 @@ spec:
+@@ -243,16 +278,65 @@ spec:
              periodSeconds: 5
              timeoutSeconds: 2
              failureThreshold: 2
@@ -2200,7 +2337,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
          {{- if $cliLogin }}
          {{- range $mode := $cliLogin.modes }}
          {{- $profile := get $cliLogin $mode }}
-@@ -282,6 +346,7 @@ spec:
+@@ -282,6 +366,7 @@ spec:
              sources:
                {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
  {{- range $lanes }}
@@ -2208,7 +2345,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
  ---
  apiVersion: v1
  kind: Service
-@@ -297,5 +362,9 @@ spec:
+@@ -297,5 +382,9 @@ spec:
        port: {{ .servicePort }}
        targetPort: {{ .name }}
        protocol: TCP
@@ -8347,6 +8484,41 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
 -                               "UnifiedWALRender.test_unified_wal_proxy_and_migration"))
 +                               "UnifiedWALRender.test_unified_wal_proxy_and_migration",
 +                               "UnifiedWALRender.test_unified_wal_uses_existing_assignment_controller"))
+diff --git a/deploy/iori/tests/workload_observation.py b/deploy/iori/tests/workload_observation.py
+index b4e76a4481bc159fe2ea99b0506e7341c6935737..54728793b41b47fe51f76e93a17fb85087e0138c 100644
+--- a/deploy/iori/tests/workload_observation.py
++++ b/deploy/iori/tests/workload_observation.py
+@@ -32,7 +32,9 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+         docs = self.render(self.observation_values(), release="iori")
+         spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+         self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
+-        self.assertEqual(spec["containers"][0]["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
++        self.assertEqual(spec["containers"][0]["args"], [
++            "proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller", "--wal-clients",
++        ])
+         volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
+         profile, *sources = volume["projected"]["sources"]
+         material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
+@@ -46,6 +48,19 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+         self.assertEqual(installed["database"], {"dsnFile": f"{MOUNT}/readback.dsn", "caFile": f"{MOUNT}/postgres-ca.crt"})
+         self.assertEqual(installed["fenceConfigFile"], "/var/run/iori/workload-fence-readback/config.json")
+         self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
++        fence = next(v["projected"]["sources"] for v in spec["volumes"] if v["name"] == "kubernetes")
++        fence_config = json.loads(docs["ConfigMap", fence[0]["configMap"]["name"]]["data"]["config.json"])
++        self.assertNotIn("controllerObservations", fence_config)
++        self.assertEqual(fence_config["kubernetes"], {
++            "origin": "https://10.96.0.1:443",
++            "caFile": "/var/run/iori/workload-fence-readback/kube-ca.crt",
++            "tokenFile": "/var/run/iori/workload-fence-readback/kube-token",
++        })
++        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}}, fence)
++        self.assertIn({"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}}, fence)
++        self.assertNotIn(("ClusterRole", "iori-workload-fence-observations"), docs)
++        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
++        self.assertNotIn("workloadObservations", api)
+         for role, service, port, port_name, peers in (
+             ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
+             ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),
 diff --git a/deploy/iori/values.yaml b/deploy/iori/values.yaml
 index 99f5cc05316ad25c4194c9a177b0945db24e4873..a0df5b14ca6bf43d8a4c73a5bba3cfedc538793e 100644
 --- a/deploy/iori/values.yaml
@@ -24724,18 +24896,31 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..563c65b3234aeafd02ed913324de055a
 -Для пакета, у которого SHA-256 файла `SHA256SUMS` равен `bf771b4a1815349958156ddb7294e163542a2067f830ffee3792b0594138d9a3`, ранее проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. В том прогоне было 59 сертификатов и 17 слушателей API и proxy.
 +Инвентарь закрепляет роль каждого сертификата, ожидаемый SAN и выходной Secret. Сертификатам двух издателей образов задано назначение `CodeSigning`. Для подписей API, контроллера, proxy и Kaname действуют отдельные проверки подписи и открытого ключа. Для TLS компоненты сверяют CA и ожидаемое имя или URI. [Профили выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml)
 diff --git a/docs/deployment/kubernetes-readback.md b/docs/deployment/kubernetes-readback.md
-index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..52a726b1d8ec00f92daf72a8dca2d0e6414750da 100644
+index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..71d80710f24e93ea730e6787f7ea750b5d0bc8e0 100644
 --- a/docs/deployment/kubernetes-readback.md
 +++ b/docs/deployment/kubernetes-readback.md
-@@ -1,5 +1,7 @@
+@@ -1,12 +1,17 @@
  # Чтение фактического состояния Deployment
 
 +В штатном профиле Kind чарт Iori связывает читателя ограждения и наблюдение workload с `iori-proxy`. Ниже описаны их проверки и интерфейсы отдельных адаптеров для площадок со своей поставкой. Готовность подтверждается для точной ревизии в конкретной установке. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон наблюдения](../../deploy/iori/templates/_workload-observation.tpl)
 +
  ## Проверка открытого fence при синхронизации ACL
 
- Включите `proxy.enabled` и `proxy.fence.enabled` в релизе Iori. Профиль задаёт установку, кластер, ID контроллера и его домашний Account, доверие к kube-apiserver и mTLS-удостоверения читателей. В `proxy.fence.readers.aclController` укажите URI ACL-контроллера. В `walOwner.allowedCallers.workloadFenceReadback` закрепите URI и SHA-256 SPKI отдельного клиентского сертификата для чтения WAL. Используйте образ `iori-adapter` того же SHA и digest, что и остальные адаптеры в `iori-proxy`.
-@@ -26,27 +28,13 @@ ACL-контроллер собирает окружения одного при
+-Включите `proxy.enabled` и `proxy.fence.enabled` в релизе Iori. Профиль задаёт установку, кластер, ID контроллера и его домашний Account, доверие к kube-apiserver и mTLS-удостоверения читателей. В `proxy.fence.readers.aclController` укажите URI ACL-контроллера. В `walOwner.allowedCallers.workloadFenceReadback` закрепите URI и SHA-256 SPKI отдельного клиентского сертификата для чтения WAL. Используйте образ `iori-adapter` того же SHA и digest, что и остальные адаптеры в `iori-proxy`.
++В объединённом профиле Kind чарт связывает `proxy.fence` с `workloadObservations` в API. Читатель доступен в `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений.
+
+-Читатель доступен внутри `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений. При запросе прокси берёт точный UID Deployment из подтверждённого снимка в `iori-postgres`. Он сверяет Namespace аккаунта, Deployment окружения и ServiceAccount приложения с Kubernetes. Если ограждение закрыто, есть незавершённая запись или снимок изменился во время чтения, прокси возвращает, что состояние подтвердить не удалось.
++1. `iori-proxy` читает подтверждённую запись в `iori-postgres` с ролью `iori_workload_fence_reader`. Запись определяет аккаунт, проект, приложение, окружение и UID конкретных Namespace и Deployment.
++2. С сертификатом `tls-iori-proxy-to-api-client` прокси вызывает `POST /internal/iori/v1/workload-observations` на `iori-api-projection:11443`. На этом маршруте действует TLS 1.3 с проверкой клиентской цепочки и SPIFFE URI. Клиент, изменяющий Deployment, на маршрут не допущен.
++3. Через локальный Unix-сокет API передаёт запрос `iori-infrastructure-controller`. Только этот контейнер в Pod API получает токен Kubernetes. Контроллер ограничивает выборку установленным кластером, размещением и пользовательским аккаунтом. Он читает Namespace, Deployment и ServiceAccount, затем повторно проверяет тот же Namespace. При выборке Ready Pod этот же контроллер подтверждает UID узла по имени `kindApplication.nodeName`. В RBAC чтение Node ограничено этим именем.
++4. Контроллер возвращает только идентификаторы и состояние ограждения либо UID узла. Каждый ответ связан с содержимым запроса, случайным идентификатором и сроком до трёх секунд. Прокси повторно читает журнал. При смене записи, недоступности контроллера или просрочке состояние остаётся неподтверждённым. Предыдущий ответ не переиспользуется. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
+
+-Для чтения используются отдельная роль PostgreSQL `iori_workload_fence_reader` и проецируемый токен ServiceAccount прокси с правом `get` на Namespace, Deployment и ServiceAccount. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
++У профиля `iori-workload-fence-readback` в этой установке нет проекции токена Kubernetes. Профиль `workloadGuard` пока использует свою проекцию для проверки Pod, ReplicaSet и материалов запуска. Отдельные установки с прямым чтением Kubernetes задают `kubernetes` вместо `controllerObservations`. Загрузчик отвергает сочетание двух источников в одном профиле.
+
+ Для `deployment.managedAcl` контроллер ACL читает декларацию через свой существующий mTLS-клиент `runtime`. Приватный `POST /v1/read-workload-vault-target` проверяет зарегистрированную область workload и `targetId` в `workloadEnrollments`. Iori перепроверяет регистрацию Kaname и текущую ревизию назначения. Доверенный клиент получает каноническую декларацию только своего закреплённого Environment, сверяет её дайджест и выбирает зарегистрированный компонент. Допуск субъекта workload к значениям по-прежнему решается через проверку конкретных привязок в Kaname.
+
+@@ -26,27 +31,13 @@ ACL-контроллер собирает окружения одного при
 
  `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
 
@@ -24767,7 +24952,7 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..52a726b1d8ec00f92daf72a8dca2d0e6
 
  Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 
-@@ -64,30 +52,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
+@@ -64,30 +55,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
 
  ## Источник статуса Deployment без маршрута
 

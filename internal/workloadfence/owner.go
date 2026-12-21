@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
@@ -26,7 +28,6 @@ const (
 var (
 	identityPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 	digestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	accountPattern  = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
 )
 
 type GateAction string
@@ -213,7 +214,7 @@ func NewInstallationOpenFenceReader(installation, target, controller, cluster, s
 	journal fenceSnapshotReader, physical func(context.Context, Key, Object) (ObjectState, error),
 ) (*OpenFenceReader, error) {
 	if !jwsv1.ValidID(installation) || !jwsv1.ValidID(target) || !jwsv1.ValidID(controller) ||
-		!jwsv1.ValidID(cluster) || !accountPattern.MatchString(systemAccount) || journal == nil || physical == nil {
+		!jwsv1.ValidID(cluster) || !ids.IsValid(systemAccount, "acc") || journal == nil || physical == nil {
 		return nil, ErrInvalid
 	}
 	return &OpenFenceReader{
@@ -225,7 +226,13 @@ func NewInstallationOpenFenceReader(installation, target, controller, cluster, s
 func (r *OpenFenceReader) Key() Key { return r.key }
 
 func (r *OpenFenceReader) AllowsAddress(address store.Address) bool {
-	return accountPattern.MatchString(address.AccountID) && address.AccountID != r.systemAccount &&
+	return AllowsInstallationAddress(r.systemAccount, address)
+}
+
+// AllowsInstallationAddress applies the same tenant boundary to the journal
+// reader and to the controller that observes physical workload objects.
+func AllowsInstallationAddress(systemAccount string, address store.Address) bool {
+	return ids.IsValid(systemAccount, "acc") && ids.IsValid(address.AccountID, "acc") && address.AccountID != systemAccount &&
 		jwsv1.ValidID(address.ProjectID) && jwsv1.ValidApplicationID(address.ApplicationID) &&
 		jwsv1.ValidEnvironmentID(address.EnvironmentID)
 }
@@ -260,11 +267,9 @@ func (r *OpenFenceReader) Observe(ctx context.Context, address store.Address, pa
 	}
 	physical := func(ctx context.Context) (ObjectState, error) {
 		result, err := r.physical(ctx, key, object)
-		identity = WorkloadIdentity{
-			ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID,
-			DeploymentUID: object.UID, ServiceAccountUID: result.ServiceAccountUID,
-		}
-		if err != nil || !validObjectState(result, object) || !identity.Valid() {
+		var valid bool
+		identity, valid = result.InstallationIdentity(object)
+		if err != nil || !valid {
 			return ObjectState{}, ErrUnavailable
 		}
 		return result, nil
@@ -416,6 +421,17 @@ func (o *Owner) observeObject(ctx context.Context) (ObjectState, error) {
 
 func (o *Owner) validObjectState(state ObjectState) bool {
 	return validObjectState(state, o.object)
+}
+
+// InstallationIdentity checks the same object and lifetime constraints at
+// the infrastructure publication boundary and at the surrounding WAL reads.
+func (s ObjectState) InstallationIdentity(object Object) (WorkloadIdentity, bool) {
+	identity := WorkloadIdentity{ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID,
+		DeploymentUID: object.UID, ServiceAccountUID: s.ServiceAccountUID}
+	if !validObjectState(s, object) || !identity.Valid() {
+		return WorkloadIdentity{}, false
+	}
+	return identity, true
 }
 
 func validObjectState(state ObjectState, object Object) bool {

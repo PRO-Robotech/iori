@@ -104,7 +104,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(bindings, [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["rolebindings"],
                                      "resourceNames": [JOB_WRITER], "verbs": ["get", "patch", "create"]}])
 
-        profiles = {"controller": controller}
+        profiles = {"controller": controller,
+                    "fence-infrastructure": json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])}
         connections = rendered["ConfigMap", "iori-wal-postgres-connections"]["data"]
         for role, service in (("primary", "rw"), ("standby", "ro")):
             self.assertEqual(connections[f"genesis-{role}.dsn"],
@@ -115,6 +116,9 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
             if kind != "ConfigMap" or not name.startswith("iori-") or "config.json" not in obj.get("data", {}):
                 continue
             cfg = json.loads(obj["data"]["config.json"])
+            if name.startswith("iori-workload-fence-readback-material-"):
+                self.assertNotIn("fence-api", profiles)
+                profiles["fence-api"] = cfg
             if cfg.get("controllerObservations") is True:
                 self.assertNotIn("wal-api", profiles)
                 profiles["wal-api"] = cfg
@@ -125,7 +129,9 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 profiles["proof"] = cfg
             if cfg.get("nativeObservation", {}).get("job"):
                 profiles["delivery" if cfg.get("jobIssuance") else "guard"] = cfg
-        self.assertEqual(set(profiles), {"controller", "proof", "guard", "delivery", "wal-api", "wal-genesis"})
+        self.assertEqual(set(profiles), {"controller", "proof", "guard", "delivery", "fence-api",
+                                         "fence-infrastructure", "wal-api", "wal-genesis"})
+        self.verify_workload_fence_observation(rendered, profiles)
         proxy_job = profiles["proof"]["proof"]["nativeJobs"]
         activation = proxy_job["activation"]
         self.assertEqual(proxy_job["kubernetesVersion"], owner["native"]["kubernetesVersion"])
@@ -147,6 +153,82 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 for source_type, source in entry.items()
                 for item in source.get("items", []) if item["path"] == "job-admission-ca.crt"]
 
+    def verify_workload_fence_observation(self, rendered, profiles):
+        node = profiles["wal-genesis"]["nodeName"]
+        fence = profiles["fence-api"]
+        mount = "/var/run/iori/workload-fence-readback"
+        self.assertNotIn("kubernetes", fence)
+        self.assertEqual(fence["controllerObservations"], {"nodeName": node, "owner": {
+            "origin": "https://iori-api-projection.prt-iori.svc.cluster.local:11443",
+            "peerUri": "spiffe://iori-kind.local/owners/iori-api",
+            "tls": {"caFile": f"{mount}/wal-ca.crt", "certificateFile": f"{mount}/api-client.crt",
+                    "keyFile": f"{mount}/api-client.key"},
+        }})
+        self.assertEqual(set(fence["fence"]["install"]["readerUris"]), {
+            "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy",
+            "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy",
+            "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
+        })
+        proxy = rendered["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        volumes = {v["name"]: v for v in proxy["volumes"]}
+        sources = volumes["kubernetes"]["projected"]["sources"]
+        self.assertFalse(any("serviceAccountToken" in source for source in sources))
+        self.assertFalse(any(item["path"] in {"kube-token", "kube-ca.crt"} for source in sources
+                             for ref in source.values() for item in ref.get("items", [])))
+        self.assertIn({"secret": {"name": "tls-iori-proxy-to-api-client", "items": [
+            {"key": "tls.crt", "path": "api-client.crt"}, {"key": "tls.key", "path": "api-client.key"},
+        ]}}, sources)
+        self.assertIn({"configMap": {"name": "trust-backend-servers", "items": [
+            {"key": "ca.crt", "path": "wal-ca.crt"},
+        ]}}, sources)
+        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
+                      volumes["openbao-workload"]["projected"]["sources"])
+        api_labels = {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}
+        self.assertIn({"to": [{"podSelector": {"matchLabels": api_labels}}],
+                       "ports": [{"protocol": "TCP", "port": 11443}]},
+                      rendered["NetworkPolicy", "iori-proxy"]["spec"]["egress"])
+        self.verify_infrastructure_workload_observations(rendered, node, kubernetes_mount="observations")
+
+    def verify_infrastructure_workload_observations(self, rendered, node, *, kubernetes_mount):
+        config = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertEqual(config["workloadObservations"], {"nodeName": node})
+        projection = config["vaultProjectionAuthority"]
+        self.assertIn("spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api", projection["callerUris"])
+        self.assertEqual(projection["listen"]["address"], ":11443")
+        self.assertEqual(rendered["Service", "iori-api-projection"]["spec"]["ports"], [
+            {"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"},
+        ])
+        api = rendered["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        volumes = {v["name"]: v for v in api["volumes"]}
+        tls = {(kind, ref["name"], item["key"], f'/var/run/iori/api/{item["path"]}')
+               for source in volumes["material"]["projected"]["sources"]
+               for kind, ref in source.items() for item in ref.get("items", [])}
+        self.assertIn(("secret", "tls-iori-api-server", "tls.crt", projection["listen"]["certificateFile"]), tls)
+        self.assertIn(("configMap", "trust-candidate-client", "ca.crt", projection["listen"]["clientCAFile"]), tls)
+        self.assertEqual(volumes["infrastructure-control-input"]["projected"]["sources"][0], {
+            "configMap": {"name": "iori-api-config", "items": [{"key": "config.json", "path": "config.json"}]},
+        })
+        proxy = rendered["Deployment", "iori-proxy"]["spec"]["template"]["metadata"]["labels"]
+        policy = rendered["NetworkPolicy", "iori-api"]["spec"]["ingress"]
+        self.assertTrue(any(all(proxy.get(k) == v for k, v in peer["podSelector"]["matchLabels"].items())
+                            for rule in policy if {"protocol": "TCP", "port": 11443} in rule["ports"]
+                            for peer in rule["from"] if "podSelector" in peer and "namespaceSelector" not in peer))
+        for component in api["containers"]:
+            self.assertEqual(any(m["name"] == kubernetes_mount for m in component["volumeMounts"]),
+                             component["name"] == "iori-infrastructure-controller")
+            self.assertIn("/run/iori/control", {m["mountPath"] for m in component["volumeMounts"]})
+        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
+                      volumes[kubernetes_mount]["projected"]["sources"])
+        role = "iori-workload-fence-observations"
+        self.assertEqual(rendered["ClusterRoleBinding", role]["subjects"], [
+            {"kind": "ServiceAccount", "name": api["serviceAccountName"], "namespace": "prt-iori"},
+        ])
+        self.assertEqual(rendered["ClusterRole", role]["rules"], [
+            {"apiGroups": [""], "resources": ["nodes"], "resourceNames": [node], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["namespaces", "serviceaccounts"], "verbs": ["get"]},
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"]},
+        ])
+
     def verify_job_observer_rbac(self, rendered, *, enabled):
         def cluster_rules(account):
             subject = {"kind": "ServiceAccount", "name": account, "namespace": "prt-iori"}
@@ -161,6 +243,15 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
 
         proxy = cluster_rules("iori-proxy")
         controller = cluster_rules("iori-controller")
+        self.assertEqual(rendered["ClusterRole", "iori-workload-observer"]["rules"], [
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]},
+            {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
+        ])
+        node = rendered["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"]
+        self.assertFalse(any(can_access(rule, "", "nodes", "get", node) for rule in proxy))
+        self.assertEqual([rule for rule in controller if can_access(rule, "", "nodes", "get", node)], [
+            {"apiGroups": [""], "resources": ["nodes"], "resourceNames": [node], "verbs": ["get"]},
+        ])
         for resource in JOB_WEBHOOK_RESOURCES:
             self.assertFalse(any(can_access(rule, "admissionregistration.k8s.io", resource, "get", JOB_WEBHOOK)
                                  for rule in proxy))
@@ -175,6 +266,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                                ("serviceaccounts", "iap-0123456789abcdefg"), ("serviceaccounts", "job-controller")):
             for rules in (proxy, controller):
                 self.assertTrue(any(can_access(rule, "", resource, "get", name) for rule in rules))
+        for rules in (proxy, controller):
+            self.assertTrue(any(can_access(rule, "apps", "deployments", "get", "ien-0123456789abcdefg") for rule in rules))
         self.assertTrue(any(can_access(rule, "authentication.k8s.io", "tokenreviews", "create") for rule in proxy))
 
     def verify_admission_coverage(self, rendered, activation, controller_ca_file):
@@ -229,6 +322,8 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
         original = self.render_database_qualification(values)
         self.verify_job_observer_rbac(original, enabled=True)
+        node = original["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"]
+        self.verify_infrastructure_workload_observations(original, node, kubernetes_mount="cnpg-writer-fence")
         original_delivery = self.delivery_config(original)
         self.assertNotIn("nativeJobMigration", original_delivery)
         no_migration_api = json.loads(original["ConfigMap", "iori-api-config"]["data"]["config.json"])

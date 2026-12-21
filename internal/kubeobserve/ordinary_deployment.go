@@ -46,10 +46,26 @@ func (r *RoutedDeploymentReader) Matches(clusterID, namespace string, namespaceU
 		*r.provenance.deployment == deployment && maps.Equal(r.provenance.matchLabels, labels)
 }
 
-// BindOrdinaryDeployment reuses the installation's pinned read-only client.
-// The scope comes from the active fence's independently checked native UIDs.
+// BindOrdinaryDeployment uses the pinned read-only client for standalone observation.
 func (r *ProfileIdentityReader) BindOrdinaryDeployment(key workloadfence.Key, object workloadfence.Object,
 	serviceAccountUID UID,
+) (*RoutedDeploymentReader, error) {
+	return r.bindOrdinaryDeployment(key, object, serviceAccountUID, nil)
+}
+
+// BindObservedDeployment uses the active fence's independently checked native
+// UIDs and obtains Node identities from the supplied observer.
+func (r *ProfileIdentityReader) BindObservedDeployment(key workloadfence.Key, object workloadfence.Object,
+	serviceAccountUID UID, node func(context.Context, string) (UID, error),
+) (*RoutedDeploymentReader, error) {
+	if node == nil {
+		return nil, ErrInvalidConfig
+	}
+	return r.bindOrdinaryDeployment(key, object, serviceAccountUID, node)
+}
+
+func (r *ProfileIdentityReader) bindOrdinaryDeployment(key workloadfence.Key, object workloadfence.Object,
+	serviceAccountUID UID, node func(context.Context, string) (UID, error),
 ) (*RoutedDeploymentReader, error) {
 	address := key.Address
 	if r == nil || r.http == nil || object.ClusterID != r.clusterID || object.Namespace != address.AccountID ||
@@ -72,7 +88,9 @@ func (r *ProfileIdentityReader) BindOrdinaryDeployment(key workloadfence.Key, ob
 		origin: r.origin, http: r.http, namespace: object.Namespace, namespaceUID: UID(object.NamespaceUID),
 		matchLabels: labels, credentials: r.credentials, timeout: r.timeout,
 	}}
-	return &RoutedDeploymentReader{provenance: provenance, clusterID: r.clusterID, containerName: "app", selector: selector}, nil
+	return &RoutedDeploymentReader{
+		provenance: provenance, clusterID: r.clusterID, containerName: "app", selector: selector, observedNode: node,
+	}, nil
 }
 
 // ListCandidatePods finds persisted Pods whose admission receipts may select
@@ -187,20 +205,32 @@ func (proof OrdinaryDeploymentProof) verifyPod(raw json.RawMessage) (string, err
 }
 
 func (r *RoutedDeploymentReader) readOrdinaryNodes(ctx context.Context, credential string, pods []RoutedDeploymentPod) error {
+	lookup := r.observedNode
+	if lookup == nil {
+		scope := r.provenance
+		lookup = func(ctx context.Context, name string) (UID, error) {
+			return readNodeUID(ctx, scope.http, scope.origin, credential, name)
+		}
+	}
 	nodes := make(map[string]UID)
 	for i := range pods {
 		pod := &pods[i]
-		if nodes[pod.NodeName] == "" {
-			node, err := r.provenance.readCoreIdentity(ctx, credential, "/api/v1/nodes/"+pod.NodeName, "Node")
+		uid, seen := nodes[pod.NodeName]
+		if !seen {
+			if !dnsSubdomain(pod.NodeName) {
+				return ErrInvalidResponse
+			}
+			var err error
+			uid, err = lookup(ctx, pod.NodeName)
 			if err != nil {
 				return err
 			}
-			if node.name != pod.NodeName || node.namespace != "" || node.deletionTimestamp != nil {
-				return ErrPodProvenanceMismatch
+			if !visibleASCII(string(uid), 512) {
+				return ErrInvalidResponse
 			}
-			nodes[pod.NodeName] = node.uid
+			nodes[pod.NodeName] = uid
 		}
-		pod.NodeUID = nodes[pod.NodeName]
+		pod.NodeUID = uid
 	}
 	return nil
 }

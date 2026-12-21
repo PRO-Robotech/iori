@@ -12,6 +12,12 @@
 {{- if include "iori.apiCNPGKindWriterFenceEnabled" . }}
   {{- $_ := set $config "cnpgKindWriterFence" (include "iori.apiCNPGKindWriterFenceProfile" . | mustFromJson) }}
 {{- end }}
+{{- if hasKey $config "workloadObservations" }}
+  {{- fail "the unified Kind workload fence owns workloadObservations" }}
+{{- end }}
+{{- with include "iori.workloadFenceObservationNode" . }}
+  {{- $_ := set $config "workloadObservations" (dict "nodeName" .) }}
+{{- end }}
 {{- $withdrawal := include "iori.apiEnvironmentWithdrawal" . | mustFromJson }}
 {{- if $withdrawal }}
   {{- $runtime := get $config "runtime" }}

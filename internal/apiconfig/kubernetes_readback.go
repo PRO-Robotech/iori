@@ -48,14 +48,15 @@ func (s deploymentReadbackScope) valid() bool {
 }
 
 type deploymentReadbackConfiguration struct {
-	Version        int                      `json:"version"`
-	InstallationID string                   `json:"installationId"`
-	TargetID       string                   `json:"targetId"`
-	Slot           *effectSlot              `json:"slot,omitempty"`
-	Kubernetes     samplerKubernetes        `json:"kubernetes"`
-	Timeout        Duration                 `json:"timeout"`
-	Listener       workloadReadbackListener `json:"listener"`
-	Fence          *deploymentFenceReadback `json:"fence,omitempty"`
+	Version                int                          `json:"version"`
+	InstallationID         string                       `json:"installationId"`
+	TargetID               string                       `json:"targetId"`
+	Slot                   *effectSlot                  `json:"slot,omitempty"`
+	Kubernetes             *samplerKubernetes           `json:"kubernetes,omitempty"`
+	ControllerObservations *workloadObservationEndpoint `json:"controllerObservations,omitempty"`
+	Timeout                Duration                     `json:"timeout"`
+	Listener               workloadReadbackListener     `json:"listener"`
+	Fence                  *deploymentFenceReadback     `json:"fence,omitempty"`
 }
 
 type deploymentFenceReadback struct {
@@ -162,17 +163,17 @@ func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, fun
 		}
 		return nil
 	}
-	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
-	if err != nil {
-		return nil, nil, err
-	}
 	if cfg.Fence != nil {
-		handler, release, err := cfg.openInstallationFence(ctx, roots)
+		handler, release, err := cfg.openInstallationFence(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
 		server.Handler = handler
 		return server, release, nil
+	}
+	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
+	if err != nil {
+		return nil, nil, err
 	}
 	slot := cfg.Slot
 	scope := deploymentReadbackScope{
@@ -216,8 +217,15 @@ func loadKubernetesReadbackConfiguration(path string) (deploymentReadbackConfigu
 	}
 	timeout := cfg.Timeout.Value()
 	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.TargetID) ||
-		timeout <= 0 || timeout > 3*time.Second || !validMaterialPath(cfg.Kubernetes.TokenFile) {
-		return cfg, errors.New("Kubernetes readback requires version 1, installation, target, token file and a timeout up to 3s")
+		timeout <= 0 || timeout > 3*time.Second {
+		return cfg, errors.New("Kubernetes readback requires version 1, installation, target and a timeout up to 3s")
+	}
+	if cfg.ControllerObservations != nil {
+		if _, err := cfg.observationScope(); err != nil {
+			return cfg, errors.New("installed workload observation requires only the registered API and its exact placement")
+		}
+	} else if cfg.Kubernetes == nil || !validMaterialPath(cfg.Kubernetes.TokenFile) {
+		return cfg, errors.New("direct Kubernetes readback requires a token file")
 	}
 	return cfg, nil
 }
@@ -255,9 +263,8 @@ func (cfg deploymentReadbackConfiguration) openFenceJournal(ctx context.Context)
 	return workloadfence.OpenPostgresReader(startup, database, wal)
 }
 
-func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Context, roots *x509.CertPool,
-) (http.Handler, func(), error) {
-	reader, release, err := cfg.openInstallationFenceReader(ctx, roots)
+func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Context) (http.Handler, func(), error) {
+	reader, _, release, err := cfg.openInstallationFenceReader(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -269,36 +276,52 @@ func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Con
 	return handler, release, nil
 }
 
-func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx context.Context, roots *x509.CertPool,
-) (*workloadfence.OpenFenceReader, func(), error) {
-	fence, budget := cfg.Fence, cfg.Timeout.Value()
+func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx context.Context, guardRoots *x509.CertPool,
+) (*workloadfence.OpenFenceReader, *workloadObservationClient, func(), error) {
+	fence := cfg.Fence
 	if fence == nil {
-		return nil, nil, errors.New("requires an installed Kubernetes fence")
+		return nil, nil, nil, errors.New("requires an installed Kubernetes fence")
 	}
 	install := fence.Install
-	backend, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
-		ClusterID: install.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: roots,
-		Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: budget,
-	})
-	if err != nil {
-		return nil, nil, err
+	var facts *workloadObservationClient
+	var physical func(context.Context, workloadfence.Key, workloadfence.Object) (workloadfence.ObjectState, error)
+	closeBackend := func() {}
+	if cfg.ControllerObservations != nil {
+		client, err := cfg.openWorkloadObservations()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		facts, physical = client, client.physical
+	} else {
+		roots, err := LoadRoots(cfg.Kubernetes.CAFile)
+		if err != nil || (guardRoots != nil && !roots.Equal(guardRoots)) {
+			return nil, nil, nil, errors.New("installation observation requires the installed Kubernetes API CA")
+		}
+		backend, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
+			ClusterID: install.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: roots,
+			Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: cfg.Timeout.Value(),
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		physical, closeBackend = backend.Read, backend.CloseIdleConnections
 	}
 	journal, err := cfg.openFenceJournal(ctx)
 	if err != nil {
-		backend.CloseIdleConnections()
-		return nil, nil, err
+		closeBackend()
+		return nil, nil, nil, err
 	}
 	release := func() {
-		backend.CloseIdleConnections()
+		closeBackend()
 		journal.Close()
 	}
 	reader, err := workloadfence.NewInstallationOpenFenceReader(cfg.InstallationID, cfg.TargetID, fence.ControllerID,
-		install.ClusterID, install.SystemAccountID, journal, backend.Read)
+		install.ClusterID, install.SystemAccountID, journal, physical)
 	if err != nil {
 		release()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return reader, release, nil
+	return reader, facts, release, nil
 }
 
 func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, reader deploymentObserver) http.Handler {

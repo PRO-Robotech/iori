@@ -40,6 +40,22 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 		controllerCaller.SPKISHA256 != publicPinFixture(22)[publicPinControllerCaller] {
 		t.Fatal("WAL publication and controller profiles do not agree on their installed authority")
 	}
+	fenceRaw, err := os.ReadFile(filepath.Join(dir, "fence-api.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence, err := loadKubernetesReadbackConfiguration(writeFile(t, protectedFixtureDir(t), "fence.json", fenceRaw, 0644))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := readNativeJobRenderedProfile[Config](t, dir, "fence-infrastructure", nil)
+	apiScope, apiErr := api.workloadObservationScope()
+	fenceScope, fenceErr := fence.observationScope()
+	if apiErr != nil || fenceErr != nil || apiScope != fenceScope || fence.Kubernetes != nil ||
+		fenceScope.Installation != controller.InstallationID || fenceScope.Controller != controller.Iori.ControllerID ||
+		fenceScope.SystemAccount != controller.Iori.AccountID {
+		t.Fatalf("inconsistent infrastructure workload observation scope: %v, %v", apiErr, fenceErr)
+	}
 	proof := readNativeJobRenderedProfile(t, dir, "proof", func(cfg *vaultProjectionOwnerConfig, raw []byte) error {
 		return cfg.installedJobProfileReferences().resolveWithLoader(raw, loadPins)
 	})

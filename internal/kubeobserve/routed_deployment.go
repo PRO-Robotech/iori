@@ -88,6 +88,7 @@ type RoutedDeploymentReader struct {
 	clusterID     string
 	containerName string
 	selector      string
+	observedNode  func(context.Context, string) (UID, error)
 }
 
 func NewRoutedDeploymentReader(cfg RoutedDeploymentConfig) (*RoutedDeploymentReader, error) {

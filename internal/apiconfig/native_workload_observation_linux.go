@@ -65,6 +65,7 @@ type nativeWorkloadObservation struct {
 	publicKey      ed25519.PublicKey
 	deliveryCA     []byte
 	kubernetesCA   *x509.CertPool
+	workloadFacts  *workloadObservationClient
 	materialReader *kubeobserve.ProfileIdentityReader
 	plans          *workloadplans.PostgresDeploymentPodAdmissionReader
 	fence          *effectreadback.WorkloadFenceClient

@@ -96,7 +96,12 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 	object := workloadfence.Object{ClusterID: identity.ClusterID, Namespace: address.AccountID,
 		NamespaceUID: identity.NamespaceUID, Name: address.EnvironmentID, UID: identity.DeploymentUID}
 	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_deployment")
-	kubernetes, err := o.materialReader.BindOrdinaryDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID))
+	var kubernetes *kubeobserve.RoutedDeploymentReader
+	if o.workloadFacts != nil {
+		kubernetes, err = o.materialReader.BindObservedDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID), o.workloadFacts.node)
+	} else {
+		kubernetes, err = o.materialReader.BindOrdinaryDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID))
+	}
 	if err != nil {
 		return empty, err
 	}

@@ -32,7 +32,9 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         docs = self.render(self.observation_values(), release="iori")
         spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
-        self.assertEqual(spec["containers"][0]["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
+        self.assertEqual(spec["containers"][0]["args"], [
+            "proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller", "--wal-clients",
+        ])
         volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
         profile, *sources = volume["projected"]["sources"]
         material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
@@ -46,6 +48,19 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertEqual(installed["database"], {"dsnFile": f"{MOUNT}/readback.dsn", "caFile": f"{MOUNT}/postgres-ca.crt"})
         self.assertEqual(installed["fenceConfigFile"], "/var/run/iori/workload-fence-readback/config.json")
         self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
+        fence = next(v["projected"]["sources"] for v in spec["volumes"] if v["name"] == "kubernetes")
+        fence_config = json.loads(docs["ConfigMap", fence[0]["configMap"]["name"]]["data"]["config.json"])
+        self.assertNotIn("controllerObservations", fence_config)
+        self.assertEqual(fence_config["kubernetes"], {
+            "origin": "https://10.96.0.1:443",
+            "caFile": "/var/run/iori/workload-fence-readback/kube-ca.crt",
+            "tokenFile": "/var/run/iori/workload-fence-readback/kube-token",
+        })
+        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}}, fence)
+        self.assertIn({"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}}, fence)
+        self.assertNotIn(("ClusterRole", "iori-workload-fence-observations"), docs)
+        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertNotIn("workloadObservations", api)
         for role, service, port, port_name, peers in (
             ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
             ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),

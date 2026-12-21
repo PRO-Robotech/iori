@@ -1,3 +1,13 @@
+{{- define "iori.workloadFenceObservationNode" -}}
+{{- if and (.Values.kindApplication | default dict).enabled (include "iori.kindUnifiedWALInstallation" .)
+            (include "iori.singleReleaseKindDatabase" .) .Values.api.baoCertificates.enabled .Values.proxy.workloadObservation.enabled -}}
+  {{- if not (and .Values.proxy.fence.enabled .Values.vaultProjection.enabled) -}}
+    {{- fail "the unified Kind workload fence requires the API projection and proxy fence listeners" -}}
+  {{- end -}}
+  {{- required "the unified Kind workload fence requires kindApplication.nodeName" .Values.kindApplication.nodeName -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.workloadObservationProfile" -}}
 {{- $root := .root -}}
 {{- $values := $root.Values.proxy.workloadObservation -}}

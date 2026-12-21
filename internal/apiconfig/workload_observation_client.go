@@ -1,0 +1,135 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+)
+
+type workloadObservationEndpoint struct {
+	NodeName string    `json:"nodeName"`
+	Owner    ReadOwner `json:"owner"`
+}
+
+type workloadObservationClient struct {
+	scope   workloadFactScope
+	timeout time.Duration
+	post    func(context.Context, []byte) ([]byte, int, error)
+}
+
+func (cfg deploymentReadbackConfiguration) observationScope() (workloadFactScope, error) {
+	p, f := cfg.ControllerObservations, cfg.Fence
+	if p == nil || f == nil || cfg.Kubernetes != nil || cfg.Slot != nil ||
+		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer ||
+		!validMaterialPath(p.Owner.TLS.CAFile) || !validMaterialPath(p.Owner.TLS.CertificateFile) || !validMaterialPath(p.Owner.TLS.KeyFile) {
+		return workloadFactScope{}, workloadfence.ErrInvalid
+	}
+	s := workloadFactScope{Installation: cfg.InstallationID, Target: cfg.TargetID, Controller: f.ControllerID,
+		SystemAccount: f.Install.SystemAccountID, Cluster: f.Install.ClusterID, Node: p.NodeName}
+	if !s.valid() {
+		return workloadFactScope{}, workloadfence.ErrInvalid
+	}
+	return s, nil
+}
+
+// Read the projected TLS generation for each fresh connection. The existing
+// proxy-to-API credential can rotate its key. No Kubernetes credential or
+// fallback transport is available to this client.
+func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workloadObservationClient, error) {
+	scope, err := cfg.observationScope()
+	if err != nil {
+		return nil, err
+	}
+	owner, timeout := cfg.ControllerObservations.Owner, cfg.Timeout.Value()
+	open := func() (*ownerhttp.Client, error) {
+		transport, err := loadWorkloadOwnerTransport(owner, timeout, owner.PeerURI)
+		leaf := transport.ClientCertificate.Leaf
+		if err != nil || !ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller) ||
+			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
+			!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
+			return nil, workloadfence.ErrDenied
+		}
+		transport.Path = apiruntime.WorkloadObservationPath
+		transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
+		transport.RequestLimit, transport.ResponseLimit = workloadFactLimit, workloadFactLimit
+		return ownerhttp.New(transport)
+	}
+	if _, err := open(); err != nil {
+		return nil, err
+	}
+	slots := make(chan struct{}, 8)
+	return &workloadObservationClient{scope: scope, timeout: timeout, post: func(ctx context.Context, raw []byte) ([]byte, int, error) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+		client, err := open()
+		if err != nil {
+			return nil, 0, err
+		}
+		return client.PostStatus(ctx, raw)
+	}}, nil
+}
+
+func (c *workloadObservationClient) read(ctx context.Context, deployment *workloadFactDeployment) (workloadFactPublication, error) {
+	var empty workloadFactPublication
+	if c == nil || c.post == nil || ctx.Err() != nil {
+		return empty, workloadfence.ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return empty, workloadfence.ErrUnavailable
+	}
+	deadline, _ := ctx.Deadline()
+	q := workloadFactRequest{Version: 1, Scope: c.scope, Nonce: id.String(), ExpiresAt: deadline.UTC(), Deployment: deployment}
+	raw, err := json.Marshal(q)
+	if err != nil || len(raw) > workloadFactLimit || !q.valid(c.scope, time.Now()) {
+		return empty, workloadfence.ErrInvalid
+	}
+	reply, status, err := c.post(ctx, raw)
+	var publication workloadFactPublication
+	if err != nil || status != http.StatusOK || len(reply) > workloadFactLimit || !decodeDatabaseOwnerPacket(reply, &publication) ||
+		ctx.Err() != nil || !publication.matches(q, time.Now()) {
+		return empty, workloadfence.ErrUnavailable
+	}
+	return publication, nil
+}
+
+func (c *workloadObservationClient) physical(ctx context.Context, key workloadfence.Key, object workloadfence.Object) (workloadfence.ObjectState, error) {
+	d := &workloadFactDeployment{Address: key.Address, DeploymentUID: object.UID, NamespaceUID: object.NamespaceUID}
+	wantKey, wantObject := (workloadFactRequest{Scope: c.scope, Deployment: d}).objects()
+	if key != wantKey || object != wantObject {
+		return workloadfence.ObjectState{}, workloadfence.ErrDenied
+	}
+	p, err := c.read(ctx, d)
+	if err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	return *p.State, nil
+}
+
+func (c *workloadObservationClient) node(ctx context.Context, node string) (kubeobserve.UID, error) {
+	if node != c.scope.Node {
+		return "", workloadfence.ErrDenied
+	}
+	p, err := c.read(ctx, nil)
+	return p.NodeUID, err
+}

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
@@ -21,6 +22,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 )
 
+const (
+	WorkloadObservationPath   = "/internal/iori/v1/workload-observations"
+	WorkloadObservationCaller = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
+)
+
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
 // its independently installed current IAM reader.
 type VaultProjectionAuthorityConfig struct {
@@ -28,6 +34,7 @@ type VaultProjectionAuthorityConfig struct {
 	Handler                         vaultgrant.ProjectionAuthorityHandlerConfig
 	Subjects                        vaultgrant.ProjectionSubjectChecker
 	NativeWorkloads                 *NativeWorkloadProjectionConfig
+	WorkloadObservations            http.Handler
 	CNPGKindWriterFence             func(*store.Store) (CNPGKindWriterFenceHandlers, error)
 	CNPGMigrationReadPeer           func(context.Context, *tls.ConnectionState) (bool, error)
 	CNPGMigrationBrokerRecipientUID string
@@ -83,7 +90,6 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault projection authority listener: %w", err)
 	}
-	cfg.Listener.Handler = handler
 	listener := cfg.Listener.TLSConfig
 	var peers []restrictedProjectionClient
 	var serverLeaf *x509.Certificate
@@ -112,7 +118,7 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		peers = append(peers,
 			restrictedProjectionClient{uri: dbordereffect.CNPGKindWriterGuardReaderURI, pin: routes.GuardReaderPin},
 			restrictedProjectionClient{uri: dbordereffect.CNPGKindQualificationVerifierURI, pin: routes.QualificationVerifierPin})
-		cfg.Listener.Handler = kindCNPGWriterFenceRoutes(handler, routes)
+		handler = kindCNPGWriterFenceRoutes(handler, routes)
 	}
 	if len(peers) != 0 {
 		listener, err = configureRestrictedProjectionClients(listener, serverLeaf, c.DatabaseEnrollmentDirectory.ClientCA, peers...)
@@ -121,7 +127,28 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		}
 		cfg.Listener.TLSConfig = listener
 	}
+	cfg.Listener.Handler = workloadObservationRoutes(handler, cfg.WorkloadObservations)
 	return cfg.Listener, nil
+}
+
+func workloadObservationRoutes(base, observations http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != WorkloadObservationPath {
+			base.ServeHTTP(w, r)
+			return
+		}
+		if observations == nil || r.RequestURI != WorkloadObservationPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		state := r.TLS
+		if state == nil || state.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, time.Now()) ||
+			!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], WorkloadObservationCaller) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		observations.ServeHTTP(w, r)
+	})
 }
 
 func kindCNPGWriterFenceRoutes(base http.Handler, routes CNPGKindWriterFenceHandlers) http.Handler {

@@ -59,7 +59,7 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	fence := fenceConfig.Fence
 	if fence == nil || guard.NativeObservation == nil || guard.InstallationID != fenceConfig.InstallationID ||
 		guard.NativeObservation.TargetID != fenceConfig.TargetID || guard.Proof.ClusterID != fence.Install.ClusterID ||
-		guard.NativeObservation.Kubernetes.Origin != fenceConfig.Kubernetes.Origin {
+		(fenceConfig.Kubernetes != nil && guard.NativeObservation.Kubernetes.Origin != fenceConfig.Kubernetes.Origin) {
 		return nil, nil, nil, errors.New("installation observation requires the same installed native workload guard and Kubernetes fence")
 	}
 	budget := fenceConfig.Timeout.Value()
@@ -67,12 +67,8 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	roots, err := LoadRoots(fenceConfig.Kubernetes.CAFile)
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	guardRoots, err := LoadRoots(guard.NativeObservation.Kubernetes.CAFile)
-	if err != nil || !roots.Equal(guardRoots) {
+	if err != nil {
 		return nil, nil, nil, errors.New("installation observation requires the installed Kubernetes API CA")
 	}
 	database, err := cfg.Database.Load()
@@ -94,7 +90,7 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 		return nil, nil, nil, err
 	}
 
-	journalReader, closeJournal, err := fenceConfig.openInstallationFenceReader(ctx, roots)
+	journalReader, facts, closeJournal, err := fenceConfig.openInstallationFenceReader(ctx, guardRoots)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -133,6 +129,7 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	native.workloadFacts = facts
 	closeOwners = append(closeOwners, native.close)
 	sample.Handler, err = rolloutbridge.NewInstallationOrdinarySampleHandler(fenceConfig.InstallationID, fenceConfig.TargetID,
 		cfg.Sampler.CallerURIs[0], installationOrdinarySampleServerTimeout, journalReader.AllowsAddress,

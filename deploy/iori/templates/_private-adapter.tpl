@@ -228,6 +228,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $name := "iori-workload-fence-readback" -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
+{{- $observationNode := include "iori.workloadFenceObservationNode" . -}}
 {{- if not (and $walOwner.enabled (eq (include "iori.walOwnerWorkload" .) "iori-proxy")
                (hasKey ($walOwner.allowedCallers | default dict) "proxy")) -}}
   {{- fail "proxy.fence requires the local WAL owner and the pinned internal proxy caller" -}}
@@ -281,8 +282,12 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- if $files -}}{{- fail "OpenBao proxy.fence rejects inline materialFiles" -}}{{- end -}}
   {{- $database := include "iori.baoAdapterDatabase" (dict "root" . "role" "workload-fence-reader" "mount" $mount) | fromJson -}}
   {{- $files = dict "fence.dsn" $database.dsn -}}
+  {{- $leaves := dict "tls" "iori-proxy-server" "wal-client" "iori-proxy-internal-client" -}}
+  {{- if $observationNode -}}
+    {{- $_ := set $leaves "api-client" "iori-proxy-to-api-client" -}}
+  {{- end -}}
   {{- $sources = concat $database.sources (include "iori.baoProxyTLS" (dict "root" .
-      "leaves" (dict "tls" "iori-proxy-server" "wal-client" "iori-proxy-internal-client")
+      "leaves" $leaves
       "authorities" (dict "client-ca.crt" "proxy-client" "wal-ca.crt" "backend-servers")) | fromJsonArray) -}}
   {{- $materialKind = "ConfigMap" -}}
 {{- else -}}
@@ -301,10 +306,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- end -}}
   {{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "fence" "mount" $mount) | fromJsonArray -}}
 {{- end -}}
-{{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
 {{- $listen := dict "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount)
                     "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
-{{- $kubernetes := dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount) "tokenFile" (printf "%s/kube-token" $mount) -}}
 {{- $db := dict "dsnFile" (printf "%s/fence.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount) -}}
 {{- $walTLS := dict "certificateFile" (printf "%s/wal-client.crt" $mount) "keyFile" (printf "%s/wal-client.key" $mount)
                     "caFile" (printf "%s/wal-ca.crt" $mount) -}}
@@ -312,15 +315,29 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
                  "owner" (dict "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local:443" "peerUri" $walPeerURI "tls" $walTLS) -}}
 {{- $install := dict "clusterId" $fence.clusterId "systemAccountId" $fence.systemAccountId "readerUris" $readerURIs -}}
 {{- $cfg := dict "version" 1 "installationId" .Values.installationId "targetId" $fence.targetId "timeout" "3s"
-                  "kubernetes" $kubernetes "listener" (dict "listen" $listen)
+                  "listener" (dict "listen" $listen)
                   "fence" (dict "controllerId" $fence.controllerId "install" $install "database" $db "wal" $wal) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name)) -}}
 {{- $walPeer := dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" . | fromJson)) -}}
-{{- $egress := concat $api.egress (list
+{{- $egress := list
   (dict "to" (list $postgresPeer) "ports" (list (dict "protocol" "TCP" "port" 5432)))
-  (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int))))) -}}
+  (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int)))) -}}
+{{- if $observationNode -}}
+  {{- $apiTLS := dict "caFile" (printf "%s/wal-ca.crt" $mount) "certificateFile" (printf "%s/api-client.crt" $mount)
+                       "keyFile" (printf "%s/api-client.key" $mount) -}}
+  {{- $owner := dict "origin" "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
+                     "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" $apiTLS -}}
+  {{- $_ := set $cfg "controllerObservations" (dict "nodeName" $observationNode "owner" $owner) -}}
+  {{- $apiPeer := dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-api" | fromJson)) -}}
+  {{- $egress = append $egress (dict "to" (list $apiPeer) "ports" (list (dict "protocol" "TCP" "port" 11443))) -}}
+{{- else -}}
+  {{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
+  {{- $_ := set $cfg "kubernetes" (dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount)
+                        "tokenFile" (printf "%s/kube-token" $mount)) -}}
+  {{- $egress = concat $api.egress $egress -}}
+{{- end -}}
 {{- dict "name" $name "mode" "kubernetes" "image" .Values.proxy.image "revision" $revision "mount" $mount
-          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true
+          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" (empty $observationNode)
           "materialKind" $materialKind "tlsLeaf" (ternary "tls-iori-proxy-server" "" $openBao)
           "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
 {{- end -}}
@@ -883,7 +900,9 @@ kind: ClusterRole
 metadata:
   name: iori-workload-observer
 rules:
+  {{- if not $fence.config.controllerObservations }}
   - {apiGroups: [""], resources: [nodes], verbs: [get]}
+  {{- end }}
   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
   - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
 ---
