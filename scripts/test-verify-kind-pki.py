@@ -16,6 +16,7 @@ from pathlib import Path
 import ssl
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -237,64 +238,163 @@ class ManagedIssuerClientTest(unittest.TestCase):
                 PKI.verify_managed_issuer_client(read, leaves)
 
 
-class ObservationListenerTest(unittest.TestCase):
+class VictoriaServicesTest(unittest.TestCase):
+    namespace = "prt-observability"
+    logs = "vlsingle-iori-observability"
+    metrics = "vmsingle-iori-observability"
+
     def setUp(self):
-        self.name = "iori-observability-query"
-        self.lookup = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": self.name, "namespace": "prt-observability"},
-                       "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10",
-                                "selector": {"app.kubernetes.io/instance": "iori-observability",
-                                             "app.kubernetes.io/part-of": "iori-observability",
-                                             "app.kubernetes.io/component": "query"},
-                                "ports": [{"name": "https", "port": 443, "targetPort": "queries", "protocol": "TCP"}]}}
-        self.read = mock.Mock(return_value=self.lookup)
-        self.root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
-        self.leaves = {("prt-observability", "tls-iori-observability-query-server"):
-                       mock.Mock(public_bytes=mock.Mock(return_value=b"issued-leaf"))}
-        self.enterContext(mock.patch.dict(PKI.KIND, port_forward=mock.Mock(return_value=nullcontext(58200))))
-        self.forward = PKI.KIND["port_forward"]
-        self.connect = self.enterContext(mock.patch.object(PKI.socket, "create_connection", return_value=nullcontext("socket")))
-        self.context = self.enterContext(mock.patch.object(PKI.ssl, "SSLContext")).return_value
-        self.conn = mock.Mock(getpeercert=mock.Mock(return_value=b"issued-leaf"), version=mock.Mock(return_value="TLSv1.3"),
-                              selected_alpn_protocol=mock.Mock(return_value="http/1.1"))
-        self.context.wrap_socket.return_value = nullcontext(self.conn)
-        alert = ssl.SSLError("certificate required")
-        alert.reason = "TLSV13_ALERT_CERTIFICATE_REQUIRED"
-        self.conn.recv.side_effect = alert
+        backends = ((self.logs, 9428, 58200, "tls-victoria-logs-server"),
+                    (self.metrics, 8428, 58201, "tls-victoria-metrics-server"))
+        self.objects, self.leaves, self.conns = {}, {}, {}
+        self.responses, forwards = {}, {}
+        for name, remote, local, leaf in backends:
+            self.objects[name] = {
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": name, "namespace": self.namespace, "uid": f"{name}-uid", "resourceVersion": "1"},
+                "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10", "selector": {"app": name},
+                         "ports": [{"name": "http", "port": remote, "targetPort": "http", "protocol": "TCP"}]},
+            }
+            der = leaf.encode("ascii")
+            self.leaves[self.namespace, leaf] = mock.Mock(public_bytes=mock.Mock(return_value=der))
+            conn = mock.Mock(getpeercert=mock.Mock(return_value=der))
+            self.conns[local] = conn
+            response = mock.MagicMock(status=200, read=mock.Mock(return_value=b"OK"))
+            response.__enter__.return_value = response
+            self.responses[conn] = response
+            forwards[remote] = local
 
-    def test_observation_reader_requires_the_private_query_service_and_client_identity(self):
-        ns, name = "prt-observability", self.name
-        self.conn.selected_alpn_protocol.return_value = "http/1.1"
-        with redirect_stdout(io.StringIO()):
-            PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
-        self.context.set_alpn_protocols.assert_called_once_with(["http/1.1"])
-        self.context.wrap_socket.assert_called_once_with("socket", server_hostname=f"{name}.{ns}.svc.cluster.local")
-        self.forward.assert_called_once_with(KUBE, ns, "svc/" + name, 443)
-        self.conn.recv.assert_called_once_with(1)
-        self.lookup["spec"]["selector"]["app.kubernetes.io/component"] = "collector"
-        with self.assertRaisesRegex(FAILURE, "exact private ClusterIP"):
-            PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
+        self.read = mock.Mock(side_effect=lambda resource, name, *args: self.objects[name])
+        authority = certificate(ec.generate_private_key(ec.SECP256R1()), "backend-servers")
+        self.ca = authority.public_bytes(Encoding.PEM).decode("ascii")
+        self.public = {"data": {"backend-servers.ca.crt": self.ca.rstrip("\n"),
+                                "root.crt": "root", "proxy-client.ca.crt": "proxy-client"}}
+        self.forward = mock.Mock(side_effect=lambda kube, ns, service, remote: nullcontext(forwards[remote]))
+        self.enterContext(mock.patch.dict(PKI.KIND, port_forward=self.forward))
+        self.connect = self.enterContext(mock.patch.object(
+            PKI.socket, "create_connection", side_effect=lambda address, timeout: nullcontext(address)))
+        self.new_context = self.enterContext(mock.patch.object(PKI.ssl, "SSLContext"))
+        self.context = self.new_context.return_value
+        self.context.verify_flags = ssl.VERIFY_X509_TRUSTED_FIRST
+        self.context.wrap_socket.side_effect = lambda tcp, server_hostname: nullcontext(self.conns[tcp[1]])
+        self.http_response = self.enterContext(mock.patch.object(
+            PKI.http.client, "HTTPResponse", side_effect=self.responses.__getitem__))
 
-    def test_rejects_public_service_before_connecting(self):
-        self.lookup["spec"].update(type="NodePort")
-        with self.assertRaisesRegex(FAILURE, "exact private ClusterIP"):
-            PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
+    def test_both_native_health_routes_use_their_service_dns_leaf_and_ca_only_tls(self):
+        with redirect_stdout(io.StringIO()) as log:
+            PKI.verify_victoria_services(KUBE, self.read, self.leaves, self.public)
+
+        self.new_context.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
+        self.assertEqual(self.context.minimum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(self.context.maximum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertIs(self.context.hostname_checks_common_name, False)
+        self.assertTrue(self.context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+        self.context.load_verify_locations.assert_called_once_with(cadata=self.ca)
+        self.context.load_default_certs.assert_not_called()
+        self.context.set_default_verify_paths.assert_not_called()
+        self.context.load_cert_chain.assert_not_called()
+        self.assertEqual(self.read.call_args_list, [
+            mock.call("service", self.logs, "-n", self.namespace), mock.call("service", self.metrics, "-n", self.namespace)])
+        self.assertEqual(self.forward.call_args_list, [
+            mock.call(KUBE, self.namespace, f"svc/{self.logs}", 9428), mock.call(KUBE, self.namespace, f"svc/{self.metrics}", 8428)])
+        self.assertEqual(self.connect.call_args_list, [
+            mock.call(("127.0.0.1", 58200), timeout=10), mock.call(("127.0.0.1", 58201), timeout=10)])
+        for name, remote, local in ((self.logs, 9428, 58200), (self.metrics, 8428, 58201)):
+            with self.subTest(service=name):
+                dns = f"{name}.{self.namespace}.svc"
+                conn = self.conns[local]
+                self.context.wrap_socket.assert_any_call(("127.0.0.1", local), server_hostname=dns)
+                conn.getpeercert.assert_called_once_with(binary_form=True)
+                conn.sendall.assert_called_once_with(
+                    f"GET /health HTTP/1.1\r\nHost: {dns}:{remote}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                self.responses[conn].begin.assert_called_once()
+                self.assertIn(f"{dns}:{remote} TLSv1.3 /health 200", log.getvalue())
+
+    def test_rejects_non_private_or_wrong_port_service_before_connecting(self):
+        spec = self.objects[self.logs]["spec"]
+        for change in ({"type": "NodePort"}, {"clusterIP": "None"}, {"externalIPs": ["192.0.2.30"]},
+                       {"ports": [{"port": 443, "protocol": "TCP"}]}, {"ports": [{"port": 9428, "protocol": "UDP"}]}):
+            with self.subTest(change=change), mock.patch.dict(spec, change):
+                with self.assertRaisesRegex(FAILURE, "private ClusterIP Service on TCP 9428"):
+                    PKI.verify_victoria_services(KUBE, self.read, self.leaves, self.public)
+        self.forward.assert_not_called()
         self.connect.assert_not_called()
 
-    def test_rejects_wrong_leaf_or_missing_alpn(self):
-        for leaf, alpn in ((b"foreign", "http/1.1"), (b"issued-leaf", None)):
-            self.conn.getpeercert.return_value = leaf
-            self.conn.selected_alpn_protocol.return_value = alpn
-            with self.subTest(alpn=alpn), self.assertRaisesRegex(FAILURE, "issued TLS identity"):
-                PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
-        self.conn.recv.assert_not_called()
+    def test_rejects_the_other_serving_leaf_before_sending_http(self):
+        self.conns[58200].getpeercert.return_value = b"tls-victoria-metrics-server"
+        with self.assertRaisesRegex(FAILURE, "expected the issued tls-victoria-logs-server"):
+            PKI.verify_victoria_services(KUBE, self.read, self.leaves, self.public)
+        self.conns[58200].sendall.assert_not_called()
+        self.http_response.assert_not_called()
 
-    def test_other_alerts_or_eof_do_not_prove_client_auth(self):
-        alert = ssl.SSLError("unexpected eof")
-        alert.reason = "UNEXPECTED_EOF_WHILE_READING"
-        for incoming in (alert, b"", b"x"):
-            self.conn.recv.side_effect = [incoming]
-            with self.subTest(incoming=incoming), self.assertRaisesRegex(FAILURE, "unexpected TLS alert|missing client certificate"):
-                PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
+    def test_requires_healthy_metrics_even_when_logs_pass(self):
+        response = self.responses[self.conns[58201]]
+        response.status = 503
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(FAILURE, "8428/health: unexpected HTTPS status 503"):
+            PKI.verify_victoria_services(KUBE, self.read, self.leaves, self.public)
+        response.read.assert_not_called()
+
+    def test_export_reuses_the_metrics_tls_identity_and_preserves_selector_and_bound(self):
+        context = PKI.victoria_tls_context(self.public)
+        selector = '{__name__=~"up|cnpg_pg_replication_in_recovery",cluster_id="iori-kind"}'
+        conn = self.conns[58201]
+        response = self.responses[conn]
+        response.read.return_value = b"[]"
+        self.assertEqual(PKI.victoria_export(58201, selector, 100, 210, context, self.leaves), b"[]")
+        dns = f"{self.metrics}.{self.namespace}.svc"
+        context.wrap_socket.assert_called_once_with(("127.0.0.1", 58201), server_hostname=dns)
+        request, host, *_ = conn.sendall.call_args.args[0].decode("ascii").split("\r\n")
+        method, target, version = request.split()
+        self.assertEqual((method, version, host), ("GET", "HTTP/1.1", f"Host: {dns}:8428"))
+        url = urlsplit(target)
+        self.assertEqual(url.path, "/api/v1/export")
+        self.assertEqual(parse_qs(url.query), {"match[]": [selector], "start": ["100"], "end": ["210"]})
+        response.read.assert_called_once_with(262145)
+        response.read.return_value = b"x" * 262145
+        with self.assertRaisesRegex(FAILURE, "/api/v1/export: HTTPS response exceeds 262144 bytes"):
+            PKI.victoria_export(58201, selector, 100, 210, context, self.leaves)
+        conn.sendall.reset_mock()
+        conn.getpeercert.return_value = b"other"
+        with self.assertRaisesRegex(FAILURE, "expected the issued tls-victoria-metrics-server"):
+            PKI.victoria_export(58201, selector, 100, 210, context, self.leaves)
+        conn.sendall.assert_not_called()
+
+    def test_live_cnpg_and_cadvisor_checks_both_use_the_pinned_metrics_service(self):
+        uid = "48196554-2356-4a2f-abcd-07ead103ed94"
+        targets = {uid: ("prt-iori", "iori-postgres", "iori-postgres-1", "primary")}
+        kubelet = ("kind-control-plane", "node-uid", "192.0.2.10:10250")
+        self.public["data"]["iori-postgres.anchor.crt"] = "postgres-ca"
+        self.leaves["prt-iori", "tls-iori-postgres-server"] = mock.Mock(
+            public_bytes=mock.Mock(return_value=b"postgres-leaf"))
+        exporter = mock.Mock(getpeercert=mock.Mock(return_value=b"postgres-leaf"))
+        self.responses[exporter] = mock.Mock(status=200, read=mock.Mock(return_value=b"cnpg_pg_replication_in_recovery 0\n"))
+        self.forward.side_effect = [nullcontext(58187), nullcontext(58201)]
+        metrics = self.conns[58201]
+        self.responses[metrics].read.side_effect = [b"cnpg-series", b"cadvisor-series"]
+        with (
+            mock.patch.object(PKI, "cnpg_metrics_targets", return_value=targets) as read_targets,
+            mock.patch.object(PKI, "kind_kubelet_target", return_value=kubelet) as read_kubelet,
+            mock.patch.object(PKI, "cnpg_metrics_observed", return_value=True) as cnpg,
+            mock.patch.object(PKI, "cadvisor_observed", return_value=True) as cadvisor,
+            mock.patch.object(PKI.ssl, "create_default_context") as postgres_tls,
+            mock.patch.object(PKI.time, "time_ns", side_effect=[100_000_000, 210_000_000]),
+            redirect_stdout(io.StringIO()),
+        ):
+            postgres_tls.return_value.wrap_socket.return_value = nullcontext(exporter)
+            PKI.verify_cnpg_metrics(KUBE, self.read, self.leaves, self.public)
+
+        postgres_tls.assert_called_once_with(cadata="postgres-ca")
+        self.assertEqual(self.forward.call_args_list, [
+            mock.call(KUBE, "prt-iori", "pod/iori-postgres-1", 9187),
+            mock.call(KUBE, self.namespace, f"svc/{self.metrics}", 8428),
+        ])
+        metrics_dns = f"{self.metrics}.{self.namespace}.svc"
+        self.assertEqual(self.context.wrap_socket.call_args_list,
+                         [mock.call(("127.0.0.1", 58201), server_hostname=metrics_dns)] * 2)
+        cnpg.assert_called_once_with(b"cnpg-series", targets, 100, 210)
+        cadvisor.assert_called_once_with(b"cadvisor-series", kubelet, targets, 100, 210)
+        self.assertEqual(read_targets.call_args_list, [mock.call(self.read)] * 2)
+        self.assertEqual(read_kubelet.call_args_list, [mock.call(self.read)] * 2)
 
 
 class NativeAdmissionBundleTest(unittest.TestCase):
@@ -412,6 +512,8 @@ class TrustDistributionTest(unittest.TestCase):
         self.assertEqual({name for name, (_, _, targets) in plan.items() if "prt-cnpg" in targets},
                          {"trust-native-admission-server", "trust-iori-postgres-anchor",
                           "trust-backend-servers", "trust-proxy-client"})
+        self.assertEqual({name for name, (_, _, targets) in plan.items() if "prt-observability" in targets},
+                         {"trust-backend-servers", "trust-iori-postgres-anchor", "trust-kaname-postgres-anchor"})
         self.assertEqual(plan["trust-d5-lease-client"], (
             "d5-lease-client.ca.crt", "ca.crt", {"prt-iori", "prt-openbao"}))
         self.assertEqual(plan["trust-d5-binding-client"], (
@@ -867,7 +969,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_iori_listeners") as listeners,
             mock.patch.object(PKI, "verify_native_admission_bundles") as admission,
             mock.patch.object(PKI, "verify_managed_issuer_client") as issuer,
-            mock.patch.object(PKI, "verify_observation_listener") as observation,
+            mock.patch.object(PKI, "verify_victoria_services") as victoria,
             mock.patch.object(PKI, "verify_cnpg_metrics") as metrics,
         ):
             listeners.side_effect = lambda kube, read, leaves, root: read("pods", "-n", NAMESPACE)
@@ -886,7 +988,7 @@ class MainTest(unittest.TestCase):
         listeners.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         admission.assert_called_once_with(mock.ANY, root)
         issuer.assert_called_once_with(mock.ANY, leaves)
-        observation.assert_called_once_with(KUBE, mock.ANY, leaves, root)
+        victoria.assert_called_once_with(KUBE, mock.ANY, leaves, {})
         metrics.assert_called_once_with(KUBE, mock.ANY, leaves, {})
         self.assertEqual(output.call_args_list, [
             mock.call("kubectl", "config", "current-context"),
@@ -912,7 +1014,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_iori_listeners"),
             mock.patch.object(PKI, "verify_native_admission_bundles"),
             mock.patch.object(PKI, "verify_managed_issuer_client"),
-            mock.patch.object(PKI, "verify_observation_listener"),
+            mock.patch.object(PKI, "verify_victoria_services"),
             mock.patch.object(PKI, "verify_cnpg_metrics"),
             redirect_stdout(io.StringIO()) as log,
         ):

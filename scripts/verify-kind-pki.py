@@ -59,7 +59,7 @@ CERT_MANAGER = "system:serviceaccount:prt-cert-manager:cert-manager"
 NAMESPACE_AUTHORITIES = {
     "prt-cnpg": "backend-servers native-admission-server proxy-client",
     "prt-kyverno": "zot-server",
-    "prt-observability": "proxy-client",
+    "prt-observability": "backend-servers",
     "prt-zot": "zot-server",
     "prt-oci-publish": "application-publisher-client backend-servers image-signing zot-server",
     "prt-iori": (
@@ -71,6 +71,9 @@ NAMESPACE_AUTHORITIES = {
     "prt-kaname": "iori-signing kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
     "prt-openbao": "cnpg-webhook envoy-control kyverno-admission kyverno-cleanup victoria-webhook",
 }
+OBSERVABILITY_NAMESPACE = "prt-observability"
+VICTORIA_LOGS = ("vlsingle-iori-observability", 9428, "tls-victoria-logs-server")
+VICTORIA_METRICS = ("vmsingle-iori-observability", 8428, "tls-victoria-metrics-server")
 IORI_NAMESPACE = "prt-iori"
 MANAGED_ISSUER_NAMESPACE = "prt-openbao"
 MANAGED_ISSUER_SERVICE = "iori-managed-https-issuer-owner"
@@ -101,7 +104,7 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 22, "peer": 3, "signer": 13, "ca": 1}
+DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 23, "peer": 3, "signer": 13, "ca": 1}
 NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=54, signer=14)
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
@@ -766,17 +769,53 @@ def cadvisor_observed(raw, target, pods, start, end):
     return bool(pods)
 
 
-def victoria_export(port, selector, start, end):
+def victoria_tls_context(public):
+    # verify_trust_distribution matches this CA to trust-backend-servers in prt-observability.
+    ca = x509.load_pem_x509_certificate(public["data"]["backend-servers.ca.crt"].encode("ascii"))
+    context = pinned_tls13_context(ca)
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return context
+
+
+def victoria_get(port, service, context, leaves, path, limit):
+    name, remote, certificate = service
+    dns = f"{name}.{OBSERVABILITY_NAMESPACE}.svc"
+    authority = f"{dns}:{remote}"
+    leaf = leaves[OBSERVABILITY_NAMESPACE, certificate].public_bytes(Encoding.DER)
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+            context.wrap_socket(tcp, server_hostname=dns) as conn:
+        require(conn.getpeercert(binary_form=True) == leaf, f"{authority}: expected the issued {certificate}")
+        conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            endpoint = f"{authority}{path.partition('?')[0]}"
+            require(response.status == 200, f"{endpoint}: unexpected HTTPS status {response.status}")
+            body = response.read(limit + 1)
+            require(len(body) <= limit, f"{endpoint}: HTTPS response exceeds {limit} bytes")
+            return body
+
+
+def verify_victoria_services(kube, read, leaves, public):
+    namespace = OBSERVABILITY_NAMESPACE
+    context = victoria_tls_context(public)
+    for service in (VICTORIA_LOGS, VICTORIA_METRICS):
+        name, remote, certificate = service
+        obj = read("service", name, "-n", namespace)
+        live_object(obj, "v1", "Service", namespace, name)
+        spec = obj["spec"]
+        ports = [port for port in spec["ports"] if port["port"] == remote]
+        require(spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None")
+                and not spec.get("externalIPs") and not spec.get("externalName") and spec.get("selector")
+                and len(ports) == 1 and ports[0].get("protocol") == "TCP",
+                f"{name}: expected a private ClusterIP Service on TCP {remote}")
+        with KIND["port_forward"](kube, namespace, f"svc/{name}", remote) as port:
+            victoria_get(port, service, context, leaves, "/health", 4096)
+        print(f"PASS {name}.{namespace}.svc:{remote} TLSv1.3 /health 200, issued {certificate}")
+
+
+def victoria_export(port, selector, start, end, context, leaves):
     query = urlencode({"match[]": selector, "start": start, "end": end})
-    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    try:
-        client.request("GET", "/api/v1/export?" + query)
-        response = client.getresponse()
-        raw = response.read(262145)
-        require(response.status == 200 and len(raw) <= 262144, "metrics export failed or exceeded limit")
-        return raw
-    finally:
-        client.close()
+    return victoria_get(port, VICTORIA_METRICS, context, leaves, f"/api/v1/export?{query}", 262144)
 
 
 def verify_cnpg_metrics(kube, read, leaves, public):
@@ -808,11 +847,13 @@ def verify_cnpg_metrics(kube, read, leaves, public):
     deadline = time.monotonic() + 100
     selector = ('{__name__=~"up|cnpg_pg_replication_in_recovery",cluster_id="iori-kind",'
                 'cnpg_cluster=~"iori-postgres|kaname-postgres"}')
-    with KIND["port_forward"](kube, "prt-observability", "svc/vmsingle-iori-observability", 8428) as port:
+    name, remote, _ = VICTORIA_METRICS
+    context = victoria_tls_context(public)
+    with KIND["port_forward"](kube, OBSERVABILITY_NAMESPACE, f"svc/{name}", remote) as port:
         while True:
             end = time.time_ns() // 1_000_000
-            cnpg = victoria_export(port, selector, start, end)
-            cgroups = victoria_export(port, usage, start, end)
+            cnpg = victoria_export(port, selector, start, end, context, leaves)
+            cgroups = victoria_export(port, usage, start, end, context, leaves)
             if cnpg_metrics_observed(cnpg, targets, start, end) and cadvisor_observed(cgroups, kubelet, targets, start, end):
                 break
             require(time.monotonic() < deadline, "missing fresh exporter, replication or native cAdvisor samples")
@@ -821,42 +862,6 @@ def verify_cnpg_metrics(kube, read, leaves, public):
     print(f"PASS kubelet TLS and cAdvisor CPU, working memory and start times for {len(targets)} current Pods")
     require(cnpg_metrics_targets(read) == targets, "CNPG changed during the metrics check")
     print(f"PASS {len(targets)} CNPG HTTPS exporters, fresh vmagent scrapes and primary/replica metrics in VMSingle")
-
-
-def verify_observation_listener(kube, read, leaves, root):
-    selector = {"app.kubernetes.io/instance": "iori-observability",
-                "app.kubernetes.io/part-of": "iori-observability", "app.kubernetes.io/component": "query"}
-    verify_private_listener(kube, read, leaves, root, "prt-observability", "iori-observability-query",
-                            "tls-iori-observability-query-server", selector, "queries", "http/1.1")
-
-
-def verify_private_listener(kube, read, leaves, root, namespace, name, certificate, selector, target, protocol):
-    service = read("service", name, "-n", namespace)
-    meta, spec = service["metadata"], service["spec"]
-    require(service.get("apiVersion") == "v1" and service.get("kind") == "Service"
-            and meta.get("name") == name and meta.get("namespace") == namespace and not meta.get("deletionTimestamp")
-            and spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None")
-            and not spec.get("externalIPs") and not spec.get("externalName")
-            and spec.get("selector") == selector
-            and spec.get("ports") == [{"name": "https", "port": 443, "targetPort": target, "protocol": "TCP"}],
-            f"{name} requires the exact private ClusterIP Service")
-    dns = f"{name}.{namespace}.svc.cluster.local"
-    leaf = leaves[namespace, certificate].public_bytes(Encoding.DER)
-    context = pinned_tls13_context(root)
-    context.set_alpn_protocols([protocol])
-    with KIND["port_forward"](kube, namespace, f"svc/{name}", 443) as port, \
-            socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
-            context.wrap_socket(tcp, server_hostname=dns) as conn:
-        require(conn.getpeercert(binary_form=True) == leaf and conn.version() == "TLSv1.3"
-                and conn.selected_alpn_protocol() == protocol, f"{name} did not present its issued TLS identity over {protocol}")
-        # With TLS 1.3 the peer alert can arrive after the client verifies the server.
-        try:
-            conn.recv(1)
-        except ssl.SSLError as error:
-            require(error.reason == "TLSV13_ALERT_CERTIFICATE_REQUIRED", f"{name} returned an unexpected TLS alert")
-        else:
-            raise KIND["AcceptanceFailure"](f"{name} did not reject a missing client certificate")
-    print("PASS", dns, f"TLSv1.3 {protocol}, issued serving certificate, missing client certificate rejected")
 
 
 def verify_native_admission_bundles(read, root):
@@ -926,7 +931,7 @@ def main():
     verify_iori_listeners(kube, read, leaves, root)
     verify_native_admission_bundles(read, root)
     verify_managed_issuer_client(read, leaves)
-    verify_observation_listener(kube, read, leaves, root)
+    verify_victoria_services(kube, read, leaves, public)
     verify_cnpg_metrics(kube, read, leaves, public)
 
 
