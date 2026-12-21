@@ -65,6 +65,7 @@ type infrastructureResult struct {
 }
 
 type infrastructureReconciler struct {
+	podReaders  scopedPodReaders
 	readers     deliveryReaderGrants
 	proof       *vaultProofController
 	database    *databaseLoginController
@@ -143,6 +144,10 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 			}
 		}
 		controller.readers, err = cfg.deliveryReaderGrants(scope)
+		if err != nil {
+			return err
+		}
+		controller.podReaders, err = openControllerPodReaders(cfg.WorkloadObservations.PodAudit, controller.readers, "https://kubernetes.default.svc", mount+"kube-ca.crt", mount+"token", controllerPodAuditPath)
 		if err != nil {
 			return err
 		}

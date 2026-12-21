@@ -451,7 +451,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                release_version=FIXTURE["charts"].CURRENT_RELEASE_VERSION):
         item = FIXTURE["PLAN"][domain]
         archive = FIXTURE["charts"].package(FIXTURE["SOURCE"], item, release_version=release_version)
-        defaults = {} if domain == "observability" and release_version >= 78 else {"adapterImage": FIXTURE["IMAGE"]}
+        without_adapter = release_version >= 78 and domain in {"observability", "trust-manager"}
+        defaults = {} if without_adapter else {"adapterImage": FIXTURE["IMAGE"]}
         result = render_fixture_namespace_chart(self, item, archive, defaults | (values or {}),
                                                  release=release, flags=flags)
         if error is not None:
@@ -630,6 +631,7 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                     self.assert_cnpg_canary_ownership(docs)
                 access = RenderedKubernetesAccess(docs)
                 self.assert_proxy_kubernetes_access(access)
+                self.assert_trust_bundle_access(access, native)
                 token_rules = [(binding.namespace, rule) for binding, rule in access.permissions("prt-openbao", "openbao-platform-controller")
                                if {TOKEN_REQUEST, "*", "*/token"}.intersection(rule.get("resources", []))
                                and {"", "*"}.intersection(rule.get("apiGroups", []))
@@ -637,6 +639,30 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 expected = [("prt-openbao", {"apiGroups": [""], "resources": [TOKEN_REQUEST],
                                              "resourceNames": ["openbao-platform-controller"], "verbs": ["create"]})] if native else []
                 self.assertEqual(token_rules, expected)
+
+    def assert_trust_bundle_access(self, access, native):
+        inventory = self.database_inventory if native else self.inventory
+        bundles = sorted(FIXTURE["trust_bundle_plan"](inventory, cnpg_audit=native))
+        actors = {
+            ("prt-openbao", "openbao-platform-controller"): [
+                {"apiGroups": ["trust.cert-manager.io"], "resources": ["bundles"],
+                 "resourceNames": bundles, "verbs": ["get", "patch", "create"]},
+            ],
+            ("prt-trust-manager", "trust-manager"): [
+                {"apiGroups": ["trust.cert-manager.io"], "resources": ["bundles"], "verbs": ["get", "list", "watch"]},
+                {"apiGroups": ["trust.cert-manager.io"], "resources": ["bundles/status"], "verbs": ["patch"]},
+                {"apiGroups": ["trust.cert-manager.io"], "resources": ["bundles/finalizers"],
+                 "resourceNames": bundles, "verbs": ["update"]},
+            ],
+            ("prt-openbao", "openbao"): [],
+        }
+        for (namespace, account), expected in actors.items():
+            with self.subTest(trust_account=f"{namespace}/{account}"):
+                rules = [rule for _, rule in access.permissions(namespace, account)
+                         if {"trust.cert-manager.io", "*"}.intersection(rule.get("apiGroups", []))
+                         and ({"*", "*/status", "*/finalizers"}.intersection(rule.get("resources", []))
+                              or any(resource.split("/")[0] == "bundles" for resource in rule.get("resources", [])))]
+                self.assertCountEqual(rules, expected)
 
     def assert_proxy_kubernetes_access(self, access):
         grants = list(access.permissions("prt-iori", "iori-proxy", include_builtin_readers=True))

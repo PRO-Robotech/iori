@@ -5,7 +5,6 @@ package apiconfig
 
 import (
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -16,18 +15,28 @@ import (
 // protectedWorkloadObservation holds the read-side dependencies of the Vault
 // route's scoped Deployment observation profiles.
 type protectedWorkloadObservation struct {
-	WorkloadOwnerID  string                        `json:"workloadOwnerId"`
-	TargetID         string                        `json:"targetId"`
-	ServiceAccountID string                        `json:"serviceAccountId"`
-	ClientID         string                        `json:"clientId"`
-	Slot             effectSlot                    `json:"slot"`
-	Kubernetes       effectKubernetes              `json:"kubernetes"`
-	Audit            nativeWorkloadAudit           `json:"audit"`
-	Render           effectRendering               `json:"render"`
-	Registry         registryOwnerUpstream         `json:"registry"`
-	Controller       effectController              `json:"controller"`
-	Material         workloadPlanMaterialAuthority `json:"material"`
-	ManagedRoute     *nativeWorkloadRoute          `json:"managedRoute,omitempty"`
+	WorkloadOwnerID  string                  `json:"workloadOwnerId"`
+	TargetID         string                  `json:"targetId"`
+	ServiceAccountID string                  `json:"serviceAccountId"`
+	ClientID         string                  `json:"clientId"`
+	Slot             effectSlot              `json:"slot"`
+	Render           effectRendering         `json:"render"`
+	Registry         registryOwnerUpstream   `json:"registry"`
+	Controller       effectController        `json:"controller"`
+	Material         scopedGuardMaterialPins `json:"material"`
+	ManagedRoute     *nativeWorkloadRoute    `json:"managedRoute,omitempty"`
+}
+
+// Guard only pins the trusted delivery subject. The Plan and Profile
+// authorities handle material and identity observations.
+type scopedGuardMaterialPins struct {
+	ClusterID            string            `json:"clusterId"`
+	VaultOrigin          string            `json:"vaultOrigin"`
+	VaultNamespace       string            `json:"vaultNamespace"`
+	Issuer               string            `json:"issuer"`
+	KeyID                string            `json:"keyId"`
+	Subjects             map[string]string `json:"subjects"`
+	ProtectedOwnerOrigin string            `json:"protectedOwnerOrigin"`
 }
 
 type protectedObservationProfile struct {
@@ -41,21 +50,16 @@ func (cfg protectedWorkloadObservation) validate(installation, federationAudienc
 		endpoint.AuthMode != vaultkv.AuthProtectedOAuth || endpoint.Validate() != nil || !exactHTTPSOrigin(endpoint.Origin) {
 		return errors.New("protected workload observation requires a pinned slot and protected runtime")
 	}
-	operands := []string{cfg.Controller.BearerFile, cfg.Kubernetes.TokenFile, cfg.Material.Kubernetes.ReadTokenFile}
-	for i, operand := range operands {
-		if !validMaterialPath(operand) || slices.Contains(operands[:i], operand) {
-			return errors.New("protected workload observation requires separate Kubernetes and controller credential files")
-		}
+	if !validMaterialPath(cfg.Controller.BearerFile) {
+		return errors.New("protected workload observation requires a private API credential")
 	}
 	return cfg.validateMaterialPins(federationAudience, endpoint)
 }
 
 func (cfg protectedWorkloadObservation) validateMaterialPins(federationAudience string, endpoint vaultkv.Endpoint) error {
-	kube, kubeErr := ioriclient.NormalizeOrigin(cfg.Kubernetes.Origin)
-	materialKube, materialErr := ioriclient.NormalizeOrigin(cfg.Material.Kubernetes.Origin)
 	materialVault, vaultErr := ioriclient.NormalizeOrigin(cfg.Material.VaultOrigin)
 	address := cfg.Slot.AccountID + "/" + cfg.Slot.ApplicationID
-	if kubeErr != nil || materialErr != nil || kube != materialKube || vaultErr != nil || materialVault != endpoint.Origin ||
+	if vaultErr != nil || materialVault != endpoint.Origin ||
 		cfg.Material.VaultNamespace != endpoint.Namespace || cfg.Material.ClusterID != cfg.Slot.ClusterID ||
 		cfg.Material.Issuer != federationAudience || cfg.Material.KeyID != cfg.ClientID ||
 		cfg.Material.Subjects[address] != "service_account:"+cfg.ServiceAccountID || cfg.Material.ProtectedOwnerOrigin == "" {

@@ -20,7 +20,7 @@ CHART_TREE = "71be0a69e66e70a7137723524aff909d823e88a6"
 
 
 RUNTIME_PATCH = HERE.parent / "kaname-runtime/patches/openbao-private-material.patch"
-RUNTIME_DIGEST = "50024ebab7b39bc8727b1cbdbc2d03601565ab6927086f7847b7fcfdf8556e85"
+RUNTIME_DIGEST = "13b6e99f023d4f21dc772565ebcf1a0de9993b128ef762f3255f0048f8315ee9"
 MIGRATIONS = ("internal/migrations/20261216120000_totp_seed_generations_in_bao.sql",
               "internal/migrations/20261217120000_mail_code_references.sql",
               "internal/migrations/20261217130000_operation_key_delivery.sql",
@@ -77,7 +77,7 @@ def assemble(repository, output, *, native_publication=False):
         for item in ("Chart.yaml", "values.yaml"):
             shutil.copy2(HERE / item, installation / item)
         if native_publication:
-            chart["version"] = "0.1.24"
+            chart["version"] = "0.1.25"
             chart["description"] = "Pinned Kaname dependency for native publication"
             (installation / "Chart.yaml").write_text(yaml.safe_dump(chart, sort_keys=False))
         # Keep the standalone chart reproducible as the parent installation guide evolves.

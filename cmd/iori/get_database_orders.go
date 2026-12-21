@@ -14,20 +14,13 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
-	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 var (
-	errDatabaseOrderTargets  = errors.New("Iori PostgreSQL orders and registration targets do not match")
-	errDatabaseOrderNotFound = errors.New("database order not found in the selected environment. Use iori get databases --env ENV_ID")
+	errDatabaseOrderTargets  = ioriclient.ErrDatabaseOrderTargets
+	errDatabaseOrderNotFound = ioriclient.ErrDatabaseOrderNotFound
 )
-
-type databaseOrderCatalogEntry struct {
-	RequestID string `json:"requestId"`
-	Class     string `json:"class"`
-	SourceID  string `json:"sourceId"`
-}
 
 func runGetDatabaseOrders(ctx context.Context, client *ioriclient.Client, cmd command, stdout, stderr io.Writer) int {
 	view, meta, err := client.GetEnvironment(ctx, cmd.envID)
@@ -59,74 +52,18 @@ func validOrderArgument(value string) bool {
 	return databaseidentity.ValidRequestID(value)
 }
 
-func selectedDatabaseOrder(view *ioriv1.EnvironmentView, envID, arg string) (databaseOrderCatalogEntry, error) {
-	var empty databaseOrderCatalogEntry
-	if view.GetEnvironment().GetId() != envID || view.GetEnvironment().GetRegistration() != "confirmed" {
-		return empty, errDatabaseOrderTargets
-	}
-	entries, err := databaseOrderCatalog(view)
-	if err != nil {
-		return empty, err
-	}
-	for _, order := range entries {
-		if arg == order.RequestID || arg == "database/"+order.SourceID {
-			return order, nil
-		}
-	}
-	return empty, errDatabaseOrderNotFound
-}
-
-func databaseOrderCatalog(view *ioriv1.EnvironmentView) ([]databaseOrderCatalogEntry, error) {
-	current := view.GetCurrent()
-	declaration := current.GetSpec()
-	if view.GetEnvironment() == nil || (current != nil && declaration == nil) {
-		return nil, fmt.Errorf("%w: incomplete environment response", errDatabaseOrderTargets)
-	}
-
-	requests, targets := declaration.GetDatabaseRequests(), view.GetDatabaseOrderTargets()
-	hasOrders := len(requests) > 0
-	schemaRequiresOrders := declaration.GetSchemaVersion() == "2"
-	if len(requests) > spec.MaxDatabaseRequests || hasOrders != schemaRequiresOrders {
-		return nil, errDatabaseOrderTargets
-	}
-	// GET may omit targets when the installation has no database owner.
-	// A catalog of existing orders requires their published source IDs.
-	if hasOrders && len(targets) == 0 {
-		return nil, fmt.Errorf("%w: no registration targets were published", errDatabaseOrderTargets)
-	}
-	if len(requests) != len(targets) {
-		return nil, errDatabaseOrderTargets
-	}
-
-	entries := make([]databaseOrderCatalogEntry, 0, len(requests))
-	seenSources := make(map[string]struct{}, len(targets))
-	for i, order := range requests {
-		requestID, class := order.GetId(), order.GetClass()
-		target := targets[i]
-		sourceID := target.GetSourceId()
-		if !databaseidentity.ValidRequestID(requestID) || class != spec.DatabaseClassPostgresSmall ||
-			target.GetRequestId() != requestID || !databaseidentity.ValidSourceID(sourceID) ||
-			(i > 0 && requestID <= entries[i-1].RequestID) {
-			return nil, errDatabaseOrderTargets
-		}
-		if _, duplicate := seenSources[sourceID]; duplicate {
-			return nil, errDatabaseOrderTargets
-		}
-		seenSources[sourceID] = struct{}{}
-		entries = append(entries, databaseOrderCatalogEntry{RequestID: requestID, Class: class, SourceID: sourceID})
-	}
-
-	return entries, nil
+func selectedDatabaseOrder(view *ioriv1.EnvironmentView, envID, arg string) (ioriclient.DatabaseOrder, error) {
+	return ioriclient.SelectedDatabaseOrder(view, envID, arg)
 }
 
 func writeDatabaseOrderCatalog(out io.Writer, format, sourceID string, view *ioriv1.EnvironmentView) error {
-	entries, err := databaseOrderCatalog(view)
+	entries, err := ioriclient.DatabaseOrderCatalog(view)
 	if err != nil {
 		return err
 	}
 
 	if sourceID != "" {
-		pos := slices.IndexFunc(entries, func(entry databaseOrderCatalogEntry) bool { return entry.SourceID == sourceID })
+		pos := slices.IndexFunc(entries, func(entry ioriclient.DatabaseOrder) bool { return entry.SourceID == sourceID })
 		if pos < 0 {
 			return errDatabaseOrderNotFound
 		}
@@ -137,7 +74,7 @@ func writeDatabaseOrderCatalog(out io.Writer, format, sourceID string, view *ior
 			return json.NewEncoder(out).Encode(entries[0])
 		}
 		return json.NewEncoder(out).Encode(struct {
-			Databases []databaseOrderCatalogEntry `json:"databases"`
+			Databases []ioriclient.DatabaseOrder `json:"databases"`
 		}{Databases: entries})
 	}
 	table := resourceTable{kind: "database", header: []string{"REQUEST ID", "SOURCE ID", "CLASS"}}

@@ -48,6 +48,10 @@ INITIAL_SERVER = ("prt-openbao", "tls-openbao-bootstrap-server")
 TRUST_MANAGER = "trust-manager"
 TRUST_NAMESPACE = "prt-trust-manager"
 TRUST_SOURCE = "openbao-trust-source"
+TRUST_PLAN = "openbao-trust-plan"
+TRUST_PLAN_HASH = "iori.pro-robotech.io/distribution-sha256"
+BUNDLE_OWNER_ROLE = "trust-manager-platform-owners"
+RBAC_GROUP = "rbac.authorization.k8s.io"
 BUNDLE_API = "trust.cert-manager.io/v1alpha1"
 BUNDLE_LABEL = "trust.cert-manager.io/bundle"
 BUNDLE_HASH = "trust.cert-manager.io/hash"
@@ -265,10 +269,53 @@ def require_inventory(found, expected, name):
             f"unexpected {sorted(found - expected)}")
 
 
+def verify_openbao_trust_plan(read, plan):
+    namespace = MANAGED_ISSUER_NAMESPACE
+    config = read("configmap", TRUST_PLAN, "-n", namespace)
+    meta = live_object(config, "v1", "ConfigMap", namespace, TRUST_PLAN)
+    require_helm_owner(meta, "openbao", namespace)
+    data = config.get("data", {})
+    raw = data.get("distribution.json")
+    require(config.get("immutable") is True and not config.get("binaryData") and
+            data.keys() == {"distribution.json"} and isinstance(raw, str),
+            f"{TRUST_PLAN}: expected immutable Helm plan with distribution.json")
+    require(meta["annotations"].get(TRUST_PLAN_HASH) == sha256(raw.encode()).hexdigest(),
+            f"{TRUST_PLAN}: distribution digest differs")
+    expected = {source: sorted(destinations) for source, _, destinations in plan.values()}
+    # Helm emits a compact, key-sorted JSON map. Comparing the complete JSON
+    # also detects duplicate keys that a decoder could silently discard.
+    require(raw == json.dumps(expected, sort_keys=True, separators=(",", ":")),
+            f"{TRUST_PLAN}: distribution differs from the trust inventory")
+
+
+def read_openbao_bundle_owner(read, plan):
+    name = BUNDLE_OWNER_ROLE
+    api = f"{RBAC_GROUP}/v1"
+    role = read("clusterrole", name)
+    meta = live_object(role, api, "ClusterRole", None, name)
+    require_helm_owner(meta, "openbao", MANAGED_ISSUER_NAMESPACE)
+    require(not role.get("aggregationRule") and role.get("rules") == [{
+        "apiGroups": ["trust.cert-manager.io"], "resources": ["bundles/finalizers"],
+        "verbs": ["update"], "resourceNames": sorted(plan),
+    }], f"{name}: unexpected Bundle finalizers permissions")
+
+    binding = read("clusterrolebinding", name)
+    binding_meta = live_object(binding, api, "ClusterRoleBinding", None, name)
+    require_helm_owner(binding_meta, "openbao", MANAGED_ISSUER_NAMESPACE)
+    require(binding.get("roleRef") == {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": name} and
+            binding.get("subjects") == [{"kind": "ServiceAccount", "name": TRUST_MANAGER,
+                                         "namespace": TRUST_NAMESPACE}],
+            f"{name}: unexpected Bundle finalizers binding")
+    return {"apiVersion": api, "kind": "ClusterRole", "name": name, "uid": meta["uid"],
+            "controller": True, "blockOwnerDeletion": False}
+
+
 def verify_trust_distribution(read):
     plan = openbao_bundle_plan()
     public = read("configmap", TRUST_SOURCE, "-n", TRUST_NAMESPACE)
     data = verify_trust_catalogue(public, {source for source, _, _ in plan.values()})
+    verify_openbao_trust_plan(read, plan)
+    bundle_owner = read_openbao_bundle_owner(read, plan)
     bundles = {}
     for obj in read("bundles.trust.cert-manager.io")["items"]:
         name = obj["metadata"]["name"]
@@ -279,7 +326,12 @@ def verify_trust_distribution(read):
     for name, (source, key, destinations) in plan.items():
         obj = bundles[name]
         meta = live_object(obj, BUNDLE_API, "Bundle", None, name)
-        require_helm_owner(meta, "openbao", "prt-openbao")
+        owners = meta.get("ownerReferences", [])
+        require(owners == [bundle_owner] and owners[0]["controller"] is True and
+                owners[0]["blockOwnerDeletion"] is False and
+                meta.get("labels") == {"app.kubernetes.io/managed-by": "iori-openbao-platform-controller"} and
+                not meta.get("annotations"),
+                f"{name}: unexpected OpenBao Bundle owner or management metadata")
         require(obj["spec"] == {
             "sources": [{"configMap": {"name": TRUST_SOURCE, "key": source}}],
             "target": {"configMap": {"key": key}, "namespaceSelector": {"matchExpressions": [
@@ -315,12 +367,12 @@ def verify_trust_distribution(read):
                 f"{namespace}/{name}: Bundle target owner, key, bytes or digest differs")
         seen.add(address)
     require_inventory(seen, targets.keys(), "Bundle ConfigMap")
-    print(f"PASS sealed OpenBao trust catalogue, {len(bundles)} Bundles and {len(seen)} exact ConfigMaps")
+    print(f"PASS sealed OpenBao trust catalogue and Helm trust plan, {len(bundles)} Bundles and {len(seen)} exact ConfigMaps")
     return public
 
 
 def verify_openbao_serving_ca_access(read):
-    rbac = "rbac.authorization.k8s.io"
+    rbac = RBAC_GROUP
     subject = {"kind": "ServiceAccount", "name": OPENBAO_CONTROLLER, "namespace": MANAGED_ISSUER_NAMESPACE}
     grants = (
         ("ClusterRole", "openbao-public-ca-namespaces", None, "namespaces",

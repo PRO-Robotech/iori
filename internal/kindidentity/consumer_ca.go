@@ -39,6 +39,9 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 	}
 	defer api.client.CloseIdleConnections()
 
+	if err := api.reconcilePlatformTrustBundles(ctx, profile); err != nil {
+		return err
+	}
 	now := time.Now()
 	anchors, err := projectedPlatformTrust(now, profile, func(name string) ([]byte, error) {
 		return readProjected(filepath.Join(consumerCATrustDir, name))
@@ -62,13 +65,7 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 // bootstrap before reporting readiness or publishing any consumer Secret.
 // A partial refresh, even with valid individual certificates, fails this pass.
 func projectedPlatformTrust(now time.Time, profile kindPKIProfile, read func(string) ([]byte, error)) (map[string]string, error) {
-	keys := []string{"root.crt"}
-	for _, authority := range profile.authorities() {
-		keys = append(keys, authority+".ca.crt")
-		if isDatabaseIssuer(authority) {
-			keys = append(keys, authority+".anchor.crt")
-		}
-	}
+	keys := platformTrustKeys(profile)
 	anchors := make(map[string]string, len(keys))
 	for _, key := range keys {
 		raw, err := read(key)

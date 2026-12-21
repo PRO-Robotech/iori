@@ -91,6 +91,8 @@ func grantRoleName(id string) string {
 		return "iori.controller"
 	case ioriclient.ProjectGrantOperatorRole:
 		return "iori.operator"
+	case ioriclient.ProjectGrantDatabaseMigratorRole:
+		return "iori.database_migrator"
 	case ioriclient.ProjectGrantImageUserRole:
 		return "iori.image_user"
 	case ioriclient.ProjectGrantImagePublisherRole:

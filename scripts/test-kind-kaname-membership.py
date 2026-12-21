@@ -62,7 +62,7 @@ def verify(repository, go):
                 f"sslmode=disable passfile={os.devnull}")
             subprocess.run([str(go), "test", "-mod=readonly", "-p=1", "-count=1", "-v",
                             "./internal/repo/kaname/pg", "-run",
-                            "^(TestLocalIoriMembershipTransactions|TestIoriTeamOperatorRecipients|"
+                            "^(TestLocalIoriMembershipTransactions|TestIoriTeamGrantRecipients|"
                             "TestGen1BindingCreationGrantRefusalStopsSignedCommand|TestBindingSequenceInput.*)$"],
                            cwd=source, env=env, check=True)
         finally:

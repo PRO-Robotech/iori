@@ -28,7 +28,7 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:50024ebab7b39bc8727b1cbdbc2d03601565ab6927086f7847b7fcfdf8556e85"
+PATCH_DIGEST = "sha256:13b6e99f023d4f21dc772565ebcf1a0de9993b128ef762f3255f0048f8315ee9"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 NATIVE_RUNTIME = PATCH.parent.parent / "native-runtime.json"
 NATIVE_LABEL = "io.iori.kaname.native-runtime.digest"

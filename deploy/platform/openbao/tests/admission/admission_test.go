@@ -21,6 +21,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistration "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -53,6 +54,7 @@ type scenario struct {
 		Object, OldObject json.RawMessage
 		Request           admissionv1.AdmissionRequest
 		NamespaceObject   corev1.Namespace
+		Params            *rbacv1.ClusterRole
 	}
 }
 
@@ -82,7 +84,7 @@ func TestDatabaseTokenRequestAuthorizationAttributes(t *testing.T) {
 	}
 }
 
-// TestDatabaseGuardCEL evaluates the rendered policies with the API server CEL
+// TestDatabaseGuardCEL evaluates the rendered database and trust policies with the API server CEL
 // engine. The fixture supplies admission inputs without Kubernetes credentials.
 func TestDatabaseGuardCEL(t *testing.T) {
 	var fixture struct {
@@ -155,7 +157,7 @@ func compilePolicy(t *testing.T, env *environment.EnvSet, spec admissionregistra
 	kind := map[string]string{
 		"pods": "Pod", "serviceaccounts": "ServiceAccount", "roles": "Role", "rolebindings": "RoleBinding",
 		"certificates": "Certificate", "issuers": "Issuer", "certificaterequests": "CertificateRequest", "secrets": "Secret",
-		"networkpolicies": "NetworkPolicy",
+		"networkpolicies": "NetworkPolicy", "bundles": "Bundle",
 	}[resource]
 	if resource == "serviceaccounts" && subresource == "token" {
 		kind, objectVersion.Group = "TokenRequest", "authentication.k8s.io"
@@ -176,7 +178,7 @@ func compilePolicyConditions(t *testing.T, env *environment.EnvSet, spec admissi
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := admissioncel.OptionalVariableDeclarations{HasAuthorizer: true}
+	options := admissioncel.OptionalVariableDeclarations{HasAuthorizer: true, HasParams: spec.ParamKind != nil}
 	for _, v := range spec.Variables {
 		result := compiler.CompileAndStoreVariable(variable(v), options, environment.NewExpressions)
 		if result.Error != nil {
@@ -249,7 +251,11 @@ func (p compiledPolicy) evaluate(t *testing.T, test scenario) string {
 	}
 	namespace := test.Input.NamespaceObject
 	namespace.Name = q.Namespace
-	if !evaluateConditions(t, p.validate, versioned, request, admissioncel.CreateNamespaceObject(&namespace), celconfig.RuntimeCELCostBudget) {
+	inputs := admissioncel.OptionalVariableBindings{}
+	if test.Input.Params != nil {
+		inputs.VersionedParams = test.Input.Params
+	}
+	if !evaluateConditionsWithBindings(t, p.validate, versioned, request, admissioncel.CreateNamespaceObject(&namespace), celconfig.RuntimeCELCostBudget, inputs) {
 		return "deny"
 	}
 	return "allow"
@@ -276,7 +282,14 @@ func evaluateConditions(t *testing.T, evaluator admissioncel.ConditionEvaluator,
 	request *admissionv1.AdmissionRequest, namespace *corev1.Namespace, budget int64,
 ) bool {
 	t.Helper()
-	results, _, err := evaluator.ForInput(t.Context(), attrs, request, admissioncel.OptionalVariableBindings{}, namespace, budget)
+	return evaluateConditionsWithBindings(t, evaluator, attrs, request, namespace, budget, admissioncel.OptionalVariableBindings{})
+}
+
+func evaluateConditionsWithBindings(t *testing.T, evaluator admissioncel.ConditionEvaluator, attrs *admission.VersionedAttributes,
+	request *admissionv1.AdmissionRequest, namespace *corev1.Namespace, budget int64, inputs admissioncel.OptionalVariableBindings,
+) bool {
+	t.Helper()
+	results, _, err := evaluator.ForInput(t.Context(), attrs, request, inputs, namespace, budget)
 	if err != nil {
 		t.Fatalf("evaluate CEL: %v", err)
 	}

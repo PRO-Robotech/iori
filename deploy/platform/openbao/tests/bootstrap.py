@@ -252,12 +252,10 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in controller["containers"]], ["controller"])
         self.assertNotIn(("ConfigMap", CONTROLLER + "-agent"), docs)
         name, key = "trust-d5-binding-client", "d5-binding-client.ca.crt"
-        self.assertEqual(docs["Bundle", name]["spec"], {
-            "sources": [{"configMap": {"name": "openbao-trust-source", "key": key}}],
-            "target": {"configMap": {"key": "ca.crt"}, "namespaceSelector": {"matchExpressions": [{
-                "key": "kubernetes.io/metadata.name", "operator": "In", "values": ["prt-iori", "prt-openbao"],
-            }]}},
-        })
+        self.assertFalse([name for kind, name in docs if kind == "Bundle"])
+        plan = docs["ConfigMap", "openbao-trust-plan"]
+        self.assertIs(plan["immutable"], True)
+        self.assertEqual(json.loads(plan["data"]["distribution.json"])[key], ["prt-iori", "prt-openbao"])
         sources = next(volume["projected"]["sources"] for volume in controller["volumes"] if volume["name"] == "consumer-ca")
         self.assertIn({"configMap": {"name": name, "optional": True, "items": [{"key": "ca.crt", "path": key}]}}, sources)
         guard = docs["ValidatingAdmissionPolicy", "iori-public-trust"]["spec"]
@@ -649,6 +647,14 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             })
             self.assertIn({"name": "auditor-auth", "mountPath": "/var/run/iori/bao-auditor-auth", "readOnly": True},
                           controller["volumeMounts"])
+            self.assertEqual(volumes["trust-plan"]["configMap"], {
+                "name": "openbao-trust-plan", "items": [{"key": "distribution.json", "path": "distribution.json"}],
+            })
+            plan_mounts = [(c["name"], mount) for c in all_containers
+                           for mount in c["volumeMounts"] if mount["name"] == "trust-plan"]
+            self.assertEqual(plan_mounts, [
+                ("controller", {"name": "trust-plan", "mountPath": "/var/run/iori/trust-plan", "readOnly": True}),
+            ])
             if profile == "iori-database":
                 self.assertEqual(pod["initContainers"], [controller])
                 self.assertEqual(controller["restartPolicy"], "Always")

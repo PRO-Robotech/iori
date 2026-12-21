@@ -6,6 +6,7 @@ package scopedruntime
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -41,7 +42,12 @@ func TestPodEvidenceMatchesExactProofAndCommitsFreshVersions(t *testing.T) {
 		},
 		AuditID: "create-audit", CompletedAt: time.Now(),
 	}
-	evidence := evidenceFromBirth(birth)
+	evidence := EvidenceFromBirth(birth)
+	raw, err := json.Marshal(evidence)
+	var transported PodEvidence
+	if err != nil || json.Unmarshal(raw, &transported) != nil || transported != evidence {
+		t.Fatalf("controller receipt lost authenticated Pod evidence: %v", err)
+	}
 	if !evidence.matches(approval) {
 		t.Fatal("exact Pod birth no longer matches the checked proof")
 	}

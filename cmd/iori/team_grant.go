@@ -14,17 +14,19 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, error) {
 	bad := flags.argumentError("invalid " + cmd.name + " options")
-	var role, confirm string
+	var role, confirm, database string
 	singleStringFlag(flags, "account", &cmd.teamAccount)
 	singleStringFlag(flags, "project", &cmd.parentID)
 	singleStringFlag(flags, "app", &cmd.teamGrantTarget.ApplicationID)
 	singleStringFlag(flags, "env", &cmd.teamGrantTarget.EnvironmentID)
+	singleStringFlag(flags, "database", &database)
 	singleStringFlag(flags, "intent-file", &cmd.intentFile)
 	if cmd.name == "grant create" {
 		singleStringFlag(flags, "user", &cmd.resourceID)
@@ -49,6 +51,12 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 	if !profileName.MatchString(cmd.profile) || !ids.IsValid(cmd.parentID, "prj") {
 		return *cmd, bad
 	}
+	if database != "" {
+		cmd.teamDatabaseSource, _ = strings.CutPrefix(database, "database/")
+		if !validTeamDatabaseReference(database) {
+			return *cmd, flags.argumentError("expected one --database database/SOURCE_ID from get databases")
+		}
+	}
 	cmd.teamGrantRole = ioriclient.ProjectGrantViewerRole
 	if cmd.name == "grant create" {
 		cmd.resourceID = resourceArgument("member", cmd.resourceID)
@@ -56,7 +64,7 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 			return *cmd, bad
 		}
 		cmd.teamGrantRole = teamGrantRoleID(role)
-		if cmd.teamGrantRole == "" {
+		if cmd.teamGrantRole == "" || (cmd.teamGrantRole == ioriclient.ProjectGrantDatabaseMigratorRole) != (database != "") {
 			return *cmd, bad
 		}
 		if cmd.teamGrantRole != ioriclient.ProjectGrantViewerRole && !cmd.teamGrantTarget.Valid() ||
@@ -69,18 +77,27 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 	if !ids.IsValid(cmd.resourceID, "acb") || confirm != cmd.resourceID {
 		return *cmd, errors.New("inspect the binding with iori get grant/BINDING_ID --project PROJECT_ID. Confirm revocation with the same --confirm BINDING_ID")
 	}
-	if cmd.teamAccount != "" || cmd.teamGrantTarget != (ioriclient.ProjectObserverTarget{}) {
+	if cmd.teamAccount != "" || cmd.teamGrantTarget != (ioriclient.ProjectObserverTarget{}) || database != "" {
 		if !ids.IsValid(cmd.teamAccount, "acc") || !cmd.teamGrantTarget.Valid() {
-			return *cmd, errors.New("team operator revocation requires --account ACCOUNT_ID --app APP_ID --env ENV_ID")
+			return *cmd, errors.New("scoped grant revocation requires --account ACCOUNT_ID --app APP_ID --env ENV_ID")
 		}
 		cmd.teamGrantRole = ioriclient.ProjectGrantOperatorRole
+		if database != "" {
+			cmd.teamGrantRole = ioriclient.ProjectGrantDatabaseMigratorRole
+		}
 	}
 	return *cmd, nil
 }
 
+func validTeamDatabaseReference(ref string) bool {
+	sourceID, typed := strings.CutPrefix(ref, "database/")
+	return typed && databaseidentity.ValidSourceID(sourceID)
+}
+
 // Command parsing and the terminal editor expose the same finite role set.
 func teamGrantRoleID(role string) string {
-	for _, id := range []string{ioriclient.ProjectGrantViewerRole, ioriclient.ProjectGrantObserverRole, ioriclient.ProjectGrantOperatorRole} {
+	for _, id := range []string{ioriclient.ProjectGrantViewerRole, ioriclient.ProjectGrantObserverRole,
+		ioriclient.ProjectGrantOperatorRole, ioriclient.ProjectGrantDatabaseMigratorRole} {
 		if grantRoleName(id) == role {
 			return id
 		}
@@ -90,7 +107,9 @@ func teamGrantRoleID(role string) string {
 
 func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	operator := cmd.teamGrantRole == ioriclient.ProjectGrantOperatorRole
-	if operator {
+	migrator := cmd.teamGrantRole == ioriclient.ProjectGrantDatabaseMigratorRole
+	databaseTarget := cmd.teamDatabaseGrantTarget()
+	if operator || migrator {
 		ctx = context.WithValue(ctx, registrationAccountKey{}, cmd.teamAccount)
 	}
 	catalog, err := openKanameCatalog(ctx, cmd.profile)
@@ -108,6 +127,9 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	inputs := []string{cmd.teamAccount, cmd.parentID, cmd.resourceID, cmd.teamGrantRole}
 	if cmd.teamGrantTarget.Valid() {
 		inputs = append(inputs, cmd.teamGrantTarget.ApplicationID, cmd.teamGrantTarget.EnvironmentID)
+	}
+	if migrator {
+		inputs = append(inputs, databaseTarget.SourceID)
 	}
 	intent, err := newTeamIntent(ctx, cmd, catalog, inputs...)
 	if err != nil {
@@ -164,6 +186,10 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	printGrantRecovery(stderr, cmd, ticket)
 	err = waitKanameOperation(ctx, func(pollCtx context.Context) (bool, error) {
 		switch {
+		case migrator && create:
+			return client.PollTeamProjectDatabaseMigratorGrant(pollCtx, subject, cmd.parentID, cmd.resourceID, databaseTarget, ticket)
+		case migrator:
+			return client.PollTeamProjectDatabaseMigratorGrantRevoke(pollCtx, subject, cmd.parentID, databaseTarget, ticket)
 		case operator && create:
 			return client.PollTeamProjectOperatorGrant(pollCtx, subject, cmd.parentID, cmd.resourceID, cmd.teamGrantTarget.EnvironmentID, ticket)
 		case operator:
@@ -194,9 +220,13 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 		return 1
 	}
 	var revokeCommand string
-	if operator && create && details.Status == "ACTIVE" {
-		revokeCommand = fmt.Sprintf("iori grant revoke %s --account %s --project %s --app %s --env %s --confirm %s",
-			ticket.BindingID, cmd.teamAccount, cmd.parentID, cmd.teamGrantTarget.ApplicationID, cmd.teamGrantTarget.EnvironmentID, ticket.BindingID)
+	if (operator || migrator) && create && details.Status == "ACTIVE" {
+		revokeCommand = fmt.Sprintf("iori grant revoke %s --account %s --project %s --app %s --env %s",
+			ticket.BindingID, cmd.teamAccount, cmd.parentID, cmd.teamGrantTarget.ApplicationID, cmd.teamGrantTarget.EnvironmentID)
+		if migrator {
+			revokeCommand += " --database database/" + databaseTarget.SourceID
+		}
+		revokeCommand += " --confirm " + ticket.BindingID
 		if adminTunnelWorkspace(ctx) == "" {
 			revokeCommand += " --profile " + cmd.profile
 		}
@@ -244,6 +274,13 @@ func startTeamEnvironmentGrant(ctx context.Context, catalog *projectCatalog, sub
 		return ioriclient.KanameProjectGrantTicket{}, err
 	}
 	defer primary.CloseIdleConnections()
+	if cmd.teamGrantRole == ioriclient.ProjectGrantDatabaseMigratorRole {
+		target := cmd.teamDatabaseGrantTarget()
+		if cmd.name == "grant revoke" {
+			return catalog.kaname.StartTeamProjectDatabaseMigratorGrantRevoke(ctx, primary, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID, target)
+		}
+		return catalog.kaname.StartTeamProjectDatabaseMigratorGrant(ctx, primary, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID, target)
+	}
 	if cmd.name == "grant revoke" {
 		return catalog.kaname.StartTeamProjectOperatorGrantRevoke(ctx, primary, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID, cmd.teamGrantTarget)
 	}
@@ -251,6 +288,10 @@ func startTeamEnvironmentGrant(ctx context.Context, catalog *projectCatalog, sub
 		return catalog.kaname.StartTeamProjectOperatorGrant(ctx, primary, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID, cmd.teamGrantTarget)
 	}
 	return catalog.kaname.StartTeamProjectObserverGrant(ctx, primary, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID, cmd.teamGrantTarget)
+}
+
+func (cmd command) teamDatabaseGrantTarget() ioriclient.ProjectDatabaseMigratorTarget {
+	return ioriclient.ProjectDatabaseMigratorTarget{ProjectObserverTarget: cmd.teamGrantTarget, SourceID: cmd.teamDatabaseSource}
 }
 
 func teamGrantLoginHint(profile string, err error) error {
@@ -264,7 +305,7 @@ func teamGrantLoginHint(profile string, err error) error {
 			err, describeCredentialAccountMismatch(mismatch.session, mismatch.active, mismatch.expected),
 			accountLoginInstruction(profile, flag, mismatch.expected), mismatch.expected, profile)
 	}
-	if errors.Is(err, ioriclient.ErrOperatorPreflightAuthentication) {
+	if errors.Is(err, ioriclient.ErrOperatorPreflightAuthentication) || errors.Is(err, ioriclient.ErrDatabaseMigratorPreflightAuthentication) {
 		return fmt.Errorf("%w. Run iori auth login --profile %s", err, profile)
 	}
 	return catalogLoginHint(profile, err)
@@ -273,6 +314,10 @@ func teamGrantLoginHint(profile string, err error) error {
 func matchesTeamGrant(cmd command, subject string, details ioriclient.KanameProjectGrantDetails, ticket ioriclient.KanameProjectGrantTicket) bool {
 	if cmd.teamGrantRole == ioriclient.ProjectGrantOperatorRole {
 		return cmd.teamGrantTarget.MatchesTeamProjectOperatorGrant(details, subject) &&
+			(cmd.name == "grant revoke" || details.SubjectID == cmd.resourceID)
+	}
+	if cmd.teamGrantRole == ioriclient.ProjectGrantDatabaseMigratorRole {
+		return cmd.teamDatabaseGrantTarget().MatchesBinding(details, subject) &&
 			(cmd.name == "grant revoke" || details.SubjectID == cmd.resourceID)
 	}
 	if cmd.name == "grant revoke" {

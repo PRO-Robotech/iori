@@ -1,0 +1,82 @@
+{{- $sources := dict -}}
+{{- $targets := dict -}}
+{{- $distribution := include "iori.trust.distribution" . | mustFromJson -}}
+{{- range $key, $_ := $distribution -}}
+  {{- $name := include "iori.trust.name" $key -}}
+  {{- $_ := set $sources $name $key -}}
+  {{- $_ := set $targets $name (include "iori.trust.key" $key) -}}
+{{- end -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: openbao-trust-bundles
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [trust.cert-manager.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [bundles]
+        scope: Cluster
+  matchConditions:
+    - name: openbao-platform-controller
+      expression: "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller'"
+  variables:
+    - name: sources
+      expression: {{ $sources | mustToJson | quote }}
+    - name: targets
+      expression: {{ $targets | mustToJson | quote }}
+    - name: destinations
+      expression: {{ $distribution | mustToJson | quote }}
+    - name: metadata
+      expression: dyn(object.metadata)
+  validations:
+    - expression: "request.operation == 'CREATE'"
+      reason: Forbidden
+      message: The OpenBao platform controller can only create trust Bundles.
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (object.metadata.name in variables.sources &&
+         dyn(object.spec) == {
+           'sources': dyn([{'configMap': {'name': 'openbao-trust-source', 'key': variables.sources[object.metadata.name]}}]),
+           'target': dyn({
+             'configMap': dyn({'key': variables.targets[object.metadata.name]}),
+             'namespaceSelector': dyn({'matchExpressions': [{
+               'key': dyn('kubernetes.io/metadata.name'),
+               'operator': dyn('In'),
+               'values': dyn(variables.destinations[variables.sources[object.metadata.name]])
+             }]})
+           })
+         } &&
+         (!has(variables.metadata.generateName) || variables.metadata.generateName == '') &&
+         (!has(variables.metadata.annotations) || size(variables.metadata.annotations) == 0) &&
+         (!has(variables.metadata.finalizers) || size(variables.metadata.finalizers) == 0) &&
+         has(variables.metadata.labels) &&
+         variables.metadata.labels == {'app.kubernetes.io/managed-by': 'iori-openbao-platform-controller'} &&
+         has(variables.metadata.ownerReferences) && size(variables.metadata.ownerReferences) == 1 &&
+         variables.metadata.ownerReferences[0] == {
+           'apiVersion': dyn('rbac.authorization.k8s.io/v1'),
+           'kind': dyn('ClusterRole'),
+           'name': dyn('trust-manager-platform-owners'),
+           'uid': dyn(params.metadata).uid,
+           'controller': dyn(true),
+           'blockOwnerDeletion': dyn(false)
+         })
+      reason: Forbidden
+      message: The Bundle must match the OpenBao trust distribution and reference its owning ClusterRole.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: openbao-trust-bundles
+spec:
+  policyName: openbao-trust-bundles
+  paramRef:
+    name: trust-manager-platform-owners
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]

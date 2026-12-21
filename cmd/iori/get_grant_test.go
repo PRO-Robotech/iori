@@ -122,12 +122,13 @@ func TestProjectGrantListOutput(t *testing.T) {
 		}
 	}
 	for id, name := range map[string]string{
-		ioriclient.ProjectGrantViewerRole:         "iam.project.view",
-		ioriclient.ProjectGrantObserverRole:       "iori.observer",
-		ioriclient.ProjectGrantControllerRole:     "iori.controller",
-		ioriclient.ProjectGrantOperatorRole:       "iori.operator",
-		ioriclient.ProjectGrantImageUserRole:      "iori.image_user",
-		ioriclient.ProjectGrantImagePublisherRole: "iori.image_publisher",
+		ioriclient.ProjectGrantViewerRole:           "iam.project.view",
+		ioriclient.ProjectGrantObserverRole:         "iori.observer",
+		ioriclient.ProjectGrantControllerRole:       "iori.controller",
+		ioriclient.ProjectGrantOperatorRole:         "iori.operator",
+		ioriclient.ProjectGrantDatabaseMigratorRole: "iori.database_migrator",
+		ioriclient.ProjectGrantImageUserRole:        "iori.image_user",
+		ioriclient.ProjectGrantImagePublisherRole:   "iori.image_publisher",
 	} {
 		if grantRoleName(id) != name {
 			t.Errorf("role %s should be %s", id, name)

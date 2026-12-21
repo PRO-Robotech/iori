@@ -10,6 +10,8 @@ import (
 	"fmt"
 
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 // ErrObserverPreflightAuthentication identifies a rejected primary Iori credential.
@@ -64,9 +66,22 @@ func (c *ChildRegistrationClient) PollTeamProjectObserverGrant(ctx context.Conte
 }
 
 func (t ProjectObserverTarget) verify(ctx context.Context, iori *Client, subject, account, project string) error {
-	bound := *iori
+	bound := iori.forTeamGrantSubject(subject)
+	if err := t.verifyApplication(ctx, bound, account, project); err != nil {
+		return err
+	}
+	// A restricted environment view still carries the confirmed address.
+	view, _, err := bound.GetEnvironmentForDisplay(ctx, t.EnvironmentID)
+	if err != nil {
+		return err
+	}
+	return t.verifyEnvironment(view.GetEnvironment(), account, project)
+}
+
+func (c *Client) forTeamGrantSubject(subject string) *Client {
+	bound := *c
 	bound.credentials = func(ctx context.Context) (Credential, error) {
-		credential, err := iori.credentials(ctx)
+		credential, err := c.credentials(ctx)
 		if err != nil {
 			return Credential{}, err
 		}
@@ -75,20 +90,22 @@ func (t ProjectObserverTarget) verify(ctx context.Context, iori *Client, subject
 		}
 		return credential, nil
 	}
-	app, _, err := bound.GetApplication(ctx, t.ApplicationID)
+	return &bound
+}
+
+func (t ProjectObserverTarget) verifyApplication(ctx context.Context, iori *Client, account, project string) error {
+	app, _, err := iori.GetApplication(ctx, t.ApplicationID)
 	if err != nil {
 		return err
 	}
 	if app.GetRegistration() != "confirmed" || app.GetAccountId() != account || app.GetProjectId() != project {
 		return inputError("the application must be confirmed in the selected account and project")
 	}
-	// A restricted environment view still carries the confirmed address.
-	view, _, err := bound.GetEnvironmentForDisplay(ctx, t.EnvironmentID)
-	if err != nil {
-		return err
-	}
-	env := view.GetEnvironment()
-	if env.GetRegistration() != "confirmed" || env.GetAccountId() != account || env.GetProjectId() != project ||
+	return nil
+}
+
+func (t ProjectObserverTarget) verifyEnvironment(env *ioriv1.Environment, account, project string) error {
+	if env.GetId() != t.EnvironmentID || env.GetRegistration() != "confirmed" || env.GetAccountId() != account || env.GetProjectId() != project ||
 		env.GetApplicationId() != t.ApplicationID || !validCatalogResource(env.GetName(), env.GetRegistration()) ||
 		env.GetCreatedAt().CheckValid() != nil {
 		return inputError("the environment must be confirmed in the selected account, project, and application")

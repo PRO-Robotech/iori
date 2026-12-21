@@ -98,6 +98,32 @@ def secret_sources(spec, name):
     return by_secret
 
 
+def scoped_guard_observation_grant():
+    return {
+        "callerUri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-scoped-workload-guard",
+        "spkiSha256": "d" * 64,
+        "targetId": "initial-workload",
+        "accountId": "acc00000000000000001",
+        "applicationId": "iap-00000000000000001",
+        "namespaceUid": "10a16d87-9333-4c0d-9109-e0ea4c68cb2e",
+        "serviceAccountUid": "32e59ca6-301c-4fc1-9bf6-faa195bf1031",
+        "podInstance": "external-workload-guard",
+        "deployment": {
+            "projectId": "prj00000000000000001",
+            "environmentId": "ien-00000000000000001",
+            "componentId": "worker",
+            "deploymentName": "worker-blue",
+            "deploymentUid": "352d0af5-760d-4dad-b2e8-962f10666e5c",
+            "selectorLabels": {"app.kubernetes.io/component": "worker", "iori.example/slot": "blue"},
+        },
+    }
+
+
+def workload_pod_audit():
+    return {"claimName": "installed-pod-create-audit", "webhookName": "validate.launcher.iori.example",
+            "podCreator": "system:serviceaccount:kube-system:replicaset-controller"}
+
+
 class BaoInstallTests(CNPGMutualTLS):
     @classmethod
     def setUpClass(cls):
@@ -331,6 +357,87 @@ class BaoInstallTests(CNPGMutualTLS):
         for name, entries, error in cases:
             with self.subTest(name=name):
                 self.render_application(values | {"api": {"workloadObservationReaders": entries}}, expected=error)
+
+    def test_scoped_workload_guard_observation_mounts_audit_only_in_infrastructure_controller(self):
+        values = self.prepare_kind_application()
+        baseline = self.render_application(values)
+        guard = scoped_guard_observation_grant()
+        audit = workload_pod_audit()
+        second = guard | {"deployment": guard["deployment"] | {
+            "environmentId": "ien-00000000000000002", "deploymentName": "worker-green",
+            "deploymentUid": "a42a208d-819f-436d-93c1-244c47c1356d",
+            "selectorLabels": {"app.kubernetes.io/component": "worker", "iori.example/slot": "green"},
+        }}
+        grants = [guard, second]
+        docs = self.render_application(values | {"api": {"workloadObservationReaders": grants, "workloadPodAudit": audit}})
+        config_key = ("ConfigMap", "iori-api-config")
+        network_key = ("NetworkPolicy", "iori-api")
+        deployment_key = ("Deployment", "iori-api")
+        self.assertEqual({key for key in baseline.keys() | docs.keys() if baseline.get(key) != docs.get(key)},
+                         {config_key, network_key, deployment_key})
+        base_config = json.loads(baseline[config_key]["data"]["config.json"])
+        api_config = json.loads(docs[config_key]["data"]["config.json"])
+        observations = api_config["workloadObservations"]
+        self.assertEqual(observations.pop("materialReaders"), [
+            {key: value for key, value in grant.items() if key != "podInstance"} for grant in grants
+        ])
+        self.assertEqual(observations.pop("podAudit"), {key: value for key, value in audit.items() if key != "claimName"})
+        self.assertEqual(api_config, base_config)
+
+        network = deepcopy(docs[network_key])
+        projection, = [rule for rule in network["spec"]["ingress"] if rule["ports"] == [{"port": 11443, "protocol": "TCP"}]]
+        projection["from"].remove({
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-scoped-workload-guard",
+                                            "app.kubernetes.io/instance": guard["podInstance"]}},
+        })
+        self.assertEqual(network, baseline[network_key])
+
+        api_pod = pod(docs, *deployment_key)
+        volume = {"name": "controller-pod-audit", "persistentVolumeClaim": {"claimName": audit["claimName"], "readOnly": True}}
+        mount = {"name": volume["name"], "mountPath": "/var/run/iori/controller-pod-audit", "readOnly": True}
+        self.assertEqual(volumes(api_pod)[volume["name"]], volume)
+        mounted_by = [(container["name"], item) for container in api_pod["containers"] + api_pod["initContainers"]
+                      for item in container.get("volumeMounts", []) if item["name"] == volume["name"]]
+        self.assertEqual(mounted_by, [("iori-infrastructure-controller", mount)])
+        api_pod["volumes"].remove(volume)
+        controller, = [container for container in api_pod["containers"] if container["name"] == "iori-infrastructure-controller"]
+        controller["volumeMounts"].remove(mount)
+        self.assertEqual(docs[deployment_key], baseline[deployment_key])
+
+    def test_scoped_workload_guard_observation_rejects_invalid_grants_and_pod_audit(self):
+        values = self.prepare_kind_application()
+        guard = scoped_guard_observation_grant()
+        deployment = guard["deployment"]
+        audit = workload_pod_audit()
+        no_deployment = {key: value for key, value in guard.items() if key != "deployment"}
+        cases = (
+            ("missing Deployment", [no_deployment], audit, "requires an exact deployment object"),
+            ("Deployment for another caller", [guard | {"callerUri": guard["callerUri"].replace(
+                "iori-scoped-workload-guard", "iori-workload-plan-owner")}], audit, "deployment is reserved"),
+            ("Job target", [guard | {"targetId": "native-jobs"}], audit, "Guard requires initial-workload"),
+            ("ConfigMaps field", [guard | {"configMaps": []}], audit, "forbids configMaps"),
+            ("unknown Deployment field", [guard | {"deployment": deployment | {"tokenFile": "/other"}}], audit,
+             "requires an exact deployment object"),
+            ("wrong environment", [guard | {"deployment": deployment | {"environmentId": "other"}}], audit,
+             "requires an exact deployment identity"),
+            ("empty selector", [guard | {"deployment": deployment | {"selectorLabels": {}}}], audit,
+             "requires a nonempty selectorLabels map of strings"),
+            ("non-string selector", [guard | {"deployment": deployment | {"selectorLabels": {"slot": True}}}], audit,
+             "requires a nonempty selectorLabels map of strings"),
+            ("duplicate environment", [guard, guard | {"deployment": deployment | {"deploymentName": "worker-green"}}], audit,
+             "requires unique grants"),
+            ("audit without grant", [], audit, "api.workloadPodAudit requires a scoped workload Guard grant"),
+            ("grant without audit", [guard], None, "api.workloadPodAudit requires exactly"),
+            ("custom audit path", [guard], audit | {"path": "/some/path"}, "api.workloadPodAudit requires exactly"),
+            ("invalid claim", [guard], audit | {"claimName": "path/to/pvc"}, "requires an exact PVC name"),
+        )
+        for name, grants, pod_audit, error in cases:
+            with self.subTest(name=name):
+                api = {"workloadObservationReaders": grants}
+                if pod_audit is not None:
+                    api["workloadPodAudit"] = pod_audit
+                self.render_application(values | {"api": api}, expected=error)
 
     def test_unified_kind_vault_proof_projects_openbao_keys_only_into_the_infrastructure_controller(self):
         docs = self.render_application(self.prepare_kind_application())

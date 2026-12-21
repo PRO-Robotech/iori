@@ -264,6 +264,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Use --role iori.operator --app APP_ID --env ENV_ID for operations on one confirmed environment. The application identifies its parent. Save the printed revoke command and the Kaname creation operation ID.")
 		fmt.Fprintln(stdout, "Share the exact env/ENV_ID with the recipient for get env/ENV_ID, describe env/ENV_ID and status env/ENV_ID. Project and application lists have separate permissions.")
 		fmt.Fprintln(stdout, "To revoke a team operator grant, sign in as its author and pass --account, --app and --env. Confirm the binding ID with --confirm.")
+		fmt.Fprintln(stdout, "Use --role iori.database_migrator to let one active account member approve migrations for one PostgreSQL database. Pass the environment containing the database order and the exact --database database/SOURCE_ID from get databases --env DB_ENV_ID -o name.")
+		fmt.Fprintln(stdout, "To revoke a database migrator grant, sign in as its author and pass the same Account, Project, App, source Environment and database. Confirm the binding ID with --confirm.")
 		if inside {
 			fmt.Fprintln(stdout, "For the controller and registration service account, use project grant --help.")
 		} else {

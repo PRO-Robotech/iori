@@ -78,6 +78,9 @@
   {{- $controllerProofMaterial = include "iori.privateAdapterMaterial" $controllerProof | fromJson }}
 {{- end }}
 {{- $infrastructureController := or $cnpgWriterFence $imageImports $controllerProof }}
+{{- if and $observationReaders.podAudit (not $infrastructureController) }}
+  {{- fail "api.workloadPodAudit requires the installed infrastructure controller" }}
+{{- end }}
 {{- $databaseWorkload := (.Values.proxy.databaseWorkload | default dict).enabled }}
 {{- if and $databaseWorkload (not $workloadObservationNode) }}
   {{- fail "proxy.databaseWorkload requires the API workload observation profile" }}
@@ -318,6 +321,9 @@ spec:
           volumeMounts:
             - {name: infrastructure-control, mountPath: /run/iori/control, readOnly: true}
             - {name: infrastructure-control-input, mountPath: /var/run/iori/control-input, readOnly: true}
+            {{- if $observationReaders.podAudit }}
+            - {name: controller-pod-audit, mountPath: /var/run/iori/controller-pod-audit, readOnly: true}
+            {{- end }}
             {{- if $controllerProof }}
             - {name: vault-projection-proof, mountPath: {{ $controllerProof.mount | quote }}, readOnly: true}
             - {name: openbao-readback, mountPath: /run/iori/openbao-readback, readOnly: true}
@@ -360,6 +366,10 @@ spec:
                   name: iori-d5-lease-key
                   items: [{key: ed25519, path: lease-public.ed25519}]
               {{- end }}
+        {{- end }}
+        {{- if $observationReaders.podAudit }}
+        - name: controller-pod-audit
+          persistentVolumeClaim: {claimName: {{ $observationReaders.podAudit.claimName | quote }}, readOnly: true}
         {{- end }}
         {{- if and $imageImports (not $cnpgWriterFence) }}
         - name: observations

@@ -134,6 +134,9 @@ func (c *ChildRegistrationClient) StartTeamProjectGrantRevoke(ctx context.Contex
 	if details.operatorAuthor != "" {
 		return KanameProjectGrantTicket{}, inputError("team operator revocation requires --account, --app, and --env")
 	}
+	if details.databaseMigratorAuthor != "" {
+		return KanameProjectGrantTicket{}, inputError("database migrator revocation requires --account, --app, --env, and --database")
+	}
 	if !active {
 		return KanameProjectGrantTicket{}, inputError("expected an active team project grant eligible for revocation")
 	}
@@ -233,7 +236,8 @@ func teamProjectRevokeOperation(op *operation.Operation, subject, bindingID stri
 
 func activeTeamProjectGrant(binding *iamv1.AccessBinding, projectID, bindingID string) (KanameProjectGrantDetails, bool) {
 	grant, err := ProjectGrantDetails(binding, projectID, bindingID)
-	return grant, err == nil && (grant.RoleID == ProjectGrantViewerRole || grant.RoleID == ProjectGrantObserverRole || grant.operatorAuthor != "") &&
+	return grant, err == nil && (grant.RoleID == ProjectGrantViewerRole || grant.RoleID == ProjectGrantObserverRole ||
+		grant.operatorAuthor != "" || grant.databaseMigratorAuthor != "") &&
 		grant.SubjectType == "user" && !binding.GetDeletionProtection() && binding.GetStatus() == iamv1.AccessBinding_ACTIVE &&
 		binding.GetRevokedAt() == nil && binding.GetRevokedByUserId() == "" && binding.RevocationReason == nil
 }

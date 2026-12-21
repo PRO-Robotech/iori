@@ -73,18 +73,17 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 	installed := cfg.ScopedObservation
 	controller := cfg.Observation.Controller
 	if installed == nil || (readback != nil) == (installed.Deployment != nil) || proofs == nil || !validMaterialPath(controller.BearerFile) ||
-		controller.PrivateAudience == cfg.Kaname.Audience || controller.BearerFile == cfg.Observation.Kubernetes.TokenFile ||
-		controller.BearerFile == cfg.Observation.Material.Kubernetes.ReadTokenFile {
+		controller.PrivateAudience == cfg.Kaname.Audience {
 		return nil, nil, errors.New("remote scoped Guard requires a separate private API credential")
 	}
-	var transport, planTLS, profileTLS, effectTLS, projectionTLS ownerhttp.Config
+	var transport, planTLS, profileTLS, effectTLS, projectionTLS, podTLS ownerhttp.Config
 	type upstream struct {
 		owner ReadOwner
 		dest  *ownerhttp.Config
 	}
 	owners := []upstream{{controller.Connection, &transport}, {installed.Plan.Owner, &planTLS}, {installed.Profile.Owner, &profileTLS}}
 	if deployment := installed.Deployment; deployment != nil {
-		owners = append(owners, upstream{deployment.Effect, &effectTLS}, upstream{deployment.Projection, &projectionTLS})
+		owners = append(owners, upstream{deployment.Effect, &effectTLS}, upstream{deployment.Projection, &projectionTLS}, upstream{deployment.Pod.Authority, &podTLS})
 	}
 	peers := slices.Clone(reservedPeers)
 	identities = slices.Clone(identities)

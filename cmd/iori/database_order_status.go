@@ -74,8 +74,8 @@ func parseDatabaseWait(args []string, profile string) (command, error) {
 	return cmd, flags.validateOutput(cmd.output, "table", "json")
 }
 
-func resolveDatabaseOrder(ctx context.Context, client *ioriclient.Client, cmd command, stderr io.Writer) (databaseOrderCatalogEntry, int64, int) {
-	var empty databaseOrderCatalogEntry
+func resolveDatabaseOrder(ctx context.Context, client *ioriclient.Client, cmd command, stderr io.Writer) (ioriclient.DatabaseOrder, int64, int) {
+	var empty ioriclient.DatabaseOrder
 	view, meta, err := client.GetEnvironment(ctx, cmd.envID)
 	if ctx.Err() != nil {
 		return empty, 0, databaseStatusContextExit(ctx, stderr)

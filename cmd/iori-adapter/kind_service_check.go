@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	kindServiceCheckSyntax   = "kind-service-check <openbao|trust-manager|zot-anonymous|zot-reader sha256:DIGEST>"
+	kindServiceCheckSyntax   = "kind-service-check <openbao|zot-anonymous|zot-reader sha256:DIGEST>"
 	kindServiceCheckCA       = "/trust/ca.crt"
 	kindServiceCheckToken    = "/identity/token"
 	kindServiceCheckBudget   = 10 * time.Second
@@ -52,13 +52,6 @@ func runKindServiceCheck(ctx context.Context, args []string, stderr io.Writer) i
 		fmt.Fprintln(stderr, "could not read the service CA bundle")
 		return 1
 	}
-	if args[0] == "trust-manager" {
-		if err := runKindTrustManagerCheck(ctx, ca); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
-	}
 	client, err := newKindServiceCheckClient(ca)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -76,7 +69,7 @@ func runKindServiceCheck(ctx context.Context, args []string, stderr io.Writer) i
 }
 
 func kindServiceCheckArgs(args []string) (string, bool) {
-	if len(args) == 1 && (args[0] == "openbao" || args[0] == "trust-manager" || args[0] == "zot-anonymous") {
+	if len(args) == 1 && (args[0] == "openbao" || args[0] == "zot-anonymous") {
 		return "", true
 	}
 	if len(args) != 2 || args[0] != "zot-reader" {

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"strings"
@@ -20,7 +21,7 @@ import (
 
 func TestScopedGuardPodOpensExactDeploymentAndReceipt(t *testing.T) {
 	dir := protectedFixtureDir(t)
-	ca, _ := writeTLSFiles(t, dir)
+	ca, caKey := writeTLSFiles(t, dir)
 	encode := func(seed byte) string {
 		public := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
 		return base64.RawURLEncoding.EncodeToString(public)
@@ -28,7 +29,8 @@ func TestScopedGuardPodOpensExactDeploymentAndReceipt(t *testing.T) {
 	target := scopedObservationTarget{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001",
 		EnvironmentID: "ien-00000000000000001", ClusterID: "cluster-a", ControllerID: "controller-a",
 		WorkloadTargetID: "deployment-target-a", ComponentID: "worker"}
-	pod := scopedRemotePod{Step: 2, Receipt: scopedPlanReceiptConfig{OwnerURI: "spiffe://site.test/pod-receipt", KeyID: "pod-key",
+	pod := scopedRemotePod{Step: 2, Authority: ReadOwner{Origin: "https://authority.site.test", PeerURI: cnpgKindWriterFenceServer,
+		TLS: effectTestCertificate(t, dir, ca, caKey, "pod-to-authority", deliveryScopedGuardCaller, x509.ExtKeyUsageClientAuth, 549)}, Receipt: scopedPlanReceiptConfig{OwnerURI: "spiffe://site.test/pod-receipt", KeyID: "pod-key",
 		SeedFile: writeFile(t, dir, "pod.seed", bytes.Repeat([]byte{90}, ed25519.SeedSize), 0400)}}
 	config := scopedObservationOpeningConfig{CoordinatorURI: "spiffe://site.test/guard", IssuerURI: "spiffe://site.test/iori",
 		KeyID: "opening-key", PublicKey: encode(91), AuthoritySHA256: strings.Repeat("1", 64), Steps: []scopedObservationStepConfig{
@@ -57,10 +59,6 @@ func TestScopedGuardPodOpensExactDeploymentAndReceipt(t *testing.T) {
 			ClusterID: target.ClusterID, ComponentID: target.ComponentID, NamespaceUID: "e6c6d419-cdcc-4e3d-87a7-c9cd99afe1a3",
 			ServiceAccountUID: "0726ff8f-62fa-4a7b-9123-336503d436b2", DeploymentName: "worker",
 			DeploymentUID: "fba95977-875b-4d19-8cf2-ceed858996f5", SelectorLabels: map[string]string{"slot": "a"}},
-		Kubernetes: effectKubernetes{Origin: "https://kubernetes.site.test", CAFile: ca,
-			TokenFile: writeFile(t, dir, "pod.token", []byte("dedicated-token"), 0400)},
-		Audit: nativeWorkloadAudit{Path: writeFile(t, dir, "audit.jsonl", nil, 0440), WebhookName: "launch.iori.test",
-			PodCreator: "system:serviceaccount:kube-system:replicaset-controller"},
 		Render: effectRendering{CarrierImage: "registry.test/images/launcher@sha256:" + strings.Repeat("b", 64),
 			ReadOnlyRootFilesystem: true, RuntimeClassName: "observed", RunAsUser: 1000, RunAsGroup: 1000},
 		Registry: registryOwnerUpstream{Origin: "https://registry.test", CAFile: ca},
@@ -74,7 +72,7 @@ func TestScopedGuardPodOpensExactDeploymentAndReceipt(t *testing.T) {
 
 	badSeed := writeFile(t, dir, "wrong.seed", bytes.Repeat([]byte{94}, ed25519.SeedSize), 0400)
 	shortSeed := writeFile(t, dir, "short.seed", []byte("short"), 0400)
-	emptyToken := writeFile(t, dir, "empty.token", []byte("\n"), 0400)
+	other := effectTestCertificate(t, dir, ca, caKey, "another-role", deliveryPlanCaller, x509.ExtKeyUsageClientAuth, 550)
 	for _, test := range []struct {
 		name   string
 		change func(*scopedRemotePod, *protectedWorkloadObservation)
@@ -87,13 +85,18 @@ func TestScopedGuardPodOpensExactDeploymentAndReceipt(t *testing.T) {
 		{"wrong receipt key ID", func(p *scopedRemotePod, _ *protectedWorkloadObservation) { p.Receipt.KeyID = "other-key" }},
 		{"wrong receipt key", func(p *scopedRemotePod, _ *protectedWorkloadObservation) { p.Receipt.SeedFile = badSeed }},
 		{"short receipt seed", func(p *scopedRemotePod, _ *protectedWorkloadObservation) { p.Receipt.SeedFile = shortSeed }},
-		{"shared seed and token", func(p *scopedRemotePod, o *protectedWorkloadObservation) { p.Receipt.SeedFile = o.Kubernetes.TokenFile }},
-		{"shared controller and token", func(_ *scopedRemotePod, o *protectedWorkloadObservation) {
-			o.Controller.BearerFile = o.Kubernetes.TokenFile
+		{"shared seed and authority credential", func(p *scopedRemotePod, _ *protectedWorkloadObservation) {
+			p.Authority.TLS.KeyFile = p.Receipt.SeedFile
 		}},
-		{"empty Kubernetes token", func(_ *scopedRemotePod, o *protectedWorkloadObservation) { o.Kubernetes.TokenFile = emptyToken }},
-		{"Kubernetes origin has a path", func(_ *scopedRemotePod, o *protectedWorkloadObservation) { o.Kubernetes.Origin += "/api" }},
-		{"missing audit source", func(_ *scopedRemotePod, o *protectedWorkloadObservation) { o.Audit.Path = "" }},
+		{"shared controller and authority credential", func(p *scopedRemotePod, o *protectedWorkloadObservation) {
+			o.Controller.BearerFile = p.Authority.TLS.KeyFile
+		}},
+		{"another caller", func(p *scopedRemotePod, _ *protectedWorkloadObservation) { p.Authority.TLS = other }},
+		{"another server", func(p *scopedRemotePod, _ *protectedWorkloadObservation) {
+			p.Authority.PeerURI = "spiffe://site.test/other"
+		}},
+		{"missing evidence authority", func(p *scopedRemotePod, _ *protectedWorkloadObservation) { p.Authority = ReadOwner{} }},
+		{"missing selector", func(_ *scopedRemotePod, o *protectedWorkloadObservation) { o.Slot.SelectorLabels = nil }},
 		{"different route target", func(_ *scopedRemotePod, o *protectedWorkloadObservation) { o.TargetID = "another-target" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -18,6 +18,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
@@ -187,9 +191,40 @@ func TestTeamOperatorGrantRequiresExactTargetAndRevocationConfirmation(t *testin
 	}
 }
 
+func TestTeamDatabaseMigratorGrantRequiresExactSource(t *testing.T) {
+	t.Setenv("IORI_PROFILE", "default")
+	scope := " --account " + adminProjectAccount + " --project " + getTestProject + " --app " + getTestApp + " --env " + dbCatalogEnv
+	db := " --database database/" + dbCatalogSource
+	create := "grant create --role iori.database_migrator --user member/" + teamCLIConfirmedUser + scope
+	revoke := "grant revoke grant/" + teamBinding + " --confirm grant/" + teamBinding + scope
+	for _, line := range []string{create + db, revoke + db} {
+		cmd, err := parseCommand(strings.Fields(line))
+		if err != nil || cmd.teamDatabaseSource != dbCatalogSource || cmd.teamGrantRole != ioriclient.ProjectGrantDatabaseMigratorRole {
+			t.Fatalf("exact database grant arguments were rejected: %v", err)
+		}
+	}
+	for _, line := range []string{create, create + " --database notes-db", create + " --database " + dbCatalogSource,
+		create + db + db, revoke + db + db, strings.ReplaceAll(create+db, "iori.database_migrator", "iori.workload_use"),
+		strings.ReplaceAll(create+db, "iori.database_migrator", "iori.operator"),
+		strings.Replace(revoke+db, " --env "+dbCatalogEnv, "", 1),
+		strings.Replace(revoke+db, " --confirm grant/"+teamBinding, "", 1),
+		strings.Replace(create+db, "member/"+teamCLIConfirmedUser, "sva00000000000000002", 1)} {
+		if _, err := parseCommand(strings.Fields(line)); err == nil {
+			t.Fatalf("invalid database grant arguments were accepted: %s", line)
+		}
+	}
+	for _, command := range []string{"grant create --help", "grant revoke --help"} {
+		var out bytes.Buffer
+		if run(t.Context(), strings.Fields(command), &out, io.Discard) != 0 ||
+			!strings.Contains(out.String(), "iori.database_migrator") || !strings.Contains(out.String(), "--database database/SOURCE_ID") {
+			t.Fatalf("database grant arguments absent from help: %s", &out)
+		}
+	}
+}
+
 func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken string, iori, kaname *atomic.Pointer[http.HandlerFunc]) {
 	t.Helper()
-	for _, role := range []string{ioriclient.ProjectGrantObserverRole, ioriclient.ProjectGrantOperatorRole} {
+	for _, role := range []string{ioriclient.ProjectGrantObserverRole, ioriclient.ProjectGrantOperatorRole, ioriclient.ProjectGrantDatabaseMigratorRole} {
 		t.Run(grantRoleName(role), func(t *testing.T) {
 			testTeamEnvironmentGrantCLI(t, dir, primaryToken, nativeToken, iori, kaname, role)
 		})
@@ -207,10 +242,14 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 		prefix      = "type.googleapis.com/kaname.cloud.iam.v1."
 	)
 	operator := role == ioriclient.ProjectGrantOperatorRole
+	migrator := role == ioriclient.ProjectGrantDatabaseMigratorRole
+	scopedRevoke := operator || migrator
 	roleName := grantRoleName(role)
 	wantTargets := []ioriclient.KanameProjectGrantTarget{{Type: "iori.environment", ID: env}}
 	var labels string
-	if operator {
+	if migrator {
+		wantTargets = []ioriclient.KanameProjectGrantTarget{{Type: "iori.database", ID: dbCatalogSource}}
+	} else if operator {
 		labels = `,"labels":{"private":"private-label-content"}`
 	} else {
 		wantTargets = append([]ioriclient.KanameProjectGrantTarget{{Type: "iori.application", ID: app}}, wantTargets...)
@@ -254,6 +293,21 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 		case "GET /iori/v1/applications/" + app:
 			fmt.Fprintf(w, `{"id":%q,"accountId":%q,"projectId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-01-01T00:00:00Z"}`, app, adminProjectAccount, getTestProject)
 		case "GET /iori/v1/environments/" + env:
+			if migrator {
+				view := databaseOrderCatalogFixture()
+				view.Environment.AccountId = adminProjectAccount
+				view.Environment.ProjectId = getTestProject
+				view.Environment.ApplicationId = app
+				view.Current.Spec.Components = nil
+				raw, err := protojson.Marshal(view)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				_, _ = w.Write(raw)
+				return
+			}
 			fmt.Fprintf(w, `{"environment":{"id":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-01-01T00:00:00Z"},"specState":"restricted"}`,
 				env, adminProjectAccount, getTestProject, app)
 		default:
@@ -278,11 +332,38 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 			if catalogReads.Load() != 2 || membershipReads.Load() != 1 {
 				t.Error("observer write started before all preflight reads")
 			}
+			if migrator {
+				want := &iamv1.CreateAccessBindingRequest{
+					ScopeType: "iam.project", ScopeId: getTestProject, RoleId: ioriclient.ProjectGrantDatabaseMigratorRole,
+					Subjects: []*iamv1.Subject{{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: teamCLIConfirmedUser}},
+					Target: &iamv1.AccessTarget{Target: &iamv1.AccessTarget_Resources{Resources: &iamv1.AccessTargetResources{
+						Resources: []*iamv1.ResourceRef{{Type: "iori.database", Id: dbCatalogSource}},
+					}}},
+				}
+				raw, err := io.ReadAll(r.Body)
+				var got iamv1.CreateAccessBindingRequest
+				if err != nil || protojson.Unmarshal(raw, &got) != nil || !proto.Equal(want, &got) {
+					t.Errorf("unexpected create request: %s", raw)
+				}
+			}
 			_, _ = io.WriteString(w, reply(createOp, "Create", false))
 		case "GET /operations/" + createOp:
 			_, _ = io.WriteString(w, reply(createOp, "Create", true))
 		case "GET " + bindingPath:
 			_, _ = io.WriteString(w, binding(revoked.Load()))
+		case "GET /iam/v1/projects/" + getTestProject + "/ioriGrants":
+			if !migrator {
+				t.Error("unexpected grant list read")
+			}
+			var rawBinding iamv1.AccessBinding
+			err := protojson.Unmarshal([]byte(binding(revoked.Load())), &rawBinding)
+			row, projectionErr := ioriclient.ProjectGrantDetails(&rawBinding, getTestProject, teamBinding)
+			if err != nil || projectionErr != nil {
+				t.Errorf("could not project list result: %v, %v", err, projectionErr)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ioriclient.KanameProjectGrantList{Grants: []ioriclient.KanameProjectGrantDetails{row}})
 		case "POST " + bindingPath + ":revoke":
 			revokes.Add(1)
 			revoked.Store(true)
@@ -300,15 +381,21 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 	defer kaname.Store(nil)
 
 	create := []string{"grant", "create", "--account", adminProjectAccount, "--project", getTestProject, "--user", teamCLIConfirmedUser,
-		"--role", roleName, "--intent-file", filepath.Join(dir, roleName+"-create.json"), "-o", "json", "--app", app, "--env", env}
+		"--role", roleName, "--intent-file", filepath.Join(dir, roleName+"-create.json"), "-o", "json"}
 	revoke := []string{"grant", "revoke", teamBinding, "--project", getTestProject, "--confirm", teamBinding, "--intent-file", filepath.Join(dir, roleName+"-revoke.json"), "-o", "json"}
-	if operator {
+	const createIntentFile, createOutput, revokeIntentFile = 11, 13, 9
+	if migrator {
+		create = append(create, "--database", "database/"+dbCatalogSource)
+		revoke = append(revoke, "--database", "database/"+dbCatalogSource)
+	}
+	create = append(create, "--app", app, "--env", env)
+	if scopedRevoke {
 		revoke = append(revoke, "--account", adminProjectAccount, "--app", app, "--env", env)
 	}
 	changedApp, changedEnv := append([]string(nil), create...), append([]string(nil), create...)
 	changedApp[len(changedApp)-3] = "iap-00000000000000000"
 	changedEnv[len(changedEnv)-1] = "ien-00000000000000000"
-	changedRole := append([]string(nil), create[:len(create)-4]...)
+	changedRole := slices.Clone(create[:createOutput+1])
 	changedRole[9] = "iam.project.view"
 	for _, tc := range []struct {
 		args       []string
@@ -340,7 +427,7 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 			!slices.Equal(grant.Targets, wantTargets) || strings.Contains(out.String()+diag.String(), "private-label-content") {
 			t.Fatalf("incorrect environment grant receipt: %s, %s", &out, &diag)
 		}
-		if operator && tc.status == "ACTIVE" {
+		if scopedRevoke && tc.status == "ACTIVE" {
 			words := strings.Fields(receipt.Revoke)
 			if len(words) == 0 || words[0] != "iori" {
 				t.Fatal("operator grant omitted the ready revoke command")
@@ -351,7 +438,7 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 				t.Fatalf("operator grant gave an invalid revoke command: %s, %v", receipt.Revoke, err)
 			}
 			wide := slices.Clone(create)
-			wide[len(wide)-5] = "wide"
+			wide[createOutput] = "wide"
 			var table bytes.Buffer
 			if code := run(t.Context(), wide, &table, io.Discard); code != 0 ||
 				!strings.Contains(table.String(), createOp) || !strings.Contains(table.String(), receipt.Revoke) {
@@ -359,7 +446,7 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 			}
 			var inspected bytes.Buffer
 			if code := run(t.Context(), []string{"get", "grant/" + teamBinding, "--project", getTestProject, "-o", "json"}, &inspected, io.Discard); code != 0 ||
-				!strings.Contains(inspected.String(), env) || strings.Contains(inspected.String(), "private-label-content") {
+				!strings.Contains(inspected.String(), wantTargets[0].ID) || strings.Contains(inspected.String(), "private-label-content") {
 				t.Fatalf("exact operator read did not project the grant: %d, %s", code, &inspected)
 			}
 		} else if receipt.Revoke != "" {
@@ -367,7 +454,7 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 		}
 	}
 	wantCatalogReads := int32(2)
-	if operator {
+	if scopedRevoke {
 		wantCatalogReads = 4
 	}
 	if catalogReads.Load() != wantCatalogReads || membershipReads.Load() != 1 || creates.Load() != 1 || revokes.Load() != 1 {
@@ -400,7 +487,7 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 			tc.server.Store(&reject)
 			defer tc.server.Store(previous)
 			args := append([]string(nil), create...)
-			args[11] = filepath.Join(dir, roleName+"-unauthorized-"+tc.name+".json")
+			args[createIntentFile] = filepath.Join(dir, roleName+"-unauthorized-"+tc.name+".json")
 			var out, diag bytes.Buffer
 			code := run(t.Context(), args, &out, &diag)
 			if code != 3 || out.Len() != 0 || rejected.Load() != 1 || creates.Load() != 1 ||
@@ -409,4 +496,55 @@ func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken st
 			}
 		})
 	}
+	if migrator {
+		var list bytes.Buffer
+		if code := run(t.Context(), []string{"get", "grants", "--project", getTestProject, "-o", "wide"}, &list, io.Discard); code != 0 ||
+			!strings.Contains(list.String(), "iori.database_migrator") || !strings.Contains(list.String(), "iori.database/"+dbCatalogSource) {
+			t.Fatalf("project grants omitted the migrator binding: %d, %s", code, &list)
+		}
+		repeated := slices.Clone(revoke)
+		repeated[revokeIntentFile] = filepath.Join(dir, roleName+"-revoke-again.json")
+		if code := run(t.Context(), repeated, io.Discard, io.Discard); code != 2 || revokes.Load() != 1 {
+			t.Fatalf("repeating a revoked grant sent another POST: %d, %d", code, revokes.Load())
+		}
+		changedSource := slices.Clone(create)
+		changedSource[slices.Index(changedSource, "--database")+1] = "database/" + dbCatalogOther
+		if code := run(t.Context(), changedSource, io.Discard, io.Discard); code != 1 || creates.Load() != 1 {
+			t.Fatalf("the intent accepted a different database source: %d", code)
+		}
+		foreign := slices.Clone(create)
+		foreign[createIntentFile] = filepath.Join(dir, roleName+"-foreign-source.json")
+		sourceFlag := slices.Index(foreign, "--database")
+		foreign[sourceFlag+1] = "database/db-" + strings.Repeat("c", 64)
+		var diag bytes.Buffer
+		if code := run(t.Context(), foreign, io.Discard, &diag); code != 5 || creates.Load() != 1 ||
+			!strings.Contains(diag.String(), "database order not found in the selected environment") {
+			t.Fatalf("foreign source reached Kaname or used an unexpected error: %d, %s", code, &diag)
+		}
+		originalHandler := kaname.Load()
+		var duplicatePosts atomic.Int32
+		var duplicate http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/iam/v1/accessBindings" {
+				if checkBearer(w, r, nativeToken) {
+					duplicatePosts.Add(1)
+					w.WriteHeader(http.StatusConflict)
+				}
+				return
+			}
+			(*originalHandler)(w, r)
+		}
+		kaname.Store(&duplicate)
+		defer kaname.Store(originalHandler)
+		fresh := slices.Clone(create)
+		fresh[createIntentFile] = filepath.Join(dir, roleName+"-duplicate.json")
+		for range 2 {
+			if code := run(t.Context(), fresh, io.Discard, io.Discard); code != 6 {
+				t.Fatalf("duplicate binding returned exit %d", code)
+			}
+		}
+		if duplicatePosts.Load() != 1 {
+			t.Fatalf("duplicate outcome was replayed as a mutation: %d POSTs", duplicatePosts.Load())
+		}
+	}
+
 }

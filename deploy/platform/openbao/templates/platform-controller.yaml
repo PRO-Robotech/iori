@@ -222,6 +222,7 @@ spec:
           volumeMounts:
             - {name: ca-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
             - {name: openbao-bootstrap, mountPath: /var/run/iori/openbao-bootstrap, readOnly: true}
+            - {name: trust-plan, mountPath: /var/run/iori/trust-plan, readOnly: true}
             - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
             - {name: role-writer-auth, mountPath: /var/run/iori/bao-role-writer-auth, readOnly: true}
             - {name: platform-key-auth, mountPath: /var/run/iori/bao-platform-key-auth, readOnly: true}
@@ -445,6 +446,10 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        - name: trust-plan
+          configMap:
+            name: openbao-trust-plan
+            items: [{key: distribution.json, path: distribution.json}]
         - name: auditor-auth
           projected:
             defaultMode: 0440

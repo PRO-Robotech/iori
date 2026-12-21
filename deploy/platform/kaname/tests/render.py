@@ -31,7 +31,7 @@ OWNER = "kaname-publication-owner"
 MODEL_DATABASE = "kaname-model-database"
 AUTHORITY_DELIVERY = "kaname-authority-delivery"
 MODEL_PROFILE = "kaname-model-installation/v1"
-KANAME_IMAGE = "fixture.test/kaname@sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979"
+KANAME_IMAGE = "fixture.test/kaname@sha256:9b9b6b80c182f04408736eae1702de23a036e2d8650cd4612d378f25b38e10b2"
 PROFILE = "kaname.cloud/publication-profile"
 FINGERPRINT = "kaname.cloud/publication-delivery-fingerprint"
 PUBLIC_PATH = f"/api/v1/namespaces/{NAMESPACE}/configmaps/"
@@ -110,8 +110,8 @@ class KanameReleaseTest(unittest.TestCase):
         cls.cnpg = Path(cls.work.name) / "cnpg-profile"
         (cls.cnpg / "templates").mkdir(parents=True)
         (cls.cnpg / "Chart.yaml").write_text("apiVersion: v2\nname: cnpg-profile\nversion: 0.1.0\n")
-        name = "cnpg-profile.yaml"
-        shutil.copyfile(DEPLOY / "platform/shared/templates" / name, cls.cnpg / "templates" / name)
+        for name in ("cnpg-profile.yaml", "_trust-manager.tpl"):
+            shutil.copyfile(DEPLOY / "platform/shared/templates" / name, cls.cnpg / "templates" / name)
 
         cls.consumer = Path(cls.work.name) / "iori-pins"
         templates = cls.consumer / "templates"
@@ -354,7 +354,7 @@ data:
                          for item in volume.get("projected", {}).get("sources", []))]
         self.assertEqual(consumers, ["postgres-ca"])
 
-    def test_cnpg_profile_renders_only_the_owner_and_its_guard_in_each_parent_release(self):
+    def test_cnpg_profile_separates_owner_guard_and_vmagent_discovery_in_each_parent_release(self):
         for app in ("iori", "kaname"):
             with self.subTest(app=app):
                 namespace, owner_name = f"prt-{app}", f"{app}-cnpg-owner"
@@ -362,8 +362,35 @@ data:
                 before = len(self.server.requests)
                 docs = self.render(chart=self.cnpg, release=app, namespace=namespace)
                 self.assertFalse([path for path in self.server.requests[before:] if "configmaps" in path.split("/")])
-                self.assertEqual(set(docs), {("Secret", owner_name), ("ValidatingAdmissionPolicy", policy_name),
-                                             ("ValidatingAdmissionPolicyBinding", policy_name)})
+                reader = "iori-cnpg-metrics-discovery"
+                expected = {("Secret", owner_name), ("ValidatingAdmissionPolicy", policy_name),
+                            ("ValidatingAdmissionPolicyBinding", policy_name), ("Role", reader), ("RoleBinding", reader)}
+                if app == "kaname":
+                    expected.add(("NetworkPolicy", "iori-cnpg-metrics"))
+                    self.assertEqual(docs["NetworkPolicy", "iori-cnpg-metrics"]["spec"], {
+                        "podSelector": {"matchLabels": {"cnpg.io/cluster": "kaname-postgres", "cnpg.io/podRole": "instance"}},
+                        "policyTypes": ["Ingress"],
+                        "ingress": [{
+                            "from": [{
+                                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-observability"}},
+                                "podSelector": {"matchLabels": {
+                                    "app.kubernetes.io/name": "vmagent", "app.kubernetes.io/instance": "iori-observability",
+                                    "app.kubernetes.io/component": "monitoring", "app.kubernetes.io/part-of": "iori-observability",
+                                    "managed-by": "vm-operator",
+                                }},
+                            }],
+                            "ports": [{"protocol": "TCP", "port": 9187}],
+                        }],
+                    })
+                self.assertEqual(set(docs), expected)
+                for kind in ("Role", "RoleBinding"):
+                    self.assertEqual(docs[kind, reader]["metadata"]["namespace"], namespace)
+                self.assertEqual(docs["Role", reader]["rules"], [
+                    {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}])
+                binding = docs["RoleBinding", reader]
+                self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": reader})
+                self.assertEqual(binding["subjects"], [
+                    {"kind": "ServiceAccount", "name": "iori-observability-vmagent", "namespace": "prt-observability"}])
                 policy = docs["ValidatingAdmissionPolicy", policy_name]["spec"]
                 self.assertEqual(policy["failurePolicy"], "Fail")
                 self.assertEqual(policy["matchConstraints"], {"matchPolicy": "Exact", "resourceRules": [{

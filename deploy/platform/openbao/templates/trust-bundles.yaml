@@ -1,27 +1,50 @@
-{{- $targets := include "iori.trust.distribution" . | mustFromJson -}}
+{{- $distribution := include "iori.trust.distribution" . -}}
+{{- $targets := $distribution | mustFromJson -}}
 {{- $names := list -}}
-{{- range $key, $namespaces := $targets -}}
-{{- $name := include "iori.trust.name" $key -}}
-{{- $names = append $names $name }}
----
-apiVersion: trust.cert-manager.io/v1alpha1
-kind: Bundle
+{{- range $key := keys $targets -}}
+  {{- $names = append $names (include "iori.trust.name" $key) -}}
+{{- end -}}
+{{- $names = $names | sortAlpha -}}
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: {{ $name }}
-spec:
-  sources:
-    - configMap:
-        name: openbao-trust-source
-        key: {{ $key }}
-  target:
-    configMap:
-      key: {{ include "iori.trust.key" $key }}
-    namespaceSelector:
-      matchExpressions:
-        - key: kubernetes.io/metadata.name
-          operator: In
-          values: {{ $namespaces | toJson }}
-{{- end }}
+  name: openbao-trust-plan
+  namespace: prt-openbao
+  annotations:
+    iori.pro-robotech.io/distribution-sha256: {{ $distribution | sha256sum | quote }}
+immutable: true
+data:
+  distribution.json: {{ $distribution | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: openbao-trust-bundles
+rules:
+  - apiGroups: [trust.cert-manager.io]
+    resources: [bundles]
+    # A named apply PATCH also authorizes a named create when the Bundle is absent.
+    resourceNames: {{ $names | toJson }}
+    verbs: [get, patch, create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [trust-manager-platform-owners]
+    verbs: [get]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    resourceNames: [trust-manager]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openbao-trust-bundles
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: openbao-trust-bundles
+subjects:
+  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 ---
 {{/* The vendor sets blockOwnerDeletion on Bundle-owned targets. Kubernetes
      checks update access on the precise owner's finalizers subresource. */}}
@@ -33,7 +56,7 @@ rules:
   - apiGroups: [trust.cert-manager.io]
     resources: [bundles/finalizers]
     verbs: [update]
-    resourceNames: {{ $names | sortAlpha | toJson }}
+    resourceNames: {{ $names | toJson }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -31,6 +31,7 @@ const (
 )
 
 type workloadObservationSettings struct {
+	PodAudit          *scopedPodAudit  `json:"podAudit,omitempty"`
 	MaterialReaders   []deliveryReader `json:"materialReaders,omitempty"`
 	NodeName          string           `json:"nodeName"`
 	DatabaseComponent string           `json:"databaseComponent,omitempty"`

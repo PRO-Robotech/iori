@@ -48,7 +48,7 @@ func openDeliveryObservation(owner ReadOwner, budget time.Duration, installation
 			return nil, workloadfence.ErrDenied
 		}
 		conn.Path, conn.MinTLSVersion, conn.CancelDialWithRequest = apiruntime.DeliveryObservationPath, tls.VersionTLS13, true
-		conn.RequestLimit, conn.ResponseLimit = deliveryObservationLimit, deliveryObservationLimit
+		conn.RequestLimit, conn.ResponseLimit = deliveryLimit(caller), deliveryLimit(caller)
 		return ownerhttp.New(conn)
 	}
 	if _, err := open(); err != nil {
@@ -60,36 +60,45 @@ func openDeliveryObservation(owner ReadOwner, budget time.Duration, installation
 }
 
 func (c *deliveryObservationClient) confirm(ctx context.Context, q deliveryObservationRequest) (bool, error) {
+	result, err := c.exchange(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	return *result.Matched, nil
+}
+
+func (c *deliveryObservationClient) exchange(ctx context.Context, q deliveryObservationRequest) (deliveryObservationResult, error) {
+	var empty deliveryObservationResult
 	if ctx == nil || ctx.Err() != nil {
-		return false, workloadfence.ErrUnavailable
+		return empty, workloadfence.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	nonce, err := uuid.NewRandom()
 	if err != nil {
-		return false, workloadfence.ErrUnavailable
+		return empty, workloadfence.ErrUnavailable
 	}
 	deadline, _ := ctx.Deadline()
 	q.Nonce, q.ExpiresAt = nonce.String(), deadline.UTC()
 	raw, err := json.Marshal(q)
-	if err != nil || len(raw) > deliveryObservationLimit {
-		return false, workloadfence.ErrInvalid
+	if err != nil || len(raw) > deliveryLimit(q.Caller) {
+		return empty, workloadfence.ErrInvalid
 	}
 	client, err := c.open()
 	if err != nil {
-		return false, workloadfence.ErrUnavailable
+		return empty, workloadfence.ErrUnavailable
 	}
 	reply, status, err := client.PostStatus(ctx, raw)
 	var result deliveryObservationResult
 	if err != nil || status != http.StatusOK || ctx.Err() != nil ||
 		!decodeDatabaseOwnerPacket(reply, &result) || !result.valid(q) {
-		return false, workloadfence.ErrUnavailable
+		return empty, workloadfence.ErrUnavailable
 	}
-	return *result.Matched, nil
+	return result, nil
 }
 
 func openDeliveryIdentityVerification(owner ReadOwner, budget time.Duration, installation, cluster, target, caller string) (vaultprojection.WorkloadIdentityReader, error) {
-	if caller == deliveryPlanCaller {
+	if caller == deliveryPlanCaller || caller == deliveryScopedGuardCaller {
 		return nil, workloadfence.ErrDenied
 	}
 	return openDeliveryObservation(owner, budget, installation, cluster, target, caller)
@@ -114,7 +123,7 @@ func (c *deliveryObservationClient) Check(ctx context.Context, identity kubeobse
 }
 
 func openDeliveryMaterialVerification(owner ReadOwner, budget time.Duration, installation, cluster, target, caller string) (func(context.Context, *effectreadback.WorkloadPlan, [sha256.Size]byte) (bool, error), error) {
-	if deliveryIdentityOnly(caller) {
+	if deliveryIdentityOnly(caller) || caller == deliveryScopedGuardCaller {
 		return nil, workloadfence.ErrDenied
 	}
 	client, err := openDeliveryObservation(owner, budget, installation, cluster, target, caller)

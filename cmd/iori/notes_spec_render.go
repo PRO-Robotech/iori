@@ -234,7 +234,7 @@ func notesOrderSpec(image string) *ioriv1.ApplicationSpec {
 // Validate the entire target list on the second read. Matching the first
 // request alone would accept a duplicate or an unexpected extra database.
 func notesOrderMatches(view *ioriv1.EnvironmentView, source string) bool {
-	orders, err := databaseOrderCatalog(view)
+	orders, err := ioriclient.DatabaseOrderCatalog(view)
 	if err != nil {
 		return false
 	}
@@ -250,7 +250,7 @@ func notesOrderSource(view *ioriv1.EnvironmentView, image string) (string, error
 	if err != nil || current.GetSpecDigest() != expected.Digest || !proto.Equal(current.GetSpec(), expected.Spec) {
 		return "", errFirstApplyConflict
 	}
-	orders, err := databaseOrderCatalog(view)
+	orders, err := ioriclient.DatabaseOrderCatalog(view)
 	if err != nil {
 		return "", err
 	}

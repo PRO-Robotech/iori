@@ -292,6 +292,7 @@ def archived_inputs(version, restored):
                 "deploy/platform/kaname/templates/bao-agent.yaml",
                 "deploy/platform/openbao/templates/authorization-controller.yaml",
                 "deploy/platform/openbao/templates/cnpg-writer-fence.yaml",
+                "deploy/platform/trust-manager/templates/startupapicheck.yaml",
             }:
                 # These files were removed in v78. The reverse patch recreates
                 # their exact contents, checked against the v77 manifest below.
@@ -329,6 +330,7 @@ V78_PLATFORM_ADDITIONS = (
     "deploy/platform/openbao/templates/certificate-publication-prerequisites.yaml",
     "deploy/platform/openbao/templates/kyverno-admission-pods.yaml",
     "deploy/platform/openbao/templates/platform-key-publication.yaml",
+    "deploy/platform/openbao/templates/trust-bundle-guard.yaml",
 )
 
 
@@ -336,7 +338,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "ff67f5c7ddabecaccecbcbdbb9a08badbf0ab3c5b69eaf46c1336f840edd64e6")
+    return checked_inputs(previous, "0c9d2bc4532ef0f641c6666adb6f83ab8ea2a58f79ae29d83ca1c5045b8eebf0")
 
 
 @cache
@@ -956,7 +958,7 @@ class KanameNativeReleaseAssetsTest(unittest.TestCase):
         assets = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](77), V75_KANAME_INSTALLATION)
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](78), V78_KANAME_INSTALLATION)
-        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.24.tgz"))
+        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.25.tgz"))
         for version in range(37, 78):
             self.assertTrue(set(self.native_assets).isdisjoint(assets(version)), version)
         self.assertLessEqual(set(self.native_assets), set(assets(78)))

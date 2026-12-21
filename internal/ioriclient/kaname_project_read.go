@@ -12,16 +12,19 @@ import (
 
 	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 const (
-	ProjectGrantViewerRole         = "rol7ad445624b1d0e9a1"
-	ProjectGrantObserverRole       = "rol3fefd7d72cd8f3a8b"
-	ProjectGrantOperatorRole       = "role02c272c55c094e54"
-	ProjectGrantControllerRole     = "rol862867c9af78ae1ff"
-	ProjectGrantImageUserRole      = "rol125f4a663a1b4206d"
-	ProjectGrantImagePublisherRole = "role154357b4cfd85be9"
-	projectGrantListReplyLimit     = 2 << 20
+	ProjectGrantViewerRole           = "rol7ad445624b1d0e9a1"
+	ProjectGrantObserverRole         = "rol3fefd7d72cd8f3a8b"
+	ProjectGrantOperatorRole         = "role02c272c55c094e54"
+	ProjectGrantDatabaseMigratorRole = "rolf47c660b086aaf3a4"
+	ProjectGrantControllerRole       = "rol862867c9af78ae1ff"
+	ProjectGrantImageUserRole        = "rol125f4a663a1b4206d"
+	ProjectGrantImagePublisherRole   = "role154357b4cfd85be9"
+	projectGrantListReplyLimit       = 2 << 20
 )
 
 // ProjectGrantAccounts identifies the installed recipients of service grants.
@@ -46,7 +49,7 @@ func (a ProjectGrantAccounts) Allows(g KanameProjectGrantDetails) bool {
 		return g.matchesProject(g.ProjectID)
 	case ProjectGrantControllerRole:
 		return a.Valid() && g.SubjectType == "service_account" && g.SubjectID == a.ControllerID
-	case ProjectGrantOperatorRole, ProjectGrantImageUserRole, ProjectGrantImagePublisherRole:
+	case ProjectGrantOperatorRole, ProjectGrantDatabaseMigratorRole, ProjectGrantImageUserRole, ProjectGrantImagePublisherRole:
 		return g.SubjectType == "user"
 	default:
 		return false
@@ -64,8 +67,9 @@ type KanameProjectGrantDetails struct {
 	Targets     []KanameProjectGrantTarget `json:"targets"`
 	Status      string                     `json:"status"`
 
-	observerAuthor string
-	operatorAuthor string
+	observerAuthor         string
+	operatorAuthor         string
+	databaseMigratorAuthor string
 }
 
 type KanameProjectGrantTarget struct {
@@ -154,6 +158,10 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 			if subject.GetId() != grantedBy && !validTeamOperatorBinding(binding) {
 				return KanameProjectGrantDetails{}, invalid
 			}
+		case ProjectGrantDatabaseMigratorRole:
+			if !validTeamDatabaseMigratorBinding(binding) {
+				return KanameProjectGrantDetails{}, invalid
+			}
 		default:
 			if subject.GetId() != grantedBy {
 				return KanameProjectGrantDetails{}, invalid
@@ -187,6 +195,9 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 	if details.RoleID == ProjectGrantOperatorRole && subjectType == "user" && details.SubjectID != binding.GetGrantedByUserId() {
 		details.operatorAuthor = binding.GetGrantedByUserId()
 	}
+	if details.RoleID == ProjectGrantDatabaseMigratorRole && subjectType == "user" {
+		details.databaseMigratorAuthor = binding.GetGrantedByUserId()
+	}
 	for _, target := range targets {
 		details.Targets = append(details.Targets, KanameProjectGrantTarget{Type: target.GetType(), ID: target.GetId()})
 	}
@@ -208,6 +219,10 @@ func (g KanameProjectGrantDetails) matchesProject(projectID string) bool {
 	}
 	user := g.SubjectType == "user" && ids.IsValid(g.SubjectID, "usr")
 	serviceAccount := g.SubjectType == "service_account" && ids.IsValid(g.SubjectID, "sva")
+	if g.RoleID == ProjectGrantDatabaseMigratorRole {
+		return user && len(g.Targets) == 1 && g.Targets[0].Type == projectDatabaseTargetType &&
+			databaseidentity.ValidSourceID(g.Targets[0].ID)
+	}
 	app, env, project := 0, 0, 0
 	for _, target := range g.Targets {
 		switch target.Type {

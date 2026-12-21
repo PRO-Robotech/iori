@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 const (
@@ -157,6 +159,11 @@ func (g KanameProjectGrant) request() (*iamv1.CreateAccessBindingRequest, error)
 			!(ProjectObserverTarget{ApplicationID: first.GetId(), EnvironmentID: second.GetId()}).Valid() {
 			return nil, inputError("invalid exact Iori observer grant")
 		}
+	case ProjectGrantDatabaseMigratorRole:
+		if g.Subject.GetType() != iamv1.SubjectType_SUBJECT_TYPE_USER || len(g.Targets) != 1 ||
+			g.Targets[0].GetType() != projectDatabaseTargetType || !databaseidentity.ValidSourceID(g.Targets[0].GetId()) {
+			return nil, inputError("invalid exact Iori database migrator grant")
+		}
 	case workloadUseRole:
 		if !g.validWorkloadGrant() {
 			return nil, inputError("invalid exact Kaname workload grant")
@@ -197,6 +204,9 @@ func (g KanameProjectGrant) validateProjectTargets() error {
 func (c *ChildRegistrationClient) StartProjectGrant(ctx context.Context, subject string, grant KanameProjectGrant) (KanameProjectGrantTicket, error) {
 	if grant.RoleID == ProjectGrantObserverRole {
 		return KanameProjectGrantTicket{}, inputError("Iori observer grants require verified team membership and catalog targets")
+	}
+	if grant.RoleID == ProjectGrantDatabaseMigratorRole {
+		return KanameProjectGrantTicket{}, inputError("Iori database migrator grants require verified team membership and a database source")
 	}
 	return c.startProjectGrant(ctx, subject, grant)
 }

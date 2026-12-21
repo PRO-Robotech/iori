@@ -310,6 +310,8 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "grant-user", true
 		case subcommand == "create" && adminConsoleWord(flag, "--role", partial):
 			return "grant-role", true
+		case (subcommand == "create" || subcommand == "revoke") && adminConsoleWord(flag, "--database", partial):
+			return "grant-database", true
 		case subcommand == "revoke" && adminConsoleWord(flag, "--confirm", partial):
 			return "grant-binding", true
 		}
@@ -449,6 +451,8 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 		return ids.IsValid(resourceArgument("member", word), "usr")
 	case "grant-role":
 		return teamGrantRoleID(word) != ""
+	case "grant-database":
+		return validTeamDatabaseReference(word)
 	case "grant-binding":
 		return ids.IsValid(resourceArgument("grant", word), "acb")
 	case "component-id":

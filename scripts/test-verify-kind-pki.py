@@ -445,6 +445,14 @@ def certificate(key, name, *, ca=True, issuer=None, issuer_key=None, lifetime=24
 
 
 class TrustDistributionTest(unittest.TestCase):
+    namespace = "prt-openbao"
+    source_query = ("configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE)
+    plan_query = ("configmap", PKI.TRUST_PLAN, "-n", namespace)
+    role_query = ("clusterrole", PKI.BUNDLE_OWNER_ROLE)
+    binding_query = ("clusterrolebinding", PKI.BUNDLE_OWNER_ROLE)
+    bundles_query = ("bundles.trust.cert-manager.io",)
+    targets_query = ("configmaps", "-A")
+
     @classmethod
     def setUpClass(cls):
         plan = PKI.openbao_bundle_plan()
@@ -466,19 +474,36 @@ class TrustDistributionTest(unittest.TestCase):
             "iori.pro-robotech.io/certificate-profile": "iori-database",
             "iori.pro-robotech.io/openbao-pki-sha256": PKI.go_json_digest(data),
         })
-        cls.documents = {("configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE): public,
-                         ("bundles.trust.cert-manager.io",): {"items": []},
-                         ("configmaps", "-A"): {"items": [public]}}
+        config = helm_resource("ConfigMap", "v1", PKI.TRUST_PLAN, cls.namespace, "openbao", cls.namespace)
+        distribution = {source: sorted(destinations) for source, _, destinations in plan.values()}
+        raw = json.dumps(distribution, sort_keys=True, separators=(",", ":"))
+        config.update(immutable=True, data={"distribution.json": raw})
+        config["metadata"]["annotations"][PKI.TRUST_PLAN_HASH] = sha256(raw.encode()).hexdigest()
+        role_name = PKI.BUNDLE_OWNER_ROLE
+        rbac_api = "rbac.authorization.k8s.io/v1"
+        role = helm_resource("ClusterRole", rbac_api, role_name, None, "openbao", cls.namespace)
+        role["rules"] = [{"apiGroups": ["trust.cert-manager.io"], "resources": ["bundles/finalizers"],
+                          "resourceNames": sorted(plan), "verbs": ["update"]}]
+        binding = helm_resource("ClusterRoleBinding", rbac_api, role_name, None, "openbao", cls.namespace)
+        binding["roleRef"] = {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role_name}
+        binding["subjects"] = [{"kind": "ServiceAccount", "name": PKI.TRUST_MANAGER, "namespace": PKI.TRUST_NAMESPACE}]
+        cls.documents = {cls.source_query: public, cls.plan_query: config, cls.role_query: role, cls.binding_query: binding,
+                         cls.bundles_query: {"items": []}, cls.targets_query: {"items": [public]}}
         for name, (source, key, destinations) in sorted(plan.items()):
-            bundle = helm_resource("Bundle", PKI.BUNDLE_API, name, None, "openbao", "prt-openbao")
+            bundle = {"kind": "Bundle", "apiVersion": PKI.BUNDLE_API, "metadata": {
+                "name": name, "uid": f"{name}-uid", "resourceVersion": "1", "generation": 1,
+                "labels": {"app.kubernetes.io/managed-by": "iori-openbao-platform-controller"},
+                "ownerReferences": [{"apiVersion": rbac_api, "kind": "ClusterRole", "name": role_name,
+                                     "uid": role["metadata"]["uid"], "controller": True, "blockOwnerDeletion": False}],
+            }}
             bundle.update(spec={"sources": [{"configMap": {"name": PKI.TRUST_SOURCE, "key": source}}],
                                 "target": {"configMap": {"key": key}, "namespaceSelector": {"matchExpressions": [
                                     {"key": "kubernetes.io/metadata.name", "operator": "In", "values": sorted(destinations)},
                                 ]}}},
                           status={"conditions": [{"type": "Synced", "status": "True", "reason": "Synced", "observedGeneration": 1}]})
-            cls.documents["bundles.trust.cert-manager.io",]["items"].append(bundle)
+            cls.documents[cls.bundles_query]["items"].append(bundle)
             for namespace in sorted(destinations):
-                cls.documents["configmaps", "-A"]["items"].append({
+                cls.documents[cls.targets_query]["items"].append({
                     "apiVersion": "v1", "kind": "ConfigMap", "data": {key: data[source]},
                     "metadata": {"name": name, "namespace": namespace, "uid": f"{name}-{namespace}-uid", "resourceVersion": "2",
                                  "ownerReferences": [{"apiVersion": PKI.BUNDLE_API, "kind": "Bundle", "name": name,
@@ -487,6 +512,7 @@ class TrustDistributionTest(unittest.TestCase):
                                  "labels": {PKI.BUNDLE_LABEL: name},
                                  "annotations": {PKI.BUNDLE_HASH: sha256(data[source].encode()).hexdigest()}},
                 })
+        cls.documents[cls.targets_query]["items"].append(config)
 
     def test_bundle_plan_matches_the_packaged_inventory(self):
         import yaml
@@ -531,22 +557,22 @@ class TrustDistributionTest(unittest.TestCase):
         read = mock.Mock(side_effect=lambda *args: self.documents[args])
         with redirect_stdout(io.StringIO()) as log:
             result = PKI.verify_trust_distribution(read)
-        read.assert_has_calls([mock.call("configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE),
-                               mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
-        self.assertEqual(read.call_count, 3)
-        self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
+        self.assertEqual(read.call_args_list, [mock.call(*query) for query in (
+            self.source_query, self.plan_query, self.role_query, self.binding_query, self.bundles_query, self.targets_query,
+        )])
+        self.assertIs(result, self.documents[self.source_query])
         self.assertIn("29 Bundles and 73 exact ConfigMaps", log.getvalue())
 
     def test_rejects_the_base_profile_with_database_trust(self):
         documents = deepcopy(self.documents)
-        public = documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE]
+        public = documents[self.source_query]
         del public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"]
         with self.assertRaisesRegex(FAILURE, "unexpected OpenBao certificate profile"):
             PKI.verify_trust_distribution(lambda *args: documents[args])
 
     def test_rejects_stale_projection_in_a_former_destination(self):
         documents = deepcopy(self.documents)
-        targets = documents["configmaps", "-A"]["items"]
+        targets = documents[self.targets_query]["items"]
         stale = deepcopy(next(target for target in targets if target["metadata"]["name"] == "trust-openbao-server"))
         stale["metadata"].update(namespace="prt-cnpg", uid="trust-openbao-server-prt-cnpg-uid")
         targets.append(stale)
@@ -554,7 +580,7 @@ class TrustDistributionTest(unittest.TestCase):
             PKI.verify_trust_distribution(lambda *args: documents[args])
 
     def test_rejects_noncanonical_catalogue_pem_with_matching_source_digest(self):
-        public = self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE]
+        public = self.documents[self.source_query]
         key = "root.crt"
         pem = public["data"][key]
         for case, text in (("garbage", pem + "\ntrailing garbage"), ("final LF", pem + "\n"),
@@ -565,13 +591,68 @@ class TrustDistributionTest(unittest.TestCase):
                 changed["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-sha256"] = PKI.go_json_digest(changed["data"])
                 PKI.verify_trust_catalogue(changed, public["data"].keys())
 
+    def test_rejects_openbao_trust_plan_drift(self):
+        documents = deepcopy(self.documents)
+        config = documents[self.plan_query]
+        config["metadata"]["annotations"][PKI.TRUST_PLAN_HASH] = "0" * 64
+        with self.assertRaisesRegex(FAILURE, "distribution digest differs"):
+            PKI.verify_trust_distribution(lambda *args: documents[args])
+
+        raw = config["data"]["distribution.json"]
+        changes = {
+            "key": raw.replace('"root.crt"', '"bogus.crt"'),
+            "namespace": raw.replace('"prt-envoy"', '"default"'),
+            "duplicate key": '{"root.crt":[],' + raw[1:],
+        }
+        for case, drift in changes.items():
+            with self.subTest(case=case), self.assertRaisesRegex(FAILURE, "distribution differs from the trust inventory"):
+                config["data"]["distribution.json"] = drift
+                config["metadata"]["annotations"][PKI.TRUST_PLAN_HASH] = sha256(drift.encode()).hexdigest()
+                PKI.verify_trust_distribution(lambda *args: documents[args])
+
+    def test_rejects_bundle_owner_or_helm_metadata_drift(self):
+        for case in ("replaced role UID", "other owner", "extra owner", "block deletion", "Helm label", "Helm annotation"):
+            with self.subTest(case=case), self.assertRaisesRegex(FAILURE, "unexpected OpenBao Bundle owner or management metadata"):
+                documents = deepcopy(self.documents)
+                bundle = documents[self.bundles_query]["items"][0]["metadata"]
+                owner = bundle["ownerReferences"][0]
+                if case == "replaced role UID":
+                    documents[self.role_query]["metadata"]["uid"] = "recreated-role"
+                elif case == "other owner":
+                    owner["name"] = "other-role"
+                elif case == "extra owner":
+                    bundle["ownerReferences"].append(deepcopy(owner))
+                elif case == "block deletion":
+                    owner["blockOwnerDeletion"] = True
+                elif case == "Helm label":
+                    bundle["labels"]["helm.sh/chart"] = "openbao"
+                else:
+                    bundle["annotations"] = {"meta.helm.sh/release-name": "openbao"}
+                PKI.verify_trust_distribution(lambda *args: documents[args])
+
+    def test_rejects_drift_in_finalizers_role_ownership_or_grant(self):
+        for case, message in (("owner", "unexpected Helm owner"), ("rule", "unexpected Bundle finalizers permissions"),
+                              ("binding", "unexpected Bundle finalizers binding")):
+            with self.subTest(case=case), self.assertRaisesRegex(FAILURE, message):
+                documents = deepcopy(self.documents)
+                role = documents[self.role_query]
+                if case == "owner":
+                    role["metadata"]["annotations"]["meta.helm.sh/release-name"] = PKI.TRUST_MANAGER
+                elif case == "rule":
+                    role["rules"][0]["resourceNames"].pop()
+                else:
+                    documents[self.binding_query]["subjects"][0]["namespace"] = self.namespace
+                PKI.verify_trust_distribution(lambda *args: documents[args])
+
     def test_rejects_stale_or_broadened_config(self):
         for case in ("source UID", "source digest", "extra source", "legacy source", "stale Synced",
                      "different selector", "extra Bundle", "other owner", "other bytes", "target LF", "target LF digest",
                      "extra key", "other namespace", "missing ConfigMap", "unrecognized target"):
             with self.subTest(case=case), self.assertRaises(FAILURE):
                 documents = deepcopy(self.documents)
-                public, bundles, targets = documents.values()
+                public, bundles, targets = (documents[query] for query in (
+                    self.source_query, self.bundles_query, self.targets_query,
+                ))
                 bundle, target = bundles["items"][0], targets["items"][1]
                 if case == "source UID":
                     public["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-uid"] = "old"

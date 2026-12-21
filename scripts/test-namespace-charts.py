@@ -395,7 +395,10 @@ class NamespaceChartTests(unittest.TestCase):
                 "--kube-version", "1.37.0"]
         if domain == "envoy":
             args.append("--no-hooks")
-        if domain not in ("cert-manager", "openbao", "observability") and "adapterImage" not in (values or {}):
+        without_adapter = {"cert-manager", "openbao", "observability"}
+        if release_version >= 78:
+            without_adapter.add("trust-manager")
+        if domain not in without_adapter and "adapterImage" not in (values or {}):
             args.extend(["--set-string", f"adapterImage={IMAGE}"])
         if values:
             inputs = Path(self.work.name) / "overrides.json"
@@ -3124,29 +3127,33 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertFalse(docs["ConfigMap", "openbao-iori-jwt-bootstrap"].get("data"))
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
         self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
-        self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
+        self.assertFalse([name for kind, name in docs if kind == "Bundle"])
         self.assertEqual(len(expected_bundles), 28)
         self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
         self.assertNotIn("trust-application-publisher-server", expected_bundles)
         self.assertEqual(expected_bundles["trust-application-publisher-client"][1], ["prt-iori", "prt-oci-publish", "prt-openbao"])
         self.assertEqual(expected_bundles["trust-iori-signing"][1], ["prt-iori", "prt-kaname", "prt-openbao"])
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
-        for name, (key, consumers) in expected_bundles.items():
-            with self.subTest(bundle=name):
-                bundle = docs["Bundle", name]
-                self.assertEqual(bundle["apiVersion"], "trust.cert-manager.io/v1alpha1")
-                self.assertNotIn("namespace", bundle["metadata"])
-                self.assertEqual(bundle["spec"], {
-                    "sources": [{"configMap": {"name": "openbao-trust-source", "key": key}}],
-                    "target": {"configMap": {"key": key if key == KANAME_POSTGRES_CA else "ca.crt"}, "namespaceSelector": {"matchExpressions": [{
-                        "key": "kubernetes.io/metadata.name", "operator": "In", "values": consumers,
-                    }]}},
-                })
+        plan = docs["ConfigMap", "openbao-trust-plan"]
+        self.assertEqual(plan["metadata"]["namespace"], "prt-openbao")
+        self.assertIs(plan["immutable"], True)
+        self.assertEqual(set(plan["data"]), {"distribution.json"})
+        distribution = plan["data"]["distribution.json"]
+        self.assertEqual(json.loads(distribution), {key: consumers for key, consumers in expected_bundles.values()})
+        self.assertEqual(plan["metadata"]["annotations"]["iori.pro-robotech.io/distribution-sha256"],
+                         sha256(distribution.encode("utf-8")).hexdigest())
         trust_keys = {key for key, _ in expected_bundles.values()}
         self.assertEqual(len(trust_keys), 28)
         self.assertEqual({key for key, _ in trust_bundle_plan(self.full_inventory).values()} - trust_keys,
                          INACTIVE_CA_KEYS)
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
+        self.assertIn({"name": "trust-plan", "configMap": {"name": "openbao-trust-plan",
+                                                          "items": [{"key": "distribution.json", "path": "distribution.json"}]}},
+                      controller["volumes"])
+        self.assertEqual([(container["name"], mount)
+                          for container in controller["containers"] + controller.get("initContainers", [])
+                          for mount in container.get("volumeMounts", []) if mount["name"] == "trust-plan"],
+                         [("controller", {"name": "trust-plan", "mountPath": "/var/run/iori/trust-plan", "readOnly": True})])
         projected = next(v for v in controller["volumes"] if v["name"] == "consumer-ca")["projected"]["sources"]
         self.assertEqual(projected, [
             {"configMap": {"name": "openbao-iori-jwt-bootstrap", "optional": True,
@@ -3205,6 +3212,34 @@ class NamespaceChartTests(unittest.TestCase):
             "verbs": ["update"], "resourceNames": sorted(expected_bundles),
         }])
         self.assert_rbac_binding(docs, "ClusterRoleBinding", finalizers, "ClusterRole", TRUST_MANAGER_SUBJECT)
+        bundle_guard = "openbao-trust-bundles"
+        self.assertEqual(docs["ClusterRole", bundle_guard]["rules"], [
+            {"apiGroups": ["trust.cert-manager.io"], "resources": ["bundles"],
+             "resourceNames": sorted(expected_bundles), "verbs": ["get", "patch", "create"]},
+            {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"],
+             "resourceNames": [finalizers], "verbs": ["get"]},
+            {"apiGroups": ["admissionregistration.k8s.io"], "resources": ["validatingwebhookconfigurations"],
+             "resourceNames": ["trust-manager"], "verbs": ["get"]},
+        ])
+        self.assert_rbac_binding(docs, "ClusterRoleBinding", bundle_guard, "ClusterRole", subject)
+        policy = docs["ValidatingAdmissionPolicy", bundle_guard]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertEqual(policy["paramKind"], {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole"})
+        self.assertEqual(policy["matchConstraints"], {"matchPolicy": "Exact", "resourceRules": [{
+            "apiGroups": ["trust.cert-manager.io"], "apiVersions": ["v1alpha1"],
+            "operations": ["CREATE", "UPDATE"], "resources": ["bundles"], "scope": "Cluster",
+        }]})
+        self.assertEqual(policy["matchConditions"], [{"name": publisher,
+                         "expression": f"request.userInfo.username == 'system:serviceaccount:prt-openbao:{publisher}'"}])
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", bundle_guard]["spec"], {
+            "policyName": bundle_guard, "paramRef": {"name": finalizers, "parameterNotFoundAction": "Deny"},
+            "validationActions": ["Deny"],
+        })
+        maps = {v["name"]: json.loads(v["expression"]) for v in policy["variables"] if v["name"] != "metadata"}
+        self.assertEqual(maps["sources"], {name: key for name, (key, _) in expected_bundles.items()})
+        self.assertEqual(maps["targets"], {
+            name: key if key == KANAME_POSTGRES_CA else "ca.crt" for name, (key, _) in expected_bundles.items()})
+        self.assertEqual(maps["destinations"], {key: consumers for key, consumers in expected_bundles.values()})
         policies = {name: acceptance.managed_https_issuer_admission_digest(obj["spec"])
                     for (kind, name), obj in docs.items()
                     if kind == "ValidatingAdmissionPolicy" and name.startswith("managed-https-issuer-")}
@@ -3218,49 +3253,12 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Deployment", "cert-manager"), docs)
         self.assertIn(("Deployment", "cert-manager-cainjector"), docs)
 
-    def test_trust_manager_startup_checks_the_service_before_bundle_installation(self):
-        name = "trust-manager-startupapicheck"
-        resources = self.render("trust-manager")
-        check = resources["Pod", name]
-        self.assertEqual(check["metadata"]["annotations"], {
-            "helm.sh/hook": "post-install",
-            "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded",
-        })
-        pod = check["spec"]
-        self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertFalse(pod["enableServiceLinks"])
-        self.assertNotIn("serviceAccountName", pod)
-        self.assertEqual(pod["restartPolicy"], "Never")
-        self.assertFalse(pod.get("initContainers"))
-        self.assertEqual(pod["activeDeadlineSeconds"], 100)
-        self.assertEqual(pod["volumes"], [{"name": "webhook", "secret": {
-            "secretName": "trust-manager-tls", "defaultMode": 0o444, "items": [{"key": "tls.crt", "path": "ca.crt"}],
-        }}])
-        container, = pod["containers"]
-        self.assertEqual(container["image"], IMAGE)
-        self.assertEqual(container["args"], ["kind-service-check", "trust-manager"])
-        self.assertEqual(container["volumeMounts"], [{"name": "webhook", "mountPath": "/trust", "readOnly": True}])
-        self.assertEqual(container["securityContext"], {
-            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
-        })
-        self.assertEqual(pod["securityContext"], {
-            "runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"},
-        })
-        policy = resources["NetworkPolicy", name]["spec"]
-        self.assertEqual(policy["podSelector"]["matchLabels"], check["metadata"]["labels"])
-        self.assertEqual(policy["ingress"], [])
-        self.assertEqual(policy["egress"], [
-            {"to": [{"podSelector": {"matchLabels": {"app": "trust-manager"}}}],
-             "ports": [{"protocol": "TCP", "port": 6443}]},
-            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
-        ])
-        self.render("trust-manager", values={"adapterImage": "adapter:latest"},
-                    error="trust-manager startup check requires adapterImage pinned by digest")
-
     def test_trust_manager(self):
         docs = self.render("trust-manager")
+        self.assertNotIn(("Pod", "trust-manager-startupapicheck"), docs)
+        self.assertNotIn(("NetworkPolicy", "trust-manager-startupapicheck"), docs)
+        self.assertFalse([name for (_, name), doc in docs.items()
+                          if doc["metadata"].get("annotations", {}).get("helm.sh/hook") == "post-install"])
         crd_doc = docs["CustomResourceDefinition", "bundles.trust.cert-manager.io"]
         self.assertEqual(crd_doc["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
         crd = crd_doc["spec"]

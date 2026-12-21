@@ -164,7 +164,7 @@
 {{- $release := .Values.kindApplication -}}
 {{- $kanameDigest := "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" -}}
 {{- if $unified -}}
-  {{- $kanameDigest = "sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979" -}}
+  {{- $kanameDigest = "sha256:9b9b6b80c182f04408736eae1702de23a036e2d8650cd4612d378f25b38e10b2" -}}
 {{- end -}}
 {{- if not (regexMatch (printf "^[^@[:space:]]+/kaname@%s$" $kanameDigest) ($release.kanameImage | default "")) -}}
   {{- fail "Kind requires the Kaname publication image with the approved digest" -}}

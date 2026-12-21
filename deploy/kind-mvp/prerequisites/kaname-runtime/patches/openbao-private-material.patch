@@ -18867,7 +18867,7 @@ index 37eca6f..839d7d2 100644
  	if b.ExpiresAt != nil && !b.ExpiresAt.After(at) {
  		return iamerr.Wrapf(iamerr.ErrInvalidArg, "Illegal argument expires_at: binding expired before the decision")
 diff --git a/internal/repo/kaname/pg/binding_decision.go b/internal/repo/kaname/pg/binding_decision.go
-index 0098c0d..a247fba 100644
+index 0098c0d..93a2db7 100644
 --- a/internal/repo/kaname/pg/binding_decision.go
 +++ b/internal/repo/kaname/pg/binding_decision.go
 @@ -246,7 +246,11 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
@@ -18875,11 +18875,11 @@ index 0098c0d..a247fba 100644
  	// перед locks, не присваивая им аккаунт якоря по имени.
  	protectedCreate := create && (!checkOnly || enrolled != nil) && len(b.AccessLabels) != 0
 -	global := reserved != nil || enrolled != nil || protectedCreate || captured != nil || !create || len(b.Target.Resources) > 0 || len(b.HeldTargets) > 0
-+	var ioriOperatorRecipients []string
++	var ioriTeamRecipients []string
 +	if create && !checkOnly {
-+		ioriOperatorRecipients = ioriTeamOperatorRecipients(actor, b, role)
++		ioriTeamRecipients = ioriTeamGrantRecipients(actor, b, role)
 +	}
-+	global := reserved != nil || enrolled != nil || protectedCreate || captured != nil || !create || len(b.Target.Resources) > 0 || len(b.HeldTargets) > 0 || len(ioriOperatorRecipients) > 0
++	global := reserved != nil || enrolled != nil || protectedCreate || captured != nil || !create || len(b.Target.Resources) > 0 || len(b.HeldTargets) > 0 || len(ioriTeamRecipients) > 0
  	switch string(b.ResourceType) {
  	case "account", "project":
  		owners = append(owners, kaname.AuthorityOwnerRef{Kind: string(b.ResourceType), ID: b.ResourceID})
@@ -18888,9 +18888,9 @@ index 0098c0d..a247fba 100644
  		}
  	}
 +	var membershipDenied bool
-+	if len(ioriOperatorRecipients) > 0 {
-+		stage = "hold-iori-operator-memberships"
-+		membershipDenied, err = holdIoriTeamOperatorMemberships(ctx, w, b.ResourceID, ioriOperatorRecipients)
++	if len(ioriTeamRecipients) > 0 {
++		stage = "hold-iori-grant-memberships"
++		membershipDenied, err = holdIoriTeamGrantMemberships(ctx, w, b.ResourceID, ioriTeamRecipients)
 +		if err != nil {
 +			return err
 +		}
@@ -18914,19 +18914,28 @@ index 0098c0d..a247fba 100644
  		err = enrolled.apply(ctx, w.tx, callback, b, role, actor, checkOnly)
  	} else {
  		err = apply(ctx, callback, b, role)
-@@ -606,6 +620,50 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
+@@ -606,6 +620,59 @@ func (p *GrantPolicyWriters) bindingDecisionOnce(ctx context.Context, actor doma
  	return w.Commit(ctx)
  }
  
-+func ioriTeamOperatorRecipients(actor domain.Subject, b domain.AccessBinding, role domain.Role) []string {
-+	if b.ResourceType != "project" || b.DelegationID != "" || role.ID != "role02c272c55c094e54" ||
++func ioriTeamGrantRecipients(actor domain.Subject, b domain.AccessBinding, role domain.Role) []string {
++	if b.ResourceType != "project" || b.DelegationID != "" ||
 +		role.OwnerModule != "iori" || !role.IsSystem || role.ClusterID == "" {
 +		return nil
 +	}
-+	// Whole-project grants also cover environments. With an explicit list,
-+	// one environment suffices regardless of the other targets or their order.
++	var targetType string
++	switch role.ID {
++	case "role02c272c55c094e54": // iori.operator
++		targetType = "iori.environment"
++	case "rolf47c660b086aaf3a4": // iori.database_migrator
++		targetType = "iori.database"
++	default:
++		return nil
++	}
++	// Whole-project grants include the protected resource type. For an
++	// explicit list, a single target of that type requires membership.
 +	if !b.Target.AllInScope && !b.Target.IsEmpty() && !slices.ContainsFunc(b.Target.Resources, func(ref domain.ResourceRef) bool {
-+		return ref.Type == "iori.environment"
++		return ref.Type == targetType
 +	}) {
 +		return nil
 +	}
@@ -18939,7 +18948,7 @@ index 0098c0d..a247fba 100644
 +	return users
 +}
 +
-+func holdIoriTeamOperatorMemberships(ctx context.Context, w *authorityWriteTx, projectID string, users []string) (denied bool, err error) {
++func holdIoriTeamGrantMemberships(ctx context.Context, w *authorityWriteTx, projectID string, users []string) (denied bool, err error) {
 +	if w.fence.mode != kaname.AuthorityFenceGlobal {
 +		return false, kaname.ErrInvalidAuthorityFencePlan
 +	}
@@ -18965,7 +18974,7 @@ index 0098c0d..a247fba 100644
  func requireBindingUpdateMethod(ctx context.Context, w kaname.SemanticAuthorityWriter, actor domain.Subject, id domain.AccessBindingID) error {
  	allowed, err := w.SemanticRelationChecker().Check(ctx, subjectPolicyKey(actor), "v_update", "iam_access_binding:"+string(id))
  	if err != nil {
-@@ -623,17 +681,22 @@ var _ kaname.DelegatedBindingDecisionRunner = (*GrantPolicyWriters)(nil)
+@@ -623,17 +690,22 @@ var _ kaname.DelegatedBindingDecisionRunner = (*GrantPolicyWriters)(nil)
  // Порт собирается из одного receiver: вставка и повышение версии используют
  // исходный writer и его транзакцию. Остальные методы сохраняют прежний порт.
  func (w *semanticAuthorityWriteTx) AccessBindingsW() ab.WriterIface {
@@ -18992,10 +19001,10 @@ index 0098c0d..a247fba 100644
  	if len(b.AccessLabels) != 0 {
 diff --git a/internal/repo/kaname/pg/binding_iori_operator_test.go b/internal/repo/kaname/pg/binding_iori_operator_test.go
 new file mode 100644
-index 0000000..25a648e
+index 0000000..ee2c539
 --- /dev/null
 +++ b/internal/repo/kaname/pg/binding_iori_operator_test.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,80 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -19008,14 +19017,18 @@ index 0000000..25a648e
 +	"github.com/stretchr/testify/require"
 +)
 +
-+func TestIoriTeamOperatorRecipients(t *testing.T) {
++func TestIoriTeamGrantRecipients(t *testing.T) {
 +	owner := domain.Subject{Type: domain.SubjectTypeUser, ID: "usrowner"}
 +	peer := domain.Subject{Type: domain.SubjectTypeUser, ID: "usrpeer"}
 +	second := domain.Subject{Type: domain.SubjectTypeUser, ID: "usrsecond"}
 +	automation := domain.Subject{Type: domain.SubjectTypeServiceAccount, ID: "sacautomation"}
 +	app := domain.ResourceRef{Type: "iori.application", ID: "application"}
 +	env := domain.ResourceRef{Type: "iori.environment", ID: "environment"}
++	database := domain.ResourceRef{Type: "iori.database", ID: "database"}
 +	operator := domain.Role{ID: "role02c272c55c094e54", OwnerModule: "iori", IsSystem: true, ClusterID: domain.ClusterSingletonID}
++	migrator := operator
++	migrator.ID = domain.SystemRoleID("iori.database_migrator")
++	require.Equal(t, domain.RoleID("rolf47c660b086aaf3a4"), migrator.ID)
 +
 +	for _, tt := range []struct {
 +		name   string
@@ -19030,6 +19043,7 @@ index 0000000..25a648e
 +			b.Target.Resources = []domain.ResourceRef{app, env}
 +		}, want: []string{"usrpeer", "usrsecond"}},
 +		{name: "explicit application", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target.Resources = []domain.ResourceRef{app} }},
++		{name: "operator on explicit database", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target.Resources = []domain.ResourceRef{database} }},
 +		{name: "whole project", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target = domain.AccessTarget{AllInScope: true} }, want: []string{"usrpeer"}},
 +		{name: "legacy whole project", change: func(b *domain.AccessBinding, _ *domain.Role) { b.Target = domain.AccessTarget{} }, want: []string{"usrpeer"}},
 +		{name: "account scope", change: func(b *domain.AccessBinding, _ *domain.Role) { b.ResourceType = "account" }},
@@ -19038,6 +19052,24 @@ index 0000000..25a648e
 +		{name: "different module", change: func(_ *domain.AccessBinding, r *domain.Role) { r.OwnerModule = "another" }},
 +		{name: "custom role", change: func(_ *domain.AccessBinding, r *domain.Role) { r.IsSystem = false }},
 +		{name: "role without cluster scope", change: func(_ *domain.AccessBinding, r *domain.Role) { r.ClusterID = "" }},
++		{name: "migrator on one database", change: func(b *domain.AccessBinding, r *domain.Role) {
++			*r = migrator
++			b.Target.Resources = []domain.ResourceRef{database}
++		}, want: []string{"usrpeer"}},
++		{name: "migrator on mixed targets", change: func(b *domain.AccessBinding, r *domain.Role) {
++			*r = migrator
++			b.Target.Resources = []domain.ResourceRef{env, database}
++			b.Subjects = []domain.Subject{owner, peer, automation, second}
++		}, want: []string{"usrpeer", "usrsecond"}},
++		{name: "migrator without an explicit database", change: func(_ *domain.AccessBinding, r *domain.Role) { *r = migrator }},
++		{name: "migrator across the project", change: func(b *domain.AccessBinding, r *domain.Role) {
++			*r = migrator
++			b.Target = domain.AccessTarget{AllInScope: true}
++		}, want: []string{"usrpeer"}},
++		{name: "migrator across the legacy project target", change: func(b *domain.AccessBinding, r *domain.Role) {
++			*r = migrator
++			b.Target = domain.AccessTarget{}
++		}, want: []string{"usrpeer"}},
 +	} {
 +		t.Run(tt.name, func(t *testing.T) {
 +			b := domain.AccessBinding{
@@ -19049,7 +19081,7 @@ index 0000000..25a648e
 +			if tt.change != nil {
 +				tt.change(&b, &role)
 +			}
-+			require.Equal(t, tt.want, ioriTeamOperatorRecipients(owner, b, role))
++			require.Equal(t, tt.want, ioriTeamGrantRecipients(owner, b, role))
 +		})
 +	}
 +}

@@ -216,7 +216,8 @@
   {{- $_ := set $nativeWorkloads "jobTargetId" "native-jobs" }}
   {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) }}
 {{- end }}
-{{- $deliveryReaders := (include "iori.workloadObservationReaders" . | mustFromJson).grants }}
+{{- $observationReaders := include "iori.workloadObservationReaders" . | mustFromJson }}
+{{- $deliveryReaders := $observationReaders.grants }}
 {{- if $deliveryReaders }}
   {{- $projectionListener := dig "vaultProjectionAuthority" "listen" (dict) $config }}
   {{- $initial := dig "placement" "initialWorkload" (dict) $platform }}
@@ -236,7 +237,11 @@
       {{- fail "api.workloadObservationReaders requires the installed target, a tenant account and a separate reader identity" }}
     {{- end }}
   {{- end }}
-  {{- $_ := set (get $config "workloadObservations") "materialReaders" $deliveryReaders }}
+  {{- $observations := get $config "workloadObservations" }}
+  {{- $_ := set $observations "materialReaders" $deliveryReaders }}
+  {{- if $observationReaders.podAudit }}
+    {{- $_ := set $observations "podAudit" (omit $observationReaders.podAudit "claimName") }}
+  {{- end }}
 {{- end }}
 {{- $runtime := get $config "runtime" | default dict }}
 {{- if hasKey $runtime "databaseMigration" }}

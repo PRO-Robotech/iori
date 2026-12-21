@@ -33,13 +33,17 @@ type PodClaimClient interface {
 	Claim(context.Context, string, uint16, string, []workloadobservation.ObservationOutcome) (string, error)
 }
 
+// PodEvidenceReader returns only the controller-confirmed provenance needed
+// to sign this step. The Guard never holds a Kubernetes or audit credential.
+type PodEvidenceReader func(context.Context, workloadfederation.ApprovalQuery, *deploymentrender.ApprovedLaunch) (*PodEvidence, error)
+
 type PodObserverConfig struct {
 	Key                workloadfence.Key
 	Step               uint16
 	OwnerURI           string
 	FederationAudience string
 	Renderer           *deploymentrender.Renderer
-	Pods               *workloadfederation.DeploymentPodObserver
+	Pods               PodEvidenceReader
 	Proofs             *workloadgrant.Verifier
 	Openings           *workloadobservation.ObservationOpeningVerifier
 	Claims             PodClaimClient
@@ -51,13 +55,17 @@ type PodObserver struct {
 	owner  workloadobservation.ReceiptOwner
 }
 
+// ReplicaSetEvidence preserves the receipt's canonical field names. The
+// Kubernetes owner decoder expects the distinct API-server wire format.
+type ReplicaSetEvidence kubeobserve.OwnerReference
+
 // PodEvidence is the authenticated birth and persisted owner chain. It omits
 // raw Pod bodies, audit records, runtime statuses and all credentials.
 type PodEvidence struct {
 	PodName, Namespace, ServiceAccountName  string
 	PodUID, NamespaceUID, ServiceAccountUID kubeobserve.UID
 	PodResourceVersion                      kubeobserve.ResourceVersion
-	ReplicaSet                              kubeobserve.OwnerReference
+	ReplicaSet                              ReplicaSetEvidence
 	Deployment                              kubeobserve.DeploymentProvenance
 	AuditID, TemplateDigest                 string
 	AuditCompletedAt                        time.Time
@@ -90,8 +98,8 @@ func NewPodObserver(config PodObserverConfig) (*PodObserver, error) {
 // The signed proof and complete opening batch independently bind the local
 // step, including the exact compact opening sent to the claim service.
 // The renderer uses the target authenticated by the signed window, including
-// its managed-route state, and the checked Plan. Rendering and native Pod
-// inspection follow the claim.
+// its managed-route state, and the checked Plan. Rendering and the controller's Pod
+// observation follow the claim.
 // An authenticated absence produces ErrApprovalDenied and no positive outcome.
 func (o *PodObserver) Read(ctx context.Context, signed workloadobservation.GuardOpenings, proof string,
 	predecessors []workloadobservation.ObservationOutcome, plan *effectreadback.WorkloadPlan,
@@ -152,14 +160,14 @@ func (o *PodObserver) Read(ctx context.Context, signed workloadobservation.Guard
 	if err != nil {
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
-	birth, err := o.config.Pods.Observe(ctx, approval.Query, approved)
+	observed, err := o.config.Pods(ctx, approval.Query, approved)
 	if err != nil || ctx.Err() != nil {
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
-	if birth == nil {
+	if observed == nil {
 		return nil, workloadfederation.ErrApprovalDenied
 	}
-	evidence := evidenceFromBirth(*birth)
+	evidence := *observed
 	if !evidence.matches(approval) {
 		return nil, workloadfederation.ErrApprovalDenied
 	}
@@ -206,10 +214,11 @@ func (o *PodObserver) matchesRenderInput(pin workloadobservation.ObservationTarg
 	return workloaddelivery.ValidMaterialDigest(pin.RenderTargetDigest) && workloaddelivery.ValidMaterialDigest(pin.TrustedBuildDigest)
 }
 
-func evidenceFromBirth(birth kubeobserve.AdmittedPodProvenance) PodEvidence {
+// EvidenceFromBirth drops raw Kubernetes and audit records at the controller boundary.
+func EvidenceFromBirth(birth kubeobserve.AdmittedPodProvenance) PodEvidence {
 	return PodEvidence{PodName: birth.Pod.Name, Namespace: birth.Pod.Namespace, ServiceAccountName: birth.Pod.ServiceAccountName,
 		PodUID: birth.Pod.UID, NamespaceUID: birth.NamespaceUID, ServiceAccountUID: birth.ServiceAccountUID,
-		PodResourceVersion: birth.Pod.ResourceVersion, ReplicaSet: birth.Controller, Deployment: birth.Deployment,
+		PodResourceVersion: birth.Pod.ResourceVersion, ReplicaSet: ReplicaSetEvidence(birth.Controller), Deployment: birth.Deployment,
 		AuditID: birth.AuditID, TemplateDigest: birth.TemplateDigest, AuditCompletedAt: birth.CompletedAt.UTC()}
 }
 

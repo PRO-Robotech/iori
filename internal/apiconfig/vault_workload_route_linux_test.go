@@ -39,6 +39,9 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 		allowed bool
 	}{
 		{"scoped workload shape", valid, true},
+		{"scoped Pod Kubernetes reader", strings.Replace(valid, `"observation":{`, `"observation":{"kubernetes":{"tokenFile":"/private/token"},`, 1), false},
+		{"scoped Pod audit path", strings.Replace(valid, `"observation":{`, `"observation":{"audit":{"path":"/private/audit.jsonl"},`, 1), false},
+		{"scoped material Kubernetes reader", strings.Replace(valid, `"observation":{`, `"observation":{"material":{"kubernetes":{"readTokenFile":"/private/token"}},`, 1), false},
 		{"legacy CRUD projection", strings.Replace(valid, `"proof":`, `"projection":{},"proof":`, 1), false},
 		{"legacy CRUD body key", strings.Replace(valid, `"profileId":`, `"bodyKeyFile":"/private/key","profileId":`, 1), false},
 		{"alternate Vault token", strings.Replace(valid, `"proof":`, `"vault":{"tokenFile":"/private/token"},"proof":`, 1), false},
@@ -239,7 +242,9 @@ func TestVaultWorkloadRouteRejectsDirectObservation(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, message string
 	}{
-		{"fixed Deployment", legacy, "requires installed native or scoped observation"},
+		{"fixed Deployment", legacy, "observation has an unknown JSON property"},
+		{"no observation source", strings.Replace(legacy, `,
+			"kubernetes":{"tokenFile":"/opt/kube/read"},"material":{"kubernetes":{"readTokenFile":"/opt/kube/material"}}`, "", 1), "requires installed native or scoped observation"},
 		{"fixed Job", strings.Replace(legacy, `"observation":{`, `"observation":{"job":{"ownerId":"job-owner"},`, 1),
 			"observation has an unknown JSON property"},
 	} {

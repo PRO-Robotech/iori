@@ -153,7 +153,7 @@ func TestWorkloadObservationRoutesIsolateObservationsFromProjectionAndCNPG(t *te
 			t.Fatalf("%s returned HTTP %d, want %d", path, response.Code, want)
 		}
 	}
-	for i, uri := range []string{DeliveryPlanCaller, DeliveryProfileCaller, DeliveryProjectionCaller, DeliveryScopedProfileCaller} {
+	for i, uri := range []string{DeliveryPlanCaller, DeliveryProfileCaller, DeliveryProjectionCaller, DeliveryScopedProfileCaller, DeliveryScopedGuardCaller} {
 		reader := peer(uri, int64(40+i))
 		check(t, DeliveryObservationPath, reader, false, http.StatusNoContent)
 		check(t, DeliveryObservationPath, reader, true, http.StatusNotFound)

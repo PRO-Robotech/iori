@@ -2,7 +2,7 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Render the checked-in D5 policies and supply offline Kubernetes CEL inputs."""
+"""Render the checked-in admission policies and supply offline Kubernetes CEL inputs."""
 
 from copy import deepcopy
 import json
@@ -16,10 +16,13 @@ import yaml
 
 
 OPENBAO_CHART = Path(__file__).resolve().parents[2]
+TRUST_BUNDLES_POLICY = "openbao-trust-bundles"
+TRUST_BUNDLE_OWNER = "trust-manager-platform-owners"
 GUARD_TEMPLATES = (
     "database-issuance-guard.yaml",
     "database-rbac-guard.yaml",
     "database-enrollment-guard.yaml",
+    "trust-bundle-guard.yaml",
 )
 CONTROLLER = "system:serviceaccount:prt-openbao:openbao-platform-controller"
 CERT_MANAGER = "system:serviceaccount:prt-cert-manager:cert-manager"
@@ -36,6 +39,10 @@ def render_guard_documents():
         templates.mkdir()
         for name in GUARD_TEMPLATES:
             shutil.copyfile(OPENBAO_CHART / "templates" / name, templates / name)
+        platform = OPENBAO_CHART.parent
+        shutil.copyfile(platform / "shared/templates/_trust-manager.tpl", templates / "_trust-manager.tpl")
+        inventory = platform.parent / "kind-mvp/prerequisites/helm/bao-certificates/files"
+        shutil.copytree(inventory, chart / "files/platform")
         rendered = subprocess.run(
             ["helm", "template", "openbao", str(chart), "--namespace", "prt-openbao",
              "--kubeconfig", os.devnull, "--values", str(OPENBAO_CHART / "values.yaml")],
@@ -57,8 +64,10 @@ def render_policies():
             policies[name] = spec
         elif kind == "ValidatingAdmissionPolicyBinding":
             policy_name = spec["policyName"]
-            if name != policy_name or policy_name in bindings or spec != {
-                    "policyName": policy_name, "validationActions": ["Deny"]}:
+            expected = {"policyName": policy_name, "validationActions": ["Deny"]}
+            if policy_name == TRUST_BUNDLES_POLICY:
+                expected["paramRef"] = {"name": TRUST_BUNDLE_OWNER, "parameterNotFoundAction": "Deny"}
+            if name != policy_name or policy_name in bindings or spec != expected:
                 raise ValueError(f"expected one enforcing binding for {policy_name}")
             bindings[policy_name] = spec
         else:
@@ -76,6 +85,7 @@ def render_policies():
         "openbao-database-no-legacy-token.iori.pro-robotech.io": ("", ["secrets"], writes),
         "iori-database-data-service-account": ("", ["serviceaccounts"], changes),
         "iori-database-data-tls-secret": ("", ["secrets"], changes),
+        TRUST_BUNDLES_POLICY: ("trust.cert-manager.io", ["bundles"], writes),
     }
     for name in ("roles", "rolebindings"):
         targets[f"openbao-database-{name}.iori.pro-robotech.io"] = ("rbac.authorization.k8s.io", [name], changes)
@@ -85,15 +95,16 @@ def render_policies():
     if targets.keys() != policies.keys():
         raise ValueError("database policy inventory changed")
     for name, (group, resources, operations) in targets.items():
-        rule = {"apiGroups": [group], "apiVersions": ["v1"], "resources": resources,
-                "operations": operations, "scope": "Namespaced"}
+        version, scope = ("v1alpha1", "Cluster") if name == TRUST_BUNDLES_POLICY else ("v1", "Namespaced")
+        rule = {"apiGroups": [group], "apiVersions": [version], "resources": resources,
+                "operations": operations, "scope": scope}
         if policies[name]["matchConstraints"] != {"matchPolicy": "Exact", "resourceRules": [rule]}:
             raise ValueError(f"{name} changed its resource coverage")
     return policies
 
 
 def record(cases, name, policy, expectation, user, new=None, old=None, operation="CREATE", phase="Active",
-           namespace="prt-iori", subresource=None, username_extra=None, request_name=None):
+           namespace="prt-iori", subresource=None, username_extra=None, request_name=None, params=None):
     actor = {"username": user}
     if username_extra is not None:
         actor["extra"] = username_extra
@@ -103,7 +114,7 @@ def record(cases, name, policy, expectation, user, new=None, old=None, operation
     if request_name is not None:
         request["name"] = request_name
     cases.append({"name": name, "expected": expectation, "policy": policy, "input": {
-        "object": new, "oldObject": old, "request": request, "namespaceObject": {"status": {"phase": phase}},
+        "object": new, "oldObject": old, "request": request, "namespaceObject": {"status": {"phase": phase}}, "params": params,
     }})
 
 
@@ -115,6 +126,60 @@ def changing(obj, field, value):
         target = target[part]
     target[parts[-1]] = value
     return altered
+
+
+def trust_bundle_cases(cases):
+    rbac_api = "rbac.authorization.k8s.io/v1"
+    uid = "11111111-2222-4333-8444-555555555555"
+    role = {"apiVersion": rbac_api, "kind": "ClusterRole", "metadata": {"name": TRUST_BUNDLE_OWNER, "uid": uid}}
+    owner = {"apiVersion": rbac_api, "kind": "ClusterRole", "name": TRUST_BUNDLE_OWNER, "uid": uid,
+             "controller": True, "blockOwnerDeletion": False}
+    bundle = {
+        "metadata": {"name": "trust-d5-binding-client", "ownerReferences": [owner],
+                     "labels": {"app.kubernetes.io/managed-by": "iori-openbao-platform-controller"}},
+        "spec": {
+            "sources": [{"configMap": {"name": "openbao-trust-source", "key": "d5-binding-client.ca.crt"}}],
+            "target": {
+                "configMap": {"key": "ca.crt"},
+                "namespaceSelector": {"matchExpressions": [
+                    {"key": "kubernetes.io/metadata.name", "operator": "In", "values": ["prt-iori", "prt-openbao"]},
+                ]},
+            },
+        },
+    }
+
+    def case(name, expected, obj, *, actor=CONTROLLER, operation="CREATE"):
+        record(cases, f"Bundle {name}", TRUST_BUNDLES_POLICY, expected, actor, obj,
+               old=bundle if operation == "UPDATE" else None, operation=operation, namespace="", params=role)
+
+    case("planned create", "allow", bundle)
+    case("controller update", "deny", bundle, operation="UPDATE")
+    case("trust-manager update outside controller guard", "skip", bundle, operation="UPDATE",
+         actor="system:serviceaccount:prt-trust-manager:trust-manager")
+    case("other serviceaccount outside controller guard", "skip", bundle,
+         actor="system:serviceaccount:prt-iori:openbao-platform-controller")
+    target = bundle["spec"]["target"]
+    for name, field, value in (
+        ("unknown name", "metadata.name", "trust-unknown"),
+        ("wrong managed-by", "metadata.labels", {"app.kubernetes.io/managed-by": "Helm"}),
+        ("extra finalizer", "metadata.finalizers", ["test.invalid/block"]),
+        ("foreign owner", "metadata.ownerReferences", [owner | {"name": "other-clusterrole"}]),
+        ("incorrect UID", "metadata.ownerReferences", [owner | {"uid": "ffffffff-ffff-4fff-8fff-ffffffffffff"}]),
+        ("no owner", "metadata.ownerReferences", []),
+        ("two owners", "metadata.ownerReferences", [owner, owner | {"name": "other-clusterrole"}]),
+        ("owner without controller", "metadata.ownerReferences", [owner | {"controller": False}]),
+        ("owner blocking deletion", "metadata.ownerReferences", [owner | {"blockOwnerDeletion": True}]),
+        ("foreign source", "spec.sources", [{"configMap": {"name": "other-configmap", "key": "d5-binding-client.ca.crt"}}]),
+        ("extra source", "spec.sources", [*bundle["spec"]["sources"], {"useDefaultCAs": True}]),
+        ("other source key", "spec.sources", [{"configMap": {"name": "openbao-trust-source", "key": "root.crt"}}]),
+        ("wrong target key", "spec.target.configMap.key", "tls.crt"),
+        ("all namespaces", "spec.target.namespaceSelector", {}),
+        ("extra namespace", "spec.target.namespaceSelector", {"matchExpressions": [
+            {"key": "kubernetes.io/metadata.name", "operator": "In", "values": ["prt-iori", "prt-openbao", "prt-kaname"]},
+        ]}),
+        ("secret target", "spec.target", target | {"secret": {"key": "ca.crt"}}),
+    ):
+        case(name, "deny", changing(bundle, field, value))
 
 
 def issuance_cases(cases, vault_origin):
@@ -358,6 +423,7 @@ def main():
     issuance_cases(cases, vault_origin)
     rbac_cases(cases)
     enrollment_cases(cases, vault_origin)
+    trust_bundle_cases(cases)
     print(json.dumps({"policies": render_policies(), "scenarios": cases}))
 
 

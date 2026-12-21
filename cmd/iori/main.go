@@ -68,8 +68,10 @@ const usage = `Usage:
   iori member status --operation OPERATION_ID [-o table|json]
   iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iam.project.view [--intent-file PATH] [-o table|wide|json]
   iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role ROLE --app APP_ID --env ENV_ID [--intent-file PATH] [-o table|wide|json]
+  iori grant create --role iori.database_migrator --account ACCOUNT_ID --project PROJECT_ID --app APP_ID --env DB_ENV_ID --database database/SOURCE_ID --user member/USER_ID [--intent-file PATH] [-o table|wide|json]
   iori grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID [--intent-file PATH] [-o table|wide|json]
   iori grant revoke BINDING_ID --account ACCOUNT_ID --project PROJECT_ID --app APP_ID --env ENV_ID --confirm BINDING_ID [--intent-file PATH] [-o table|wide|json]
+  iori grant revoke grant/BINDING_ID --account ACCOUNT_ID --project PROJECT_ID --app APP_ID --env DB_ENV_ID --database database/SOURCE_ID --confirm grant/BINDING_ID [--intent-file PATH] [-o table|wide|json]
   iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
   iori project status --operation OPERATION_ID` + profileSelectionUsage + ` [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
@@ -170,7 +172,7 @@ type command struct {
 	copy                                                                     copyOptions
 	firstApplyConfirmation                                                   string
 	notesSpec                                                                notesSpecOptions
-	teamAccount, teamGrantRole                                               string
+	teamAccount, teamGrantRole, teamDatabaseSource                           string
 	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
 	expectedAccount                                                          string
 	metrics                                                                  contract.Query

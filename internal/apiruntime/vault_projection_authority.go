@@ -23,6 +23,7 @@ import (
 )
 
 const (
+	DeliveryScopedGuardCaller   = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-scoped-workload-guard"
 	DeliveryPlanCaller          = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-plan-owner"
 	DeliveryProjectionCaller    = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-owner"
 	DeliveryScopedProfileCaller = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-profile-owner"
@@ -152,7 +153,8 @@ func validObservationPeer(leaf *x509.Certificate, path string) bool {
 	if path != DeliveryObservationPath {
 		return ownerhttp.MatchesPeerURI(leaf, WorkloadObservationCaller)
 	}
-	return ownerhttp.MatchesPeerURI(leaf, DeliveryPlanCaller) ||
+	return ownerhttp.MatchesPeerURI(leaf, DeliveryScopedGuardCaller) ||
+		ownerhttp.MatchesPeerURI(leaf, DeliveryPlanCaller) ||
 		ownerhttp.MatchesPeerURI(leaf, DeliveryProjectionCaller) ||
 		ownerhttp.MatchesPeerURI(leaf, DeliveryProfileCaller) || ownerhttp.MatchesPeerURI(leaf, DeliveryScopedProfileCaller)
 }

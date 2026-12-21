@@ -617,6 +617,26 @@ grant revoke BINDING_ID --account ACCOUNT_ID --project PROJECT_ID --app APP_ID -
 
 CLI сверяет адрес в Iori и текущую привязку Kaname. Для отзыва подходит активная прямая выдача другому пользователю на один выбранный Environment, если Kaname указывает вошедшего пользователя как её автора. Те же условия применяются к ранее выданным напрямую правам с такой конфигурацией. Kaname повторно проверяет право отзыва. Автор может отозвать выдачу после выхода получателя из Account. Для повторного чтения текущего состояния достаточно ID привязки из `get grant`.
 
+<a id="доступ-к-согласованию-миграций-postgresql"></a>
+
+**Согласование миграций одной базы PostgreSQL.** Владелец может выдать другому активному участнику аккаунта роль `iori.database_migrator` на одну базу. Автор работает под связанными пользовательскими сеансами Iori и Kaname. Для Kaname требуется ACR 2. В `--env` укажите окружение с заказом базы, а в `--database` вставьте полную ссылку из каталога этого окружения.
+
+```text
+get databases --env env/DB_ENV_ID -o name
+grant create --role iori.database_migrator --account ACCOUNT_ID --project PROJECT_ID --app APP_ID --env DB_ENV_ID --database database/SOURCE_ID --user member/USER_ID --intent-file migrator.json
+get grants --project project/PROJECT_ID -o wide
+get grant/BINDING_ID --project project/PROJECT_ID
+```
+
+В выдаче в исходном Project проверьте `ACTIVE`, роль `iori.database_migrator`, получателя `user/USER_ID` и единственную цель `iori.database/SOURCE_ID`. CLI сверяет подтверждённые App и Environment, заказ базы в Iori и текущее членство получателя. Kaname проверяет право автора на создание и отзыв. Право на согласование миграции привязано к этой базе. Для запуска Job под ServiceAccount используйте отдельную выдачу `iori.workload_use`.
+
+Для отзыва возьмите готовую команду из результата создания или введите её под исходным автором с теми же координатами базы. Повтор с исходным файлом намерения читает результат сохранённой операции. Для ранее отозванной привязки `get grant` показывает `REVOKED`.
+
+```text
+grant revoke grant/BINDING_ID --account ACCOUNT_ID --project PROJECT_ID --app APP_ID --env DB_ENV_ID --database database/SOURCE_ID --confirm grant/BINDING_ID --intent-file revoke-migrator.json
+get grant/BINDING_ID --project project/PROJECT_ID
+```
+
 **Восстановление.** Пока CLI ждёт Kaname, сохраните появившуюся команду проверки. Она содержит идентификатор операции или привязки и выводится перед ожиданием даже с `-o json`. В обычном терминале она попадает в stderr, а в подключённой консоли видна перед квитанцией. В том же сеансе повторите исходную команду с тем же файлом намерения. CLI читает результат принятой операции без повторной отправки. Без явного `--intent-file` он выбирает файл по пользователю, профилю и параметрам запроса. При повторном входе в новый сеанс консоли сохранённые файлы недоступны. Используйте `account status --operation IOP_ID`, `member status --operation IOP_ID` или `get grant/BINDING_ID --project PROJECT_ID` под исходным пользователем. Команда `member status` показывает состояние на момент завершения приглашения. Для текущего состояния используйте `get member USER_ID --account ACCOUNT_ID`. Если номер операции не получен, сначала проверьте список аккаунтов, выдачи или получение письма у коллеги. Новая отправка приглашения может изменить срок его действия и отправить ещё одно письмо.
 
 ### Первый Project, App и Environment
@@ -1058,7 +1078,7 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    workload grant --app app/APP_ID --env env/ENV_ID --database notes-db
    ```
 
-4. Для `notes-db` дождитесь `ACTIVE` и получения `databaseVersion`. При `databaseVersionStatus: unavailable` [восстановите версию регистрации](#доступ-приложения-к-postgresql) до продолжения. Право `iori.workload_use` относится к ServiceAccount. Согласование миграции требует отдельного решения Kaname о праве пользователя на эту базу. Для своего Account используйте действующую роль владельца. Её действие на конкретную базу проверит `database migration preview`.
+4. Для `notes-db` дождитесь `ACTIVE` и получения `databaseVersion`. При `databaseVersionStatus: unavailable` [восстановите версию регистрации](#доступ-приложения-к-postgresql) до продолжения. Право `iori.workload_use` относится к ServiceAccount. Согласование миграции проверяет право человека на эту базу в Kaname. Используйте действующее право владельца или [выдайте участнику `iori.database_migrator` на `database/SOURCE_ID`](#доступ-к-согласованию-миграций-postgresql) в исходном окружении базы. Право пользователя проверит `database migration preview` в окружении Job.
 
    Создайте второе окружение того же App. Возьмите `JOB_OPERATION_ID` из `.operation.id` ответа на `env create`. После `resume` запишите `JOB_ENV_ID` из подтверждённого окружения. Команду назначения из подсказки `resume` отложите до сохранения Job.
 

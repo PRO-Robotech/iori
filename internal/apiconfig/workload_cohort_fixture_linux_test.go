@@ -42,6 +42,7 @@ func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 		hash       = "6748cdd5cc"
 	)
 	q := workloadFactFixture()
+	q.Deployment.Address.ProjectID = "prj0123456789abcdefg"
 	q.Deployment.NamespaceUID = "7ce87369-99f9-454c-bcbc-21370c6b5adc"
 	q.Deployment.DeploymentUID = "39bc295c-d330-4119-9254-d876c71c93ff"
 	key, object := q.objects()
@@ -199,6 +200,9 @@ func TestWorkloadCollectionRealApprovedDeployment(t *testing.T) {
 		"/api/v1/nodes/" + q.Scope.Node: cohortFixtureJSON(t, objectJSON("v1", "Node",
 			map[string]any{"name": q.Scope.Node, "uid": nodeUID, "resourceVersion": "34"})),
 	}
+	t.Run("scoped Guard central Pod evidence", func(t *testing.T) {
+		checkScopedPodEvidence(t, q, accountUID, rsName+"-abcd", podUID, rsUID, shape, launch, responses, podLists[0])
+	})
 	var mode, podReads atomic.Int32
 	client := startWorkloadFactFixture(t, q, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" {

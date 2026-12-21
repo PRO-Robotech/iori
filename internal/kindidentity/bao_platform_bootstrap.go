@@ -62,6 +62,9 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 		source.Metadata.Annotations[trustManagerPKIDigest] != "" {
 		return errors.New("unexpected contents in the reserved OpenBao public CA catalogue")
 	}
+	if err := api.reconcilePlatformTrustBundles(ctx, profile); err != nil {
+		return err
+	}
 	bao, err := openBootstrapListener(platformLoginOrigin, platformBootstrapCA, installedRoot)
 	if err != nil {
 		return err

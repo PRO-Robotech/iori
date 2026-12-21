@@ -93,18 +93,36 @@ func (o *DeploymentPodObserver) MatchesLaunch(approved *deploymentrender.Approve
 // A missing or mismatched Pod returns nil. An uncertain read returns an error.
 func (o *DeploymentPodObserver) Observe(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
 ) (*kubeobserve.AdmittedPodProvenance, error) {
-	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) || o.audit == nil || o.selector == nil || o.list == nil || o.pods == nil {
+	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) {
 		return nil, ErrApprovalUnavailable
 	}
-	if !validReviewDNS(query.PodName) || !jwsv1.ValidJTI(query.PodUID) {
+	approval, err := approved.PodObservationApproval()
+	if err != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	repository, manifest, _ := approved.OCI()
+	return o.ObserveApproved(ctx, query.PodName, query.PodUID, repository+"@"+manifest, approval)
+}
+
+// ObserveApproved checks the Pod against the installed collection, its authentic
+// CREATE event and the independently approved launch shape. The caller must
+// authenticate the source of the approval and bind it to this Deployment slot.
+func (o *DeploymentPodObserver) ObserveApproved(ctx context.Context, podName, podUID, applicationImage string,
+	approval deploymentrender.PodObservationApproval,
+) (*kubeobserve.AdmittedPodProvenance, error) {
+	if o == nil || ctx == nil || ctx.Err() != nil || o.audit == nil || o.selector == nil || o.list == nil || o.pods == nil ||
+		!approval.ValidFor(o.namespace, o.deployment.ServiceAccountName, applicationImage) {
+		return nil, ErrApprovalUnavailable
+	}
+	if !validReviewDNS(podName) || !jwsv1.ValidJTI(podUID) {
 		return nil, nil
 	}
 	population, err := o.list.List(ctx)
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
 	}
-	uid := kubeobserve.UID(query.PodUID)
-	index := slices.IndexFunc(population.Pods, func(p kubeobserve.Pod) bool { return p.Name == query.PodName && p.UID == uid })
+	uid := kubeobserve.UID(podUID)
+	index := slices.IndexFunc(population.Pods, func(p kubeobserve.Pod) bool { return p.Name == podName && p.UID == uid })
 	if index < 0 {
 		return nil, nil
 	}
@@ -137,9 +155,9 @@ func (o *DeploymentPodObserver) Observe(ctx context.Context, query ApprovalQuery
 	}
 	birth, err := o.pods.VerifyAdmittedLaunch(ctx, kubeobserve.PodCreateAuditQuery{
 		WebhookName: o.webhook, Creator: o.creator,
-		PodProvenanceQuery: kubeobserve.PodProvenanceQuery{Name: query.PodName, UID: uid, Owner: owner,
+		PodProvenanceQuery: kubeobserve.PodProvenanceQuery{Name: podName, UID: uid, Owner: owner,
 			ServiceAccountName: o.deployment.ServiceAccountName, ServiceAccountUID: o.deployment.ServiceAccountUID},
-	}, event, approved.VerifyPod)
+	}, event, approval.VerifyPod)
 	if ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
 	}
@@ -151,7 +169,7 @@ func (o *DeploymentPodObserver) Observe(ctx context.Context, query ApprovalQuery
 		return nil, ErrApprovalUnavailable
 	}
 	if birth.Pod.Namespace != o.namespace || birth.NamespaceUID != o.namespaceUID ||
-		birth.ServiceAccountUID != o.deployment.ServiceAccountUID || !approved.IsDeployment(birth.Deployment.Name, string(birth.Deployment.UID)) ||
+		birth.ServiceAccountUID != o.deployment.ServiceAccountUID || birth.Deployment.Name != o.deployment.Name || birth.Deployment.UID != o.deployment.UID ||
 		!jwsv1.ValidJTI(birth.AuditID) || !workloaddelivery.ValidMaterialDigest(birth.TemplateDigest) {
 		return nil, nil
 	}

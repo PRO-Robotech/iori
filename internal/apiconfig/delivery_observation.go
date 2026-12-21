@@ -19,11 +19,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/scopedruntime"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 const (
+	deliveryScopedGuardCaller   = apiruntime.DeliveryScopedGuardCaller
 	deliveryPlanCaller          = apiruntime.DeliveryPlanCaller
 	deliveryProjectionCaller    = apiruntime.DeliveryProjectionCaller
 	deliveryProfileCaller       = apiruntime.DeliveryProfileCaller
@@ -34,18 +36,19 @@ const (
 // External readers may confirm only an enrolled ServiceAccount lifetime.
 // Explicit names cover older immutable materials which predate digest naming.
 type deliveryReader struct {
-	Caller            string   `json:"callerUri"`
-	SPKI              string   `json:"spkiSha256"`
-	Target            string   `json:"targetId"`
-	Account           string   `json:"accountId"`
-	Application       string   `json:"applicationId"`
-	NamespaceUID      string   `json:"namespaceUid"`
-	ServiceAccountUID string   `json:"serviceAccountUid"`
-	ConfigMaps        []string `json:"configMaps,omitempty"`
+	Caller            string          `json:"callerUri"`
+	SPKI              string          `json:"spkiSha256"`
+	Target            string          `json:"targetId"`
+	Account           string          `json:"accountId"`
+	Application       string          `json:"applicationId"`
+	NamespaceUID      string          `json:"namespaceUid"`
+	ServiceAccountUID string          `json:"serviceAccountUid"`
+	ConfigMaps        []string        `json:"configMaps,omitempty"`
+	Deployment        *scopedPodGrant `json:"deployment,omitempty"`
 }
 
 type deliveryReaderKey struct {
-	Caller, Target, Account, Application string
+	Caller, Target, Account, Application, Environment string
 }
 
 type deliveryReaderGrants map[deliveryReaderKey]deliveryReader
@@ -56,21 +59,34 @@ func deliveryIdentityOnly(caller string) bool {
 
 func isDeliveryCaller(caller string) bool {
 	switch caller {
-	case deliveryPlanCaller, deliveryProjectionCaller, deliveryProfileCaller, deliveryScopedProfileCaller:
+	case deliveryPlanCaller, deliveryProjectionCaller, deliveryProfileCaller, deliveryScopedProfileCaller, deliveryScopedGuardCaller:
 		return true
 	}
 	return false
 }
 
 func (c Config) deliveryReaderGrants(scope workloadFactScope) (deliveryReaderGrants, error) {
-	if c.WorkloadObservations == nil || len(c.WorkloadObservations.MaterialReaders) == 0 {
+	if c.WorkloadObservations == nil {
 		return nil, nil
 	}
-	readers := make(deliveryReaderGrants)
+	var hasPods bool
+	var readers deliveryReaderGrants
+	if len(c.WorkloadObservations.MaterialReaders) != 0 {
+		readers = make(deliveryReaderGrants)
+	}
 	pins := map[string]string{}
 	callers := map[string]string{}
 	for _, e := range c.WorkloadObservations.MaterialReaders {
-		key := deliveryReaderKey{e.Caller, e.Target, e.Account, e.Application}
+		key := deliveryReaderKey{e.Caller, e.Target, e.Account, e.Application, ""}
+		if e.Caller == deliveryScopedGuardCaller {
+			if !e.Deployment.valid(scope, e) || e.ConfigMaps != nil {
+				return nil, workloadfence.ErrInvalid
+			}
+			key.Environment = e.Deployment.Environment
+			hasPods = true
+		} else if e.Deployment != nil {
+			return nil, workloadfence.ErrInvalid
+		}
 		pin, err := hex.DecodeString(e.SPKI)
 		if _, found := readers[key]; found || !scope.valid() || !isDeliveryCaller(e.Caller) ||
 			c.VaultProjectionAuthority == nil || slices.Contains(c.VaultProjectionAuthority.CallerURIs, e.Caller) ||
@@ -92,12 +108,17 @@ func (c Config) deliveryReaderGrants(scope workloadFactScope) (deliveryReaderGra
 		pins[e.SPKI], callers[e.Caller] = e.Caller, e.SPKI
 		readers[key] = e
 	}
+	audit := c.WorkloadObservations.PodAudit
+	if hasPods != (audit != nil) || (audit != nil && (audit.WebhookName == "" || audit.PodCreator == "")) {
+		return nil, workloadfence.ErrInvalid
+	}
 	return readers, nil
 }
 
 // Both the API and controller check this exact selection. The caller cannot
 // submit a URL, token, selector, K8s object, or data to install on a node.
 type deliveryObservationRequest struct {
+	Pod                                                   *scopedPodSelection `json:",omitempty"`
 	Caller, Installation, Cluster, Target                 string
 	Account, Application, NamespaceUID, ServiceAccountUID string
 	Nonce                                                 string
@@ -112,13 +133,14 @@ type deliveryObservationTask struct {
 }
 
 type deliveryObservationResult struct {
+	Pod           *scopedruntime.PodEvidence `json:",omitempty"`
 	RequestSHA256 [sha256.Size]byte
 	Matched       *bool
 }
 
 func (q deliveryObservationRequest) digest() [sha256.Size]byte {
 	data, err := json.Marshal(q)
-	if err != nil || len(data) > deliveryObservationLimit {
+	if err != nil || len(data) > deliveryLimit(q.Caller) {
 		return [sha256.Size]byte{}
 	}
 	return sha256.Sum256(data)
@@ -126,18 +148,22 @@ func (q deliveryObservationRequest) digest() [sha256.Size]byte {
 
 func (p deliveryObservationResult) valid(q deliveryObservationRequest) bool {
 	return p.Matched != nil && p.RequestSHA256 != ([sha256.Size]byte{}) &&
-		p.RequestSHA256 == q.digest() && time.Now().Before(q.ExpiresAt)
+		p.RequestSHA256 == q.digest() && time.Now().Before(q.ExpiresAt) && p.validPod(q)
 }
 
 func (g deliveryReaderGrants) allows(scope workloadFactScope, t deliveryObservationTask) bool {
 	q := t.Request
-	r, ok := g[deliveryReaderKey{q.Caller, q.Target, q.Account, q.Application}]
+	r, ok := g[q.readerKey()]
 	now := time.Now()
 	if !ok || hex.EncodeToString(t.Pin[:]) != r.SPKI || !jwsv1.ValidJTI(q.Nonce) ||
 		!now.Before(q.ExpiresAt) || q.ExpiresAt.After(now.Add(workloadFactLifetime)) ||
 		q.Installation != scope.Installation || q.Cluster != scope.Cluster ||
 		q.NamespaceUID != r.NamespaceUID || q.ServiceAccountUID != r.ServiceAccountUID {
 		return false
+	}
+	if q.Caller == deliveryScopedGuardCaller || q.Pod != nil {
+		return q.Caller == deliveryScopedGuardCaller && q.Pod != nil && q.Pod.allowed(r) &&
+			q.ConfigMap == "" && q.MaterialDigest == "" && q.Expected == ([sha256.Size]byte{})
 	}
 	if q.ConfigMap == "" {
 		return q.Caller != deliveryPlanCaller && q.Expected == ([sha256.Size]byte{}) && q.MaterialDigest == ""
@@ -155,6 +181,9 @@ func (c *infrastructureReconciler) observeDelivery(ctx context.Context, task del
 	q := task.Request
 	ctx, cancel := context.WithDeadline(ctx, q.ExpiresAt)
 	defer cancel()
+	if q.Pod != nil {
+		return c.observeScopedPod(ctx, q)
+	}
 	identity := kubeobserve.ProfileIdentityQuery{ClusterID: q.Cluster, AccountID: q.Account, ApplicationID: q.Application,
 		NamespaceUID: kubeobserve.UID(q.NamespaceUID), ServiceAccountUID: kubeobserve.UID(q.ServiceAccountUID)}
 	var err error
@@ -186,7 +215,11 @@ func (a *workloadObservationAPI) serveDeliveryObservation(w http.ResponseWriter,
 		return
 	}
 	var q deliveryObservationRequest
-	if !readBoundedCNPGNativeAuditPacket(w, r, &q, deliveryObservationLimit) {
+	limit := deliveryObservationLimit
+	if ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], deliveryScopedGuardCaller) {
+		limit = workloadFactLimit
+	}
+	if !readBoundedCNPGNativeAuditPacket(w, r, &q, int64(limit)) {
 		return
 	}
 	leaf := r.TLS.PeerCertificates[0]
