@@ -291,6 +291,31 @@ class ProxyRenderTests(unittest.TestCase):
             self.assertEqual(files[f"{stem}.crt"], ("secret", secret, "tls.crt"))
             self.assertEqual(files[f"{stem}.key"], ("secret", secret, "tls.key"))
 
+    def assert_local_wal_containers(self, pod, owner, image, database_clients=False):
+        serving, controller = pod["containers"]
+        self.assertEqual(serving["name"], owner)
+        mode, config = ("proxy", "proxy") if owner == "iori-proxy" else ("postgres-wal", "wal-owner")
+        self.assertEqual(serving["args"], [mode, "--config", f"/var/run/iori/{config}/config.json"])
+        self.assertEqual(controller["name"], "iori-wal-controller")
+        self.assertEqual(controller["image"], image)
+        self.assertEqual(controller["args"], ["kind-controller", "--wal-clients"] if database_clients else ["kind-controller"])
+        self.assertEqual(controller["readinessProbe"]["tcpSocket"], {"port": 18086})
+        self.assertEqual({key: pod["securityContext"][key] for key in ("runAsUser", "runAsGroup", "fsGroup")},
+                         dict.fromkeys(("runAsUser", "runAsGroup", "fsGroup"), 65532))
+        control = {"name": "wal-control", "mountPath": "/run/iori/wal-control"}
+        self.assertIn(control, serving["volumeMounts"])
+        self.assertIn({"name": "wal-control", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}, pod["volumes"])
+        expected_mounts = [dict(control, readOnly=True),
+                           {"name": "wal-observer", "mountPath": "/var/run/iori/wal-owner", "readOnly": True},
+                           {"name": "genesis-material", "mountPath": "/var/run/iori/wal-genesis", "readOnly": True}]
+        if database_clients:
+            expected_mounts.append({"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
+        self.assertCountEqual(controller["volumeMounts"], expected_mounts)
+        private = {mount["name"] for mount in expected_mounts} - {"wal-control"}
+        for container in [serving, *pod.get("initContainers", [])]:
+            self.assertFalse(private & {m["name"] for m in container.get("volumeMounts", [])})
+        return serving, controller
+
     def test_consolidated_listeners_preserve_scope_and_credentials(self):
         docs = self.render(provider_values())
         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
@@ -944,22 +969,23 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertFalse({kind for kind, _ in release} & {"ServiceAccount", "Job", "Pod", "CronJob"})
         pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "iori-proxy")
-        owner, = pod["containers"]
+        owner, _ = self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"])
         self.assertFalse(pod.get("initContainers"))
         self.assertEqual(owner["image"], IMAGE)
-        self.assertEqual(owner["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller"])
-        self.assertIn({"name": "genesis-material", "mountPath": "/var/run/iori/wal-genesis", "readOnly": True},
-                      owner["volumeMounts"])
         self.assertEqual(pod["nodeSelector"]["kubernetes.io/hostname"], "iori-control-plane")
         volumes = {item["name"]: item for item in pod["volumes"]}
-        init_sources = volumes["genesis-material"]["projected"]["sources"]
-        reader_sources = volumes["postgres-wal"]["projected"]["sources"]
+        genesis_sources = volumes["genesis-material"]["projected"]["sources"]
+        reader_sources = volumes["wal-observer"]["projected"]["sources"]
+        listener_sources = volumes["postgres-wal"]["projected"]["sources"]
         consumer = "tls-iori-wal-genesis-to-postgres-client"
-        self.assertIn(consumer, [item["secret"]["name"] for item in init_sources if "secret" in item])
+        self.assertIn(consumer, [item["secret"]["name"] for item in genesis_sources if "secret" in item])
         self.assertNotIn(consumer, [item["secret"]["name"] for item in reader_sources if "secret" in item])
-        for sources in (init_sources, reader_sources):
+        for sources in (genesis_sources, reader_sources):
             self.assertEqual([source["serviceAccountToken"] for source in sources if "serviceAccountToken" in source],
                              [{"expirationSeconds": 600, "path": "token"}])
+            self.assertFalse({"tls.key", "tls.crt"} & self.projected_files(sources).keys())
+        self.assertFalse(any("serviceAccountToken" in source for source in listener_sources))
+        self.assertEqual(set(self.projected_files(listener_sources)), {"config.json", "tls.crt", "tls.key", "client-ca.crt"})
         service = release["Service", "iori-wal-owner"]["spec"]
         self.assertEqual(service["ports"][0]["targetPort"], "postgres-wal")
         self.assertIn({"name": "postgres-wal", "containerPort": 10443, "protocol": "TCP"}, owner["ports"])
@@ -983,16 +1009,22 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertFalse([path for path in self.server.requests if "/secrets/" in path])
 
         pod = docs["Deployment", name]["spec"]["template"]["spec"]
-        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"]}
+        self.assert_local_wal_containers(pod, name, values["walOwner"]["image"])
+        self.assertEqual(pod["serviceAccountName"], name)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod.get("initContainers"))
+        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"] if "projected" in volume}
         def refs(volume, kind):
             return {source[kind]["name"]: source[kind]["items"] for source in volumes[volume] if kind in source}
 
-        reader = refs("material", "secret")
+        listener = refs("material", "secret")
+        reader = refs("wal-observer", "secret")
         genesis = refs("genesis-material", "secret")
-        self.assertEqual(reader["tls-iori-proxy-server"], [
+        self.assertEqual(listener, {"tls-iori-proxy-server": [
             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
-        ])
+        ]})
         self.assertNotIn("tls-iori-proxy-server", genesis)
+        self.assertNotIn("tls-iori-proxy-server", reader)
         self.assertNotIn("tls-iori-wal-genesis-to-postgres-client", reader)
         self.assertIn("tls-iori-wal-genesis-to-postgres-client", genesis)
         config = refs("material", "configMap")
@@ -1004,10 +1036,21 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(set(docs["ConfigMap", material]["data"]), {"config.json", "genesis.json"})
         owner_config = json.loads(docs["ConfigMap", material]["data"]["config.json"])
         self.assertEqual(owner_config["callerUri"], values["walOwner"]["callerUri"])
+        self.assertEqual(set(owner_config), {"version", "installationId", "profile", "callerUri", "timeout", "listen",
+                                             "allowedCallers", "localController"})
+        self.assertIs(owner_config["localController"], True)
+        observer_ref, = [config_map for config_map in refs("wal-observer", "configMap")
+                         if config_map.startswith("iori-wal-observer-config-")]
+        observer_material = docs["ConfigMap", observer_ref]
+        self.assertTrue(observer_material["immutable"])
+        self.assertEqual(set(observer_material["data"]), {"observer.json"})
+        observer = json.loads(observer_material["data"]["observer.json"])
+        self.assertEqual(set(observer), {"version", "installationId", "profile", "timeout", "kubernetes", "postgres"})
+        self.assertEqual(observer["kubernetes"]["tokenFile"], "/var/run/iori/wal-owner/token")
         primary_claim_uid = "50000000-1234-4234-8234-000000000000"
         standby_claim_uid = "60000000-1234-4234-8234-000000000000"
         volume_names = [f"pvc-{primary_claim_uid}", f"pvc-{standby_claim_uid}"]
-        self.assertEqual(owner_config["postgres"]["kindPlacement"], {
+        self.assertEqual(observer["postgres"]["kindPlacement"], {
             "nodeName": WAL_NODE, "nodeUid": WAL_NODE_UID,
             "primary": {"claimUid": primary_claim_uid, "volumeName": volume_names[0],
                         "volumeUid": "70000000-1234-4234-8234-000000000000"},
@@ -1124,7 +1167,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
         self.assertFalse({kind for kind, _ in docs} & {"Pod", "Job", "CronJob", "HTTPRoute"})
         spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        container, = spec["containers"]
+        container, _ = self.assert_local_wal_containers(spec, "iori-proxy", values["walOwner"]["image"])
         volumes = {volume["name"]: volume for volume in spec["volumes"]}
         self.assertEqual(spec["serviceAccountName"], "iori-proxy")
         self.assertFalse(spec["automountServiceAccountToken"])
@@ -1266,7 +1309,7 @@ class ProxyRenderTests(unittest.TestCase):
         values["proxy"]["workloadGuard"]["configurationJSON"] = json.dumps(original)
         docs = self.render(values, release="iori")
         proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        self.assertEqual([container["name"] for container in proxy["containers"]], ["iori-proxy"])
+        self.assert_local_wal_containers(proxy, "iori-proxy", values["walOwner"]["image"], database_clients=True)
         self.assertNotIn(("Deployment", "iori-vault-workload-route"), docs)
         self.assertNotIn(("Job", "iori-vault-workload-route"), docs)
         self.assertEqual(proxy["serviceAccountName"], "iori-proxy")
@@ -1454,7 +1497,7 @@ data:
             "metadata": {"name": runtime_class["name"]}, "handler": runtime_class["handler"],
         }])
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        self.assertEqual([container["name"] for container in pod["containers"]], ["iori-proxy"])
+        self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
         self.assertNotIn(("Deployment", "iori-workload-delivery-owner"), docs)
         self.assertNotIn(("Job", "iori-workload-delivery-owner"), docs)
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
@@ -1564,7 +1607,7 @@ data:
         self.enable_fence_profile(values)
         docs = self.render(values, release="iori")
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        self.assertEqual([item["name"] for item in pod["containers"]], ["iori-proxy"])
+        self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
         volumes = {v["name"]: v for v in pod["volumes"]}
         proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
         self.assertEqual({item["mode"] for item in json.loads(proxy_config)["listeners"]}, {
@@ -1624,9 +1667,7 @@ data:
                          ["openbao-agent", "iori-migrate"])
         self.assertNotIn("--require-wal", api["initContainers"][1]["args"])
         self.assertNotIn("--authorize-clients", api["initContainers"][1]["args"])
-        self.assertEqual(proxy["containers"][0]["args"][-2:], ["--wal-controller", "--wal-clients"])
-        access, = [m for m in proxy["containers"][0]["volumeMounts"] if m["name"] == "database-clients"]
-        self.assertEqual(access, {"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
+        self.assert_local_wal_containers(proxy, "iori-proxy", values["walOwner"]["image"], database_clients=True)
         self.assertNotIn("database-clients", {v["name"] for v in api["volumes"]})
         for container in api["containers"] + api["initContainers"]:
             self.assertNotIn("database-clients", [m["name"] for m in container["volumeMounts"]])
@@ -1678,7 +1719,7 @@ data:
         self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "vault-proof", "protocol": "TCP"}])
         self.assertEqual([container["name"] for container in pod["initContainers"]],
                          ["openbao-agent"])
-        container, = pod["containers"]
+        container, _ = self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
         self.assertIn({"name": "vault-proof", "containerPort": 12443, "protocol": "TCP"}, container["ports"])
         for init in pod["initContainers"]:
             self.assertFalse({"openbao-readback", "vault-projection-proof"} & {m["name"] for m in init["volumeMounts"]})
@@ -2009,22 +2050,14 @@ data:
         inputs["jwt-human-token-policies.json"] = json.dumps(json.loads(original["jwt-human-token-policies.json"]), indent=2)
         self.render(values, release="iori", expected="the observed human JWT configuration differs from its published digests")
 
-    def test_database_ingress_requires_published_wal_and_ready_proxy(self):
-        values, _, admission, intake = self.install_wal_fixture()
-        proxy = self.render(values)
-        deployment = proxy["Deployment", "iori-proxy"]
+    def stage_wal_owner_for_api(self, owner, deployment, values):
         deployment["metadata"]["generation"] = 1
         deployment["status"] = {"observedGeneration": 1, "replicas": 1, "readyReplicas": 1,
                                 "updatedReplicas": 1, "availableReplicas": 1}
-        self.add_installed_resource("Deployment", deployment, "iori-proxy")
-        self.add_installed_resource("Service", proxy["Service", "iori-wal-owner"], "iori-proxy")
-        config = next(resource for (kind, name), resource in proxy.items()
-                      if kind == "ConfigMap" and name.startswith("iori-proxy-config-"))
-        self.add_installed_resource("ConfigMap", config, "iori-proxy")
-
+        self.add_installed_resource("Deployment", deployment, owner)
         # Isolate the exact consumer template from the API's unrelated TLS,
         # Kaname and application startup material requirements.
-        chart = Path(self.work.name) / "database-ingress"
+        chart = Path(self.work.name) / f"database-ingress-{owner}"
         chart.mkdir()
         (chart / "templates").mkdir()
         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: database-ingress\nversion: 0.1.0\n")
@@ -2038,7 +2071,17 @@ data:
         values["vaultProjection"] = {"enabled": False}
         values["postgresql"]["name"] = "iori-postgres"
         values["walAdmission"]["name"] = "iori-mvp"
-        kwargs = {"release": "iori-api", "chart": chart}
+        return {"release": "iori-api", "chart": chart}
+
+    def test_database_ingress_requires_published_wal_and_ready_proxy(self):
+        values, _, admission, intake = self.install_wal_fixture()
+        proxy = self.render(values)
+        deployment = proxy["Deployment", "iori-proxy"]
+        self.add_installed_resource("Service", proxy["Service", "iori-wal-owner"], "iori-proxy")
+        config = next(resource for (kind, name), resource in proxy.items()
+                      if kind == "ConfigMap" and name.startswith("iori-proxy-config-"))
+        self.add_installed_resource("ConfigMap", config, "iori-proxy")
+        kwargs = self.stage_wal_owner_for_api("iori-proxy", deployment, values)
         self.render(values, expected="lacks the committed generation-one WAL admission", **kwargs)
         admission["metadata"].update(generation=2, resourceVersion="12")
         admission["spec"].update(active=True, generation="1",
@@ -2056,8 +2099,51 @@ data:
         deployment["status"]["readyReplicas"] = 0
         self.render(values, expected="wait for the iori-proxy release", **kwargs)
         deployment["status"]["readyReplicas"] = 1
+        template = deployment["spec"]["template"]
+        original = deepcopy(template["spec"])
+        for field, value, expected in (
+            ("args", original["containers"][0]["args"] + ["--wal-controller"], "wait for the iori-proxy release"),
+            ("args", original["containers"][0]["args"] + ["--wal-clients"], "wait for the iori-proxy release"),
+            ("volumeMounts", original["containers"][0]["volumeMounts"] + [original["containers"][1]["volumeMounts"][1]],
+             "materials belong only to iori-wal-controller"),
+            ("envFrom", [{"secretRef": {"name": "tls-iori-wal-observer-to-postgres-client"}}],
+             "materials belong only to iori-wal-controller"),
+        ):
+            with self.subTest(field=field, value=value):
+                template["spec"] = deepcopy(original)
+                template["spec"]["containers"][0][field] = value
+                self.render(values, expected=expected, **kwargs)
+        template["spec"] = deepcopy(original)
+        template["spec"]["initContainers"] = [{"name": "other", "args": ["kind-controller"]}]
+        self.render(values, expected="never to an init container", **kwargs)
+        template["spec"] = deepcopy(original)
+        volumes = {volume["name"]: volume for volume in template["spec"]["volumes"]}
+        volumes["postgres-wal"]["projected"]["sources"].append({"secret": {
+            "name": "tls-iori-wal-genesis-to-postgres-client", "items": [{"key": "tls.key", "path": "arbitrary.key"}],
+        }})
+        self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
+        template["spec"] = deepcopy(original)
+        template["spec"]["containers"][1]["args"].append("--wal-clients")
+        self.render(values, expected="wait for the iori-proxy release", **kwargs)
+        template["spec"] = original
         config["data"]["config.json"] = '{"version":1,"listeners":[]}'
         self.render(values, expected="immutable Helm-owned listener configuration", **kwargs)
+
+    def test_database_ingress_requires_the_standalone_wal_controller(self):
+        owner = "iori-wal-owner"
+        defaults, _, admission, intake = self.install_wal_fixture(owner=owner)
+        values = {key: defaults[key] for key in ("walOwner", "walAdmission", "postgresql")}
+        docs = self.render(values, release=owner)
+        deployment = docs["Deployment", owner]
+        values["proxy"] = {"enabled": False}
+        kwargs = self.stage_wal_owner_for_api(owner, deployment, values)
+        admission["metadata"].update(generation=2, resourceVersion="12")
+        admission["spec"].update(active=True, generation="1",
+                                 genesisIntakeIdentity=json.loads(intake["data"]["intake.json"])["identity"])
+        self.assertIn(("NetworkPolicy", "iori-postgres-clients"), self.render(values, **kwargs))
+        container = deployment["spec"]["template"]["spec"]["containers"][1]
+        container["readinessProbe"]["tcpSocket"]["port"] = 8443
+        self.render(values, expected="wait for the iori-wal-owner release", **kwargs)
 
 
 if __name__ == "__main__":

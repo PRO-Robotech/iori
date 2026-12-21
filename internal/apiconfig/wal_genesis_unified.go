@@ -135,7 +135,7 @@ func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error 
 		Origin: kube.Origin, CAFile: kube.CAFile, TokenFile: kube.TokenFile,
 		Namespace: kube.Namespace, Admission: kube.Name, Cluster: kind.Cluster, NodeName: kind.NodeName,
 		InstallationID: c.InstallationID, TemplateIdentity: kind.TemplateIdentity, OwnerWorkload: kubeobserve.KindWALGenesisProxy,
-		AssignmentController: c.expectedIntake != nil,
+		AssignmentController: c.assignmentController,
 	}
 	ctx, cancel := context.WithTimeout(ctx, genesisKubeBudget)
 	defer cancel()
@@ -147,7 +147,7 @@ func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error 
 	if err != nil {
 		return err
 	}
-	if c.expectedIntake != nil && *c.expectedIntake != intake {
+	if c.expectedIntake == nil || *c.expectedIntake != intake {
 		return errors.New("WAL observation no longer matches the controller's confirmed installation")
 	}
 	admission.UID = intake.AdmissionUID

@@ -10,7 +10,7 @@
 {{- end -}}
 
 {{- /* The full installation reuses the assignment controller. Standalone
-      WAL profiles run the same reconciliation loop in their owning process. */ -}}
+      WAL profiles run the reconciliation loop in a dedicated container. */ -}}
 {{- define "iori.assignmentWALController" -}}
 {{- if and (include "iori.kindUnifiedWALInstallation" .) (include "iori.singleReleaseKindDatabase" .) (.Values.assignmentController | default dict).enabled -}}
 true

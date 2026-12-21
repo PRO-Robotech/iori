@@ -59,6 +59,8 @@ func proxyOpener(open openListener) proxyOpenListener {
 
 func proxyProfileMode(mode string) proxyOpenProfile {
 	switch mode {
+	case "postgres-wal":
+		return singleProxyOpener(apiconfig.OpenWALPublication)
 	case apiconfig.ProxyDatabaseWorkloadMode:
 		return pairedProxyOpener(apiconfig.OpenConfiguredDatabaseWorkload)
 	case apiconfig.ProxyInstallationObservationMode:
@@ -139,20 +141,11 @@ type proxyListener struct {
 }
 
 func runProxy(ctx context.Context, path string) error {
-	return runProxyWith(ctx, path, func(mode string) proxyOpenProfile {
-		if mode == "postgres-wal" {
-			return singleProxyOpener(apiconfig.OpenWALPublication)
-		}
-		return proxyProfileMode(mode)
-	})
-}
-
-func runProxyWith(ctx context.Context, path string, resolve func(string) proxyOpenProfile) error {
 	profiles, err := apiconfig.LoadProxyListeners(path)
 	if err != nil {
 		return err
 	}
-	return serveProxy(ctx, profiles, resolve)
+	return serveProxy(ctx, profiles, proxyProfileMode)
 }
 
 func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode func(string) proxyOpenProfile) (err error) {

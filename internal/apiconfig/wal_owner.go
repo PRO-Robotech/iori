@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,8 +32,10 @@ type walOwnerConfiguration struct {
 	Kubernetes             *walOwnerKubernetes       `json:"kubernetes,omitempty"`
 	KindInstallation       *walOwnerKindInstallation `json:"kindInstallation,omitempty"`
 	ControllerObservations bool                      `json:"controllerObservations,omitempty"`
+	LocalController        bool                      `json:"localController,omitempty"`
 	Postgres               *walOwnerPostgres         `json:"postgres,omitempty"`
 	expectedIntake         *genesisIntake
+	assignmentController   bool
 }
 
 type walOwnerCaller struct {
@@ -87,18 +90,18 @@ type walReplicationClient struct {
 	Serial    string `json:"serial"`
 }
 
-// OpenWALOwner serves standalone installations with a local WAL controller.
+// OpenWALOwner serves standalone Kind installations and external production owners.
 func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error, error) {
-	return openWALListener(ctx, path, false)
+	return openWALListener(ctx, path, false, localKindWALSocket)
 }
 
 // OpenWALPublication serves the installed proxy API. A misplaced or stale
 // configuration must never turn a serving process into a Kubernetes reader.
 func OpenWALPublication(ctx context.Context, path string) (*http.Server, func() error, error) {
-	return openWALListener(ctx, path, true)
+	return openWALListener(ctx, path, true, localKindWALSocket)
 }
 
-func openWALListener(ctx context.Context, path string, publication bool) (*http.Server, func() error, error) {
+func openWALListener(ctx context.Context, path string, publication bool, localSocket string) (*http.Server, func() error, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return nil, nil, errors.New("could not read trusted WAL owner configuration")
@@ -108,11 +111,15 @@ func openWALListener(ctx context.Context, path string, publication bool) (*http.
 	if err := decodeStrictJSON(raw, &cfg, "WAL owner configuration"); err != nil {
 		return nil, nil, err
 	}
-	if cfg.ControllerObservations != publication {
-		return nil, nil, errors.New("WAL source does not match the configured controller role")
+	if cfg.LocalController {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields["controllerObservations"] != nil {
+			return nil, nil, errors.New("local Kind WAL API cannot configure an assignment observation source")
+		}
 	}
-	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
-		return nil, nil, err
+	proxyListener := cfg.ControllerObservations || cfg.LocalController && cfg.Listen.Address == ":10443"
+	if proxyListener != publication || cfg.LocalController && !publication && cfg.Listen.Address != ":8443" {
+		return nil, nil, errors.New("WAL source does not match the configured controller role")
 	}
 	timeout := cfg.Timeout.Value()
 	if cfg.Version != 1 || timeout <= 0 || timeout > 3*time.Second {
@@ -122,6 +129,9 @@ func openWALListener(ctx context.Context, path string, publication bool) (*http.
 		return nil, nil, errors.New("invalid WAL owner profile")
 	}
 	if err := cfg.validateObservationSource(); err != nil {
+		return nil, nil, err
+	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
 		return nil, nil, err
 	}
 	callers, err := cfg.pinnedCallers()
@@ -141,7 +151,8 @@ func openWALListener(ctx context.Context, path string, publication bool) (*http.
 		Activity: activity,
 	}
 	var release func() error
-	if cfg.ControllerObservations {
+	switch {
+	case cfg.ControllerObservations:
 		server.TLSConfig.MinVersion = tls.VersionTLS13
 		if err := refreshProxyPublicationServer(server.TLSConfig, cfg.Listen, installationProxyWALOrigin); err != nil {
 			return nil, nil, err
@@ -150,15 +161,12 @@ func openWALListener(ctx context.Context, path string, publication bool) (*http.
 		if err != nil {
 			return nil, nil, err
 		}
-	} else if cfg.KindInstallation != nil {
-		if err := cfg.validateKindWALPlacement(); err != nil {
-			return nil, nil, err
-		}
-		server.Handler, release, err = walauthority.NewLazyKindOwner(ctx, ownerConfig, cfg.backendOpener(ctx))
+	case cfg.LocalController:
+		server.Handler, release, err = openLocalWALPublicationAPI(ctx, ownerConfig, localSocket)
 		if err != nil {
 			return nil, nil, err
 		}
-	} else {
+	default:
 		reader, observer, closeBackend, openErr := cfg.openBackend(ctx, ctx)
 		if openErr != nil {
 			return nil, nil, openErr
@@ -186,7 +194,7 @@ func (c walOwnerConfiguration) backendOpener(live context.Context) func(context.
 }
 
 func (c walOwnerConfiguration) openBackend(ctx, live context.Context) (walauthority.AdmissionReader, walauthority.StreamObserver, func() error, error) {
-	if c.ControllerObservations || c.Postgres == nil {
+	if c.ControllerObservations || c.LocalController || c.Postgres == nil {
 		return nil, nil, nil, errors.New("WAL publication API cannot open an observation backend")
 	}
 	if c.KindInstallation != nil {
@@ -211,7 +219,7 @@ func (c walOwnerConfiguration) openBackend(ctx, live context.Context) (walauthor
 	}
 	var observer walauthority.StreamObserver
 	var closeObserver func()
-	if c.expectedIntake != nil {
+	if c.assignmentController {
 		// Retain the original admission reader and its high-water marks when
 		// Kubelet replaces projected PostgreSQL TLS material.
 		observer, closeObserver, err = walauthority.NewRotatingKindObserver(live, walTLSGeneration(kindWALGenesisMount), open)
@@ -241,7 +249,7 @@ func (c walOwnerConfiguration) pinnedCallers() ([]walauthority.OwnerCaller, erro
 		if caller.SPKISHA256File != "" {
 			const path = "/var/run/iori/wal-owner/d5-signer-wal.spki.sha256"
 			if value != "" || role != "leaseSigner" || caller.URI != "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease" ||
-				(!c.ControllerObservations && c.KindInstallation == nil) || c.Profile != walauthority.ProfileKindSingleNode || caller.SPKISHA256File != path {
+				(!c.ControllerObservations && !c.LocalController) || c.Profile != walauthority.ProfileKindSingleNode || caller.SPKISHA256File != path {
 				return nil, errors.New("invalid projected OpenBao lease signer WAL pin")
 			}
 			var err error

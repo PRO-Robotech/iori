@@ -20,14 +20,22 @@ const (
 	walControllerInterval   = 30 * time.Second
 )
 
-// RunWithKindWALController supervises the long-running WAL controller and
+// RunWithAssignmentWALController supervises the long-running WAL controller and
 // starts its dependent service only after the first confirmed reconciliation.
 // A lost response never triggers a blind retry of a write.
-func RunWithKindWALController(ctx context.Context, clients bool, serve func(context.Context) error) error {
+func RunWithAssignmentWALController(ctx context.Context, serve func(context.Context) error) error {
 	config, err := readGenesisJSON[genesisConfig](kindWALControllerConfig)
-	if err != nil || serve == nil || config.AssignmentController && (!clients || config.TemplateIdentity == "") {
+	if err != nil || serve == nil || !config.AssignmentController || config.TemplateIdentity == "" {
 		return errors.New("invalid Kind WAL controller configuration")
 	}
+	return runKindWALController(ctx, config, true, func(live context.Context, pinned genesisIntake) error {
+		// The assignment loop itself needs WAL. Start its observation worker
+		// after enrollment, before opening any dependent services.
+		return config.runWALObservations(live, pinned, serve)
+	})
+}
+
+func runKindWALController(ctx context.Context, config genesisConfig, clients bool, serve func(context.Context, genesisIntake) error) error {
 	var pinned genesisIntake
 	var published bool
 	reconcile := func(ctx context.Context) error {
@@ -55,13 +63,8 @@ func RunWithKindWALController(ctx context.Context, clients bool, serve func(cont
 		_, err = config.verifyPublished(ctx, admission, pinned, pinned.closedAdmission())
 		return err
 	}
-	if !config.AssignmentController {
-		return runWALController(ctx, reconcile, serve)
-	}
 	return runWALController(ctx, reconcile, func(live context.Context) error {
-		// The assignment loop itself needs WAL. Start its observation worker
-		// after enrollment, before opening any dependent services.
-		return config.runWALObservations(live, pinned, serve)
+		return serve(live, pinned)
 	})
 }
 

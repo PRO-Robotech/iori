@@ -34,6 +34,11 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		want string
 	}{
 		{"choose a mode", nil, 2, usage},
+		{"proxy cannot run WAL controller", []string{"proxy", "--config", cfg, "--wal-controller"}, 2, "proxy --config PATH"},
+		{"proxy cannot open database ingress", []string{"proxy", "--config", cfg, "--wal-clients"}, 2, "proxy --config PATH"},
+		{"proxy cannot run combined WAL", []string{"proxy", "--config", cfg, "--wal-controller", "--wal-clients"}, 2, "proxy --config PATH"},
+		{"WAL API cannot run controller", []string{"postgres-wal", "--config", cfg, "--wal-controller"}, 2, "postgres-wal --config PATH"},
+		{"controller has a separate executable", []string{"kind-controller"}, 2, usage},
 		{"CNPG cut requires config", []string{"cnpg-audit-cut"}, 2, "cnpg-audit-cut --config PATH"},
 		{"CNPG cut usage", []string{"cnpg-audit-cut", "--help"}, 0, "cnpg-audit-cut --config PATH"},
 		{"CNPG cut rejects unknown input", []string{"cnpg-audit-cut", "--config", cfg}, 1, "CNPG native audit authority has an unknown JSON property"},

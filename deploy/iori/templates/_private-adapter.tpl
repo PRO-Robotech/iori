@@ -429,9 +429,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $revision = $wal.revision -}}
   {{- $runtime := deepCopy $wal -}}
   {{- $_ := set $runtime "image" $image -}}
-  {{- if not $wal.config.controllerObservations -}}
-    {{- $_ := set $runtime "projectedSources" (concat ($wal.projectedSources | default list) (include "iori.walReadSources" $wal | fromJsonArray)) -}}
-  {{- end -}}
   {{- $profiles = append $profiles $runtime -}}
 {{- else -}}
   {{- $image = (first $profiles).image -}}
@@ -638,17 +635,20 @@ spec:
 {{- $config := dict "version" 1 "listeners" $listeners | toJson -}}
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
 {{- $volumes = append $volumes (dict "name" "proxy-config" "configMap" (dict "name" $configName)) -}}
+{{- $localWAL := and $wal $wal.config.localController -}}
+{{- $walDatabaseClients := and $localWAL (include "iori.singleReleaseKindDatabase" .) -}}
 {{- if $wal -}}
   {{- $genesis := $wal.genesis | toJson -}}
   {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
-  {{- if not $wal.genesis.assignmentController -}}
-  {{- $genesisSource := dict "configMap" (dict "name" $genesisName) -}}
-  {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
-  {{- $volumes = append $volumes $genesisVolume -}}
-  {{- $mounts = append $mounts (dict "name" "genesis-material" "mountPath" $wal.genesisMount "readOnly" true) -}}
-  {{- if include "iori.singleReleaseKindDatabase" . -}}
-    {{- $mounts = append $mounts (dict "name" "database-clients" "mountPath" "/var/run/iori/database-clients" "readOnly" true) -}}
-  {{- end -}}
+  {{- if $localWAL -}}
+    {{- $genesisSource := dict "configMap" (dict "name" $genesisName "items" (list (dict "key" "config.json" "path" "config.json"))) -}}
+    {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
+    {{- $observerName := include "iori.localWALObserverConfigName" $wal -}}
+    {{- $observerVolume := include "iori.localWALObserverVolume" (dict "profile" $wal "configName" $observerName) | fromJson -}}
+    {{- $volumes = concat $volumes (list $genesisVolume $observerVolume) (include "iori.localWALControlVolume" . | fromYamlArray) -}}
+    {{- $mounts = append $mounts (dict "name" "wal-control" "mountPath" "/run/iori/wal-control") }}
+---
+{{ include "iori.localWALObserverConfig" $wal }}
   {{- end }}
 ---
 apiVersion: v1
@@ -816,7 +816,7 @@ spec:
         - name: {{ $name }}
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [proxy, --config, /var/run/iori/proxy/config.json{{ if and $wal (not $wal.genesis.assignmentController) }}, --wal-controller{{ if include "iori.singleReleaseKindDatabase" . }}, --wal-clients{{ end }}{{ end }}]
+          args: [proxy, --config, /var/run/iori/proxy/config.json]
           {{- if (.Values.kindApplication | default dict).enabled }}
           env:
             - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
@@ -855,11 +855,14 @@ spec:
             {{- if include "iori.useProjectedPins" . }}
             {{- include "iori.projectedPinMount" . | nindent 12 }}
             {{- end }}
+        {{- if $localWAL }}
+        {{- include "iori.localWALControllerContainer" (dict "profile" $wal "databaseClients" $walDatabaseClients) | nindent 8 }}
+        {{- end }}
       volumes:
         {{- if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
         {{- end }}
-        {{- if and (include "iori.singleReleaseKindDatabase" .) (not $wal.genesis.assignmentController) }}
+        {{- if $walDatabaseClients }}
         {{- include "iori.databaseClientsVolume" . | nindent 8 }}
         {{- end }}
         {{- $volumes | toYaml | nindent 8 }}

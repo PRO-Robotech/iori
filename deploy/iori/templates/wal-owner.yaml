@@ -370,20 +370,22 @@
                        "cnpgReplicationCertificateFile" (printf "%s/postgres-replication.crt" $mount) -}}
 {{- $config := dict "version" 1 "installationId" $installation "profile" "kind-single-node" "callerUri" $caller
                      "timeout" "3s" "listen" $listen -}}
+{{- $observer := dict -}}
 {{- if $walController -}}
   {{- $_ := set $config "controllerObservations" true -}}
 {{- else -}}
-  {{- $_ := set $config "kubernetes" $kubernetes -}}
-  {{- $_ := set $config "postgres" $postgres -}}
+  {{- $_ := set $config "localController" true -}}
+  {{- $observer = dict "version" 1 "installationId" $installation "profile" "kind-single-node" "timeout" "3s"
+                      "kubernetes" $kubernetes "postgres" $postgres -}}
   {{- if $unified -}}
-    {{- $_ := set $config "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
+    {{- $_ := set $observer "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
   {{- else -}}
     {{- $_ := set $postgres "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
                                          "primary" $instances.primary "standby" $instances.standby) -}}
     {{- $_ := set $postgres "kindPlacement" $kindPlacement -}}
   {{- end -}}
 {{- end -}}
-{{- if $additional -}}
+{{- if or $additional $observer -}}
   {{- $_ := set $config "allowedCallers" $additional -}}
 {{- end -}}
 {{- $genesisMount := "/var/run/iori/wal-genesis" -}}
@@ -428,7 +430,7 @@
 {{- end -}}
 {{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
-          "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
+          "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount "observer" $observer
           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes "unifiedInstallation" (not (empty $unified))
           "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources | toJson -}}
 {{- end -}}
@@ -464,6 +466,57 @@
 {{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" "iori-postgres-wal-genesis-consumer")
     "items" (list (dict "key" "tls.crt" "path" "consumer.crt") (dict "key" "tls.key" "path" "consumer.key")))) -}}
 {{- dict "name" "genesis-material" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
+{{- end -}}
+
+{{- define "iori.localWALControlVolume" -}}
+- name: wal-control
+  emptyDir: {medium: Memory, sizeLimit: 1Mi}
+{{- end -}}
+
+{{- define "iori.localWALObserverVolume" -}}
+{{- $sources := include "iori.walReadSources" .profile | fromJsonArray -}}
+{{- $sources = append $sources (dict "configMap" (dict "name" .configName "items" (list (dict "key" "observer.json" "path" "observer.json")))) -}}
+{{- dict "name" "wal-observer" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
+{{- end -}}
+
+{{- define "iori.localWALObserverConfigName" -}}
+{{- printf "iori-wal-observer-config-%s" (.observer | toJson | sha256sum | trunc 16) -}}
+{{- end -}}
+
+{{- define "iori.localWALObserverConfig" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "iori.localWALObserverConfigName" . }}
+  namespace: {{ .namespace | quote }}
+immutable: true
+data:
+  observer.json: {{ .observer | toJson | quote }}
+{{- end -}}
+
+{{- define "iori.localWALControllerContainer" -}}
+- name: iori-wal-controller
+  image: {{ .profile.image | quote }}
+  imagePullPolicy: IfNotPresent
+  args: [kind-controller{{ if .databaseClients }}, --wal-clients{{ end }}]
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {cpu: 500m, memory: 128Mi}
+  readinessProbe:
+    tcpSocket: {port: 18086}
+    periodSeconds: 5
+  volumeMounts:
+    - {name: wal-control, mountPath: /run/iori/wal-control, readOnly: true}
+    - {name: wal-observer, mountPath: {{ .profile.mount }}, readOnly: true}
+    - {name: genesis-material, mountPath: {{ .profile.genesisMount }}, readOnly: true}
+    {{- if .databaseClients }}
+    - {name: database-clients, mountPath: /var/run/iori/database-clients, readOnly: true}
+    {{- end }}
 {{- end -}}
 
 {{- define "iori.walInventoryRBAC" -}}
@@ -561,6 +614,8 @@ data:
   config.json: {{ $config | quote }}
   genesis.json: {{ $genesis | quote }}
 ---
+{{ include "iori.localWALObserverConfig" $profile }}
+---
 {{ include "iori.walInventoryRBAC" $profile }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -630,7 +685,7 @@ spec:
         - name: {{ $name }}
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [postgres-wal, --config, {{ printf "%s/config.json" $mount | quote }}, --wal-controller]
+          args: [postgres-wal, --config, {{ printf "%s/config.json" $mount | quote }}]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -653,13 +708,13 @@ spec:
             periodSeconds: 10
           volumeMounts:
             - {name: material, mountPath: {{ $mount }}, readOnly: true}
-            - {name: genesis-material, mountPath: {{ $profile.genesisMount }}, readOnly: true}
+            - {name: wal-control, mountPath: /run/iori/wal-control}
+        {{- include "iori.localWALControllerContainer" (dict "profile" $profile) | nindent 8 }}
       volumes:
         - name: material
           projected:
             defaultMode: 0440
             sources:
-              {{- include "iori.walReadSources" $profile | fromJsonArray | toYaml | nindent 14 }}
               {{- $profile.projectedSources | toYaml | nindent 14 }}
               - configMap:
                   name: {{ $material }}
@@ -667,4 +722,7 @@ spec:
                     - {key: config.json, path: config.json}
         {{- $genesisSource := dict "configMap" (dict "name" $material "items" (list (dict "key" "genesis.json" "path" "config.json"))) }}
         {{- include "iori.walGenesisVolume" (dict "profile" $profile "configuration" $genesisSource) | fromJson | list | toYaml | nindent 8 }}
+        {{- $observerName := include "iori.localWALObserverConfigName" $profile }}
+        {{- include "iori.localWALObserverVolume" (dict "profile" $profile "configName" $observerName) | fromJson | list | toYaml | nindent 8 }}
+        {{- include "iori.localWALControlVolume" . | nindent 8 }}
 {{- end }}

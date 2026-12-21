@@ -1,5 +1,5 @@
 diff --git a/deploy/iori/README.md b/deploy/iori/README.md
-index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643b4e8fc3c 100644
+index 5562bf9acef70d7f2840ddf03492466f181cd88e..7aabaf56ffd84a24990575eab700cddee35c6edf 100644
 --- a/deploy/iori/README.md
 +++ b/deploy/iori/README.md
 @@ -5,8 +5,8 @@
@@ -22,7 +22,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 
  При первом запуске CNPG устанавливает схему журнала попыток `iori_vault_route` из пакета Iori. Отдельный логин защищённого маршрута получает право вызвать `consume_attempt` и подтвердить идентичность primary. Маршрут использует клиентское удостоверение `tls-iori-proxy-to-postgres-client` Pod `iori-proxy`. Для ранее созданного хранилища требуется миграция площадки. [Контракт журнала](../../docs/deployment/platform.md#журнал-попыток-защищённого-маршрута-vault)
 
-@@ -22,7 +22,15 @@ CNPG сопоставляет клиентское удостоверение `i
+@@ -22,7 +22,17 @@ CNPG сопоставляет клиентское удостоверение `i
 
  ### Начальный допуск WAL
 
@@ -35,11 +35,13 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 +4. Контроллер начинает обслуживать запросы WAL через внутренний API `iori-proxy`. Init-контейнер `iori-migrate` в Pod API получает только том `migration-material` с DSN без пароля, CA и клиентской TLS-парой. Он подключается от имени `iori_migrate`. Пока политика закрыта, подключиться к PostgreSQL нельзя. Код миграции не читает Kubernetes API. Kubelet запустит основной процесс API после успешной миграции.
 +5. После первого подтверждения контроллер повторяет сверку каждые 30 секунд. Совпадающая политика сохраняется без записи. При явном отзыве исходного допуска он закрывает клиентский ingress. Потеря ответа Kubernetes и смена UID не считаются отзывом и не дают права перезаписывать чужие ресурсы. При потере подтверждения контроллер останавливает зависящую от допуска обработку.
 +
-+Для автономных профилей WAL без контроллера назначений тот же цикл выполняет основной процесс владельца WAL. Эти профили используются отдельно от полного стенда. Одноразовые команды публикации и изменения доступа исключены.
++Для отдельных установок Kind без сверки WAL в контроллере назначений чарт добавляет в Pod `iori-proxy` или `iori-wal-owner` контейнер `iori-wal-controller`. Он получает профиль наблюдения, исходный допуск и удостоверения для чтения Kubernetes и PostgreSQL. При совместной установке с API он также управляет доступом клиентов базы. Контроллер открывает порт готовности `18086` после первой успешной сверки. В полном Kind этот контейнер и порт отсутствуют.
++
++Процесс публикации получает серверный TLS, разрешённых клиентов и локальную очередь запросов WAL. Контроллер забирает из неё одноразовые задания через Unix-сокет `/run/iori/wal-control/api/controller.sock`. Общий том в памяти доступен контроллеру только для чтения. Клиенты получают отказ при отсутствии или запоздании результата. Прежние параметры запуска контроллера у прокси и владельца WAL отклоняются. Для смены процесса не требуется Job, отдельный Service или дополнительный релиз Helm.
 
  Для диагностики во время запуска можно прочитать закрытый допуск и его текущие UID и `resourceVersion`.
 
-@@ -33,7 +41,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
+@@ -33,7 +43,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
      .spec.generation == "0" and .spec.active == false) | .metadata | {uid, resourceVersion}'
  ```
 
@@ -48,7 +50,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 
  Эксплуатационный профиль `production` требует копию в отдельном домене отказа. Для восстановленной базы требуются ограждение прежнего primary и подтверждение сохранённого префикса WAL. Издатель связывает решение с UID записи и CNPG Cluster, удостоверениями и адресами двух Ready Pod, идентификатором системы PostgreSQL и timeline. Он проверяет TLS-удостоверение WAL-клиента, живой sender и receiver на одном физическом слоте и достижение границы flush на standby. Порядок сверки линии WAL описан в файле репозитория `docs/product/production/postgresql-authority.md` · [Привязка CNPG](../postgresql/wal-admission-mvp.md#физическая-реплика-внутри-cloudnativepg)
 
-@@ -47,7 +55,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
+@@ -47,7 +57,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
 
  OpenBao Agent получает независимые ключи предпосылок, курсоров и дайджестов Vault и записывает их в память Pod. Cert-manager получает TLS-пары через Issuer OpenBao. API и мигратор используют отдельные пары и DSN без пароля. Доверенные CA и параметры PostgreSQL проецируются при запуске.
 
@@ -57,7 +59,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 
  Профиль монтирует публичный дескриптор CheckRegistration из пакета чарта. В `runtime.kanameAuthorities` укажите путь `/var/run/iori/api/kaname-api.pb`, SHA-256 из `contracts.kanameRegistration.sha256` в `release.json` и полный Git SHA установленного Kaname из `PROVENANCE` его Helm-архива.
 
-@@ -55,13 +63,19 @@ OpenBao Agent получает независимые ключи предпос
+@@ -55,13 +65,19 @@ OpenBao Agent получает независимые ключи предпос
 
  Укажите в `api.kanamePublicationImage` образ по digest из Deployment `kaname` в `prt-kaname`. Helm сверяет готовый Deployment, цепочку init-контейнеров публикации и неизменяемый `ConfigMap/kaname-publication-receipt` этого релиза. Из квитанции чарт добавляет `modelRevision`, `modelDigest` и `catalogRevision` в `runtime.registration`. Встроенный профиль Kind задаёт `{"nativeOnly":true}` в `runtime.registration` и заполняет `runtime.kanameAuthorities` дескриптором и TLS-профилем читателя регистрации. Iori сверяет подтверждаемую версию и исходного пользователя через штатный `CheckRegistration` Kaname. Владелец Project после регистрации выдаёт читателю доступ только к своему Project. [Выдача доступа](../kind-mvp/prerequisites/helm/kaname-auth-edge/README.md#выдача-доступа-в-первый-project)
 
@@ -79,7 +81,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 
  В конфигурации задайте `vault.origin` и `kaname.audience` равными `https://openbao.prt-openbao.svc.cluster.local:8200`. Укажите `kaname.iamAddress` с портом 9091 и `kaname.introspectionUrl` на порту 9097 сервиса `kaname-internal.prt-kaname.svc.cluster.local`. `projection.owner.origin` указывает на `https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443`. `wal.owner.origin` указывает на `https://iori-wal-owner.prt-iori.svc.cluster.local:443`, `wal.profile` — `kind-single-node`. Для обращений к сверке проекции и WAL внутри proxy используется `tls-iori-proxy-internal-client`. Профиль `walOwner.allowedCallers.proxy` проверяет его URI и SHA-256 SPKI.
 
-@@ -75,6 +89,8 @@ OpenBao Agent получает независимые ключи предпос
+@@ -75,6 +91,8 @@ OpenBao Agent получает независимые ключи предпос
 
  В `kindApplication` включены `proxy.workloadGuard.enabled` и `proxy.workloadDelivery.enabled`. Сервисы `iori-workload-delivery-owner` и `iori-vault-workload-route` обслуживает один контейнер `iori-proxy`. Для сверки барьера, правил выдачи и WAL этот процесс предъявляет `tls-iori-proxy-internal-client`. Его URI закреплён в `proxy.fence.readers.proxy`, `proxy.workloadGuard.planPolicyCallerUri` и `walOwner.allowedCallers.proxy.uri`. Для чтения назначения из API используется `tls-iori-proxy-to-api-client`. Его URI задан в `proxy.workloadGuard.targetCallerUri`.
 
@@ -88,7 +90,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
  Для нативных Deployment передайте `nativeWorkloadRuntimeClass.name` и `nativeWorkloadRuntimeClass.handler` основному релизу `prt-iori/iori`. Выберите имя, свободное в кластере, и CRI handler, доступный на каждом узле размещения. Этот релиз создаёт `RuntimeClass` и передаёт его имя контроллеру, обоим профилям Vault Projection и профилям Guard и Delivery. В каждом `render` установите `readOnlyRootFilesystem: true`. Опустите `runtimeClassName` в этих блоках или укажите то же имя. Для закреплённого одноузлового Kind подходит штатный `runc`. [Конфигурация containerd в Kind v0.32.0](https://github.com/kubernetes-sigs/kind/blob/v0.32.0/images/base/files/etc/containerd/config.toml#L13-L22)
 
  В `proxy.workloadGuard.configurationJSON` передайте профиль `openbao-workload` с `nativeObservation`. Используйте профиль подготовки плана в `proof.profileId` и `proof.profileDigest`, а в `vault.openBao` — JWT mount `iori-workload`, роль `kaname` и её ревизию. `callerUri` закрепляет SPIFFE URI клиента доставки с суффиксом `/ns/prt-iori/sa/iori-proxy-internal`. Аудитория доказательства — `https://iori-vault-workload-route.prt-iori.svc.cluster.local:443`. Закрепите публичный ключ подписи свидетельств Pod в `nativeObservation.witnessPublicKey`, конфигурацию рендера, аудиторию исходного токена и CA слушателя доставки. Для стандартного Kind опустите `registry` в `nativeObservation` и в `nativeWorkloads` профилей проекции. Helm подключит CA и удостоверение чтения из установленного релиза материалов Zot. Для `nativeObservation.fence`, `target` и `projection` передайте точные TLS-идентичности читателей. Чарт подставит адреса сервисов, digest профиля проекции, API Kubernetes и подключения PostgreSQL.
-@@ -99,7 +115,7 @@ OpenBao Agent получает независимые ключи предпос
+@@ -99,7 +117,7 @@ OpenBao Agent получает независимые ключи предпос
 
  Для `proof` и `reconcile` задайте `configurationJSON` версии 1. Включите `api.baoCertificates.enabled`. Открытые CA и параметры подключения поступают из публичного профиля. Рабочие пары выдаёт cert-manager через отдельные Issuer. Закрытые ключи, PEM и двоичные материалы в values не допускаются. Единственный допустимый файл режима `reconcile` — `catalog.json` с публичными данными. Если он не задан, при запуске используется пустой список субъектов.
 
@@ -97,7 +99,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 
  В обеих конфигурациях задайте одинаковый `vault.profileDigest`, JWT mount `iori-kind`, роль `kaname` и закреплённую `vault.openBao.revisionDigest`. Начальный список субъектов в профиле v2 пуст. Контроллер применяет права по записям подтверждённого журнала и перечитывает действующий профиль OpenBao. Для входа пользователя используется публичная квитанция OAuth. [Проверки профиля](tests/bao_projection.py) охватывают выпуск отдельных сертификатов, чтение квитанции и отказ при передаче закрытых данных в Helm.
 
-@@ -117,6 +133,8 @@ Iori подключается к `prt-envoy/public-gw` через секции `
+@@ -117,6 +135,8 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 
  Через основной origin доступны API и CLI-вход, а через Vault origin доступен только `/cli/v1`. Для нескольких реплик включите `api.cliLogin.postgres.enabled` и задайте `api.replicas`. При первом запуске ключ сессий создаётся в OpenBao по пути `prt-iori/cli-session/v1`. Реплики получают одну и ту же версию через Agent. Реплики используют общий журнал PostgreSQL, а подтверждённая выдача требует допуска WAL. Сессии основного и Vault-входа разделены по OAuth-профилю. Для профиля RAM оставьте одну реплику со стратегией `Recreate`.
 
@@ -106,7 +108,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
  ### Приватные адаптеры установки
 
  В отдельном профиле проверки OCI включите `registryOwner.enabled`, укажите `registryOwner.image` с digest `iori-adapter`, `sourceRevision`, `registryId`, `callerUri` и `profiles` штатного [владельца реестра](../../docs/deployment/platform.md#владелец-метаданных-oci). В отдельном профиле передайте `tls.crt`, `tls.key` и `client-ca.crt` в `materialFiles`. Источник CA для этого профиля — неизменяемый ConfigMap `prt-zot/zot-ca`. В объединённом Kind рабочие пары выдаёт cert-manager, а доверие к Zot берётся из `ConfigMap/trust-zot-server`. Kubernetes проецирует отдельный токен ServiceAccount на 600 секунд с аудиторией `https://zot.prt-zot.svc.cluster.local:5000/registry-read`, а Iori перечитывает его перед каждым запросом к Zot. В общем Pod registry owner, workload guard и Vault projection proof используют `prt-iori/iori-proxy`, у Vault projection reconcile и standalone registry owner собственные ServiceAccount. Процесс принимает mTLS на `iori-registry-owner.prt-iori.svc.cluster.local:443` и читает манифесты у Zot. Политика пропускает Pod API, DNS и назначенный Zot. Проверка доверенного происхождения сборки дополнительно требует профиль с источником аттестаций.
-@@ -156,49 +174,13 @@ Iori подключается к `prt-envoy/public-gw` через секции `
+@@ -156,49 +176,13 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 
  ### Реестр заказов БД и подтверждение OpenBao
 
@@ -121,7 +123,8 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 -  --set-file databaseOrder.qualificationSQL=internal/dborderowner/qualification.sql \
 -  --set-file databaseOrder.leaseSQL=deploy/postgresql/openbao-binding-leases.sql
 -```
--
++В профиле чистого Kind параметр `databaseOrder.bootstrap=true` подключает SQL из ConfigMap к штатному `initdb` единственного кластера CNPG. При первом запуске PostgreSQL создаёт роли, схемы `iori_db_order` и `iori_openbao_lease`. Init-контейнер `iori-migrate` в Pod API применяет миграции после допуска WAL. Для этой последовательности достаточно общего релиза `iori`.
+
 -Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. `databaseOrder.signerReleaseName` закрепляет имя релиза подписанта, а `openBaoBindingLease.databaseOrderReleaseName` указывает на подготовленный релиз SQL. Адаптеры используют закреплённый образ `iori-adapter` и разные логины CNPG. OpenBao Agent доставляет подписанту ключ из KV v2. Остальные закрытые ключи доставляет cert-manager. Helm хранит публичную конфигурацию и ссылается на выпущенные пары по имени.
 -
 -Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` как `platform.references.databases.owner.origin` и `spiffe://iori-kind.local/owners/iori-database-reference-owner` как `peerUri`. В `tls` используйте файлы `/var/run/iori/api/d5-reference-api-client.crt`, `/var/run/iori/api/d5-reference-api-client.key` и `/var/run/iori/api/backend-servers-ca.crt`. Читатель проверяет допуск исходного субъекта в Kaname отдельным клиентским удостоверением и запрашивает подтверждение точной привязки у подписанта по mTLS. Передайте только публичные текущие листы в `databaseReference.openBao.servingCertificate` и `databaseReference.openBao.leaseSigner.servingCertificate`. Для обоих соединений сохраняется привязка к точному листу. При замене листа согласуйте новое закрепление с состоянием поколения привязки.
@@ -135,8 +138,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..d2c94c4c2b0aeb9a25632161f7d67643
 -| `leaseManager` | `d5-manager-wal.spki.sha256` | `iori-openbao-binding-lease-manager` |
 -
 -Во время регистрации заказа его владелец добавляет три отдельные роли выпуска сертификатов `d5-role-read-<digest>`, `d5-policy-read-<digest>` и `d5-issue-<digest>`. `digest` содержит первые 24 hex-символа SHA-256 от компактного JSON массива `[installationId, clusterId, namespaceUid, accountId, projectId, applicationId, environmentId, generation, requestId]`. Для каждого имени `<role>` выпустите в `prt-iori` Certificate `tls-<role>` с таким же `secretName`, CN `<role>`, ECDSA P-256 PKCS8, `rotationPolicy: Never` и назначениями `digital signature` и `client auth`. Issuer `bao-<role>` использует `/v1/auth/k8s-kind` с отдельной учётной записью `bao-<role>`. Разрешите контроллеру cert-manager TokenRequest для этой записи. Роль Kubernetes auth связывает только `prt-iori/bao-<role>` с аудиторией `vault://prt-iori/bao-<role>` и разрешает подпись исключительно на `pki-d5-binding-client/sign/<role>`. Промежуточный CA создаётся из общего корня OpenBao. Ограничьте каждую роль подписи её CN и ClientAuth. Уже выпущенная пара `tls-iori-database-lease-to-openbao-client` доставляет отдельное удостоверение чтения mount.
-+В профиле чистого Kind параметр `databaseOrder.bootstrap=true` подключает SQL из ConfigMap к штатному `initdb` единственного кластера CNPG. При первом запуске PostgreSQL создаёт роли, схемы `iori_db_order` и `iori_openbao_lease`. Init-контейнер `iori-migrate` в Pod API применяет миграции после допуска WAL. Для этой последовательности достаточно общего релиза `iori`.
-
+-
 -При регистрации cert auth свяжите эти сертификаты с отдельными нативными ролями, ACL и entities, указанными в `openBao.mountRead` и `orders[].roleRead`, `orders[].policyRead`, `orders[].issue`. Чтение mount, чтение роли, чтение ACL и выпуск нативного токена сохраняют свои отдельные неизменные разрешения. Читатель ожидает Ready Certificate и Issuer с точной связью по имени, пути, учётной записи и CA. При запуске он проверяет CN, назначение и CA выпущенной пары.
 -
 -Подписант выпускает подтверждение только после записи срока действия в PostgreSQL и независимого подтверждения WAL. Привязка включает проверенные параметры конкретной роли и ACL OpenBao. За предельное время действия отвечает запись поколения, за неизменность нативной роли, ACL и mount отвечает установочный владелец OpenBao. Ключ подписанта, материал чтения метаданных и учётные данные для изменений OpenBao имеют раздельные назначения.
@@ -1764,7 +1766,7 @@ index 376f539b364210aefcc898bcc842daca33f2065a..67a29c3842f3c658f79c265cd672a995
 +{{- dict "config" ($config | mustToJson) "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_private-adapter.tpl b/deploy/iori/templates/_private-adapter.tpl
-index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd6475bbe74ce 100644
+index a9d47b55bb97b03b4e35de455416e3ee005efbea..f8d5520f801fa09429d13d329aff9442ec9f1b35 100644
 --- a/deploy/iori/templates/_private-adapter.tpl
 +++ b/deploy/iori/templates/_private-adapter.tpl
 @@ -228,6 +228,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
@@ -1846,18 +1848,15 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
    {{- $guardLabels = include "iori.workloadGuardLabels" . | fromJson -}}
    {{- $profiles = append $profiles $guard -}}
  {{- end -}}
-@@ -409,7 +429,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+@@ -409,7 +429,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
    {{- $revision = $wal.revision -}}
    {{- $runtime := deepCopy $wal -}}
    {{- $_ := set $runtime "image" $image -}}
 -  {{- $_ := set $runtime "projectedSources" (concat ($wal.projectedSources | default list) (include "iori.walReadSources" $wal | fromJsonArray)) -}}
-+  {{- if not $wal.config.controllerObservations -}}
-+    {{- $_ := set $runtime "projectedSources" (concat ($wal.projectedSources | default list) (include "iori.walReadSources" $wal | fromJsonArray)) -}}
-+  {{- end -}}
    {{- $profiles = append $profiles $runtime -}}
  {{- else -}}
    {{- $image = (first $profiles).image -}}
-@@ -440,6 +462,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+@@ -440,6 +459,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
  {{- $ports := list -}}
  {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
  {{- $volumes := list -}}
@@ -1871,7 +1870,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
  {{- $listeners := list -}}
  {{- $pullSecrets := list -}}
  {{- $egress := list -}}
-@@ -517,6 +546,10 @@ metadata:
+@@ -517,6 +543,10 @@ metadata:
    namespace: {{ $namespace | quote }}
  spec:
    type: ClusterIP
@@ -1882,7 +1881,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
    selector: {{ $selector | toYaml | nindent 4 }}
    ports:
      - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
-@@ -534,6 +567,13 @@ spec:
+@@ -534,6 +564,13 @@ spec:
    {{- $sources := include "iori.privateAdapterSources" (dict "profile" $database "material" $material) | fromJsonArray -}}
    {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
    {{- $mounts = append $mounts (dict "name" $mode "mountPath" $database.mount "readOnly" true) -}}
@@ -1896,7 +1895,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
    {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $database.mount)) -}}
    {{- $ports = append $ports (dict "name" "db-metadata" "containerPort" ($database.port | int) "protocol" "TCP") -}}
    {{- $egress = concat $egress $database.egress }}
-@@ -588,13 +628,6 @@ spec:
+@@ -588,13 +625,6 @@ spec:
      - {name: https, port: 443, targetPort: {{ .portName }}, protocol: TCP}
    {{- end }}
  {{- end -}}
@@ -1910,19 +1909,27 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
  {{- $openBaoAgent := $vaultRoute.openBaoAgent -}}
  {{- if $openBaoAgent -}}
    {{- $mounts = append $mounts $openBaoAgent.mount -}}
-@@ -608,9 +641,15 @@ spec:
+@@ -605,12 +635,21 @@ spec:
+ {{- $config := dict "version" 1 "listeners" $listeners | toJson -}}
+ {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
+ {{- $volumes = append $volumes (dict "name" "proxy-config" "configMap" (dict "name" $configName)) -}}
++{{- $localWAL := and $wal $wal.config.localController -}}
++{{- $walDatabaseClients := and $localWAL (include "iori.singleReleaseKindDatabase" .) -}}
  {{- if $wal -}}
    {{- $genesis := $wal.genesis | toJson -}}
    {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
-+  {{- if not $wal.genesis.assignmentController -}}
-   {{- $genesisSource := dict "configMap" (dict "name" $genesisName) -}}
-   {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
+-  {{- $genesisSource := dict "configMap" (dict "name" $genesisName) -}}
+-  {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
 -  {{- $volumes = append $volumes $genesisVolume }}
-+  {{- $volumes = append $volumes $genesisVolume -}}
-+  {{- $mounts = append $mounts (dict "name" "genesis-material" "mountPath" $wal.genesisMount "readOnly" true) -}}
-+  {{- if include "iori.singleReleaseKindDatabase" . -}}
-+    {{- $mounts = append $mounts (dict "name" "database-clients" "mountPath" "/var/run/iori/database-clients" "readOnly" true) -}}
-+  {{- end -}}
++  {{- if $localWAL -}}
++    {{- $genesisSource := dict "configMap" (dict "name" $genesisName "items" (list (dict "key" "config.json" "path" "config.json"))) -}}
++    {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
++    {{- $observerName := include "iori.localWALObserverConfigName" $wal -}}
++    {{- $observerVolume := include "iori.localWALObserverVolume" (dict "profile" $wal "configName" $observerName) | fromJson -}}
++    {{- $volumes = concat $volumes (list $genesisVolume $observerVolume) (include "iori.localWALControlVolume" . | fromYamlArray) -}}
++    {{- $mounts = append $mounts (dict "name" "wal-control" "mountPath" "/run/iori/wal-control") }}
++---
++{{ include "iori.localWALObserverConfig" $wal }}
 +  {{- end }}
  ---
  apiVersion: v1
@@ -1946,7 +1953,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
        initContainers:
          {{- if $openBaoAgent }}
          {{- list $openBaoAgent.container | toYaml | nindent 8 }}
-@@ -769,18 +811,12 @@ spec:
+@@ -769,12 +811,6 @@ spec:
          {{- if $databaseV2Agent }}
          {{- list $databaseV2Agent.container | toYaml | nindent 8 }}
          {{- end }}
@@ -1959,13 +1966,6 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
        {{- end }}
        containers:
          - name: {{ $name }}
-           image: {{ $image | quote }}
-           imagePullPolicy: IfNotPresent
--          args: [proxy, --config, /var/run/iori/proxy/config.json]
-+          args: [proxy, --config, /var/run/iori/proxy/config.json{{ if and $wal (not $wal.genesis.assignmentController) }}, --wal-controller{{ if include "iori.singleReleaseKindDatabase" . }}, --wal-clients{{ end }}{{ end }}]
-           {{- if (.Values.kindApplication | default dict).enabled }}
-           env:
-             - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
 @@ -798,7 +834,7 @@ spec:
            startupProbe:
              tcpSocket: {port: {{ $readyPort }}}
@@ -1975,13 +1975,20 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
            readinessProbe:
              tcpSocket: {port: {{ $readyPort }}}
              periodSeconds: 5
-@@ -823,15 +859,15 @@ spec:
+@@ -819,19 +855,22 @@ spec:
+             {{- if include "iori.useProjectedPins" . }}
+             {{- include "iori.projectedPinMount" . | nindent 12 }}
+             {{- end }}
++        {{- if $localWAL }}
++        {{- include "iori.localWALControllerContainer" (dict "profile" $wal "databaseClients" $walDatabaseClients) | nindent 8 }}
++        {{- end }}
+       volumes:
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
          {{- end }}
 -        {{- if include "iori.singleReleaseKindDatabase" . }}
 -        {{- include "iori.databaseClientsVolume" (dict "root" .) | nindent 8 }}
-+        {{- if and (include "iori.singleReleaseKindDatabase" .) (not $wal.genesis.assignmentController) }}
++        {{- if $walDatabaseClients }}
 +        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
          {{- end }}
          {{- $volumes | toYaml | nindent 8 }}
@@ -1994,7 +2001,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..7be0915d8254b99941c3dcf8db3dd647
  ---
  apiVersion: rbac.authorization.k8s.io/v1
  kind: ClusterRole
-@@ -853,7 +889,7 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fenc
+@@ -853,7 +892,7 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fenc
  subjects:
    - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
  {{- end -}}
@@ -5108,7 +5115,7 @@ index 570e3b2399ecd03ec712e120467723bf31eefe80..2a5c783d6e83a62dd4a04b118da6d165
 -{{- end }}
 -{{- end }}
 diff --git a/deploy/iori/templates/wal-owner.yaml b/deploy/iori/templates/wal-owner.yaml
-index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e212436d8a 100644
+index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..450999548a15dfe7f8f597099de8a1bb733ce7f3 100644
 --- a/deploy/iori/templates/wal-owner.yaml
 +++ b/deploy/iori/templates/wal-owner.yaml
 @@ -83,6 +83,7 @@
@@ -5157,7 +5164,7 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
  {{- range .Values.components -}}
    {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
    {{- fail "native WAL owner and prepackaged WAL owner resources cannot be enabled together" -}}
-@@ -355,13 +369,19 @@
+@@ -355,15 +369,23 @@
                         "cnpgServerCertificateFile" (printf "%s/postgres-server.crt" $mount)
                         "cnpgReplicationCertificateFile" (printf "%s/postgres-replication.crt" $mount) -}}
  {{- $config := dict "version" 1 "installationId" $installation "profile" "kind-single-node" "callerUri" $caller
@@ -5165,25 +5172,30 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
 -{{- if $unified -}}
 -  {{- $_ := set $config "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
 +                     "timeout" "3s" "listen" $listen -}}
++{{- $observer := dict -}}
 +{{- if $walController -}}
 +  {{- $_ := set $config "controllerObservations" true -}}
  {{- else -}}
 -  {{- $_ := set $postgres "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
 -                                       "primary" $instances.primary "standby" $instances.standby) -}}
 -  {{- $_ := set $postgres "kindPlacement" $kindPlacement -}}
-+  {{- $_ := set $config "kubernetes" $kubernetes -}}
-+  {{- $_ := set $config "postgres" $postgres -}}
++  {{- $_ := set $config "localController" true -}}
++  {{- $observer = dict "version" 1 "installationId" $installation "profile" "kind-single-node" "timeout" "3s"
++                      "kubernetes" $kubernetes "postgres" $postgres -}}
 +  {{- if $unified -}}
-+    {{- $_ := set $config "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
++    {{- $_ := set $observer "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
 +  {{- else -}}
 +    {{- $_ := set $postgres "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
 +                                         "primary" $instances.primary "standby" $instances.standby) -}}
 +    {{- $_ := set $postgres "kindPlacement" $kindPlacement -}}
 +  {{- end -}}
  {{- end -}}
- {{- if $additional -}}
+-{{- if $additional -}}
++{{- if or $additional $observer -}}
    {{- $_ := set $config "allowedCallers" $additional -}}
-@@ -376,6 +396,9 @@
+ {{- end -}}
+ {{- $genesisMount := "/var/run/iori/wal-genesis" -}}
+@@ -376,6 +398,9 @@
    "consumerDSNFile" (printf "%s/consumer.dsn" $genesisMount) -}}
  {{- if $unified -}}
    {{- $_ := set $genesisConfig "templateIdentity" $templateIdentity -}}
@@ -5193,7 +5205,7 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
  {{- end -}}
  {{- if eq $workload "iori-proxy" -}}
    {{- $_ := set $genesisConfig "ownerWorkload" $workload -}}
-@@ -391,9 +414,18 @@
+@@ -391,33 +416,25 @@
  {{- if hasKey $additional "qualificationCapture" -}}
    {{- $ingressPeers = append $ingressPeers (include "iori.cnpgQualificationCapturePeer" . | fromJson) -}}
  {{- end -}}
@@ -5213,8 +5225,9 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
 +{{- end -}}
  {{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
            "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
-           "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
-@@ -401,23 +433,6 @@
+-          "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
++          "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount "observer" $observer
+           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes "unifiedInstallation" (not (empty $unified))
            "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources | toJson -}}
  {{- end -}}
 
@@ -5238,7 +5251,61 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
  {{- define "iori.walCertificateDSN" -}}
  {{- printf "postgresql://%s@%s:5432/iori?sslmode=verify-full&sslcert=%s.crt&sslkey=%s.key" .role .host .identity .identity -}}
  {{- end -}}
-@@ -454,6 +469,7 @@
+@@ -451,9 +468,61 @@
+ {{- dict "name" "genesis-material" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
+ {{- end -}}
+
++{{- define "iori.localWALControlVolume" -}}
++- name: wal-control
++  emptyDir: {medium: Memory, sizeLimit: 1Mi}
++{{- end -}}
++
++{{- define "iori.localWALObserverVolume" -}}
++{{- $sources := include "iori.walReadSources" .profile | fromJsonArray -}}
++{{- $sources = append $sources (dict "configMap" (dict "name" .configName "items" (list (dict "key" "observer.json" "path" "observer.json")))) -}}
++{{- dict "name" "wal-observer" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
++{{- end -}}
++
++{{- define "iori.localWALObserverConfigName" -}}
++{{- printf "iori-wal-observer-config-%s" (.observer | toJson | sha256sum | trunc 16) -}}
++{{- end -}}
++
++{{- define "iori.localWALObserverConfig" -}}
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: {{ include "iori.localWALObserverConfigName" . }}
++  namespace: {{ .namespace | quote }}
++immutable: true
++data:
++  observer.json: {{ .observer | toJson | quote }}
++{{- end -}}
++
++{{- define "iori.localWALControllerContainer" -}}
++- name: iori-wal-controller
++  image: {{ .profile.image | quote }}
++  imagePullPolicy: IfNotPresent
++  args: [kind-controller{{ if .databaseClients }}, --wal-clients{{ end }}]
++  securityContext:
++    allowPrivilegeEscalation: false
++    readOnlyRootFilesystem: true
++    capabilities:
++      drop: [ALL]
++  resources:
++    requests: {cpu: 50m, memory: 32Mi}
++    limits: {cpu: 500m, memory: 128Mi}
++  readinessProbe:
++    tcpSocket: {port: 18086}
++    periodSeconds: 5
++  volumeMounts:
++    - {name: wal-control, mountPath: /run/iori/wal-control, readOnly: true}
++    - {name: wal-observer, mountPath: {{ .profile.mount }}, readOnly: true}
++    - {name: genesis-material, mountPath: {{ .profile.genesisMount }}, readOnly: true}
++    {{- if .databaseClients }}
++    - {name: database-clients, mountPath: /var/run/iori/database-clients, readOnly: true}
++    {{- end }}
++{{- end -}}
++
  {{- define "iori.walInventoryRBAC" -}}
  {{- $name := .name -}}
  {{- $namespace := .namespace -}}
@@ -5246,7 +5313,7 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
  apiVersion: rbac.authorization.k8s.io/v1
  kind: Role
  metadata:
-@@ -485,7 +501,7 @@ metadata:
+@@ -485,7 +554,7 @@ metadata:
    namespace: {{ $namespace }}
  roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
  subjects:
@@ -5255,7 +5322,7 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
  ---
  apiVersion: rbac.authorization.k8s.io/v1
  kind: ClusterRole
-@@ -509,7 +525,7 @@ metadata:
+@@ -509,7 +578,7 @@ metadata:
    name: {{ $name }}
  roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
  subjects:
@@ -5264,7 +5331,16 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
  {{- end -}}
 
  {{- $owner := .Values.walOwner | default dict -}}
-@@ -610,13 +626,11 @@ spec:
+@@ -545,6 +614,8 @@ data:
+   config.json: {{ $config | quote }}
+   genesis.json: {{ $genesis | quote }}
+ ---
++{{ include "iori.localWALObserverConfig" $profile }}
++---
+ {{ include "iori.walInventoryRBAC" $profile }}
+ ---
+ apiVersion: networking.k8s.io/v1
+@@ -610,8 +681,6 @@ spec:
        {{- with $profile.imagePullSecrets }}
        imagePullSecrets: {{ toYaml . | nindent 8 }}
        {{- end }}
@@ -5273,13 +5349,7 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
        containers:
          - name: {{ $name }}
            image: {{ $image | quote }}
-           imagePullPolicy: IfNotPresent
--          args: [postgres-wal, --config, {{ printf "%s/config.json" $mount | quote }}]
-+          args: [postgres-wal, --config, {{ printf "%s/config.json" $mount | quote }}, --wal-controller]
-           securityContext:
-             allowPrivilegeEscalation: false
-             readOnlyRootFilesystem: true
-@@ -630,11 +644,16 @@ spec:
+@@ -630,17 +699,22 @@ spec:
            readinessProbe:
              tcpSocket: {port: https}
              periodSeconds: 5
@@ -5292,10 +5362,25 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..4fce11ca08e5ef4b639a1e21619e84e2
              periodSeconds: 10
            volumeMounts:
              - {name: material, mountPath: {{ $mount }}, readOnly: true}
-+            - {name: genesis-material, mountPath: {{ $profile.genesisMount }}, readOnly: true}
++            - {name: wal-control, mountPath: /run/iori/wal-control}
++        {{- include "iori.localWALControllerContainer" (dict "profile" $profile) | nindent 8 }}
        volumes:
          - name: material
            projected:
+             defaultMode: 0440
+             sources:
+-              {{- include "iori.walReadSources" $profile | fromJsonArray | toYaml | nindent 14 }}
+               {{- $profile.projectedSources | toYaml | nindent 14 }}
+               - configMap:
+                   name: {{ $material }}
+@@ -648,4 +722,7 @@ spec:
+                     - {key: config.json, path: config.json}
+         {{- $genesisSource := dict "configMap" (dict "name" $material "items" (list (dict "key" "genesis.json" "path" "config.json"))) }}
+         {{- include "iori.walGenesisVolume" (dict "profile" $profile "configuration" $genesisSource) | fromJson | list | toYaml | nindent 8 }}
++        {{- $observerName := include "iori.localWALObserverConfigName" $profile }}
++        {{- include "iori.localWALObserverVolume" (dict "profile" $profile "configName" $observerName) | fromJson | list | toYaml | nindent 8 }}
++        {{- include "iori.localWALControlVolume" . | nindent 8 }}
+ {{- end }}
 diff --git a/deploy/iori/templates/wal/_database-clients.tpl b/deploy/iori/templates/wal/_database-clients.tpl
 index c4d95af2f69c5bd6da0e81266d84721a5c609c24..783a2707dc1f67ff4bcfac0435512677e0bf7343 100644
 --- a/deploy/iori/templates/wal/_database-clients.tpl
@@ -5349,7 +5434,7 @@ index c4d95af2f69c5bd6da0e81266d84721a5c609c24..783a2707dc1f67ff4bcfac0435512677
            {{- end }}
            items: [{key: intake.json, path: intake.json}]
 diff --git a/deploy/iori/templates/wal/_genesis.tpl b/deploy/iori/templates/wal/_genesis.tpl
-index 6c60535d9942a9cb0308ced72e0b366eeebcb150..c4184dc680e2e72522393478b4b0a45d9042bf83 100644
+index 6c60535d9942a9cb0308ced72e0b366eeebcb150..35db9508ba5c5c27134b5a9f1d420a351120e129 100644
 --- a/deploy/iori/templates/wal/_genesis.tpl
 +++ b/deploy/iori/templates/wal/_genesis.tpl
 @@ -9,6 +9,22 @@
@@ -5357,7 +5442,7 @@ index 6c60535d9942a9cb0308ced72e0b366eeebcb150..c4184dc680e2e72522393478b4b0a45d
  {{- end -}}
 
 +{{- /* The full installation reuses the assignment controller. Standalone
-+      WAL profiles run the same reconciliation loop in their owning process. */ -}}
++      WAL profiles run the reconciliation loop in a dedicated container. */ -}}
 +{{- define "iori.assignmentWALController" -}}
 +{{- if and (include "iori.kindUnifiedWALInstallation" .) (include "iori.singleReleaseKindDatabase" .) (.Values.assignmentController | default dict).enabled -}}
 +true
@@ -5545,40 +5630,147 @@ index 07054c0f714c5fbf0fdc6cc19b710bc43c951378..ecd3bf1e5e11fcdc2fcadb0d02b9cfa7
  ---
  apiVersion: rbac.authorization.k8s.io/v1
 diff --git a/deploy/iori/templates/wal/kind-database-ingress.yaml b/deploy/iori/templates/wal/kind-database-ingress.yaml
-index 32e5d5b2e0efc91daa1fb12b695c125f5074ac18..67774a824a4f33651d08c273d5e6bf4a1071c081 100644
+index 32e5d5b2e0efc91daa1fb12b695c125f5074ac18..35490c762b8bf7d5dd4ae1205884c3b083bbb3e0 100644
 --- a/deploy/iori/templates/wal/kind-database-ingress.yaml
 +++ b/deploy/iori/templates/wal/kind-database-ingress.yaml
-@@ -25,22 +25,25 @@
+@@ -1,3 +1,53 @@
++{{- define "iori.requireLocalWALServingIsolation" -}}
++{{- $reason := "Kind WAL observation and genesis materials belong only to iori-wal-controller" -}}
++{{- $restrictedVolumes := list "wal-observer" "genesis-material" "database-clients" -}}
++{{- $restrictedSources := list "iori-wal-postgres-connections" "iori-wal-genesis-intake" "iori-postgres-clients"
++     "tls-iori-wal-observer-to-postgres-client" "tls-iori-wal-genesis-to-postgres-client"
++     "iori-db-wal-connection" "iori-db-wal-genesis-connection" -}}
++{{- $restrictedPaths := list "observer.json" "observer.crt" "observer.key" "consumer.crt" "consumer.key"
++     "primary.dsn" "standby.dsn" "consumer.dsn" "intake.json" "genesis.json" -}}
++{{- $proxyKubeVolumes := list "route-reference" "kubernetes" "openbao-workload" "workload-delivery" "database-workload" -}}
++{{- $container := .container -}}
++{{- range $container.volumeMounts -}}
++  {{- $mount := . -}}
++  {{- if has .name $restrictedVolumes -}}
++    {{- fail $reason -}}
++  {{- end -}}
++  {{- $volume := get $.volumes .name | default dict -}}
++  {{- $sources := concat (dig "projected" "sources" (list) $volume) (list $volume) -}}
++  {{- range $sources -}}
++    {{- $token := .serviceAccountToken | default dict -}}
++    {{- if and $token (or (not $token.audience) (hasPrefix "https://kubernetes.default.svc" $token.audience))
++                (not (and (eq $.workload "iori-proxy") (has $mount.name $proxyKubeVolumes) (eq $token.path "kube-token"))) -}}
++      {{- fail $reason -}}
++    {{- end -}}
++    {{- range $source := list (.secret | default dict) (.configMap | default dict) -}}
++      {{- $name := $source.name | default $source.secretName | default "" -}}
++      {{- if or (has $name $restrictedSources) (regexMatch `^iori-wal-(genesis|observer)-config-` $name) -}}
++        {{- fail $reason -}}
++      {{- end -}}
++      {{- range $source.items -}}
++        {{- if or (has .path $restrictedPaths) (has .key $restrictedPaths) -}}
++          {{- fail $reason -}}
++        {{- end -}}
++      {{- end -}}
++    {{- end -}}
++  {{- end -}}
++{{- end -}}
++{{- range $container.envFrom -}}
++  {{- if or (has (dig "secretRef" "name" "" .) $restrictedSources)
++            (has (dig "configMapRef" "name" "" .) $restrictedSources) -}}
++    {{- fail $reason -}}
++  {{- end -}}
++{{- end -}}
++{{- range $container.env -}}
++  {{- if or (has (dig "valueFrom" "secretKeyRef" "name" "" .) $restrictedSources)
++            (has (dig "valueFrom" "configMapKeyRef" "name" "" .) $restrictedSources) -}}
++    {{- fail $reason -}}
++  {{- end -}}
++{{- end -}}
++{{- end -}}
++
+ {{- if and .Values.api.database.kindGenesis (not (include "iori.singleReleaseKindDatabase" .)) -}}
+ {{- $wal := .Values.walAdmission -}}
+ {{- $walOwner := .Values.walOwner | default dict -}}
+@@ -24,25 +74,39 @@
+ {{- end -}}
  {{- $ownerRevision := required "Kind Iori API requires the pinned walOwner.sourceRevision" $walOwner.sourceRevision -}}
  {{- $spec := dig "spec" "template" "spec" (dict) $ownerDeployment -}}
- {{- $serving := list -}}
-+{{- $expectedArgs := list "postgres-wal" "--config" "/var/run/iori/wal-owner/config.json" "--wal-controller" -}}
+-{{- $serving := list -}}
++{{- $serving := dict -}}
++{{- $controller := dict -}}
++{{- $expectedArgs := list "postgres-wal" "--config" "/var/run/iori/wal-owner/config.json" -}}
++{{- $listenerVolume := "material" -}}
 +{{- if $isProxy -}}
-+  {{- $expectedArgs = list "proxy" "--config" "/var/run/iori/proxy/config.json" "--wal-controller" -}}
++  {{- $expectedArgs = list "proxy" "--config" "/var/run/iori/proxy/config.json" -}}
++  {{- $listenerVolume = "postgres-wal" -}}
 +{{- end -}}
  {{- range $spec.containers -}}
 -  {{- if and (eq .name $workload) (or (not $isProxy) (deepEqual .args (list "proxy" "--config" "/var/run/iori/proxy/config.json"))) -}}
-+  {{- if and (eq .name $workload) (deepEqual .args $expectedArgs) -}}
-     {{- $serving = append $serving .image -}}
+-    {{- $serving = append $serving .image -}}
++  {{- if eq .name $workload -}}
++    {{- $serving = . -}}
++  {{- else if eq .name "iori-wal-controller" -}}
++    {{- $controller = . -}}
    {{- end -}}
  {{- end -}}
 -{{- $starting := list -}}
  {{- range $spec.initContainers -}}
 -  {{- if and (eq .name "genesis") (or (not $isProxy) (deepEqual .args (list "genesis" "--config" "/var/run/iori/wal-genesis/config.json"))) -}}
 -    {{- $starting = append $starting .image -}}
-+  {{- if or (eq .name "genesis") (has "--wal-controller" (.args | default list)) -}}
++  {{- $argv := concat (.command | default list) (.args | default list) -}}
++  {{- if or (has .name (list "genesis" "iori-wal-controller")) (regexMatch `kind-controller|--wal-controller|--wal-clients` (join " " $argv)) -}}
 +    {{- fail "Kind WAL reconciliation belongs to the controller, never to an init container" -}}
    {{- end -}}
  {{- end -}}
  {{- if not (and $walOwner.enabled
                   (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $ownerImage)
- 	                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $servingImage)
+-	                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $servingImage)
++                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $servingImage)
                   (regexMatch `^[a-f0-9]{40}$` $ownerRevision)
 -	                 (deepEqual $serving (list $servingImage)) (deepEqual $starting (list $ownerImage))
-+	                 (deepEqual $serving (list $servingImage))
++                 (eq (len ($spec.containers | default list)) 2)
++                 (eq $serving.image $servingImage) (deepEqual $serving.args $expectedArgs) (not $serving.command)
++                 (eq $controller.image $ownerImage) (deepEqual $controller.args (list "kind-controller")) (not $controller.command)
++                 (eq (toString (dig "readinessProbe" "tcpSocket" "port" "" $controller)) "18086")
++                 (eq $spec.serviceAccountName $workload) (hasKey $spec "automountServiceAccountToken")
++                 (not $spec.automountServiceAccountToken) (not $spec.shareProcessNamespace)
                   (eq (dig "spec" "template" "metadata" "labels" "app.kubernetes.io/version" "" $ownerDeployment) $ownerRevision)
- 	                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) $workload)
+-	                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) $workload)
++                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) $workload)
                   (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $ownerMetadata) $namespace)
+                  (not $ownerMetadata.deletionTimestamp)
+                  (gt (int (get $ownerMetadata "generation")) 0)
+@@ -53,6 +117,24 @@
+                  (eq (int (get $ownerStatus "availableReplicas")) 1)) -}}
+ {{- fail (printf "install and wait for the %s release before opening Iori API database access" $workload) -}}
+ {{- end -}}
++{{- $volumes := dict -}}
++{{- range $spec.volumes -}}
++  {{- $_ := set $volumes .name . -}}
++{{- end -}}
++{{- range concat (list $serving) ($spec.initContainers | default list) -}}
++  {{- include "iori.requireLocalWALServingIsolation" (dict "container" . "volumes" $volumes "workload" $workload) -}}
++{{- end -}}
++{{- $controlMount := dict "name" "wal-control" "mountPath" "/run/iori/wal-control" -}}
++{{- $controllerMounts := list (merge (dict "readOnly" true) $controlMount)
++     (dict "name" "wal-observer" "mountPath" "/var/run/iori/wal-owner" "readOnly" true)
++     (dict "name" "genesis-material" "mountPath" "/var/run/iori/wal-genesis" "readOnly" true) -}}
++{{- if not (and (eq (dig "wal-control" "emptyDir" "medium" "" $volumes) "Memory")
++                 (eq (dig "wal-control" "emptyDir" "sizeLimit" "" $volumes) "1Mi")
++                 (has $controlMount ($serving.volumeMounts | default list))
++                 (has (dict "name" $listenerVolume "mountPath" "/var/run/iori/wal-owner" "readOnly" true) ($serving.volumeMounts | default list))
++                 (deepEqual $controller.volumeMounts $controllerMounts)) -}}
++{{- fail "Kind WAL requires the confined listener and controller mounts" -}}
++{{- end -}}
+ {{- if $isProxy -}}
+   {{- include "iori.requireWALGenesisPublisher" (dict "namespace" $namespace "workload" $workload "admission" $wal.name) -}}
+   {{- $configName := "" -}}
+@@ -69,8 +151,7 @@
+   {{- if not (and $config.immutable (not $config.metadata.deletionTimestamp) $raw
+                   (eq $configName (printf "iori-proxy-config-%s" ($raw | sha256sum | trunc 16)))
+                   (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $config) $workload)
+-                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $config) $namespace)
+-                  (eq $spec.serviceAccountName $workload) (hasKey $spec "automountServiceAccountToken") (not $spec.automountServiceAccountToken)) -}}
++                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $config) $namespace)) -}}
+     {{- fail "Kind WAL proxy requires its immutable Helm-owned listener configuration and dedicated service account" -}}
+   {{- end -}}
+   {{- $listeners := mustFromJson $raw -}}
 diff --git a/deploy/iori/templates/wal/rbac.yaml b/deploy/iori/templates/wal/rbac.yaml
 index ec0f995165fffcc3036ee3d52a80df386ee57a92..3f2a7b17ecf0ecc770030e4eba2d90a5fe3cfa56 100644
 --- a/deploy/iori/templates/wal/rbac.yaml
@@ -7886,8 +8078,25 @@ index b59bf94c9759d20f41a6020948802fbb85c8c922..7e2bb44f40abbb7a1649298b030eefe2
                  else:
                      self.assert_tls_aliases(files, "tls-iori-acl-controller-to-api-client", "reconcile-to-candidate", "reconcile-to-runtime")
                      self.assert_tls_aliases(files, "tls-iori-acl-controller-to-proxy-client", "reconcile-to-wal", "reconcile-to-fence")
+diff --git a/deploy/iori/tests/bao_proxy.py b/deploy/iori/tests/bao_proxy.py
+index e09d94b66a0d545cb44ede73a0124edc803a172f..2b60ae7a308c1ccb8e37b80ba3974f91a6861936 100644
+--- a/deploy/iori/tests/bao_proxy.py
++++ b/deploy/iori/tests/bao_proxy.py
+@@ -66,7 +66,11 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
+         wal, sources = self.assert_material(docs, volumes["postgres-wal"])
+         wal_files = self.projected_files(sources)
+         self.assert_tls_aliases(wal_files, "tls-iori-proxy-server", "tls")
+-        self.assertEqual(wal_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "runtime-primary.dsn"))
++        self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
++        observer_files = self.projected_files(volumes["wal-observer"]["projected"]["sources"])
++        self.assertEqual(observer_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "runtime-primary.dsn"))
++        self.assertNotIn("primary.dsn", wal_files)
++        self.assertNotIn("tls.key", observer_files)
+         self.assertEqual(json.loads(wal["config.json"])["listen"]["address"], ":10443")
+         genesis_files = self.projected_files(volumes["genesis-material"]["projected"]["sources"])
+         self.assertEqual(genesis_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "genesis-primary.dsn"))
 diff --git a/deploy/iori/tests/cnpg_mtls.py b/deploy/iori/tests/cnpg_mtls.py
-index 10f2aaa2722daa6b74bf45afcf3af395ad6e55c8..6b7fd74530d0a96c2d2535a9592f008e3ae2caf1 100644
+index 10f2aaa2722daa6b74bf45afcf3af395ad6e55c8..d997e7e304c23478afec38a6c609d5870be398ab 100644
 --- a/deploy/iori/tests/cnpg_mtls.py
 +++ b/deploy/iori/tests/cnpg_mtls.py
 @@ -38,7 +38,7 @@ RELEASE = "iori-postgres"
@@ -7916,19 +8125,32 @@ index 10f2aaa2722daa6b74bf45afcf3af395ad6e55c8..6b7fd74530d0a96c2d2535a9592f008e
          resources = self.install_kind_database()
          self.install_wal_placement(resources["Cluster", RELEASE])
          self.install_wal_trust()
-@@ -212,8 +213,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+@@ -212,17 +213,21 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
              },
          })
          pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
 -        self.assertIn("genesis-material", [mount["name"] for mount in pod["initContainers"][0]["volumeMounts"]])
 -        self.assertNotIn("genesis-material", [mount["name"] for mount in pod["containers"][0]["volumeMounts"]])
 +        self.assertFalse(pod.get("initContainers"))
-+        self.assertIn("--wal-controller", pod["containers"][0]["args"])
-+        self.assertIn("genesis-material", [mount["name"] for mount in pod["containers"][0]["volumeMounts"]])
++        self.assert_local_wal_containers(pod, "iori-proxy", fixture.IMAGE)
          volumes = {volume["name"]: volume for volume in pod["volumes"]}
++        listener_sources = volumes["postgres-wal"]["projected"]["sources"]
++        self.assertEqual(set(self.projected_files(listener_sources)), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
++        self.assertFalse(any("serviceAccountToken" in source for source in listener_sources))
          connections = resources["ConfigMap", "iori-wal-postgres-connections"]
          self.assertTrue(connections["immutable"])
-@@ -300,7 +302,6 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+-        for volume_name, phase, mount in (("postgres-wal", "runtime", "wal-owner"),
++        for volume_name, phase, mount in (("wal-observer", "runtime", "wal-owner"),
+                                           ("genesis-material", "genesis", "wal-genesis")):
+             with self.subTest(phase=phase):
+                 sources = volumes[volume_name]["projected"]["sources"]
+                 secrets = {source["secret"]["name"]: source["secret"].get("items")
+                            for source in sources if "secret" in source}
++                self.assertNotIn("tls-iori-proxy-server", secrets)
+                 self.assertEqual(secrets["tls-iori-postgres-server"], [{"key": "tls.crt", "path": "postgres-server.crt"}])
+                 self.assertEqual(secrets["tls-iori-postgres-replication-client"], [
+                     {"key": "tls.crt", "path": "postgres-replication.crt"},
+@@ -300,7 +305,6 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
          for role, leaf, service in (
              ("databaseReader", "d5-reference-wal", "iori-database-reference-owner"),
              ("leaseSigner", "d5-signer-wal", "iori-openbao-binding-lease"),
@@ -7936,7 +8158,7 @@ index 10f2aaa2722daa6b74bf45afcf3af395ad6e55c8..6b7fd74530d0a96c2d2535a9592f008e
          ):
              callers[role] = {
                  "uri": f"spiffe://iori-kind.local/ns/{fixture.NAMESPACE}/sa/{service}",
-@@ -317,14 +318,28 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+@@ -317,14 +321,28 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
          self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
          self.assertEqual(files["client-ca.crt"], ("configMap", "trust-proxy-client", "ca.crt"))
          for field, wrong_value in (("spkiSha256", "f" * 64),
@@ -7969,7 +8191,7 @@ index 10f2aaa2722daa6b74bf45afcf3af395ad6e55c8..6b7fd74530d0a96c2d2535a9592f008e
          resources = self.install_kind_database()
          cluster = resources["Cluster", RELEASE]
          admission_path = f"/apis/iori.pro-robotech.io/v1alpha1/namespaces/{fixture.NAMESPACE}/waladmissions/iori-mvp"
-@@ -338,69 +353,15 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+@@ -338,69 +356,15 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
              "accountId": "account-fixture", "projectId": "project-fixture",
              "applicationId": "iap-0123456789abcdefg", "environmentId": "ien-0123456789abcdefg",
          }
@@ -8040,7 +8262,7 @@ index 10f2aaa2722daa6b74bf45afcf3af395ad6e55c8..6b7fd74530d0a96c2d2535a9592f008e
          reader_values = {**common_adapter, "address": scope, "clusterId": "fixture", "namespaceUid": fixture.UID,
              "openBao": {
                  "kvMount": "iori-d5-kv", "dataPathPrefix": "iori-d5-kv/data/notes", "authMount": "d5-certs",
-@@ -451,19 +412,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+@@ -451,19 +415,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
 
          for action in ("activate", "drain", "retire"):
              with self.subTest(action=action):
@@ -8182,7 +8404,7 @@ index cba124a423275b8cbb9c0e6c6672c574defa9aad..f1e4da69359dfaa01b59cf393d340911
          self.assertEqual(mutate_pod["sideEffects"], "None")
          self.assertEqual(mutate_pod["rules"], [{
 diff --git a/deploy/iori/tests/proxy.py b/deploy/iori/tests/proxy.py
-index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bbe3246327 100644
+index a1c90c4d14b49e8477bab068df9ba510b593af7d..7ecbf052e677a7c2b5505117e9325a357e51ee89 100644
 --- a/deploy/iori/tests/proxy.py
 +++ b/deploy/iori/tests/proxy.py
 @@ -36,8 +36,9 @@ POSTGRES_COMPONENT_LOGINS = {
@@ -8206,7 +8428,39 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
              ("validatingadmissionpolicies", "ValidatingAdmissionPolicy", False),
              ("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", False),
          ],
-@@ -738,6 +741,8 @@ class ProxyRenderTests(unittest.TestCase):
+@@ -288,6 +291,31 @@ class ProxyRenderTests(unittest.TestCase):
+             self.assertEqual(files[f"{stem}.crt"], ("secret", secret, "tls.crt"))
+             self.assertEqual(files[f"{stem}.key"], ("secret", secret, "tls.key"))
+
++    def assert_local_wal_containers(self, pod, owner, image, database_clients=False):
++        serving, controller = pod["containers"]
++        self.assertEqual(serving["name"], owner)
++        mode, config = ("proxy", "proxy") if owner == "iori-proxy" else ("postgres-wal", "wal-owner")
++        self.assertEqual(serving["args"], [mode, "--config", f"/var/run/iori/{config}/config.json"])
++        self.assertEqual(controller["name"], "iori-wal-controller")
++        self.assertEqual(controller["image"], image)
++        self.assertEqual(controller["args"], ["kind-controller", "--wal-clients"] if database_clients else ["kind-controller"])
++        self.assertEqual(controller["readinessProbe"]["tcpSocket"], {"port": 18086})
++        self.assertEqual({key: pod["securityContext"][key] for key in ("runAsUser", "runAsGroup", "fsGroup")},
++                         dict.fromkeys(("runAsUser", "runAsGroup", "fsGroup"), 65532))
++        control = {"name": "wal-control", "mountPath": "/run/iori/wal-control"}
++        self.assertIn(control, serving["volumeMounts"])
++        self.assertIn({"name": "wal-control", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}, pod["volumes"])
++        expected_mounts = [dict(control, readOnly=True),
++                           {"name": "wal-observer", "mountPath": "/var/run/iori/wal-owner", "readOnly": True},
++                           {"name": "genesis-material", "mountPath": "/var/run/iori/wal-genesis", "readOnly": True}]
++        if database_clients:
++            expected_mounts.append({"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
++        self.assertCountEqual(controller["volumeMounts"], expected_mounts)
++        private = {mount["name"] for mount in expected_mounts} - {"wal-control"}
++        for container in [serving, *pod.get("initContainers", [])]:
++            self.assertFalse(private & {m["name"] for m in container.get("volumeMounts", [])})
++        return serving, controller
++
+     def test_consolidated_listeners_preserve_scope_and_credentials(self):
+         docs = self.render(provider_values())
+         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
+@@ -738,6 +766,8 @@ class ProxyRenderTests(unittest.TestCase):
          kind, database, members, address, method = direct.split()
          self.assertEqual((kind, database, address, method), ("hostssl", "iori", "all", "cert"))
          self.assertEqual(set(members.split(",")), direct_logins)
@@ -8215,24 +8469,127 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          self.assertEqual(fallback, "host all all all reject")
          self.assertEqual(replication, "host replication all all reject")
          self.assertEqual(postgres.get("pg_ident", []), expected_ident)
-@@ -940,12 +945,11 @@ class ProxyRenderTests(unittest.TestCase):
+@@ -939,23 +969,23 @@ class ProxyRenderTests(unittest.TestCase):
+         self.assertFalse({kind for kind, _ in release} & {"ServiceAccount", "Job", "Pod", "CronJob"})
          pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
          self.assertEqual(pod["serviceAccountName"], "iori-proxy")
-         owner, = pod["containers"]
+-        owner, = pod["containers"]
 -        start, = pod["initContainers"]
++        owner, _ = self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"])
 +        self.assertFalse(pod.get("initContainers"))
          self.assertEqual(owner["image"], IMAGE)
 -        self.assertEqual(start["image"], values["walOwner"]["image"])
 -        self.assertEqual(start["args"], ["genesis", "--config", "/var/run/iori/wal-genesis/config.json"])
 -        self.assertEqual([mount["name"] for mount in start["volumeMounts"]], ["genesis-material"])
 -        self.assertNotIn("genesis-material", [mount["name"] for mount in owner["volumeMounts"]])
-+        self.assertEqual(owner["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller"])
-+        self.assertIn({"name": "genesis-material", "mountPath": "/var/run/iori/wal-genesis", "readOnly": True},
-+                      owner["volumeMounts"])
          self.assertEqual(pod["nodeSelector"]["kubernetes.io/hostname"], "iori-control-plane")
          volumes = {item["name"]: item for item in pod["volumes"]}
-         init_sources = volumes["genesis-material"]["projected"]["sources"]
-@@ -1602,7 +1606,7 @@ data:
+-        init_sources = volumes["genesis-material"]["projected"]["sources"]
+-        reader_sources = volumes["postgres-wal"]["projected"]["sources"]
++        genesis_sources = volumes["genesis-material"]["projected"]["sources"]
++        reader_sources = volumes["wal-observer"]["projected"]["sources"]
++        listener_sources = volumes["postgres-wal"]["projected"]["sources"]
+         consumer = "tls-iori-wal-genesis-to-postgres-client"
+-        self.assertIn(consumer, [item["secret"]["name"] for item in init_sources if "secret" in item])
++        self.assertIn(consumer, [item["secret"]["name"] for item in genesis_sources if "secret" in item])
+         self.assertNotIn(consumer, [item["secret"]["name"] for item in reader_sources if "secret" in item])
+-        for sources in (init_sources, reader_sources):
++        for sources in (genesis_sources, reader_sources):
+             self.assertEqual([source["serviceAccountToken"] for source in sources if "serviceAccountToken" in source],
+                              [{"expirationSeconds": 600, "path": "token"}])
++            self.assertFalse({"tls.key", "tls.crt"} & self.projected_files(sources).keys())
++        self.assertFalse(any("serviceAccountToken" in source for source in listener_sources))
++        self.assertEqual(set(self.projected_files(listener_sources)), {"config.json", "tls.crt", "tls.key", "client-ca.crt"})
+         service = release["Service", "iori-wal-owner"]["spec"]
+         self.assertEqual(service["ports"][0]["targetPort"], "postgres-wal")
+         self.assertIn({"name": "postgres-wal", "containerPort": 10443, "protocol": "TCP"}, owner["ports"])
+@@ -979,16 +1009,22 @@ class ProxyRenderTests(unittest.TestCase):
+         self.assertFalse([path for path in self.server.requests if "/secrets/" in path])
+
+         pod = docs["Deployment", name]["spec"]["template"]["spec"]
+-        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"]}
++        self.assert_local_wal_containers(pod, name, values["walOwner"]["image"])
++        self.assertEqual(pod["serviceAccountName"], name)
++        self.assertFalse(pod["automountServiceAccountToken"])
++        self.assertFalse(pod.get("initContainers"))
++        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"] if "projected" in volume}
+         def refs(volume, kind):
+             return {source[kind]["name"]: source[kind]["items"] for source in volumes[volume] if kind in source}
+
+-        reader = refs("material", "secret")
++        listener = refs("material", "secret")
++        reader = refs("wal-observer", "secret")
+         genesis = refs("genesis-material", "secret")
+-        self.assertEqual(reader["tls-iori-proxy-server"], [
++        self.assertEqual(listener, {"tls-iori-proxy-server": [
+             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+-        ])
++        ]})
+         self.assertNotIn("tls-iori-proxy-server", genesis)
++        self.assertNotIn("tls-iori-proxy-server", reader)
+         self.assertNotIn("tls-iori-wal-genesis-to-postgres-client", reader)
+         self.assertIn("tls-iori-wal-genesis-to-postgres-client", genesis)
+         config = refs("material", "configMap")
+@@ -1000,10 +1036,21 @@ class ProxyRenderTests(unittest.TestCase):
+         self.assertEqual(set(docs["ConfigMap", material]["data"]), {"config.json", "genesis.json"})
+         owner_config = json.loads(docs["ConfigMap", material]["data"]["config.json"])
+         self.assertEqual(owner_config["callerUri"], values["walOwner"]["callerUri"])
++        self.assertEqual(set(owner_config), {"version", "installationId", "profile", "callerUri", "timeout", "listen",
++                                             "allowedCallers", "localController"})
++        self.assertIs(owner_config["localController"], True)
++        observer_ref, = [config_map for config_map in refs("wal-observer", "configMap")
++                         if config_map.startswith("iori-wal-observer-config-")]
++        observer_material = docs["ConfigMap", observer_ref]
++        self.assertTrue(observer_material["immutable"])
++        self.assertEqual(set(observer_material["data"]), {"observer.json"})
++        observer = json.loads(observer_material["data"]["observer.json"])
++        self.assertEqual(set(observer), {"version", "installationId", "profile", "timeout", "kubernetes", "postgres"})
++        self.assertEqual(observer["kubernetes"]["tokenFile"], "/var/run/iori/wal-owner/token")
+         primary_claim_uid = "50000000-1234-4234-8234-000000000000"
+         standby_claim_uid = "60000000-1234-4234-8234-000000000000"
+         volume_names = [f"pvc-{primary_claim_uid}", f"pvc-{standby_claim_uid}"]
+-        self.assertEqual(owner_config["postgres"]["kindPlacement"], {
++        self.assertEqual(observer["postgres"]["kindPlacement"], {
+             "nodeName": WAL_NODE, "nodeUid": WAL_NODE_UID,
+             "primary": {"claimUid": primary_claim_uid, "volumeName": volume_names[0],
+                         "volumeUid": "70000000-1234-4234-8234-000000000000"},
+@@ -1120,7 +1167,7 @@ class ProxyRenderTests(unittest.TestCase):
+         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
+         self.assertFalse({kind for kind, _ in docs} & {"Pod", "Job", "CronJob", "HTTPRoute"})
+         spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+-        container, = spec["containers"]
++        container, _ = self.assert_local_wal_containers(spec, "iori-proxy", values["walOwner"]["image"])
+         volumes = {volume["name"]: volume for volume in spec["volumes"]}
+         self.assertEqual(spec["serviceAccountName"], "iori-proxy")
+         self.assertFalse(spec["automountServiceAccountToken"])
+@@ -1262,7 +1309,7 @@ class ProxyRenderTests(unittest.TestCase):
+         values["proxy"]["workloadGuard"]["configurationJSON"] = json.dumps(original)
+         docs = self.render(values, release="iori")
+         proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+-        self.assertEqual([container["name"] for container in proxy["containers"]], ["iori-proxy"])
++        self.assert_local_wal_containers(proxy, "iori-proxy", values["walOwner"]["image"], database_clients=True)
+         self.assertNotIn(("Deployment", "iori-vault-workload-route"), docs)
+         self.assertNotIn(("Job", "iori-vault-workload-route"), docs)
+         self.assertEqual(proxy["serviceAccountName"], "iori-proxy")
+@@ -1450,7 +1497,7 @@ data:
+             "metadata": {"name": runtime_class["name"]}, "handler": runtime_class["handler"],
+         }])
+         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+-        self.assertEqual([container["name"] for container in pod["containers"]], ["iori-proxy"])
++        self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
+         self.assertNotIn(("Deployment", "iori-workload-delivery-owner"), docs)
+         self.assertNotIn(("Job", "iori-workload-delivery-owner"), docs)
+         volumes = {volume["name"]: volume for volume in pod["volumes"]}
+@@ -1560,7 +1607,7 @@ data:
+         self.enable_fence_profile(values)
+         docs = self.render(values, release="iori")
+         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+-        self.assertEqual([item["name"] for item in pod["containers"]], ["iori-proxy"])
++        self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
+         volumes = {v["name"]: v for v in pod["volumes"]}
+         proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
+         self.assertEqual({item["mode"] for item in json.loads(proxy_config)["listeners"]}, {
+@@ -1602,7 +1649,7 @@ data:
          reconcile["configurationJSON"] = json.dumps(config)
          self.render(values, release="iori", expected="ACL controller requires its exact proxy.fence reader role")
 
@@ -8241,7 +8598,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          from bao_materials import install_bao_adapter_materials
          from cold_install_values import runtime_values
 
-@@ -1615,25 +1619,26 @@ data:
+@@ -1615,25 +1662,24 @@ data:
          self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod"})
          proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
          api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
@@ -8260,9 +8617,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
 +                         ["openbao-agent", "iori-migrate"])
 +        self.assertNotIn("--require-wal", api["initContainers"][1]["args"])
 +        self.assertNotIn("--authorize-clients", api["initContainers"][1]["args"])
-+        self.assertEqual(proxy["containers"][0]["args"][-2:], ["--wal-controller", "--wal-clients"])
-+        access, = [m for m in proxy["containers"][0]["volumeMounts"] if m["name"] == "database-clients"]
-+        self.assertEqual(access, {"name": "database-clients", "mountPath": "/var/run/iori/database-clients", "readOnly": True})
++        self.assert_local_wal_containers(proxy, "iori-proxy", values["walOwner"]["image"], database_clients=True)
 +        self.assertNotIn("database-clients", {v["name"] for v in api["volumes"]})
 +        for container in api["containers"] + api["initContainers"]:
 +            self.assertNotIn("database-clients", [m["name"] for m in container["volumeMounts"]])
@@ -8285,7 +8640,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          binding = docs["ValidatingAdmissionPolicyBinding", "iori-kind-database-clients"]["spec"]
          self.assertEqual(binding["paramRef"], {"name": "iori-mvp", "namespace": NAMESPACE,
                                                 "parameterNotFoundAction": "Deny"})
-@@ -1644,31 +1649,12 @@ data:
+@@ -1644,31 +1690,12 @@ data:
          self.assertIn("!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0", conditions)
          self.assertIn("object.spec.ingress[0].ports[0].port == 5432", conditions)
 
@@ -8322,7 +8677,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
 
      def test_one_iori_release_serves_vault_proof_after_genesis_and_keeps_acl_separate(self):
          values = self.install_vault_fixture()
-@@ -1680,7 +1666,7 @@ data:
+@@ -1680,7 +1707,7 @@ data:
          self.assertNotIn(("NetworkPolicy", proof), docs)
          self.assertIn(("StatefulSet", "iori-gateway"), docs)
          self.assertEqual({name for kind, name in docs if kind in {"Pod", "Job", "CronJob"}},
@@ -8331,13 +8686,14 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          template = docs["Deployment", "iori-proxy"]["spec"]["template"]
          pod = template["spec"]
          selector = {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
-@@ -1691,19 +1677,15 @@ data:
+@@ -1691,19 +1718,15 @@ data:
          self.assertEqual(service["type"], "ClusterIP")
          self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "vault-proof", "protocol": "TCP"}])
          self.assertEqual([container["name"] for container in pod["initContainers"]],
 -                         ["openbao-agent", "genesis", "open-database-clients"])
+-        container, = pod["containers"]
 +                         ["openbao-agent"])
-         container, = pod["containers"]
++        container, _ = self.assert_local_wal_containers(pod, "iori-proxy", values["walOwner"]["image"], database_clients=True)
          self.assertIn({"name": "vault-proof", "containerPort": 12443, "protocol": "TCP"}, container["ports"])
          for init in pod["initContainers"]:
              self.assertFalse({"openbao-readback", "vault-projection-proof"} & {m["name"] for m in init["volumeMounts"]})
@@ -8354,7 +8710,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          self.assertEqual(mounts["vault-projection-proof"]["mountPath"], "/run/iori/vault-projection-proof")
          self.assertTrue(mounts["vault-projection-proof"]["readOnly"])
          sources = volumes["vault-projection-proof"]["projected"]["sources"]
-@@ -1716,9 +1698,8 @@ data:
+@@ -1716,9 +1739,8 @@ data:
          self.assert_installed_postgres(material["data"], sources, "vault-projection-proof", "projection.dsn",
                                         "/run/iori/vault-projection-proof")
          config = json.loads(material["data"]["config.json"])
@@ -8365,7 +8721,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          self.assertNotIn("catalogFile", config)
          jwt_profile = json.loads(values["vaultProjection"]["proof"]["configurationJSON"])["vault"]["openBao"]
          jwt_profile.update({
-@@ -1727,7 +1708,9 @@ data:
+@@ -1727,7 +1749,9 @@ data:
              "audiences": [OPENBAO], "supportedAlgorithms": ["ES256"], "tokenTtlSeconds": 5, "local": False,
              "humanTokenPolicies": {"installationId": "iori-mvp", "clientId": ""},
          })
@@ -8376,7 +8732,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
          listeners = {item["mode"]: item for item in json.loads(proxy_config)["listeners"]}
          self.assertEqual(list(listeners), ["registry", "openbao-user", "vault-projection-proof", "kubernetes", "postgres-wal"])
-@@ -1783,6 +1766,24 @@ data:
+@@ -1783,6 +1807,24 @@ data:
              exact_selector = json.dumps(peer, separators=(",", ":"), sort_keys=True)
              self.assertTrue(any(exact_selector in item["expression"] for item in admission["validations"]))
 
@@ -8401,7 +8757,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
      def test_vault_proxy_agent_has_only_the_body_key_and_init_only_identity(self):
          docs = self.render(self.install_vault_fixture(), release="iori")
          spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-@@ -1892,7 +1893,7 @@ data:
+@@ -1892,7 +1934,7 @@ data:
          self.assertIn(("Deployment", "iori-acl-controller"), native_docs)
          self.assertIn(("StatefulSet", "iori-gateway"), native_docs)
          self.assertEqual({name for kind, name in native_docs if kind in {"Job", "CronJob", "Pod"}},
@@ -8410,7 +8766,7 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
          human_docs = native_docs
          projected = json.loads(human_docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
          self.assertEqual(projected["vaultProjectionAuthority"]["humanProjection"], {
-@@ -1909,7 +1910,7 @@ data:
+@@ -1909,7 +1951,7 @@ data:
          self.assertEqual(writer["humanPrimaryClientIdFile"], "/run/iori/vault-projection-reconcile/human-primary-client-id")
          self.assertIn({"configMap": {"name": "iori-api-oauth-primary-receipt",
                                    "items": [{"key": "client-id", "path": "human-primary-client-id"}]}}, sources)
@@ -8419,6 +8775,104 @@ index a1c90c4d14b49e8477bab068df9ba510b593af7d..e61c48c70744d0f760f0d7dc04c1f4bb
              {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
               "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
              {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],
+@@ -2008,22 +2050,14 @@ data:
+         inputs["jwt-human-token-policies.json"] = json.dumps(json.loads(original["jwt-human-token-policies.json"]), indent=2)
+         self.render(values, release="iori", expected="the observed human JWT configuration differs from its published digests")
+
+-    def test_database_ingress_requires_published_wal_and_ready_proxy(self):
+-        values, _, admission, intake = self.install_wal_fixture()
+-        proxy = self.render(values)
+-        deployment = proxy["Deployment", "iori-proxy"]
++    def stage_wal_owner_for_api(self, owner, deployment, values):
+         deployment["metadata"]["generation"] = 1
+         deployment["status"] = {"observedGeneration": 1, "replicas": 1, "readyReplicas": 1,
+                                 "updatedReplicas": 1, "availableReplicas": 1}
+-        self.add_installed_resource("Deployment", deployment, "iori-proxy")
+-        self.add_installed_resource("Service", proxy["Service", "iori-wal-owner"], "iori-proxy")
+-        config = next(resource for (kind, name), resource in proxy.items()
+-                      if kind == "ConfigMap" and name.startswith("iori-proxy-config-"))
+-        self.add_installed_resource("ConfigMap", config, "iori-proxy")
+-
++        self.add_installed_resource("Deployment", deployment, owner)
+         # Isolate the exact consumer template from the API's unrelated TLS,
+         # Kaname and application startup material requirements.
+-        chart = Path(self.work.name) / "database-ingress"
++        chart = Path(self.work.name) / f"database-ingress-{owner}"
+         chart.mkdir()
+         (chart / "templates").mkdir()
+         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: database-ingress\nversion: 0.1.0\n")
+@@ -2037,7 +2071,17 @@ data:
+         values["vaultProjection"] = {"enabled": False}
+         values["postgresql"]["name"] = "iori-postgres"
+         values["walAdmission"]["name"] = "iori-mvp"
+-        kwargs = {"release": "iori-api", "chart": chart}
++        return {"release": "iori-api", "chart": chart}
++
++    def test_database_ingress_requires_published_wal_and_ready_proxy(self):
++        values, _, admission, intake = self.install_wal_fixture()
++        proxy = self.render(values)
++        deployment = proxy["Deployment", "iori-proxy"]
++        self.add_installed_resource("Service", proxy["Service", "iori-wal-owner"], "iori-proxy")
++        config = next(resource for (kind, name), resource in proxy.items()
++                      if kind == "ConfigMap" and name.startswith("iori-proxy-config-"))
++        self.add_installed_resource("ConfigMap", config, "iori-proxy")
++        kwargs = self.stage_wal_owner_for_api("iori-proxy", deployment, values)
+         self.render(values, expected="lacks the committed generation-one WAL admission", **kwargs)
+         admission["metadata"].update(generation=2, resourceVersion="12")
+         admission["spec"].update(active=True, generation="1",
+@@ -2055,9 +2099,52 @@ data:
+         deployment["status"]["readyReplicas"] = 0
+         self.render(values, expected="wait for the iori-proxy release", **kwargs)
+         deployment["status"]["readyReplicas"] = 1
++        template = deployment["spec"]["template"]
++        original = deepcopy(template["spec"])
++        for field, value, expected in (
++            ("args", original["containers"][0]["args"] + ["--wal-controller"], "wait for the iori-proxy release"),
++            ("args", original["containers"][0]["args"] + ["--wal-clients"], "wait for the iori-proxy release"),
++            ("volumeMounts", original["containers"][0]["volumeMounts"] + [original["containers"][1]["volumeMounts"][1]],
++             "materials belong only to iori-wal-controller"),
++            ("envFrom", [{"secretRef": {"name": "tls-iori-wal-observer-to-postgres-client"}}],
++             "materials belong only to iori-wal-controller"),
++        ):
++            with self.subTest(field=field, value=value):
++                template["spec"] = deepcopy(original)
++                template["spec"]["containers"][0][field] = value
++                self.render(values, expected=expected, **kwargs)
++        template["spec"] = deepcopy(original)
++        template["spec"]["initContainers"] = [{"name": "other", "args": ["kind-controller"]}]
++        self.render(values, expected="never to an init container", **kwargs)
++        template["spec"] = deepcopy(original)
++        volumes = {volume["name"]: volume for volume in template["spec"]["volumes"]}
++        volumes["postgres-wal"]["projected"]["sources"].append({"secret": {
++            "name": "tls-iori-wal-genesis-to-postgres-client", "items": [{"key": "tls.key", "path": "arbitrary.key"}],
++        }})
++        self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
++        template["spec"] = deepcopy(original)
++        template["spec"]["containers"][1]["args"].append("--wal-clients")
++        self.render(values, expected="wait for the iori-proxy release", **kwargs)
++        template["spec"] = original
+         config["data"]["config.json"] = '{"version":1,"listeners":[]}'
+         self.render(values, expected="immutable Helm-owned listener configuration", **kwargs)
+
++    def test_database_ingress_requires_the_standalone_wal_controller(self):
++        owner = "iori-wal-owner"
++        defaults, _, admission, intake = self.install_wal_fixture(owner=owner)
++        values = {key: defaults[key] for key in ("walOwner", "walAdmission", "postgresql")}
++        docs = self.render(values, release=owner)
++        deployment = docs["Deployment", owner]
++        values["proxy"] = {"enabled": False}
++        kwargs = self.stage_wal_owner_for_api(owner, deployment, values)
++        admission["metadata"].update(generation=2, resourceVersion="12")
++        admission["spec"].update(active=True, generation="1",
++                                 genesisIntakeIdentity=json.loads(intake["data"]["intake.json"])["identity"])
++        self.assertIn(("NetworkPolicy", "iori-postgres-clients"), self.render(values, **kwargs))
++        container = deployment["spec"]["template"]["spec"]["containers"][1]
++        container["readinessProbe"]["tcpSocket"]["port"] = 8443
++        self.render(values, expected="wait for the iori-wal-owner release", **kwargs)
++
+
+ if __name__ == "__main__":
+     unittest.main()
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
 index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..53f52367725df234263fb1e23275416f1e810bef 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
@@ -9241,7 +9695,7 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..53f52367725df234263fb1e23275416f
                patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
                patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser") as browser,
 diff --git a/deploy/iori/tests/unified_wal.py b/deploy/iori/tests/unified_wal.py
-index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3283923e1 100644
+index 8e66283f5e61998447f862001cc14a5626fcb643..147799024f91574d8fcb98166e6c4cebe4e8b535 100644
 --- a/deploy/iori/tests/unified_wal.py
 +++ b/deploy/iori/tests/unified_wal.py
 @@ -15,7 +15,10 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
@@ -9272,7 +9726,7 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
          self.server.requests.clear()
          docs = self.render(values, release="iori")
          # Server dry-run makes one ownership GET per rendered resource. Extra
-@@ -81,23 +91,80 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
+@@ -81,23 +91,101 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
              self.assertEqual(closed_policy["metadata"]["annotations"][identity_key], identity)
              api_pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
              self.assertEqual([container["name"] for container in api_pod["initContainers"]],
@@ -9290,11 +9744,16 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
 -                    self.assertTrue(config_map.get("optional"), "proxy startup must precede intake projection")
 -        material = next(volume for volume in proxy_pod["volumes"] if volume["name"] == "genesis-material")
 +        self.assertFalse(proxy_pod.get("initContainers"))
-+        proxy_container, = proxy_pod["containers"]
-+        wal_pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"] if assignment_controller else proxy_pod
-+        wal_controller, = wal_pod["containers"]
-+        self.assertIn("--wal-controller", wal_controller["args"])
-+        self.assertEqual("--wal-clients" in proxy_container["args"], api and not assignment_controller)
++        if assignment_controller:
++            proxy_container, = proxy_pod["containers"]
++            wal_pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
++            wal_controller, = wal_pod["containers"]
++            self.assertIn("--wal-controller", wal_controller["args"])
++            self.assertNotIn("--wal-clients", proxy_container["args"])
++        else:
++            wal_pod = proxy_pod
++            proxy_container, wal_controller = self.assert_local_wal_containers(
++                proxy_pod, "iori-proxy", values["walOwner"]["image"], database_clients=api)
 +        self.assertEqual("database-clients" in [m["name"] for m in wal_controller["volumeMounts"]], api)
 +        if api:
 +            migration = api_pod["initContainers"][-1]
@@ -9329,7 +9788,8 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
 +            self.assertEqual(set(listener_files), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
 +            self.assertFalse(any("serviceAccountToken" in s for s in listener_sources))
 +            self.assertEqual(proxy_container["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
-+            self.assertFalse({"genesis-material", "database-clients"} & {v["name"] for v in proxy_pod["volumes"]})
++            self.assertFalse({"genesis-material", "database-clients", "wal-control", "wal-observer"}
++                             & {v["name"] for v in proxy_pod["volumes"]})
 +            self.assertEqual(docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"], [])
 +            self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "postgres-wal", "protocol": "TCP"}])
 +            controller_egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
@@ -9355,15 +9815,30 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
 +            for kind in ("Role", "RoleBinding"):
 +                self.assertNotIn((kind, "iori-wal-admission-reader"), docs)
 +        else:
-+            self.assertNotIn("controllerObservations", listener)
-+            self.assertIn("kindInstallation", listener)
-+            self.assertIn("primary.dsn", listener_files)
-+            self.assertIn("observer.key", listener_files)
++            self.assertIs(listener["localController"], True)
++            self.assertEqual(set(listener), {"version", "installationId", "profile", "callerUri", "timeout", "listen",
++                                             "allowedCallers", "localController"})
++            self.assertEqual(set(listener_files), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
++            self.assertFalse(any("serviceAccountToken" in s for s in listener_sources))
++            observer_sources = next(v for v in wal_pod["volumes"] if v["name"] == "wal-observer")["projected"]["sources"]
++            observer_files = self.projected_files(observer_sources)
++            observer_kind, observer_name, observer_key = observer_files["observer.json"]
++            self.assertEqual((observer_kind, observer_key), ("configMap", "observer.json"))
++            observer_map = docs["ConfigMap", observer_name]
++            self.assertIs(observer_map["immutable"], True)
++            observer = json.loads(observer_map["data"][observer_key])
++            self.assertEqual(set(observer), {"version", "installationId", "profile", "timeout", "kindInstallation", "kubernetes", "postgres"})
++            self.assertEqual(observer["kindInstallation"], {
++                "cluster": "iori-postgres", "nodeName": proxy.WAL_NODE, "templateIdentity": identity,
++            })
++            self.assertEqual(observer_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "runtime-primary.dsn"))
++            self.assert_tls_aliases(observer_files, "tls-iori-wal-observer-to-postgres-client", "observer")
++            self.assertFalse({"tls.key", "tls.crt", "consumer.key"} & observer_files.keys())
 +            self.assertEqual(docs["RoleBinding", "iori-wal-admission-reader"]["subjects"][0]["name"], "iori-proxy")
 
          intake_role = docs["Role", "iori-wal-genesis-intake"]["rules"]
          self.assertEqual(intake_role, [{"apiGroups": [""], "resources": ["configmaps"],
-@@ -128,8 +195,12 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
+@@ -128,8 +216,12 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
              self.assertEqual(rule["resources"], [resource])
              self.assertEqual(rule["resourceNames"], [name])
              self.assertEqual(rule["operations"], ["UPDATE"])
@@ -9378,21 +9853,24 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
 +                               "UnifiedWALRender.test_unified_wal_proxy_and_migration",
 +                               "UnifiedWALRender.test_unified_wal_uses_existing_assignment_controller"))
 diff --git a/deploy/iori/tests/workload_observation.py b/deploy/iori/tests/workload_observation.py
-index b4e76a4481bc159fe2ea99b0506e7341c6935737..37c07f0e388e5af43cf4e6daef55b0780b501a38 100644
+index b4e76a4481bc159fe2ea99b0506e7341c6935737..9f76d19613deb33b9799a31b344a80ed56c49f6f 100644
 --- a/deploy/iori/tests/workload_observation.py
 +++ b/deploy/iori/tests/workload_observation.py
-@@ -32,7 +32,9 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
-         docs = self.render(self.observation_values(), release="iori")
+@@ -29,10 +29,10 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+         return values
+
+     def test_observer_mounts_both_listeners_on_the_existing_proxy(self):
+-        docs = self.render(self.observation_values(), release="iori")
++        values = self.observation_values()
++        docs = self.render(values, release="iori")
          spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-         self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
+-        self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
 -        self.assertEqual(spec["containers"][0]["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
-+        self.assertEqual(spec["containers"][0]["args"], [
-+            "proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller", "--wal-clients",
-+        ])
++        self.assert_local_wal_containers(spec, "iori-proxy", values["walOwner"]["image"], database_clients=True)
          volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
          profile, *sources = volume["projected"]["sources"]
          material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
-@@ -46,6 +48,21 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+@@ -46,6 +46,21 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
          self.assertEqual(installed["database"], {"dsnFile": f"{MOUNT}/readback.dsn", "caFile": f"{MOUNT}/postgres-ca.crt"})
          self.assertEqual(installed["fenceConfigFile"], "/var/run/iori/workload-fence-readback/config.json")
          self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
@@ -9414,7 +9892,7 @@ index b4e76a4481bc159fe2ea99b0506e7341c6935737..37c07f0e388e5af43cf4e6daef55b078
          for role, service, port, port_name, peers in (
              ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
              ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),
-@@ -79,6 +96,8 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+@@ -79,6 +94,8 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
              {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
          ])
          binding = docs["ClusterRoleBinding", "iori-workload-observer"]

@@ -98,7 +98,7 @@ func (c *vaultRouteConfiguration) installedPublicReferences() publicPinReference
 func (c *walOwnerConfiguration) installedPublicReferences() publicPinReferences {
 	r := publicPinReferences{installation: c.InstallationID}
 	if c.Profile != walauthority.ProfileKindSingleNode ||
-		(!c.ControllerObservations && (c.Kubernetes == nil || c.Kubernetes.Namespace != "prt-iori")) {
+		(!c.ControllerObservations && !c.LocalController) {
 		return r
 	}
 	roles := [...]struct{ role, serviceAccount, pin string }{

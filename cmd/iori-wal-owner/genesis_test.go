@@ -11,6 +11,7 @@ import (
 
 func TestOwnerRejectsOneShotKubernetesWrites(t *testing.T) {
 	for _, args := range [][]string{
+		{"bootstrap-closed", "--help"},
 		{"genesis", "--config", "/unused"},
 		{"genesis", "--config", "/unused", "--authorize-clients"},
 		{"database-clients", "--config", "/unused", "--open"},

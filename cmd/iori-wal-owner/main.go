@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,10 +17,9 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
-	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
-const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help"
+const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner kind-controller [--wal-clients]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -54,8 +52,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		open, listener = apiconfig.OpenWALOwner, "WAL owner"
 	case "kaname-history":
 		open, listener = openHistoryOwner, "Kaname registration history owner"
-	case "bootstrap-closed":
-		return bootstrapClosed(ctx, args, stdout, stderr)
+	case "kind-controller":
+		return runKindController(ctx, args, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -65,11 +63,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
 	modeUsage := "usage: iori-wal-owner " + mode + " --config PATH"
-	var walController bool
-	if mode == "postgres-wal" {
-		flags.BoolVar(&walController, "wal-controller", false, "reconcile the standalone Kind WAL installation")
-		modeUsage += " [--wal-controller]"
-	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, modeUsage)
 		return 0
@@ -77,13 +70,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, modeUsage)
 		return 2
 	}
-	serveOwner := func(ctx context.Context) error { return serve(ctx, open, *path, listener) }
-	var err error
-	if walController {
-		err = apiconfig.RunWithKindWALController(ctx, false, serveOwner)
-	} else {
-		err = serveOwner(ctx)
-	}
+	err := serve(ctx, open, *path, listener)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -91,34 +78,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func bootstrapClosed(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	const modeUsage = "usage: iori-wal-owner bootstrap-closed --origin HTTPS_IP_ORIGIN --ca-file PATH --token-file PATH --namespace NAMESPACE --name NAME --installation-id ID [--expected-uid UID] [--profile PROFILE]"
-	flags := flag.NewFlagSet("bootstrap-closed", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	var config apiconfig.ClosedWALBootstrapConfig
-	flags.StringVar(&config.Origin, "origin", "", "Kubernetes API origin with a literal IP address")
-	flags.StringVar(&config.CAFile, "ca-file", "", "protected Kubernetes API CA file")
-	flags.StringVar(&config.TokenFile, "token-file", "", "protected Kubernetes API token file")
-	flags.StringVar(&config.Namespace, "namespace", "", "namespace of the closed WAL admission")
-	flags.StringVar(&config.Name, "name", "", "name of the closed WAL admission")
-	flags.StringVar(&config.InstallationID, "installation-id", "", "expected installation ID")
-	flags.StringVar(&config.UID, "expected-uid", "", "known UID of the first closed WAL admission")
-	profile := flags.String("profile", "", "expected WAL admission profile (production or kind-single-node)")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, modeUsage)
+func runKindController(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	const syntax = "usage: iori-wal-owner kind-controller [--wal-clients]"
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		fmt.Fprintln(stdout, syntax)
 		return 0
-	} else if err != nil || flags.NArg() != 0 || config.Origin == "" || config.CAFile == "" || config.TokenFile == "" ||
-		config.Namespace == "" || config.Name == "" || config.InstallationID == "" {
-		fmt.Fprintln(stderr, modeUsage)
+	}
+	if len(args) > 1 || len(args) == 1 && args[0] != "--wal-clients" {
+		fmt.Fprintln(stderr, syntax)
 		return 2
 	}
-	config.Profile = walauthority.Profile(*profile)
-	receipt, err := apiconfig.VerifyInitialClosedWALAdmission(ctx, config)
-	if err == nil {
-		err = json.NewEncoder(stdout).Encode(receipt)
-	}
-	if err != nil {
-		fmt.Fprintf(stderr, "verify initial closed WAL admission: %v\n", err)
+	if err := apiconfig.RunLocalKindWALController(ctx, len(args) == 1); err != nil {
+		if err == context.Canceled && ctx.Err() == context.Canceled {
+			return 0
+		}
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	return 0

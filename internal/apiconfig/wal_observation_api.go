@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
@@ -20,22 +21,43 @@ const (
 )
 
 func (c walOwnerConfiguration) validateObservationSource() error {
-	if c.ControllerObservations {
-		if c.Profile != walauthority.ProfileKindSingleNode || c.Timeout.Value() != walObservationTimeout ||
-			c.Listen.Address != ":10443" || c.CallerURI != installationAPIProxyURI ||
-			c.Kubernetes != nil || c.Quorum != nil || c.KindInstallation != nil || c.Postgres != nil {
-			return errors.New("installed WAL API requires the controller as its only observation source")
+	backendConfigured := c.Kubernetes != nil || c.Quorum != nil || c.KindInstallation != nil || c.Postgres != nil
+	switch {
+	case c.LocalController:
+		if c.Profile != walauthority.ProfileKindSingleNode || c.ControllerObservations || backendConfigured {
+			return errors.New("local Kind WAL API requires the same-Pod controller as its only observation source")
 		}
-		return nil
-	}
-	if c.Profile == walauthority.ProfileKindSingleNode &&
-		(c.Postgres == nil || c.Kubernetes == nil || c.Postgres.CNPG == nil && c.KindInstallation == nil) {
-		return errors.New("kind-single-node WAL owner requires Kubernetes admission and CNPG observation")
-	}
-	if c.Postgres == nil {
+	case c.ControllerObservations:
+		if c.Profile != walauthority.ProfileKindSingleNode || c.Timeout.Value() != walObservationTimeout ||
+			c.Listen.Address != ":10443" || c.CallerURI != installationAPIProxyURI || backendConfigured {
+			return errors.New("installed WAL API requires the assignment controller as its only observation source")
+		}
+	case c.Profile == walauthority.ProfileKindSingleNode || c.KindInstallation != nil:
+		return errors.New("Kind WAL APIs require a separately running observation controller")
+	case c.Postgres == nil:
 		return errors.New("missing WAL PostgreSQL observation source")
 	}
 	return nil
+}
+
+func openLocalWALPublicationAPI(ctx context.Context, cfg walauthority.OwnerConfig, socket string) (http.Handler, func() error, error) {
+	live, cancel := context.WithCancel(ctx)
+	queue, err := controlpull.Listen(live, socket)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	closeQueue := func() error {
+		cancel()
+		return queue.Close()
+	}
+	api, err := walauthority.NewKindPublicationAPI(live, cfg, func(ctx context.Context, intent []byte) ([]byte, error) {
+		return queue.Exchange(ctx, intent, nil)
+	})
+	if err != nil {
+		return nil, nil, errors.Join(err, closeQueue())
+	}
+	return api, closeQueue, nil
 }
 
 // The proxy can only hand out a single request to a waiting, authenticated

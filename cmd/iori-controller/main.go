@@ -73,7 +73,7 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if admission {
 		err = serveAdmission(ctx, *path)
 	} else if walController {
-		err = apiconfig.RunWithKindWALController(ctx, true, func(ctx context.Context) error {
+		err = apiconfig.RunWithAssignmentWALController(ctx, func(ctx context.Context) error {
 			return reconcile(ctx, *path, readinessPath, installationPath)
 		})
 	} else {

@@ -95,11 +95,16 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
 
         proxy_pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertFalse(proxy_pod.get("initContainers"))
-        proxy_container, = proxy_pod["containers"]
-        wal_pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"] if assignment_controller else proxy_pod
-        wal_controller, = wal_pod["containers"]
-        self.assertIn("--wal-controller", wal_controller["args"])
-        self.assertEqual("--wal-clients" in proxy_container["args"], api and not assignment_controller)
+        if assignment_controller:
+            proxy_container, = proxy_pod["containers"]
+            wal_pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+            wal_controller, = wal_pod["containers"]
+            self.assertIn("--wal-controller", wal_controller["args"])
+            self.assertNotIn("--wal-clients", proxy_container["args"])
+        else:
+            wal_pod = proxy_pod
+            proxy_container, wal_controller = self.assert_local_wal_containers(
+                proxy_pod, "iori-proxy", values["walOwner"]["image"], database_clients=api)
         self.assertEqual("database-clients" in [m["name"] for m in wal_controller["volumeMounts"]], api)
         if api:
             migration = api_pod["initContainers"][-1]
@@ -134,7 +139,8 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             self.assertEqual(set(listener_files), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
             self.assertFalse(any("serviceAccountToken" in s for s in listener_sources))
             self.assertEqual(proxy_container["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
-            self.assertFalse({"genesis-material", "database-clients"} & {v["name"] for v in proxy_pod["volumes"]})
+            self.assertFalse({"genesis-material", "database-clients", "wal-control", "wal-observer"}
+                             & {v["name"] for v in proxy_pod["volumes"]})
             self.assertEqual(docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"], [])
             self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "postgres-wal", "protocol": "TCP"}])
             controller_egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
@@ -160,10 +166,25 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             for kind in ("Role", "RoleBinding"):
                 self.assertNotIn((kind, "iori-wal-admission-reader"), docs)
         else:
-            self.assertNotIn("controllerObservations", listener)
-            self.assertIn("kindInstallation", listener)
-            self.assertIn("primary.dsn", listener_files)
-            self.assertIn("observer.key", listener_files)
+            self.assertIs(listener["localController"], True)
+            self.assertEqual(set(listener), {"version", "installationId", "profile", "callerUri", "timeout", "listen",
+                                             "allowedCallers", "localController"})
+            self.assertEqual(set(listener_files), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
+            self.assertFalse(any("serviceAccountToken" in s for s in listener_sources))
+            observer_sources = next(v for v in wal_pod["volumes"] if v["name"] == "wal-observer")["projected"]["sources"]
+            observer_files = self.projected_files(observer_sources)
+            observer_kind, observer_name, observer_key = observer_files["observer.json"]
+            self.assertEqual((observer_kind, observer_key), ("configMap", "observer.json"))
+            observer_map = docs["ConfigMap", observer_name]
+            self.assertIs(observer_map["immutable"], True)
+            observer = json.loads(observer_map["data"][observer_key])
+            self.assertEqual(set(observer), {"version", "installationId", "profile", "timeout", "kindInstallation", "kubernetes", "postgres"})
+            self.assertEqual(observer["kindInstallation"], {
+                "cluster": "iori-postgres", "nodeName": proxy.WAL_NODE, "templateIdentity": identity,
+            })
+            self.assertEqual(observer_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "runtime-primary.dsn"))
+            self.assert_tls_aliases(observer_files, "tls-iori-wal-observer-to-postgres-client", "observer")
+            self.assertFalse({"tls.key", "tls.crt", "consumer.key"} & observer_files.keys())
             self.assertEqual(docs["RoleBinding", "iori-wal-admission-reader"]["subjects"][0]["name"], "iori-proxy")
 
         intake_role = docs["Role", "iori-wal-genesis-intake"]["rules"]

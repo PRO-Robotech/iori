@@ -29,6 +29,13 @@ func TestAuthorityOwnerModesRequireTheirOwnConfiguration(t *testing.T) {
 		want string
 	}{
 		{"help", []string{"--help"}, 0, usage},
+		{"controller help", []string{"kind-controller", "--help"}, 0, "kind-controller [--wal-clients]"},
+		{"controller fixed configuration", []string{"kind-controller", "--config", walConfig}, 2, "kind-controller [--wal-clients]"},
+		{"controller rejects duplicate flag", []string{"kind-controller", "--wal-clients", "--wal-clients"}, 2, "kind-controller [--wal-clients]"},
+		{"controller rejects mixed modes", []string{"kind-controller", "postgres-wal"}, 2, "kind-controller [--wal-clients]"},
+		{"owner rejects controller", []string{"postgres-wal", "--config", walConfig, "--wal-controller"}, 2, "postgres-wal --config PATH"},
+		{"default rejects controller", []string{"--config", walConfig, "--wal-controller"}, 2, "postgres-wal --config PATH"},
+		{"owner rejects client ingress", []string{"postgres-wal", "--config", walConfig, "--wal-clients"}, 2, "postgres-wal --config PATH"},
 		{"WAL help", []string{"postgres-wal", "--help"}, 0, "postgres-wal --config PATH"},
 		{"history help", []string{"kaname-history", "--help"}, 0, "kaname-history --config PATH"},
 		{"WAL mode", []string{"postgres-wal", "--config", missingConfig}, 1, "could not read trusted WAL owner configuration"},

@@ -42,7 +42,7 @@ func (c genesisConfig) observationBackend(pinned genesisIntake) (walOwnerConfigu
 	}
 	profile := walOwnerConfiguration{
 		InstallationID: c.InstallationID, Profile: walauthority.ProfileKindSingleNode,
-		Timeout: Duration(walObservationTimeout), expectedIntake: &pinned,
+		Timeout: Duration(walObservationTimeout), expectedIntake: &pinned, assignmentController: true,
 		Kubernetes:       &walOwnerKubernetes{Origin: c.Origin, CAFile: c.CAFile, TokenFile: c.TokenFile, Namespace: c.Namespace, Name: c.Admission},
 		KindInstallation: &walOwnerKindInstallation{Cluster: c.Cluster, NodeName: c.NodeName, TemplateIdentity: c.TemplateIdentity},
 		Postgres: &walOwnerPostgres{

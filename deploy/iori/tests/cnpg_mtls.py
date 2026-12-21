@@ -214,17 +214,20 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         })
         pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertFalse(pod.get("initContainers"))
-        self.assertIn("--wal-controller", pod["containers"][0]["args"])
-        self.assertIn("genesis-material", [mount["name"] for mount in pod["containers"][0]["volumeMounts"]])
+        self.assert_local_wal_containers(pod, "iori-proxy", fixture.IMAGE)
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        listener_sources = volumes["postgres-wal"]["projected"]["sources"]
+        self.assertEqual(set(self.projected_files(listener_sources)), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
+        self.assertFalse(any("serviceAccountToken" in source for source in listener_sources))
         connections = resources["ConfigMap", "iori-wal-postgres-connections"]
         self.assertTrue(connections["immutable"])
-        for volume_name, phase, mount in (("postgres-wal", "runtime", "wal-owner"),
+        for volume_name, phase, mount in (("wal-observer", "runtime", "wal-owner"),
                                           ("genesis-material", "genesis", "wal-genesis")):
             with self.subTest(phase=phase):
                 sources = volumes[volume_name]["projected"]["sources"]
                 secrets = {source["secret"]["name"]: source["secret"].get("items")
                            for source in sources if "secret" in source}
+                self.assertNotIn("tls-iori-proxy-server", secrets)
                 self.assertEqual(secrets["tls-iori-postgres-server"], [{"key": "tls.crt", "path": "postgres-server.crt"}])
                 self.assertEqual(secrets["tls-iori-postgres-replication-client"], [
                     {"key": "tls.crt", "path": "postgres-replication.crt"},

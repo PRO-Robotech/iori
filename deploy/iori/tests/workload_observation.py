@@ -29,12 +29,10 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         return values
 
     def test_observer_mounts_both_listeners_on_the_existing_proxy(self):
-        docs = self.render(self.observation_values(), release="iori")
+        values = self.observation_values()
+        docs = self.render(values, release="iori")
         spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
-        self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
-        self.assertEqual(spec["containers"][0]["args"], [
-            "proxy", "--config", "/var/run/iori/proxy/config.json", "--wal-controller", "--wal-clients",
-        ])
+        self.assert_local_wal_containers(spec, "iori-proxy", values["walOwner"]["image"], database_clients=True)
         volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
         profile, *sources = volume["projected"]["sources"]
         material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
