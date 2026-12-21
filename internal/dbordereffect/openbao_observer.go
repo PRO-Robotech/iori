@@ -105,6 +105,8 @@ type OpenBaoBindingRead struct {
 	DSNHash             string
 	CreatedAt           time.Time
 	MeasuredAt          time.Time
+
+	PublishedMaterialDigest string `json:",omitempty"`
 }
 
 // OpenBaoBindingObserverConfig supplies independently enrolled authority ports.
@@ -228,6 +230,7 @@ func (o *OpenBaoBindingObserver) ObserveApplied(ctx context.Context, order dbord
 	checkedAt := time.Now()
 	if err != nil || ctx.Err() != nil || live.Query != readQuery || live.Enrollment != issuance.Enrollment ||
 		(o.cfg.EnvironmentScoped && (!checkedAt.Before(live.ValidUntil) || live.ValidUntil.After(live.MeasuredAt.Add(maxOpenBaoBindingTTL)))) ||
+		(!o.cfg.EnvironmentScoped && live.PublishedMaterialDigest != "") ||
 		!matchesBindingRead(live, audit, intent, started, checkedAt, o.cfg.AuditClockUncertainty) {
 		return result, ErrUnresolvedOpenBaoBinding
 	}
@@ -289,6 +292,7 @@ func matchesBindingRead(live OpenBaoBindingRead, audit auditedOpenBaoBinding, in
 	}
 	return live.Version == "1" && live.CurrentVersion == "1" && live.DeletionTime.IsZero() && !live.Destroyed && live.CredentialsVerified &&
 		live.PayloadDigest == intent.BindingPayloadDigest && createdMatches &&
+		(live.PublishedMaterialDigest == "" || workloaddelivery.ValidMaterialDigest(live.PublishedMaterialDigest)) &&
 		live.CAHash == audit.caHash && live.DSNHash == audit.dsnHash &&
 		!live.MeasuredAt.Before(started) && !live.MeasuredAt.After(checkedAt) &&
 		!live.CreatedAt.IsZero() && !live.CreatedAt.Before(audit.requestedAt.Add(-skew)) &&
@@ -309,5 +313,6 @@ func bindingAppliedOutcome(dispatch dborderowner.EffectDispatch, query OpenBaoBi
 	}
 	witness, _ := json.Marshal(fields)
 	return dborderowner.EffectOutcome{Intent: dispatch.Permit.Intent, PermitID: dispatch.Permit.ID, RequestID: dispatch.RequestID,
-		Disposition: dborderowner.EffectApplied, NativeDigest: domainDigest("iori/database/openbao/initial-applied/v1", witness)}
+		Disposition: dborderowner.EffectApplied, NativeDigest: domainDigest("iori/database/openbao/initial-applied/v1", witness),
+		PublishedMaterialDigest: live.PublishedMaterialDigest}
 }

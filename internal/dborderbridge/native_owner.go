@@ -74,6 +74,7 @@ type NativeOpenBaoAuthorities struct {
 	IssuanceVerificationKey ed25519.PublicKey
 	ConfirmAuditEnrollment  func(context.Context, dbordereffect.OpenBaoBindingEnrollmentReadback) (time.Time, error)
 	SignOutcome             func(context.Context, dbordereffect.OpenBaoBindingObservation) ([]byte, error)
+	ConfirmPublishedBinding dbordereffect.ConfirmCNPGPublishedBinding
 }
 
 // NativeOwner exposes protected write-side entry points. The metadata listener
@@ -368,6 +369,7 @@ func openNativeBindingObserver(cfg NativeOpenBaoAuthorities, registry *dborderow
 		return result, nil
 	}
 	current.ExpectedBinding, current.ResolvePlan, current.Material = registry.ExpectedBinding, resolveFrozen, material
+	current.BindPublishedMaterial = cfg.ConfirmPublishedBinding != nil
 	reader, err := dbordereffect.NewOpenBaoCurrentBindingReader(current)
 	if err != nil {
 		return nil, err

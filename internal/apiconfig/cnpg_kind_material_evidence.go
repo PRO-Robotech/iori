@@ -17,9 +17,10 @@ import (
 )
 
 type cnpgKindMaterialQuery struct {
-	Order     dborderowner.EffectOrder        `json:"order"`
-	Query     dbordereffect.CNPGMaterialQuery `json:"query"`
-	Challenge string                          `json:"challenge"`
+	Order     dborderowner.EffectOrder                   `json:"order"`
+	Query     dbordereffect.CNPGMaterialQuery            `json:"query"`
+	Challenge string                                     `json:"challenge"`
+	Published *dbordereffect.CNPGPublishedBindingRequest `json:"published,omitempty"`
 }
 
 func (q cnpgKindMaterialQuery) target() (dbordereffect.CNPGMaterialTarget, error) {
@@ -40,6 +41,10 @@ func (q cnpgKindMaterialQuery) valid(scope cnpgAuditNamespaceFile) bool {
 		q.Query.Namespace.Namespace != scope.Name || q.Query.Namespace.NamespaceUID != scope.UID {
 		return false
 	}
+	if q.Published != nil && (!q.Published.Valid() || q.Published.Order != q.Order || q.Published.Material != q.Query ||
+		q.Published.ObservationID == q.Challenge) {
+		return false
+	}
 	_, err := q.target()
 	return err == nil
 }
@@ -51,6 +56,7 @@ type cnpgKindMaterialEvidence struct {
 	Source    dbordereffect.CNPGMaterialSourceProof    `json:"source"`
 	Approval  dbordereffect.CNPGMaterialWriterApproval `json:"approval"`
 	Signature []byte                                   `json:"signature"`
+	Published *dbordereffect.CNPGPublishedBindingProof `json:"published,omitempty"`
 }
 
 type readCNPGKindMaterialEvidence func(context.Context, dborderowner.EffectOrder, dbordereffect.CNPGMaterialQuery) (cnpgKindMaterialEvidence, error)
@@ -89,13 +95,25 @@ func (q cnpgKindQualificationSelector) acceptsMaterial(proof cnpgKindMaterialEvi
 	if err != nil || source != proof.Source {
 		return false
 	}
+	if (q.Material.Published == nil) != (proof.Published == nil) {
+		return false
+	}
+	if proof.Published != nil {
+		publishedSource := proof.Published.Source
+		publishedSource.ObservedAt, publishedSource.ValidUntil = source.ObservedAt, source.ValidUntil
+		if publishedSource != source || !proof.Published.Confirms(*q.Material.Published, source.ObservedAt) ||
+			proof.Published.Source.ValidUntil.After(q.ExpiresAt) || proof.Published.Source.ValidUntil.After(proof.Approval.ValidUntil) {
+			return false
+		}
+	}
 	message, err := cnpgKindMaterialEvidenceMessage(q, proof)
 	return err == nil && ed25519.Verify(key, message, proof.Signature)
 }
 
 func (r *cnpgKindReader) captureInstalledMaterial(ctx context.Context, selector cnpgKindQualificationSelector) (cnpgKindMaterialEvidence, error) {
 	var empty cnpgKindMaterialEvidence
-	if selector.Material == nil || !r.audit.armed(ctx) {
+	broker := r.audit.migrationBroker
+	if selector.Material == nil || (selector.Material.Published != nil && (broker == nil || broker.peer == nil)) || !r.audit.armed(ctx) {
 		return empty, dborderowner.ErrDenied
 	}
 	pins, err := r.enrolled()
@@ -115,6 +133,12 @@ func (r *cnpgKindReader) captureInstalledMaterial(ctx context.Context, selector 
 	if err != nil || ctx.Err() != nil || !r.audit.armed(ctx) {
 		return empty, dborderowner.ErrUnavailable
 	}
+	if selector.Material.Published != nil {
+		actor, err := broker.peer.guardActor(ctx, cnpgKindQualifierAccountPath)
+		if err != nil || result.Published == nil || result.Published.Source.Reader != actor || ctx.Err() != nil {
+			return empty, dborderowner.ErrDenied
+		}
+	}
 	body, err := cnpgKindMaterialEvidenceMessage(selector, result)
 	if err != nil {
 		return empty, err
@@ -128,16 +152,28 @@ func (p databaseQualificationCaptureEnrollment) readMaterialEvidence(ctx context
 ) (cnpgKindMaterialEvidence, error) {
 	var result cnpgKindMaterialEvidence
 	request := cnpgMaterialRequest{Version: 1, Order: query.Order, Query: query.Query, Challenge: query.Challenge}
-	err := p.observeMaterial(ctx, audit, cfg, request, func(ctx context.Context, observed cnpgMaterialObservation, _ *dbordereffect.CNPGMaterialReader) error {
+	err := p.observeMaterial(ctx, audit, cfg, request, func(ctx context.Context, observed cnpgMaterialObservation, reader *dbordereffect.CNPGMaterialReader) error {
 		source, err := observed.current.SourceProof(query.Order, observed.plan.Digest, observed.target, query.Query)
 		if err != nil {
 			return err
 		}
 		approval, err := observed.confirmWriters(ctx, audit, source, provenance)
-		if err == nil {
-			result = cnpgKindMaterialEvidence{Current: observed.current, Source: source, Approval: approval}
+		if err != nil {
+			return err
 		}
-		return err
+		result = cnpgKindMaterialEvidence{Current: observed.current, Source: source, Approval: approval}
+		if query.Published == nil {
+			return nil
+		}
+		if observed.plan.Digest != query.Published.ProviderPlanDigest {
+			return dborderowner.ErrDenied
+		}
+		proof, err := observeCNPGPublishedBinding(ctx, audit, query, reader, observed, source, approval, provenance)
+		if err != nil {
+			return err
+		}
+		result.Published = &proof
+		return nil
 	})
 	if err != nil {
 		return cnpgKindMaterialEvidence{}, err
@@ -145,25 +181,83 @@ func (p databaseQualificationCaptureEnrollment) readMaterialEvidence(ctx context
 	return result, nil
 }
 
+func observeCNPGPublishedBinding(ctx context.Context, audit *cnpgAuditCutAuthority, query cnpgKindMaterialQuery,
+	reader *dbordereffect.CNPGMaterialReader, observed cnpgMaterialObservation, source dbordereffect.CNPGMaterialSourceProof,
+	approval dbordereffect.CNPGMaterialWriterApproval, provenance cnpgMaterialProvenance,
+) (dbordereffect.CNPGPublishedBindingProof, error) {
+	var empty dbordereffect.CNPGPublishedBindingProof
+	_, ok := ctx.Deadline()
+	if !ok || query.Published == nil || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	source.ValidUntil = earliestAssignmentOpenBaoV2Time(ctx, approval.ValidUntil)
+	if !observed.current.RuntimeRole.PasswordExpiry.IsZero() {
+		source.ValidUntil = earliestAssignmentOpenBaoV2Time(ctx, source.ValidUntil, observed.current.RuntimeRole.PasswordExpiry)
+	}
+	material, err := reader.ReadSecrets(ctx, source.SecretQuery())
+	defer clear(material.Password)
+	if err != nil || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	identity, until, err := dbordereffect.VerifyCNPGPublishedBindingMaterial(ctx, source, material)
+	if err != nil {
+		return empty, err
+	}
+	current, err := reader.ReadCurrent(ctx, query.Query)
+	if err != nil || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	current.MeasuredAt = observed.current.MeasuredAt
+	if current != observed.current {
+		return empty, dborderowner.ErrDenied
+	}
+	checked, err := observed.confirmWriters(ctx, audit, source, provenance)
+	if err != nil || checked.AccountPKI != approval.AccountPKI || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	source.ObservedAt, source.ValidUntil = time.Now().UTC(), earliestAssignmentOpenBaoV2Time(ctx, until, checked.ValidUntil)
+	return dbordereffect.CNPGPublishedBindingProof{Request: *query.Published, Source: source, SQL: identity}, nil
+}
+
 func newCNPGKindMaterialEvidenceReader(client cnpgKindQualificationCall, key ed25519.PublicKey, qualifier string) readCNPGKindMaterialEvidence {
 	return func(ctx context.Context, order dborderowner.EffectOrder, query dbordereffect.CNPGMaterialQuery) (cnpgKindMaterialEvidence, error) {
-		var empty cnpgKindMaterialEvidence
-		nonce, err := uuid.NewRandom()
-		if err != nil {
-			return empty, dborderowner.ErrUnavailable
-		}
-		deadline := time.Now().Add(cnpgKindQualificationLifetime).UTC().Truncate(time.Microsecond)
-		ctx, cancel := context.WithDeadline(ctx, deadline)
-		defer cancel()
-		selector := cnpgKindQualificationSelector{ExpiresAt: deadline,
-			Material: &cnpgKindMaterialQuery{Order: order, Query: query, Challenge: nonce.String()}}
-		reply, err := readCNPGKindQualificationResponse(ctx, client, &selector)
-		if err != nil {
-			return empty, err
-		}
-		if reply.Material == nil || reply.Metadata != nil || reply.Capture != nil || !selector.acceptsMaterial(*reply.Material, key, qualifier, time.Now()) {
-			return empty, dborderowner.ErrDenied
-		}
-		return *reply.Material, nil
+		return readCNPGKindMaterialSelection(ctx, client, key, qualifier, order, query, nil)
 	}
+}
+
+func newCNPGKindPublishedBindingReader(client cnpgKindQualificationCall, key ed25519.PublicKey, qualifier string) dbordereffect.ConfirmCNPGPublishedBinding {
+	return func(ctx context.Context, q dbordereffect.CNPGPublishedBindingRequest) (dbordereffect.CNPGPublishedBindingProof, error) {
+		proof, err := readCNPGKindMaterialSelection(ctx, client, key, qualifier, q.Order, q.Material, &q)
+		if err != nil || proof.Published == nil {
+			return dbordereffect.CNPGPublishedBindingProof{}, dborderowner.ErrUnavailable
+		}
+		return *proof.Published, nil
+	}
+}
+
+func readCNPGKindMaterialSelection(ctx context.Context, client cnpgKindQualificationCall, key ed25519.PublicKey, qualifier string,
+	order dborderowner.EffectOrder, query dbordereffect.CNPGMaterialQuery, published *dbordereffect.CNPGPublishedBindingRequest,
+) (cnpgKindMaterialEvidence, error) {
+	var empty cnpgKindMaterialEvidence
+	nonce, err := uuid.NewRandom()
+	if err != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	window := cnpgKindQualificationLifetime
+	if published != nil {
+		window = dborderowner.DatabaseProviderProbeLifetime
+	}
+	deadline := earliestAssignmentOpenBaoV2Time(ctx, time.Now().Add(window)).Truncate(time.Microsecond)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	selector := cnpgKindQualificationSelector{ExpiresAt: deadline,
+		Material: &cnpgKindMaterialQuery{Order: order, Query: query, Challenge: nonce.String(), Published: published}}
+	reply, err := readCNPGKindQualificationResponse(ctx, client, &selector)
+	if err != nil {
+		return empty, err
+	}
+	if reply.Material == nil || reply.Metadata != nil || reply.Capture != nil || !selector.acceptsMaterial(*reply.Material, key, qualifier, time.Now()) {
+		return empty, dborderowner.ErrDenied
+	}
+	return *reply.Material, nil
 }

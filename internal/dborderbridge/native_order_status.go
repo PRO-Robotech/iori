@@ -212,6 +212,7 @@ func (r nativeOrderStatusReader) confirmLiveDatabaseBinding(ctx context.Context,
 		observation.Destroyed || !observation.DeletionTime.IsZero() || !observation.CredentialsVerified ||
 		!workloaddelivery.ValidMaterialDigest(snapshot.BindingPayloadDigest) ||
 		subtle.ConstantTimeCompare([]byte(observation.PayloadDigest), []byte(snapshot.BindingPayloadDigest)) != 1 ||
+		observation.PublishedMaterialDigest != snapshot.BindingPublishedMaterialDigest ||
 		observation.MeasuredAt.Before(started) || !dborderstatus.FreshWindow(observation.MeasuredAt, now, observation.ValidUntil) {
 		return nativeBindingObservation{}, dborderowner.ErrUnavailable
 	}
@@ -224,7 +225,7 @@ func sameNativeOrderStatus(first, last dborderowner.ProviderOrderStatus) bool {
 		equalStatusFact(first.Order.Resources, last.Order.Resources) &&
 		equalStatusFact(first.Order.Publication, last.Order.Publication) &&
 		first.Stopped == last.Stopped && first.FrozenPlan.Digest == last.FrozenPlan.Digest &&
-		first.BindingPayloadDigest == last.BindingPayloadDigest
+		first.BindingPayloadDigest == last.BindingPayloadDigest && first.BindingPublishedMaterialDigest == last.BindingPublishedMaterialDigest
 }
 
 func equalStatusFact[T comparable](first, last *T) bool {

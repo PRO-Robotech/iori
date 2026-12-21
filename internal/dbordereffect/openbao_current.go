@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -112,6 +113,11 @@ type OpenBaoCurrentConfig struct {
 	IssueMetadata     IssueOpenBaoCurrentCredential
 	HashAudit         func(context.Context, OpenBaoCurrentHashQuery) (OpenBaoCurrentHashes, error)
 	Material          *CNPGMaterialAuthority
+
+	ConfirmPublished                ConfirmCNPGPublishedBinding
+	ObservePublished                func(CNPGPublishedBindingProof)
+	BindPublishedMaterial           bool
+	ExpectedPublishedMaterialDigest string
 }
 
 type readApprovedOpenBaoMaterial func(context.Context, dborderowner.EffectOrder, string) (OpenBaoBindingValues, CNPGMaterialSourceProof, error)
@@ -150,7 +156,10 @@ func newOpenBaoCurrentBindingReader(cfg OpenBaoCurrentConfig, readMaterial readA
 		!jwsv1.ValidID(cfg.Audit.NamespaceID) || (vault.Namespace == "") != (cfg.Audit.NamespaceID == "root") ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Timeout <= 0 || !distinctOpenBaoCurrentRoles(cfg) ||
 		cfg.ExpectedBinding == nil || cfg.ResolvePlan == nil || cfg.AttestSource == nil || cfg.IssueValues == nil ||
-		cfg.IssueMetadata == nil || cfg.HashAudit == nil || readMaterial == nil {
+		cfg.IssueMetadata == nil || cfg.HashAudit == nil || readMaterial == nil ||
+		(cfg.BindPublishedMaterial && (!cfg.EnvironmentScoped || cfg.ConfirmPublished != nil)) ||
+		(cfg.ConfirmPublished != nil && (!cfg.EnvironmentScoped || !workloaddelivery.ValidMaterialDigest(cfg.ExpectedPublishedMaterialDigest))) ||
+		(cfg.ConfirmPublished == nil && cfg.ExpectedPublishedMaterialDigest != "") {
 		return nil, dborderowner.ErrInvalid
 	}
 	parsed, err := url.Parse(origin)
@@ -209,7 +218,43 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	}
 	ctx, cancelSource := context.WithDeadline(ctx, source.ExpiresAt)
 	defer cancelSource()
+	var pending *errgroup.Group
+	var published CNPGPublishedBindingProof
+	var request CNPGPublishedBindingRequest
+	requestedAt := time.Now()
+	if r.cfg.ConfirmPublished != nil {
+		if r.cfg.Material == nil {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+		cfg := r.cfg.Material.cfg
+		facts, err := cfg.ReadOrder(ctx, query.Order)
+		if err != nil || ctx.Err() != nil {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+		material, ok := materialQuery(cfg.Namespace, query.Order, providerPlan, facts)
+		if !ok {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+		request = CNPGPublishedBindingRequest{Order: query.Order, ProviderPlanDigest: providerPlan,
+			ObservationID: observationID.String(), Material: material}
+		if !request.Valid() {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+		work, stop := context.WithCancel(ctx)
+		var read context.Context
+		pending, read = errgroup.WithContext(work)
+		pending.Go(func() error {
+			var err error
+			published, err = r.cfg.ConfirmPublished(read, request)
+			return err
+		})
+		defer func() {
+			stop()
+			_ = pending.Wait()
+		}()
+	}
 	probe := r.probes(query, observationID.String(), source.ServerSPKI)
+	defer probe.client.CloseIdleConnections()
 	before, firstID, err := probe.readMetadata(ctx, OpenBaoMetadataBefore)
 	if err != nil {
 		return none, ErrUnresolvedOpenBaoBinding
@@ -220,11 +265,33 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	if err != nil || firstID == valuesID || physical != before.VersionCreated {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
-	payload, native, err := r.verifyMaterial(ctx, query.Order, providerPlan, descriptor.TargetDigest, values)
-	if err != nil {
-		return none, ErrUnresolvedOpenBaoBinding
+	var payload string
+	var native CNPGMaterialSourceProof
+	if pending == nil {
+		payload, native, err = r.verifyMaterial(ctx, query.Order, providerPlan, descriptor.TargetDigest, values)
+		if err != nil {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+	} else {
+		if pending.Wait() != nil || !published.Confirms(request, requestedAt) ||
+			!r.cfg.Material.confirmPublishedSource(ctx, published) {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+		body, err := bindingBody(values)
+		defer clear(body)
+		if err != nil {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+		payload, native = r.binding.payloadDigest(descriptor.TargetDigest, body), published.Source
 	}
 	createdAt := auditTime(physical)
+	var materialDigest string
+	if r.cfg.BindPublishedMaterial || pending != nil {
+		materialDigest, err = publishedBindingMaterialDigest(native, createdAt)
+		if err != nil || (pending != nil && materialDigest != r.cfg.ExpectedPublishedMaterialDigest) {
+			return none, ErrUnresolvedOpenBaoBinding
+		}
+	}
 	hashQuery := OpenBaoCurrentHashQuery{Read: query, ObservationID: observationID.String(), Role: r.cfg.AuditHashRole,
 		NativeRead: OpenBaoCurrentAuditRead{RequestID: valuesID, ReaderUID: r.cfg.ValuesRole.UID, DeviceEpoch: query.Source.DeviceEpoch,
 			BeganAt: valuesBegan, ReceivedAt: valuesReceived}}
@@ -251,10 +318,13 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	if !r.cfg.EnvironmentScoped {
 		until = time.Time{}
 	}
+	if pending != nil && r.cfg.ObservePublished != nil {
+		r.cfg.ObservePublished(published)
+	}
 	return OpenBaoBindingRead{Query: query, Version: "1", CurrentVersion: "1", CredentialsVerified: true,
 		PayloadDigest: payload, CreatedTimeHash: hashes.CreatedTimeHash, CAHash: hashes.CAHash, DSNHash: hashes.DSNHash,
 		CreatedAt: createdAt.UTC(), MeasuredAt: measuredAt.UTC(), Enrollment: currentSource.Enrollment, ValidUntil: until.UTC(),
-		NativeAuditReadID: hashQuery.NativeRead.RequestID}, nil
+		NativeAuditReadID: hashQuery.NativeRead.RequestID, PublishedMaterialDigest: materialDigest}, nil
 }
 
 func (h OpenBaoCurrentHashes) matchesCreation(expected time.Time) bool {

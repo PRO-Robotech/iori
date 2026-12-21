@@ -15,17 +15,21 @@ import (
 )
 
 type cnpgKindQualificationWorker struct {
-	ready    func() bool
-	open     func() (cnpgKindQualificationCall, error)
-	capture  func(context.Context, dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error)
-	metadata func(context.Context, cnpgKindQualificationSelector) (cnpgKindTLSMetadataProof, error)
-	material func(context.Context, cnpgKindQualificationSelector) (cnpgKindMaterialEvidence, error)
+	pollPublished bool
+	ready         func() bool
+	open          func() (cnpgKindQualificationCall, error)
+	capture       func(context.Context, dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error)
+	metadata      func(context.Context, cnpgKindQualificationSelector) (cnpgKindTLSMetadataProof, error)
+	material      func(context.Context, cnpgKindQualificationSelector) (cnpgKindMaterialEvidence, error)
 }
 
 func (w cnpgKindQualificationWorker) run(ctx context.Context) error {
 	var client cnpgKindQualificationCall
 	for ctx.Err() == nil {
 		delay := time.Second
+		if w.pollPublished {
+			delay = cnpgKindGuardPoll
+		}
 		if w.ready() {
 			if client == nil {
 				client, _ = w.open()

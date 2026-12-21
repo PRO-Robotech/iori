@@ -16,11 +16,12 @@ import (
 // writer. A publication includes the exact applied binding payload and plan
 // for verifying its live version. It never supplies credentials.
 type ProviderOrderStatus struct {
-	Order                Order
-	WAL                  store.WALApproval
-	FrozenPlan           FrozenEffectPlan
-	BindingPayloadDigest string
-	Stopped              bool
+	Order                          Order
+	WAL                            store.WALApproval
+	FrozenPlan                     FrozenEffectPlan
+	BindingPayloadDigest           string
+	BindingPublishedMaterialDigest string
+	Stopped                        bool
 }
 
 // ReadProviderOrderStatus returns the accepted order before or after physical
@@ -93,6 +94,7 @@ func (s *Store) readProviderStatusSnapshot(ctx context.Context, tx pgx.Tx, accep
 		return ProviderOrderStatus{}, ErrUnavailable
 	}
 	result.FrozenPlan, result.BindingPayloadDigest = frozen, dispatch.Permit.Intent.BindingPayloadDigest
+	result.BindingPublishedMaterialDigest = resolution.Outcome.PublishedMaterialDigest
 	return result, nil
 }
 

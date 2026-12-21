@@ -248,6 +248,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	a.kindGrants = reader.grants
 	if os.Getenv(kindidentity.CNPGMigrationHolderEnabledEnv) == "true" {
 		a.migrationBroker = &cnpgKindMigrationBrokerWorker{reader: reader, peer: k, keys: keys}
+		a.qualification.pollPublished = true
 	}
 	ops := ownerHTTPServer(":18081", nil, cnpgKindAuditTimeout)
 	ops.Handler = http.HandlerFunc(a.serveOps)

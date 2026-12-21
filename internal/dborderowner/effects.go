@@ -179,11 +179,17 @@ const (
 // rejection requires independent evidence that an admitted request cannot later
 // take effect. Timeout and resource absence alone do not establish rejection.
 type EffectOutcome struct {
-	Intent       EffectIntent
-	PermitID     string
-	RequestID    string
-	Disposition  EffectDisposition
-	NativeDigest string
+	Intent                  EffectIntent
+	PermitID                string
+	RequestID               string
+	Disposition             EffectDisposition
+	NativeDigest            string
+	PublishedMaterialDigest string `json:",omitempty"`
+}
+
+func (o EffectOutcome) validPublishedMaterial() bool {
+	return o.PublishedMaterialDigest == "" || (o.Intent.Operation == CreateBinding && o.Disposition == EffectApplied &&
+		workloaddelivery.ValidMaterialDigest(o.PublishedMaterialDigest))
 }
 
 type EffectResolution struct {
@@ -482,7 +488,7 @@ func (f *EffectFence) Resolve(ctx context.Context, outcome EffectOutcome, proof 
 		return EffectResolution{}, err
 	}
 	if !outcome.Intent.valid() || !jwsv1.ValidJTI(outcome.PermitID) || !jwsv1.ValidJTI(outcome.RequestID) ||
-		!workloaddelivery.ValidMaterialDigest(outcome.NativeDigest) ||
+		!workloaddelivery.ValidMaterialDigest(outcome.NativeDigest) || !outcome.validPublishedMaterial() ||
 		(outcome.Disposition != EffectApplied && outcome.Disposition != EffectRejected) {
 		return EffectResolution{}, ErrInvalid
 	}
@@ -505,9 +511,9 @@ func (f *EffectFence) Resolve(ctx context.Context, outcome EffectOutcome, proof 
 			return EffectResolution{}, ErrDenied
 		}
 		const insert = `INSERT INTO iori_db_order.effect_resolutions (` + scopeColumns + `, attempt_id, operation,
-			disposition, native_digest, proof_digest)
-			VALUES ($1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10) ON CONFLICT DO NOTHING`
-		args := append(attemptArgs(accepted), string(outcome.Intent.Operation), string(outcome.Disposition), outcome.NativeDigest, evidence)
+			disposition, native_digest, proof_digest, published_material_digest)
+			VALUES ($1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,NULLIF($11,'')) ON CONFLICT DO NOTHING`
+		args := append(attemptArgs(accepted), string(outcome.Intent.Operation), string(outcome.Disposition), outcome.NativeDigest, evidence, outcome.PublishedMaterialDigest)
 		if _, err := tx.Exec(ctx, insert, args...); err != nil {
 			return EffectResolution{}, err
 		}
@@ -679,19 +685,20 @@ func readEffectDispatch(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, 
 }
 
 func readEffectResolution(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, dispatch EffectDispatch) (*EffectResolution, error) {
-	const query = `SELECT disposition, native_digest, proof_digest, resolved_at
+	const query = `SELECT disposition, native_digest, proof_digest, resolved_at, COALESCE(published_material_digest, '')
 		FROM iori_db_order.effect_resolutions WHERE ` + effectPredicate
 	resolution := EffectResolution{Outcome: EffectOutcome{Intent: dispatch.Permit.Intent, PermitID: dispatch.Permit.ID, RequestID: dispatch.RequestID}}
 	var disposition string
 	err := tx.QueryRow(ctx, query, append(attemptArgs(accepted), string(dispatch.Permit.Intent.Operation))...).Scan(&disposition,
-		&resolution.Outcome.NativeDigest, &resolution.ProofDigest, &resolution.ResolvedAt)
+		&resolution.Outcome.NativeDigest, &resolution.ProofDigest, &resolution.ResolvedAt, &resolution.Outcome.PublishedMaterialDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	resolution.Outcome.Disposition = EffectDisposition(disposition)
 	if err != nil || (resolution.Outcome.Disposition != EffectApplied && resolution.Outcome.Disposition != EffectRejected) ||
 		!validTime(resolution.ResolvedAt) || resolution.ResolvedAt.Before(dispatch.ConsumedAt) ||
-		!workloaddelivery.ValidMaterialDigest(resolution.ProofDigest) || !workloaddelivery.ValidMaterialDigest(resolution.Outcome.NativeDigest) {
+		!workloaddelivery.ValidMaterialDigest(resolution.ProofDigest) || !workloaddelivery.ValidMaterialDigest(resolution.Outcome.NativeDigest) ||
+		!resolution.Outcome.validPublishedMaterial() {
 		return nil, ErrUnavailable
 	}
 	resolution.ResolvedAt = resolution.ResolvedAt.UTC()

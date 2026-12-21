@@ -187,6 +187,8 @@ CREATE TABLE iori_db_order.effect_resolutions (
     disposition text COLLATE "C" NOT NULL CHECK (disposition IN ('applied', 'rejected')),
     native_digest text COLLATE "C" NOT NULL CHECK (native_digest ~ '^sha256:[0-9a-f]{64}$'),
     proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    published_material_digest text COLLATE "C" CHECK (published_material_digest IS NULL OR
+        (operation = 'create_binding' AND disposition = 'applied' AND published_material_digest ~ '^sha256:[0-9a-f]{64}$')),
     resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation),
     FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation)
@@ -281,7 +283,7 @@ GRANT INSERT (installation_id, account_id, project_id, application_id, environme
     expires_at, proof_digest, binding_payload_digest)
     ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
-    operation, disposition, native_digest, proof_digest)
+    operation, disposition, native_digest, proof_digest, published_material_digest)
     ON iori_db_order.effect_resolutions TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, proof_digest)
     ON iori_db_order.effect_closures TO iori_db_order_effect_runtime;

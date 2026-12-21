@@ -99,6 +99,9 @@ func checkDatabaseOrderEffectRegistry(t *testing.T, scoped bool) {
 		}
 		outcome := EffectOutcome{Intent: permit.Intent, PermitID: permit.ID, RequestID: request.RequestID,
 			Disposition: EffectApplied, NativeDigest: digest([]byte(operation))}
+		if scoped && operation == CreateBinding {
+			outcome.PublishedMaterialDigest = digest([]byte("the immutable public password and CA revisions"))
+		}
 		resolution, err := gate.Resolve(ctx, outcome, fixtureProof("outcome", outcome))
 		if err != nil {
 			t.Fatal(err)
@@ -301,6 +304,19 @@ func checkDatabaseOrderEffectRegistry(t *testing.T, scoped bool) {
 		t.Fatalf("failed issuance for a fresh unspent request: %v", err)
 	}
 	resolve(4, CreateBinding)
+	if scoped {
+		bindingOutcome := receipts[4].Resolution.Outcome
+		replacement := bindingOutcome
+		replacement.PublishedMaterialDigest = digest([]byte("another material revision"))
+		if _, err := gate.Resolve(ctx, replacement, fixtureProof("outcome", replacement)); !errors.Is(err, ErrConflict) {
+			t.Fatalf("replaced the original binding source after resolution: %v", err)
+		}
+		nativeOutcome := receipts[0].Resolution.Outcome
+		nativeOutcome.PublishedMaterialDigest = bindingOutcome.PublishedMaterialDigest
+		if _, err := gate.Resolve(ctx, nativeOutcome, fixtureProof("outcome", nativeOutcome)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("recognized a binding source digest on a Kubernetes effect: %v", err)
+		}
+	}
 	if _, err := gate.Consume(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("permitted a second credential body for the same binding: %v", err)
 	}
@@ -320,6 +336,11 @@ func checkDatabaseOrderEffectRegistry(t *testing.T, scoped bool) {
 		read, err := owner.FindBinding(ctx, scope, binding.SourceID, binding.LogicalVersion)
 		if err != nil || read != published {
 			t.Fatalf("scoped publication lost its WAL-confirmed enrollment: %+v, %v", read, err)
+		}
+		status, err := owner.ReadProviderOrderStatus(ctx, order.Key)
+		if err != nil || status.BindingPublishedMaterialDigest != receipts[4].Resolution.Outcome.PublishedMaterialDigest ||
+			status.BindingPayloadDigest != bindingPermit.Intent.BindingPayloadDigest {
+			t.Fatalf("publication status lost the material commitment or original HMAC: %v", err)
 		}
 		modified := published
 		modified.Enrollment = otherIssuance.Enrollment

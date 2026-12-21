@@ -75,6 +75,7 @@ type assignmentCNPGMaterialClient struct {
 	rpc              *ownerhttp.Client
 	key              ed25519.PublicKey
 	readKindEvidence readCNPGKindMaterialEvidence
+	confirmPublished dbordereffect.ConfirmCNPGPublishedBinding
 }
 
 func newAssignmentCNPGMaterialClient(transport ownerhttp.Config, key ed25519.PublicKey) (*assignmentCNPGMaterialClient, error) {
@@ -101,7 +102,7 @@ func (c *assignmentCNPGMaterialClient) bind(owner *dborderbridge.NativeOwnerConf
 	existing := owner.OpenBao.Material
 	if existing.Namespace != ns || existing.OpenRead != nil || existing.Reader != (dbordereffect.WriterIdentity{}) ||
 		existing.ReadCurrent != nil || existing.ReadSecrets != nil || existing.VerifyWriters != nil || existing.VerifyAccountPKIWriters != nil ||
-		reader == owner.CNPG.Writer.Writer {
+		owner.OpenBao.ConfirmPublishedBinding != nil || reader == owner.CNPG.Writer.Writer {
 		return dborderowner.ErrDenied
 	}
 	existing.VerifyNamespace = owner.CNPG.Writer.VerifyNamespace
@@ -176,7 +177,30 @@ func (c *assignmentCNPGMaterialClient) bind(owner *dborderbridge.NativeOwnerConf
 		}, nil
 	}
 	owner.OpenBao.Material = existing
+	if c.confirmPublished != nil {
+		owner.OpenBao.ConfirmPublishedBinding = scopedCNPGPublishedBinding(c.confirmPublished, ns, reader, until)
+	}
 	return nil
+}
+
+func scopedCNPGPublishedBinding(confirm dbordereffect.ConfirmCNPGPublishedBinding, ns dbordereffect.NamespaceTarget,
+	reader dbordereffect.WriterIdentity, until time.Time,
+) dbordereffect.ConfirmCNPGPublishedBinding {
+	return func(ctx context.Context, query dbordereffect.CNPGPublishedBindingRequest) (dbordereffect.CNPGPublishedBindingProof, error) {
+		var empty dbordereffect.CNPGPublishedBindingProof
+		if ctx == nil || ctx.Err() != nil || !time.Now().Before(until) || query.Material.Namespace != ns || !query.Valid() {
+			return empty, dborderowner.ErrDenied
+		}
+		ctx, cancel := context.WithDeadline(ctx, until)
+		defer cancel()
+		started := time.Now()
+		proof, err := confirm(ctx, query)
+		if err != nil || ctx.Err() != nil || proof.Source.Reader != reader || proof.Source.ValidUntil.After(until) ||
+			!proof.Confirms(query, started) {
+			return empty, dborderowner.ErrUnavailable
+		}
+		return proof, nil
+	}
 }
 
 func (c *assignmentCNPGMaterialClient) read(ctx context.Context, order dborderowner.EffectOrder, query dbordereffect.CNPGMaterialQuery,

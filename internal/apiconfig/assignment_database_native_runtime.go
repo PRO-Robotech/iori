@@ -19,17 +19,18 @@ import (
 // The installation enrolls the authorities. A declaration can select neither a
 // provider endpoint nor a SQL login, an issuer or a Kubernetes credential.
 type assignmentDatabaseNativeRuntime struct {
-	CNPGFile             string                              `json:"cnpgFile"`
-	Audience             string                              `json:"audience"`
-	MaxPermit            Duration                            `json:"maxPermit"`
-	PollInterval         Duration                            `json:"pollInterval"`
-	DiscoveryTimeout     Duration                            `json:"discoveryTimeout"`
-	ReconcileTimeout     Duration                            `json:"reconcileTimeout"`
-	Admission            assignmentDatabaseAdmission         `json:"admission"`
-	CapturePublicKeyFile string                              `json:"capturePublicKeyFile"`
-	Close                assignmentDatabaseCloseVerification `json:"close"`
-	Signing              assignmentDatabaseEffectSigning     `json:"signing"`
-	OpenBao              assignmentDatabaseNativeOpenBao     `json:"openBao"`
+	CNPGFile              string                              `json:"cnpgFile"`
+	Audience              string                              `json:"audience"`
+	MaxPermit             Duration                            `json:"maxPermit"`
+	PollInterval          Duration                            `json:"pollInterval"`
+	DiscoveryTimeout      Duration                            `json:"discoveryTimeout"`
+	ReconcileTimeout      Duration                            `json:"reconcileTimeout"`
+	Admission             assignmentDatabaseAdmission         `json:"admission"`
+	CapturePublicKeyFile  string                              `json:"capturePublicKeyFile"`
+	PublishedBindingProof bool                                `json:"publishedBindingProof,omitempty"`
+	Close                 assignmentDatabaseCloseVerification `json:"close"`
+	Signing               assignmentDatabaseEffectSigning     `json:"signing"`
+	OpenBao               assignmentDatabaseNativeOpenBao     `json:"openBao"`
 }
 
 type assignmentDatabaseNativeOpenBao struct {
@@ -129,9 +130,9 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
-	var readKindEvidence readCNPGKindMaterialEvidence
+	var evidence cnpgKindControllerEvidenceReaders
 	if audit.KindConfigurationSHA256 != "" {
-		readKindEvidence, err = cnpg.bindKindControllerEvidence(dir.GuardConfigFile, p.CapturePublicKeyFile, audit.Owner.TLS)
+		evidence, err = cnpg.bindKindControllerEvidence(dir.GuardConfigFile, p.CapturePublicKeyFile, audit.Owner.TLS)
 	} else {
 		err = cnpg.bindRemoteCertificateMetadata(transport)
 	}
@@ -146,7 +147,13 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
-	material.readKindEvidence = readKindEvidence
+	material.readKindEvidence = evidence.material
+	if p.PublishedBindingProof {
+		if evidence.published == nil || cnpg.file.Migration == nil {
+			return nil, dborderowner.ErrDenied
+		}
+		material.confirmPublished = evidence.published
+	}
 	if !distinctAssignmentDatabaseFiles(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile) || p.Admission.ServingPinFile == "" {
 		return nil, dborderowner.ErrInvalid
 	}

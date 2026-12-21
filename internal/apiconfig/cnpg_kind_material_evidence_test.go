@@ -110,6 +110,143 @@ func TestCNPGKindMaterialEvidenceFollowsTheExactControllerRequest(t *testing.T) 
 	}
 }
 
+func TestCNPGKindMaterialPublishedSQLRequiresTheEnrolledCallerAndCapture(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qualifier, epoch := uuid.NewString(), uuid.NewString()
+	order, query, proof := cnpgKindMaterialTestEvidence(t, qualifier, "postgres")
+	ns := query.Namespace
+	peer := cnpgGuardStatePeer{captureKey: public, epoch: cnpgKindWriterFenceEpoch{Namespace: cnpgAuditNamespaceFile{
+		InstallationID: ns.Scope.InstallationID, ClusterID: ns.ClusterID, Name: ns.Namespace, UID: ns.NamespaceUID,
+	}}}
+	ledger := &cnpgKindMetadataTestStore{epoch: epoch}
+	authority := cnpgKindQualificationAuthority{peers: &cnpgKindWriterFenceAuthority{profile: cnpgKindWriterFenceProfile{
+		AuditEpochUID: epoch, QualifierUID: qualifier,
+	}}, store: ledger}
+	request := dbordereffect.CNPGPublishedBindingRequest{Order: order, Material: query,
+		ProviderPlanDigest: proof.Source.ProviderPlanDigest, ObservationID: uuid.NewString()}
+	submit := cnpgKindQualificationStateRequest{Action: "request", Nonce: uuid.NewString(), Selector: &cnpgKindQualificationSelector{
+		ExpiresAt: time.Now().UTC().Add(time.Second).Truncate(time.Microsecond),
+		Material:  &cnpgKindMaterialQuery{Order: order, Query: query, Challenge: uuid.NewString(), Published: &request},
+	}}
+	if _, err := authority.exchange(t.Context(), peer, false, cnpgKindReaderURI, submit); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("an unconfigured capture accepted a new SQL request", err)
+	}
+	authority.peers.profile.MigrationBroker = true
+	if _, err := authority.exchange(t.Context(), peer, false, cnpgKindCaptureCaller, submit); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("the verifier identity could request the SQL proof", err)
+	}
+	capture := func(ctx context.Context, q cnpgKindQualificationStateRequest) (cnpgKindQualificationStateResponse, error) {
+		q.Nonce = uuid.NewString()
+		return authority.exchange(ctx, peer, true, qualificationCaptureTargetURI, q)
+	}
+	probes := 0
+	worker := cnpgKindQualificationWorker{ready: func() bool { return true },
+		material: func(_ context.Context, selector cnpgKindQualificationSelector) (cnpgKindMaterialEvidence, error) {
+			probes++
+			if selector.Material == nil || selector.Material.Published == nil || *selector.Material.Published != request {
+				t.Fatal("capture did not get the exact SQL request")
+			}
+			proof.Current.MeasuredAt = time.Now().UTC()
+			proof.Source.ObservedAt = proof.Current.MeasuredAt
+			proof.Approval.ValidUntil = proof.Current.MeasuredAt.Add(assignmentCNPGMaterialLifetime)
+			source := proof.Source
+			source.ObservedAt, source.ValidUntil = time.Now().UTC(), selector.ExpiresAt
+			role := source.Target.RuntimeRole
+			proof.Published = &dbordereffect.CNPGPublishedBindingProof{Request: request, Source: source,
+				SQL: dbordereffect.CNPGMaterialSQLIdentity{Database: source.Target.Database, SessionUser: role, CurrentUser: role, Primary: true,
+					ServerLeafDERSHA256: source.Target.ServerTrust.RootDERSHA256, ServerTLSValidUntil: proof.Approval.ValidUntil}}
+			message, err := cnpgKindMaterialEvidenceMessage(selector, proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof.Signature = ed25519.Sign(private, message)
+			return proof, nil
+		}}
+	read := newCNPGKindPublishedBindingReader(func(ctx context.Context, q cnpgKindQualificationStateRequest) (cnpgKindQualificationStateResponse, error) {
+		q.Nonce = uuid.NewString()
+		reply, err := authority.exchange(ctx, peer, false, cnpgKindReaderURI, q)
+		if err == nil && q.Action == "request" && !worker.step(ctx, capture) {
+			t.Fatal("accepted SQL request was missing from the capture journal")
+		}
+		return reply, err
+	}, public, qualifier)
+	got, err := read(t.Context(), request)
+	if err != nil || proof.Published == nil || got != *proof.Published || probes != 1 {
+		t.Fatal("exact signed SQL witness was not read back once", err)
+	}
+	var selector cnpgKindQualificationSelector
+	if err := json.Unmarshal(ledger.fact.Request, &selector); err != nil {
+		t.Fatal(err)
+	}
+	if selector.acceptsMaterial(proof, public, uuid.NewString(), time.Now()) {
+		t.Fatal("a replacement qualifier accepted the previous ServiceAccount UID")
+	}
+	selector.Material.Published.ObservationID = uuid.NewString()
+	if selector.acceptsMaterial(proof, public, qualifier, time.Now()) {
+		t.Fatal("a fresh observation ID could reuse an older SQL proof")
+	}
+	for _, field := range []string{`"Password"`, `"DSN"`, `"PublicCA"`, `"TLSKey"`, `"Token"`} {
+		if bytes.Contains(ledger.fact.Capture, []byte(field)) {
+			t.Fatalf("SQL witness included a credential field %s", field)
+		}
+	}
+}
+
+func TestCNPGKindMaterialPublishedSQLClosesWithTheAssignmentAndServiceAccount(t *testing.T) {
+	for _, test := range []string{"live", "expired assignment", "other namespace UID", "replaced qualifier", "outlives assignment", "canceled assignment"} {
+		t.Run(test, func(t *testing.T) {
+			order, material, initial := cnpgKindMaterialTestEvidence(t, uuid.NewString(), "postgres")
+			request := dbordereffect.CNPGPublishedBindingRequest{Order: order, Material: material,
+				ProviderPlanDigest: initial.Source.ProviderPlanDigest, ObservationID: uuid.NewString()}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			until := time.Now().Add(time.Second)
+			if test == "expired assignment" {
+				until = time.Now().Add(-time.Second)
+			}
+			if test == "other namespace UID" {
+				request.Material.Namespace.NamespaceUID = uuid.NewString()
+			}
+			probes := 0
+			read := scopedCNPGPublishedBinding(func(_ context.Context, checked dbordereffect.CNPGPublishedBindingRequest) (dbordereffect.CNPGPublishedBindingProof, error) {
+				probes++
+				source := initial.Source
+				source.ObservedAt = time.Now()
+				source.ValidUntil = until
+				switch test {
+				case "replaced qualifier":
+					source.Reader.UID = uuid.NewString()
+				case "outlives assignment":
+					source.ValidUntil = until.Add(time.Millisecond)
+				case "canceled assignment":
+					stop()
+				}
+				role := source.Target.RuntimeRole
+				return dbordereffect.CNPGPublishedBindingProof{Request: checked, Source: source,
+					SQL: dbordereffect.CNPGMaterialSQLIdentity{Database: source.Target.Database, SessionUser: role, CurrentUser: role, Primary: true,
+						ServerLeafDERSHA256: source.Target.ServerTrust.RootDERSHA256, ServerTLSValidUntil: until.Add(time.Second)}}, nil
+			}, material.Namespace, initial.Source.Reader, until)
+			got, err := read(ctx, request)
+			if test == "live" {
+				if err != nil || !got.Source.ValidUntil.Equal(until) || probes != 1 {
+					t.Fatal("live assignment did not receive its exact proof", err)
+				}
+				return
+			}
+			wantProbes := 1
+			if test == "expired assignment" || test == "other namespace UID" {
+				wantProbes = 0
+			}
+			if err == nil || probes != wantProbes || got != (dbordereffect.CNPGPublishedBindingProof{}) {
+				t.Fatal("an expired or foreign assignment received a SQL proof", err)
+			}
+		})
+	}
+}
+
 func cnpgKindMaterialTestEvidence(t *testing.T, qualifier, owner string) (
 	dborderowner.EffectOrder, dbordereffect.CNPGMaterialQuery, cnpgKindMaterialEvidence,
 ) {

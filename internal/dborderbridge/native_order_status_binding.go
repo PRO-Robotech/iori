@@ -90,6 +90,16 @@ func (o *NativeOwner) nativeOrderStatusBindingReader(config NativeOwnerConfig, p
 
 		bindingConfig := current
 		bindingConfig.Material = sourceMaterial
+		bindingConfig.ConfirmPublished = bao.ConfirmPublishedBinding
+		if bao.ConfirmPublishedBinding != nil {
+			bindingConfig.ExpectedPublishedMaterialDigest = snapshot.BindingPublishedMaterialDigest
+		}
+		if bao.ConfirmPublishedBinding != nil && config.CNPG.Plan.Profile.MigrationBootstrap {
+			bindingConfig.ObservePublished = func(proof dbordereffect.CNPGPublishedBindingProof) {
+				result.migrationPrimary = proof.SQL.ServerLeafDERSHA256
+				result.tlsValidUntil = proof.SQL.ServerTLSValidUntil
+			}
+		}
 		bindingConfig.ResolvePlan = func(ctx context.Context, key dborderowner.EffectOrder) (dborderowner.EffectPlan, error) {
 			if key != order {
 				return dborderowner.EffectPlan{}, dborderowner.ErrDenied

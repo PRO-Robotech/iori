@@ -126,6 +126,9 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 	}
 	selector := *request.Selector
 	nonce := selector.nonce()
+	if selector.Material != nil && selector.Material.Published != nil && !a.peers.profile.MigrationBroker {
+		return empty, dborderowner.ErrDenied
+	}
 	if !witness && !selector.requestedBy(callerURI) {
 		return empty, dborderowner.ErrDenied
 	}

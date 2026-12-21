@@ -40,6 +40,7 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 		{"configured publication alone", "no-sql-reader", "", dborderowner.ErrUnavailable, 1, 0},
 		{"SQL refused", "without-sql", "", dborderowner.ErrUnavailable, 1, 1},
 		{"different published material", "wrong-digest", "", dborderowner.ErrUnavailable, 1, 1},
+		{"different sealed source", "wrong-source-digest", "", dborderowner.ErrUnavailable, 1, 1},
 		{"OpenBao enrollment changed", "wrong-generation", "", dborderowner.ErrUnavailable, 1, 1},
 		{"stale SQL", "stale-sql", "", dborderowner.ErrUnavailable, 1, 1},
 		{"other database probe", "wrong-order", "", dborderowner.ErrUnavailable, 1, 1},
@@ -52,6 +53,8 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 		{"changed workload during verification", "new-workload", "", dborderowner.ErrDenied, 2, 1},
 		{"changed WAL", "wal-changed", "", dborderowner.ErrUnavailable, 2, 1},
 		{"changed publication", "publication-changed", "", dborderowner.ErrUnavailable, 2, 1},
+		{"published Cluster UID replaced during the SQL probe", "cluster-uid-changed", "", dborderowner.ErrUnavailable, 2, 1},
+		{"changed sealed source on the second WAL read", "source-digest-changed", "", dborderowner.ErrUnavailable, 2, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			registry, fixture, pair := registryFixture(t)
@@ -89,10 +92,11 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 				ProtectedTargetsDigest: source.ProtectedTargetsDigest, Revision: source.SpecRevision, AssignmentGeneration: source.AssignmentGeneration,
 			}
 			payload := "sha256:" + strings.Repeat("a", 64)
+			material := "sha256:" + strings.Repeat("c", 64)
 			approval := store.WALApproval{Generation: 17, Standby: "bound-standby"}
 			snapshot := dborderowner.ProviderOrderStatus{
 				Order: dborderowner.Order{Accepted: accepted, Resources: &fixture.resources, ResourceEvidenceDigest: bridgeDigest, Publication: &publication},
-				WAL:   approval, BindingPayloadDigest: payload,
+				WAL:   approval, BindingPayloadDigest: payload, BindingPublishedMaterialDigest: material,
 			}
 			authority := &NativePublicationAuthority{
 				installation: pin, subject: subject,
@@ -116,6 +120,12 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 						switch tc.changes {
 						case "wal-changed", "metrics-wal-changed":
 							result.WAL.Primary.Timeline = "2"
+						case "source-digest-changed":
+							result.BindingPublishedMaterialDigest = "sha256:" + strings.Repeat("d", 64)
+						case "cluster-uid-changed":
+							replacement := publication
+							replacement.Resources.DatabaseClusterUID = "00000000-0000-4000-8000-000000000098"
+							result.Order.Publication, result.Order.Resources = &replacement, &replacement.Resources
 						case "publication-changed":
 							replacement := publication
 							replacement.PublishedAt = time.Now().UTC()
@@ -149,13 +159,15 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 					}
 					result := dbordereffect.OpenBaoBindingRead{
 						Query: query, Version: "1", CurrentVersion: "1", Enrollment: publication.Enrollment,
-						ValidUntil: evidenceUntil, MeasuredAt: time.Now().UTC(), PayloadDigest: payload, CredentialsVerified: true,
+						ValidUntil: evidenceUntil, MeasuredAt: time.Now().UTC(), PayloadDigest: payload, CredentialsVerified: true, PublishedMaterialDigest: material,
 					}
 					switch tc.changes {
 					case "without-sql":
 						result.CredentialsVerified = false
 					case "wrong-digest":
 						result.PayloadDigest = "sha256:" + strings.Repeat("b", 64)
+					case "wrong-source-digest":
+						result.PublishedMaterialDigest = "sha256:" + strings.Repeat("d", 64)
 					case "wrong-generation":
 						result.Enrollment.MountAccessor = "kv_foreign"
 					case "wrong-order":

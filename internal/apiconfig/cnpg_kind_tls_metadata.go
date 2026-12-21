@@ -182,39 +182,47 @@ func (c *AssignmentDatabaseCNPG) bindKindTLSMetadata(readers cnpgKindTLSMetadata
 	return nil
 }
 
-func (c *AssignmentDatabaseCNPG) bindKindControllerEvidence(guardFile, keyFile string, existing MTLS) (readCNPGKindMaterialEvidence, error) {
+type cnpgKindControllerEvidenceReaders struct {
+	material  readCNPGKindMaterialEvidence
+	published dbordereffect.ConfirmCNPGPublishedBinding
+}
+
+func (c *AssignmentDatabaseCNPG) bindKindControllerEvidence(guardFile, keyFile string, existing MTLS) (cnpgKindControllerEvidenceReaders, error) {
+	var empty cnpgKindControllerEvidenceReaders
 	raw, err := readMaterial(guardFile, maxConfigSize, false)
 	if err != nil {
-		return nil, dborderowner.ErrUnavailable
+		return empty, dborderowner.ErrUnavailable
 	}
 	defer clear(raw)
 	var profile nativeCNPGWriterGuardFile
 	if decodeStrictJSON(raw, &profile, "CNPG TLS metadata controller enrollment") != nil || profile.Version != 3 ||
 		profile.Kind == nil || profile.Kind.Reader.TLS != existing || profile.ReadTokenFile != "/var/run/iori/cnpg-native/webhook-inventory.token" {
-		return nil, dborderowner.ErrDenied
+		return empty, dborderowner.ErrDenied
 	}
 	kube := c.file.Kubernetes
 	getPin, err := profile.Kind.centralServerPinReader(dbordereffect.CNPGWriterGuardAPIServer{
 		Origin: kube.Origin, UID: profile.APIServerUID, SPKISHA256: c.serverPin,
 	}, kube.CAFile, profile.ReadTokenFile)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
 	key, err := loadD5LeasePublicKey(keyFile)
 	if err != nil || key.Equal(c.approvalKey) {
-		return nil, dborderowner.ErrDenied
+		return empty, dborderowner.ErrDenied
 	}
 	signingPin, err := qualificationKeyPin(key)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
 	client := deferredCNPGKindQualificationClient(profile.Kind.Reader, cnpgKindReaderURI, getPin, signingPin)
 	readers, err := newCNPGKindTLSMetadataReaders(client, cnpgKindReaderURI, key)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
 	if err := c.bindKindTLSMetadata(readers); err != nil {
-		return nil, err
+		return empty, err
 	}
-	return newCNPGKindMaterialEvidenceReader(client, key, c.qualificationActor().UID), nil
+	qualifier := c.qualificationActor().UID
+	return cnpgKindControllerEvidenceReaders{material: newCNPGKindMaterialEvidenceReader(client, key, qualifier),
+		published: newCNPGKindPublishedBindingReader(client, key, qualifier)}, nil
 }

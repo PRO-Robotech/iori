@@ -411,42 +411,15 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 		ctx, stop = context.WithDeadline(ctx, writerUntil)
 		defer stop()
 	}
-	checkedAt := time.Now()
-	publicCA, cert, ok := publicCNPGCA(material.PublicCA, checkedAt)
-	if !ok {
-		return noValues, noProof, ErrUnresolvedCNPGMaterial
+	values, probe, certificateExpiry, err := cnpgMaterialBinding(proof, material)
+	if err != nil {
+		return noValues, noProof, err
 	}
-	host := query.Cluster.Name + "-rw." + query.Namespace.Namespace + ".svc"
-	roots := x509.NewCertPool()
-	roots.AddCert(cert)
-	var leafDigest string
-	var leafExpiry time.Time
-	if !accountPKI {
-		if len(material.PublicTLSCertificate) != 0 {
-			return noValues, noProof, ErrUnresolvedCNPGMaterial
-		}
-	} else {
-		if cnpgCertificateDigest(cert) != trust.RootDERSHA256 {
-			return noValues, noProof, ErrUnresolvedCNPGMaterial
-		}
-		leafDigest, leafExpiry, ok = cnpgPublicServerCertificate(material.PublicTLSCertificate, host, roots, checkedAt)
-		if !ok {
-			return noValues, noProof, ErrUnresolvedCNPGMaterial
-		}
-	}
-	endpoint := url.URL{Scheme: "postgresql", Host: net.JoinHostPort(host, "5432"), Path: "/" + enrolled.Target.Database,
-		User:     url.UserPassword(enrolled.Target.RuntimeRole, string(material.Password)),
-		RawQuery: url.Values{"connect_timeout": {"5"}, "sslmode": {"verify-full"}}.Encode(),
-	}
-	values := OpenBaoBindingValues{CA: publicCA, DSN: endpoint.String()}
-	probe := CNPGMaterialProbe{DSN: values.DSN, RequireAuth: "scram-sha-256", ServerLeafDERSHA256: leafDigest, VerifyApplicationACL: accountPKI,
-		MigrationBootstrap: accountPKI && enrolled.Target.DatabaseOwner == cnpgMigrationDatabaseOwner,
-		TLS:                &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}}
 	identity, err := cfg.VerifyPostgres(ctx, probe)
 	if err != nil || ctx.Err() != nil || !identity.Primary || identity.Database != enrolled.Target.Database ||
 		identity.SessionUser != enrolled.Target.RuntimeRole || identity.CurrentUser != enrolled.Target.RuntimeRole ||
-		identity.ServerLeafDERSHA256 != leafDigest ||
-		(leafDigest != "" && !time.Now().Before(identity.ServerTLSValidUntil)) {
+		identity.ServerLeafDERSHA256 != probe.ServerLeafDERSHA256 ||
+		(probe.ServerLeafDERSHA256 != "" && !time.Now().Before(identity.ServerTLSValidUntil)) {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
 
@@ -467,7 +440,7 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	}
 	proof.ObservedAt = finalAt
 	proof.ValidUntil = finalAt.Add(maxOpenBaoBindingTTL)
-	for _, expiry := range []time.Time{current.RuntimeRole.PasswordExpiry, cert.NotAfter, leafExpiry, identity.ServerTLSValidUntil, reads.ValidUntil, writerUntil} {
+	for _, expiry := range []time.Time{current.RuntimeRole.PasswordExpiry, certificateExpiry, identity.ServerTLSValidUntil, reads.ValidUntil, writerUntil} {
 		if !expiry.IsZero() && expiry.Before(proof.ValidUntil) {
 			proof.ValidUntil = expiry
 		}
@@ -476,6 +449,50 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
 	return values, proof, nil
+}
+
+func cnpgMaterialBinding(source CNPGMaterialSourceProof, material CNPGMaterialSecrets) (OpenBaoBindingValues, CNPGMaterialProbe, time.Time, error) {
+	var noValues OpenBaoBindingValues
+	var noProbe CNPGMaterialProbe
+	target := source.Target
+	if material.Query != source.SecretQuery() || material.Reader != source.Reader ||
+		!bytes.Equal(material.Username, []byte(target.RuntimeRole)) || !validCNPGPassword(material.Password) {
+		return noValues, noProbe, time.Time{}, ErrUnresolvedCNPGMaterial
+	}
+	checkedAt := time.Now()
+	publicCA, cert, ok := publicCNPGCA(material.PublicCA, checkedAt)
+	if !ok {
+		return noValues, noProbe, time.Time{}, ErrUnresolvedCNPGMaterial
+	}
+	host := target.ClusterName + "-rw." + source.Namespace.Namespace + ".svc"
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	trust := target.ServerTrust
+	accountPKI := trust != (CNPGAccountServerTrust{})
+	validUntil := cert.NotAfter
+	var leafDigest string
+	if accountPKI {
+		if cnpgCertificateDigest(cert) != trust.RootDERSHA256 {
+			return noValues, noProbe, time.Time{}, ErrUnresolvedCNPGMaterial
+		}
+		var leafExpiry time.Time
+		leafDigest, leafExpiry, ok = cnpgPublicServerCertificate(material.PublicTLSCertificate, host, roots, checkedAt)
+		if !ok {
+			return noValues, noProbe, time.Time{}, ErrUnresolvedCNPGMaterial
+		}
+		validUntil = earlierOpenBaoTime(validUntil, leafExpiry)
+	} else if len(material.PublicTLSCertificate) != 0 {
+		return noValues, noProbe, time.Time{}, ErrUnresolvedCNPGMaterial
+	}
+	endpoint := url.URL{Scheme: "postgresql", Host: net.JoinHostPort(host, "5432"), Path: "/" + target.Database,
+		User:     url.UserPassword(target.RuntimeRole, string(material.Password)),
+		RawQuery: url.Values{"connect_timeout": {"5"}, "sslmode": {"verify-full"}}.Encode(),
+	}
+	values := OpenBaoBindingValues{CA: publicCA, DSN: endpoint.String()}
+	probe := CNPGMaterialProbe{DSN: values.DSN, RequireAuth: "scram-sha-256", ServerLeafDERSHA256: leafDigest, VerifyApplicationACL: accountPKI,
+		MigrationBootstrap: accountPKI && target.DatabaseOwner == cnpgMigrationDatabaseOwner,
+		TLS:                &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}}
+	return values, probe, validUntil, nil
 }
 
 func materialQuery(namespace NamespaceTarget, order dborderowner.EffectOrder, planDigest string, enrolled CNPGMaterialOrder) (CNPGMaterialQuery, bool) {
