@@ -28,7 +28,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
-	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 func TestAssignmentDatabaseAdmissionUsesTheEnrolledProvider(t *testing.T) {
@@ -108,15 +107,7 @@ func TestAssignmentDatabaseAdmissionUsesTheEnrolledProvider(t *testing.T) {
 		InstallationID: registry.InstallationID, AdmissionPeer: &peer,
 		Provider: NativeDatabaseProviderRuntime{Listen: assignmentAdmissionProviderTestListener(directoryTLS),
 			PeerURI: metadataURI, PeerSPKI: metadataPin, VaultAudience: registry.VaultAudience},
-		ControllerDatabase: Database{DSNFile: dir + "/registry.dsn", CAFile: ca}, WAL: &walauthority.Client{},
-		CheckCNPG: func(context.Context, dborderowner.Scope) (time.Time, error) {
-			t.Error("profile-only admission peer reached the installation offer")
-			return time.Time{}, dborderowner.ErrUnavailable
-		},
-		CheckOpenBao: func(context.Context) (time.Time, error) {
-			t.Error("profile-only admission peer reached the installation offer")
-			return time.Time{}, dborderowner.ErrUnavailable
-		},
+		offer: &databaseOfferReadiness{},
 		ResolveWriter: func(ctx context.Context, scope dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error) {
 			directoryReads.Add(1)
 			return sessions.resolve(ctx, scope)

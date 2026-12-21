@@ -48,6 +48,12 @@ type nativeCNPGGuardQualifier struct {
 }
 
 func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthorities) (*dbordereffect.CNPGWriterGuard, error) {
+	return loadNativeCNPGWriterGuardWithReader(path, cnpg, (*cnpgKindGuardEnrollment).leaseReader)
+}
+
+func loadNativeCNPGWriterGuardWithReader(path string, cnpg dborderbridge.NativeCNPGAuthorities,
+	kindReader func(*cnpgKindGuardEnrollment, dbordereffect.CNPGWriterGuardConfig, string, string) (dbordereffect.ReadCNPGWriterGuardLease, error),
+) (*dbordereffect.CNPGWriterGuard, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable
@@ -132,7 +138,7 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 		LeasePublicKey: public, Timeout: cfg.Timeout.Value(), ReadVWC: readVWC, ReadLease: lease,
 	}
 	if cfg.Kind != nil {
-		guard.ReadLease, err = cfg.Kind.leaseReader(guard, writer.CAFile, cfg.ReadTokenFile)
+		guard.ReadLease, err = kindReader(cfg.Kind, guard, writer.CAFile, cfg.ReadTokenFile)
 		if err != nil {
 			return nil, err
 		}

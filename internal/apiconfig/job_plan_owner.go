@@ -184,10 +184,12 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 		return nil, err
 	}
 	closeSteps = append(closeSteps, plans.Close)
+	observations, stopObserving := startJobInstallationController(ctx, jobPlanVersionVerifier(native, job.KubernetesVersion), nil, nil)
+	closeSteps = append(closeSteps, stopObserving)
 	reader.Handler, publisher.Handler, err = jobplatform.NewProtectedPlanOwner(jobplatform.ProtectedPlanOwnerConfig{
 		Scope: scope, ControllerID: job.Controller.ID, ComponentID: slot.ComponentID, ReaderURI: job.ReaderURI,
 		PublisherURI: job.PublisherURI, KubernetesVersion: job.KubernetesVersion,
-		VerifyKubernetesVersion: jobPlanVersionVerifier(native, job.KubernetesVersion), Timeout: budget, Definitions: definitions,
+		VerifyKubernetesVersion: observations.version, Timeout: budget, Definitions: definitions,
 		Material: material, Renderer: renderer, Plans: plans, DeliveryReaderURIs: job.DeliveryReaderURIs, TrustedAdmission: definitions,
 	})
 	if err != nil {

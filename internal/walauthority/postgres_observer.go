@@ -244,6 +244,14 @@ func (p postgresPeer) readReceiver(ctx context.Context, channel string, cnpg boo
 }
 
 func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]StreamObservation, error) {
+	return o.observeStreams(ctx, a, false)
+}
+
+func (o *PostgresObserver) observeReadinessStreams(ctx context.Context, a Admission) ([]StreamObservation, error) {
+	return o.observeStreams(ctx, a, true)
+}
+
+func (o *PostgresObserver) observeStreams(ctx context.Context, a Admission, discoverAddress bool) ([]StreamObservation, error) {
 	if !a.validGrantFor(o.profile) || o.peers[a.PrimaryPeerIdentity].pool == nil ||
 		o.peers[a.Standby.PeerIdentity].walClient == (ReplicationClient{}) {
 		return nil, errPostgresUnproven
@@ -271,7 +279,7 @@ func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]S
 	if !o.allowsKindAddressRefresh() || ctx.Err() != nil {
 		return nil, errPostgresUnproven
 	}
-	return o.refresh.observe(ctx, a, o.cnpg.topology, a.Primary.ServerAddress)
+	return o.refresh.observe(ctx, a, o.cnpg.topology, a.Primary.ServerAddress, discoverAddress)
 }
 
 func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, recheck func() bool) ([]StreamObservation, error) {

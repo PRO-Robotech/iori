@@ -436,6 +436,13 @@ func verifyScopeIsolation(t *testing.T, registry *Store, foreignPool *pgxpool.Co
 
 type fixtureWAL struct{ unavailable atomic.Bool }
 
+func (w *fixtureWAL) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (error, error) {
+	if w.unavailable.Load() || boundary.InsertLSN == "" || store.RequestClassFromContext(ctx) != store.ReadinessProbeRequest {
+		return ErrUnavailable, nil
+	}
+	return ctx.Err(), nil
+}
+
 func (w *fixtureWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
 	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
 		return store.WALApproval{}, ErrUnavailable

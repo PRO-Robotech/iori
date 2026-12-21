@@ -10,6 +10,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 )
 
+// Preparation and proof collection have separate budgets. Reserve 25s for
+// setup, 30s for the challenge, then 10s for polling, delivery and clock skew.
+// SQL admits an overlapping exchange at 68s and a new fence at 72s.
+const cnpgKindGuardRenewBefore = cnpgKindAuditTimeout + 30*time.Second + 10*time.Second
+
 // The capture controller alone owns a witness and its audit window. The
 // central API keeps demand, challenges, receipts and signed leases. It cannot
 // collect, dispatch or sign probes itself.
@@ -23,6 +28,7 @@ type cnpgKindGuardReconciler struct {
 	openWitness func(context.Context) (cnpgGuardWitness, error)
 	ready       func() bool
 	armed       func(context.Context) bool
+	live        func(context.Context, dbordereffect.WriterIdentity) bool
 
 	client    cnpgGuardStateCall
 	witness   cnpgGuardWitness
@@ -61,11 +67,24 @@ func (w *cnpgKindGuardReconciler) step(ctx context.Context) time.Duration {
 	}
 	now := time.Now()
 	if state.Signed != nil {
-		w.challenge, w.signed, w.attempted = nil, nil, false
-		if now.Add(4*time.Second).After(state.WitnessUntil) && w.armed(ctx) {
-			_, _ = w.client(ctx, cnpgGuardStateRequest{Action: "witness", ExchangeID: state.ExchangeID})
+		active := state.ExchangeID
+		if w.challenge != nil && w.challenge.Nonces[0] == active {
+			w.challenge, w.signed, w.attempted = nil, nil, false
 		}
-		return idle
+		if now.Add(4 * time.Second).After(state.WitnessUntil) {
+			w.heartbeat(ctx, active, state.Signed.Lease.Writer)
+		}
+		if !state.Requested || state.Signed.Lease.ValidUntil.After(now.Add(68*time.Second)) {
+			return idle
+		}
+		// Opening or finishing a capture can take longer than the current
+		// witness TTL. Keep it alive only while independent audit checks pass.
+		defer w.maintainWitness(ctx, active, state.Signed.Lease)()
+		state, err = w.client(ctx, cnpgGuardStateRequest{Action: "renewal", ExchangeID: active})
+		if err != nil || state.Signed != nil {
+			return idle
+		}
+		now = time.Now()
 	}
 	if w.challenge != nil && !now.Before(w.challenge.ExpiresAt) {
 		w.challenge, w.signed, w.attempted = nil, nil, false
@@ -84,7 +103,7 @@ func (w *cnpgKindGuardReconciler) step(ctx context.Context) time.Duration {
 				w.signed = &signed
 			}
 		}
-		if w.signed != nil {
+		if w.signed != nil && w.ready() && w.armed(ctx) && ctx.Err() == nil && time.Now().Before(w.challenge.ExpiresAt) {
 			// Keep the exact bytes for a WAL or transport retry. A new seal can
 			// neither replace these bytes nor refresh their signed validity.
 			_, _ = w.client(ctx, cnpgGuardStateRequest{Action: "lease", ExchangeID: state.ExchangeID, Signed: w.signed})
@@ -113,4 +132,42 @@ func (w *cnpgKindGuardReconciler) step(ctx context.Context) time.Duration {
 	}
 	_, _ = w.client(ctx, cnpgGuardStateRequest{Action: "open", ExchangeID: w.challenge.Nonces[0], Challenge: w.challenge})
 	return cnpgKindGuardPoll
+}
+
+func (w *cnpgKindGuardReconciler) heartbeat(ctx context.Context, active string, writer dbordereffect.WriterIdentity) {
+	if !w.ready() || ctx.Err() != nil {
+		return
+	}
+	// The fallback also enforces a complete cut and is used by non-Kind fixtures.
+	var ok bool
+	if w.live != nil {
+		ok = w.live(ctx, writer)
+	} else {
+		ok = w.armed(ctx)
+	}
+	if ok && ctx.Err() == nil {
+		_, _ = w.client(ctx, cnpgGuardStateRequest{Action: "witness", ExchangeID: active})
+	}
+}
+
+func (w *cnpgKindGuardReconciler) maintainWitness(ctx context.Context, active string, lease dbordereffect.CNPGWriterGuardLease) func() {
+	lifetime, stop := context.WithDeadline(ctx, lease.ValidUntil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-lifetime.Done():
+				return
+			case <-ticker.C:
+				w.heartbeat(lifetime, active, lease.Writer)
+			}
+		}
+	}()
+	return func() {
+		stop()
+		<-done
+	}
 }

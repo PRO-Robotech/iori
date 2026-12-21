@@ -93,7 +93,10 @@ func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 	}
 	config := parse(activationLogin, "iori")
 	wal := new(postgresJobLedgerWAL)
-	publisher, err := OpenJobActivationPostgres(ctx, config, wal, new(kubeobserve.NativeJobAdmissionCoverage), time.Second)
+	publisher, err := OpenJobActivationPostgres(ctx, config, wal, func(context.Context, string, kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error) {
+		t.Error("the SQL-only fixture attempted admission")
+		return kubeobserve.JobAdmissionSnapshot{}, ErrDenied
+	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

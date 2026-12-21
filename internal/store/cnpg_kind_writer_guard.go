@@ -14,25 +14,29 @@ import (
 var ErrCNPGKindWriterGuardConflict = errors.New("CNPG Kind writer guard state conflict")
 
 type CNPGKindWriterGuardState struct {
-	Requested     bool
+	Requested bool
+
+	// ExchangeID identifies the latest exchange, including when it already issued the lease.
 	ExchangeID    string
 	ExchangeUntil time.Time
 	Challenge     []byte
 	Claimed       bool
 	Receipts      []byte
-	Lease         []byte
-	WitnessUntil  time.Time
+
+	LeaseExchangeID string
+	Lease           []byte
+	WitnessUntil    time.Time
 }
 
 func (s *Store) ReadCNPGKindWriterGuard(ctx context.Context, epoch string) (CNPGKindWriterGuardState, error) {
 	var state CNPGKindWriterGuardState
 	err := WithWAL(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		var exchange *string
+		var exchange, leaseExchange *string
 		var exchangeUntil, witnessUntil *time.Time
-		const query = `SELECT requested, exchange_id::text, exchange_until, challenge, claimed, receipts, lease, witness_until
+		const query = `SELECT requested, exchange_id::text, exchange_until, challenge, claimed, receipts, lease_exchange_id::text, lease, witness_until
 			FROM iori.read_cnpg_kind_writer_guard('iori-mvp', $1::uuid)`
 		err := tx.QueryRow(ctx, query, epoch).Scan(&state.Requested, &exchange, &exchangeUntil, &state.Challenge,
-			&state.Claimed, &state.Receipts, &state.Lease, &witnessUntil)
+			&state.Claimed, &state.Receipts, &leaseExchange, &state.Lease, &witnessUntil)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return true, nil
 		}
@@ -41,6 +45,9 @@ func (s *Store) ReadCNPGKindWriterGuard(ctx context.Context, epoch string) (CNPG
 		}
 		if exchange != nil {
 			state.ExchangeID, state.ExchangeUntil = *exchange, exchangeUntil.UTC()
+		}
+		if leaseExchange != nil {
+			state.LeaseExchangeID = *leaseExchange
 		}
 		if witnessUntil != nil {
 			state.WitnessUntil = witnessUntil.UTC()

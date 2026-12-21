@@ -263,22 +263,29 @@ func (a cnpgGuardStateAuthority) exchange(ctx context.Context, peer cnpgGuardSta
 	epoch := a.fence.profile.AuditEpochUID
 	result := cnpgGuardStateResponse{Nonce: q.Nonce}
 	now := time.Now().UTC()
-	if q.Action == "read" {
+	if q.Action == "read" || q.Action == "renewal" {
 		state, err := a.state.ReadCNPGKindWriterGuard(ctx, epoch)
 		if err != nil {
 			return cnpgGuardStateResponse{}, err
 		}
 		now = time.Now().UTC()
-		result.Requested = state.Requested
-		if len(state.Lease) != 0 && (witness || now.Before(state.WitnessUntil)) {
+		pending := state.ExchangeID != state.LeaseExchangeID && now.Before(state.ExchangeUntil)
+		// Demand can expire after opening. A pending exchange retains its
+		// original deadline even when the requester has already stopped.
+		result.Requested = state.Requested || pending
+		// A normal read always prefers the current lease. A renewer that already
+		// knows its nonce can observe the next exchange without displacing it.
+		// After promotion, even a late renewal read sees the replacement.
+		skipCurrent := q.Action == "renewal" && q.ExchangeID == state.LeaseExchangeID
+		if !skipCurrent && len(state.Lease) != 0 && (witness || now.Before(state.WitnessUntil)) {
 			var signed dbordereffect.CNPGSignedWriterGuardLease
-			if !decodeDatabaseOwnerPacket(state.Lease, &signed) || !peer.acceptsLease(signed, state.ExchangeID, now) {
+			if !decodeDatabaseOwnerPacket(state.Lease, &signed) || !peer.acceptsLease(signed, state.LeaseExchangeID, now) {
 				return cnpgGuardStateResponse{}, dborderowner.ErrDenied
 			}
-			result.ExchangeID, result.Signed, result.WitnessUntil = state.ExchangeID, &signed, state.WitnessUntil
+			result.ExchangeID, result.Signed, result.WitnessUntil = state.LeaseExchangeID, &signed, state.WitnessUntil
 			return result, nil
 		}
-		if now.Before(state.ExchangeUntil) && len(state.Lease) == 0 {
+		if pending {
 			var challenge dbordereffect.CNPGGuardChallenge
 			if !decodeDatabaseOwnerPacket(state.Challenge, &challenge) || !validCNPGGuardChallenge(&challenge, state.ExchangeID, now) ||
 				!challenge.ExpiresAt.Equal(state.ExchangeUntil) {
@@ -329,8 +336,10 @@ func (a cnpgGuardStateAuthority) exchange(ctx context.Context, peer cnpgGuardSta
 			return cnpgGuardStateResponse{}, readErr
 		}
 		var receipts []dbordereffect.CNPGGuardReceipt
-		if state.ExchangeID != q.ExchangeID || !decodeDatabaseOwnerPacket(state.Receipts, &receipts) ||
-			!cnpgGuardLeaseMatchesReceipts(q.Signed.Lease, receipts) {
+		// An exact retry after promotion is matched by the SQL CAS against the
+		// stored bytes and deadline. Receipts may already belong to a successor.
+		if state.LeaseExchangeID != q.ExchangeID && (state.ExchangeID != q.ExchangeID ||
+			!decodeDatabaseOwnerPacket(state.Receipts, &receipts) || !cnpgGuardLeaseMatchesReceipts(q.Signed.Lease, receipts)) {
 			return cnpgGuardStateResponse{}, store.ErrCNPGKindWriterGuardConflict
 		}
 		deadline = q.Signed.Lease.ValidUntil
@@ -346,6 +355,8 @@ func (q cnpgGuardStateRequest) allowed(witness bool) bool {
 	dataAbsent := q.Challenge == nil && len(q.Receipts) == 0 && q.Signed == nil
 	validExchange := jwsv1.ValidJTI(q.ExchangeID) && q.ExchangeID != q.Nonce
 	switch q.Action {
+	case "renewal":
+		return validExchange && dataAbsent && q.Claim == ""
 	case "read", "request":
 		return (q.Action == "read" || !witness) && dataAbsent && q.ExchangeID == "" && q.Claim == ""
 	case "open":

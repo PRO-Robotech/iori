@@ -124,7 +124,13 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 			closeAll()
 		}
 	}()
-	activation, err := OpenNativeJobActivation(startup, cfg.Activation)
+	coverage, err := cfg.Activation.admissionReader()
+	if err != nil {
+		return nil, nil, err
+	}
+	observations, stopObserving := startJobInstallationController(ctx, jobPlanVersionVerifier(native, cfg.KubernetesVersion), coverage.Confirm, native.ReadInstalledProfileIdentity)
+	cleanups = append(cleanups, stopObserving)
+	activation, err := cfg.Activation.open(startup, observations.admission)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -160,9 +166,9 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	read, publish, err := jobplatform.NewInstalledJobPlanOwner(jobplatform.InstalledJobPlanOwnerConfig{
 		ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
 		ReaderURI: installationControllerProxyURI, PublisherURI: installationControllerProxyURI, DeliveryReaderURIs: []string{installationProxyInternalURI},
-		KubernetesVersion: cfg.KubernetesVersion, VerifyKubernetesVersion: jobPlanVersionVerifier(native, cfg.KubernetesVersion),
+		KubernetesVersion: cfg.KubernetesVersion, VerifyKubernetesVersion: observations.version,
 		Timeout: budget, Plans: plans, MigrationApprovals: plans,
-		ReadRetainedIdentity: native.ReadInstalledProfileIdentity,
+		ReadRetainedIdentity: observations.identity,
 		Resolve: func(ctx context.Context, selection jobplatform.InstalledJobPlanSelection) (jobplatform.InstalledJobPlanScope, error) {
 			var empty jobplatform.InstalledJobPlanScope
 			scope, component := selection.Scope, selection.ComponentID
@@ -176,11 +182,11 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 				!ids.IsValid(federation.GetServiceAccountId(), "sva") || !ids.IsValid(federation.GetClientId(), "soc") {
 				return empty, jobledger.ErrDenied
 			}
-			identity, err := native.ReadInstalledProfileIdentity(ctx, scope.Address.AccountID, scope.Address.ApplicationID)
+			identity, err := observations.identity(ctx, scope.Address.AccountID, scope.Address.ApplicationID)
 			if err != nil {
 				return empty, err
 			}
-			bound := installedJobDefinitionTarget{targets: targets, native: native, identity: identity, federation: federation,
+			bound := installedJobDefinitionTarget{targets: targets, native: observations, identity: identity, federation: federation,
 				address: scope.Address, controller: cfg.ControllerID, home: cfg.ControllerHomeAccountID}
 			definitions, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
 				ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID, InitialJobComponent: component,

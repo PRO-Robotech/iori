@@ -30,6 +30,10 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 	if checks == nil || admission == nil || w.databaseAdmission == nil || profile.Listen.Address == admission.Addr {
 		return nil, errors.New("assignment database order directory requires a separate listener and installed CNPG admission")
 	}
+	if checks.registry == nil || checks.bao == nil || w.embedded.effect.Database.DSNFile == "" ||
+		w.embedded.effect.Database.CAFile == "" || w.embedded.wal == nil {
+		return nil, dborderowner.ErrInvalid
+	}
 	peerPin, kubePin, err := profile.pins()
 	if err != nil {
 		return nil, err
@@ -128,31 +132,41 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 		return nil, errors.New("assignment database directory writer differs from installed CNPG admission")
 	}
 	kube := w.embedded.effect.Kubernetes
-	guard, err := loadNativeCNPGWriterGuard(profile.GuardConfigFile, dborderbridge.NativeCNPGAuthorities{
+	authorities := dborderbridge.NativeCNPGAuthorities{
 		Writer: dbordereffect.CNPGCreateClientConfig{
 			Origin: kube.Origin, CAFile: kube.CAFile, ServerSPKISHA256: kubePin, Namespace: target, Writer: writer,
 		},
 		Observer: dbordereffect.CNPGCreateObserverConfig{WebhookName: profile.CNPGWebhookName},
-	})
-	if err != nil {
-		return nil, err
 	}
-	server, err := OpenNativeDatabaseInstallationDirectory(NativeDatabaseInstallationDirectory{
-		InstallationID: cfg.InstallationID, ControllerDatabase: w.embedded.effect.Database, WAL: w.embedded.wal,
-		Provider: NativeDatabaseProviderRuntime{
-			Listen: profile.Listen, PeerURI: profile.PeerURI, PeerSPKI: peerPin,
-			VaultAudience: w.embedded.local.preparation.material.VaultAudience,
-		},
-		AdmissionPeer: profile.AdmissionPeer, PublicationPeer: profile.PublicationPeer,
-		StatusPeer: profile.StatusPeer, ReadStatus: sessions.databaseStatus,
-		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve,
-		CheckCNPG: func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) {
+	offer := &databaseOfferReadiness{}
+	// Each slot owns its own pinned reader. Only the first can request a
+	// successor so slow observations never multiply enrollment or probes.
+	var readers [3]cnpgKindOfferGuard
+	var observations []func(context.Context) (time.Time, error)
+	for i := range readers {
+		reader := &readers[i]
+		guard, err := loadNativeCNPGWriterGuardWithReader(profile.GuardConfigFile, authorities, reader.leaseReader)
+		if err != nil {
+			return nil, err
+		}
+		checkCNPG := func(ctx context.Context) (time.Time, error) {
+			reader.needsRenewal = false
 			liveTarget, liveWriter, err := w.confirmCNPGInstallationWriter(ctx, cfg.InstallationID, identities)
 			if err != nil || liveTarget != target || liveWriter != writer {
 				return time.Time{}, dborderowner.ErrUnavailable
 			}
 			return guard.Confirm(ctx, target, writer)
+		}
+		observations = append(observations, offer.checkComponents(checks.registry, checkCNPG, checks.bao))
+	}
+	server, err := OpenNativeDatabaseInstallationDirectory(NativeDatabaseInstallationDirectory{
+		InstallationID: cfg.InstallationID, offer: offer,
+		Provider: NativeDatabaseProviderRuntime{
+			Listen: profile.Listen, PeerURI: profile.PeerURI, PeerSPKI: peerPin,
+			VaultAudience: w.embedded.local.preparation.material.VaultAudience,
 		},
+		AdmissionPeer: profile.AdmissionPeer, PublicationPeer: profile.PublicationPeer,
+		StatusPeer: profile.StatusPeer, ReadStatus: sessions.databaseStatus, ResolveWriter: sessions.resolve,
 	})
 	if err != nil {
 		return nil, err
@@ -242,5 +256,9 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 		sessions.enrollments.reports = reports
 	}
 	w.databaseWriterSessions = sessions
+	checks.reconcileOffer = func(ctx context.Context) {
+		defer readers[0].join()
+		offer.runWithOverlap(ctx, observations, readers[0].renew)
+	}
 	return server, nil
 }

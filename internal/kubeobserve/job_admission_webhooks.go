@@ -15,9 +15,13 @@ import (
 const (
 	nativeJobAccountNamespaceCEL = "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"
 	nativeJobNamespaceCEL        = "(request.resource.group == 'batch' && " + nativeJobAccountNamespaceCEL + ") || (request.resource.group == '' && request.name.matches('^acc[0-9a-hjkmnp-tv-z]{17}$'))"
-	nativeJobPodCEL              = "request.userInfo.username == '" + NativeJobPodCreator + "' || " + nativeJobPodOwnerCEL + " || " + nativeOldJobPodOwnerCEL
 	nativeJobPodOwnerCEL         = "(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'batch/v1' && ref.kind == 'Job'))"
 	nativeOldJobPodOwnerCEL      = "(request.operation == 'UPDATE' && has(oldObject.metadata.ownerReferences) && oldObject.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'batch/v1' && ref.kind == 'Job'))"
+	nativeJobPodLabelsCEL        = "(has(object.metadata.labels) && ('batch.kubernetes.io/controller-uid' in object.metadata.labels || 'controller-uid' in object.metadata.labels))"
+	nativeOldJobPodLabelsCEL     = "(has(oldObject.metadata.labels) && ('batch.kubernetes.io/controller-uid' in oldObject.metadata.labels || 'controller-uid' in oldObject.metadata.labels))"
+	nativeJobPodMutationCEL      = "request.userInfo.username == '" + NativeJobPodCreator + "' || " + nativeJobPodOwnerCEL
+	nativeJobPodValidationCEL    = nativeJobPodMutationCEL + " || " + nativeOldJobPodOwnerCEL +
+		" || " + nativeJobPodLabelsCEL + " || (request.operation == 'UPDATE' && " + nativeOldJobPodLabelsCEL + ")"
 )
 
 type nativeJobWebhook struct {
@@ -79,7 +83,7 @@ func (c *NativeJobAdmissionCoverage) expectedHooks() (nativeJobWebhook, nativeJo
 		{Operations: []string{"UPDATE"}, APIGroups: []string{""}, Versions: []string{"v1"}, Resources: []string{"pods/ephemeralcontainers"}, Scope: "Namespaced"},
 	}
 	pod.MatchConditions = []nativeJobWebhookCondition{{Name: "account-namespace", Expression: nativeJobAccountNamespaceCEL},
-		{Name: "protected-job-pod", Expression: nativeJobPodCEL}}
+		{Name: "protected-job-pod", Expression: nativeJobPodValidationCEL}}
 	return job, pod
 }
 
@@ -88,7 +92,7 @@ func (c *NativeJobAdmissionCoverage) expectedMutation() nativeJobWebhook {
 	pod.Client.Service.Path = NativeJobPodMutationPath
 	pod.Rules = []nativeJobWebhookRule{{Operations: []string{"CREATE"}, APIGroups: []string{""}, Versions: []string{"v1"},
 		Resources: []string{"pods"}, Scope: "Namespaced"}}
-	pod.MatchConditions[1].Expression = "request.userInfo.username == '" + NativeJobPodCreator + "' || " + nativeJobPodOwnerCEL
+	pod.MatchConditions[1].Expression = nativeJobPodMutationCEL
 	pod.SideEffects, pod.ReinvocationPolicy = "None", "Never"
 	return pod
 }

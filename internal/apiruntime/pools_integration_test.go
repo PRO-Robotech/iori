@@ -216,11 +216,11 @@ func TestAPIRuntimePoolIsolation(t *testing.T) {
 		t.Helper()
 		measureRuntimePool(t, pools, api.pools.probes, func() {
 			acquisitions := api.pools.probes.Stat().AcquireCount()
-			opened, confirmed := wal.opened.Load(), wal.confirmed.Load()
+			opened, confirmed, observed := wal.opened.Load(), wal.confirmed.Load(), wal.observed.Load()
 			requireRuntimePoolReady(t, ports[2])
 			if api.pools.probes.Stat().AcquireCount() != acquisitions+1 ||
-				wal.opened.Load() != opened+1 || wal.confirmed.Load() != confirmed+1 {
-				t.Fatal("readiness did not verify the WAL boundary from a single PostgreSQL snapshot")
+				wal.opened.Load() != opened || wal.confirmed.Load() != confirmed || wal.observed.Load() != observed+1 {
+				t.Fatal("readiness must read one WAL observation without opening or confirming a transaction")
 			}
 		})
 	}
@@ -573,9 +573,18 @@ func (a runtimePoolIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (*ia
 
 type runtimePoolWAL struct {
 	runtimeWAL
+	observed           atomic.Int64
 	opened             atomic.Int64
 	confirmed          atomic.Int64
 	refuseConfirmation atomic.Bool
+}
+
+func (w *runtimePoolWAL) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (error, error) {
+	w.observed.Add(1)
+	if w.refuseConfirmation.Load() {
+		return nil, store.ErrWALAuthorityUnavailable
+	}
+	return w.runtimeWAL.ReadWALReadiness(ctx, boundary)
 }
 
 func (w *runtimePoolWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {

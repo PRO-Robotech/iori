@@ -6,7 +6,6 @@
 package apiconfig
 
 import (
-	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -22,7 +21,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
-	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
@@ -76,19 +74,17 @@ func publicationDirectoryTLS(t *testing.T, f *nativeProviderSourceFixture, sessi
 		pin := sha256.Sum256(pair.Leaf.RawSubjectPublicKeyInfo)
 		return hex.EncodeToString(pin[:])
 	}
-	fixtureCheck := func(context.Context) (time.Time, error) { return time.Time{}, dborderowner.ErrUnavailable }
 	address := fenceproof.Address(f.session.Scope.Address)
 	cfg := NativeDatabaseInstallationDirectory{
 		InstallationID: f.session.Scope.InstallationID,
 		Provider: NativeDatabaseProviderRuntime{VaultAudience: f.session.VaultAudience,
 			Listen:  ControllerListener{Address: "127.0.0.1:1", CertificateFile: files.CertificateFile, KeyFile: files.KeyFile, ClientCAFile: ca},
 			PeerURI: metadataURI, PeerSPKI: sha256.Sum256(metadata.Leaf.RawSubjectPublicKeyInfo)},
-		ControllerDatabase: Database{DSNFile: dir + "/unused", CAFile: ca}, WAL: &walauthority.Client{},
+		offer:         &databaseOfferReadiness{},
 		AdmissionPeer: &AssignmentDatabaseAdmissionProviderPeer{Address: address, PeerURI: admissionURI, PeerSPKISHA256: fingerprint(admission)},
 		PublicationPeer: &AssignmentDatabasePublicationPeer{
 			Address: address, PeerURI: publicationURI, PeerSPKISHA256: fingerprint(publication)},
-		CheckCNPG:    func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) { return fixtureCheck(ctx) },
-		CheckOpenBao: fixtureCheck, ResolveWriter: sessions.resolve,
+		ResolveWriter: sessions.resolve,
 	}
 	server, err := OpenNativeDatabaseInstallationDirectory(cfg)
 	if err != nil {

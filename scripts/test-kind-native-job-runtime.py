@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 from unittest.mock import patch
 import unittest
@@ -41,6 +42,11 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "kube-system", "name": "job-controller", "uid": CREATOR_UID, "resourceVersion": "12"},
         })
+
+    def publish_native_job_key(self):
+        super().publish_native_job_key()
+        # The shared Helm lookup fixture replaces the ServiceAccount metadata.
+        self.server.documents[CREATOR_PATH]["metadata"].setdefault("resourceVersion", "12")
 
     def render(self, domain, *, values=None, error=None, release=None, flags=(),
                release_version=FIXTURE["charts"].CURRENT_RELEASE_VERSION):
@@ -93,6 +99,27 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(set(profiles), {"controller", "proof", "guard", "delivery"})
         self.export("IORI_TEST_NATIVE_JOB_PROFILE_DIR", profiles)
         self.export("IORI_TEST_NATIVE_JOB_POLICY_DIR", {"job-writer": rendered["ValidatingAdmissionPolicy", JOB_WRITER]})
+        self.verify_admission_coverage(rendered, profiles["proof"]["proof"]["nativeJobs"]["activation"])
+
+    def verify_admission_coverage(self, rendered, activation):
+        projected_ca = {"key": "ca.crt", "path": Path(activation["admissionCaFile"]).name}
+        volumes = rendered["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["volumes"]
+        ca_secret, = [source["secret"]["name"] for volume in volumes
+                      for source in volume.get("projected", {}).get("sources", [])
+                      if projected_ca in source.get("secret", {}).get("items", [])]
+        fixture = {"activation": activation, "creator": self.server.documents[CREATOR_PATH]}
+        for mode in ("validating", "mutating"):
+            document = rendered[f"{mode.capitalize()}WebhookConfiguration", "iori-controller-native-create"]
+            self.assertEqual(document["metadata"]["annotations"]["cert-manager.io/inject-ca-from"], f"prt-iori/{ca_secret}")
+            fixture[mode] = document
+        path = Path(self.work.name) / "native-job-admission.json"
+        path.write_text(json.dumps(fixture))
+        result = subprocess.run([
+            "go", "test", "-mod=readonly", "-count=1", "-run", "^TestNativeJobAdmissionCoverageRenderedHelm$", "./internal/kubeobserve",
+        ], cwd=HERE.parent, env=dict(os.environ, IORI_TEST_NATIVE_JOB_ADMISSION_FILE=str(path),
+                                     GOPROXY="off", GONOPROXY="none", GOSUMDB="off"),
+            text=True, capture_output=True, timeout=180, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def install_cnpg_migration(self, cnpg):
         bootstrap = deepcopy(cnpg["ConfigMap", "prt-cnpg", CNPG_BOOTSTRAP])

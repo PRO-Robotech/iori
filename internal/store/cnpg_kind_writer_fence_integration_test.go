@@ -4,68 +4,24 @@
 package store
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
-	"os"
 	"sync"
 	"testing"
 	"time"
 )
 
 func TestCNPGKindWriterFenceSharesDurableIntervalAcrossAPIReplicas(t *testing.T) {
-	socket := os.Getenv("IORI_DL01_SOCKET")
-	if socket == "" {
-		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
-	}
-	const installation, db, login, other = "iori-mvp", "iori_cnpg_writer_fence_test", "iori_api", "iori_cnpg_fence_test_other"
+	f := newCNPGKindStateFixture(t, "iori_cnpg_writer_fence_test", "iori_cnpg_fence_test_other")
+	const installation = "iori-mvp"
 	ctx := t.Context()
-	cluster := reservationFixturePool(t, socket, "iori_dl01_admin", "postgres")
-	var isolated bool
-	if err := cluster.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
-		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
-		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
-		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
-	}
-	reservationFixtureExec(t, cluster, "CREATE DATABASE "+db)
-	reservationFixtureExec(t, cluster, "CREATE ROLE "+login+" LOGIN")
-	reservationFixtureExec(t, cluster, "CREATE ROLE "+other+" LOGIN")
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, query := range []string{"DROP DATABASE " + db, "DROP ROLE " + login, "DROP ROLE " + other} {
-			if _, err := cluster.Exec(cleanup, query); err != nil {
-				t.Errorf("clean up CNPG writer fence fixture: %v", err)
-			}
-		}
-	})
-	admin := reservationFixturePool(t, socket, "iori_dl01_admin", db)
-	if err := Migrate(ctx, admin); err != nil {
-		t.Fatal(err)
-	}
-	reservationFixtureExec(t, cluster, "GRANT iori_runtime TO "+login+", "+other)
-	pool := reservationFixturePool(t, socket, login, db)
-	foreign := reservationFixturePool(t, socket, other, db)
-	first, err := New(pool, reservationFixtureWAL{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := New(reservationFixturePool(t, socket, login, db), reservationFixtureWAL{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	logical := sha256.Sum256([]byte("exact infrastructure protection"))
-	uncertain, err := New(pool, readinessFixtureWAL{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id, from, until, err := uncertain.ConfirmCNPGKindWriterFence(ctx, installation, logical); err == nil ||
+	if id, from, until, err := f.uncertain.ConfirmCNPGKindWriterFence(ctx, installation, logical); !errors.Is(err, ErrWALAuthorityUnavailable) ||
 		id != "" || !from.IsZero() || !until.IsZero() {
 		t.Fatal("returned a signing interval without WAL confirmation")
 	}
 	var committed string
-	if err := admin.QueryRow(ctx, `SELECT interval_id::text FROM iori.cnpg_kind_writer_fences WHERE installation_id = $1`, installation).Scan(&committed); err != nil {
+	if err := f.admin.QueryRow(ctx, `SELECT interval_id::text FROM iori.cnpg_kind_writer_fence_intervals WHERE installation_id = $1`, installation).Scan(&committed); err != nil {
 		t.Fatalf("expected an interval whose WAL acknowledgement could be lost: %v", err)
 	}
 
@@ -75,46 +31,79 @@ func TestCNPGKindWriterFenceSharesDurableIntervalAcrossAPIReplicas(t *testing.T)
 		until time.Time
 		err   error
 	}
-	results := make(chan result, 2)
-	var replicas sync.WaitGroup
-	for _, replica := range []*Store{first, second} {
-		replicas.Go(func() {
-			id, since, until, err := replica.ConfirmCNPGKindWriterFence(ctx, installation, logical)
-			results <- result{id, since, until, err}
-		})
+	confirmFromReplicas := func() result {
+		t.Helper()
+		results := make(chan result, 2)
+		var replicas sync.WaitGroup
+		for _, replica := range []*Store{f.first, f.second} {
+			replicas.Go(func() {
+				id, since, until, err := replica.ConfirmCNPGKindWriterFence(ctx, installation, logical)
+				results <- result{id, since, until, err}
+			})
+		}
+		replicas.Wait()
+		one, two := <-results, <-results
+		if one.err != nil || two.err != nil || one != two || one.until.Sub(one.since) != 2*time.Minute {
+			t.Fatalf("inconsistent WAL-confirmed API replicas: %+v %+v", one, two)
+		}
+		return one
 	}
-	replicas.Wait()
-	close(results)
-	one, two := <-results, <-results
-	if one.err != nil || two.err != nil || one.id != committed || one != two || one.until.Sub(one.since) != 2*time.Minute {
-		t.Fatalf("inconsistent WAL-confirmed API replicas: %+v %+v", one, two)
+	if existing := confirmFromReplicas(); existing.id != committed {
+		t.Fatalf("confirmed a different interval after a lost WAL acknowledgement: %v", existing)
 	}
-
-	if _, _, _, err := first.ConfirmCNPGKindWriterFence(ctx, installation, sha256.Sum256([]byte("changed VWC"))); !errors.Is(err, ErrCNPGKindWriterFenceConflict) {
-		t.Fatalf("changed protection touched the original interval: %v", err)
-	}
-	foreignReader, err := New(foreign, reservationFixtureWAL{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := foreignReader.ConfirmCNPGKindWriterFence(ctx, installation, logical); !hasSQLState(err, "42501") {
+	if _, _, _, err := f.foreign.ConfirmCNPGKindWriterFence(ctx, installation, logical); !hasSQLState(err, "42501") {
 		t.Fatalf("foreign login could reserve the fence: %v", err)
+	}
+	if _, _, _, err := f.first.ConfirmCNPGKindWriterFence(ctx, "foreign-installation", logical); !errors.Is(err, ErrCNPGKindWriterFenceConflict) {
+		t.Fatalf("API reserved a fence in another installation: %v", err)
 	}
 	for _, sql := range []string{"DELETE FROM iori.cnpg_kind_writer_fences",
 		"SELECT snapshot_sha256 FROM iori.cnpg_kind_writer_fences",
-		"UPDATE iori.cnpg_kind_writer_fences SET interval_id = gen_random_uuid()"} {
-		if _, err := pool.Exec(ctx, sql); !imageImportPrivilegeDenied(err) {
+		"SELECT interval_id FROM iori.cnpg_kind_writer_fence_intervals",
+		"UPDATE iori.cnpg_kind_writer_fence_intervals SET interval_id = gen_random_uuid()"} {
+		if _, err := f.first.pool.Exec(ctx, sql); !imageImportPrivilegeDenied(err) {
 			t.Fatalf("API login directly accessed the fence table: %v", err)
 		}
 	}
 
-	expired := time.Now().Add(-time.Second)
-	if _, err := admin.Exec(ctx, `UPDATE iori.cnpg_kind_writer_fences
-		SET active_since = $1::timestamptz, valid_until = $1::timestamptz + '2 minutes'::interval`, expired.Add(-2*time.Minute)); err != nil {
-		t.Fatal(err)
+	setOldDeadline := func(remaining time.Duration) time.Time {
+		t.Helper()
+		deadline := time.Now().Add(remaining).UTC().Truncate(time.Microsecond)
+		if _, err := f.admin.Exec(ctx, `UPDATE iori.cnpg_kind_writer_fence_intervals
+			SET active_since = $2::timestamptz - interval '2 minutes', valid_until = $2::timestamptz
+			WHERE interval_id = $1::uuid`, committed, deadline); err != nil {
+			t.Fatal(err)
+		}
+		return deadline
 	}
-	next, starts, until, err := second.ConfirmCNPGKindWriterFence(ctx, installation, logical)
-	if err != nil || next == "" || next == committed || starts.Before(expired) || until.Sub(starts) != 2*time.Minute {
-		t.Fatalf("exact protection failed to obtain a new interval after expiry: %v", err)
+	beforeWindow := setOldDeadline(90 * time.Second)
+	if existing := confirmFromReplicas(); existing.id != committed || !existing.until.Equal(beforeWindow) {
+		t.Fatalf("fence changed before its renewal window: %+v", existing)
 	}
+	overlapEnd := setOldDeadline(70 * time.Second)
+	changed := sha256.Sum256([]byte("changed VWC"))
+	if _, _, _, err := f.first.ConfirmCNPGKindWriterFence(ctx, installation, changed); !errors.Is(err, ErrCNPGKindWriterFenceConflict) {
+		t.Fatalf("changed protection touched the original interval in its renewal window: %v", err)
+	}
+	renewed := confirmFromReplicas()
+	if renewed.id == "" || renewed.id == committed || !renewed.since.Before(overlapEnd) || !renewed.until.After(overlapEnd) {
+		t.Fatalf("exact protection failed to obtain an overlapping interval: %+v", renewed)
+	}
+	assertReservationCount(t, f.admin, 2, `SELECT count(*) FROM iori.cnpg_kind_writer_fence_intervals`)
+	var oldStart, oldEnd time.Time
+	if err := f.admin.QueryRow(ctx, `SELECT active_since, valid_until
+		FROM iori.cnpg_kind_writer_fence_intervals WHERE interval_id = $1::uuid`, committed).Scan(&oldStart, &oldEnd); err != nil ||
+		!oldEnd.Equal(overlapEnd) || !oldStart.Equal(overlapEnd.Add(-2*time.Minute)) {
+		t.Fatalf("renewal altered a previously confirmed interval: %s %s %v", oldStart, oldEnd, err)
+	}
+
+	reservationFixtureExec(t, f.admin, `UPDATE iori.cnpg_kind_writer_fence_intervals
+		SET active_since = active_since - interval '5 minutes', valid_until = valid_until - interval '5 minutes'`)
+	if _, _, _, err := f.first.ConfirmCNPGKindWriterFence(ctx, installation, changed); !errors.Is(err, ErrCNPGKindWriterFenceConflict) {
+		t.Fatalf("changed protection enrolled after all intervals expired: %v", err)
+	}
+	if after := confirmFromReplicas(); after.id == "" || after.id == renewed.id || after.id == committed {
+		t.Fatalf("exact protection failed to obtain a new interval after expiry: %+v", after)
+	}
+	assertReservationCount(t, f.admin, 3, `SELECT count(*) FROM iori.cnpg_kind_writer_fence_intervals`)
 }

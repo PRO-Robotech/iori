@@ -24,25 +24,31 @@ func TestNativeDatabaseInstallationOfferBeforeAssignment(t *testing.T) {
 	var registrar, cnpg, bao, lookup atomic.Int32
 	var active atomic.Bool
 	var fail atomic.Int32
-	shortest := time.Now().UTC().Add(1500 * time.Millisecond)
-	_, transport, _, _ := directoryWireTLS(t, func(provider NativeDatabaseProviderRuntime) http.Handler {
+	var shortest time.Time
+	readiness := &databaseOfferReadiness{}
+	check := readiness.checkComponents(func(ctx context.Context) error {
+		registrar.Add(1)
+		if fail.Load() == 1 {
+			return dborderowner.ErrUnavailable
+		}
+		return ctx.Err()
+	}, func(ctx context.Context) (time.Time, error) {
+		cnpg.Add(1)
+		if fail.Load() == 2 {
+			return time.Time{}, dborderowner.ErrUnavailable
+		}
+		return shortest, ctx.Err()
+	}, func(ctx context.Context) (time.Time, error) {
+		bao.Add(1)
+		if fail.Load() == 3 {
+			return time.Now().Add(-time.Second), nil
+		}
+		return time.Now().Add(time.Minute), ctx.Err()
+	})
+	_, transport, impostor, _ := directoryWireTLS(t, func(provider NativeDatabaseProviderRuntime) http.Handler {
 		provider.VaultAudience = f.session.VaultAudience
 		cfg := NativeDatabaseInstallationDirectory{
-			InstallationID: scope.InstallationID, Provider: provider,
-			CheckCNPG: func(ctx context.Context, requested dborderowner.Scope) (time.Time, error) {
-				cnpg.Add(1)
-				if requested != scope || fail.Load() == 2 {
-					return time.Time{}, dborderowner.ErrUnavailable
-				}
-				return shortest, ctx.Err()
-			},
-			CheckOpenBao: func(ctx context.Context) (time.Time, error) {
-				bao.Add(1)
-				if fail.Load() == 3 {
-					return time.Now().Add(-time.Second), nil
-				}
-				return time.Now().Add(time.Minute), ctx.Err()
-			},
+			InstallationID: scope.InstallationID, Provider: provider, offer: readiness,
 			ResolveWriter: func(ctx context.Context, asked dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error) {
 				lookup.Add(1)
 				if !active.Load() || asked != scope {
@@ -51,13 +57,7 @@ func TestNativeDatabaseInstallationOfferBeforeAssignment(t *testing.T) {
 				return f.session, ctx.Err()
 			},
 		}
-		handler, err := cfg.handler(func(ctx context.Context) error {
-			registrar.Add(1)
-			if fail.Load() == 1 {
-				return dborderowner.ErrUnavailable
-			}
-			return ctx.Err()
-		})
+		handler, err := cfg.handler()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,13 +68,26 @@ func TestNativeDatabaseInstallationOfferBeforeAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertAbsent := func() {
+		t.Helper()
+		until, err := offer(ctx, scope, spec.DatabaseClassPostgresSmall)
+		if !until.IsZero() || !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("expected offer to fail closed: %v %v", until, err)
+		}
+	}
+	assertAbsent()
+	if registrar.Load() != 0 || cnpg.Load() != 0 || bao.Load() != 0 {
+		t.Fatal("the mTLS request triggered an installation probe")
+	}
+	shortest = time.Now().UTC().Add(2 * time.Second)
+	readiness.refresh(ctx, check)
 	read, err := newDatabaseProviderProfileClient(scope.InstallationID, transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if until, err := offer(ctx, scope, spec.DatabaseClassPostgresSmall); err != nil || !until.Equal(shortest) ||
 		registrar.Load() != 1 || cnpg.Load() != 1 || bao.Load() != 1 || lookup.Load() != 0 {
-		t.Fatalf("first offer must use all three installation checks without looking up a writer: %v %v", until, err)
+		t.Fatalf("offer must use the last observation without looking up a writer: %v %v", until, err)
 	}
 	if _, err := read(ctx, f.selection); !errors.Is(err, dborderowner.ErrNotFound) || lookup.Load() != 1 {
 		t.Fatal("an offer opened a writer or exposed a profile before assignment")
@@ -83,11 +96,20 @@ func TestNativeDatabaseInstallationOfferBeforeAssignment(t *testing.T) {
 		registrar.Load() != 1 || cnpg.Load() != 1 || bao.Load() != 1 {
 		t.Fatal("an unknown class reached installation checks")
 	}
+	transport.ClientCertificate = impostor
+	unenrolled, err := NewDatabaseProviderProbeClient(scope, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if until, err := unenrolled(ctx, scope, spec.DatabaseClassPostgresSmall); !until.IsZero() || !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatal("a fresh observation was returned to an unenrolled mTLS peer")
+	}
 	for _, fault := range []int32{1, 2, 3} {
+		fail.Store(0)
+		readiness.refresh(ctx, check)
 		fail.Store(fault)
-		if until, err := offer(ctx, scope, spec.DatabaseClassPostgresSmall); !until.IsZero() || !errors.Is(err, dborderowner.ErrUnavailable) {
-			t.Fatalf("offer survived missing authority %d: %v %v", fault, until, err)
-		}
+		readiness.refresh(ctx, check)
+		assertAbsent()
 	}
 	fail.Store(0)
 	if lookup.Load() != 1 {

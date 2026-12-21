@@ -30,7 +30,8 @@ type DatabaseRegistrationRuntime struct {
 	Model  kanameregistry.ModelPin
 	// On a shared installation this checks provisioning capacity before
 	// the first spec. Binding reads still use the exact scoped provider.
-	Probe           dborderowner.DatabaseProviderProbe
+	Probe dborderowner.DatabaseProviderProbe
+	// Shared installations read the last local SQL-directory observation.
 	offerReady      func(context.Context) error
 	Workloads       []dbordereffect.DatabaseComponentProfile
 	ResolveWorkload DatabaseMetadataWorkloadResolver

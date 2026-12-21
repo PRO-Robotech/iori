@@ -28,7 +28,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
-	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testing.T) {
@@ -64,7 +63,6 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 	pin := func(cert tls.Certificate) [sha256.Size]byte { return sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo) }
 	serverPin, metadataPin, apiPin := pin(pair(server)), pin(pair(metadata)), pin(pair(api))
 	publicationPin := pin(pair(publication))
-	check := func(context.Context) (time.Time, error) { return time.Time{}, dborderowner.ErrUnavailable }
 	var reads atomic.Int32
 	var corrupt atomic.Bool
 	var staleOwnership atomic.Bool
@@ -73,13 +71,11 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 		Provider: NativeDatabaseProviderRuntime{VaultAudience: f.session.VaultAudience,
 			Listen:  ControllerListener{Address: "127.0.0.1:1", CertificateFile: server.CertificateFile, KeyFile: server.KeyFile, ClientCAFile: ca},
 			PeerURI: metadataURI, PeerSPKI: metadataPin},
-		ControllerDatabase: Database{DSNFile: dir + "/unused", CAFile: ca}, WAL: &walauthority.Client{},
+		offer: &databaseOfferReadiness{},
 		PublicationPeer: &AssignmentDatabasePublicationPeer{
 			Address: fenceproof.Address(scope.Address), PeerURI: publicationURI, PeerSPKISHA256: hex.EncodeToString(publicationPin[:]),
 		},
-		StatusPeer:   &AssignmentDatabaseStatusPeer{PeerURI: apiURI, PeerSPKISHA256: hex.EncodeToString(apiPin[:])},
-		CheckCNPG:    func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) { return check(ctx) },
-		CheckOpenBao: check,
+		StatusPeer: &AssignmentDatabaseStatusPeer{PeerURI: apiURI, PeerSPKISHA256: hex.EncodeToString(apiPin[:])},
 		ResolveWriter: func(context.Context, dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error) {
 			return dborderbridge.NativeDatabaseProviderProfileSession{}, dborderowner.ErrUnavailable
 		},

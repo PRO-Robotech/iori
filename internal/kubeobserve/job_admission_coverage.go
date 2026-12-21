@@ -63,10 +63,24 @@ func NewNativeJobAdmissionCoverage(cfg NativeJobAdmissionCoverageConfig) (*Nativ
 	return &NativeJobAdmissionCoverage{config: cfg, reader: reader}, nil
 }
 
+// JobAdmissionSnapshot binds a stable activation to the two resource
+// versions seen during one pass. Only the durable identity crosses the SQL
+// boundary. A change of either revision during a write invalidates the reply.
+type JobAdmissionSnapshot struct {
+	JobAdmissionActivation
+	revision nativeJobWebhooks
+}
+
+func (s JobAdmissionSnapshot) Matches(namespace string, uid UID) bool {
+	return s.Namespace == namespace && s.NamespaceUID == string(uid) &&
+		s.revision.validating.uid != "" && s.revision.mutating.uid != "" &&
+		s.revision.validating.version != "" && s.revision.mutating.version != ""
+}
+
 // Confirm rechecks the fail-closed hooks and the exact active tenant
 // Namespace and Kubernetes Job controller lifetimes.
-func (c *NativeJobAdmissionCoverage) Confirm(ctx context.Context, namespace string, namespaceUID UID) (JobAdmissionActivation, error) {
-	var empty JobAdmissionActivation
+func (c *NativeJobAdmissionCoverage) Confirm(ctx context.Context, namespace string, namespaceUID UID) (JobAdmissionSnapshot, error) {
+	var empty JobAdmissionSnapshot
 	if c == nil || ctx == nil || !ids.IsValid(namespace, "acc") || !jwsv1.ValidJTI(string(namespaceUID)) || namespaceUID == c.config.CreatorUID {
 		return empty, ErrInvalidConfig
 	}
@@ -102,9 +116,9 @@ func (c *NativeJobAdmissionCoverage) Confirm(ctx context.Context, namespace stri
 		return empty, ErrProfileIdentityMismatch
 	}
 	digestData := "iori/job-admission-profile/v1\x00" + before.validating.digest + "\x00" + before.mutating.digest
-	return JobAdmissionActivation{InstallationID: c.config.InstallationID, ClusterID: r.clusterID,
+	return JobAdmissionSnapshot{revision: before, JobAdmissionActivation: JobAdmissionActivation{InstallationID: c.config.InstallationID, ClusterID: r.clusterID,
 		Namespace: namespace, NamespaceUID: string(namespaceUID), ProfileDigest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(digestData))),
-		CreatorName: NativeJobPodCreator, CreatorUID: string(c.config.CreatorUID)}, nil
+		CreatorName: NativeJobPodCreator, CreatorUID: string(c.config.CreatorUID)}}, nil
 }
 
 type nativeJobWebhookRevision struct {

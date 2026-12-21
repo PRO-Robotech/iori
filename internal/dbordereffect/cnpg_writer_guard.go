@@ -101,6 +101,20 @@ type CNPGWriterGuardLease struct {
 type CNPGSignedWriterGuardLease struct {
 	Lease     CNPGWriterGuardLease
 	Signature []byte
+
+	// A live reader can only shorten the signed horizon. This observation
+	// belongs to the authenticated read and is never part of a wire artifact.
+	witnessUntil time.Time
+}
+
+func (s CNPGSignedWriterGuardLease) WithLiveWitness(until time.Time) (CNPGSignedWriterGuardLease, error) {
+	if !time.Now().Before(until) {
+		return CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable
+	}
+	if s.witnessUntil.IsZero() || until.Before(s.witnessUntil) {
+		s.witnessUntil = until
+	}
+	return s, nil
 }
 
 type ReadCNPGWriterGuardLease func(context.Context) (CNPGSignedWriterGuardLease, error)
@@ -244,6 +258,9 @@ func (g *CNPGWriterGuard) Confirm(ctx context.Context, namespace NamespaceTarget
 	}
 	lease := signed.Lease
 	deadline := lease.ValidUntil.Add(-cnpgAuditClockSkew)
+	if !signed.witnessUntil.IsZero() && signed.witnessUntil.Before(deadline) {
+		deadline = signed.witnessUntil
+	}
 	now := time.Now()
 	if lease.Mechanism != CNPGWriterGuardOperationalFence || !jwsv1.ValidJTI(lease.ID) || lease.Namespace != g.cfg.Namespace || lease.Writer != writer ||
 		lease.APIServer != g.cfg.APIServer || lease.Revision.Name != g.cfg.VWCName || lease.WebhookName != g.cfg.WebhookName ||

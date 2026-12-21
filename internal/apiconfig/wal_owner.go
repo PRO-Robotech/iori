@@ -139,12 +139,11 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 		if openErr != nil {
 			return nil, nil, openErr
 		}
-		server.Handler, err = walauthority.NewOwner(ownerConfig, reader, observer)
+		server.Handler, release, err = walauthority.NewManagedOwner(ctx, ownerConfig, reader, observer, closeBackend)
 		if err != nil {
 			_ = closeBackend()
 			return nil, nil, err
 		}
-		release = closeBackend
 	}
 	if activity == nil {
 		return server, release, nil

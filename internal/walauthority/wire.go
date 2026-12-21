@@ -16,9 +16,16 @@ import (
 )
 
 const (
-	wireVersion  = 1
-	openPhase    = "open"
-	confirmPhase = "confirm"
+	wireVersion    = 1
+	openPhase      = "open"
+	confirmPhase   = "confirm"
+	readinessPhase = "readiness"
+)
+
+const (
+	primaryUnavailable    = "primary_unavailable"
+	durabilityUnavailable = "durability_unavailable"
+	readinessReady        = "ready"
 )
 
 var (
@@ -70,6 +77,7 @@ type wireRequest struct {
 	Generation     string      `json:"generation,omitempty"`
 	StandbyChannel string      `json:"standbyChannel,omitempty"`
 	InsertLSN      string      `json:"insertLsn,omitempty"`
+	WaitMillis     *int        `json:"waitMillis,omitempty"`
 }
 
 type wireResponse struct {
@@ -81,6 +89,26 @@ type wireResponse struct {
 	Approval       wireApproval `json:"approval"`
 	ServingAddress *string      `json:"servingAddress,omitempty"`
 	Flush          *wireFlush   `json:"flush,omitempty"`
+}
+
+type wireReadinessResponse struct {
+	Version        int     `json:"version"`
+	RequestID      string  `json:"requestId"`
+	InstallationID string  `json:"installationId"`
+	Phase          string  `json:"phase"`
+	Profile        Profile `json:"profile"`
+	Status         string  `json:"status"`
+	ObservedAt     string  `json:"observedAt"`
+}
+
+func decodeReadinessResponse(raw []byte, packet wireRequest, profile Profile) (wireReadinessResponse, error) {
+	var reply wireReadinessResponse
+	if !utf8.Valid(raw) || decodeObject(raw, &reply, "version", "requestId", "installationId", "phase", "profile", "status", "observedAt") != nil ||
+		reply.Version != packet.Version || reply.RequestID != packet.RequestID || reply.InstallationID != packet.InstallationID ||
+		reply.Phase != packet.Phase || reply.Profile == "" || !profile.Matches(reply.Profile) {
+		return wireReadinessResponse{}, errInvalidResponse
+	}
+	return reply, nil
 }
 
 func decodeResponse(raw []byte, phase string, profile Profile) (wireResponse, error) {

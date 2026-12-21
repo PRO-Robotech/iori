@@ -24,10 +24,27 @@ func (reservationFixtureWAL) Open(_ context.Context, primary Primary) (WALApprov
 
 func (reservationFixtureWAL) Confirm(context.Context, WALApproval, WALBoundary) error { return nil }
 
+func (reservationFixtureWAL) ReadWALReadiness(ctx context.Context, boundary WALBoundary) (error, error) {
+	if RequestClassFromContext(ctx) != ReadinessProbeRequest || boundary.InsertLSN == "" || boundary.Primary.Recovery {
+		return ErrWALSampleIneligible, nil
+	}
+	return ctx.Err(), nil
+}
+
 type readinessFixtureWAL struct {
 	reservationFixtureWAL
 	wrongPrimary bool
 	rejectSample bool
+}
+
+func (w readinessFixtureWAL) ReadWALReadiness(ctx context.Context, boundary WALBoundary) (error, error) {
+	if w.rejectSample {
+		return ErrWALSampleIneligible, nil
+	}
+	if w.wrongPrimary {
+		return ErrWALAuthorityUnavailable, nil
+	}
+	return nil, errors.New("standby flush unavailable")
 }
 
 func (w readinessFixtureWAL) Open(ctx context.Context, primary Primary) (WALApproval, error) {
@@ -103,6 +120,12 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		}
 		if database, durability := repo.CheckReadiness(ctx); database != nil || durability != nil {
 			t.Fatalf("serving migrated database and confirmed WAL boundary failed check: database=%v, durability=%v", database, durability)
+		}
+		// An authority that only exposes transaction operations must never
+		// be used as a readiness fallback.
+		writeOnly := &Store{pool: runtime, authority: struct{ WALAuthority }{reservationFixtureWAL{}}}
+		if err := checkDatabase(ctx, writeOnly); !errors.Is(err, ErrWALAuthorityUnavailable) {
+			t.Fatalf("missing readiness publication caused a synthetic WAL check: %v", err)
 		}
 		unconfirmed := &Store{pool: runtime, authority: readinessFixtureWAL{}}
 		if database, durability := unconfirmed.CheckReadiness(ctx); database != nil || !errors.Is(durability, ErrWALAuthorityUnavailable) {

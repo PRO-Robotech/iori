@@ -35,12 +35,7 @@ func readCNPGKindLease(ctx context.Context, call cnpgGuardStateCall, probe cnpgK
 	for ctx.Err() == nil {
 		state, err := call(ctx, cnpgGuardStateRequest{Action: "read"})
 		if err == nil && state.Signed != nil {
-			if state.Challenge != nil || !jwsv1.ValidJTI(state.ExchangeID) ||
-				state.ExchangeID != state.Signed.Lease.Probes[0].Nonce ||
-				!time.Now().Add(2*time.Second).Before(state.Signed.Lease.ValidUntil) {
-				return empty, dborderowner.ErrDenied
-			}
-			return *state.Signed, nil
+			return currentCNPGKindSignedLease(state)
 		}
 		if err == nil && state.Challenge == nil && !state.Requested {
 			_, _ = call(ctx, cnpgGuardStateRequest{Action: "request"})
@@ -57,6 +52,15 @@ func readCNPGKindLease(ctx context.Context, call cnpgGuardStateCall, probe cnpgK
 		waitCNPGGuard(ctx, cnpgKindGuardPoll)
 	}
 	return empty, dborderowner.ErrUnavailable
+}
+
+func currentCNPGKindSignedLease(state cnpgGuardStateResponse) (dbordereffect.CNPGSignedWriterGuardLease, error) {
+	if state.Signed == nil || state.Challenge != nil || !jwsv1.ValidJTI(state.ExchangeID) ||
+		state.ExchangeID != state.Signed.Lease.Probes[0].Nonce ||
+		!time.Now().Add(2*time.Second).Before(state.Signed.Lease.ValidUntil) {
+		return dbordereffect.CNPGSignedWriterGuardLease{}, dborderowner.ErrDenied
+	}
+	return state.Signed.WithLiveWitness(state.WitnessUntil)
 }
 
 func submitCNPGGuardReceipts(ctx context.Context, call cnpgGuardStateCall, probe cnpgKindGuardProbe,
@@ -123,9 +127,17 @@ func newCNPGKindProjectionServerPinReader(api dbordereffect.CNPGWriterGuardAPISe
 }
 
 func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
-	getPin, err := p.centralServerPinReader(cfg.APIServer, caFile, tokenFile)
+	call, probe, err := p.guardExchange(cfg, caFile, tokenFile)
 	if err != nil {
 		return nil, err
+	}
+	return boundedCNPGKindLeaseReader(cfg.Timeout, call, probe), nil
+}
+
+func (p *cnpgKindGuardEnrollment) guardExchange(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (cnpgGuardStateCall, cnpgKindGuardProbe, error) {
+	getPin, err := p.centralServerPinReader(cfg.APIServer, caFile, tokenFile)
+	if err != nil {
+		return nil, nil, err
 	}
 	token := effectTokenFile(databaseControllerMount+"effect-token", true)
 	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile, caFile, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
@@ -135,8 +147,10 @@ func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardC
 		return token(ctx)
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	// The initial read constructs the pinned client before a renewal can
+	// start. Later reads and the one in-flight renewal share the transport.
 	var admitted string
 	var client cnpgGuardStateCall
 	call := func(ctx context.Context, req cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
@@ -161,7 +175,101 @@ func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardC
 		}
 		return reply, nil
 	}
-	return boundedCNPGKindLeaseReader(cfg.Timeout, call, prober.Probe), nil
+	return call, prober.Probe, nil
+}
+
+// A readiness check only reads the current lease. The controller may prepare
+// its successor concurrently. All fields are owned by the reconciliation loop,
+// including the channel used to join its one in-flight renewal on shutdown.
+type cnpgKindOfferGuard struct {
+	call  cnpgGuardStateCall
+	probe cnpgKindGuardProbe
+
+	budget       time.Duration
+	retryAt      time.Time
+	needsRenewal bool
+	renewFrom    string
+	running      <-chan time.Time
+}
+
+func (g *cnpgKindOfferGuard) leaseReader(p *cnpgKindGuardEnrollment, cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
+	call, probe, err := p.guardExchange(cfg, caFile, tokenFile)
+	if err != nil {
+		return nil, err
+	}
+	g.call, g.probe, g.budget = call, probe, cfg.Timeout
+	return g.readLease, nil
+}
+
+func (g *cnpgKindOfferGuard) readLease(ctx context.Context) (dbordereffect.CNPGSignedWriterGuardLease, error) {
+	g.needsRenewal, g.renewFrom = false, ""
+	state, err := g.call(ctx, cnpgGuardStateRequest{Action: "read"})
+	if err != nil {
+		return dbordereffect.CNPGSignedWriterGuardLease{}, err
+	}
+	if state.Signed == nil {
+		g.needsRenewal = true
+		return dbordereffect.CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable
+	}
+	signed, err := currentCNPGKindSignedLease(state)
+	if err != nil {
+		return dbordereffect.CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable
+	}
+	if time.Until(signed.Lease.ValidUntil) <= cnpgKindGuardRenewBefore {
+		g.needsRenewal, g.renewFrom = true, state.ExchangeID
+	}
+	return signed, nil
+}
+
+func (g *cnpgKindOfferGuard) renew(ctx context.Context) {
+	if g.running != nil {
+		select {
+		case g.retryAt = <-g.running:
+			g.running = nil
+		default:
+			return
+		}
+	}
+	if !g.needsRenewal || ctx.Err() != nil || time.Now().Before(g.retryAt) {
+		return
+	}
+	g.needsRenewal = false
+	done := make(chan time.Time, 1)
+	g.running = done
+	go func(from string) {
+		g.exchange(ctx, from)
+		done <- time.Now().Add(5 * time.Second)
+	}(g.renewFrom)
+}
+
+func (g *cnpgKindOfferGuard) join() {
+	if g.running != nil {
+		g.retryAt = <-g.running
+		g.running = nil
+	}
+}
+
+func (g *cnpgKindOfferGuard) exchange(ctx context.Context, from string) {
+	exchange, cancel := context.WithTimeout(ctx, g.budget)
+	defer cancel()
+	requested := false
+	_, _ = readCNPGKindLease(exchange, func(ctx context.Context, q cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
+		if q.Action == "read" && from != "" {
+			q.Action, q.ExchangeID = "renewal", from
+		}
+		if q.Action != "request" {
+			return g.call(ctx, q)
+		}
+		if requested {
+			return cnpgGuardStateResponse{}, dborderowner.ErrUnavailable
+		}
+		requested = true
+		state, err := g.call(ctx, q)
+		if err != nil {
+			cancel()
+		}
+		return state, err
+	}, g.probe)
 }
 
 // A status reader can cancel while a single bounded evidence exchange stays

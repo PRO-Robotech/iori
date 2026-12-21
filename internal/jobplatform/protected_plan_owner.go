@@ -183,7 +183,7 @@ func (o *protectedPlanOwner) handler(path string, peers []string, limit int64, o
 			http.Error(w, "invalid operation", http.StatusBadRequest)
 			return
 		}
-		// Every plan operation, including retained reads, uses the live version pinned by the owner.
+		// Every plan operation requires the controller’s current version publication.
 		var data json.RawMessage
 		if o.config.VerifyKubernetesVersion != nil {
 			err = o.config.VerifyKubernetesVersion(ctx)

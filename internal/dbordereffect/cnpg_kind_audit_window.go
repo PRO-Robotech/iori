@@ -50,6 +50,8 @@ type CNPGKindAuditWindow struct {
 	start, through time.Time
 	size           int
 	digest         [sha256.Size]byte
+	certified      CNPGKindAuditSample
+	certifiedIDs   map[string]struct{}
 	failed         atomic.Bool
 	ready          atomic.Bool
 }
@@ -152,7 +154,7 @@ func (w *CNPGKindAuditWindow) initialize(ctx context.Context) error {
 	}
 	w.start = time.Now().UTC()
 	after, err := w.read(ctx)
-	if err != nil || before != after || !w.sameFile(0) || ctx.Err() != nil {
+	if err != nil || before != after || !w.currentFile(0) || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
 	w.through = w.start
@@ -184,14 +186,42 @@ func (w *CNPGKindAuditWindow) read(ctx context.Context) (CNPGKindAuditSample, er
 	return s, nil
 }
 
-func (w *CNPGKindAuditWindow) sameFile(size int64) bool {
-	current, err := openCNPGNativeAuditFile(w.path)
+func (w *CNPGKindAuditWindow) readFile() ([]byte, error) {
+	info, err := w.file.Stat()
+	if err != nil || info.Size() < int64(w.size) || info.Size() > cnpgWriterGuardMaxAuditFile {
+		w.failed.Store(true)
+		return nil, dborderowner.ErrUnavailable
+	}
+	raw := make([]byte, info.Size())
+	if len(raw) > 0 {
+		if _, err := w.file.ReadAt(raw, 0); err != nil {
+			clear(raw)
+			return nil, dborderowner.ErrUnavailable
+		}
+	}
+	if w.size > 0 && sha256.Sum256(raw[:w.size]) != w.digest {
+		clear(raw)
+		w.failed.Store(true)
+		return nil, dborderowner.ErrUnavailable
+	}
+	return raw, nil
+}
+
+// currentFile checks the trusted name and its identity after a file read. An
+// append to the same inode can race the read and is retriable.
+func (w *CNPGKindAuditWindow) currentFile(size int64) bool {
+	active, err := openCNPGNativeAuditFile(w.path)
 	if err != nil {
+		w.failed.Store(true)
 		return false
 	}
-	defer current.Close()
-	info, err := current.Stat()
-	return err == nil && info.Size() == size && os.SameFile(w.info, info)
+	defer active.Close()
+	live, err := active.Stat()
+	if err != nil || !os.SameFile(w.info, live) || live.Size() < size {
+		w.failed.Store(true)
+		return false
+	}
+	return live.Size() == size
 }
 
 func (w *CNPGKindAuditWindow) Close() error {
@@ -333,38 +363,20 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	through := time.Now().UTC()
-	info, err := w.file.Stat()
-	if err != nil || info.Size() < int64(w.size) || info.Size() > cnpgWriterGuardMaxAuditFile || through.Before(w.through) {
+	if through.Before(w.through) {
 		w.failed.Store(true)
 		return none, nil, dborderowner.ErrUnavailable
 	}
-	raw := make([]byte, info.Size())
+	raw, err := w.readFile()
+	if err != nil {
+		return none, nil, err
+	}
 	defer func() { clear(raw) }()
-	if len(raw) > 0 {
-		if _, err = w.file.ReadAt(raw, 0); err != nil {
-			return none, nil, dborderowner.ErrUnavailable
-		}
-	}
-	if w.size > 0 && sha256.Sum256(raw[:w.size]) != w.digest {
-		w.failed.Store(true)
-		return none, nil, dborderowner.ErrUnavailable
-	}
 	after, err := w.read(ctx)
 	if err != nil {
 		return none, nil, dborderowner.ErrUnavailable
 	}
-	active, err := openCNPGNativeAuditFile(w.path)
-	if err != nil {
-		w.failed.Store(true)
-		return none, nil, dborderowner.ErrUnavailable
-	}
-	live, err := active.Stat()
-	active.Close()
-	if err != nil || !os.SameFile(w.info, live) || live.Size() < info.Size() {
-		w.failed.Store(true)
-		return none, nil, dborderowner.ErrUnavailable
-	}
-	if before != after || live.Size() != info.Size() || ctx.Err() != nil {
+	if !w.currentFile(int64(len(raw))) || before != after || ctx.Err() != nil {
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	// A counter update can precede the final write. Never infer success
@@ -372,7 +384,14 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	if bytes.Count(raw, []byte{'\n'}) != int(after.Events) || len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		return none, nil, dborderowner.ErrUnavailable
 	}
-	if !validateCNPGMixedAuditPairs(ctx, raw, w.epoch.Namespace.Namespace, w.start, through, int(after.Requests), int(after.MetadataRequests), nil) {
+	ids := make(map[string]struct{}, after.Requests+after.MetadataRequests)
+	collectID := func(event cnpgNativeAuditCoverageEvent) bool {
+		if event.opening {
+			ids[event.id] = struct{}{}
+		}
+		return true
+	}
+	if !validateCNPGMixedAuditPairs(ctx, raw, w.epoch.Namespace.Namespace, w.start, through, int(after.Requests), int(after.MetadataRequests), collectID) {
 		if ctx.Err() == nil {
 			w.failed.Store(true)
 		}
@@ -385,6 +404,7 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	w.digest = sha256.Sum256(raw)
 	w.size = len(raw)
 	w.through = through
+	w.certified, w.certifiedIDs = after, ids
 	result := raw
 	raw = nil
 	return CNPGNativeAuditCut{CoveredFrom: w.start, CoveredThrough: through, ObservedAt: observed, PrefixBytes: w.size, PrefixSHA256: w.digest}, result, nil

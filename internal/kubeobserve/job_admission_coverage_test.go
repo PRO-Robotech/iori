@@ -8,15 +8,22 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestNativeJobAdmissionCoverageRequiresBothFailClosedHooks(t *testing.T) {
-	for _, mode := range []string{"installed", "ignored admission", "ignored mutation", "omitted binding", "foreign service", "selector escape", "creator replaced", "namespace replaced", "webhook revision changed", "same webhook with new resource version"} {
+	for _, mode := range []string{
+		"installed", "ignored admission", "ignored mutation", "omitted binding", "foreign service", "selector escape", "creator replaced",
+		"namespace replaced", "webhook revision changed", "same webhook with new resource version", "job namespace subresource omitted",
+		"validating pod labels omitted", "validating legacy label omitted", "validating previous labels omitted",
+		"mutating uses validating expression", "mutating CA differs",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			const namespace = "acc0123456789abcdefg"
 			const namespaceUID UID = "10000000-0000-4000-8000-000000000001"
@@ -64,6 +71,14 @@ func TestNativeJobAdmissionCoverageRequiresBothFailClosedHooks(t *testing.T) {
 						pod.Client.Service.Name = "other-service"
 					case "selector escape":
 						pod.ObjectSelector = json.RawMessage(`{"matchLabels":{"skip":"false"}}`)
+					case "job namespace subresource omitted":
+						job.Rules[1].Resources = []string{"namespaces", "namespaces/status"}
+					case "validating pod labels omitted":
+						pod.MatchConditions[1].Expression = nativeJobPodMutationCEL + " || " + nativeOldJobPodOwnerCEL
+					case "validating legacy label omitted":
+						pod.MatchConditions[1].Expression = strings.Replace(pod.MatchConditions[1].Expression, " || 'controller-uid' in object.metadata.labels", "", 1)
+					case "validating previous labels omitted":
+						pod.MatchConditions[1].Expression = strings.TrimSuffix(pod.MatchConditions[1].Expression, " || (request.operation == 'UPDATE' && "+nativeOldJobPodLabelsCEL+")")
 					}
 					document = map[string]any{"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingWebhookConfiguration",
 						"metadata": map[string]any{"name": NativeJobWebhookConfiguration, "uid": hookUID, "resourceVersion": revision},
@@ -71,8 +86,13 @@ func TestNativeJobAdmissionCoverageRequiresBothFailClosedHooks(t *testing.T) {
 				case "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/" + NativeJobWebhookConfiguration:
 					mutationReads.Add(1)
 					pod := owner.Load().expectedMutation()
-					if mode == "ignored mutation" {
+					switch mode {
+					case "ignored mutation":
 						pod.FailurePolicy = "Ignore"
+					case "mutating uses validating expression":
+						pod.MatchConditions[1].Expression = nativeJobPodValidationCEL
+					case "mutating CA differs":
+						pod.Client.CABundle = append(pod.Client.CABundle, '\n')
 					}
 					document = map[string]any{"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
 						"metadata": map[string]any{"name": NativeJobWebhookConfiguration, "uid": mutationUID, "resourceVersion": "21"},
@@ -104,8 +124,8 @@ func TestNativeJobAdmissionCoverageRequiresBothFailClosedHooks(t *testing.T) {
 			owner.Store(observer)
 			witness, err := observer.Confirm(t.Context(), namespace, namespaceUID)
 			if mode != "installed" && mode != "same webhook with new resource version" {
-				if err == nil || witness != (JobAdmissionActivation{}) {
-					t.Fatal("unconfirmed Job admission coverage produced a usable witness")
+				if !errors.Is(err, ErrProfileIdentityMismatch) || witness != (JobAdmissionSnapshot{}) {
+					t.Fatalf("unconfirmed Job admission coverage: witness=%+v error=%v", witness, err)
 				}
 				return
 			}
@@ -117,8 +137,11 @@ func TestNativeJobAdmissionCoverageRequiresBothFailClosedHooks(t *testing.T) {
 			if mode == "same webhook with new resource version" {
 				laterVersion.Store(true)
 				again, err := observer.Confirm(t.Context(), namespace, namespaceUID)
-				if err != nil || again != witness {
+				if err != nil || again.JobAdmissionActivation != witness.JobAdmissionActivation {
 					t.Fatal("the same installed CA and policy changed the activation epoch")
+				}
+				if again == witness || !again.Matches(namespace, namespaceUID) || again.Matches(namespace, creatorUID) || again.Matches("acc1123456789abcdefg", namespaceUID) {
+					t.Fatal("an in-flight activation lost the webhook revision or namespace lifetime")
 				}
 			}
 		})

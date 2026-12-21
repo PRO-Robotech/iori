@@ -82,26 +82,35 @@ func (k *cnpgKindAuditPeer) guardProfile(ctx context.Context, uid string) (dbord
 	return profile, nil
 }
 
+func (k *cnpgKindAuditPeer) heartbeatActors(active dbordereffect.WriterIdentity) func(context.Context) (dbordereffect.WriterIdentity, dbordereffect.WriterIdentity, error) {
+	return func(ctx context.Context) (dbordereffect.WriterIdentity, dbordereffect.WriterIdentity, error) {
+		var empty dbordereffect.WriterIdentity
+		uid, err := k.namespace(ctx)
+		if err != nil || uid != k.epoch.Namespace.NamespaceUID {
+			return empty, empty, dborderowner.ErrUnavailable
+		}
+		writer, err := k.guardActor(ctx, cnpgKindWriterAccountPath)
+		if err != nil || writer != active {
+			return empty, empty, dborderowner.ErrUnavailable
+		}
+		qualifier, err := k.guardActor(ctx, cnpgKindQualifierAccountPath)
+		return writer, qualifier, err
+	}
+}
+
 func (k *cnpgKindAuditPeer) checkActors(writer, qualifier dbordereffect.WriterIdentity) dbordereffect.VerifyNamespace {
 	return func(ctx context.Context, ns dbordereffect.NamespaceTarget) error {
 		if ns != k.epoch.Namespace {
 			return dborderowner.ErrDenied
 		}
-		uid, err := k.namespace(ctx)
-		if err != nil || uid != ns.NamespaceUID {
-			return dborderowner.ErrUnavailable
-		}
-		w, err := k.guardActor(ctx, cnpgKindWriterAccountPath)
-		if err != nil || w != writer {
-			return dborderowner.ErrUnavailable
-		}
-		q, err := k.guardActor(ctx, cnpgKindQualifierAccountPath)
+		_, q, err := k.heartbeatActors(writer)(ctx)
 		if err != nil || q != qualifier {
 			return dborderowner.ErrUnavailable
 		}
 		return nil
 	}
 }
+
 func (k *cnpgKindAuditPeer) guardWitness(ctx context.Context, window *dbordereffect.CNPGKindAuditWindow, keys cnpgKindPublicKeys) (*dbordereffect.CNPGGuardWitness, error) {
 	cnpg, err := LoadAssignmentDatabaseCNPG(cnpgKindAuditProfile + "cnpg.json")
 	if err != nil {

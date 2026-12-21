@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // CheckSchema verifies the binary's required migration prefix before startup.
@@ -18,10 +19,15 @@ func (s *Store) CheckSchema(ctx context.Context) error {
 		func(tx pgx.Tx) error { return checkRequiredSchema(ctx, tx) })
 }
 
-// CheckReadiness checks the login, schema and primary in one read-only
-// snapshot, then verifies remote flush for the sampled WAL boundary. The
-// second result is meaningful after the database and primary are verified.
-// The probe writes nothing and grants no future attempt.
+// WALReadiness only reads the WAL controller's published observation. It
+// cannot authorize a transaction or trigger a fresh infrastructure probe.
+type WALReadiness interface {
+	ReadWALReadiness(context.Context, WALBoundary) (primary, durability error)
+}
+
+// CheckReadiness observes the API's own login, schema and primary in one
+// read-only snapshot. The WAL controller supplies the readiness of that
+// primary and the remote flush status for the sampled boundary.
 func (s *Store) CheckReadiness(ctx context.Context) (database, durability error) {
 	var session databaseSession
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
@@ -39,16 +45,33 @@ func (s *Store) CheckReadiness(ctx context.Context) (database, durability error)
 	if err != nil {
 		return fmt.Errorf("check database readiness: %w", err), nil
 	}
-	ctx = WithReadinessProbe(ctx)
-	approval, err := openWAL(ctx, s.authority, session.Primary)
+	return publishedWALReadiness(ctx, s.authority, session.WALBoundary)
+}
+
+// CheckWALReadiness samples the directory's own connection without opening a
+// synthetic protected transaction. It never returns a reusable approval.
+func CheckWALReadiness(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority) (database, durability error) {
+	if ctx == nil || pool == nil || ctx.Err() != nil {
+		return ErrWALSampleIneligible, nil
+	}
+	session, err := sampleSession(ctx, pool, false)
 	if err != nil {
 		return err, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err, nil
+	return publishedWALReadiness(ctx, authority, session.WALBoundary)
+}
+
+func publishedWALReadiness(ctx context.Context, authority WALAuthority, boundary WALBoundary) (database, durability error) {
+	reader, ok := authority.(WALReadiness)
+	if !ok || ctx.Err() != nil {
+		return ErrWALAuthorityUnavailable, nil
 	}
-	if err := s.authority.Confirm(ctx, approval, session.WALBoundary); err != nil {
-		return nil, walAuthorityFailure("confirm readiness boundary", err)
+	primary, flush := reader.ReadWALReadiness(WithReadinessProbe(ctx), boundary)
+	if primary != nil {
+		return walAuthorityFailure("read admitted primary", primary), nil
+	}
+	if flush != nil {
+		return nil, walAuthorityFailure("read standby flush", flush)
 	}
 	return nil, ctx.Err()
 }

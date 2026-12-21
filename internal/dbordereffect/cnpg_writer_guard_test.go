@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -406,4 +407,51 @@ func (f *cnpgWriterGuardFixture) encode(object any) []byte {
 		f.t.Fatal(err)
 	}
 	return raw
+}
+
+func TestCNPGWriterGuardLiveWitnessLimitsTheEntireWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newCNPGWriterGuardFixture(t)
+		deadline := time.Now().Add(time.Second)
+		signed, err := f.readLease(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := signed.WithLiveWitness(time.Time{}); err == nil {
+			t.Fatal("a live read requires a fresh witness")
+		}
+		live, err := signed.WithLiveWitness(deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, _ := json.Marshal(signed)
+		bound, _ := json.Marshal(live)
+		if string(plain) != string(bound) {
+			t.Fatal("a transient deadline entered the signed wire artifact")
+		}
+		f.cfg.ReadLease = func(context.Context) (CNPGSignedWriterGuardLease, error) {
+			return live.WithLiveWitness(deadline.Add(time.Minute))
+		}
+		slow := false
+		f.cfg.ReadVWC = func(ctx context.Context, q CNPGWriterGuardVWCQuery) (CNPGWriterGuardVWCRead, error) {
+			if d, ok := ctx.Deadline(); !ok || !d.Equal(deadline) {
+				t.Fatal("witness did not bound the current VWC read")
+			}
+			if slow {
+				time.Sleep(1100 * time.Millisecond)
+			}
+			return f.readVWC(ctx, q)
+		}
+		g, err := NewCNPGWriterGuard(f.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if until, err := g.Confirm(t.Context(), f.cfg.Namespace, f.cfg.Writer); err != nil || !until.Equal(deadline) {
+			t.Fatalf("protected write outlived its witness: %v %v", until, err)
+		}
+		slow = true
+		if until, err := g.Confirm(t.Context(), f.cfg.Namespace, f.cfg.Writer); err == nil || !until.IsZero() {
+			t.Fatal("VWC read finished after the witness expired")
+		}
+	})
 }

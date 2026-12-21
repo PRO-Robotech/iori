@@ -75,6 +75,7 @@ type walOwner struct {
 	observer       StreamObserver
 	activity       *OwnerActivity
 	kindBackend    *kindOwnerBackend
+	readiness      *ownerReadiness
 
 	mu         sync.Mutex
 	latest     Admission
@@ -86,6 +87,14 @@ type walOwner struct {
 // require and verify client certificates against the installation's trusted
 // client CA and bound HTTP header and body read times.
 func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserver) (http.Handler, error) {
+	owner, err := newOwnerWithBackend(config, reader, observer)
+	if err != nil {
+		return nil, err
+	}
+	return owner, nil
+}
+
+func newOwnerWithBackend(config OwnerConfig, reader AdmissionReader, observer StreamObserver) (*walOwner, error) {
 	if reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
@@ -192,7 +201,11 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stop := context.AfterFunc(o.kindBackend.ctx, cancel)
 		defer stop()
 	}
-	if o.activity != nil {
+	if packet.Phase == readinessPhase && caller > 0 && o.allowedCallers[caller-1].Role != "proxy" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if o.activity != nil && packet.Phase != readinessPhase {
 		role := "primary"
 		if caller > 0 {
 			role = o.allowedCallers[caller-1].Role
@@ -203,12 +216,17 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		o.activity.record(role, packet.Phase)
 	}
 	started := time.Now()
-	reply, ok := o.verify(ctx, packet)
-	if !ok {
-		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
-		return
+	var body []byte
+	if packet.Phase == readinessPhase {
+		body, err = json.Marshal(o.readReadiness(ctx, packet))
+	} else {
+		reply, ok := o.verify(ctx, packet)
+		if !ok {
+			http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		body, err = json.Marshal(reply)
 	}
-	body, err := json.Marshal(reply)
 	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) ||
 		(o.kindBackend != nil && o.kindBackend.ctx.Err() != nil) {
 		logWALOwnerFailure(ctx, packet, "response_finalize", started)
@@ -280,6 +298,8 @@ func decodeWALRequest(raw []byte) (wireRequest, bool) {
 	case openPhase:
 	case confirmPhase:
 		keys = append(keys, "generation", "standbyChannel", "insertLsn")
+	case readinessPhase:
+		keys = append(keys, "insertLsn", "waitMillis")
 	default:
 		return packet, false
 	}
@@ -291,8 +311,10 @@ func decodeWALRequest(raw []byte) (wireRequest, bool) {
 	if err != nil || id.String() != packet.RequestID || id.Variant() != uuid.RFC4122 {
 		return wireRequest{}, false
 	}
-	if packet.Phase == confirmPhase && (decimalID(packet.Generation) == 0 ||
-		!validWALChannel(packet.StandbyChannel) || parseLSN(packet.InsertLSN) == 0) {
+	if packet.Phase != openPhase && parseLSN(packet.InsertLSN) == 0 ||
+		packet.Phase == confirmPhase && (decimalID(packet.Generation) == 0 || !validWALChannel(packet.StandbyChannel)) ||
+		packet.Phase == readinessPhase && (packet.WaitMillis == nil || *packet.WaitMillis < 0 ||
+			*packet.WaitMillis > int(readinessMaxWait.Milliseconds())) {
 		return wireRequest{}, false
 	}
 	return packet, true
@@ -381,8 +403,11 @@ func (o *walOwner) observeStream(ctx context.Context, published, admission Admis
 	} else {
 		observations, err = o.observer.ObserveStreams(ctx, admission)
 	}
-	if err != nil || verificationExpired(ctx) || len(observations) != 1 ||
-		!observations[0].proves(admission, started, time.Now()) {
+	if verificationExpired(ctx) {
+		return StreamObservation{}, false
+	}
+	if err != nil || len(observations) != 1 || !observations[0].proves(admission, started, time.Now()) {
+		o.invalidateReadinessStream(published, wirePrimary(admission.Primary))
 		return StreamObservation{}, false
 	}
 	return observations[0], true

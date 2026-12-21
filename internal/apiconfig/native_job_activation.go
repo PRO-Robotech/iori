@@ -12,8 +12,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
-// NativeJobActivationConfig gives the installed proxy's activation authority
-// only the exact Kubernetes readback and PostgreSQL/WAL credentials it needs.
+// NativeJobActivationConfig binds separate admission observation and SQL roles
+// to the same installed Job profile.
 type NativeJobActivationConfig struct {
 	InstallationID  string                   `json:"installationId"`
 	ClusterID       string                   `json:"clusterId"`
@@ -25,11 +25,9 @@ type NativeJobActivationConfig struct {
 	Timeout         Duration                 `json:"timeout"`
 }
 
-// OpenNativeJobActivation is for the existing proxy. Each Activate call must
-// also supply the exact live placement authority for this namespace.
-func OpenNativeJobActivation(ctx context.Context, cfg NativeJobActivationConfig) (*jobledger.JobActivationPostgres, error) {
+func (cfg NativeJobActivationConfig) admissionReader() (*kubeobserve.NativeJobAdmissionCoverage, error) {
 	budget := cfg.Timeout.Value()
-	if ctx == nil || ctx.Err() != nil || cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" || budget <= 0 || budget > 15*time.Second ||
+	if cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" || budget <= 0 || budget > 15*time.Second ||
 		!validMaterialPath(cfg.AdmissionCAFile) || cfg.AdmissionCAFile == cfg.Kubernetes.CAFile ||
 		cfg.Database.DSNFile == cfg.Kubernetes.ReadTokenFile {
 		return nil, errors.New("native Job admission activation requires the installed Kind authorities and separate credentials")
@@ -45,15 +43,18 @@ func OpenNativeJobActivation(ctx context.Context, cfg NativeJobActivationConfig)
 	if err != nil {
 		return nil, err
 	}
-	coverage, err := kubeobserve.NewNativeJobAdmissionCoverage(kubeobserve.NativeJobAdmissionCoverageConfig{
+	return kubeobserve.NewNativeJobAdmissionCoverage(kubeobserve.NativeJobAdmissionCoverageConfig{
 		Kubernetes: kubeobserve.ProfileIdentityConfig{ClusterID: cfg.ClusterID, Origin: cfg.Kubernetes.Origin,
 			RootCAs: roots, Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true), Timeout: min(budget, 3*time.Second)},
 		InstallationID: cfg.InstallationID, ServiceNamespace: "prt-iori", ServiceName: "iori-controller-native-create",
 		CABundle: ca, CreatorUID: kubeobserve.UID(cfg.PodCreatorUID),
 	})
-	if err != nil {
-		return nil, err
-	}
+}
+
+// The EXECUTE-only SQL owner only receives completed observations. It has
+// no Kubernetes client, token or callback that can select a remote endpoint.
+func (cfg NativeJobActivationConfig) open(ctx context.Context, observe jobledger.ObserveJobAdmission) (*jobledger.JobActivationPostgres, error) {
+	budget := cfg.Timeout.Value()
 	database, err := cfg.Database.Load()
 	if err != nil {
 		return nil, err
@@ -69,5 +70,5 @@ func OpenNativeJobActivation(ctx context.Context, cfg NativeJobActivationConfig)
 	}
 	startup, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	return jobledger.OpenJobActivationPostgres(startup, database, wal, coverage, budget)
+	return jobledger.OpenJobActivationPostgres(startup, database, wal, observe, budget)
 }

@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,10 +19,56 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+func TestCNPGKindOfferGuardReadsWithoutRequestingRenewal(t *testing.T) {
+	id := uuid.NewString()
+	witnessUntil := time.Now().Add(time.Second)
+	lease := &dbordereffect.CNPGSignedWriterGuardLease{Lease: dbordereffect.CNPGWriterGuardLease{ValidUntil: time.Now().Add(90 * time.Second)}}
+	lease.Lease.Probes[0].Nonce = id
+	var calls []string
+	published := false
+	guard := cnpgKindOfferGuard{
+		budget: time.Second,
+		call: func(ctx context.Context, q cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
+			calls = append(calls, q.Action)
+			if q.Action == "request" {
+				published = true
+			}
+			if published && q.Action == "read" {
+				return cnpgGuardStateResponse{Signed: lease, ExchangeID: id, WitnessUntil: witnessUntil}, nil
+			}
+			return cnpgGuardStateResponse{}, ctx.Err()
+		},
+	}
+	if _, err := guard.readLease(t.Context()); !errors.Is(err, dborderowner.ErrUnavailable) || !slices.Equal(calls, []string{"read"}) {
+		t.Fatalf("observation initiated a guard exchange: %v %v", calls, err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	guard.renew(cancelled)
+	if len(calls) != 1 {
+		t.Fatalf("cancelled renewal contacted the guard: %v", calls)
+	}
+	guard.renew(t.Context())
+	guard.join()
+	if want := []string{"read", "read", "request", "read"}; !slices.Equal(calls, want) {
+		t.Fatalf("renewal did not use the installed exchange: %v", calls)
+	}
+	if _, err := guard.readLease(t.Context()); err != nil || guard.needsRenewal {
+		t.Fatalf("current signed lease missing from offer observation: %v", err)
+	}
+	published = false
+	_, _ = guard.readLease(t.Context())
+	before := len(calls)
+	guard.renew(t.Context())
+	if len(calls) != before {
+		t.Fatalf("back-to-back guard exchanges bypassed the retry interval: %v", calls)
+	}
+}
+
 func TestCNPGKindGuardCollectsOnlyAfterAConfirmedClaim(t *testing.T) {
 	for _, conflict := range []bool{false, true} {
 		challenge := guardTestChallenge()
-		lease := &dbordereffect.CNPGSignedWriterGuardLease{Lease: dbordereffect.CNPGWriterGuardLease{ValidUntil: time.Now().Add(time.Minute)}}
+		lease := &dbordereffect.CNPGSignedWriterGuardLease{Lease: dbordereffect.CNPGWriterGuardLease{ValidUntil: time.Now().Add(90 * time.Second)}}
 		lease.Lease.Probes[0].Nonce = challenge.Nonces[0]
 		claim := ""
 		requested, confirmed, delivered, probes, claimCalls := false, false, false, 0, 0
@@ -28,7 +76,7 @@ func TestCNPGKindGuardCollectsOnlyAfterAConfirmedClaim(t *testing.T) {
 			switch q.Action {
 			case "read":
 				if conflict && claimCalls > 0 || delivered {
-					return cnpgGuardStateResponse{Signed: lease, ExchangeID: challenge.Nonces[0]}, nil
+					return cnpgGuardStateResponse{Signed: lease, ExchangeID: challenge.Nonces[0], WitnessUntil: time.Now().Add(8 * time.Second)}, nil
 				}
 				if requested {
 					return cnpgGuardStateResponse{Requested: true, Challenge: &challenge, ExchangeID: challenge.Nonces[0]}, nil
@@ -82,7 +130,7 @@ func TestCNPGKindGuardStatePeerActionsAreSeparated(t *testing.T) {
 		action          string
 		writer, witness bool
 	}{
-		{"read", true, true}, {"request", true, false}, {"open", false, true}, {"claim", true, false}, {"receipts", true, false},
+		{"read", true, true}, {"renewal", true, true}, {"request", true, false}, {"open", false, true}, {"claim", true, false}, {"receipts", true, false},
 		{"lease", false, true}, {"witness", false, true}, {"unknown", false, false},
 	} {
 		t.Run(test.action, func(t *testing.T) {
@@ -127,6 +175,7 @@ func (w *fixtureCNPGGuardWitness) Finish(context.Context, []dbordereffect.CNPGGu
 func TestCNPGKindGuardReconcilesExactChallengeAcrossLostReplies(t *testing.T) {
 	fixture := fixtureCNPGGuardWitness{challenge: guardTestChallenge()}
 	fixture.signed.Lease.Probes[0].Nonce = fixture.challenge.Nonces[0]
+	fixture.signed.Lease.ValidUntil = time.Now().Add(90 * time.Second)
 	state := cnpgGuardStateResponse{Requested: true}
 	openRequests, leaseRequests, heartbeats := 0, 0, 0
 	call := func(_ context.Context, req cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
@@ -160,6 +209,12 @@ func TestCNPGKindGuardReconcilesExactChallengeAcrossLostReplies(t *testing.T) {
 	state.Challenge, state.ExchangeID = &fixture.challenge, fixture.challenge.Nonces[0]
 	state.Receipts = guardTestReceipts(fixture.challenge)
 	worker.step(t.Context())
+	armed = false
+	worker.step(t.Context())
+	if leaseRequests != 1 {
+		t.Fatal("signed retry refreshed the witness without live audit")
+	}
+	armed = true
 	worker.step(t.Context())
 	// A new process cannot take over the previous witness's transcript.
 	restarted := cnpgKindGuardReconciler{ready: worker.ready, armed: worker.armed, openClient: worker.openClient, openWitness: worker.openWitness}
@@ -182,7 +237,7 @@ func TestCNPGKindGuardCallerTimeoutDoesNotRestartProbeSet(t *testing.T) {
 	firstCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	signed := &dbordereffect.CNPGSignedWriterGuardLease{Lease: dbordereffect.CNPGWriterGuardLease{ValidUntil: time.Now().Add(time.Minute)}}
+	signed := &dbordereffect.CNPGSignedWriterGuardLease{Lease: dbordereffect.CNPGWriterGuardLease{ValidUntil: time.Now().Add(90 * time.Second)}}
 	id := uuid.NewString()
 	signed.Lease.Probes[0].Nonce = id
 	read := boundedCNPGKindLeaseReader(time.Second, func(call context.Context, req cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
@@ -190,7 +245,7 @@ func TestCNPGKindGuardCallerTimeoutDoesNotRestartProbeSet(t *testing.T) {
 		defer close(finished)
 		select {
 		case <-release:
-			return cnpgGuardStateResponse{Signed: signed, ExchangeID: id}, nil
+			return cnpgGuardStateResponse{Signed: signed, ExchangeID: id, WitnessUntil: time.Now().Add(8 * time.Second)}, nil
 		case <-call.Done():
 			return cnpgGuardStateResponse{}, call.Err()
 		}
@@ -226,4 +281,106 @@ func guardTestReceipts(challenge dbordereffect.CNPGGuardChallenge) []dbordereffe
 			StartedAt: now, FinishedAt: now, Response: []byte(`{"reason":"Forbidden"}`)}
 	}
 	return result
+}
+
+func TestCNPGKindOfferGuardRefreshDoesNotBlockReadsAndJoinsOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		id := uuid.NewString()
+		signed := &dbordereffect.CNPGSignedWriterGuardLease{}
+		signed.Lease.Probes[0].Nonce = id
+		signed.Lease.ValidUntil = time.Now().Add(64 * time.Second)
+		started := make(chan string, 2)
+		exited := make(chan struct{})
+		g := cnpgKindOfferGuard{budget: 25 * time.Second}
+		g.call = func(ctx context.Context, q cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
+			if q.Action == "read" {
+				return cnpgGuardStateResponse{ExchangeID: id, Signed: signed, WitnessUntil: time.Now().Add(7 * time.Second)}, nil
+			}
+			if q.Action != "renewal" {
+				t.Errorf("unnecessary action %q", q.Action)
+			}
+			started <- q.ExchangeID
+			<-ctx.Done()
+			close(exited)
+			return cnpgGuardStateResponse{}, ctx.Err()
+		}
+		for range 4 {
+			if _, err := g.readLease(ctx); err != nil || !g.needsRenewal {
+				t.Fatal("renewal displaced a usable lease", err)
+			}
+			g.renew(ctx)
+			time.Sleep(time.Second)
+		}
+		if len(started) != 1 || <-started != id {
+			t.Fatal("expected one exchange against the current nonce")
+		}
+		stop()
+		g.join()
+		select {
+		case <-exited:
+		default:
+			t.Fatal("offer controller left an exchange behind")
+		}
+	})
+}
+
+type slowCNPGGuardWitness struct{ fixtureCNPGGuardWitness }
+
+func (w *slowCNPGGuardWitness) Finish(ctx context.Context, receipts []dbordereffect.CNPGGuardReceipt) (dbordereffect.CNPGSignedWriterGuardLease, error) {
+	time.Sleep(10 * time.Second)
+	return w.fixtureCNPGGuardWitness.Finish(ctx, receipts)
+}
+
+func TestCNPGKindGuardKeepsActiveWitnessDuringSuccessorCapture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nonce := uuid.NewString()
+		signed := &dbordereffect.CNPGSignedWriterGuardLease{}
+		signed.Lease.Probes[0].Nonce = nonce
+		signed.Lease.ValidUntil = time.Now().Add(64 * time.Second)
+		active := cnpgGuardStateResponse{Requested: true, Signed: signed, ExchangeID: nonce, WitnessUntil: time.Now().Add(8 * time.Second)}
+		next := guardTestChallenge()
+		next.ExpiresAt = time.Now().Add(24 * time.Second)
+		witness := &slowCNPGGuardWitness{fixtureCNPGGuardWitness{challenge: next}}
+		witness.signed.Lease.Probes[0].Nonce = next.Nonces[0]
+		witness.signed.Lease.ValidUntil = time.Now().Add(100 * time.Second)
+		pending := cnpgGuardStateResponse{Requested: true}
+		var heartbeats, promoted int
+		call := func(_ context.Context, q cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
+			switch q.Action {
+			case "read":
+				return active, nil
+			case "renewal":
+				if q.ExchangeID != nonce {
+					t.Error("lost active nonce")
+				}
+				return pending, nil
+			case "open":
+				pending.ExchangeID, pending.Challenge = q.ExchangeID, q.Challenge
+				pending.Receipts = guardTestReceipts(next)
+			case "witness":
+				if q.ExchangeID != nonce || !time.Now().Before(active.WitnessUntil) {
+					t.Error("witness lapsed or touched the pending exchange")
+				}
+				active.WitnessUntil = time.Now().Add(8 * time.Second)
+				heartbeats++
+			case "lease":
+				if q.ExchangeID != next.Nonces[0] || q.Signed.Lease.Probes[0].Nonce != next.Nonces[0] {
+					t.Error("old nonce used for promotion")
+				}
+				promoted++
+			default:
+				t.Errorf("unexpected action %q", q.Action)
+			}
+			return cnpgGuardStateResponse{}, nil
+		}
+		w := cnpgKindGuardReconciler{client: call, witness: witness,
+			ready: func() bool { return true }, armed: func(context.Context) bool { return true }}
+		w.step(t.Context())
+		w.step(t.Context())
+		if heartbeats < 4 || promoted != 1 || witness.begins != 1 || witness.finishes != 1 {
+			t.Fatalf("heartbeats=%d promoted=%d begin=%d finish=%d", heartbeats, promoted, witness.begins, witness.finishes)
+		}
+	})
 }

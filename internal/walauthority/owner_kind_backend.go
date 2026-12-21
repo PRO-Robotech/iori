@@ -9,12 +9,21 @@ import (
 	"sync"
 )
 
-// NewLazyKindOwner constructs a Kind WAL handler without reading the cluster.
-// The first authorized verification opens the enrolled backend using the
-// request's deadline. The returned release function joins any pending open.
+// NewLazyKindOwner serves before enrollment is available. Its readiness
+// controller opens the enrolled backend independently of incoming requests.
 func NewLazyKindOwner(ctx context.Context, config OwnerConfig,
 	open func(context.Context) (AdmissionReader, StreamObserver, func() error, error),
 ) (http.Handler, func() error, error) {
+	owner, release, err := newLazyKindOwner(ctx, config, open)
+	if err != nil {
+		return nil, nil, err
+	}
+	return owner, owner.startReadiness(ctx, release), nil
+}
+
+func newLazyKindOwner(ctx context.Context, config OwnerConfig,
+	open func(context.Context) (AdmissionReader, StreamObserver, func() error, error),
+) (*walOwner, func() error, error) {
 	if ctx == nil || config.Profile != ProfileKindSingleNode || open == nil {
 		return nil, nil, errInvalidConfig
 	}

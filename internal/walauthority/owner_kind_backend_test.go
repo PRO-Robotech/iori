@@ -13,13 +13,53 @@ import (
 	"time"
 )
 
+func TestLazyKindWALReadinessOpensBeforeRequestsAndStopsWithOwner(t *testing.T) {
+	config := testOwnerConfig()
+	config.Profile = ProfileKindSingleNode
+	started, ended := make(chan struct{}), make(chan struct{})
+	var opens atomic.Int32
+	handler, release, err := NewLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
+		if opens.Add(1) == 1 {
+			close(started)
+			defer close(ended)
+		}
+		<-ctx.Done()
+		return nil, nil, nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = release() })
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("Kind readiness controller waited for an incoming request")
+	}
+	packet := testReadinessPacket(kindAddressRefreshTestAdmission(), "B/10", 0)
+	state := testOwnerTLS(t, newAuthorityTestCA(t))
+	result := httptest.NewRecorder()
+	handler.ServeHTTP(result, testOwnerRequest(t.Context(), state, testOwnerBody(t, packet)))
+	reply, err := decodeReadinessResponse(result.Body.Bytes(), packet, config.Profile)
+	if result.Code != http.StatusOK || err != nil || reply.Status != primaryUnavailable || opens.Load() != 1 {
+		t.Fatalf("readiness during enrollment: status=%d publication=%q opens=%d error=%v", result.Code, reply.Status, opens.Load(), err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ended:
+	default:
+		t.Fatal("Kind readiness controller was still opening the backend at release")
+	}
+}
+
 func TestLazyKindOwnerVerifiesEveryAuthorizedOperation(t *testing.T) {
 	config := testOwnerConfig()
 	config.Profile = ProfileKindSingleNode
 	admission := kindAddressRefreshTestAdmission()
 	var opens, reads, samples, releases int
 	closeBackend := func() error { releases++; return nil }
-	handler, release, err := NewLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
+	handler, release, err := newLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
 		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > defaultTimeout {
 			t.Errorf("unexpected WAL open deadline %v", deadline)
 		}
@@ -89,7 +129,7 @@ func TestLazyKindOwnerSharesInstallationAndCancelsWaiters(t *testing.T) {
 	admission := kindAddressRefreshTestAdmission()
 	started, publish := make(chan struct{}), make(chan struct{})
 	var opens atomic.Int32
-	handler, release, err := NewLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
+	handler, release, err := newLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
 		if opens.Add(1) == 1 {
 			close(started)
 		}
@@ -145,7 +185,7 @@ func TestLazyKindOwnerReleaseCancelsOpenAndDiscardsLateBackend(t *testing.T) {
 	config.Timeout = maxTimeout
 	started, canceled, reply := make(chan struct{}), make(chan error, 1), make(chan int, 1)
 	var opened, closed atomic.Int32
-	handler, release, err := NewLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
+	handler, release, err := newLazyKindOwner(t.Context(), config, func(ctx context.Context) (AdmissionReader, StreamObserver, func() error, error) {
 		if opened.Add(1) == 1 {
 			close(started)
 		}

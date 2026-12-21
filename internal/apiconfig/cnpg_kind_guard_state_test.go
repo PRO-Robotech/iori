@@ -36,7 +36,7 @@ func (s *cnpgGuardStateTestStore) AdvanceCNPGKindWriterGuard(_ context.Context, 
 	if epoch != s.epoch || nonce != s.state.ExchangeID || claim != "" || action != "lease" {
 		return dborderowner.ErrDenied
 	}
-	s.state.Lease = body
+	s.state.Lease, s.state.LeaseExchangeID = body, nonce
 	s.state.WitnessUntil = until
 	return nil
 }
@@ -102,6 +102,28 @@ func TestCNPGKindGuardStateSealsAndReadsTheExactSignedTranscript(t *testing.T) {
 	reply, err := service.exchange(t.Context(), peer, false, read)
 	if err != nil || reply.ExchangeID != id || reply.Signed == nil || reply.Signed.Lease.ID != lease.ID || len(reply.Receipts) != 0 {
 		t.Fatal("reader did not receive only the exact confirmed lease", err)
+	}
+	next := guardTestChallenge()
+	state.state.ExchangeID, state.state.ExchangeUntil = next.Nonces[0], next.ExpiresAt
+	state.state.Challenge, _ = json.Marshal(next)
+	state.state.Receipts, _ = json.Marshal(guardTestReceipts(next))
+	state.state.Requested = false // demand expired, but the next challenge remains open
+	for _, witness := range []bool{false, true} {
+		live, err := service.exchange(t.Context(), peer, witness, read)
+		if err != nil || live.Signed == nil || live.ExchangeID != id || !live.Requested || live.Challenge != nil {
+			t.Fatalf("pending exchange displaced the active lease: witness=%v %v", witness, err)
+		}
+		renew := cnpgGuardStateRequest{Nonce: uuid.NewString(), Action: "renewal", ExchangeID: id}
+		pending, err := service.exchange(t.Context(), peer, witness, renew)
+		if err != nil || pending.Signed != nil || pending.ExchangeID != next.Nonces[0] ||
+			!sameCNPGGuardChallenge(pending.Challenge, &next) || (len(pending.Receipts) == 3) != witness {
+			t.Fatalf("wrong renewal transcript: witness=%v %v", witness, err)
+		}
+		renew.ExchangeID = uuid.NewString()
+		latest, err := service.exchange(t.Context(), peer, witness, renew)
+		if err != nil || latest.Signed == nil || latest.ExchangeID != id || latest.Challenge != nil {
+			t.Fatal("stale renewal did not converge on the active lease", err)
+		}
 	}
 	state.state.WitnessUntil = now.Add(-time.Second)
 	reply, err = service.exchange(t.Context(), peer, false, read)

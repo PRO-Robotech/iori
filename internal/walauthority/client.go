@@ -112,6 +112,58 @@ func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, bounda
 	return err
 }
 
+// ReadWALReadiness compares a sampled boundary with the owner's independent
+// health publication and reports primary and durability availability.
+func (c *Client) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (primary, durability error) {
+	if c == nil || c.probes == nil {
+		return errUnavailable, nil
+	}
+	serving := wirePrimary(boundary.Primary)
+	if serving.standbyName() == "" || parseLSN(boundary.InsertLSN) == 0 {
+		return store.ErrWALSampleIneligible, nil
+	}
+	call, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	id, err := uuid.NewRandom()
+	if err != nil || call.Err() != nil {
+		return errUnavailable, nil
+	}
+	deadline, _ := call.Deadline()
+	waitMillis := int(max(0, min(readinessMaxWait, time.Until(deadline)/2)).Milliseconds())
+	packet := wireRequest{
+		Version: wireVersion, RequestID: id.String(), InstallationID: c.installationID,
+		Phase: readinessPhase, Primary: serving, InsertLSN: boundary.InsertLSN, WaitMillis: &waitMillis,
+	}
+	raw, _, err := c.read(store.WithReadinessProbe(call), packet)
+	if err != nil {
+		return err, nil
+	}
+	reply, err := decodeReadinessResponse(raw, packet, c.profile)
+	if err != nil {
+		return err, nil
+	}
+	if call.Err() != nil {
+		return errUnavailable, nil
+	}
+	if reply.Status == primaryUnavailable && reply.ObservedAt == "" {
+		return errApprovalChanged, nil
+	}
+	observed, err := time.Parse(time.RFC3339Nano, reply.ObservedAt)
+	now := time.Now()
+	if err != nil || !utcInstant.MatchString(reply.ObservedAt) || observed.After(now.Add(clockSkew)) ||
+		!now.Before(observed.Add(readinessMaxAge+clockSkew)) {
+		return errInvalidResponse, nil
+	}
+	switch reply.Status {
+	case readinessReady:
+		return nil, nil
+	case durabilityUnavailable:
+		return nil, errFlushUnproven
+	default:
+		return errInvalidResponse, nil
+	}
+}
+
 func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) (_ store.WALApproval, failure error) {
 	if c == nil || c.transport == nil {
 		return store.WALApproval{}, errUnavailable

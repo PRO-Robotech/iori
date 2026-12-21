@@ -24,12 +24,16 @@ const (
 	activationRoutineDigest = "fd5ec9cce32175b1c90b0a26afc22c23a3a7dc4be84f68be9e2954ad4c920f53"
 )
 
+// ObserveJobAdmission waits for a fresh result from the admission controller.
+// The SQL owner never receives its Kubernetes client or credential.
+type ObserveJobAdmission func(context.Context, string, kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error)
+
 // JobActivationPostgres publishes only observed namespace coverage using the
 // installed EXECUTE-only activation login and WAL owner.
 type JobActivationPostgres struct {
 	pool      *pgxpool.Pool
 	authority store.WALAuthority
-	coverage  *kubeobserve.NativeJobAdmissionCoverage
+	coverage  ObserveJobAdmission
 	timeout   time.Duration
 }
 
@@ -66,7 +70,7 @@ func (p JobActivationPlan) valid(namespace string) bool {
 }
 
 func OpenJobActivationPostgres(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority,
-	coverage *kubeobserve.NativeJobAdmissionCoverage, timeout time.Duration,
+	coverage ObserveJobAdmission, timeout time.Duration,
 ) (*JobActivationPostgres, error) {
 	if ctx == nil || cfg == nil || cfg.ConnConfig == nil || cfg.ConnConfig.User != activationLogin ||
 		cfg.ConnConfig.Database != "iori" || wal == nil || coverage == nil || timeout <= 0 || timeout > 15*time.Second ||
@@ -105,11 +109,11 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	before, err := p.coverage.Confirm(ctx, namespace, namespaceUID)
-	if err != nil || before.InstallationID != "iori-mvp" || before.ClusterID != "iori-kind" || ctx.Err() != nil {
+	before, err := p.coverage(ctx, namespace, namespaceUID)
+	if err != nil || !before.Matches(namespace, namespaceUID) || before.InstallationID != "iori-mvp" || before.ClusterID != "iori-kind" || ctx.Err() != nil {
 		return empty, ErrDenied
 	}
-	plan, err := authorize(ctx, before)
+	plan, err := authorize(ctx, before.JobAdmissionActivation)
 	if err != nil || !plan.valid(namespace) || ctx.Err() != nil {
 		return empty, ErrDenied
 	}
@@ -124,7 +128,7 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 			return false, err
 		}
 		var err error
-		activation, err = writeJobPlanActivation(ctx, tx, before, plan)
+		activation, err = writeJobPlanActivation(ctx, tx, before.JobAdmissionActivation, plan)
 		if err != nil || !jwsv1.ValidJTI(activation) {
 			return false, ErrUnavailable
 		}
@@ -133,15 +137,15 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 	if err != nil {
 		return empty, ErrUnavailable
 	}
-	after, err := p.coverage.Confirm(ctx, namespace, namespaceUID)
+	after, err := p.coverage(ctx, namespace, namespaceUID)
 	if err != nil || before != after || ctx.Err() != nil {
 		return empty, ErrDenied
 	}
-	confirmed, err := authorize(ctx, after)
+	confirmed, err := authorize(ctx, after.JobAdmissionActivation)
 	if err != nil || confirmed != plan || ctx.Err() != nil {
 		return empty, ErrDenied
 	}
-	return JobActivationReceipt{ID: activation, Admission: after}, nil
+	return JobActivationReceipt{ID: activation, Admission: after.JobAdmissionActivation}, nil
 }
 
 type jobActivationQueryer interface {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -26,12 +27,15 @@ const (
 var (
 	errDatabaseInstallationRegistry = errors.New("database order registrar or WAL confirmation unavailable")
 	errDatabaseInstallationBao      = errors.New("OpenBao database enrollment policies or Kubernetes Auth unavailable")
+	errDatabaseInstallationRunning  = errors.New("database installation reconciliation is already running")
 )
 
 type databaseInstallationChecks struct {
 	registry        func(context.Context) error
 	bao             func(context.Context) (time.Time, error)
 	offerProjection kindidentity.DatabaseOfferReadConfig
+	reconcileOffer  func(context.Context)
+	running         atomic.Bool
 }
 
 // Always load the projected controller client certificate from disk. The
@@ -120,15 +124,21 @@ func (c *databaseInstallationChecks) confirm(ctx context.Context) error {
 	return nil
 }
 
-// A failed first check holds back Pod readiness, without blocking admission
-// or scheduling unrelated workloads. This startup observation grants nothing.
-// Each actual database offer rechecks its own current authorities.
+// The startup checks hold back Pod readiness while reconciliation continues.
+// The database offer also needs a current CNPG lease, which can only become
+// available after installation. Its observation runs for the controller's lifetime.
 func (c *databaseInstallationChecks) gate(run AssignmentControllerPoll, interval time.Duration) AssignmentControllerPoll {
 	if c == nil {
 		return run
 	}
 	return func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
-		if observe == nil {
+		// Reserve the entire run before starting background checks. The native
+		// scheduler reserves its own run inside the callback below.
+		if !c.running.CompareAndSwap(false, true) {
+			return errDatabaseInstallationRunning
+		}
+		defer c.running.Store(false)
+		if observe == nil && c.reconcileOffer == nil {
 			return run(ctx, emit, nil)
 		}
 		checkCtx, cancel := context.WithCancel(ctx)
@@ -149,8 +159,7 @@ func (c *databaseInstallationChecks) gate(run AssignmentControllerPoll, interval
 			}
 			observe(err)
 		}
-		go func() {
-			defer close(done)
+		awaitInstallation := func() bool {
 			var last string
 			for checkCtx.Err() == nil {
 				err := c.confirm(checkCtx)
@@ -162,7 +171,7 @@ func (c *databaseInstallationChecks) gate(run AssignmentControllerPoll, interval
 					}
 					mu.Unlock()
 					slog.InfoContext(checkCtx, "database order registrar, WAL and OpenBao enrollment confirmed")
-					return
+					return true
 				}
 				if err.Error() != last && checkCtx.Err() == nil {
 					slog.WarnContext(checkCtx, "waiting for database order installation", "error", err)
@@ -170,12 +179,25 @@ func (c *databaseInstallationChecks) gate(run AssignmentControllerPoll, interval
 				}
 				select {
 				case <-checkCtx.Done():
-					return
+					return false
 				case <-time.After(interval):
 				}
 			}
+			return false
+		}
+		go func() {
+			defer close(done)
+			if (observe == nil || awaitInstallation()) && c.reconcileOffer != nil && checkCtx.Err() == nil {
+				c.reconcileOffer(checkCtx)
+			}
 		}()
-		defer func() { cancel(); <-done }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		if observe == nil {
+			publish = nil
+		}
 		return run(ctx, emit, publish)
 	}
 }

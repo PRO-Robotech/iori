@@ -465,6 +465,13 @@ func (runtimeOwners) ApplicationConfirmed(context.Context, store.Address) (bool,
 
 type runtimeWAL struct{ offline *atomic.Bool }
 
+func (w runtimeWAL) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (error, error) {
+	if w.offline != nil && w.offline.Load() || boundary.InsertLSN == "" || store.RequestClassFromContext(ctx) != store.ReadinessProbeRequest {
+		return store.ErrWALAuthorityUnavailable, nil
+	}
+	return ctx.Err(), nil
+}
+
 func (w runtimeWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
 	if w.offline != nil && w.offline.Load() {
 		return store.WALApproval{}, errors.New("synthetic WAL owner outage")

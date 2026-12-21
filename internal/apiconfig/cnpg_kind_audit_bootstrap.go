@@ -230,6 +230,9 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 			return k.guardWitness(ctx, window, keys)
 		},
 		ready: a.publicationReady, armed: a.armed,
+		live: func(ctx context.Context, active dbordereffect.WriterIdentity) bool {
+			return window.CheckHeartbeat(ctx, k.heartbeatActors(active)) == nil
+		},
 	}
 	a.createAudit = &cnpgKindCreateAuditWorker{audit: a, open: keys.createAuditClient}
 	reader := installCNPGKindReader(server, a, pins)

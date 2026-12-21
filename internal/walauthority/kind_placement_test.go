@@ -134,7 +134,7 @@ func TestKindCNPGRecheckBindsBothSidesOfSQLSample(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			resolver := newTestKindResolver(t)
 			owner, grant := testKindRuntime(t, resolver)
-			got, check, err := owner.refresh.resolve(t.Context(), grant, testCNPGTopology(), grant.Primary.ServerAddress)
+			got, check, err := owner.refresh.resolve(t.Context(), &grant, testCNPGTopology(), grant.Primary.ServerAddress, false)
 			if err != nil || got != resolver.live || check == nil {
 				t.Fatalf("missing initial binding: %v", err)
 			}
@@ -145,6 +145,26 @@ func TestKindCNPGRecheckBindsBothSidesOfSQLSample(t *testing.T) {
 				t.Fatal("accepted changed evidence or skipped recheck")
 			}
 		})
+	}
+}
+
+func TestKindCNPGReadinessDiscoversOnlyTheEnrolledServingPrimary(t *testing.T) {
+	r := newTestKindResolver(t)
+	o, grant := testKindRuntime(t, r)
+	enrolled := testCNPGTopology()
+	published := enrolled.Primary.PodIP.String()
+	grant.Primary.ServerAddress = published
+	live, check, err := o.refresh.resolve(t.Context(), &grant, enrolled, published, true)
+	if err != nil || live != r.live || grant.Primary.ServerAddress != r.live.Primary.PodIP.String() || r.reads != 1 {
+		t.Fatalf("readiness failed to discover enrolled primary: %s, %v", grant.Primary.ServerAddress, err)
+	}
+	if !check() || r.reads != 2 {
+		t.Fatal("readiness did not recheck the discovered placement")
+	}
+	r.live.Primary.PodName = "replacement"
+	grant.Primary.ServerAddress = published
+	if _, _, err := o.refresh.resolve(t.Context(), &grant, enrolled, published, true); !errors.Is(err, errPostgresUnproven) {
+		t.Fatalf("readiness accepted an unenrolled primary: %v", err)
 	}
 }
 
@@ -216,7 +236,7 @@ func TestKindCNPGStandbyMoveRequiresPlacementBeforeSQL(t *testing.T) {
 func TestKindCNPGRebindPoolsPreserveTLSAndRetire(t *testing.T) {
 	r := newTestKindResolver(t)
 	o, a := testKindRuntime(t, r)
-	live, check, err := o.refresh.resolve(t.Context(), a, testCNPGTopology(), a.Primary.ServerAddress)
+	live, check, err := o.refresh.resolve(t.Context(), &a, testCNPGTopology(), a.Primary.ServerAddress, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +301,7 @@ func TestWALKindReturnToEnrolledIPUsesFullPlacementProof(t *testing.T) {
 			if current == admitted {
 				t.Fatal("test needs a published IP different from the installed one")
 			}
-			live, check, err := o.refresh.resolve(t.Context(), current, r.live, admitted.Primary.ServerAddress)
+			live, check, err := o.refresh.resolve(t.Context(), &current, r.live, admitted.Primary.ServerAddress, false)
 			if err != nil || live != r.live || !check() {
 				t.Fatalf("stable enrollment with a changed published address: %v", err)
 			}

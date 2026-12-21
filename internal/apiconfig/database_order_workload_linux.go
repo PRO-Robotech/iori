@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -94,16 +95,23 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 		return nil, err
 	}
 	registration := runtime.Registration
+	offer := &databaseOfferReadiness{}
 	registration.offerReady = func(ctx context.Context) error {
+		_, err := offer.read(ctx)
+		return err
+	}
+	registration.Probe = offer.boundProbe(registration.Probe)
+	checkDirectory := func(ctx context.Context) (time.Time, error) {
 		db, err := cfg.Database.Load()
 		if err != nil {
-			return dborderowner.ErrUnavailable
+			return time.Time{}, dborderowner.ErrUnavailable
 		}
 		directory, err := databaseOrderComponentLogin(db, databaseOrderDirectory)
 		if err != nil {
-			return dborderowner.ErrUnavailable
+			return time.Time{}, dborderowner.ErrUnavailable
 		}
-		return dborderowner.ConfirmScopeDirectoryReadiness(ctx, directory, wal)
+		deadline, _ := ctx.Deadline()
+		return deadline, dborderowner.ConfirmScopeDirectoryReadiness(ctx, directory, wal)
 	}
 	registration.ResolveWorkload, err = o.databaseMetadataWorkloadResolver(runtime.ComponentID, db, read)
 	if err != nil {
@@ -186,6 +194,18 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 		})
 		keepNetwork = true
 	}
+	observe, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		offer.run(observe, checkDirectory, nil)
+	}()
+	release := p.release
+	p.release = sync.OnceFunc(func() {
+		stop()
+		<-done
+		release()
+	})
 	return workloadMountHandler{primary: base, database: guard, prefix: "/v1/" + db.KVMount + "/data/"}, nil
 }
 

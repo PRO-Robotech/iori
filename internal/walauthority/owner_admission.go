@@ -120,6 +120,11 @@ func (o *walOwner) readAdmission(ctx context.Context) (Admission, bool) {
 	}
 	a, err := o.reader.CurrentAdmission(ctx, o.installationID)
 	if err != nil || a.InstallationID != o.installationID || a.Revision == 0 {
+		if !verificationExpired(ctx) {
+			o.mu.Lock()
+			o.invalidateReadinessLocked()
+			o.mu.Unlock()
+		}
 		return Admission{}, false
 	}
 	return a, o.observeAdmission(ctx, a)
@@ -135,11 +140,15 @@ func (o *walOwner) observeAdmission(ctx context.Context, a Admission) bool {
 	}
 	if a.Revision == o.latest.Revision {
 		o.usable = o.usable && a == o.latest
-		return o.usable
+	} else {
+		unchanged := o.usable && a.sameGrant(o.latest)
+		newGeneration := a.Generation > o.generation
+		o.latest, o.generation = a, max(o.generation, a.Generation)
+		o.usable = (unchanged || newGeneration) && a.validGrantFor(o.profile)
 	}
-	unchanged := o.usable && a.sameGrant(o.latest)
-	newGeneration := a.Generation > o.generation
-	o.latest, o.generation = a, max(o.generation, a.Generation)
-	o.usable = (unchanged || newGeneration) && a.validGrantFor(o.profile)
+	if !o.usable || (o.readiness != nil && o.readiness.publication.admission.Generation != 0 &&
+		!o.readiness.publication.admission.sameGrant(a)) {
+		o.invalidateReadinessLocked()
+	}
 	return o.usable
 }

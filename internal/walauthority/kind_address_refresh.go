@@ -50,7 +50,7 @@ func (o *PostgresObserver) observeKindAddress(ctx context.Context, a Admission, 
 		!validKindAddressChange(published, a.Primary.ServerAddress) || ctx.Err() != nil {
 		return nil, errPostgresUnproven
 	}
-	return o.refresh.observe(ctx, a, o.cnpg.topology, published)
+	return o.refresh.observe(ctx, a, o.cnpg.topology, published, false)
 }
 
 type kindAddressRefresh struct {
@@ -75,13 +75,15 @@ type kindBoundPools struct {
 	users    int
 }
 
-func (k *kindAddressRefresh) observe(ctx context.Context, a Admission, enrolled CNPGTopology, published string) ([]StreamObservation, error) {
-	live, recheck, err := k.resolve(ctx, a, enrolled, published)
+func (k *kindAddressRefresh) observe(ctx context.Context, a Admission, enrolled CNPGTopology, published string,
+	discoverAddress bool,
+) ([]StreamObservation, error) {
+	live, recheck, err := k.resolve(ctx, &a, enrolled, published, discoverAddress)
 	if err != nil {
-		return nil, errPostgresUnproven
+		return nil, err
 	}
 	// Both TCP destinations come from Kubernetes. The caller's SQL address
-	// only checks the selected primary, and is never a dial target.
+	// only checks the selected primary during a live verification.
 	bound, err := k.acquire(ctx, live)
 	if err != nil {
 		return nil, errPostgresUnproven
@@ -90,10 +92,17 @@ func (k *kindAddressRefresh) observe(ctx context.Context, a Admission, enrolled 
 	return bound.observer.sampleStreams(ctx, a, recheck)
 }
 
-func (k *kindAddressRefresh) resolve(ctx context.Context, a Admission, enrolled CNPGTopology, published string) (CNPGTopology, func() bool, error) {
+func (k *kindAddressRefresh) resolve(ctx context.Context, a *Admission, enrolled CNPGTopology, published string,
+	discoverAddress bool,
+) (CNPGTopology, func() bool, error) {
 	live, before, err := k.reader.ResolveKindCNPGTopology(ctx, enrolled, k.placement)
-	if err != nil || !before.complete() || !live.sameEnrollment(enrolled) || !live.matchesGrant(a) ||
-		(live == enrolled && a.Primary.ServerAddress == published) || ctx.Err() != nil {
+	if err != nil || !before.complete() || !live.sameEnrollment(enrolled) || ctx.Err() != nil {
+		return CNPGTopology{}, nil, errPostgresUnproven
+	}
+	if discoverAddress {
+		a.Primary.ServerAddress = live.Primary.PodIP.String()
+	}
+	if !live.matchesGrant(*a) || (live == enrolled && a.Primary.ServerAddress == published) {
 		return CNPGTopology{}, nil, errPostgresUnproven
 	}
 	return live, func() bool {

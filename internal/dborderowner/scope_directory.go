@@ -33,14 +33,8 @@ func ConfirmScopeDirectoryReadiness(ctx context.Context, db *pgxpool.Config, wal
 		return ErrUnavailable
 	}
 	defer registry.Close()
-	err = store.WithWAL(ctx, registry.pool, wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		var primary bool
-		if err := tx.QueryRow(ctx, `SELECT NOT pg_catalog.pg_is_in_recovery()`).Scan(&primary); err != nil || !primary {
-			return false, ErrUnavailable
-		}
-		return true, nil
-	})
-	if err != nil || ctx.Err() != nil {
+	primary, flush := store.CheckWALReadiness(ctx, registry.pool, wal)
+	if primary != nil || flush != nil || ctx.Err() != nil {
 		return ErrUnavailable
 	}
 	return nil

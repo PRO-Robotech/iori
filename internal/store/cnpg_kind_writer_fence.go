@@ -15,8 +15,8 @@ import (
 var ErrCNPGKindWriterFenceConflict = errors.New("CNPG Kind writer fence did not confirm the enrolled snapshot")
 
 // ConfirmCNPGKindWriterFence fixes one exact protection snapshot for the Kind
-// installation. All API replicas recover the same bounded, WAL-confirmed
-// interval. A superseding protection snapshot cannot renew that interval.
+// installation. All API replicas recover the latest bounded, WAL-confirmed
+// interval. Renewal adds an overlapping interval for the enrolled snapshot.
 func (s *Store) ConfirmCNPGKindWriterFence(ctx context.Context, installation string, fingerprint [sha256.Size]byte) (
 	id string, activeSince, validUntil time.Time, err error,
 ) {

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,10 +65,16 @@ func TestAssignmentDatabaseDirectoryStartsBeforeTheFirstWriter(t *testing.T) {
 			Listen: provider.Listen, PeerURI: provider.PeerURI, PeerSPKISHA256: hex.EncodeToString(provider.PeerSPKI[:]),
 			GuardConfigFile: guardPath, CNPGWebhookName: "create.iori.example", KubernetesSPKISHA256: hex.EncodeToString(kube.ServerSPKISHA256[:]),
 		}
-		checks := &databaseInstallationChecks{bao: func(context.Context) (time.Time, error) {
-			t.Error("profile request ran an offer check")
-			return time.Time{}, dborderowner.ErrUnavailable
-		}}
+		checks := &databaseInstallationChecks{
+			registry: func(context.Context) error {
+				t.Error("profile request checked the database registrar")
+				return dborderowner.ErrUnavailable
+			},
+			bao: func(context.Context) (time.Time, error) {
+				t.Error("profile request ran an offer check")
+				return time.Time{}, dborderowner.ErrUnavailable
+			},
+		}
 		configured, err = w.openAssignmentDatabaseDirectory(t.Context(), cfg, checks, admission)
 		if err != nil {
 			t.Fatal(err)
@@ -398,6 +405,90 @@ func TestDatabaseInstallationStopsOutstandingChecksOnShutdown(t *testing.T) {
 	case <-stop:
 	default:
 		t.Fatal("run returned before the registry client stopped")
+	}
+}
+
+func TestDatabaseInstallationRunsOfferObserverWithoutPodReadiness(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	checks := databaseInstallationChecks{reconcileOffer: func(ctx context.Context) {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+	}}
+	run := func(ctx context.Context, _ func(assignmentcontroller.Event), observe func(error)) error {
+		if observe != nil {
+			t.Fatal("unexpected Pod readiness callback")
+		}
+		select {
+		case <-started:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := checks.gate(run, time.Second)(ctx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("controller exited before the offer observer")
+	}
+}
+
+func TestDatabaseInstallationRejectsSecondRunUntilOfferObserverStops(t *testing.T) {
+	started, stopping, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	finishChecks := sync.OnceFunc(func() { close(finish) })
+	defer finishChecks()
+	var offerRuns atomic.Int32
+	checks := databaseInstallationChecks{reconcileOffer: func(ctx context.Context) {
+		if offerRuns.Add(1) == 1 {
+			close(started)
+			<-ctx.Done()
+			close(stopping)
+			<-finish
+		}
+	}}
+	owner, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	run := checks.gate(func(ctx context.Context, _ func(assignmentcontroller.Event), _ func(error)) error {
+		if ctx != owner {
+			t.Error("duplicate run reached the scheduler")
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}, time.Second)
+	done := make(chan error, 1)
+	go func() { done <- run(owner, nil, nil) }()
+	select {
+	case <-started:
+	case <-owner.Done():
+		t.Fatal("offer observer did not start")
+	}
+	assertRejected := func() {
+		t.Helper()
+		if err := run(t.Context(), nil, nil); !errors.Is(err, errDatabaseInstallationRunning) || offerRuns.Load() != 1 {
+			t.Fatalf("duplicate run started an offer observer: %d runs, %v", offerRuns.Load(), err)
+		}
+	}
+	assertRejected()
+	cancel()
+	<-stopping
+	assertRejected()
+	select {
+	case <-done:
+		t.Fatal("the first run returned before the offer observer stopped")
+	default:
+	}
+	finishChecks()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("controller stopped with %v", err)
+	}
+	if err := run(owner, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("controller retained ownership after the offer observer stopped: %v", err)
 	}
 }
 
