@@ -131,7 +131,6 @@ func admitPostgres(ctx context.Context, conn *pgx.Conn, slot Slot) error {
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
 		AND pg_catalog.current_setting('session_replication_role') = 'origin'
 		AND pg_catalog.current_setting('row_security') = 'on'
-		AND pg_catalog.current_setting('fsync') = 'on' AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
 	FROM pg_catalog.pg_roles AS login
 	CROSS JOIN pg_catalog.pg_roles AS runtime

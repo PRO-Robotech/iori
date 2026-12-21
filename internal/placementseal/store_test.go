@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 func TestOpenForDatabaseRejectsAnUnpinnedDSN(t *testing.T) {
@@ -45,11 +46,14 @@ func TestPlacementSealPostgres(t *testing.T) {
 	wal := &fixtureWAL{}
 	open := func(t *testing.T) *Store {
 		t.Helper()
+		cfg := cfg.Copy()
+		checkCfg := testpostgres.TraceAdmission(t, cfg)
 		repo, err := Open(ctx, cfg, wal)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(repo.Close)
+		checkCfg()
 		return repo
 	}
 	base := Binding{

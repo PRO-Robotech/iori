@@ -61,8 +61,11 @@ func runNotesMigrationRender(ctx context.Context, cmd command, selected selected
 		err = errFirstApplyConflict
 	}
 	if err != nil {
-		return notesRenderError(ctx, stderr, "checking the saved Notes order", meta, err,
-			"Keep the suspended Notes order with the installed Notes image until the migration has completed.")
+		hint := "Keep the suspended Notes order with the installed Notes image until the migration has completed."
+		if cmd.notesSpec.image.Digest != "" {
+			hint = "Keep the suspended Notes order until the migration has completed. Use the same --image as the saved order."
+		}
+		return notesRenderError(ctx, stderr, "checking the saved Notes order", meta, err, hint)
 	}
 	if err := checkNotesDatabaseReady(ctx, session.client, order, source, revision); err != nil {
 		return notesRenderError(ctx, stderr, "checking PostgreSQL readiness", ioriclient.ResponseMeta{}, err,
@@ -104,7 +107,7 @@ func runNotesMigrationRender(ctx context.Context, cmd command, selected selected
 	validated, meta, err := validateNotesDeclaration(ctx, session.client, job.EnvironmentID, notesMigrationSpec(image, id, version))
 	if err != nil {
 		return notesRenderError(ctx, stderr, "validating the Job declaration and its image", meta, err,
-			fmt.Sprintf("Check image import --app app/%s --example notes", job.ApplicationID))
+			"Check "+cmd.notesSpec.imageImportCommand(job.ApplicationID))
 	}
 	appAddress := &ioriv1.ApplicationAddress{AccountId: job.AccountID, ProjectId: job.ProjectID, ApplicationId: job.ApplicationID}
 	currentEnrollment, err := session.client.ReadCurrentWorkloadEnrollment(ctx, appAddress, catalog.actor.SubjectID)

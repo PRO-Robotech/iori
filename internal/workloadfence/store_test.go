@@ -36,7 +36,9 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 		t.Cleanup(journal.Close)
 		return journal
 	}
+	checkConfig := testpostgres.TraceAdmission(t, config)
 	first, second := open(), open()
+	checkConfig()
 	fence := Fence{
 		Key: Key{InstallationID: "installation", OwnerID: "owner", TargetID: "target-a", Address: store.Address{
 			AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",

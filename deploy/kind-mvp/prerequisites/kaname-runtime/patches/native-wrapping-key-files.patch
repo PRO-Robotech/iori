@@ -70,10 +70,57 @@ index f530fd47824c1bcd14cc6e3e25c48b9018515d94..a0f8c0b91bafb68a73d74c3bbce58843
  // (путь поля настройки, например `AuthN.Mode`) и ничем больше.
  func requireOneFactTwin(t *testing.T, caseIn, twin config.Config, fact string) {
 diff --git a/cmd/kaname/signing.go b/cmd/kaname/signing.go
-index 9d5da8150879acbd7955b8e4642a030c60d7dcb1..01a1d5563669efcd362fd5bef12f399cbe414ff8 100644
+index 9d5da8150879acbd7955b8e4642a030c60d7dcb1..ced984070123a45f2152bf39000b1535d5cef49d 100644
 --- a/cmd/kaname/signing.go
 +++ b/cmd/kaname/signing.go
-@@ -140,10 +140,11 @@ func buildKeystoreAt(
+@@ -43,15 +43,16 @@ func buildTokenSigning(
+ 	cfg config.Config,
+ 	logger *slog.Logger,
+ ) (*signingkeys.Keystore, *tokensigner.Signer, error) {
+-	return buildTokenSigningAt(ctx, pool, cfg, time.Now, logger)
++	return buildTokenSigningAt(ctx, pool, cfg, time.Now, logger, baokeys.New())
+ }
+ 
+-// buildTokenSigningAt — то же построение с часами КЛЮЧНИЦЫ на ВХОДЕ.
++// buildTokenSigningAt принимает часы ключницы и клиент OpenBao явно.
+ //
+ // Часы вынесены в вызов, а не подставлены в теле: момент ротации есть функция
+ // времени, и проба, поднимающая ключницу ТЕМ ЖЕ построением, что `serve`, без
+ // управляемых часов не различила бы «рано» и «пора». Производственный вызов
+-// один — buildTokenSigning, и он подаёт системные часы. Момент выпуска
++// один — buildTokenSigning, и он подаёт системные часы и клиент штатного
++// сокета OpenBao. Момент выпуска
+ // подписанта (`iat`) — не эти часы, а общий источник ([buildSharedClock]).
+ func buildTokenSigningAt(
+ 	ctx context.Context,
+@@ -59,12 +60,13 @@ func buildTokenSigningAt(
+ 	cfg config.Config,
+ 	clock signingkeys.Clock,
+ 	logger *slog.Logger,
++	privateStore *baokeys.Store,
+ ) (*signingkeys.Keystore, *tokensigner.Signer, error) {
+ 	ts := cfg.AuthN.TokenSigning
+ 	if !ts.Enabled {
+ 		return nil, nil, nil
+ 	}
+-	keystore, err := buildKeystoreAt(pool, cfg, clock, logger)
++	keystore, err := buildKeystoreAt(pool, cfg, clock, logger, privateStore)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+@@ -120,7 +122,11 @@ func buildKeystoreAt(
+ 	cfg config.Config,
+ 	clock signingkeys.Clock,
+ 	logger *slog.Logger,
++	privateStore *baokeys.Store,
+ ) (*signingkeys.Keystore, error) {
++	if privateStore == nil {
++		return nil, errors.New("ключница: требуется клиент OpenBao")
++	}
+ 	ts := cfg.AuthN.TokenSigning
+ 
+ 	// Ключ обёртки приватной половины — та же ручка, что требует страж старта.
+@@ -140,10 +146,11 @@ func buildKeystoreAt(
  	// невидимо ниоткуда — то есть работу по выводу прежних некому начать. Оно
  	// же и первое, что нужно оператору, если старт откажет на нечитаемом
  	// наборе: перечень мог приехать без прежнего ключа.
@@ -87,7 +134,16 @@ index 9d5da8150879acbd7955b8e4642a030c60d7dcb1..01a1d5563669efcd362fd5bef12f399c
  
  	alg, err := domain.ParseSigningAlgorithm(ts.Algorithm)
  	if err != nil {
-@@ -284,6 +285,14 @@ const signingKeyHandoverLimit = max(signingKeyPassTimeout, signingKeyCommandTime
+@@ -152,7 +159,7 @@ func buildKeystoreAt(
+ 
+ 	repo := kanamepg.NewSigningKeyRepo(pool)
+ 	keystore, err := signingkeys.New(signingkeys.Config{
+-		PrivateStore: baokeys.New(),
++		PrivateStore: privateStore,
+ 		Algorithm:    alg,
+ 		KeyLifetime:  ts.KeyLifetime,
+ 		// Отсрочка снятия ВЫЧИСЛЕНА из объявленных слагаемых, а не выбрана
+@@ -284,6 +291,14 @@ const signingKeyHandoverLimit = max(signingKeyPassTimeout, signingKeyCommandTime
  // прерванным проходом, выводит СЛЕДУЮЩИЙ проход.
  const signingKeyStrandedAfter = 2 * signingKeyHandoverLimit
  
@@ -102,7 +158,7 @@ index 9d5da8150879acbd7955b8e4642a030c60d7dcb1..01a1d5563669efcd362fd5bef12f399c
  // signingKeyStartupRefusal облекает отказ обеспечения подписывающего ключа в
  // текст, который видит ОПЕРАТОР, поднимающий стенд.
  //
-@@ -301,11 +310,11 @@ const signingKeyStrandedAfter = 2 * signingKeyHandoverLimit
+@@ -301,11 +316,11 @@ const signingKeyStrandedAfter = 2 * signingKeyHandoverLimit
  func signingKeyStartupRefusal(authn config.AuthNConfig, err error) error {
  	if errors.Is(err, signingkeys.ErrWrappingKeyMismatch) {
  		return fmt.Errorf(
@@ -116,11 +172,177 @@ index 9d5da8150879acbd7955b8e4642a030c60d7dcb1..01a1d5563669efcd362fd5bef12f399c
  	}
  	return fmt.Errorf("подписывающий ключ: %w", err)
  }
+diff --git a/cmd/kaname/signing_key_agent_test.go b/cmd/kaname/signing_key_agent_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cde805e0736d95deeea539fe0daeeb62060e784
+--- /dev/null
++++ b/cmd/kaname/signing_key_agent_test.go
+@@ -0,0 +1,116 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/PRO-Robotech/kaname/internal/baokeys"
++)
++
++// signingKeyAgent emulates the create-only signing path of an OpenBao Agent.
++// Each client has its own cache, while the Agent shares ciphertext by key ID.
++type signingKeyAgent struct {
++	socket       string
++	postRequests atomic.Int32
++}
++
++func startSigningKeyAgent(t *testing.T) *signingKeyAgent {
++	t.Helper()
++	// Keep the socket pathname short even for tests with long names.
++	dir, err := os.MkdirTemp("/tmp", "kaname-signing-")
++	require.NoError(t, err)
++	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
++	agent := &signingKeyAgent{socket: filepath.Join(dir, "agent.sock")}
++	listener, err := net.Listen("unix", agent.socket)
++	require.NoError(t, err)
++
++	var mu sync.Mutex
++	ciphertexts := make(map[string][]byte)
++	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == http.MethodPost {
++			agent.postRequests.Add(1)
++		}
++		const path = "/v1/platform-secrets/data/prt-kaname/signing/kaname-"
++		id, ok := strings.CutPrefix(r.URL.RequestURI(), path)
++		if !ok || len(id) != 16 || strings.IndexFunc(id, func(c rune) bool {
++			return (c < 'a' || c > 'z') && (c < '2' || c > '7')
++		}) >= 0 || r.Host != "openbao-agent" {
++			t.Errorf("unexpected signing key request URI: %q", r.URL.RequestURI())
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		if r.Header.Get("X-Vault-Request") != "true" || r.Header.Get("Cache-Control") != "no-cache" ||
++			r.Header.Get("Authorization") != "" || r.Header.Get("X-Vault-Token") != "" || r.Header.Get("X-OpenBao-Token") != "" {
++			t.Error("signing key requests must use tokenless Agent access without caching")
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		switch r.Method {
++		case http.MethodPost:
++			var body struct {
++				Options map[string]*int   `json:"options"`
++				Data    map[string][]byte `json:"data"`
++			}
++			decoder := json.NewDecoder(r.Body)
++			decoder.DisallowUnknownFields()
++			err := decoder.Decode(&body)
++			cas := body.Options["cas"]
++			wrapped := body.Data["wrapped"]
++			if r.Header.Get("Content-Type") != "application/json" || err != nil || decoder.Decode(&struct{}{}) != io.EOF ||
++				cas == nil || *cas != 0 || len(body.Options) != 1 || len(body.Data) != 1 || len(wrapped) == 0 {
++				t.Error("create request must contain only CAS zero and wrapped ciphertext")
++				w.WriteHeader(http.StatusBadRequest)
++				return
++			}
++			mu.Lock()
++			defer mu.Unlock()
++			if _, exists := ciphertexts[id]; exists {
++				w.WriteHeader(http.StatusBadRequest)
++				return
++			}
++			ciphertexts[id] = wrapped
++			w.WriteHeader(http.StatusNoContent)
++		case http.MethodGet:
++			if r.Header.Get("Content-Type") != "" {
++				t.Error("read request has an unexpected Content-Type")
++				w.WriteHeader(http.StatusBadRequest)
++				return
++			}
++			mu.Lock()
++			wrapped, exists := ciphertexts[id]
++			mu.Unlock()
++			if !exists {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = fmt.Fprintf(w, `{"data":{"data":{"wrapped":%q},"metadata":{"version":1,"deletion_time":"","destroyed":false}}}`,
++				base64.StdEncoding.EncodeToString(wrapped))
++		default:
++			t.Errorf("unexpected signing key request method: %s", r.Method)
++			w.WriteHeader(http.StatusMethodNotAllowed)
++		}
++	})}
++	go func() { _ = server.Serve(listener) }()
++	t.Cleanup(func() { require.NoError(t, server.Close()) })
++	return agent
++}
++
++func (a *signingKeyAgent) newStore() *baokeys.Store {
++	return baokeys.NewAtSocket(a.socket)
++}
 diff --git a/cmd/kaname/signing_key_command.go b/cmd/kaname/signing_key_command.go
-index c1ff30e16bc97066b8d512c8db2bdc972aef2610..4500de8ffb0cb37350446c75b80898aa16ce582a 100644
+index c1ff30e16bc97066b8d512c8db2bdc972aef2610..edd6215b57bdbbce79dd692e3a5990f8ef6e87ef 100644
 --- a/cmd/kaname/signing_key_command.go
 +++ b/cmd/kaname/signing_key_command.go
-@@ -233,10 +233,10 @@ func underCommandLimit(ctx context.Context, err error) error {
+@@ -62,6 +62,7 @@ import (
+ 
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/api/signingkeys"
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/config"
++	"github.com/PRO-Robotech/kaname/internal/baokeys"
+ 	"github.com/PRO-Robotech/kaname/internal/domain"
+ 	iamerr "github.com/PRO-Robotech/kaname/internal/errors"
+ )
+@@ -108,14 +109,13 @@ const signingKeyUsage = "kaname signing-key {compromise|retire} -kid=KID -decide
+ // должно стоить открытия базы, а отказ разбора — «не исполнялось», а не
+ // «отказ по ключу».
+ func runSigningKeyCommand(ctx context.Context, cfg config.Config, args []string, out io.Writer, logger *slog.Logger) int {
+-	return runSigningKeyCommandWithin(ctx, signingKeyCommandTimeout, cfg, args, out, logger)
++	return runSigningKeyCommandWithin(ctx, signingKeyCommandTimeout, cfg, args, out, logger, baokeys.New())
+ }
+ 
+-// runSigningKeyCommandWithin — та же команда с пределом на ВХОДЕ.
++// runSigningKeyCommandWithin принимает предел команды и клиент OpenBao явно.
+ //
+-// Предел вынесен в вызов по той же причине, что часы у buildTokenSigningAt:
+-// проба зависшего хранилища с минутным пределом ждала бы минуту. Производственный
+-// вызов один — runSigningKeyCommand, и он подаёт объявленный предел.
++// Проба зависшего хранилища задаёт короткий предел. Производственный вызов
++// runSigningKeyCommand подаёт объявленный предел и клиент штатного сокета.
+ func runSigningKeyCommandWithin(
+ 	ctx context.Context,
+ 	limit time.Duration,
+@@ -123,6 +123,7 @@ func runSigningKeyCommandWithin(
+ 	args []string,
+ 	out io.Writer,
+ 	logger *slog.Logger,
++	privateStore *baokeys.Store,
+ ) int {
+ 	if len(args) == 0 {
+ 		_, _ = fmt.Fprintln(out, signingKeyUsage)
+@@ -193,7 +194,7 @@ func runSigningKeyCommandWithin(
+ 	// предъявленный ключ обёртки открывает записанное: замена, порождённая с
+ 	// чужим ключом обёртки, была бы нечитаема каждой репликой. Подписывающего
+ 	// команда здесь НЕ заводит — это дело глагола (шапка файла).
+-	ks, err := buildKeystoreAt(pool, cfg, time.Now, logger)
++	ks, err := buildKeystoreAt(pool, cfg, time.Now, logger, privateStore)
+ 	if err == nil {
+ 		err = ks.VerifyWrappingKey(ctx)
+ 	}
+@@ -233,10 +234,10 @@ func underCommandLimit(ctx context.Context, err error) error {
  // переменной берётся из той же настройки: чинить оператору то же самое.
  func signingKeyCommandKeystoreRefusal(authn config.AuthNConfig, err error) string {
  	if errors.Is(err, signingkeys.ErrWrappingKeyMismatch) {
@@ -133,6 +355,315 @@ index c1ff30e16bc97066b8d512c8db2bdc972aef2610..4500de8ffb0cb37350446c75b80898aa
  	}
  	return fmt.Sprintf("ключница: %v", err)
  }
+diff --git a/cmd/kaname/signing_key_command_integration_test.go b/cmd/kaname/signing_key_command_integration_test.go
+index c30acead5e19f737baeb9a9dabd3cbe40f40174a..958d2708c33d9a3ba7b96773241cbaa7c1a4cb65 100644
+--- a/cmd/kaname/signing_key_command_integration_test.go
++++ b/cmd/kaname/signing_key_command_integration_test.go
+@@ -37,13 +37,14 @@ import (
+ 
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/api/signingkeys"
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/config"
++	"github.com/PRO-Robotech/kaname/internal/baokeys"
+ 	"github.com/PRO-Robotech/kaname/internal/domain"
+ 	"github.com/PRO-Robotech/kaname/internal/handler/jwksproxyhttp"
+ 	"github.com/PRO-Robotech/kaname/internal/tokensigner"
+ )
+ 
+-// signingCommandCfg — посадка с поднятой своей чеканкой над отдельной базой.
+-func signingCommandCfg(t *testing.T) config.Config {
++// newSigningCommandFixture задаёт отдельные базу и сокет OpenBao Agent.
++func newSigningCommandFixture(t *testing.T) (config.Config, *signingKeyAgent) {
+ 	t.Helper()
+ 	cfg := postureCfg(config.ModeDev, "disable")
+ 	cfg.Repository.Postgres.URL = pgtest.WithSearchPath(pgtest.NewDB(t), "kaname,public")
+@@ -56,7 +57,7 @@ func signingCommandCfg(t *testing.T) config.Config {
+ 		KeySetPath:        "/.well-known/kaname/jwks.json",
+ 		KeyLifetime:       90 * 24 * time.Hour,
+ 	}
+-	return cfg
++	return cfg, startSigningKeyAgent(t)
+ }
+ 
+ // servingSide — то, что видит служба: публикатор набора и подписант,
+@@ -67,13 +68,13 @@ type servingSide struct {
+ 	ks     *signingkeys.Keystore
+ }
+ 
+-func startServingSide(t *testing.T, cfg config.Config) servingSide {
++func startServingSide(t *testing.T, cfg config.Config, privateStore *baokeys.Store) servingSide {
+ 	t.Helper()
+ 	ctx := context.Background()
+ 	pool, err := coredb.NewPool(ctx, cfg.DSN())
+ 	require.NoError(t, err)
+ 	pgtest.ClosePoolAtEnd(t, pool)
+-	ks, signer, err := buildTokenSigning(ctx, pool, cfg, quietLogger())
++	ks, signer, err := buildTokenSigningAt(ctx, pool, cfg, time.Now, quietLogger(), privateStore)
+ 	require.NoError(t, err)
+ 	require.NotNil(t, ks)
+ 	return servingSide{
+@@ -134,10 +135,10 @@ func (s servingSide) signedKID(t *testing.T) domain.KeyID {
+ 	return tok.KID
+ }
+ 
+-func runCommand(t *testing.T, cfg config.Config, args ...string) (int, string) {
++func runCommand(t *testing.T, cfg config.Config, privateStore *baokeys.Store, args ...string) (int, string) {
+ 	t.Helper()
+ 	var out bytes.Buffer
+-	code := runSigningKeyCommand(context.Background(), cfg, args, &out, quietLogger())
++	code := runSigningKeyCommandWithin(context.Background(), signingKeyCommandTimeout, cfg, args, &out, quietLogger(), privateStore)
+ 	return code, out.String()
+ }
+ 
+@@ -148,12 +149,12 @@ func TestSigningKeyCommand_CompromiseTakesTheKeyOutOfTheServedSet(t *testing.T)
+ 	if testing.Short() {
+ 		t.Skip("skipping integration test")
+ 	}
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	leaked := svc.signedKID(t)
+ 	require.True(t, svc.servedKIDs(t)[leaked], "до команды ключ обязан быть в обслуживаемом наборе")
+ 
+-	code, out := runCommand(t, cfg, "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
++	code, out := runCommand(t, cfg, agent.newStore(), "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitDone, code, "вывод команды: %s", out)
+ 
+ 	served := svc.servedKIDs(t)
+@@ -172,11 +173,11 @@ func TestSigningKeyCommand_RetireKeepsTheKeyInTheServedSet(t *testing.T) {
+ 	if testing.Short() {
+ 		t.Skip("skipping integration test")
+ 	}
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	old := svc.signedKID(t)
+ 
+-	code, out := runCommand(t, cfg, "retire", "-kid="+string(old), "-decided-by=oncall@example.invalid")
++	code, out := runCommand(t, cfg, agent.newStore(), "retire", "-kid="+string(old), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitDone, code, "вывод команды: %s", out)
+ 
+ 	served := svc.servedKIDs(t)
+@@ -193,8 +194,8 @@ func TestSigningKeyCommand_RefusalsLeaveTheServedSetAlone(t *testing.T) {
+ 	if testing.Short() {
+ 		t.Skip("skipping integration test")
+ 	}
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	signer := svc.signedKID(t)
+ 	before := svc.servedKIDs(t)
+ 
+@@ -210,7 +211,7 @@ func TestSigningKeyCommand_RefusalsLeaveTheServedSetAlone(t *testing.T) {
+ 		{"действие не названо", nil, signingKeyExitNotRun},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			code, out := runCommand(t, cfg, tc.args...)
++			code, out := runCommand(t, cfg, agent.newStore(), tc.args...)
+ 			require.Equal(t, tc.code, code, "вывод команды: %s", out)
+ 			require.Equal(t, before, svc.servedKIDs(t), "отказ не трогает набор")
+ 			require.Equal(t, signer, svc.signedKID(t), "отказ не трогает подписывающего")
+@@ -227,13 +228,13 @@ func TestSigningKeyMaintenancePass_RotatesBeforeTheDeclaredTerm(t *testing.T) {
+ 		t.Skip("skipping integration test")
+ 	}
+ 	ctx := context.Background()
+-	cfg := signingCommandCfg(t)
++	cfg, agent := newSigningCommandFixture(t)
+ 	pool, err := coredb.NewPool(ctx, cfg.DSN())
+ 	require.NoError(t, err)
+ 	pgtest.ClosePoolAtEnd(t, pool)
+ 
+ 	now := time.Date(2026, 9, 22, 10, 0, 0, 0, time.UTC)
+-	ks, _, err := buildTokenSigningAt(ctx, pool, cfg, func() time.Time { return now }, quietLogger())
++	ks, _, err := buildTokenSigningAt(ctx, pool, cfg, func() time.Time { return now }, quietLogger(), agent.newStore())
+ 	require.NoError(t, err)
+ 	repoActive := func() domain.SigningKeyRecord {
+ 		var rec domain.SigningKeyRecord
+@@ -268,8 +269,8 @@ func TestStartSigningKeyMaintenance_FirstPassRunsAtStart(t *testing.T) {
+ 	}
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	defer cancel()
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 
+ 	startSigningKeyMaintenance(ctx, svc.ks, quietLogger())
+ 	require.Equal(t, uint64(1), svc.ks.Stats().Sweeps, "первый проход обязан завершиться до возврата старта")
+@@ -323,19 +324,19 @@ func TestSigningKeyCommand_RepeatAfterPartialNamesTheReplacement(t *testing.T) {
+ 	if testing.Short() {
+ 		t.Skip("skipping integration test")
+ 	}
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	leaked := svc.signedKID(t)
+ 	allow := refuseKeyInserts(t, storePool(t, cfg))
+ 
+-	code, out := runCommand(t, cfg, "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
++	code, out := runCommand(t, cfg, agent.newStore(), "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitRefused, code, "вывод команды: %s", out)
+ 	require.Contains(t, out, "outcome=partial")
+ 	require.False(t, svc.servedKIDsOrEmpty(t)[leaked], "снятие состоялось")
+ 	require.False(t, svc.signs(t), "частичный исход: служба не подписывает")
+ 
+ 	allow()
+-	code, out = runCommand(t, cfg, "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
++	code, out = runCommand(t, cfg, agent.newStore(), "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitDone, code, "вывод команды: %s", out)
+ 	require.Contains(t, out, "outcome=already-done")
+ 	next := svc.signedKID(t)
+@@ -353,16 +354,16 @@ func TestSigningKeyCommand_RefusalAfterPartialLeavesTheSignerAlone(t *testing.T)
+ 	if testing.Short() {
+ 		t.Skip("skipping integration test")
+ 	}
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	leaked := svc.signedKID(t)
+ 	allow := refuseKeyInserts(t, storePool(t, cfg))
+-	code, out := runCommand(t, cfg, "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
++	code, out := runCommand(t, cfg, agent.newStore(), "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitRefused, code, "вывод команды: %s", out)
+ 	allow()
+ 	before := svc.servedKIDsOrEmpty(t)
+ 
+-	code, out = runCommand(t, cfg, "compromise", "-kid=kaname-no-such-key", "-decided-by=oncall@example.invalid")
++	code, out = runCommand(t, cfg, agent.newStore(), "compromise", "-kid=kaname-no-such-key", "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitRefused, code, "вывод команды: %s", out)
+ 	require.Equal(t, before, svc.servedKIDsOrEmpty(t), "отказ не трогает набор")
+ 	require.False(t, svc.signs(t), "отказ не заводит подписывающего")
+@@ -405,12 +406,12 @@ func TestSigningKeyCommand_RepeatUnderAConcurrentSignerNamesItAndDoesNotClaimASt
+ 	}
+ 	const bound = 15 * time.Second
+ 	ctx := context.Background()
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	leaked := svc.signedKID(t)
+ 	pool := storePool(t, cfg)
+ 	allow := refuseKeyInserts(t, pool)
+-	code, out := runCommand(t, cfg, "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
++	code, out := runCommand(t, cfg, agent.newStore(), "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitRefused, code, "предпосылка — частичный исход; вывод команды: %s", out)
+ 	require.False(t, svc.signs(t), "предпосылка — служба не подписывает")
+ 	allow()
+@@ -432,7 +433,7 @@ func TestSigningKeyCommand_RepeatUnderAConcurrentSignerNamesItAndDoesNotClaimASt
+ 	}
+ 	done := make(chan result, 1)
+ 	go func() {
+-		code, out := runCommand(t, cfg, "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
++		code, out := runCommand(t, cfg, agent.newStore(), "compromise", "-kid="+string(leaked), "-decided-by=oncall@example.invalid")
+ 		done <- result{code, out}
+ 	}()
+ 	// Повышение замены ждёт замка соседа — и сосед фиксируется первым.
+@@ -472,8 +473,8 @@ func TestSigningKeyCommand_OwnLimitEndsAHungStoreWithNoVerdict(t *testing.T) {
+ 		bound = 15 * time.Second
+ 	)
+ 	ctx := context.Background()
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	leaked := svc.signedKID(t)
+ 	pool := storePool(t, cfg)
+ 
+@@ -500,7 +501,7 @@ func TestSigningKeyCommand_OwnLimitEndsAHungStoreWithNoVerdict(t *testing.T) {
+ 		go func() {
+ 			var out bytes.Buffer
+ 			code := runSigningKeyCommandWithin(context.Background(), limit, cfg,
+-				[]string{"compromise", "-kid=" + string(leaked), "-decided-by=oncall@example.invalid"}, &out, quietLogger())
++				[]string{"compromise", "-kid=" + string(leaked), "-decided-by=oncall@example.invalid"}, &out, quietLogger(), agent.newStore())
+ 			done <- result{code, out.String()}
+ 		}()
+ 		return done
+@@ -537,18 +538,20 @@ func TestSigningKeyCommand_ForeignWrappingKeyIsNotRunAndTouchesNothing(t *testin
+ 	if testing.Short() {
+ 		t.Skip("skipping integration test")
+ 	}
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	signer := svc.signedKID(t)
+ 	before := svc.servedKIDs(t)
+ 
++	writesBefore := agent.postRequests.Load()
+ 	foreign := cfg
+ 	foreign.AuthN.JWKSEncryptionKeyHex = strings.Repeat("cd", 32)
+-	code, out := runCommand(t, foreign, "compromise", "-kid="+string(signer), "-decided-by=oncall@example.invalid")
++	code, out := runCommand(t, foreign, agent.newStore(), "compromise", "-kid="+string(signer), "-decided-by=oncall@example.invalid")
+ 	require.Equal(t, signingKeyExitNotRun, code, "вывод команды: %s", out)
+ 	require.Contains(t, out, "authn.jwks-encryption-key-hex")
+ 	require.Contains(t, out, "команда не исполнялась")
+ 	require.NotContains(t, out, "стартовать", "отказ команды не выдаёт себя за отказ старта службы")
++	require.Equal(t, writesBefore, agent.postRequests.Load(), "отказ не отправляет POST в OpenBao")
+ 	require.Equal(t, before, svc.servedKIDs(t), "отказ не трогает набор")
+ 	require.Equal(t, signer, svc.signedKID(t), "отказ не трогает подписывающего")
+ }
+@@ -587,8 +590,8 @@ func TestSigningKeyCommand_RetireEndedByItsLimitRetiresTheKeyItGenerated(t *test
+ 		bound = 15 * time.Second
+ 	)
+ 	ctx := context.Background()
+-	cfg := signingCommandCfg(t)
+-	svc := startServingSide(t, cfg)
++	cfg, agent := newSigningCommandFixture(t)
++	svc := startServingSide(t, cfg, agent.newStore())
+ 	signer := svc.signedKID(t)
+ 	pool := storePool(t, cfg)
+ 
+@@ -608,7 +611,7 @@ func TestSigningKeyCommand_RetireEndedByItsLimitRetiresTheKeyItGenerated(t *test
+ 		go func() {
+ 			var out bytes.Buffer
+ 			code := runSigningKeyCommandWithin(context.Background(), limit, cfg,
+-				[]string{"retire", "-kid=" + string(signer), "-decided-by=oncall@example.invalid"}, &out, quietLogger())
++				[]string{"retire", "-kid=" + string(signer), "-decided-by=oncall@example.invalid"}, &out, quietLogger(), agent.newStore())
+ 			done <- result{code, out.String()}
+ 		}()
+ 		select {
+@@ -655,14 +658,14 @@ func TestSigningKeyMaintenancePass_TheNextPassRetiresAKeyStrandedBeforeItsHandOv
+ 		t.Skip("skipping integration test")
+ 	}
+ 	ctx := context.Background()
+-	cfg := signingCommandCfg(t)
++	cfg, agent := newSigningCommandFixture(t)
+ 	pool, err := coredb.NewPool(ctx, cfg.DSN())
+ 	require.NoError(t, err)
+ 	pgtest.ClosePoolAtEnd(t, pool)
+ 
+ 	t0 := time.Date(2026, 9, 22, 10, 0, 0, 0, time.UTC)
+ 	now := t0
+-	ks, _, err := buildTokenSigningAt(ctx, pool, cfg, func() time.Time { return now }, quietLogger())
++	ks, _, err := buildTokenSigningAt(ctx, pool, cfg, func() time.Time { return now }, quietLogger(), agent.newStore())
+ 	require.NoError(t, err)
+ 	var signer domain.KeyID
+ 	require.NoError(t, pool.QueryRow(ctx,
+diff --git a/cmd/kaname/signing_key_command_test.go b/cmd/kaname/signing_key_command_test.go
+index f258d59754aa0e8e04d517f68a18d6c28fb52de7..5343214fadac4b71a13b941f23922ff5d38fd6c8 100644
+--- a/cmd/kaname/signing_key_command_test.go
++++ b/cmd/kaname/signing_key_command_test.go
+@@ -23,6 +23,7 @@ import (
+ 
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/api/signingkeys"
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/config"
++	"github.com/PRO-Robotech/kaname/internal/baokeys"
+ 	"github.com/PRO-Robotech/kaname/internal/domain"
+ )
+ 
+@@ -63,7 +64,7 @@ func TestSigningKeyCommand_UndeclaredKeyLifetimeIsRefusedByTheServiceGuardBefore
+ 	run := func(cfg config.Config) (int, string) {
+ 		var out bytes.Buffer
+ 		code := runSigningKeyCommandWithin(context.Background(), 10*time.Second, cfg,
+-			[]string{"compromise", "-kid=kaname-leaked", "-decided-by=oncall@example.invalid"}, &out, quietLogger())
++			[]string{"compromise", "-kid=kaname-leaked", "-decided-by=oncall@example.invalid"}, &out, quietLogger(), baokeys.New())
+ 		return code, out.String()
+ 	}
+ 
 diff --git a/cmd/kaname/signing_wrapping_key_refusal_test.go b/cmd/kaname/signing_wrapping_key_refusal_test.go
 index 80b4e56160b5de0f8b7a5e99830d927e30e0c91c..6faf27db754a6888352b408894f88a0cc85e3dc5 100644
 --- a/cmd/kaname/signing_wrapping_key_refusal_test.go
@@ -787,3 +1318,17 @@ index 0000000000000000000000000000000000000000..30ba840fe00c30af7627aaf7db375ade
 +	}
 +	return keys, nil
 +}
+diff --git a/internal/baokeys/store.go b/internal/baokeys/store.go
+index 92e1c4e17fd2e8594cb792327b3fb1b5a68c47ac..9331264aace6471d517ed28349a341dbefb03f4b 100644
+--- a/internal/baokeys/store.go
++++ b/internal/baokeys/store.go
+@@ -68,6 +68,9 @@ type Store struct {
+ // New uses the dedicated UNIX listener. The Agent supplies its auto-auth token.
+ func New() *Store { return newStore(agentSocket) }
+ 
++// NewAtSocket creates a store connected to an isolated Agent listener for tests.
++func NewAtSocket(socket string) *Store { return newStore(socket) }
++
+ func newStore(socket string) *Store {
+ 	return &Store{
+ 		transport: newAgentTransport(socket),

@@ -14,7 +14,7 @@ Iori использует такие же явные связи через им�
 
 ## Собрать приложение из Git
 
-Пример — отдельный Go-модуль в монорепозитории. Railpack определяет Go по `go.mod` и `main.go`. Сборщику нужен корень этого модуля. Из корня репозитория Iori можно получить его Git-дерево командой `git subtree split`. Укажите SHA коммита, где уже есть пример, и свой адрес `IMAGE_REPOSITORY`.
+Пример — отдельный Go-модуль в монорепозитории. Сборщику нужен корень этого модуля с [Dockerfile](../../examples/config-secret-postgres/Dockerfile). Образ запускает `/iori-notes` под UID и GID 65532. Обычный запуск обслуживает HTTP. Job передаёт тому же файлу аргумент `migrate`. Из корня репозитория Iori можно получить его Git-дерево командой `git subtree split`. Укажите SHA коммита, где уже есть пример, и свой адрес `IMAGE_REPOSITORY`.
 
 ```bash
 set -euo pipefail
@@ -26,7 +26,7 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
   "$IMAGE_REPOSITORY:$example_commit" "$IORI_BUILD_SIGNER" "$IORI_BUILD_PUBLIC_KEY")
 ```
 
-Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. Передайте выданный `IMAGE_REF` в декларацию. Для профиля `trusted-build` дополнительно требуется аттестация происхождения. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
+Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. В профиле с прямым доступом к реестру передайте выданный `IMAGE_REF` в декларацию. В Kind опубликуйте в `IMAGE_REPOSITORY=REGISTRY:PORT/iori/imports/notes-ci` разрешённого реестра сборки. В консоли `admin` передайте `IMAGE_REF` в `image import --source IMAGE_REF -o json`, затем используйте поле `image` из ответа для [всех трёх этапов Notes](cli.md#свой-образ-notes-из-git-или-oci). Для профиля `trusted-build` дополнительно требуется аттестация происхождения. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
 
 По умолчанию сборщик подписывает digest ключом издателя и проверяет подпись тем же закреплённым открытым ключом, который получает Kyverno. Для площадки с собственным контуром Sigstore задайте оба пути `IORI_IMAGE_SIGNING_CONFIG` и `IORI_IMAGE_TRUSTED_ROOT`. Эта пара добавляет проверки площадки при подписи и проверке опубликованного артефакта. [Настройка собственного контура Sigstore](https://docs.sigstore.dev/cosign/system_config/custom_components/)
 

@@ -91,6 +91,9 @@ func TestConsoleCompletion(t *testing.T) {
 		{"image import --source hidden", "", ""},
 		{"spec render n", "otes ", ""}, {"spec render notes env/test --data", "base-env ", ""},
 		{"spec render notes env/test --stage m", "igration ", ""}, {"spec render notes env/test --stage ", "", "application  migration  order"},
+		{"spec render notes env/test --im", "age ", ""}, {"spec render notes env/test --stage order --im", "age ", ""},
+		{"spec render notes env/test --stage migration --database-env env/order --im", "age ", ""},
+		{"spec render notes env/test --stage order --image private", "", ""},
 		{"spec render notes env/test --database-env private", "", ""}, {"spec render notes private --stage m", "", ""},
 		{"database mi", "gration ", ""}, {"database migration appr", "ove ", ""},
 		{"database migration approve --dec", "ision-id ", ""}, {"database migration preview --targ", "", ""},
@@ -150,6 +153,10 @@ check "" image import --source hidden
 check "notes" spec render n
 check "--database-env" spec render notes env/test --data
 check "migration" spec render notes env/test --stage m
+check "--image" spec render notes env/test --im
+check "--image" spec render notes env/test --stage order --im
+check "--image" spec render notes env/test --stage migration --database-env env/order --im
+check "" spec render notes env/test --stage order --image private
 check "" spec render notes env/test --database-env private
 check "migration" database mi
 check "approve" database migration appr

@@ -64,7 +64,7 @@
 {{- if ne $descriptorSha256 "14ddbbb3164d53b9ec709c733ec80930f5db466c269cec2895105ba2f279f8e7" -}}
   {{- fail "unexpected Kaname registration descriptor" -}}
 {{- end -}}
-{{- $imageDigest := ternary "sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464"
+{{- $imageDigest := ternary "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
                            "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" .nativePublication -}}
 {{- dict "descriptorSha256" $descriptorSha256 "sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" "imageDigest" $imageDigest | mustToJson -}}
 {{- end -}}

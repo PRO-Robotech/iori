@@ -1081,6 +1081,25 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         self.runner.verify_live_usage.assert_called_once_with(self.console, self.address, "2")
         self.runner.verify_live_database_metrics.assert_called_once_with(self.console, self.address, "2")
 
+    def test_custom_notes_import_pins_the_build_and_passes_the_exact_publication_to_all_stages(self):
+        digest = "sha256:" + "c" * 64
+        self.runner.notes_source = "192.0.2.1:5050/iori/imports/notes-ci@" + digest
+        image = self.published.replace(self.runner.notes_digest, digest)
+        self.runner.command = Mock(return_value={"image": image})
+        self.assertEqual(self.runner.import_notes(self.console, self.address), image)
+        self.runner.command.assert_called_once_with(self.console, ANY, "image", "import", "--app",
+                                                    "app/" + self.address["applicationId"], "--source",
+                                                    self.runner.notes_source, timeout=265)
+        self.runner.command.return_value = {"image": self.published}
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "published Notes image"):
+            self.runner.import_notes(self.console, self.address)
+        for stage in ("order", "migration", "application"):
+            self.console.reply_body.return_value = b'{\n  "schemaVersion": "2"\n}\napply env/staging -f FILE --if-empty\n'
+            self.runner.ensure_sign_in = Mock()
+            self.runner.render_notes(self.console, "env/staging", stage, image=image, expected_apply="--if-empty")
+            self.console.command.assert_called_with("spec", "render", "notes", "env/staging", "--stage", stage,
+                                                    "--image", image, "-o", "json")
+
     def test_notes_example_checks_digest_account_and_app_after_import(self):
         for replacement in (self.address["accountId"], self.address["applicationId"], self.runner.notes_digest):
             with self.subTest(replacement=replacement):
@@ -6319,7 +6338,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
               patch.object(sys, "argv", argv)):
             parsed = acceptance.arguments()
-        self.assertEqual(parsed[3:], ("all", (prior, web)))
+        self.assertEqual(parsed[3:], ("all", (prior, web), None))
         runner = acceptance.Acceptance()
         runner.verify_controller_state = Mock()
         runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
@@ -6369,6 +6388,24 @@ class AcceptanceInputTest(unittest.TestCase):
         runner.admin_auth_context.assert_not_called()
         runner.env_grant.assert_not_called()
 
+    def test_custom_build_cannot_replace_the_packaged_notes_trial_in_all(self):
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050"]
+        digest = "sha256:" + "b" * 64
+        image = "192.0.2.1:5050/iori/imports/notes-ci@" + digest
+        with patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True):
+            with patch.object(sys, "argv", [*argv, "--scenario", "notes", "--notes-source", image]):
+                self.assertEqual(acceptance.arguments()[3:], ("notes", (), image))
+            for scenario, source in [
+                ("all", image), ("database", image), ("notes", image.replace("notes-ci", "notes")),
+                ("notes", image.replace("192.0.2.1", "192.0.2.2")), ("notes", image + "?tag=1"),
+                ("notes", image.replace("@" + digest, ":latest")), ("notes", ""),
+            ]:
+                with self.subTest(scenario=scenario, source=source), patch.object(
+                        sys, "argv", [*argv, "--scenario", scenario, "--notes-source", source]):
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "--notes-source"):
+                        acceptance.arguments()
+
     def test_database_and_notes_each_run_one_fresh_user_and_recheck_pki(self):
         releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                     for ns, names in acceptance.RELEASES.items() for name in names]
@@ -6379,7 +6416,7 @@ class AcceptanceInputTest(unittest.TestCase):
                 with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
                       patch.object(sys, "argv", argv)):
                     parsed = acceptance.arguments()
-                self.assertEqual(parsed[3:], (scenario, ()))
+                self.assertEqual(parsed[3:], (scenario, (), None))
                 runner = acceptance.Acceptance()
                 runner.verify_controller_state = Mock()
                 trial = Mock(side_effect=lambda *_: runner.confirmed_databases.update(postgres="verified-uid"))
@@ -6410,7 +6447,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
               patch.object(sys, "argv", argv)):
             parsed = acceptance.arguments()
-        self.assertEqual(parsed[3:], ("env-grant", ()))
+        self.assertEqual(parsed[3:], ("env-grant", (), None))
         self.assertNotIn("env-grant", acceptance.ACCEPTANCE_SCENARIOS)
 
     def test_admin_auth_context_runs_only_its_explicit_scenario(self):
@@ -6419,7 +6456,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
               patch.object(sys, "argv", argv)):
             parsed = acceptance.arguments()
-        self.assertEqual(parsed[3:], ("admin-auth-context", ()))
+        self.assertEqual(parsed[3:], ("admin-auth-context", (), None))
         runner = acceptance.Acceptance()
         runner.verify_controller_state = Mock()
         runner.verify_certificate_inventory = Mock()
@@ -6451,7 +6488,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
               patch.object(sys, "argv", argv)):
             parsed = acceptance.arguments()
-        self.assertEqual(parsed[3:], ("revocation", routes))
+        self.assertEqual(parsed[3:], ("revocation", routes, None))
         runner = acceptance.Acceptance()
         runner.verify_controller_state = Mock()
         runner.verify_certificate_inventory = Mock()

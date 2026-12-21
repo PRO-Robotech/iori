@@ -28,7 +28,7 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:13b6e99f023d4f21dc772565ebcf1a0de9993b128ef762f3255f0048f8315ee9"
+PATCH_DIGEST = "sha256:9187d75a08ff28dbe7dad97d7d8c9e3de2c8561cce2f22ad9876de08fd76d68f"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 NATIVE_RUNTIME = PATCH.parent.parent / "native-runtime.json"
 NATIVE_LABEL = "io.iori.kaname.native-runtime.digest"
@@ -37,8 +37,10 @@ NATIVE_PATCH_PATHS = {
     "native-wrapping-key-files.patch": {
         *(f"cmd/kaname/{name}.go".encode() for name in (
             "loginlane", "sa_key_issuance_warning_reach_test", "signing", "signing_key_command",
+            "signing_key_agent_test", "signing_key_command_integration_test", "signing_key_command_test",
             "signing_wrapping_key_refusal_test",
         )),
+        b"internal/baokeys/store.go",
         *(f"internal/apps/kaname/config/{name}.go".encode() for name in (
             "authn", "config", "defaults", "load", "validate", "wrapping_key_files",
             "wrapping_key_file_linux", "wrapping_key_file_linux_test", "wrapping_key_file_other",

@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 const captureRetiredSQLForTest = `SELECT iori_route.capture_retired($1, $2::jsonb, $3::bigint, $4::bigint, $5::bigint, $6, $7, $8)`
@@ -32,7 +34,11 @@ func TestRetiredRoutePostgres(t *testing.T) {
 		RemovedAtRevision: 2, TargetsDigest: second.TargetsDigest}
 	reader := routeLedgerSnapshotLoginForTest(t, admin, config, "reader", scope, nil)
 	collector := routeLedgerSnapshotLoginForTest(t, admin, config, "collector_a", scope, &first.ControllerID)
+	checkReader := testpostgres.TraceAdmission(t, reader)
+	checkCollector := testpostgres.TraceAdmission(t, collector)
 	owner := openRetiredStoreForTest(t, reader, collector, wal, scope, first.ControllerID)
+	checkReader()
+	checkCollector()
 
 	activateRouteLedgerForTest(t, edge, scope, first)
 	routeLedgerSwitchForTest(t, edge, scope, first, "publish", []Backend{backend})

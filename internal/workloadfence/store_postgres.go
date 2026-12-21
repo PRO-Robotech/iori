@@ -105,8 +105,6 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
 		AND pg_catalog.current_setting('session_replication_role') = 'origin'
-		AND pg_catalog.current_setting('fsync') = 'on'
-		AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
 		AND (SELECT count(*) = 2 FROM pg_catalog.pg_class AS relation
 			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('heads', 'events')

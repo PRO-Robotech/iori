@@ -373,6 +373,8 @@ func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {
 		{"spec render notes env/" + migrationEnv + " --stage migration --database-env env/" + migrationEnv, "spec render notes env/" + migrationEnv + " --stage migration --database-env env/" + migrationEnv},
 		{"spec render notes --stage migration --database-env env/private", "spec render notes --stage migration --database-env "},
 		{"spec render notes --stage private", "spec render notes --stage "},
+		{"spec render notes --stage order --image private-value", "spec render notes --stage order --image "},
+		{"spec render notes --stage order --image=" + fixtureImportImage, "spec render notes --stage order --image="},
 		{"database migration preview --env env/private", "database migration preview --env "},
 		{"database migration preview --target-digest=private", "database migration preview "},
 		{"database migration approve --target-digest=" + migrationTarget, "database migration approve --target-digest=" + migrationTarget},

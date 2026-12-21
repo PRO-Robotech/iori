@@ -18,13 +18,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 func TestRouteLedgerPostgres(t *testing.T) {
 	admin, config := routeLedgerTestConfig(t)
 	wal := new(routeLedgerTestWAL)
+	checkConfig := testpostgres.TraceAdmission(t, config)
 	first := openRouteLedgerForTest(t, config, wal)
 	second := openRouteLedgerForTest(t, config, wal)
+	checkConfig()
 	initial := Fence{Generation: 1, Revision: 1, ControllerID: "controller-a", TargetsDigest: routeLedgerTestDigest("a")}
 	oldBackend := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
 	newBackend := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-b"}

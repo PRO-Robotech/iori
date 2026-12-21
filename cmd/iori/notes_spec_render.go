@@ -19,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -29,12 +30,14 @@ const notesDatabaseRequest = "notes-db"
 type notesSpecOptions struct {
 	stage, databaseEnv, configID, secretID string
 	configVersion, secretVersion           int64
+	image                                  spec.Image
 }
 
 func parseNotesSpecRender(cmd *command, flags *commandFlags, args []string) (command, error) {
 	options := &cmd.notesSpec
-	var configVersion, secretVersion string
+	var configVersion, secretVersion, image string
 	singleStringFlag(flags, "stage", &options.stage)
+	singleStringFlag(flags, "image", &image)
 	singleStringFlag(flags, "database-env", &options.databaseEnv)
 	singleStringFlag(flags, "config", &options.configID)
 	singleStringFlag(flags, "secret", &options.secretID)
@@ -51,6 +54,14 @@ func parseNotesSpecRender(cmd *command, flags *commandFlags, args []string) (com
 	cmd.envID = resourceArgument("env", positional[1])
 	if !validEnvironmentSelection(cmd.envID) || !profileName.MatchString(cmd.profile) {
 		return *cmd, flags.argumentError("specify an exact environment name or ID and a valid Iori profile")
+	}
+	if image != "" {
+		ref, err := spec.ParseImage(image)
+		if err != nil || ref.Registry != imageImportRegistry || !registry.IsCanonicalApplicationRepository(ref.Repository) ||
+			image != ref.Registry+"/"+ref.Repository+"@"+ref.Digest {
+			return *cmd, flags.argumentError("--image requires the canonical digest-pinned Zot application image returned by image import")
+		}
+		options.image = ref
 	}
 	if options.stage != "migration" && options.databaseEnv != "" {
 		return *cmd, flags.argumentError("--database-env requires --stage migration")
@@ -91,11 +102,16 @@ func parseNotesSpecRender(cmd *command, flags *commandFlags, args []string) (com
 }
 
 func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	example, _ := ctx.Value(adminNotesImageKey{}).(string)
-	digest, err := imageImportSourceDigest(example, imageImportNotesRepository)
-	if err != nil {
-		fmt.Fprintln(stderr, "Notes rendering requires the installed admin console with a configured Notes image.")
-		return 2
+	options := cmd.notesSpec
+	digest := options.image.Digest
+	if digest == "" {
+		example, _ := ctx.Value(adminNotesImageKey{}).(string)
+		var err error
+		digest, err = imageImportSourceDigest(example, imageImportNotesRepository)
+		if err != nil {
+			fmt.Fprintln(stderr, "Notes rendering requires the installed admin console with a configured Notes image.")
+			return 2
+		}
 	}
 	selected, err := readSelectedContext(cmd.profile)
 	if err != nil || selected.Scope.ProjectID == "" {
@@ -104,9 +120,17 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	if selected.Scope.ApplicationID == "" {
 		return reportContextNameError(stderr, ioriclient.ResponseMeta{}, errNamedApp)
 	}
+	scope := selected.Scope
+	if options.image.Digest != "" {
+		repository, valid := registry.WorkloadApplicationRepository(scope.AccountID, scope.ApplicationID)
+		if !valid || options.image.Repository != repository {
+			fmt.Fprintln(stderr, "--image must refer to the selected application's Zot repository.")
+			return 2
+		}
+	}
 	ctx = context.WithValue(ctx, registrationAccountKey{}, selected.Scope.AccountID)
 	mode := boundReads
-	if cmd.notesSpec.stage != "order" {
+	if options.stage != "order" {
 		mode = boundWithRegistration
 	}
 	ctx, session, code, err := openSelectedResourceSession(ctx, selected, mode)
@@ -127,20 +151,19 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	if err != nil {
 		return notesRenderError(ctx, stderr, "reading the selected environment", meta, err, "")
 	}
-	scope := selected.Scope
 	target := cliintent.Target{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: id}
 	if !notesEnvironmentMatches(view, target) || (!jwsv1.ValidEnvironmentID(name) && view.GetEnvironment().GetName() != name) {
 		return reportContextNameError(stderr, meta, errNamedScope)
 	}
 	image := fmt.Sprintf("%s/iori/apps/%s--%s@%s", imageImportRegistry, target.AccountID, target.ApplicationID, digest)
-	if cmd.notesSpec.stage == "migration" {
+	if options.stage == "migration" {
 		return runNotesMigrationRender(ctx, cmd, selected, session, target, view, image, stdout, stderr)
 	}
 	rendered := notesOrderSpec(image)
 	var source string
 	var bindings notesApplicationBindings
 	var catalog *projectCatalog
-	if cmd.notesSpec.stage == "order" {
+	if options.stage == "order" {
 		if view.GetSpecState() != "absent" || view.GetCurrent() != nil {
 			return notesRenderError(ctx, stderr, "checking that the environment is empty", meta, errFirstApplyConflict,
 				fmt.Sprintf("Use get databases --env env/%s to see any existing order.", id))
@@ -148,8 +171,11 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	} else {
 		source, err = notesOrderSource(view, image)
 		if err != nil {
-			return notesRenderError(ctx, stderr, "checking the saved Notes order", meta, err,
-				"Render and apply the order declaration first. Keep the suspended order revision until the database and its bindings are ready.")
+			hint := "Render and apply the order declaration first. Keep the suspended order revision until the database and its bindings are ready."
+			if options.image.Digest != "" {
+				hint += " Use the same --image as the saved order."
+			}
+			return notesRenderError(ctx, stderr, "checking the saved Notes order", meta, err, hint)
 		}
 		if err := checkNotesDatabaseReady(ctx, session.client, target, source, view.GetCurrent().GetRevision()); err != nil {
 			return notesRenderError(ctx, stderr, "checking PostgreSQL readiness", ioriclient.ResponseMeta{}, err,
@@ -164,7 +190,7 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 		if catalog.actor != session.actor || !selected.matchesProfile(cmd.profile, catalog.primary) {
 			return notesRenderError(ctx, stderr, "checking the registration login", ioriclient.ResponseMeta{}, cliintent.ErrIdentityMismatch, "")
 		}
-		bindings, err = prepareNotesBindings(ctx, session, catalog, target, source, cmd.notesSpec, stderr)
+		bindings, err = prepareNotesBindings(ctx, session, catalog, target, source, options, stderr)
 		if err != nil {
 			return notesRenderError(ctx, stderr, "checking the exact workload bindings", ioriclient.ResponseMeta{}, err, "")
 		}
@@ -175,11 +201,11 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	}
 	validated, meta, err := validateNotesDeclaration(ctx, session.client, id, rendered)
 	if err != nil {
-		hint := fmt.Sprintf("Check image import --app app/%s --example notes and the postgres-small offer for this environment.", target.ApplicationID)
+		hint := fmt.Sprintf("Check %s and the postgres-small offer for this environment.", options.imageImportCommand(target.ApplicationID))
 		var remote *ioriclient.APIError
 		if source != "" && errors.As(err, &remote) && remote.Reason == "REFERENCE_UNAVAILABLE_TO_TARGET" {
 			hint = fmt.Sprintf("Check get config/%s and get secret/%s, their requested versions and the exact PostgreSQL binding.",
-				cmd.notesSpec.configID, cmd.notesSpec.secretID)
+				options.configID, options.secretID)
 		}
 		return notesRenderError(ctx, stderr, "validating the declaration and its image and references", meta, err,
 			hint)
@@ -211,11 +237,22 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	if source == "" {
 		fmt.Fprintf(stderr, "Apply the PostgreSQL order.\napply env/%s -f %s --if-empty\n", id, file)
 		fmt.Fprintf(stderr, "Find the source and wait for the owner to confirm PostgreSQL readiness.\nget databases --env env/%s -o wide\n", id)
+		if options.image.Digest != "" {
+			fmt.Fprintln(stderr, "Use the same --image when rendering the migration and application declarations.")
+		}
 	} else {
 		fmt.Fprintf(stderr, "Notes expects its schema migration for database/%s in env/%s. Confirm that migration before applying.\n", source, id)
 		fmt.Fprintf(stderr, "Apply the Notes workload.\napply env/%s -f %s --if-revision %d --wait\n", id, file, view.GetCurrent().GetRevision())
 	}
 	return 0
+}
+
+func (o notesSpecOptions) imageImportCommand(applicationID string) string {
+	command := "image import --app app/" + applicationID
+	if o.image.Digest != "" {
+		return command + " --source SOURCE_IMAGE"
+	}
+	return command + " --example notes"
 }
 
 func notesEnvironmentMatches(view *ioriv1.EnvironmentView, target cliintent.Target) bool {

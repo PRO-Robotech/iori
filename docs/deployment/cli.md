@@ -1052,6 +1052,8 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    spec render notes env/staging --stage order -o yaml --out-file order.yaml
    ```
 
+   Для собственной сборки пройдите [вариант с импортом](#свой-образ-notes-из-git-или-oci) с самого начала. Выберите образ до создания заказа.
+
    Генератор готовит одну заявку `notes-db` и приостановленный компонент. Выполните напечатанную команду `apply env/ENV_ID -f order.yaml --if-empty`. Получите точный `SOURCE ID` заказа и дождитесь подтверждения базы у её владельца.
 
    ```console
@@ -1111,6 +1113,15 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
 
    `JOB_REVISION` берите из предварительного просмотра. Квитанция `approve` разрешает запуск. Дождитесь успешного завершения Job этой ревизии. Найдите в журнале `iori-notes migration committed`. Если вывод пока пуст, повторите `logs` через несколько секунд. Укажите окружение миграции `JOB_ENV_ID`. Журнал веб-приложения в `ENV_ID` хранится отдельно. При отказе запросите `status env/JOB_ENV_ID --revision JOB_REVISION -o wide` и `get events --for env/JOB_ENV_ID -o wide`. Сверьте ревизию, состояние попытки и причину отказа с ответом `approve`. Если предварительный просмотр отклонён, сверьте активный аккаунт, `writeSpec` на окружении Job и `migrateDatabase` на `database/SOURCE_ID`.
 
+   Для точной проверки запишите `issuedAt` из JSON-квитанции `approve`. Запросите `status env/JOB_ENV_ID --revision JOB_REVISION -o json`. В `lastVerified.components` должен быть только `migrate` с `state=succeeded` и с дайджестом заказанного образа. Время `jobCompletedAt` должно попадать между `issuedAt` и `lastVerified.observedAt`. Для сравнения двух журналов задайте одни и те же границы в секундах Unix. Возьмите целую часть `issuedAt` как `START` и целую часть `observedAt` плюс одну секунду как `END`. Дождитесь этого момента.
+
+   ```console
+   logs env/JOB_ENV_ID --source app --start START --end END --limit 100 -o json
+   logs env/ENV_ID --source app --start START --end END --limit 100 -o json
+   ```
+
+   В первом ответе найдите `iori-notes migration committed` в `stderr` Pod с префиксом `iori-job-`. В журнале `staging` за этот интервал строки быть не должно. Если Vector ещё доставляет ранние записи, повторите чтение того же окна. Согласование миграции повторять не нужно.
+
 6. Вернитесь к исходному окружению. Генератор закрепляет текущие версии Config и Secret. Для конкретных сохранённых версий используйте `--config-version N` и `--secret-version N`. Дождитесь валидации и возьмите `ORDER_REVISION` из напечатанной команды `apply`.
 
    ```console
@@ -1164,6 +1175,27 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    Откат создаёт новую ревизию с прежней декларацией. Проверьте, что снова подтверждается `demo-v1` и возвращается прежняя заметка. При последовательном первом проходе это ревизия 4. Для диагностики сверяйте фактические номера из `get revisions`. После остановки и повторного запуска проверяйте запись той же командой чтения. [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
 
 Все три этапа `spec render` выводят YAML по умолчанию и принимают `-o json`. Для просмотра декларации используйте команду без `--out-file`. Повтор с тем же файлом допускается при совпадении содержимого. После изменения версии или исходной ревизии укажите новый файл.
+
+### Свой образ Notes из Git или OCI
+
+Выберите пустое приложение и окружение [как на первом шаге](#notes-с-postgresql-из-консоли-admin). Подойдёт совместимая сборка [примера Notes](../../examples/config-secret-postgres/README.md). Контейнер должен принимать аргумент `migrate`, работать с теми же привязками и обслуживать `/readyz` на порту 8080. Сборку из Git выполняет [проектный CI](project-file.md#собрать-приложение-из-git). Для импорта нужен одиночный OCI-манифест Linux/amd64 в разрешённом реестре стенда. Путь `iori/imports/notes` занят встроенным примером. Для своего образа используйте, например, `iori/imports/notes-ci`.
+
+Вместо команды `image import --example notes` импортируйте закреплённый результат сборки. Для уже готового OCI начните с той же команды.
+
+```console
+context current -o name
+image import --source REGISTRY:PORT/iori/imports/notes-ci@sha256:DIGEST -o json
+```
+
+Сохраните значение `image` из ответа как `PUBLISHED_IMAGE`. Проверьте имя `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID` и тот же `sha256:DIGEST`. В шагах 1, 5 и 6 общей инструкции используйте соответственно эти команды. Между ними выполните указанные там создание заказа, регистрацию прав и запуск миграции.
+
+```console
+spec render notes env/staging --stage order --image PUBLISHED_IMAGE -o yaml --out-file order.yaml
+spec render notes env/JOB_ENV_ID --stage migration --database-env env/ENV_ID --image PUBLISHED_IMAGE --out-file migration.yaml
+spec render notes env/ENV_ID --stage application --image PUBLISHED_IMAGE --config config/CONFIG_ID --secret secret/SECRET_ID --out-file notes.yaml
+```
+
+Передайте одну и ту же ссылку на всех трёх шагах. Прямую ссылку на источник, тег, чужой репозиторий или другой дайджест после сохранения заказа CLI отклонит. В этом случае сверьте `context current -o name` и `spec show --env ENV_ID --revision ORDER_REVISION`. Проверьте результат повторного импорта той же версии, прежде чем создавать Job.
 
 ### Файлы, Vault, деплой и управление ревизиями
 

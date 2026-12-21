@@ -41,6 +41,12 @@ GRANT USAGE ON SCHEMA iori_example TO iori_example_app;
 
 В этом режиме один раз выполните от имени владельца схемы `psql -X --single-transaction --set=ON_ERROR_STOP=1 --file migrations/001_notes.sql`. SQL выдаёт рабочему логину только `SELECT` и `INSERT` на таблицу заметок. Локальная команда не создаёт журнал управляемой миграции. Разделяйте две базы.
 
+## Сборка своего образа
+
+Используйте этот каталог как корень Git-проекта. [Dockerfile](Dockerfile) закрепляет сборщик Go 1.26.12 для Linux/amd64. После загрузки зависимостей компиляция проходит без сети. Итоговый образ содержит один исполняемый файл `/iori-notes` под UID и GID 65532. Важно сохранить `ENTRYPOINT` при изменении рецепта. Iori передаёт Job только аргумент `migrate`.
+
+Опубликуйте одиночный манифест в разрешённом реестре `REGISTRY:PORT/iori/imports/notes-ci`. Сохраните адрес с `@sha256:…`. Выполните `image import --source SOURCE_IMAGE -o json` под выбранным приложением. Для стадий `order`, `migration` и `application` передайте в `spec render notes` один и тот же `--image` из поля `image` ответа. Путь `iori/imports/notes` зарезервирован встроенным примером.
+
 ## Запуск
 
 Для локального запуска установите настройки из таблицы и выполните `go run .` в этом каталоге. Для Railway с Railpack выберите `examples/config-secret-postgres` корневым каталогом сервиса. `go.mod` и `main.go` позволяют Railpack определить сборку и запуск автоматически. [Определение Go-приложений в Railpack](https://railpack.com/languages/golang) · [Корневой каталог Railway](https://docs.railway.com/builds/build-configuration#set-the-root-directory)

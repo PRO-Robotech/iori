@@ -90,9 +90,9 @@ const usage = `Usage:
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
   iori spec export env/ENV_ID [--revision N] [--out-file FILE]
-  iori spec render notes env/NAME --stage order [-o yaml|json] [--out-file FILE]
-  iori spec render notes env/JOB_ENV --stage migration --database-env env/ORDER_ENV [-o yaml|json] [--out-file FILE]
-  iori spec render notes env/NAME --stage application --config config/ID --secret secret/ID [--config-version N] [--secret-version N] [-o yaml|json] [--out-file FILE]
+  iori spec render notes env/NAME --stage order [--image IMAGE] [-o yaml|json] [--out-file FILE]
+  iori spec render notes env/JOB_ENV --stage migration --database-env env/ORDER_ENV [--image IMAGE] [-o yaml|json] [--out-file FILE]
+  iori spec render notes env/NAME --stage application --config config/ID --secret secret/ID [--image IMAGE] [--config-version N] [--secret-version N] [-o yaml|json] [--out-file FILE]
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID [-o table|wide|json]
   iori describe app APP_ID [-o table|json]

@@ -214,7 +214,6 @@ func checkObserverAdmission(ctx context.Context, conn *pgx.Conn, key routeKey, p
 			WHERE acl.grantee = 0)
 		AND pg_catalog.has_function_privilege(login.oid, code.oid, 'EXECUTE') IS NOT DISTINCT FROM f.allowed)
 	AND pg_catalog.current_setting('server_encoding') = 'UTF8'
-	AND pg_catalog.current_setting('fsync') = 'on' AND pg_catalog.current_setting('full_page_writes') = 'on'
 	AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')`
 	var current retiredDatabase
 	if err := conn.QueryRow(ctx, sql, profile.role, profile.routines, profile.tables, profile.protected, routeDurableWriteHash).

@@ -14,7 +14,7 @@ const contextSelectionFlags = "--account --app --project"
 const appCreationFlags = "--confirm-grant --env-name --name --plan --project --reserve-only --timeout"
 const imageImportFlags = "--app --example --source"
 const notesRenderStages = "application migration order"
-const notesRenderFlags = "--config --config-version --database-env --out-file --output --secret --secret-version --stage -o"
+const notesRenderFlags = "--config --config-version --database-env --image --out-file --output --secret --secret-version --stage -o"
 const databaseMigrationActions = "approve preview"
 const databaseMigrationPreviewFlags = "--env --output -o"
 const databaseMigrationApproveFlags = "--decision-id --env --output --target-digest -o"
@@ -121,12 +121,7 @@ func consoleCompletion(line string) (string, string) {
 				words = ""
 				target, rest, hasTarget := strings.Cut(strings.TrimLeft(rest, " \t"), " ")
 				if hasTarget && strings.HasPrefix(target, "env/") {
-					prefix = strings.TrimLeft(rest, " \t")
-					words = notesRenderFlags
-					if stage, found := strings.CutPrefix(prefix, "--stage "); found {
-						prefix = strings.TrimLeft(stage, " \t")
-						words = notesRenderStages
-					}
+					words, prefix = notesRenderCompletion(rest)
 				}
 			}
 		default:
@@ -156,6 +151,37 @@ func consoleCompletion(line string) (string, string) {
 	return "", strings.Join(matches, "  ")
 }
 
+func notesRenderCompletion(tail string) (string, string) {
+	fields := strings.Fields(tail)
+	if len(fields) == 0 || strings.HasSuffix(tail, " ") || strings.HasSuffix(tail, "\t") {
+		fields = append(fields, "")
+	}
+	prefix := fields[len(fields)-1]
+	previous := ""
+	flags := strings.Fields(notesRenderFlags)
+	for _, word := range fields[:len(fields)-1] {
+		if previous != "" {
+			previous = ""
+			continue
+		}
+		name, _, inline := strings.Cut(word, "=")
+		if !slices.Contains(flags, name) {
+			return "", prefix
+		}
+		if !inline {
+			previous = name
+		}
+	}
+	switch previous {
+	case "":
+		return notesRenderFlags, prefix
+	case "--stage":
+		return notesRenderStages, prefix
+	default:
+		return "", prefix
+	}
+}
+
 func runCompletion(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") ||
 		len(args) == 2 && args[0] == "bash" && (args[1] == "--help" || args[1] == "-h") {
@@ -178,9 +204,25 @@ func runCompletion(args []string, stdout, stderr io.Writer) int {
 	var script strings.Builder
 	script.WriteString(`# Bash completion for Iori
 _iori_complete() {
-    local cur="${COMP_WORDS[COMP_CWORD]}" word choices=''
+    local cur="${COMP_WORDS[COMP_CWORD]}" word choices='' previous='' i
     COMPREPLY=()
-    case "$COMP_CWORD" in
+    if (( COMP_CWORD >= 5 )) && [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* ]]; then
+        for (( i = 5; i < COMP_CWORD; i++ )); do
+            word="${COMP_WORDS[i]}"
+            if [[ -n $previous ]]; then
+                previous=''
+            elif [[ " ` + notesRenderFlags + ` " != *" ${word%%=*} "* ]]; then
+                return 0
+            elif [[ $word != *=* ]]; then
+                previous="$word"
+            fi
+        done
+        case "$previous" in
+            '') choices='` + notesRenderFlags + `' ;;
+            --stage) choices='` + notesRenderStages + `' ;;
+        esac
+    else
+        case "$COMP_CWORD" in
         1) choices='` + words[""] + `' ;;
         2) case "${COMP_WORDS[1]}" in
 `)
@@ -212,15 +254,12 @@ _iori_complete() {
            fi ;;
         5) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port ]]; then
                choices='auth console register'
-           elif [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* ]]; then
-               choices='` + notesRenderFlags + `'
            fi ;;
         6) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port && ${COMP_WORDS[5]} == auth ]]; then
                choices='recover register verify-email'
-           elif [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* && ${COMP_WORDS[5]} == --stage ]]; then
-               choices='` + notesRenderStages + `'
            fi ;;
-    esac
+        esac
+    fi
     for word in $choices; do
         if [[ $word == "$cur"* ]]; then
             COMPREPLY+=("$word")

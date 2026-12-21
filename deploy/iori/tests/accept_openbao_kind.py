@@ -56,7 +56,7 @@ RETIRED_INSTALL_JOBS = (
     "iori-kind-key-projection", "iori-kind-identity", "iori-kind-admission-client", "iori-api-oauth-",
     "openbao-authorization-controller", "iori-launch-publisher",
 )
-KANAME_NATIVE_DIGEST = "sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464"
+KANAME_NATIVE_DIGEST = "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
 OPENBAO_AGENT_DIGEST = "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
@@ -3196,6 +3196,7 @@ class Acceptance:
     def __init__(self):
         self.stage = "arguments"
         self.scenario = "worker"
+        self.notes_source = None
         self.login_expiries = {}
         self.session_portals = PORTALS
         self.confirmed_managed_https_routes = {}
@@ -3402,8 +3403,9 @@ class Acceptance:
         verify_platform_keys(self.read_kube)
         verify_kaname_publication(self.read_kube, self.registry)
 
-    def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
+    def run(self, context, client, registry, scenario="worker", managed_https_routes=(), notes_source=None):
         self.scenario = scenario
+        self.notes_source = notes_source
         self.confirmed_managed_https_routes.clear()
         self.confirmed_databases.clear()
         self.kubectl = ("kubectl", "--context", context)
@@ -5239,7 +5241,7 @@ class Acceptance:
         controller = self.wait_notes_assignment(console, address)
         self.verify_undeclared(console, address)
         image = self.import_notes(console, address)
-        order = self.render_notes(console, env_ref, "order", expected_apply="--if-empty")
+        order = self.render_notes(console, env_ref, "order", image=image, expected_apply="--if-empty")
         require(order == {"schemaVersion": "2", "databaseRequests": [POSTGRES_ORDER], "components": [
             {"componentId": "app", "kind": "worker", "image": image, "replicas": 1, "suspended": True}
         ]}, "rendered Notes order did not contain the single suspended component and PostgreSQL request")
@@ -5266,7 +5268,7 @@ class Acceptance:
         declaration = self.render_notes(
             console, env_ref, "application", "--config", "config/" + config_id,
             "--secret", "secret/" + secret_id, "--config-version", "1", "--secret-version", "1",
-            expected_apply="--if-revision 1 --wait",
+            image=image, expected_apply="--if-revision 1 --wait",
         )
         components = declaration.get("components")
         require(declaration.get("schemaVersion") == "2" and declaration.get("databaseRequests") == [POSTGRES_ORDER]
@@ -5330,10 +5332,11 @@ class Acceptance:
         self.verify_database_controller(address, "4", database_grant, uid)
         self.verify_notes_observation(console, address, "4")
 
-    def render_notes(self, console, env_ref, stage, *options, expected_apply):
+    def render_notes(self, console, env_ref, stage, *options, image, expected_apply):
         self.phase("render the Notes " + stage + " declaration")
         self.ensure_sign_in(console, self.session_portals)
-        console.command("spec", "render", "notes", env_ref, "--stage", stage, *options, "-o", "json")
+        image_flags = ("--image", image) if self.notes_source else ()
+        console.command("spec", "render", "notes", env_ref, "--stage", stage, *image_flags, *options, "-o", "json")
         raw, separator, guidance = console.reply_body(timeout=75).rpartition(b"\n}\n")
         filename = f"notes-{stage}.json"
         hint = f"apply {env_ref} -f FILE {expected_apply}".encode()
@@ -5396,7 +5399,7 @@ class Acceptance:
         job_ref = "env/" + job_env
         run_key = "notes-schema-001"
         declaration = self.render_notes(console, job_ref, "migration", "--database-env", "env/" + db_env,
-                                        expected_apply="--if-empty")
+                                        image=image, expected_apply="--if-empty")
         require(declaration == {"schemaVersion": "1", "components": [{
             "componentId": "migrate", "kind": "job", "image": image, "runKey": run_key,
             "args": {"values": ["migrate"]},
@@ -5589,10 +5592,17 @@ class Acceptance:
     def import_notes(self, console, address):
         app = address["applicationId"]
         account = address["accountId"]
-        imported = self.command(console, "publish the packaged Notes example through the user import API",
-                                "image", "import", "--app", "app/" + app, "--example", "notes", timeout=265)
-        expected = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{self.notes_digest}"
-        require(imported.get("image") == expected, "published Notes image differs from the package or application")
+        if self.notes_source:
+            source = ("--source", self.notes_source)
+            digest = self.notes_source.rsplit("@", 1)[-1]
+            phase = "publish an independently built Notes image through the user import API"
+        else:
+            source = ("--example", "notes")
+            digest = self.notes_digest
+            phase = "publish the packaged Notes example through the user import API"
+        imported = self.command(console, phase, "image", "import", "--app", "app/" + app, *source, timeout=265)
+        expected = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{digest}"
+        require(imported.get("image") == expected, "published Notes image differs from the source or application")
         return expected
 
     def promote(self, console, account, app, source, destination, image, revision):
@@ -6346,6 +6356,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
+    parser.add_argument("--notes-source", metavar="IMAGE",
+                        help="exercise an independently built, pinned Notes image with --scenario notes only")
     parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
                         default="worker", help="one trial, or all nine standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
@@ -6369,7 +6381,12 @@ def arguments():
             and os.access(client, os.X_OK), "--package must contain its executable bin/iori and SHA256SUMS")
     for route in args.managed_https_route:
         managed_https_address(route)
-    return args.context, client, args.registry, args.scenario, tuple(args.managed_https_route)
+    if args.notes_source is not None:
+        require(args.scenario == NOTES_SCENARIO, "--notes-source requires --scenario notes")
+        match = re.fullmatch(re.escape(args.registry) + r"/iori/imports/([a-z0-9]+(?:[._-][a-z0-9]+)*)@sha256:[0-9a-f]{64}",
+                             args.notes_source) if len(args.notes_source) <= 512 else None
+        require(match and match[1] != "notes", "--notes-source requires a separate digest-pinned import in --registry")
+    return args.context, client, args.registry, args.scenario, tuple(args.managed_https_route), args.notes_source
 
 
 def main():

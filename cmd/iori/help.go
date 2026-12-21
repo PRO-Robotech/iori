@@ -170,7 +170,9 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Omit --app to use the selected application, or pass app/NAME under the selected project. An exact application ID works without a context.")
 		fmt.Fprintln(stdout, "In an installed admin console with the notes example configured, use image import --example notes in place of --source.")
 	case "spec render":
-		fmt.Fprintln(stdout, "In the installed admin console, select the application and import the pinned Notes example with image import --example notes.")
+		fmt.Fprintln(stdout, "Select the application. To use a compatible Notes image, import an approved source with image import --source SOURCE_IMAGE.")
+		fmt.Fprintln(stdout, "Pass the returned zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APPLICATION_ID@sha256:DIGEST as --image in all three stages. Use the same digest as the saved order.")
+		fmt.Fprintln(stdout, "Omit --image to use the pinned Notes example configured in the installed admin console. Import it with image import --example notes.")
 		fmt.Fprintln(stdout, "The order stage renders a suspended worker and the notes-db request for an empty environment. Apply that file with --if-empty and wait for PostgreSQL.")
 		fmt.Fprintln(stdout, "Use a new environment in the same application for the migration stage. Set --database-env to the environment containing the order.")
 		fmt.Fprintln(stdout, "Apply the Job with --if-empty. Run database migration preview and approve for the Job environment before waiting for completion.")

@@ -47,6 +47,9 @@ func TestNotesRenderArguments(t *testing.T) {
 		base + "--stage order --secret-version 1",
 		base + "--stage application --config config/" + notesFixtureConfig,
 		base + "--stage application --config config/" + notesFixtureConfig + " --secret secret/" + notesFixtureSecret + " --secret-version 01",
+		base + "--stage order --image",
+		base + "--stage order --image=",
+		base + "--stage order --image " + fixtureImportImage + " --image " + fixtureImportImage,
 		"spec render notes env/ien-invalid --stage order",
 	} {
 		if _, err := parseCommand(strings.Fields(command)); err == nil {
@@ -62,14 +65,57 @@ func TestNotesRenderArguments(t *testing.T) {
 	}
 }
 
+func TestNotesRenderImageArgument(t *testing.T) {
+	for _, stage := range []string{
+		"order",
+		"migration --database-env env/order",
+		"application --config config/" + notesFixtureConfig + " --secret secret/" + notesFixtureSecret,
+	} {
+		cmd, err := parseCommand(strings.Fields("spec render notes env/staging --stage " + stage + " --image=" + fixtureImportImage))
+		if err != nil || cmd.notesSpec.image.Digest != fixtureImportDigest {
+			t.Fatalf("custom Notes image was rejected for %s: %v", stage, err)
+		}
+	}
+	for _, image := range []string{
+		fixtureNotesSource,
+		"https://" + fixtureImportImage,
+		strings.Replace(fixtureImportImage, ":5000", ":5001", 1),
+		strings.Replace(fixtureImportImage, ":5000", ":05000", 1),
+		strings.Replace(fixtureImportImage, "iori/apps/", "iori/imports/", 1),
+		strings.Replace(fixtureImportImage, "acc00000000000000001", "other", 1),
+		strings.Replace(fixtureImportImage, reservationApp, reservationEnv, 1),
+		strings.Replace(fixtureImportImage, "@", ":latest@", 1),
+		strings.Split(fixtureImportImage, "@")[0] + ":latest",
+		fixtureImportImage + "?private-value",
+		strings.Replace(fixtureImportImage, fixtureImportDigest, "sha256:"+strings.Repeat("A", 64), 1),
+		strings.TrimSuffix(fixtureImportImage, "a"),
+	} {
+		_, err := parseCommand([]string{"spec", "render", "notes", "env/staging", "--stage", "order", "--image", image})
+		if err == nil || !strings.Contains(err.Error(), "canonical digest-pinned Zot application image") || strings.Contains(err.Error(), image) {
+			t.Fatal("a noncanonical image was accepted or echoed")
+		}
+	}
+}
+
 func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
+	t.Setenv("IORI_ADMIN_NOTES_IMAGE", fixtureNotesSource)
+	testNotesRenderThroughAttachedAdmin(t, fixtureImportImage, "")
+}
+
+func TestNotesRenderImportedImageThroughAttachedAdmin(t *testing.T) {
+	t.Setenv("IORI_ADMIN_NOTES_IMAGE", "")
+	image := alternateNotesImage()
+	testNotesRenderThroughAttachedAdmin(t, image, " --image "+image)
+}
+
+func testNotesRenderThroughAttachedAdmin(t *testing.T, image, imageFlag string) {
+	t.Helper()
 	// Read the shipped example before the admin session switches to its private directory.
 	template, err := os.ReadFile("../../examples/config-secret-postgres/iori.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("IORI_ADMIN_NOTES_IMAGE", fixtureNotesSource)
-	f := newNotesRenderFixture(t)
+	f := newNotesRenderFixture(t, image)
 	configured, signIn := f.configureNotes()
 	root := protectedFixtureDir(t)
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
@@ -93,22 +139,79 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 			t.Fatalf("a partial or unauthorized declaration was written to %s", file)
 		}
 	}
-	const order = "spec render notes env/staging --stage order --out-file order.yaml\n"
-	const final = "spec render notes env/staging --stage application --config config/" + notesFixtureConfig +
-		" --config-version 2 --secret secret/" + notesFixtureSecret + " --out-file notes.yaml\n"
+	const orderCommand = "spec render notes env/staging --stage order --out-file order.yaml"
+	order := orderCommand + imageFlag + "\n"
+	final := "spec render notes env/staging --stage application --config config/" + notesFixtureConfig +
+		" --config-version 2 --secret secret/" + notesFixtureSecret + " --out-file notes.yaml" + imageFlag + "\n"
 	const choose = "context use --project project/" + adminProjectFixtureID + "\ncontext use --app app/" + reservationApp + "\n"
-	script := firstApplyScript{steps: []func() string{
-		func() string { signIn(); return choose + order },
+	script := firstApplyScript{steps: []func() string{func() string { signIn(); return choose }}}
+	if imageFlag != "" {
+		foreignAccount := strings.Replace(image, adminProjectAccount, "acc00000000000000002", 1)
+		foreignApp := strings.Replace(image, reservationApp, "iap-0123456789abcdefh", 1)
+		script.steps = append(script.steps, func() string {
+			return orderCommand + "\n" + strings.Replace(order, image, foreignAccount, 1) + strings.Replace(order, image, foreignApp, 1)
+		}, func() string {
+			if strings.Count(diag.String(), "--image must refer to the selected application's Zot repository.") != 2 ||
+				strings.Contains(diag.String(), foreignAccount) || strings.Contains(diag.String(), foreignApp) {
+				t.Fatal("foreign image references were accepted or exposed")
+			}
+			assertOutput(reservationApp, "with a configured Notes image")
+			assertAbsent("order.yaml")
+			f.mu.Lock()
+			f.orderImageUnavailable = true
+			f.mu.Unlock()
+			return order
+		}, func() string {
+			if !strings.Contains(diag.String(), "IMAGE_UNAVAILABLE_TO_TARGET") {
+				t.Fatal("the server's image availability check did not block rendering")
+			}
+			assertOutput("", "image import --app app/"+reservationApp+" --source SOURCE_IMAGE")
+			assertAbsent("order.yaml")
+			f.mu.Lock()
+			f.orderImageUnavailable = false
+			f.mu.Unlock()
+			if code := run(t.Context(), strings.Fields(order), &out, &diag); code != 0 {
+				t.Fatal("the standalone CLI could not render the imported image")
+			}
+			return "\n"
+		})
+	} else {
+		script.steps = append(script.steps, func() string { return order })
+	}
+	script.steps = append(script.steps,
 		func() string {
-			assertOutput(reservationApp, "\napply env/"+reservationEnv+" -f order.yaml --if-empty\n")
+			stdout := reservationApp
+			if imageFlag != "" {
+				stdout = ""
+				if !strings.Contains(diag.String(), "Use the same --image when rendering the migration and application declarations.") {
+					t.Fatal("the order did not provide image guidance for the next stage")
+				}
+			}
+			assertOutput(stdout, "\napply env/"+reservationEnv+" -f order.yaml --if-empty\n")
 			file, err := readSpec("order.yaml")
 			if err != nil || !proto.Equal(file, f.order.Spec) {
 				t.Fatal("the staged order file did not contain one exact suspended-worker declaration", err)
 			}
-			return "apply env/" + reservationEnv + " -f order.yaml --if-empty\n" + final
-		},
+			apply := "apply env/" + reservationEnv + " -f order.yaml --if-empty\n"
+			if imageFlag != "" {
+				return apply + strings.Replace(final, image, fixtureImportImage, 1)
+			}
+			return apply + final
+		})
+	if imageFlag != "" {
+		script.steps = append(script.steps, func() string {
+			assertOutput(`"revision":"1"`, "Use the same --image as the saved order.")
+			assertAbsent("notes.yaml")
+			return final
+		})
+	}
+	script.steps = append(script.steps,
 		func() string {
-			assertOutput(`"revision":"1"`, "PostgreSQL reports Pending")
+			stdout := `"revision":"1"`
+			if imageFlag != "" {
+				stdout = ""
+			}
+			assertOutput(stdout, "PostgreSQL reports Pending")
 			assertAbsent("notes.yaml")
 			f.mu.Lock()
 			f.ready = true
@@ -159,7 +262,7 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 				t.Fatal("could not re-read the exact final Notes declaration", err)
 			}
 			example := strings.NewReplacer(
-				"registry.example.com/demo/iori-notes@sha256:REPLACE_WITH_IMAGE_DIGEST", fixtureImportImage,
+				"registry.example.com/demo/iori-notes@sha256:REPLACE_WITH_IMAGE_DIGEST", image,
 				"REPLACE_WITH_CONFIG_ID", notesFixtureConfig, "REPLACE_WITH_CONFIG_VERSION", "2",
 				"REPLACE_WITH_SECRET_ID", notesFixtureSecret, "REPLACE_WITH_SECRET_VERSION", "5",
 				"REPLACE_WITH_DATABASE_SOURCE_ID", f.source, "REPLACE_WITH_DATABASE_VERSION", f.dbVersion,
@@ -175,7 +278,7 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 				t.Fatal("the shipped application differs from spec render notes", err)
 			}
 			component := declaration.GetComponents()[0]
-			if component.GetComponentId() != "app" || component.GetRoute() != nil || component.GetKind() != "web" || component.GetSuspended() || component.GetImage() != fixtureImportImage ||
+			if component.GetComponentId() != "app" || component.GetRoute() != nil || component.GetKind() != "web" || component.GetSuspended() || component.GetImage() != image ||
 				component.GetReadinessProbe().GetPath() != "/readyz" || len(component.GetBindings()) != 4 {
 				t.Fatal("rendered Notes failed to preserve its published image or workload shape")
 			}
@@ -199,7 +302,7 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 			}
 			return "exit\n"
 		},
-	}}
+	)
 	if code := adminSession(ctx, root, configured, &script, &out, &diag); code != 0 || f.count["order saved"] != 1 ||
 		f.count["application validated"] != 5 {
 		t.Fatalf("Notes render journey ended with exit %d and unexpected validation or write counts", code)
@@ -213,14 +316,15 @@ type notesRenderFixture struct {
 	notesBindings                                   map[string]*iamv1.AccessBinding
 	ready, foreignConfig, revokeOnValidate, revoked bool
 	duplicateOnValidate, duplicateTarget            bool
+	orderImageUnavailable                           bool
 	serveExtraIori                                  func(http.ResponseWriter, *http.Request) bool
 }
 
-func newNotesRenderFixture(t *testing.T) *notesRenderFixture {
+func newNotesRenderFixture(t *testing.T, image string) *notesRenderFixture {
 	t.Helper()
 	base := newAppOnboardingFixture(t)
 	base.count["enroll"] = 1
-	order, err := spec.NormalizeV1(notesOrderSpec(fixtureImportImage), spec.Version4)
+	order, err := spec.NormalizeV1(notesOrderSpec(image), spec.Version4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,6 +514,13 @@ func (f *notesRenderFixture) serveNotesIori(w http.ResponseWriter, r *http.Reque
 		if view.Current == nil {
 			if !proto.Equal(&input, f.order.Spec) {
 				f.t.Error("order preview differs from the single suspended Notes order")
+			}
+			if f.orderImageUnavailable {
+				w.WriteHeader(http.StatusBadRequest)
+				failure := apierror.Field(codes.FailedPrecondition, "IMAGE_UNAVAILABLE_TO_TARGET", "/components/0/image",
+					"NOT_AVAILABLE", "private-server-message")
+				_, _ = w.Write(projectGrantRecoveryJSON(f.t, status.Convert(failure).Proto()))
+				return
 			}
 		} else {
 			f.count["application validated"]++

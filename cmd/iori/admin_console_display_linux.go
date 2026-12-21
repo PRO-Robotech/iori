@@ -250,7 +250,7 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "secret-ref", true
 		case adminConsoleWord(flag, "--config-version --secret-version", partial):
 			return "number", true
-		case adminConsoleWord(flag, "--out-file", partial):
+		case adminConsoleWord(flag, "--image --out-file", partial):
 			return "hidden", true
 		case adminConsoleWord(flag, "-o --output", partial):
 			return "spec-format", true

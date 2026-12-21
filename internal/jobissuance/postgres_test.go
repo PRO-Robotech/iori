@@ -20,6 +20,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
@@ -56,7 +57,9 @@ func TestJobIssuancePostgres(t *testing.T) {
 		t.Cleanup(repo.Close)
 		return repo
 	}
+	checkRuntime := testpostgres.TraceAdmission(t, runtime)
 	first, second := open(t, runtime, attempt.slot), open(t, runtime, attempt.slot)
+	checkRuntime()
 
 	t.Run("concurrent replays recover exactly one redacted receipt", func(t *testing.T) {
 		type result struct {

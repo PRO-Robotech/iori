@@ -23,7 +23,7 @@ V57_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.19.tgz"
 V59_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.20.tgz"
 V73_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.21.tgz"
 V75_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.22.tgz"
-V78_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.26.tgz"
+V78_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.27.tgz"
 KIND_HOOK_CHARTS = {
     f"{PREREQUISITES}/helm/openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b",
     f"{PREREQUISITES}/helm/zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965",
@@ -373,6 +373,7 @@ V78_BUILD_REGISTRY_SHA256 = {
     "deploy/postgresql/20261220234100_job_migration_job_observations.sql": "a74fb9692ca0540f38a03b1128db62b300adc603c8489f710573ae1d1b4d2d7b",
     "deploy/postgresql/20261220234200_job_migration_broker_work.sql": "f9da34ae92e0173507624b77ba1537db9b14be3b18e28e01da7efca3a933ed89",
     "deploy/postgresql/20261220120000_kind_job_admitted_pod_readback.sql": "1fc6d080271fa752948925115417872d2e53492a0337d76d823157590fbdfdba",
+    "examples/config-secret-postgres/Dockerfile": "ef675bd698b1393a2947d8208a4f74d9a476e93034fc9ebc0dd8f077fc18a834",
     "examples/config-secret-postgres/go.mod": "dec7dc61a7316483d5a6f59d3581cdfca7bb889cc86cad47971a809f797222fb",
     "examples/config-secret-postgres/go.sum": "10f85f016b4bb4919ddc6453cc8c09962bc186a29d39ed064332a23ed5a58115",
     "examples/config-secret-postgres/main.go": "5d8112cc1e49d5522e8e32eb43ffb577d355e2e222749a3ea0f3f5979c7ea8c7",
@@ -381,7 +382,7 @@ V78_BUILD_REGISTRY_SHA256 = {
     "examples/config-secret-postgres/migrate.go": "42c0cdb96ea9c50d9120a4d96bc0be18031ae33aeabab04f1b4f3bca21826943",
     "examples/config-secret-postgres/migrate_test.go": "00eb7266c9a718111e00c61ba75e060769b0a3c679915186f8ba032cf9fa1721",
     "examples/config-secret-postgres/migrations/001_notes.sql": "e301b43bb4f64f902a35a68c67dfba997bd2569a65a18c3b715aeec75e160a7f",
-    "examples/config-secret-postgres/README.md": "52e5c4f6ea534ca4f9ca8c48fc14b3dfdb48f2ede72448e19b97f7482339c036",
+    "examples/config-secret-postgres/README.md": "d57a48cff0c77bf9fd02f20743e8a9f3c36dd4b69d157ffecfe4926bca6efe3e",
     "examples/config-secret-postgres/iori.yaml": "3683798c6cfad612113f7845ea3b1d1935b4b2d653d205685c9c83bbb858b2ed",
 }
 KIND_BUILD_REGISTRY_SHA256 = {
@@ -452,12 +453,12 @@ KANAME_NATIVE_ASSETS = (
     KANAME_NATIVE_LOCK, KANAME_NATIVE_IMAGE, KANAME_NATIVE_CHART_PATCH,
     *(f"{KANAME_RUNTIME_DIR}/patches/{name}" for name in KANAME_NATIVE_PATCHES),
 )
-KANAME_NATIVE_DIGEST = "sha256:96a02d546f05cf9bdd6de4065e25621f93736ee22e8bb2e418df07b0c6f85464"
+KANAME_NATIVE_DIGEST = "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
 KANAME_NATIVE_MODEL_MIGRATION = b"20261220130000_model_installation_receipt.sql"
 KANAME_NATIVE_INPUT_SHA256 = {
-    KANAME_RUNTIME_BUILDER: "3c9e54b88b2ae853aad9fbabbb7ce155b75ca3925bc35edfa75bfe0074defc21",
-    KANAME_RUNTIME_PATCH: "13b6e99f023d4f21dc772565ebcf1a0de9993b128ef762f3255f0048f8315ee9",
-    KANAME_NATIVE_LOCK: "ef6b4d7265fa6b7a0eb1136eb90937a52b8237d5b90e44c8132ad6b94bd9397e",
+    KANAME_RUNTIME_BUILDER: "54fe70d3181cab2a2a1b70f9a70a8cea7a982cc5b0f42c29009b8a909743b6b9",
+    KANAME_RUNTIME_PATCH: "9187d75a08ff28dbe7dad97d7d8c9e3de2c8561cce2f22ad9876de08fd76d68f",
+    KANAME_NATIVE_LOCK: "e03b96a8ce014fe659f3d7b49435fceeb677b1eb7a98287f4ea24dc4f157b925",
     KANAME_NATIVE_CHART_PATCH: "a5c47938d6060f118933008a86906cb734d2cd459d4c787c58203b668377e386",
 }
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
@@ -488,7 +489,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "003369a930f3553fa7d395cc4621d3ebedd2e9e40b986c44722679bca43c54ce",
+    78: "76146a2e36ee07d3e261d57314eb4b4216e79f22118f8e63055c4a4a9e07a494",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -498,7 +499,7 @@ PLATFORM_INSTALLATIONS_SHA256 = {
     75: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
     76: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
     77: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
-    78: "fcfbb62ffc7d0170ccff0a7c2d7496b92059cc1695e3f7d365fd37a48dac5988",
+    78: "83f2348c84571b5eaf078de2941bd0d73e99604ece52728338b034776ddac7d3",
 }
 V78_HELPER_SHA256 = "82f48eb2e4a0b98369c5d1fe8b9ceced4b4f417efc527877bd06af7f67405ac0"
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
@@ -635,9 +636,9 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "9e2f5a6b791e146597dced704ddb06ecc4661f5d65d783f1a02da37b3164ab96",
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "11b11ef34d31750850c6eb22950011c1a048920feca51c1a17d4458b2d490d47",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "a1fc8f8b43be0b268ff405b0ec1150e02554794d1bbc37db74ff560048ae09f4",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "b4cd37e263d6a1bb897d782724241b7661e33fe1337dd149ac8d55c3b1d7ceb4",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "6755b194cb894d8822a0402b560752dee463024b7c1a637a76e6dbe3123d4722",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "725e3bb70df64592b1143eded2a8eb4eafa969a2d614683c0f9b713c4402e6d0",
-    "deploy/platform/helm/iori-0.2.0.tgz": "42fc60dadbac502aba83e559cebddccf4f4c93652966014aec6ee3ee7cae71bf",
+    "deploy/platform/helm/iori-0.2.0.tgz": "775bfd8f90cde43273eeda72e3ca8e6b0a771a032a257337fadb50bb8ce2d54f",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1346,7 +1347,7 @@ V52_HELM_REMOVALS = (
     )),
 )
 KANAME_INSTALLATION_SHA256 = {
-    V78_KANAME_INSTALLATION: "ceec6e636e89d591a32b87c6c601c504842275682a45d3b0c57c1ad146d7ea09",
+    V78_KANAME_INSTALLATION: "38fd9cc2c08b382c1237f1c1d301dce5a2ace7b204417f4ed98a8bd6cded9e5d",
     V75_KANAME_INSTALLATION: "9ce6cd1a0defd7c5058990c45ae037c8ebb5a02a279dfce96dc6f8cd5a6185de",
     V73_KANAME_INSTALLATION: "0a2d0b76d4c5dc99efe671c78193f2cac654c334e1f4b31690242e1948871089",
     V59_KANAME_INSTALLATION: "f598ac58d0250c84cacc2b153fcfa61832370f10707f3a64c668b5050cd624dd",
@@ -1804,6 +1805,7 @@ V78_HELM_ADDITIONS = (
     "docs/product/production/openapi-v1.yaml",
     "docs/product/production/release-design.md",
     "docs/product/production/vault-contract.md",
+    "examples/config-secret-postgres/Dockerfile",
     "examples/config-secret-postgres/README.md",
     "examples/config-secret-postgres/config.go",
     "examples/config-secret-postgres/go.mod",

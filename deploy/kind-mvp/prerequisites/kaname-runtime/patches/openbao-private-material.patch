@@ -938,7 +938,7 @@ index afd898f76b8ba3ef35cec2593dcf1d0307c0bbfb..c428d1c86af7d2118191976305d0d555
  		Store:       registrationStore{inner: kanamepg.NewRegistrationStore(pool)}, Rule: rule, Hasher: hasher, Lane: regLane,
  		TTL: 24 * time.Hour, Observer: registration.NopObserver{}, Now: time.Now, Logger: logger,
 diff --git a/cmd/kaname/serve.go b/cmd/kaname/serve.go
-index aada4a6ba3b92f68ed81dc3b03990e802909dfd5..c5c9a9d93ef804324abe68a6f54591e32b91f9e2 100644
+index aada4a6ba3b92f68ed81dc3b03990e802909dfd5..5413cfd098840069e2511033b48df383488b3048 100644
 --- a/cmd/kaname/serve.go
 +++ b/cmd/kaname/serve.go
 @@ -44,6 +44,7 @@ import (
@@ -987,20 +987,17 @@ index aada4a6ba3b92f68ed81dc3b03990e802909dfd5..c5c9a9d93ef804324abe68a6f54591e3
  		}
  		if loadErr != nil {
  			return startupFailureAt(fmt.Errorf("invite authority participant: %w", loadErr))
-@@ -1039,7 +1054,11 @@ func runServe(cfg config.Config, optional ...installationServeDependencies) erro
+@@ -1039,7 +1054,8 @@ func runServe(cfg config.Config, optional ...installationServeDependencies) erro
  	if publication != nil {
  		publishedWriters = append(publishedWriters, publication.writers)
  	}
 -	lane, err := buildLoginLane(ctx, cfg, moduleRoster, pool, kanameRepo, admissionParticipant, svcs.bindingReconciler, metricsReg, logger, publishedWriters...)
 +	mailCodes := baokeys.NewMailCodeAgent()
-+	if err := mailCodes.WaitReady(ctx); err != nil {
-+		return startupFailureAt(fmt.Errorf("sign-in lane: OpenBao mail code key: %w", err))
-+	}
 +	lane, err := buildLoginLane(ctx, cfg, mailCodes, moduleRoster, pool, kanameRepo, admissionParticipant, svcs.bindingReconciler, metricsReg, logger, publishedWriters...)
  	if err != nil {
  		return startupFailureAt(err)
  	}
-@@ -1579,6 +1598,11 @@ func runServe(cfg config.Config, optional ...installationServeDependencies) erro
+@@ -1579,6 +1595,11 @@ func runServe(cfg config.Config, optional ...installationServeDependencies) erro
  		internal: internalAdmissions.internal, internalInstance: internalAdmissions.internalInstance}
  	admission.arm(logger, cfg)
  
@@ -1012,7 +1009,7 @@ index aada4a6ba3b92f68ed81dc3b03990e802909dfd5..c5c9a9d93ef804324abe68a6f54591e3
  	registerPublicServices(publicAdmission.Registrar(grpcSrv), svcs, opsRepo)
  	registerInternalServices(admission.internalRegistrar(internalSrv), svcs, pool, cfg, logger)
  
-@@ -2233,7 +2257,7 @@ func runServe(cfg config.Config, optional ...installationServeDependencies) erro
+@@ -2233,7 +2254,7 @@ func runServe(cfg config.Config, optional ...installationServeDependencies) erro
  	// у которой нет исполнителя: намерения копятся, письма не уходят, и всё
  	// выглядит работающим, потому что приглашение-то создаётся.
  	inviteMailDrainerTask, imerr := buildInviteMailDrainer(
@@ -7328,10 +7325,10 @@ index 436a1ece02309ee116e352fca2c81d6d90a48978..98280be7184b011866a0811d05ee39d6
  	}
 diff --git a/internal/baokeys/mail_code.go b/internal/baokeys/mail_code.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9a15a5d49c831c1329f82eda6a6b826ff870fb0
+index 0000000000000000000000000000000000000000..9fcec75c7f18823f70bb3684b545fe793a13bc89
 --- /dev/null
 +++ b/internal/baokeys/mail_code.go
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,88 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -7343,7 +7340,6 @@ index 0000000000000000000000000000000000000000..a9a15a5d49c831c1329f82eda6a6b826
 +	"encoding/json"
 +	"io"
 +	"net/http"
-+	"time"
 +
 +	"github.com/PRO-Robotech/kaname/internal/domain"
 +)
@@ -7351,7 +7347,7 @@ index 0000000000000000000000000000000000000000..a9a15a5d49c831c1329f82eda6a6b826
 +const mailCodeKeyURL = "http://openbao-agent/v1/platform-secrets/data/prt-kaname/mail-codes/v1"
 +
 +// MailCodeAgent reads the key shared by issuers and mail drainers through the
-+// private Agent. The first-install initializer owns the create-only write.
++// private Agent. The platform controller owns the create-only write.
 +type MailCodeAgent struct {
 +	transport *http.Transport
 +}
@@ -7420,27 +7416,6 @@ index 0000000000000000000000000000000000000000..a9a15a5d49c831c1329f82eda6a6b826
 +		return nil, domain.ErrMailCodeUnavailable
 +	}
 +	return key[:n:n], nil
-+}
-+
-+// WaitReady allows the Unix listener and its auto-auth token to become ready.
-+// Requests after startup still read the key from the Agent.
-+func (a *MailCodeAgent) WaitReady(ctx context.Context) error {
-+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-+	defer cancel()
-+	for {
-+		key, err := a.ReadMailCodeKey(ctx, domain.ActiveMailCodeKeyVersion)
-+		clear(key)
-+		if err == nil {
-+			return nil
-+		}
-+		timer := time.NewTimer(autoAuthDelay)
-+		select {
-+		case <-ctx.Done():
-+			timer.Stop()
-+			return domain.ErrMailCodeUnavailable
-+		case <-timer.C:
-+		}
-+	}
 +}
 diff --git a/internal/baokeys/mail_code_test.go b/internal/baokeys/mail_code_test.go
 new file mode 100644

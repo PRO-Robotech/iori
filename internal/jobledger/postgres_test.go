@@ -18,13 +18,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 func TestPostgresJobLedger(t *testing.T) {
 	ctx := t.Context()
 	config, admin := postgresJobLedgerFixture(t)
 	wal := new(postgresJobLedgerWAL)
+	checkConfig := testpostgres.TraceAdmission(t, config)
 	first, second := openPostgresJobLedger(t, config, wal), openPostgresJobLedger(t, config, wal)
+	checkConfig()
 
 	t.Run("WAL-confirmed absence and one reservation across pools", func(t *testing.T) {
 		gate, ticket := postgresJobTestTicket("race")

@@ -959,7 +959,7 @@ class KanameNativeReleaseAssetsTest(unittest.TestCase):
         assets = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](77), V75_KANAME_INSTALLATION)
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](78), V78_KANAME_INSTALLATION)
-        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.26.tgz"))
+        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.27.tgz"))
         for version in range(37, 78):
             self.assertTrue(set(self.native_assets).isdisjoint(assets(version)), version)
         self.assertLessEqual(set(self.native_assets), set(assets(78)))
@@ -6894,6 +6894,11 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                          "evidence/iori-notes.go-version-m.txt")
         self.assertIn(b"module github.com/PRO-Robotech/iori/examples/config-secret-postgres\n",
                       (self.bundle / "examples/config-secret-postgres/go.mod").read_bytes())
+        recipe = (self.bundle / "examples/config-secret-postgres/Dockerfile").read_text()
+        self.assertRegex(recipe, r"FROM docker\.io/library/golang:1\.26\.12-bookworm@sha256:[0-9a-f]{64} AS build\n")
+        self.assertEqual(recipe.split("FROM scratch\n")[-1].splitlines(), [
+            "COPY --from=build /iori-notes /iori-notes", "USER 65532:65532", 'ENTRYPOINT ["/iori-notes"]',
+        ])
         for path in ("go.sum", "iori.yaml", "migrations/001_notes.sql", "main.go", "config.go", "notes.go", "migrate.go"):
             self.assertTrue((self.bundle / "examples/config-secret-postgres" / path).is_file())
         self.remove_component("iori-notes")

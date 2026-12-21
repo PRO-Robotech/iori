@@ -266,8 +266,6 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 		)
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
-		AND pg_catalog.current_setting('fsync') = 'on'
-		AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
 	FROM pg_catalog.pg_roles AS login
 	CROSS JOIN pg_catalog.pg_roles AS runtime

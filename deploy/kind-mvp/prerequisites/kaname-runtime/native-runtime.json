@@ -5,7 +5,7 @@
   "patches": [
     {
       "file": "native-wrapping-key-files.patch",
-      "sha256": "8ebc578e191dcd2c44e6f69354c06bd6ba0d911c0e06f826641e84e337ccf642"
+      "sha256": "7ac86f1756d2ff75446926a87b8134a7e995b6df618256448b3a6c996825840b"
     },
     {
       "file": "native-model-publication.patch",

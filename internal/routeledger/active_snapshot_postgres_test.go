@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/routeprobe"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 const activeTestComponent = "web"
@@ -50,11 +51,15 @@ func TestActiveRoutePostgres(t *testing.T) {
 	collector := routeLedgerObserverLoginForTest(t, admin, edgeConfig, "active_collector", scope, &second.ControllerID, "iori_route_active_collector")
 	cfg := ActiveStoreConfig{Scope: scope, ComponentID: activeTestComponent, Endpoint: endpoint,
 		ControllerID: second.ControllerID, Probe: probe}
+	checkReader := testpostgres.TraceAdmission(t, reader)
+	checkCollector := testpostgres.TraceAdmission(t, collector)
 	owner, err := OpenActive(ctx, reader, collector, wal, cfg)
 	if err != nil {
 		t.Fatalf("open active route: %v", err)
 	}
 	t.Cleanup(owner.Close)
+	checkReader()
+	checkCollector()
 
 	activateRouteLedgerForTest(t, edge, scope, first)
 	oldInstance, _ := requireActivePublication(t, edge, scope, first, "publish-old", oldBackend)

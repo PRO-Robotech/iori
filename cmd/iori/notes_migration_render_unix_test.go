@@ -62,11 +62,22 @@ func TestNotesMigrationRenderArguments(t *testing.T) {
 
 func TestNotesMigrationRenderThroughAttachedAdmin(t *testing.T) {
 	t.Setenv("IORI_ADMIN_NOTES_IMAGE", fixtureNotesSource)
-	f := newNotesRenderFixture(t)
-	fixture := notesMigrationRenderFixture{notes: f, declaration: &ioriv1.ApplicationSpec{
+	testNotesMigrationRenderThroughAttachedAdmin(t, fixtureImportImage, "", alternateNotesImage())
+}
+
+func TestNotesMigrationRenderImportedImageThroughAttachedAdmin(t *testing.T) {
+	t.Setenv("IORI_ADMIN_NOTES_IMAGE", "")
+	image := alternateNotesImage()
+	testNotesMigrationRenderThroughAttachedAdmin(t, image, " --image "+image, fixtureImportImage)
+}
+
+func testNotesMigrationRenderThroughAttachedAdmin(t *testing.T, image, imageFlag, substitutedImage string) {
+	t.Helper()
+	f := newNotesRenderFixture(t, image)
+	fixture := notesMigrationRenderFixture{notes: f, substitutedImage: substitutedImage, declaration: &ioriv1.ApplicationSpec{
 		SchemaVersion: "1",
 		Components: []*ioriv1.ComponentSpec{{
-			ComponentId: "migrate", Kind: "job", Image: fixtureImportImage, RunKey: proto.String("notes-schema-001"),
+			ComponentId: "migrate", Kind: "job", Image: image, RunKey: proto.String("notes-schema-001"),
 			Args: &ioriv1.StringValues{Values: []string{"migrate"}},
 			DatabaseMigration: &ioriv1.JobDatabaseMigration{
 				EnvironmentId: reservationEnv, RequestId: "notes-db", RegisteredVersion: f.dbVersion,
@@ -83,12 +94,12 @@ func TestNotesMigrationRenderThroughAttachedAdmin(t *testing.T) {
 		out.Reset()
 		diag.Reset()
 	}
-	const render = "spec render notes env/migration --stage migration --database-env env/staging"
-	const fileRender = render + " --out-file migration.yaml\n"
-	const sameEnv = "spec render notes env/" + notesMigrationTestEnv + " --stage migration --database-env env/migration --out-file migration.yaml\n"
+	render := "spec render notes env/migration --stage migration --database-env env/staging" + imageFlag
+	fileRender := render + " --out-file migration.yaml\n"
+	sameEnv := "spec render notes env/" + notesMigrationTestEnv + " --stage migration --database-env env/migration --out-file migration.yaml" + imageFlag + "\n"
 	const choose = "context use --project project/" + adminProjectFixtureID + "\ncontext use --app app/" + reservationApp + "\n"
 	script := firstApplyScript{steps: []func() string{func() string { signIn(); return choose }}}
-	for _, rejected := range []struct{ mode, command, diagnostic string }{
+	rejectedCases := []struct{ mode, command, diagnostic string }{
 		{"", sameEnv, "different environments"},
 		{"assigned", fileRender, "checking that the Job environment is unassigned"},
 		{"foreign order", fileRender, "resource outside the requested name or scope"},
@@ -98,7 +109,13 @@ func TestNotesMigrationRenderThroughAttachedAdmin(t *testing.T) {
 		{"changed order", fileRender, "PostgreSQL order changed during rendering"},
 		{"foreign Job", fileRender, "rechecking the migration Job environment"},
 		{"lost readiness", fileRender, "rechecking PostgreSQL readiness"},
-	} {
+	}
+	if imageFlag != "" {
+		rejectedCases = append(rejectedCases, struct{ mode, command, diagnostic string }{
+			"", strings.Replace(fileRender, image, substitutedImage, 1), "Use the same --image as the saved order.",
+		})
+	}
+	for _, rejected := range rejectedCases {
 		script.steps = append(script.steps, func() string {
 			reset()
 			f.mu.Lock()
@@ -167,11 +184,12 @@ func TestNotesMigrationRenderThroughAttachedAdmin(t *testing.T) {
 }
 
 type notesMigrationRenderFixture struct {
-	notes           *notesRenderFixture
-	declaration     *ioriv1.ApplicationSpec
-	mode            string
-	validated       bool
-	validationCount int
+	notes            *notesRenderFixture
+	declaration      *ioriv1.ApplicationSpec
+	substitutedImage string
+	mode             string
+	validated        bool
+	validationCount  int
 }
 
 // Only the expected read routes and read-only validation are handled here.
@@ -231,7 +249,7 @@ func (f *notesMigrationRenderFixture) serveIori(w http.ResponseWriter, r *http.R
 		}
 		if f.mode == "different order image" {
 			var err error
-			order, err = spec.NormalizeV1(notesOrderSpec(otherNotesMigrationImage()), spec.Version4)
+			order, err = spec.NormalizeV1(notesOrderSpec(f.substitutedImage), spec.Version4)
 			if err != nil {
 				notes.t.Error(err)
 			}
@@ -267,7 +285,7 @@ func (f *notesMigrationRenderFixture) serveIori(w http.ResponseWriter, r *http.R
 			break
 		}
 		if f.mode == "different validation image" {
-			input.Components[0].Image = otherNotesMigrationImage()
+			input.Components[0].Image = f.substitutedImage
 		}
 		normalized, err := spec.NormalizeV1(&input, spec.WriteVersion(&input))
 		if err != nil {
@@ -287,6 +305,6 @@ func (f *notesMigrationRenderFixture) serveIori(w http.ResponseWriter, r *http.R
 	return true
 }
 
-func otherNotesMigrationImage() string {
+func alternateNotesImage() string {
 	return strings.Replace(fixtureImportImage, fixtureImportDigest, fmt.Sprintf("sha256:%064x", 1), 1)
 }

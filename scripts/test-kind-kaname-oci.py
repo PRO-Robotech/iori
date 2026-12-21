@@ -248,6 +248,30 @@ new file mode 120000
         self.assertEqual(config["config"]["Labels"][PATCH_LABEL], BUILD.PATCH_DIGEST)
 
 
+    def test_mail_key_is_consumed_only_by_mail_operations(self):
+        # The pinned upstream has no baokeys package. Inspect all production
+        # additions in the base patch and both native overlays in order.
+        _, overlays = BUILD.native_runtime_patches()
+        server, key = [], []
+        for patch in [BUILD.PATCH.read_bytes(), *(raw for _, raw, _ in overlays)]:
+            for change in patch.decode().split("diff --git ")[1:]:
+                path = change.split(" b/", 1)[0].removeprefix("a/")
+                additions = [line[1:] for line in change.splitlines() if line.startswith("+") and not line.startswith("+++ ")]
+                if path.startswith("cmd/kaname/") and not path.endswith("_test.go"):
+                    server.extend(additions)
+                if path == "internal/baokeys/mail_code.go":
+                    key.extend(additions)
+        bootstrap = "\n".join(server)
+        mail = "\n".join(key)
+        self.assertIn("mailCodes := baokeys.NewMailCodeAgent()", bootstrap)
+        self.assertIn("buildLoginLane(ctx, cfg, mailCodes,", bootstrap)
+        self.assertNotIn(".ReadMailCodeKey(", bootstrap)
+        self.assertNotIn(".WaitReady(", bootstrap)
+        self.assertNotIn("WaitReady(", mail)
+        self.assertIn("func (a *MailCodeAgent) ReadMailCodeKey(", mail)
+        self.assertEqual(mail.count("a.transport.RoundTrip("), 1)
+        self.assertIn("domain.ErrMailCodeUnavailable", mail)
+
     def test_native_runtime_manifest_is_pinned_in_config_and_manifest(self):
         _raw, patches = BUILD.native_runtime_patches()
         self.assertEqual([name for name, _, _ in patches],
