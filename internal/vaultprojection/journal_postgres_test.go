@@ -21,6 +21,25 @@ import (
 	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
+func TestPostgresProjectionJournalOpenError(t *testing.T) {
+	config, err := pgxpool.ParseConfig("postgres://fixture-user:fixture-password@fixture.invalid/fixture-db?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("PostgreSQL pre-connect failure at fixture.invalid for fixture-user with fixture-password")
+	var called atomic.Bool
+	config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		called.Store(true)
+		return cause
+	}
+
+	journal, err := OpenPostgresJournal(t.Context(), config, &journalTestWAL{})
+	if journal != nil || !called.Load() || !errors.Is(err, ErrProjectionUnavailable) || errors.Is(err, cause) ||
+		err.Error() != "open Vault projection SQL journal: unavailable" {
+		t.Fatalf("journal open did not fail closed at the SQL stage: opened=%v hook_called=%v error=%v", journal != nil, called.Load(), err)
+	}
+}
+
 func TestPostgresProjectionJournal(t *testing.T) {
 	admin, observer, writerConfig, readerConfig := projectionJournalFixture(t)
 	wal := &journalTestWAL{}

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -20,10 +21,7 @@ const (
 	maxWorkloadBindings   = 256
 )
 
-var (
-	accountNamespace = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
-	workloadPodName  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$`)
-)
+var workloadPodName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$`)
 
 // WorkloadBinding is a short observation of the container called app in a
 // persisted, independently authorized Pod. All times are Unix milliseconds.
@@ -47,7 +45,7 @@ func (b WorkloadBinding) valid() bool {
 	}
 	ownerUID := b.DeploymentUID + b.JobUID
 	a := b.Address
-	return jwsv1.ValidID(b.InstallationID) && jwsv1.ValidID(b.ClusterID) && accountNamespace.MatchString(a.AccountID) &&
+	return jwsv1.ValidID(b.InstallationID) && jwsv1.ValidID(b.ClusterID) && ids.IsValid(a.AccountID, "acc") &&
 		jwsv1.ValidID(a.ProjectID) && jwsv1.ValidApplicationID(a.ApplicationID) && jwsv1.ValidEnvironmentID(a.EnvironmentID) &&
 		revision(b.Pair).valid() && validUID(b.NamespaceUID) && validUID(ownerUID) && validUID(b.PodUID) &&
 		b.NamespaceUID != ownerUID && b.NamespaceUID != b.PodUID && ownerUID != b.PodUID &&

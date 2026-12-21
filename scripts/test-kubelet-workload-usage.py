@@ -1,11 +1,11 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the Helm Node scrape with the pinned vmagent over local TLS."""
+"""Exercise the Helm Node scrape and Iori's direct VictoriaMetrics read over local TLS."""
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -23,15 +23,15 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENT = os.environ.get("VMAGENT_BIN")
 VICTORIA = os.environ.get("VICTORIAMETRICS_BIN")
-QUERY_TEST = os.environ.get("IORI_WORKLOAD_QUERY_TEST_BIN")
 SCRAPE = "iori-kubelet-workload-usage"
+DIRECT_TEST = "TestWorkloadUsageFromVMAgent"
 UID = "12345678-abcd-4234-abcd-123456789abc"
 OTHER = "12345678-abcd-4234-abcd-123456789abd"
 CGROUP = ("/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/"
@@ -63,24 +63,35 @@ def ca(name):
     cert = (x509.CertificateBuilder().subject_name(dn).issuer_name(dn).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=1))
             .not_valid_after(now + timedelta(hours=1)).add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+            .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                                        data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                                        crl_sign=True, encipher_only=False, decipher_only=False), True)
             .sign(key, hashes.SHA256()))
     return key, cert
 
 
-@contextmanager
-def tls_server(directory, name, address, port, parent, handler, ip_san=True):
+def leaf_certificate(directory, name, san, parent, usage):
     key = ec.generate_private_key(ec.SECP256R1())
     now = datetime.now(timezone.utc)
     name_dn = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
-    san = x509.IPAddress(ipaddress.ip_address(address)) if ip_san else x509.DNSName(name)
     cert = (x509.CertificateBuilder().subject_name(name_dn).issuer_name(parent[1].subject).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=1))
             .not_valid_after(now + timedelta(hours=1)).add_extension(x509.SubjectAlternativeName([san]), False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(parent[0].public_key()), False)
+            .add_extension(x509.ExtendedKeyUsage([usage]), False)
             .sign(parent[0], hashes.SHA256()))
     cert_file, key_file = directory / f"{name}.crt", directory / f"{name}.key"
     cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                            serialization.NoEncryption()))
+    return cert_file, key_file
+
+
+@contextmanager
+def tls_server(directory, name, address, port, parent, handler, ip_san=True):
+    san = x509.IPAddress(ipaddress.ip_address(address)) if ip_san else x509.DNSName(name)
+    cert_file, key_file = leaf_certificate(directory, name, san, parent, ExtendedKeyUsageOID.SERVER_AUTH)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert_file, key_file)
     with ThreadingHTTPServer((address, port), handler) as server:
@@ -100,8 +111,11 @@ def ephemeral_port():
         return listener.getsockname()[1]
 
 
-def get(port, path, params):
-    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+def get(port, path, params, roots=None):
+    if roots is None:
+        connection = HTTPConnection("127.0.0.1", port, timeout=2)
+    else:
+        connection = HTTPSConnection("127.0.0.1", port, timeout=2, context=roots)
     try:
         connection.request("GET", path + "?" + urlencode(params))
         response = connection.getresponse()
@@ -257,8 +271,9 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
         self.assertEqual(config["victoria"]["caFile"], "/var/run/iori/api/backend-servers-ca.crt")
         self.assertTrue(config["victoria"]["configMapUid"])
 
-    @unittest.skipUnless(AGENT and VICTORIA, "set VMAGENT_BIN and VICTORIAMETRICS_BIN to the pinned local binaries")
+    @unittest.skipUnless(AGENT or VICTORIA, "set VMAGENT_BIN and VICTORIAMETRICS_BIN to the pinned local binaries")
     def test_real_vmagent_discovers_only_trusted_kubelet_and_exact_pod_cgroups(self):
+        self.assertTrue(AGENT and VICTORIA, "the direct read requires both pinned binaries")
         self.assertIn("tags-v1.158.0", subprocess.check_output([AGENT, "--version"], text=True))
         self.assertIn("tags-v1.158.0", subprocess.check_output([VICTORIA, "--version"], text=True))
         docs = self.charts.render("observability", values={"kubeletWorkloadUsage": {"enabled": True}})
@@ -269,6 +284,8 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
         roots.write_bytes(authority[1].public_bytes(serialization.Encoding.PEM))
         token.write_text("local-kubelet-fixture")
         hits = []
+        started = int(time.time()) - 60
+        other_cgroup = CGROUP.replace(UID.replace("-", "_"), OTHER.replace("-", "_"))
         nodes = [
             {"metadata": {"name": name}, "status": {"addresses": [{"type": typ, "address": address}],
              "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}}}}
@@ -283,7 +300,7 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                 if request.path != "/api/v1/nodes" or self.headers.get("Authorization") != "Bearer local-kubelet-fixture":
                     self.send_error(403)
                     return
-                if parse_qs(request.query).get("watch") == ["true"]:
+                if parse_qs(request.query).get("watch") in (["true"], ["1"]):
                     self.send_payload(b'{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"3"}}}\n', "application/json")
                     return
                 self.send_payload(node_list, "application/json")
@@ -298,16 +315,20 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                 a = f'id="{CGROUP}",container="",pod_uid="{OTHER}",pod="fake-selector",namespace="spoof",image=""'
                 b = f'id="{SANDBOX}",container="app"'
                 infra = f'id="{SANDBOX}",container="POD"'
+                other = f'id="{other_cgroup}",container=""'
                 foreign = CGROUP.replace("/kubelet.slice/", "/another.slice/", 1)
                 data = (
                     f'container_cpu_usage_seconds_total{{cpu="total",{a},device="/dev/spoof",interface="eth0"}} {count / 8}\n'
                     f'container_memory_working_set_bytes{{{a}}} 8192\n'
-                    f'container_start_time_seconds{{{a}}} 1797700000\n'
+                    f'container_start_time_seconds{{{a}}} {started}\n'
                     f'container_fs_reads_bytes_total{{{a},device="/dev/vda"}} {count * 16}\n'
                     f'container_fs_writes_bytes_total{{{a},device="/dev/vda"}} {count * 32}\n'
                     f'container_network_receive_bytes_total{{{infra},interface="eth0"}} {count * 64}\n'
                     f'container_network_transmit_bytes_total{{{infra},interface="eth0"}} {count * 128}\n'
-                    f'container_start_time_seconds{{{infra}}} 1797700001\n'
+                    f'container_start_time_seconds{{{infra}}} {started + 1}\n'
+                    f'container_cpu_usage_seconds_total{{cpu="total",{other}}} {count * 2}\n'
+                    f'container_memory_working_set_bytes{{{other}}} 32768\n'
+                    f'container_start_time_seconds{{{other}}} {started}\n'
                     f'container_cpu_usage_seconds_total{{cpu="cpu00",{a}}} 999\n'
                     f'container_memory_working_set_bytes{{{b}}} 999\n'
                     f'container_memory_working_set_bytes{{id="{foreign}",container=""}} 999\n'
@@ -336,7 +357,7 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
             job = {"job_name": SCRAPE, "scheme": spec["scheme"], "metrics_path": spec["path"],
                    "follow_redirects": spec["follow_redirects"], "honor_labels": spec["honorLabels"],
                    "honor_timestamps": spec["honorTimestamps"], "sample_limit": spec["sampleLimit"],
-                   "max_scrape_size": spec["max_scrape_size"], "scrape_interval": "6s" if QUERY_TEST else "1s", "scrape_timeout": "900ms",
+                   "max_scrape_size": spec["max_scrape_size"], "scrape_interval": "6s", "scrape_timeout": "900ms",
                    "tls_config": tls, "bearer_token_file": str(token),
                    "kubernetes_sd_configs": [{"role": "node", "api_server": f"https://127.0.0.1:{api}",
                                                "tls_config": tls, "bearer_token_file": str(token)}],
@@ -345,6 +366,15 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
             config_file = work / "vmagent.yaml"
             config_file.write_text(yaml.safe_dump({"scrape_configs": [job]}))
             storage, agent = ephemeral_port(), ephemeral_port()
+            victoria_ca = ca("fixture-storage")
+            victoria_roots = work / "victoria-ca.crt"
+            victoria_roots.write_bytes(victoria_ca[1].public_bytes(serialization.Encoding.PEM))
+            victoria_cert, victoria_key = leaf_certificate(work, "victoria", x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                                                           victoria_ca, ExtendedKeyUsageOID.SERVER_AUTH)
+            client_cert, client_key = leaf_certificate(
+                work, "iori-api", x509.UniformResourceIdentifier("spiffe://iori-kind.local/ns/fixture/sa/iori-api"),
+                victoria_ca, ExtendedKeyUsageOID.CLIENT_AUTH)
+            victoria_tls = ssl.create_default_context(cafile=victoria_roots)
 
             def launch(name, *cmd):
                 log_file = work / f"{name}.log"
@@ -354,33 +384,47 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                 return proc, log_file
 
             vm, vm_log = launch("victoria", VICTORIA, f"-httpListenAddr=127.0.0.1:{storage}", "-storageDataPath=metrics",
+                                "-tls=true", "-tlsMinVersion=TLS13", f"-tlsCertFile={victoria_cert}", f"-tlsKeyFile={victoria_key}",
                                 "-storage.minFreeDiskSpaceBytes=50MB", "-memory.allowedBytes=160MiB", "-search.latencyOffset=0s")
             daemon, agent_log = launch("vmagent", AGENT, f"-httpListenAddr=127.0.0.1:{agent}", f"-promscrape.config={config_file}",
-                                       f"-remoteWrite.url=http://127.0.0.1:{storage}/api/v1/write", "-remoteWrite.tmpDataPath=queue",
+                                       f"-remoteWrite.url=https://127.0.0.1:{storage}/api/v1/write",
+                                       f"-remoteWrite.tlsCAFile={victoria_roots}", "-remoteWrite.tmpDataPath=queue",
                                        "-memory.allowedBytes=80MiB", "-remoteWrite.flushInterval=1s")
             rows, up = [], {}
-            for _ in range(80 if QUERY_TEST else 40):
+            for _ in range(90):
                 if vm.poll() is not None or daemon.poll() is not None:
                     break
                 try:
-                    status, data = get(storage, "/api/v1/export", {"match[]": '{__name__=~"iori_cadvisor_pod_.+"}'})
+                    status, data = get(storage, "/api/v1/export", {"match[]": '{__name__=~"iori_cadvisor_pod_.+"}'}, victoria_tls)
                     if status == 200:
                         rows = [json.loads(line) for line in data.splitlines()]
-                    status, data = get(storage, "/api/v1/query", {"query": "up", "nocache": "1", "latency_offset": "1ms"})
+                    status, data = get(storage, "/api/v1/query", {"query": "up", "nocache": "1", "latency_offset": "1ms"}, victoria_tls)
                     if status == 200:
                         up = {entry["metric"]["node_name"]: int(entry["value"][1]) for entry in json.loads(data)["data"]["result"]}
-                    if len(rows) == len(NAMES) and len(common_sample_times(rows)) >= 2 and len(up) == 3:
+                    if len(rows) == len(NAMES) + len(CORE_METRICS) and len(common_sample_times(rows)) >= 4 and len(up) == 3:
                         break
+                except ssl.SSLCertVerificationError:
+                    raise
                 except OSError:
                     pass
                 time.sleep(0.5)
-            self.assertEqual(up, {"verified": 1, "foreign-ca": 0, "dns-only": 0}, agent_log.read_text()[-4000:])
+            self.assertEqual(up, {"verified": 1, "foreign-ca": 0, "dns-only": 0},
+                             vm_log.read_text()[-2000:] + agent_log.read_text()[-4000:])
+            self.assertEqual(len(rows), len(NAMES) + len(CORE_METRICS), vm_log.read_text()[-2000:])
+            times = common_sample_times(rows)
+            self.assertGreaterEqual(len(times), 4)
+            # Keep VictoriaMetrics samples on both sides of the two-sample selector window.
+            first, last = times[-3:-1]
+            other_rows = [row for row in rows if row["metric"].get("pod_uid") == OTHER]
+            self.assertCountEqual([row["metric"]["__name__"] for row in other_rows],
+                                  ["iori_cadvisor_pod_" + name for name in CORE_METRICS])
+            for row in other_rows:
+                self.assertEqual(row["metric"]["id"], other_cgroup)
+            rows = [row for row in rows if row["metric"].get("pod_uid") != OTHER]
             self.assertEqual({row["metric"]["__name__"] for row in rows}, {"iori_cadvisor_pod_" + name for name in NAMES},
                              vm_log.read_text()[-2000:])
             self.assertEqual(len(rows), len(NAMES))
-            self.assertGreaterEqual(len(common_sample_times(rows)), 2)
-            first, last = common_sample_times(rows)[-2:]
-            fixed = {"memory_working_set_bytes": 8192, "start_time_seconds": 1797700000, NETWORK_START: 1797700001}
+            fixed = {"memory_working_set_bytes": 8192, "start_time_seconds": started, NETWORK_START: started + 1}
             scales = {"cpu_usage_seconds_total": 0.125, DISK_METRICS[0]: 16, DISK_METRICS[1]: 32,
                       NETWORK_COUNTERS[0]: 64, NETWORK_COUNTERS[1]: 128}
             steps = set()
@@ -405,13 +449,20 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                     samples = dict(zip(row["timestamps"], row["values"], strict=True))
                     steps.add((samples[last] - samples[first]) / scale)
             self.assertEqual(len(steps), 1)
-            self.assertGreater(steps.pop(), 0)
+            step = steps.pop()
+            self.assertGreater(step, 0)
             self.assertTrue(hits and set(hits) == {("127.0.0.2", "/metrics/cadvisor", True)})
-            if QUERY_TEST:
-                subprocess.run([QUERY_TEST, "-test.run=^TestNativeCADvisorIOThroughQueryOwner$", "-test.v"], cwd=work,
-                               env={**os.environ, "IORI_TEST_WORKLOAD_VICTORIA_LISTENER": f"127.0.0.1:{storage}",
-                                    "IORI_TEST_WORKLOAD_SAMPLE_FROM": str(first), "IORI_TEST_WORKLOAD_SAMPLE_THROUGH": str(last)},
-                               check=True, timeout=10)
+            fixture = {"address": f"127.0.0.1:{storage}", "ca": str(victoria_roots), "untrustedCA": str(roots),
+                       "clientCert": str(client_cert), "clientKey": str(client_key), "pod": UID,
+                       "from": first, "through": last, "step": step}
+            result = subprocess.run(["go", "test", "-json", "-count=1", "-tags=iori_vmagent_fixture",
+                                     "./internal/workloadusage", "-run", f"^{DIRECT_TEST}$"], cwd=ROOT,
+                                    env={**os.environ, "IORI_TEST_VM_SCRAPE": json.dumps(fixture)},
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            actions = [event["Action"] for event in map(json.loads, result.stdout.splitlines())
+                       if event.get("Test") == DIRECT_TEST and event["Action"] != "output"]
+            self.assertEqual(actions, ["run", "pass"], result.stderr + result.stdout)
 
 
 if __name__ == "__main__":

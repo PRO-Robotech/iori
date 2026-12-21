@@ -22,9 +22,10 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
-	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/PRO-Robotech/corelib/ids"
 )
 
 const (
@@ -43,10 +44,7 @@ const (
 	signerKey         = "signer.kid"
 )
 
-var (
-	clientID   = regexp.MustCompile(`^soc[0-9a-hjkmnp-tv-z]{17}$`)
-	idEncoding = base32.NewEncoding("0123456789abcdefghjkmnpqrstvwxyz").WithPadding(base32.NoPadding)
-)
+var idEncoding = base32.NewEncoding("0123456789abcdefghjkmnpqrstvwxyz").WithPadding(base32.NoPadding)
 
 // Config contains the live server pins rendered by the prerequisite chart and
 // the Kaname account and manifest selection for this installation.
@@ -155,7 +153,7 @@ func (p publicIdentity) matches(data map[string]string, selection Selection, now
 		return false
 	}
 	var intent federationIntent
-	if json.Unmarshal(raw, &intent) != nil || !clientID.MatchString(intent.ClientID) ||
+	if json.Unmarshal(raw, &intent) != nil || !ids.IsValid(intent.ClientID, "soc") ||
 		intent.ExpiresAt <= now.Unix() || intent.ExpiresAt > now.Add(maxTrust).Unix() ||
 		intent != p.intent(selection, intent.ClientID, intent.ExpiresAt) {
 		return false

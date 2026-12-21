@@ -121,6 +121,30 @@ func TestWorkloadRegistryRequiresExactlyOneTypedOwner(t *testing.T) {
 	}
 }
 
+func TestObservationRegistryAccountIDBoundaries(t *testing.T) {
+	now := time.Now()
+	workload, database := workloadBinding(1, now), databaseLogBinding(now)
+	for _, tc := range []struct {
+		accountID string
+		valid     bool
+	}{
+		{"acchjkmnpqrstvwxyz00", true},
+		{"prj0123456789abcdefg", false},
+		{"acc-0123456789abcdef", false},
+		{"acc0123456789abcdefo", false},
+		{"acc0123456789abcdefg\n", false},
+	} {
+		workload.Address.AccountID, database.Address.AccountID = tc.accountID, tc.accountID
+		_, workloadErr := New().mergeWorkloads([]WorkloadBinding{workload}, now.UnixMilli())
+		_, databaseErr := New().mergeDatabaseLogs(database, now.UnixMilli())
+		for route, err := range map[string]error{"workload": workloadErr, "database": databaseErr} {
+			if tc.valid && err != nil || !tc.valid && !errors.Is(err, ErrInvalid) {
+				t.Errorf("%s account ID %q, valid = %t: %v", route, tc.accountID, tc.valid, err)
+			}
+		}
+	}
+}
+
 func TestWorkloadRegistryRejectsJobOwnerChangeAndObservationRollback(t *testing.T) {
 	now := time.Now()
 	job := workloadBinding(1, now)

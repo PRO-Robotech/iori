@@ -21,11 +21,11 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/corelib/tokenpolicy"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ioricred"
@@ -40,9 +40,6 @@ const (
 var (
 	errControllerConfiguration = errors.New("invalid Kaname controller credential configuration")
 	errControllerExchange      = errors.New("Kaname controller token exchange did not verify")
-	controllerServiceAccountID = regexp.MustCompile(`^sva[0-9a-hjkmnp-tv-z]{17}$`)
-	controllerAccountID        = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
-	controllerKeyID            = regexp.MustCompile(`^soc[0-9a-hjkmnp-tv-z]{17}$`)
 )
 
 // ControllerEnrollmentHTTPSPeer names one exact HTTPS front and pins its leaf
@@ -71,8 +68,8 @@ func (p ControllerCredentialProfile) SubjectID() string {
 func (p ControllerCredentialProfile) valid() bool {
 	issuer, err := ioriclient.NormalizeOrigin(p.Issuer)
 	return err == nil && issuer == p.Issuer && validEnrollmentAudience(p.Audience) && p.Audience != p.Issuer &&
-		controllerServiceAccountID.MatchString(p.ServiceAccountID) && controllerAccountID.MatchString(p.AccountID) &&
-		ownerhttp.ValidPeerURI(p.PeerURI) && controllerKeyID.MatchString(p.ClientID)
+		ids.IsValid(p.ServiceAccountID, "sva") && ids.IsValid(p.AccountID, "acc") &&
+		ownerhttp.ValidPeerURI(p.PeerURI) && ids.IsValid(p.ClientID, "soc")
 }
 
 // ControllerCredentialMinterConfig is the installed workload's renewable

@@ -14,6 +14,23 @@ import (
 	"time"
 )
 
+func validOwnerServerCertificate(config *tls.Config, projection bool) bool {
+	if config.GetConfigForClient != nil {
+		return false
+	}
+	// The image import listener supplies both an initial pair and a reload
+	// callback. Only the Vault projection may start with the callback alone.
+	if !projection || config.GetCertificate == nil {
+		return len(config.Certificates) == 1 && validServerCertificate(config.Certificates[0])
+	}
+	// The CNPG fence reloads the projected Vault server pair for each handshake.
+	if len(config.Certificates) != 0 || !config.SessionTicketsDisabled {
+		return false
+	}
+	cert, err := config.GetCertificate(&tls.ClientHelloInfo{})
+	return err == nil && cert != nil && validServerCertificate(*cert)
+}
+
 func validServerCertificate(cert tls.Certificate) bool {
 	if len(cert.Certificate) == 0 {
 		return false

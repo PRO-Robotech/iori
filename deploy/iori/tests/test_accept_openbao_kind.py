@@ -238,16 +238,29 @@ class AdmissionTransportTest(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.verify_admission_bundles(altered, self.root)
 
-    def test_controller_policy_limits_ingress_to_the_node_and_admission_port(self):
+    def test_controller_policy_separates_node_admission_and_database_directory_ingress(self):
         labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
         policy = {"podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress", "Egress"],
                   "ingress": [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
-                               "ports": [{"protocol": "TCP", "port": 9444}]}]}
+                               "ports": [{"protocol": "TCP", "port": 9444}]},
+                              {"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": name,
+                                                                        "app.kubernetes.io/instance": name}}}
+                                        for name in ("iori-api", "iori-proxy")],
+                               "ports": [{"protocol": "TCP", "port": 20443}]}]}
         acceptance.verify_admission_network(policy)
         for change in (
             lambda p: p.update(podSelector={}),
             lambda p: p["ingress"][0]["from"][0]["ipBlock"].update(cidr="10.244.0.0/16"),
             lambda p: p["ingress"][0]["ports"][0].update(port=443),
+            lambda p: p.update(policyTypes=["Ingress"]),
+            lambda p: p["ingress"].pop(),
+            lambda p: p["ingress"][0]["from"].extend(p["ingress"][1]["from"]),
+            lambda p: p["ingress"][1]["from"].extend(p["ingress"][0]["from"]),
+            lambda p: p["ingress"][1]["from"][0].update(namespaceSelector={}),
+            lambda p: p["ingress"][1]["from"][1].update(podSelector={}),
+            lambda p: p["ingress"][1]["from"].pop(),
+            lambda p: p["ingress"][1]["ports"][0].update(port=9444),
+            lambda p: p["ingress"][1]["ports"].append({"protocol": "TCP", "port": 443}),
             lambda p: p["ingress"].append({}),
         ):
             altered = deepcopy(policy)

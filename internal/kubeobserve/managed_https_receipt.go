@@ -106,49 +106,72 @@ func managedHTTPSReceiptSpec(raw json.RawMessage) bool {
 // directory. The filesystem must support advisory locks and durable renames.
 type ManagedHTTPSReceipts struct {
 	directory string
+	open      func(string) (*os.File, error)
 }
 
 func OpenManagedHTTPSReceipts(directory string) (*ManagedHTTPSReceipts, error) {
-	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || directory == "/" {
+	return OpenManagedHTTPSReceiptsAt(directory, trustedfile.OpenDirectory)
+}
+
+// OpenManagedHTTPSReceiptsAt uses the installed controller's journal opener.
+// It must return a fresh descriptor for the enrolled directory or fail closed.
+// Open it again for every operation so a lost journal lock stops both reads
+// and writes. Never fall back to resolving a pathname across the volume root.
+func OpenManagedHTTPSReceiptsAt(directory string, open func(string) (*os.File, error)) (*ManagedHTTPSReceipts, error) {
+	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || directory == "/" || open == nil {
 		return nil, ErrInvalidConfig
 	}
-	dir, err := trustedfile.OpenDirectory(directory)
+	j := &ManagedHTTPSReceipts{directory: directory, open: open}
+	dir, err := j.openDirectory()
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	if dir.Sync() != nil {
+		return nil, ErrManagedHTTPSReceipt
+	}
+	return j, nil
+}
+
+func (j *ManagedHTTPSReceipts) openDirectory() (*os.File, error) {
+	if j == nil || j.open == nil {
+		return nil, ErrManagedHTTPSReceipt
+	}
+	dir, err := trustedfile.OpenPrivateDirectory(j.directory, j.open)
 	if err != nil {
 		return nil, ErrManagedHTTPSReceipt
 	}
-	defer dir.Close()
-	info, err := dir.Stat()
-	if err != nil || info.Mode().Perm() != 0700 || dir.Sync() != nil {
-		return nil, ErrManagedHTTPSReceipt
-	}
-	return &ManagedHTTPSReceipts{directory: directory}, nil
+	return dir, nil
 }
 
 func (j *ManagedHTTPSReceipts) lock(key string) (func(), error) {
 	if j == nil || !nameform.OK(key) {
 		return nil, ErrInvalidConfig
 	}
-	release, err := lockManagedHTTPSReceipt(j.directory, "."+key+".lock")
+	dir, err := j.openDirectory()
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	release, err := lockManagedHTTPSReceipt(dir, "."+key+".lock")
 	if err != nil {
 		return nil, ErrManagedHTTPSReceipt
 	}
 	return release, nil
 }
 
-func (j *ManagedHTTPSReceipts) path(key string) string {
-	return filepath.Join(j.directory, key+".https.json")
-}
-
 // load and save are called under lock. Acquire synchronizes the directory
-// before a retry reads a state left visible by an ambiguous sync.
+// before a retry reads a state left visible after an ambiguous sync.
 func (j *ManagedHTTPSReceipts) load(key string) (*managedHTTPSReceipt, error) {
-	path := j.path(key)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, ErrManagedHTTPSReceipt
+	dir, err := j.openDirectory()
+	if err != nil {
+		return nil, err
 	}
-	raw, err := trustedfile.Read(path, maxManagedHTTPSReceipt, true)
+	defer dir.Close()
+	raw, err := trustedfile.ReadPrivateAt(dir, key+".https.json", maxManagedHTTPSReceipt)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, ErrManagedHTTPSReceipt
 	}
@@ -171,8 +194,13 @@ func (j *ManagedHTTPSReceipts) save(key string, receipt *managedHTTPSReceipt) er
 	if receipt == nil || !receipt.valid() {
 		return ErrManagedHTTPSReceipt
 	}
+	dir, err := j.openDirectory()
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
 	raw, err := json.Marshal(receipt)
-	if err != nil || len(raw) > maxManagedHTTPSReceipt || trustedfile.WritePrivate(j.path(key), raw) != nil {
+	if err != nil || len(raw) > maxManagedHTTPSReceipt || trustedfile.WritePrivateAt(dir, key+".https.json", raw) != nil {
 		return ErrManagedHTTPSReceipt
 	}
 	return nil

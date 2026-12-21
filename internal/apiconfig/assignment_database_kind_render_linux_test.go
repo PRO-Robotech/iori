@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -49,6 +50,24 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 
 	dir := protectedFixtureDir(t)
 	ca, caKey := writeTLSFiles(t, dir)
+	installedDirectory := controller.StateDirectory
+	if controller.StateVolume == "" || installedDirectory != filepath.Join(controller.StateVolume, "journal") {
+		t.Fatal("the installed controller must use its private journal on a state volume")
+	}
+	controller.StateVolume = filepath.Join(dir, "state")
+	controller.StateDirectory = filepath.Join(controller.StateVolume, "journal")
+	if err := os.Mkdir(controller.StateVolume, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(controller.StateVolume, 0770); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := assignmentcontroller.OpenJournalVolume(controller.StateVolume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
+	controller.journal = journal
 	if controller.DatabaseOrderDirectory.GuardConfigFile != "/var/run/iori/cnpg-native/guard.json" {
 		t.Fatal("controller must use the installed writer guard")
 	}
@@ -73,6 +92,10 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		if name == "controller-cnpg.json" {
+			if wire.ApprovedDirectory != installedDirectory {
+				t.Fatal("controller CNPG approvals must use the installed controller journal")
+			}
+			material["approvedDirectory"], _ = json.Marshal(controller.StateDirectory)
 			if string(kube["caFile"]) != `"/var/run/iori/kubernetes/ca.crt"` {
 				t.Fatal("controller must use its installed Kubernetes trust")
 			}
@@ -237,7 +260,7 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 		endpoint.Owner.TLS = auditTLS
 		return endpoint.load(timeout)
 	})
-	if err != nil || loaded == nil || loaded.cnpg.serverCertificate == nil || !claims.databaseAdmission {
+	if err != nil || loaded == nil || loaded.cnpg.serverCertificate == nil || loaded.cnpg.openJournal == nil || !claims.databaseAdmission {
 		t.Fatalf("could not open the rendered controller runtime: %v", err)
 	}
 }

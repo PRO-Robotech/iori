@@ -113,6 +113,7 @@ COMPONENTS = {
     78: (V32_COMPONENTS - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
     79: V79_COMPONENTS,
     80: V79_COMPONENTS,
+    81: V79_COMPONENTS,
 }
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",

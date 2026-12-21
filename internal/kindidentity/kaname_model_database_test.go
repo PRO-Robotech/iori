@@ -103,6 +103,12 @@ func TestKanameModelReaderNative(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	view, err := observeKanameModelDatabase(ctx, cfg)
+	if os.Getenv("IORI_TEST_KANAME_REFUSED") == "1" {
+		if err == nil || view.SystemIdentifier != "" || view.DatabaseOID != "" || len(view.Receipt) != 0 {
+			t.Fatal("unsafe PostgreSQL profile returned an identity or receipt")
+		}
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

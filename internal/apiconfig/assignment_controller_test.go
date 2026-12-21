@@ -8,6 +8,41 @@ import (
 	"testing"
 )
 
+func TestAssignmentControllerDecodesCNPGMigrationProofModel(t *testing.T) {
+	const label = "assignment controller configuration"
+	const prefix = `{"databaseOrderDirectory":{"migrationProof":{"model":`
+	const suffix = `}}}`
+	digest := "sha256:" + strings.Repeat("a", 64)
+	model := `{"Revision":"1","Digest":"` + digest + `"}`
+	var cfg assignmentControllerConfig
+	if err := decodeStrictJSON([]byte(prefix+model+suffix), &cfg, label); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DatabaseOrderDirectory == nil || cfg.DatabaseOrderDirectory.MigrationProof == nil {
+		t.Fatal("decoded configuration is missing its migration proof")
+	}
+	if pin := cfg.DatabaseOrderDirectory.MigrationProof.Model; pin.Revision != "1" || pin.Digest != digest {
+		t.Fatalf("decoded migration model pin = %+v", pin)
+	}
+
+	for _, tc := range []struct{ name, model, want string }{
+		{"revision case variant", strings.Replace(model, `"Revision"`, `"revision"`, 1), " has an unknown JSON property"},
+		{"digest case variant", strings.Replace(model, `"Digest"`, `"digest"`, 1), " has an unknown JSON property"},
+		{"additional field", strings.Replace(model, "{", `{"Other":"value",`, 1), " has an unknown JSON property"},
+		{"duplicate revision", strings.Replace(model, "{", `{"Revision":"2",`, 1), " has a duplicate JSON property"},
+		{"numeric revision", strings.Replace(model, `"1"`, `1`, 1), ".Revision has an invalid JSON type or range"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg assignmentControllerConfig
+			err := decodeStrictJSON([]byte(prefix+tc.model+suffix), &cfg, label)
+			want := label + ".databaseOrderDirectory.migrationProof.model" + tc.want
+			if err == nil || err.Error() != want {
+				t.Fatalf("decode error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
 func TestAssignmentControllerDecodesRoutedBootstrap(t *testing.T) {
 	const input = `{"version":1,"environments":[{"routedBootstrap":{
 		"componentId":"web","routeTargetId":"edge","routeId":"route","routeVersion":"v1",

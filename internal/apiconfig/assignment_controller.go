@@ -411,7 +411,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 	admission, err := workload.openNativeWorkloadAdmission(cfg, controller)
 	if err != nil {
 		closeAll()
-		return nil, err
+		return nil, fmt.Errorf("open workload admission: %w", err)
 	}
 	poll := func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
 		if observe == nil {
@@ -427,12 +427,12 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		checks, err := workload.databaseInstallation(cfg)
 		if err != nil {
 			closeAll()
-			return nil, err
+			return nil, fmt.Errorf("prepare database installation checks: %w", err)
 		}
 		directory, err = workload.openAssignmentDatabaseDirectory(ctx, cfg, checks, admission)
 		if err != nil {
 			closeAll()
-			return nil, err
+			return nil, fmt.Errorf("open database order directory: %w", err)
 		}
 		run = checks.gate(func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
 			return controller.RunInstallation(ctx, cfg.PollInterval.Value(), emit, observe)

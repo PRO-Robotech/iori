@@ -125,6 +125,18 @@ func TestHumanCatalogDiscoversNewScopeAndRetainsItAfterRevocation(t *testing.T) 
 	if _, err := NewHumanCatalogSource(t.Context(), config, project.PrimaryClientID, "vault-client", list, candidates, pending, published); !errors.Is(err, ErrProjectionUnavailable) {
 		t.Fatalf("inventory admitted another portal: %v", err)
 	}
+
+	t.Run("unavailable scope RPC", func(t *testing.T) {
+		cause := errors.New(`POST https://fixture.invalid/projection?attempt=fixture-id: Authorization: Bearer fixture-token; body={"fixture":"response"}`)
+		unavailable := humanCatalogReader(func(context.Context, vaultgrant.HumanProjectionRequest) (*vaultgrant.HumanProjectionPage, error) {
+			return nil, cause
+		})
+		source, err := NewHumanCatalogSource(t.Context(), config, project.PrimaryClientID, "vault-client", unavailable, candidates, pending, published)
+		if source != nil || !errors.Is(err, ErrProjectionUnavailable) || errors.Is(err, cause) ||
+			err.Error() != "read human projection scopes via Iori API: unavailable" {
+			t.Fatalf("scope read did not fail closed at the RPC stage: source=%v error=%v", source != nil, err)
+		}
+	})
 }
 
 func TestHumanCatalogRecoversSettledProjectionUsingFreshAuthority(t *testing.T) {

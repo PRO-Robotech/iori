@@ -6,6 +6,7 @@ package nativeadmission
 import (
 	"context"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -36,12 +37,15 @@ const (
 // evidence for recovering lost replies.
 type ManagedHTTPSAdmissionConfig struct {
 	ClusterID, InstallationID, StateDirectory string
-	Writer                                    kubeobserve.PreparedWorkloadCreateActor
-	WriterCredential                          kubeobserve.CredentialProvider
-	ResolveAuthorizedRoute                    func(context.Context, kubeobserve.ManagedHTTPSCreateAttempt) (*kubeobserve.ManagedHTTPSRoute, error)
-	ResolveAuthorizedUpdate                   func(context.Context, kubeobserve.ManagedHTTPSUpdateAttempt) (*kubeobserve.ManagedHTTPSRoute, error)
-	CheckWorkload                             func(context.Context, *kubeobserve.ManagedHTTPSRoute) error
-	ReadAudit                                 func(context.Context, string, string, string) ([]byte, error)
+	// OpenJournal supplies a fresh, trusted descriptor for StateDirectory.
+	// Admission closes each descriptor after the operation.
+	OpenJournal             func(string) (*os.File, error)
+	Writer                  kubeobserve.PreparedWorkloadCreateActor
+	WriterCredential        kubeobserve.CredentialProvider
+	ResolveAuthorizedRoute  func(context.Context, kubeobserve.ManagedHTTPSCreateAttempt) (*kubeobserve.ManagedHTTPSRoute, error)
+	ResolveAuthorizedUpdate func(context.Context, kubeobserve.ManagedHTTPSUpdateAttempt) (*kubeobserve.ManagedHTTPSRoute, error)
+	CheckWorkload           func(context.Context, *kubeobserve.ManagedHTTPSRoute) error
+	ReadAudit               func(context.Context, string, string, string) ([]byte, error)
 }
 
 // ManagedHTTPSAdmission is owned by the same installation controller as the
@@ -77,7 +81,7 @@ func NewManagedHTTPSAdmission(config ManagedHTTPSAdmissionConfig) (*ManagedHTTPS
 		config.ResolveAuthorizedRoute == nil || config.CheckWorkload == nil {
 		return nil, kubeobserve.ErrInvalidConfig
 	}
-	dir, err := trustedfile.OpenDirectory(path)
+	dir, err := config.openReceiptDirectory()
 	if err != nil {
 		return nil, kubeobserve.ErrManagedHTTPSReceipt
 	}
@@ -87,6 +91,17 @@ func NewManagedHTTPSAdmission(config ManagedHTTPSAdmissionConfig) (*ManagedHTTPS
 		updates:     make(map[managedHTTPSAdmissionKey]*managedHTTPSUpdateLease),
 		credentials: make(map[context.Context]kubeobserve.PreparedWorkloadCreateActor),
 	}, nil
+}
+
+func (config ManagedHTTPSAdmissionConfig) openReceiptDirectory() (*os.File, error) {
+	if config.OpenJournal == nil {
+		return trustedfile.OpenDirectory(config.StateDirectory)
+	}
+	dir, err := trustedfile.OpenPrivateDirectory(config.StateDirectory, config.OpenJournal)
+	if err != nil {
+		return nil, kubeobserve.ErrManagedHTTPSReceipt
+	}
+	return dir, nil
 }
 
 func validManagedHTTPSWriter(actor kubeobserve.PreparedWorkloadCreateActor) bool {
@@ -122,7 +137,7 @@ func (h *ManagedHTTPSAdmission) BeginCreate(ctx context.Context, attempt kubeobs
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}
 	armed := managedHTTPSCreateArming{Version: managedHTTPSAdmissionVersion, Attempt: attempt, Actor: actor}
-	created, err := createManagedHTTPSRecord(h.armingPath(attempt.AuditID), armed)
+	created, err := h.createManagedHTTPSRecord(h.armingName(attempt.AuditID), armed)
 	if err != nil || !created || ctx.Err() != nil || !h.now().Before(deadline) {
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}

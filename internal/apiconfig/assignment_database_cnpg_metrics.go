@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -40,8 +41,12 @@ func (w *loadedAssignmentInstallationWorkload) openCNPGTenantMetrics(ctx context
 		return nil, nil, err
 	}
 	kube := cnpg.file.Kubernetes
+	roots, err := LoadRoots(kube.CAFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load CNPG tenant metrics Kubernetes trust: %w", err)
+	}
 	config := dbordereffect.CNPGTenantMetricsConfig{
-		Origin: kube.Origin, CAFile: kube.CAFile, ServerSPKI: cnpg.serverPin, Timeout: kube.Timeout.Value(),
+		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKI: cnpg.serverPin, Timeout: kube.Timeout.Value(),
 		Credentials: func(ctx context.Context) (string, error) {
 			current, token, err := w.assignmentDatabaseWriterActor(ctx)
 			if err != nil || current.UID != actor.UID || current.CredentialID == "" {
@@ -56,7 +61,7 @@ func (w *loadedAssignmentInstallationWorkload) openCNPGTenantMetrics(ctx context
 	}
 	item := w.databaseOrderAudit.itemReader
 	config.Credentials, err = item.credentials(dbordereffect.CNPGCreateClientConfig{
-		Origin: kube.Origin, CAFile: kube.CAFile, ServerSPKISHA256: cnpg.serverPin,
+		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: cnpg.serverPin,
 		Namespace: cnpg.namespace(dborderowner.Scope{InstallationID: registry.InstallationID}, registry.ClusterID),
 		Writer:    dbordereffect.WriterIdentity{Username: actor.Username, UID: actor.UID},
 	}, config.Timeout)

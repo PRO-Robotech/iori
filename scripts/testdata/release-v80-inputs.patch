@@ -1,0 +1,932 @@
+diff --git a/deploy/iori/templates/_api-database-migration.tpl b/deploy/iori/templates/_api-database-migration.tpl
+index ba1a6ddab2660681ea4736237556c5cdd6d016b8..cd2dccbcf64daede06b076fb47589c9e04c6d2c6 100644
+--- a/deploy/iori/templates/_api-database-migration.tpl
++++ b/deploy/iori/templates/_api-database-migration.tpl
+@@ -8,7 +8,15 @@ true
+ {{- define "iori.apiDatabaseMigrationMount" -}}/var/run/iori/database-migration-approval{{- end -}}
+
++{{- define "iori.migrationApprovalPublicKey" -}}iori-api-migration-approval.ed25519{{- end -}}
++
++{{- define "iori.migrationApprovalPublicKeySource" -}}
++{{- $key := include "iori.migrationApprovalPublicKey" . -}}
++{{- dict "configMap" (dict "name" "iori-certificates-public" "items" (list (dict "key" $key "path" $key))) | mustToJson -}}
++{{- end -}}
++
+ {{- define "iori.apiDatabaseMigrationRuntime" -}}
+-{{- dict "signingSeedFile" (printf "%s/migration-approval.seed" (include "iori.apiDatabaseMigrationMount" .))
+-         "approvalPeerSpkiSha256File" "/var/run/iori/public-pins/iori-proxy-server.spki.sha256" | mustToJson -}}
++{{- $mount := include "iori.apiDatabaseMigrationMount" . -}}
++{{- dict "signingSeedFile" (printf "%s/migration-approval.seed" $mount)
++         "approvalPeerSpkiSha256File" (printf "%s/iori-proxy-server.spki.sha256" $mount) | mustToJson -}}
+ {{- end -}}
+
+@@ -21,3 +29,7 @@ true
+           name: tls-iori-api-migration-approval-signer
+           items: [{key: tls.key, path: migration-approval.seed}]
++      - {{ include "iori.migrationApprovalPublicKeySource" . }}
++      - configMap:
++          name: iori-d5-certificates-public
++          items: [{key: iori-proxy-server.spki.sha256, path: iori-proxy-server.spki.sha256}]
+ {{- end -}}
+diff --git a/deploy/iori/templates/_bao-api-materials.tpl b/deploy/iori/templates/_bao-api-materials.tpl
+index 51a50fd86ce3b3c6a421537cb6c0f667b394029b..4308c071cd3c7d341bde4331cbc4198da654d210 100644
+--- a/deploy/iori/templates/_bao-api-materials.tpl
++++ b/deploy/iori/templates/_bao-api-materials.tpl
+@@ -236,7 +236,4 @@
+       - {key: {{ $key }}, path: {{ $key }}}
+       {{- end }}
+-      {{- if and (.Values.nativeJobs | default dict).enabled (dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict)) }}
+-      - {key: iori-api-migration-approval.ed25519, path: iori-api-migration-approval.ed25519}
+-      {{- end }}
+ {{- end -}}
+
+diff --git a/deploy/iori/templates/_database-workload.tpl b/deploy/iori/templates/_database-workload.tpl
+index b4ca402f0ef8eea6e8f5f1cec7fa93e7d561169e..56b0b2e6175cc5eceff2f6e5ad8189b03b0669a7 100644
+--- a/deploy/iori/templates/_database-workload.tpl
++++ b/deploy/iori/templates/_database-workload.tpl
+@@ -58,4 +58,7 @@
+ {{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
+   {{- $databasePins = append $databasePins "iori-proxy-server" -}}
++  {{- if include "iori.nativeJobsEnabled" $root -}}
++    {{- $sources = append $sources (include "iori.migrationApprovalPublicKeySource" $root | mustFromJson) -}}
++  {{- end -}}
+ {{- end -}}
+ {{- range $name, $roles := dict "iori-certificates-public" $clientPins "iori-d5-certificates-public" $databasePins -}}
+diff --git a/deploy/iori/templates/_kind-application.tpl b/deploy/iori/templates/_kind-application.tpl
+index 2f98f05ea7ba7a8f8efd8eff22c1e913894e1491..0305501b1d22f740d555556d0fc9ce7684518121 100644
+--- a/deploy/iori/templates/_kind-application.tpl
++++ b/deploy/iori/templates/_kind-application.tpl
+@@ -65,5 +65,5 @@
+   {{- fail "unexpected Kaname registration descriptor" -}}
+ {{- end -}}
+-{{- $imageDigest := ternary "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
++{{- $imageDigest := ternary "sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
+                            "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663" .nativePublication -}}
+ {{- dict "descriptorSha256" $descriptorSha256 "sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" "imageDigest" $imageDigest | mustToJson -}}
+diff --git a/deploy/iori/templates/_native-job-migration.tpl b/deploy/iori/templates/_native-job-migration.tpl
+index 98cb1a616be11663f010fc67c9003d2b08a25c77..5ac8a22891c22e70e165a6e5f8dfa16e26d1a77b 100644
+--- a/deploy/iori/templates/_native-job-migration.tpl
++++ b/deploy/iori/templates/_native-job-migration.tpl
+@@ -44,5 +44,5 @@
+ {{- $leases := dict "database" (include "iori.nativeJobDatabase" "migration" | mustFromJson) "wal" .wal "timeout" "5s" -}}
+ {{- dict "cnpgFile" (printf "%s/cnpg.json" $database)
+-      "approvalKeyFile" "/var/run/iori/public-pins/iori-api-migration-approval.ed25519"
++      "approvalKeyFile" (printf "%s/%s" $database (include "iori.migrationApprovalPublicKey" $root))
+       "lease" $leases "leaseWALPeerSpkiFile" (printf "%s/iori-proxy-server.spki.sha256" $database)
+       "stage" $stage "centralDatabaseProof" $proof "brokerHolder" $holder
+diff --git a/deploy/iori/templates/_native-job-signing.tpl b/deploy/iori/templates/_native-job-signing.tpl
+index 8168ee04285a1f70d565160d8c052e8ac02c16c2..6c0dddff08ace76c93d08bfa24f95c0558fab0aa 100644
+--- a/deploy/iori/templates/_native-job-signing.tpl
++++ b/deploy/iori/templates/_native-job-signing.tpl
+@@ -17,9 +17,4 @@
+ {{- $sources = append $sources (dict "configMap" (dict "name" "iori-native-job-public" "items"
+                   (list (dict "key" "job-owner.ed25519" "path" "job-owner.ed25519")))) -}}
+-{{- if .databaseMigration -}}
+-  {{- $proxy := "iori-proxy-server.spki.sha256" -}}
+-  {{- $sources = append $sources (dict "configMap" (dict "name" "iori-d5-certificates-public" "items"
+-                          (list (dict "key" $proxy "path" $proxy)))) -}}
+-{{- end -}}
+ - name: {{ $base.name }}
+   projected:
+diff --git a/deploy/iori/templates/api.yaml b/deploy/iori/templates/api.yaml
+index 423b19bc68a96d7e742d6ef21e4ce694eb8d1902..7457ce750497cf7f03547356ee83381055f0d230 100644
+--- a/deploy/iori/templates/api.yaml
++++ b/deploy/iori/templates/api.yaml
+@@ -400,5 +400,5 @@ spec:
+         {{- end }}
+         {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
+-        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus "databaseMigration" $databaseMigration) | nindent 8 }}
++        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus) | nindent 8 }}
+         {{- else if $databaseStatus }}
+         {{- include "iori.databaseOrderStatusPublicPinsVolume" . | nindent 8 }}
+diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
+index 8d25c09fd40205e87c8c5c287f7cbaf38f3419ff..b6b8d5b31c9175676665a2c616baf2382f6fcfe5 100644
+--- a/deploy/iori/templates/assignment-controller.yaml
++++ b/deploy/iori/templates/assignment-controller.yaml
+@@ -289,4 +289,9 @@
+   {{- end -}}
+   {{- $prepare := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan.preparation -}}
++  {{- $proofs := $config.proofs | default dict -}}
++  {{- if not (and (eq (get $proofs "audience") "iori-assignment") (kindIs "slice" $proofs.keys) $proofs.keys) -}}
++    {{- fail "native Jobs require the installed assignment controller proof keys" -}}
++  {{- end -}}
++  {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) -}}
+   {{- $admission := include "iori.nativeJobAdmissionConfig" $mount | mustFromJson -}}
+   {{- $nativeJob := merge $admission (dict "database" (dict "dsnFile" "/var/run/iori/job-ledger/ledger.dsn" "caFile" "/var/run/iori/job-ledger/ca.crt")
+@@ -299,4 +304,5 @@
+     {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "configMap"
+         (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin))))) -}}
++    {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (include "iori.migrationApprovalPublicKeySource" . | mustFromJson)) -}}
+   {{- end -}}
+ {{- end -}}
+@@ -1035,5 +1041,7 @@ spec:
+         {{- $controllerKeys.volumes | toYaml | nindent 8 }}
+         {{- end }}
+-        {{- if include "iori.useProjectedPins" . }}
++        {{- if $nativeJobSigning }}
++        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" .) | nindent 8 }}
++        {{- else if include "iori.useProjectedPins" . }}
+         {{- include "iori.projectedPinVolume" . | nindent 8 }}
+         {{- end }}
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index 5010c4956af0a597ddf42b97640286034bbc3240..9a78bbe638ecedd238490c3d5087c6314c502c0c 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -57,5 +57,5 @@ RETIRED_INSTALL_JOBS = (
+     "openbao-authorization-controller", "iori-launch-publisher",
+ )
+-KANAME_NATIVE_DIGEST = "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
++KANAME_NATIVE_DIGEST = "sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
+ OPENBAO_AGENT_DIGEST = "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+ ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
+@@ -3101,9 +3101,18 @@ def verify_admission_control_plane(pods, daemonsets):
+
+ def verify_admission_network(policy):
+-    labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
+-    require(policy.get("podSelector") == {"matchLabels": labels} and "Ingress" in policy.get("policyTypes", []) and
+-            policy.get("ingress") == [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+-                                      "ports": [{"protocol": "TCP", "port": 9444}]}],
+-            "expected the Kind node /32 on the controller admission port only")
++    def selector(name):
++        return {"matchLabels": {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}}
++
++    require(policy.get("podSelector") == selector("iori-controller") and
++            sorted(policy.get("policyTypes", [])) == ["Egress", "Ingress"],
++            "expected the Iori controller ingress and egress policy")
++    # The installed database profile exposes two distinct listeners. The node
++    # must never reach the database directory through the webhook rule.
++    admission = {"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
++                 "ports": [{"protocol": "TCP", "port": 9444}]}
++    directory = {"from": [{"podSelector": selector(name)} for name in ("iori-api", "iori-proxy")],
++                 "ports": [{"protocol": "TCP", "port": 20443}]}
++    require(policy.get("ingress") == [admission, directory],
++            "expected Kind node /32 only on admission and Iori API and proxy only on the database directory")
+
+
+@@ -3560,5 +3569,5 @@ class Acceptance:
+         verify_public_gateway(self)
+
+-        self.phase("verify cert-manager injection on all six admission routes and server-only TLS")
++        self.phase("verify cert-manager injection on all Iori and CNPG admission routes and server-only TLS")
+         verify_admission_transport(self)
+         self.phase("verify the installed managed HTTPS issuer admission policies and Deny bindings")
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index fa9f0c5dfdf3228fb63bfde8eb48da0741bde468..1da82004bb92f74ff8dc66861afe6cbe4d5989af 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -239,9 +239,13 @@ class AdmissionTransportTest(unittest.TestCase):
+                 acceptance.verify_admission_bundles(altered, self.root)
+
+-    def test_controller_policy_limits_ingress_to_the_node_and_admission_port(self):
++    def test_controller_policy_separates_node_admission_and_database_directory_ingress(self):
+         labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
+         policy = {"podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress", "Egress"],
+                   "ingress": [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+-                               "ports": [{"protocol": "TCP", "port": 9444}]}]}
++                               "ports": [{"protocol": "TCP", "port": 9444}]},
++                              {"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": name,
++                                                                        "app.kubernetes.io/instance": name}}}
++                                        for name in ("iori-api", "iori-proxy")],
++                               "ports": [{"protocol": "TCP", "port": 20443}]}]}
+         acceptance.verify_admission_network(policy)
+         for change in (
+@@ -249,4 +253,13 @@ class AdmissionTransportTest(unittest.TestCase):
+             lambda p: p["ingress"][0]["from"][0]["ipBlock"].update(cidr="10.244.0.0/16"),
+             lambda p: p["ingress"][0]["ports"][0].update(port=443),
++            lambda p: p.update(policyTypes=["Ingress"]),
++            lambda p: p["ingress"].pop(),
++            lambda p: p["ingress"][0]["from"].extend(p["ingress"][1]["from"]),
++            lambda p: p["ingress"][1]["from"].extend(p["ingress"][0]["from"]),
++            lambda p: p["ingress"][1]["from"][0].update(namespaceSelector={}),
++            lambda p: p["ingress"][1]["from"][1].update(podSelector={}),
++            lambda p: p["ingress"][1]["from"].pop(),
++            lambda p: p["ingress"][1]["ports"][0].update(port=9444),
++            lambda p: p["ingress"][1]["ports"].append({"protocol": "TCP", "port": 443}),
+             lambda p: p["ingress"].append({}),
+         ):
+diff --git a/deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest b/deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest
+index f72cdd8f8bd035610b644e5f61067e7332c0ade3..41bb1c0fc5eda07e7d64458a14fb2513485eec19 100644
+--- a/deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest
++++ b/deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest
+@@ -1 +1 @@
+-sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9
++sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23
+diff --git a/deploy/kind-mvp/prerequisites/kaname-runtime/native-runtime.json b/deploy/kind-mvp/prerequisites/kaname-runtime/native-runtime.json
+index 941864c506f1f50f7e626d7439a45542a695ff69..11cfe3d82682e6479f8b4ee32ab4feac1f91b559 100644
+--- a/deploy/kind-mvp/prerequisites/kaname-runtime/native-runtime.json
++++ b/deploy/kind-mvp/prerequisites/kaname-runtime/native-runtime.json
+@@ -10,5 +10,5 @@
+     {
+       "file": "native-model-publication.patch",
+-      "sha256": "afa0f77e3573df47dbd5a7cdb023ee55ea1a78d9b385b22afc3727d51a72d166"
++      "sha256": "e9b6bb9b84d6be48b39b7cf1b5255430b11736c671bb13c59f2c7fb75b56619f"
+     }
+   ]
+diff --git a/deploy/kind-mvp/prerequisites/kaname-runtime/patches/native-model-publication.patch b/deploy/kind-mvp/prerequisites/kaname-runtime/patches/native-model-publication.patch
+index fad2a583a6811f82c226ba9f10e8a6d7239231b9..48592cf726e46e41562c2d9d9973aff0e4e5c782 100644
+--- a/deploy/kind-mvp/prerequisites/kaname-runtime/patches/native-model-publication.patch
++++ b/deploy/kind-mvp/prerequisites/kaname-runtime/patches/native-model-publication.patch
+@@ -1258,8 +1258,8 @@ index 63cd1538d49acb55c2c36fbbfdcdda692804daca..d076f3609562711bc64cdcf9e8cb29c3
+ diff --git a/internal/migrations/20261220130000_model_installation_receipt.sql b/internal/migrations/20261220130000_model_installation_receipt.sql
+ new file mode 100644
+-index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb7091263a
++index 0000000000000000000000000000000000000000..cfbdbae4ae00017bca2b241390c3ba991feb4518
+ --- /dev/null
+ +++ b/internal/migrations/20261220130000_model_installation_receipt.sql
+-@@ -0,0 +1,100 @@
++@@ -0,0 +1,108 @@
+ +-- Copyright (c) PRO-Robotech
+ +-- SPDX-License-Identifier: AGPL-3.0-or-later
+@@ -1299,5 +1299,5 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
+ +    FOR EACH STATEMENT EXECUTE FUNCTION kaname.model_installation_refuses_mutation();
+ +
+-+-- The reader has only EXECUTE on the public projection functions. Keeping
+++-- The reader receives EXECUTE on this public projection. Keeping
+ +-- this function here avoids granting USAGE on the application schema.
+ +-- +goose StatementBegin
+@@ -1305,6 +1305,11 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
+ +LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+ +BEGIN
+-+    IF session_user<>'kaname_publication_reader'
+-+       OR to_regprocedure('public.kaname_installation_database_identity()') IS NULL THEN
+++    -- PostgreSQL's cert authentication requires TLS and records the original
+++    -- authenticated certificate identity across SECURITY DEFINER execution.
+++    IF session_user<>'kaname_publication_reader' OR current_user<>'kaname_migrator'
+++       OR split_part(system_user, ':', 1) IS DISTINCT FROM 'cert'
+++       OR current_database()<>'kaname' OR pg_is_in_recovery()
+++       OR has_database_privilege(session_user, current_database(), 'TEMPORARY,CREATE')
+++       OR has_schema_privilege(session_user, 'public', 'CREATE') THEN
+ +        RETURN NULL;
+ +    END IF;
+@@ -1327,7 +1332,8 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
+ +    JOIN kaname.authority_publication_activation a ON a.singleton AND a.revision=h.revision
+ +    JOIN kaname.authority_semantic_identity identity ON identity.singleton
+-+    CROSS JOIN public.kaname_installation_database_identity() db
+-+    WHERE c.singleton AND NOT pg_is_in_recovery()
+-+      AND c.system_identifier::text=db.system_identifier AND c.database_oid::text=db.database_oid
+++    CROSS JOIN pg_catalog.pg_control_system() AS control
+++    JOIN pg_catalog.pg_database db ON db.datname=current_database()
+++    WHERE c.singleton AND pg_get_userbyid(db.datdba)='kaname_migrator'
+++      AND c.system_identifier=control.system_identifier AND c.database_oid=db.oid
+ +      AND p.revision=1 AND h.digest='sha256:'||identity.model_id AND h.catalog_id=identity.catalog_id
+ +      AND kaname.authority_full_contract_validate_v3(identity.model_id, identity.catalog_id, identity.projector_version));
+@@ -1340,5 +1346,7 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
+ +DO $$
+ +BEGIN
+-+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='kaname_publication_reader') THEN
+++    -- Iori fixes both the database and the migration login. A role that CNPG
+++    -- has yet to reconcile must abort the transaction so Goose can retry it.
+++    IF current_database()='kaname' AND session_user='kaname_migrator' THEN
+ +        GRANT EXECUTE ON FUNCTION public.kaname_model_installation_public_receipt() TO kaname_publication_reader;
+ +    END IF;
+@@ -1362,2 +1370,133 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
+ +DROP TABLE kaname.model_installation_origin, kaname.model_installation_claim;
+ +DROP FUNCTION kaname.model_installation_refuses_mutation();
++diff --git a/internal/repo/kaname/pg/metadata_user_readiness.go b/internal/repo/kaname/pg/metadata_user_readiness.go
++index d2fb5f479146e5d5caf5504d1ec05eee293b374c..7d7d2cf8efaa79bbfe3d7da0dd1c2627eeab3992 100644
++--- a/internal/repo/kaname/pg/metadata_user_readiness.go
+++++ b/internal/repo/kaname/pg/metadata_user_readiness.go
++@@ -85,12 +85,20 @@ WITH root AS (
++     END
++     FROM root r LEFT JOIN pg_catalog.pg_proc p ON p.pronamespace=r.namespace
++         AND p.proname='registration_native_creator_matches_v1'
+++), iori_storage(database_grant, environment_withdrawal) AS (
+++    SELECT pg_catalog.to_regprocedure('` + ioriDatabaseGrantReadSignature + `') IS NOT NULL,
+++        pg_catalog.to_regprocedure('kaname.iori_environment_withdrawal_read_v1(jsonb,text,text)') IS NOT NULL
++ ), child_registration_storage(version) AS (
++-    SELECT CASE WHEN project.installed THEN CASE WHEN creator.installed THEN
++-                    CASE WHEN pg_catalog.to_regprocedure('` + ioriDatabaseGrantReadSignature + `') IS NULL THEN 2 ELSE 3 END
++-                WHEN NOT creator.installed THEN 1 END
++-                WHEN NOT project.installed AND NOT creator.installed THEN 0 END
++-    FROM project_child_storage project CROSS JOIN native_creator_storage creator
+++    SELECT CASE
+++        WHEN iori.environment_withdrawal THEN
+++            CASE WHEN iori.database_grant AND project.installed AND creator.installed THEN 4 END
+++        WHEN iori.database_grant THEN
+++            CASE WHEN project.installed AND creator.installed THEN 3 END
+++        WHEN project.installed AND creator.installed THEN 2
+++        WHEN project.installed AND NOT creator.installed THEN 1
+++        WHEN NOT project.installed AND NOT creator.installed THEN 0
+++    END
+++    FROM project_child_storage project CROSS JOIN native_creator_storage creator CROSS JOIN iori_storage iori
++ ), expected(signature,digest,result,argnames,definer,volatility) AS (
++     VALUES
++         ('kaname.authority_metadata_user_access_label_ready_v1()',
++@@ -101,6 +109,7 @@ WITH root AS (
++            WHEN true THEN CASE (SELECT installed FROM fact_point_lock)
++                WHEN true THEN CASE (SELECT version FROM policy_reservation)
++                    WHEN 3 THEN CASE (SELECT version FROM child_registration_storage)
+++                       WHEN 4 THEN '77cc27a308acafc318e1d73d55af6d85a5d35d98985a892f16cd4bb7cfb5834f'
++                        WHEN 3 THEN '83f944db400331be9ee08e4c05bdd241b0dff21704c36caf5759d831b8af2821'
++                        WHEN 2 THEN 'cfffa17c279e6dba5ffe5d0ae055d620fe3c24bed509ac1d5fe7f0a91406888b'
++                        WHEN 1 THEN '4bd09a3e7c76b0c18a3bbf85c3b2a8a7935f0aeb5f9b85e12e60671e6a20ffbc'
++@@ -119,6 +128,7 @@ WITH root AS (
++            WHEN true THEN CASE (SELECT installed FROM fact_point_lock)
++                WHEN true THEN CASE (SELECT version FROM policy_reservation)
++                    WHEN 3 THEN CASE (SELECT version FROM child_registration_storage)
+++                       WHEN 4 THEN 'a6ffc5b01140200ecdb636eb14f43c42382cadc70a8b670e023c9b6776ed274e'
++                        WHEN 3 THEN '04523c0c84dd3f0bb2abff12de6a0bfa59be0ed1bff1d00e7e3c79b469f357d4'
++                        WHEN 2 THEN '655a8036b271b019fac43962cb65506f217b6b9bd0429a724def596ff9e57799'
++                        WHEN 1 THEN '3ad260ac438c60c16236e3279daa270475c8c7e177c0b70997c7971f4388d12a'
++diff --git a/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go b/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go
++index efd8e8cfe963e31c6ea6af5837f3462330a63537..0052e84549d5050937b0be211054f43c60e071a2 100644
++--- a/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go
+++++ b/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go
++@@ -125,9 +125,9 @@ func TestPermanentProjectCommand_InstalledTriggerGraphIsClosed(t *testing.T) {
++         AND c.relkind='r' AND NOT (c.relispartition OR c.relhassubclass OR c.relrowsecurity OR c.relforcerowsecurity)
++         AND NOT EXISTS (SELECT FROM pg_rewrite r WHERE r.ev_class=c.oid)`).Scan(&projectionTables))
++ 	require.Equal(t, 6, projectionTables)
++-	// Остаток графа включает 16 AFTER STATEMENT epoch, два metadata и два withdrawal callback.
+++	// Остаток графа включает 16 AFTER STATEMENT epoch, два metadata, два role withdrawal и Iori no-reuse callback.
++ 	// Закреплены функция, событие, режим и transition tables; новое имя,
++-	// BEFORE/ROW, условие, аргументы или иной transition alias не допускаются.
+++	// BEFORE/ROW, наличие условия, аргументы или иной transition alias требуют новой проверки.
++ 	// Тела и private callees уже проверены AssertReviewedGraph выше.
++ 	var callbacks []string
++ 	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT array_agg(
++@@ -147,6 +147,7 @@ func TestPermanentProjectCommand_InstalledTriggerGraphIsClosed(t *testing.T) {
++ 		// 20261126080000 AFTER UPDATE WHEN labels change; 20261123230000 BEFORE INSERT/UPDATE.
++ 		"resource_mirror|access_labels_000_commit_freshness|kaname._authority_metadata_access_label_freshness_v1()|17|O|||0|true|false|false",
++ 		"resource_mirror|access_labels_immutable|kaname.access_labels_immutable_v1()|23|O|||0|false|false|false",
+++		"resource_mirror|authority_iori_environment_no_reuse|kaname._authority_iori_environment_no_reuse_v1()|23|O|||0|true|false|false",
++ 		"resource_mirror|binding_epoch_delete|kaname.authority_binding_epoch_changed()|8|O|old_epoch_rows||0|false|false|false",
++ 		"resource_mirror|binding_epoch_insert|kaname.authority_binding_epoch_changed()|4|O||new_epoch_rows|0|false|false|false",
++ 		"resource_mirror|binding_epoch_truncate|kaname.authority_binding_epoch_changed()|32|O|||0|false|false|false",
++@@ -165,14 +166,32 @@ func TestPermanentProjectCommand_InstalledTriggerGraphIsClosed(t *testing.T) {
++ 		"resource_parent_edge|policy_epoch_insert|kaname.authority_policy_changed()|4|O||new_policy_rows|0|false|false|false",
++ 		"resource_parent_edge|policy_epoch_truncate|kaname.authority_policy_changed()|32|O|||0|false|false|false",
++ 		"resource_parent_edge|policy_epoch_update|kaname.authority_policy_changed()|16|O|old_policy_rows|new_policy_rows|0|false|false|false",
++-	}, callbacks, "ожидаются точные epoch, metadata и withdrawal callbacks")
++-	// Prove the exact WHEN expression and unrestricted column set of both metadata triggers.
++-	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_trigger t
+++	}, callbacks, "ожидаются точные epoch, metadata, withdrawal и Iori no-reuse callbacks")
+++	// Use the migration's search_path for the installed trigger definition.
+++	tx, err := w.pool.Begin(w.ctx)
+++	require.NoError(t, err)
+++	defer tx.Rollback(w.ctx)
+++	_, err = tx.Exec(w.ctx, "SET LOCAL search_path=pg_catalog,pg_temp")
+++	require.NoError(t, err)
+++	// Prove the WHEN expressions and unrestricted column sets of the metadata and Iori guards.
+++	require.NoError(t, tx.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_trigger t
++  WHERE t.tgrelid='kaname.resource_mirror'::regclass AND t.tgattr=''::int2vector AND t.tgconstraint=0
++  AND ((t.tgname='access_labels_000_commit_freshness' AND pg_catalog.pg_get_triggerdef(t.oid)
++   LIKE '% WHEN ((old.access_labels IS DISTINCT FROM new.access_labels)) EXECUTE FUNCTION %')
++- OR (t.tgname='access_labels_immutable' AND t.tgqual IS NULL))`).Scan(&bad))
++-	require.Equal(t, 2, bad)
+++ OR (t.tgname='access_labels_immutable' AND t.tgqual IS NULL)
+++ OR (t.tgname='authority_iori_environment_no_reuse' AND t.tgargs=''::bytea
+++  AND pg_catalog.pg_get_triggerdef(t.oid)='CREATE TRIGGER authority_iori_environment_no_reuse BEFORE INSERT OR UPDATE ON kaname.resource_mirror FOR EACH ROW WHEN ((new.object_type = ''iori.environment''::text)) EXECUTE FUNCTION kaname._authority_iori_environment_no_reuse_v1()'))`).Scan(&bad))
+++	require.NoError(t, tx.Commit(w.ctx))
+++	require.Equal(t, 3, bad)
+++	// Both Iori callbacks are private to the owner of the authority protocol.
+++	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_proc p
+++ WHERE p.oid IN ('kaname._authority_iori_environment_no_reuse_v1()'::regprocedure,
+++                 'kaname._authority_iori_environment_withdrawal_complete_v1(jsonb)'::regprocedure)
+++ AND p.proowner=(SELECT relowner FROM pg_catalog.pg_class WHERE oid='kaname.authority_writer_protocol'::regclass)
+++ AND NOT EXISTS (
+++   SELECT FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
+++   WHERE a.grantee<>p.proowner)`).Scan(&bad))
+++	require.Equal(t, 2, bad, "Iori withdrawal callbacks retain their private execution privileges")
++ 	// The first withdrawal observer tracks only identity, version and parent changes.
++ 	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_trigger t
++  WHERE t.tgrelid='kaname.resource_mirror'::regclass AND t.tgconstraint=0
++diff --git a/internal/testsupport/authoritycallbacks/footprint.go b/internal/testsupport/authoritycallbacks/footprint.go
++index dfc1f8d38ff1f0149c4d432ffedda2b1ad360821..9f0241b568cefbd59f367ce733d979e18dbbd429 100644
++--- a/internal/testsupport/authoritycallbacks/footprint.go
+++++ b/internal/testsupport/authoritycallbacks/footprint.go
++@@ -91,7 +91,7 @@ func AssertReviewedGraph(t testing.TB, ctx context.Context, q interface {
++ 		{"_authority_resource_side_v2", "a38b14726e06f500616f101649fc89da7be25a3a609a522aa8553cb84ead15b6", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_resource_consume_outbox_v2", "d91f9262b60ef7014532419fa24fd2531ed590212e37586aa32099dbd12c53f1", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_resource_consume_required_v2", "bd7a01d98ea43352b70a5118140e93c04a0a4914f6526b054a1b85c220b13fe8", "v", "search_path=pg_catalog,pg_temp", true},
++-		{"_authority_resource_require_completion_v2", "8047f0ba0196eb1cff0b51a18a0ed35003cc7a9e09f8f3639cb087a63b29263d", "v", "search_path=pg_catalog,pg_temp", true},
+++		{"_authority_resource_require_completion_v2", "f56af7a36934337b6f1a1c2408f4bf88669c43c1eec66793a79c4aa9fac61e6f", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_resource_effect_applied_v2", "3a2caad806355386ac48e3ee2f3f2e17909b5adf8d5316a87c8de7fe8226a13e", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"authority_policy_epoch_monotonic_v2", "c8b62494628d305d0bc031154f07f1aef6dd3df936801a387e593ca4eb1f2d94", "v", "search_path=pg_catalog", false},
++ 		{"authority_audit_id_guard_v2", "0cf104b6afeca23dd8ab6932ae5d48383132b08ce8feccf7a4cf320eac2fdc84", "v", "search_path=pg_catalog,pg_temp", true},
++@@ -178,6 +178,9 @@ func AssertReviewedGraph(t testing.TB, ctx context.Context, q interface {
++ 		{"_authority_group_add_row_v3", "_authority_group_add_row_v3(text,text,jsonb,jsonb)", "a5973b00860baf37167efaf588cd3f3fe492248214708e3db6fa94ad7367590a", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_group_add_statement_v3", "_authority_group_add_statement_v3(text,text)", "b2bad5333c59b9db498767c0a6546c089633f849799ab87efa991183ee799b11", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_group_add_subject_v3", "_authority_group_add_subject_v3(text,text,jsonb)", "93f1e1147874032a6e7f4e1c08ad7651148e6ec5f25da7ffc2486d234ae14a8c", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+++		// Iori completion records the withdrawal after the signed removal. The mirror guard reads that receipt.
+++		{"_authority_iori_environment_withdrawal_complete_v1", "_authority_iori_environment_withdrawal_complete_v1(jsonb)", "70943c14dddd83497b716d85ddaf7ca21c7a69d191afce610d05a533c204c2c0", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+++		{"_authority_iori_environment_no_reuse_v1", "_authority_iori_environment_no_reuse_v1()", "2d71dc28c4bc0aa9519a0970420ce44f5e159e93aba7c31922a751f65d852f06", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_protocol_snapshot_v3", "_authority_protocol_snapshot_v3()", "f994c63975e86be78b2854a4f51aed55e615ad2c380b0f58fc1e0390662fc30a", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_resource_before_write_v3", "_authority_resource_before_write_v3(jsonb,text,text,jsonb,jsonb)", "10cfd5fcbe108b1f0b62f688d7ae80b72e34a536593fae3343c730cc0cb82da5", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++ 		{"_authority_protocol_catalog_changed_v3", "_authority_protocol_catalog_changed_v3()", "974332f1dc2c6f42d12d35c49c89c201ac5deecf153f46070746ca0fcef6fbbb", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+diff --git a/deploy/kind-mvp/prerequisites/kaname/README.md b/deploy/kind-mvp/prerequisites/kaname/README.md
+index b97ef676321011498c63c02143925c64e87ecee1..667695ecfadb4732971d9f00f0404af9b5515658 100644
+--- a/deploy/kind-mvp/prerequisites/kaname/README.md
++++ b/deploy/kind-mvp/prerequisites/kaname/README.md
+@@ -5,5 +5,5 @@
+ ## Артефакт чарта
+
+-Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.27.tgz` дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. [Упаковщик родительских чартов](../../../../scripts/release_namespace_charts.py)
++Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.28.tgz` дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. [Упаковщик родительских чартов](../../../../scripts/release_namespace_charts.py)
+
+ Сборщик применяет шесть патчей подключения и заключительный [патч нативной публикации](patches/native-publication.patch). Он заменяет временные стадии подготовки модели на конечные команды Kaname. [Список и порядок патчей](assemble-chart.py) закреплены вместе с [профилем сборки](../kaname-runtime/native-runtime.json).
+@@ -42,5 +42,5 @@ Helm принимает публичные параметры и ссылки н
+ В родительском релизе `kaname` cert-manager через OpenBao выпускает серверный сертификат `tls-kaname-postgres-server` и четыре клиентских сертификата `tls-kaname-to-postgres-{replication,migrator,runtime,role-writer}-client`. Серверный Secret носит имя Certificate. Имена клиентских Secret заданы в `spec.secretName` и имеют вид `tls-kaname-postgres-{replication,migrator,runtime,role-writer}`. CNPG читает открытый `ca.crt` из `Secret/kaname-postgres-ca`, который публикует контроллер OpenBao. Клиенты pgx проверяют PostgreSQL по CA из `ConfigMap/bao-certificates-trust`. В профиле v60 этот Bundle доставляет в ConfigMap только ключ `kaname-postgres.ca.crt`. Платформа также предоставляет CNPG объект `kaname-cnpg-owner` с именем `kaname_migrator`, пустым полем `password` и аннотацией `cnpg.io/passwordPassthrough: "enabled"`. Эта совместимая с CNPG запись содержит ноль байтов пароля.
+
+-В `Database/kaname-postgres-database` CNPG отзывает `CONNECT` и `TEMPORARY` у `PUBLIC` и выдаёт их только прикладным ролям `kaname_runtime` и `kaname_role_writer`. Первая готовит изменения для применения привязок доступа, вторая готовит изменения ролей. Обе операции используют временные таблицы в своей транзакции. Право `CREATE` на базу им не выдаётся. При приёмке дождитесь у новой привязки состояния `ACTIVE` и заполненного `materializedAt`.
++При создании базы CNPG сразу отзывает у `PUBLIC` права `CONNECT` и `TEMPORARY`. Затем через `Database/kaname-postgres-database` он поддерживает этот запрет и выдаёт `CONNECT` трём прикладным ролям. Роль `kaname_publication_reader` может подключаться для чтения опубликованной модели без прав `TEMPORARY` и `CREATE`. Право `TEMPORARY` получают только `kaname_runtime` для применения привязок доступа и `kaname_role_writer` для изменения ролей. Обе операции используют временные таблицы в своей транзакции. Право `CREATE` на базу им не выдаётся. При приёмке дождитесь у новой привязки состояния `ACTIVE` и заполненного `materializedAt`.
+
+ На сетевых подключениях PostgreSQL проверяет клиентский сертификат, а каждый клиент проверяет имя сервера в режиме `verify-full`. Миграции и запросы владельца используют сертификат `kaname_migrator`. Стадии публикации также получают отдельный сертификат для роли `kaname_role_writer`. API использует только сертификат `kaname_runtime`. Закреплённая версия Kaname наследует TLS основного пула при создании пула роли записи. Правило `pg_ident` разрешает сертификату API входить под этой ролью и сохраняет отдельные полномочия каждого логина.
+@@ -84,5 +84,5 @@ Mailpit хранит письма синтетических пользоват
+ ## Первичная выдача и повторное получение
+
+-Миграции закреплённой версии Kaname с патчем Iori доводят схему до `20261220050000`. Последняя миграция добавляет отзыв регистрации остановленного окружения с проверкой выданного Iori допуска и сохранением квитанции в той же транзакции. Чтение исходной версии регистрации PostgreSQL остаётся доступно выдавшему доступ пользователю, пока действуют его права. При регистрации дочернего ресурса Kaname сверяет соседние привязки в полном списке участников родительского объекта. Перед запуском API мигратор заменяет хранение закрытых полей операций ссылками и переводит два типа одноразовых билетов на проверку PostgreSQL-сеанса исполнителя. Соединение исполнителя входит в лимит подключения реплики. [Контракт отзыва окружения](../../../../docs/product/production/integration-contracts.md)
++В профиле `--native-publication` конечная версия схемы Kaname равна `20261220130000`. Миграция `20261220050000` добавляет отзыв регистрации остановленного окружения с проверкой выданного Iori допуска и сохранением квитанции в той же транзакции. Следующая миграция `20261220130000_model_installation_receipt.sql` добавляет хранение квитанции публикации модели в PostgreSQL. Сборщик сверяет её версию с полем `migrationHead` в [профиле Kaname](../kaname-runtime/native-runtime.json). Чтение исходной версии регистрации PostgreSQL остаётся доступно выдавшему доступ пользователю, пока действуют его права. При регистрации дочернего ресурса Kaname сверяет соседние привязки в полном списке участников родительского объекта. Перед запуском API мигратор заменяет хранение закрытых полей операций ссылками и переводит два типа одноразовых билетов на проверку PostgreSQL-сеанса исполнителя. Соединение исполнителя входит в лимит подключения реплики. [Контракт отзыва окружения](../../../../docs/product/production/integration-contracts.md)
+
+ Ключи для операций выдачи пар хранятся в OpenBao в отдельных версиях по ID операции. Kaname получает их через закрытый Unix-сокет Agent. В пределах срока выдачи повторный запрос по прежнему ID заново проверяет владельца и полномочия. Для новой пары требуется отдельная операция. Если квитанция существует, а версия в хранилище потеряна, сервер останавливает выдачу.
+@@ -93,8 +93,10 @@ Mailpit хранит письма синтетических пользоват
+
+ Для нового родительского чарта собирайте дочерний архив с флагом
+-`--native-publication`. Он даёт `kaname-installation-0.1.27.tgz`. Родитель
++`--native-publication`. Он даёт `kaname-installation-0.1.28.tgz`. Родитель
+ берёт из него чарт `kaname` и `PROVENANCE`. Образ собирается тем же флагом
+ в `scripts/build-kind-kaname-oci.py`. [Пины исходных патчей](../kaname-runtime/native-runtime.json) · [Digest образа](../kaname-runtime/native-oci.digest)
+
++В `initdb` оператор создаёт базу с владельцем `kaname_migrator` и сразу отзывает у `PUBLIC` права `CONNECT` и `TEMPORARY`. Затем [DatabaseRole и Database](../../../platform/kaname/templates/postgresql.yaml) управляют тремя ролями и правами на базу. Для `kaname_publication_reader` достаточно входа по сертификату и `CONNECT`. В одной транзакции только для чтения контроллер сверяет идентификатор системы из `pg_control_system()`, OID из `pg_database`, владельца и права на основном узле. Миграция Goose даёт читателю право вызвать функцию квитанции, не открывая доступ к таблицам Kaname. Если роль ещё не создана, транзакция миграции откатывается. При перезапуске init-контейнера Goose повторяет неприменённую миграцию.
++
+ Pod запускает один OpenBao Agent, конечный `kaname-migrator up`,
+ `kaname-migrator model startup` и `kaname serve`. Контроллер подтверждает
+@@ -117,9 +119,9 @@ kubelet может показывать `CreateContainerConfigError` для ос
+ ## Проверка мигратора и контроллера на локальном PostgreSQL
+
+-[Интеграционный тест](../../../../scripts/test-kind-kaname-model.py) работает отдельно от установки стенда. Для него нужны Linux amd64, непривилегированный пользователь, PostgreSQL 16 с утилитами, `localedef` с исходниками `en_US`, Python с `cryptography` и Go из `go.mod` с заполненным кешем зависимостей Iori. Передайте каталог OCI, собранный с `--native-publication`, и каталог бинарных файлов PostgreSQL. Из корня Iori выполните
++[Интеграционный тест](../../../../scripts/test-kind-kaname-model.py) работает отдельно от установки стенда. Для него нужны Linux amd64, непривилегированный пользователь, PostgreSQL 16 с утилитами, `localedef` с исходниками `en_US`, Python с `cryptography` и Go из `go.mod` с заполненным кешем зависимостей Iori и Kaname. В `KANAME_REPOSITORY` укажите локальный репозиторий Git с закреплённым коммитом Kaname. Передайте каталог OCI, собранный с `--native-publication`, и каталог бинарных файлов PostgreSQL. Из корня Iori выполните
+
+ ```sh
+-python3 -B scripts/test-kind-kaname-model.py --layout "$KANAME_OCI_LAYOUT" --pg-bindir "$PG16_BINDIR"
++python3 -B scripts/test-kind-kaname-model.py --kaname-repository "$KANAME_REPOSITORY" --layout "$KANAME_OCI_LAYOUT" --pg-bindir "$PG16_BINDIR"
+ ```
+
+-Тест сверяет манифест и слои с закреплённым образом, извлекает мигратор и запускает временный PostgreSQL на loopback. Он сравнивает результат штатного читателя контроллера до Goose, после миграций, после публикации модели и после отзыва. Ожидаются семь строк `PASS` и код выхода 0. Неполная схема или отсутствие квитанции в состоянии `sealed` должны приводить к отказу без записи. При первом запуске файла квитанции ещё нет. Повторный запуск с исходной квитанцией должен сохранить исходную и активную редакции модели. Проверка работы kubelet с обязательными ключами ConfigMap входит в отдельную приёмку Kind.
++Тест сверяет манифест и слои с закреплённым образом, извлекает мигратор и запускает временный PostgreSQL на loopback. Он сравнивает результат штатного читателя контроллера до Goose, после миграций, после публикации модели и после отзыва. До выдачи `CONNECT` вход должен быть закрыт. При лишнем праве `TEMPORARY` контроллер отказывает. Тест проверяет откат миграции при отсутствии роли и успешный повтор после её создания. После публикации тест вызывает код запуска сервера из закреплённого дерева. Он проверяет подключение основного пула и пула записи с одним сертификатом, активные операции `User.Update` и `Group.Create` и неизменность записей публикации. Ожидается код выхода 0. Неполная схема или отсутствие квитанции в состоянии `sealed` должны приводить к отказу без записи. При первом запуске файла квитанции ещё нет. Повторный запуск с исходной квитанцией должен сохранить исходную и активную редакции модели. Проверка работы kubelet с обязательными ключами ConfigMap входит в отдельную приёмку Kind.
+diff --git a/deploy/kind-mvp/prerequisites/kaname/assemble-chart.py b/deploy/kind-mvp/prerequisites/kaname/assemble-chart.py
+index fd2cc79b2e15d6721a08da57982d8e63066c534e..19a9c6d3e9425556ec18a8e8615fddddf5373825 100644
+--- a/deploy/kind-mvp/prerequisites/kaname/assemble-chart.py
++++ b/deploy/kind-mvp/prerequisites/kaname/assemble-chart.py
+@@ -78,5 +78,5 @@ def assemble(repository, output, *, native_publication=False):
+             shutil.copy2(HERE / item, installation / item)
+         if native_publication:
+-            chart["version"] = "0.1.27"
++            chart["version"] = "0.1.28"
+             chart["description"] = "Pinned Kaname dependency for native publication"
+             (installation / "Chart.yaml").write_text(yaml.safe_dump(chart, sort_keys=False))
+diff --git a/deploy/platform/installations.json b/deploy/platform/installations.json
+index 1c61c76b0c28645387d91d070973819783d4596e..d07df31c020e85a968d0d7832d233cac955891bd 100644
+--- a/deploy/platform/installations.json
++++ b/deploy/platform/installations.json
+@@ -80,5 +80,5 @@
+     "timeout": "15m",
+     "dependencies": {
+-      "kaname-installation-0.1.27.tgz": "38fd9cc2c08b382c1237f1c1d301dce5a2ace7b204417f4ed98a8bd6cded9e5d"
++      "kaname-installation-0.1.28.tgz": "68dbae654167fcb4638c60759243115c9a6a7580707bc6239b5cb8196e2ae2f9"
+     }
+   },
+diff --git a/deploy/platform/kaname/files/publication-reader.sql b/deploy/platform/kaname/files/publication-reader.sql
+deleted file mode 100644
+index 9dbbc4334c098703b7b9df25070789cd3ca7cce4..0000000000000000000000000000000000000000
+--- a/deploy/platform/kaname/files/publication-reader.sql
++++ /dev/null
+@@ -1,25 +0,0 @@
+--- Copyright (c) PRO-Robotech
+--- SPDX-License-Identifier: Apache-2.0
+-
+-CREATE ROLE kaname_publication_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+-GRANT CONNECT ON DATABASE kaname TO kaname_publication_reader;
+-REVOKE TEMPORARY ON DATABASE kaname FROM PUBLIC;
+-
+-CREATE FUNCTION public.kaname_installation_database_identity()
+-RETURNS TABLE(system_identifier text, database_oid text)
+-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+-    SELECT control.system_identifier::text, db.oid::text
+-    FROM pg_catalog.pg_control_system() control
+-    CROSS JOIN pg_catalog.pg_database db
+-    WHERE db.datname=current_database() AND db.datname='kaname'
+-      AND pg_get_userbyid(db.datdba)='kaname_migrator'
+-      AND session_user='kaname_publication_reader' AND NOT pg_is_in_recovery()
+-      AND EXISTS (SELECT FROM pg_catalog.pg_stat_ssl
+-                  WHERE pid=pg_backend_pid() AND ssl AND client_dn IS NOT NULL)
+-$$;
+-
+-REVOKE ALL ON FUNCTION public.kaname_installation_database_identity() FROM PUBLIC;
+--- The migrator owns the narrowly scoped receipt function that calls this
+--- function on the reader's already authenticated session.
+-GRANT EXECUTE ON FUNCTION public.kaname_installation_database_identity()
+-    TO kaname_publication_reader, kaname_migrator;
+diff --git a/deploy/platform/kaname/templates/postgresql.yaml b/deploy/platform/kaname/templates/postgresql.yaml
+index 16be81433861e72f7e2016e974692873e2153c78..c5efbc5baf71d55d1d1fd3b9e8b8b314d186d735 100644
+--- a/deploy/platform/kaname/templates/postgresql.yaml
++++ b/deploy/platform/kaname/templates/postgresql.yaml
+@@ -37,17 +37,4 @@
+     {{- fail "Kind Kaname requires the installation PostgreSQL host, database and verify-full TLS" -}}
+   {{- end -}}
+-{{- $readerBootstrap := "kaname-publication-reader-bootstrap" -}}
+----
+-# CNPG passes inline SQL in the container command. Kubelet reduces each
+-# double dollar there to one. Keep the SQL file intact through the volume.
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: {{ $readerBootstrap }}
+-  namespace: {{ .Release.Namespace }}
+-immutable: true
+-data:
+-  publication-reader.sql: |
+-{{ required "missing publication reader bootstrap SQL" (.Files.Get "files/publication-reader.sql") | indent 4 }}
+ ---
+ apiVersion: postgresql.cnpg.io/v1
+@@ -82,8 +69,6 @@ spec:
+       localeCollate: en_US.utf8
+       localeCType: en_US.utf8
+-      postInitApplicationSQLRefs:
+-        configMapRefs:
+-          - name: {{ $readerBootstrap }}
+-            key: publication-reader.sql
++      postInitApplicationSQL:
++        - REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC
+   postgresql:
+     pg_ident:
+diff --git a/deploy/platform/kaname/tests/render.py b/deploy/platform/kaname/tests/render.py
+index e04968bc02fc3974e3557801bdf9f0aa04ead6f9..b532e5e7ac0ff22a7351d0d63a6566cd269af268 100644
+--- a/deploy/platform/kaname/tests/render.py
++++ b/deploy/platform/kaname/tests/render.py
+@@ -32,5 +32,5 @@ MODEL_DATABASE = "kaname-model-database"
+ AUTHORITY_DELIVERY = "kaname-authority-delivery"
+ MODEL_PROFILE = "kaname-model-installation/v1"
+-KANAME_IMAGE = "fixture.test/kaname@sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
++KANAME_IMAGE = "fixture.test/kaname@sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
+ PROFILE = "kaname.cloud/publication-profile"
+ FINGERPRINT = "kaname.cloud/publication-delivery-fingerprint"
+@@ -309,18 +309,17 @@ data:
+         ])
+         initdb = cluster["bootstrap"]["initdb"]
+-        self.assertNotIn("postInitApplicationSQL", initdb)
+-        name, key = "kaname-publication-reader-bootstrap", "publication-reader.sql"
+-        self.assertEqual(initdb["postInitApplicationSQLRefs"], {
+-            "configMapRefs": [{"name": name, "key": key}],
+-        })
+-        script = docs["ConfigMap", name]
+-        self.assertEqual(script["metadata"]["namespace"], NAMESPACE)
+-        self.assertIs(script["immutable"], True)
+-        sql = (CHART / "files" / key).read_text()
+-        self.assertEqual(script["data"], {key: sql})
+-        self.assertIn("AS $$", sql)
+-        self.assertIn("$$;", sql)
+-        self.assertIn("GRANT EXECUTE ON FUNCTION public.kaname_installation_database_identity()", sql)
+-        self.assertIn("REVOKE TEMPORARY ON DATABASE kaname FROM PUBLIC", sql)
++        self.assertEqual(set(initdb), {"database", "owner", "secret", "dataChecksums", "encoding",
++                                      "localeCollate", "localeCType", "postInitApplicationSQL"})
++        self.assertEqual(initdb["postInitApplicationSQL"], ["REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC"])
++        self.assertNotIn(("ConfigMap", "kaname-publication-reader-bootstrap"), docs)
++        reader = docs["DatabaseRole", "kaname-postgres-publication-reader"]["spec"]
++        self.assertEqual(reader, {"cluster": {"name": "kaname-postgres"}, "name": "kaname_publication_reader",
++                                  "login": True, "inherit": False, "superuser": False, "createdb": False,
++                                  "createrole": False, "password": {"mode": "setNull"},
++                                  "databaseRoleReclaimPolicy": "retain"})
++        permissions = docs["Database", "kaname-postgres-database"]["spec"]["permissions"]
++        self.assertIn({"name": reader["name"], "type": "grant"}, permissions["connect"])
++        self.assertIn({"name": "public", "type": "revoke"}, permissions["temporary"])
++        self.assertFalse(any(entry["name"] == reader["name"] for entry in permissions["temporary"]))
+         authority = docs["ConfigMap", AUTHORITY_DELIVERY]["data"]
+         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
+diff --git a/deploy/platform/openbao/tests/admission/fixture.py b/deploy/platform/openbao/tests/admission/fixture.py
+index 5562a1d82bdbc9e3b9fd2416b7d8d89b22c53aae..3cbee46140eb2714d6ec6f91d44c9e30e52dd882 100644
+--- a/deploy/platform/openbao/tests/admission/fixture.py
++++ b/deploy/platform/openbao/tests/admission/fixture.py
+@@ -32,5 +32,5 @@ CERTIFICATE = "tls-iori-database-" + "b" * 32 + "-client"
+
+
+-def render_guard_documents():
++def render_guard_documents(*, profile=None):
+     with TemporaryDirectory(prefix="iori-openbao-admission-") as directory:
+         chart = Path(directory)
+@@ -46,5 +46,6 @@ def render_guard_documents():
+         rendered = subprocess.run(
+             ["helm", "template", "openbao", str(chart), "--namespace", "prt-openbao",
+-             "--kubeconfig", os.devnull, "--values", str(OPENBAO_CHART / "values.yaml")],
++             "--kubeconfig", os.devnull, "--values", str(OPENBAO_CHART / "values.yaml"),
++             *(["--set-string", f"certificateProfile={profile}"] if profile else [])],
+             capture_output=True, text=True, timeout=15, check=False,
+         )
+diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
+index 91152e12132d54ef038441df2ceff1cbb4801ca2..8a91a6a1edddcba12bcbf4a03599e7b29d524afe 100644
+--- a/docs/deployment/openbao-kind.md
++++ b/docs/deployment/openbao-kind.md
+@@ -5,7 +5,9 @@
+ <a id="профиль-v79-и-граница-проверки"></a>
+
+-## Профиль v80 и граница проверки
++<a id="профиль-v80-и-граница-проверки"></a>
+
+-Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. В профиле v80 CNPG читает SQL для роли публикации Kaname из неизменяемого ConfigMap. Это сохраняет разделители `$$` в теле функции PostgreSQL при запуске контейнера. Профиль требует чистой приёмки. Не смешивайте результаты разных установок.
++## Профиль v81 и граница проверки
++
++Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. В профиле v81 CNPG управляет ролями Kaname через `DatabaseRole` и правами на базу через `Database`. При запуске сервер сверяет определения функций с установленной версией схемы. Профиль требует чистой приёмки. Не смешивайте результаты разных установок.
+
+ ## История ревизии `044eca45`
+@@ -57,5 +59,5 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ * [Опись одиннадцати установок](../../deploy/platform/installations.json) закрепляет каждую внешнюю зависимость по SHA-256. Родительские чарты уже содержат values, нужные CRD и исходные архивы поставщиков. Сохранены штатные шаблоны и тесты OpenBao и Zot. Для закрытого стенда предусмотрены [проверки доступа в родительских чартах](../../deploy/platform/helm-service-acceptance.md).
+ * Штатный чарт Envoy Gateway 1.10.1 запускает [контроллер с файловым входом HMAC](../../deploy/kind-mvp/prerequisites/envoy/patches/oidc-hmac-from-openbao-agent.patch). [Сборщик образа](../../scripts/build-kind-envoy-oci.py) использует Go 1.27.5, [исходники](https://github.com/envoyproxy/gateway/tree/e2c83b25ec870dfaec99f116ef971ddc08c8b075) из [архива Go](https://proxy.golang.org/github.com/envoyproxy/gateway/@v/v1.10.1.zip) с SHA-256 `08a35f38d247f2d0b16f36590cbb5ca5a650a2c951bbedac44a421472cc73c7a` и патч с SHA-256 `d21a613d4323197386c709ba1d12bf0b531584ac3952b7864b0e65818a0732dd`. Две независимые сборки дали побайтно одинаковые каталоги OCI. Шлюз и политика проверки образа получают одну ссылку из values зависимости. Внешний прокси остаётся штатным. Для отключённого сервиса ограничения запросов в конфигурации также задан digest из исходников Envoy Gateway 1.10.1.
+-* Kaname закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. Исходный архив `kaname-installation-0.1.27.tgz` имеет SHA-256 `38fd9cc2c08b382c1237f1c1d301dce5a2ace7b204417f4ed98a8bd6cded9e5d`. Из архива побайтно переносится чарт `kaname` 0.1.0 с шестью согласованными патчами. Происхождение фиксирует файл `files/kaname/PROVENANCE` в пакете. Родительский чарт объявляет базу, Agent, почту и входные данные модели. Контроллер платформы сверяет федерацию и результат публикации. На исходный Git-объект [сборщик](../../scripts/build-kind-kaname-oci.py) накладывает [патч хранения ключей подписи, TOTP, почтовых кодов и ключей приложений](../../deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch) с SHA-256 `9187d75a08ff28dbe7dad97d7d8c9e3de2c8561cce2f22ad9876de08fd76d68f`. Патч дополняет проверку привязок при регистрации дочернего ресурса. Для прямой выдачи другому пользователю роли `iori.database_migrator` или `iori.operator` Kaname проверяет активное членство в аккаунте проекта в той же транзакции, что и запись привязки. База и окружение остаются разными целями выдачи. При прямой выдаче роли `iori.operator` другому пользователю на окружение Kaname проверяет активное членство получателя в аккаунте проекта в транзакции выдачи. При повторном входе выдавший доступ пользователь с подтверждённым вторым фактором может прочитать исходную версию регистрации PostgreSQL. Запрос проходит через общий прикладной шлюз. Kaname проверяет все семь идентификаторов, владельца операции и действующую выдачу. Digest патча входит в метки образа. В Pod Kaname работают `openbao-private-agent`, Goose в `migrate`, штатный `publish-model` и сервер `kaname`. Мигратор читает три файла `*.iam.yaml` из ConfigMap и публикует модель в БД. В этом Pod нет образа Iori. У процесса Kaname есть отдельный Unix-сокет OpenBao Agent. В PostgreSQL для закрытой части ключа подписи хранится ссылка. Для TOTP в PostgreSQL остаются только ссылка, контрольная сумма и состояние фактора. Секрет создаётся через Agent с CAS 0 при подключении второго фактора.
++* Kaname закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. Исходный архив `kaname-installation-0.1.28.tgz` имеет SHA-256 `68dbae654167fcb4638c60759243115c9a6a7580707bc6239b5cb8196e2ae2f9`. Из архива побайтно переносится чарт `kaname` 0.1.0 с шестью согласованными патчами. Происхождение фиксирует файл `files/kaname/PROVENANCE` в пакете. Родительский чарт объявляет базу, Agent, почту и входные данные модели. Контроллер платформы сверяет федерацию и результат публикации. На исходный Git-объект [сборщик](../../scripts/build-kind-kaname-oci.py) накладывает [патч хранения ключей подписи, TOTP, почтовых кодов и ключей приложений](../../deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch) с SHA-256 `9187d75a08ff28dbe7dad97d7d8c9e3de2c8561cce2f22ad9876de08fd76d68f`. Патч дополняет проверку привязок при регистрации дочернего ресурса. Для прямой выдачи другому пользователю роли `iori.database_migrator` или `iori.operator` Kaname проверяет активное членство в аккаунте проекта в той же транзакции, что и запись привязки. База и окружение остаются разными целями выдачи. При прямой выдаче роли `iori.operator` другому пользователю на окружение Kaname проверяет активное членство получателя в аккаунте проекта в транзакции выдачи. При повторном входе выдавший доступ пользователь с подтверждённым вторым фактором может прочитать исходную версию регистрации PostgreSQL. Запрос проходит через общий прикладной шлюз. Kaname проверяет все семь идентификаторов, владельца операции и действующую выдачу. Digest патча входит в метки образа. В Pod Kaname работают `openbao-private-agent`, Goose в `migrate`, штатный `publish-model` и сервер `kaname`. Мигратор читает три файла `*.iam.yaml` из ConfigMap и публикует модель в БД. В этом Pod нет образа Iori. У процесса Kaname есть отдельный Unix-сокет OpenBao Agent. В PostgreSQL для закрытой части ключа подписи хранится ссылка. Для TOTP в PostgreSQL остаются только ссылка, контрольная сумма и состояние фактора. Секрет создаётся через Agent с CAS 0 при подключении второго фактора.
+ * При первом запуске Kaname контроллер платформы создаёт в OpenBao один 256-битный ключ HMAC для почтовых кодов с условием CAS 0. Контроллер сверяет версию ключа до публикации `bao-agent-keys-state`. Kubelet передаёт обязательные поля `phase` и `format` в OpenBao Agent. При запуске Kaname подключает клиент локального сокета без пробного чтения HMAC-ключа. Ключ запрашивают только при обработке почтовых кодов. При недоступности ключа операция завершается ошибкой. При регистрации, смене адреса и восстановлении доступа в очереди PostgreSQL остаются ссылка на событие, версия ключа, срок и данные получателя. Отправитель вычисляет тот же код по ссылке. База тестового почтового ящика и временные файлы размещены в памяти Pod. Миграция `20261217120000` удаляет старые события с кодами и очищает историю ошибок отправки. Миграция `20261217130000` отделяет закрытый материал приложения от публичной записи операции. Миграция `20261217140000` закрепляет подтверждения полномочий за сеансом исполнителя в PostgreSQL. Этот профиль предназначен для чистой базы Kind. Миграция `20261217150000` даёт процессу Kaname право вызвать функцию чтения подтверждённой версии регистрации базы Iori.
+ * Для повторной сборки Kaname зафиксируйте локальную копию `kaname-f564026b-source.tar` с SHA-256 `2f3f299c09f3d490ab3a4d0bd97db3e8f18b30a50bce993cc3e20d8de9abe2a9`. После распаковки проверьте `git fsck --strict --full`, исходный commit и дерево `f6baf357ee3dae4374c8ae697e26a124e0d37cb7`. Доступность этого commit в публичных ветках не подтверждена. Для установки достаточно заранее собранного образа. При сборке из исходников передайте `--native-publication` в `scripts/build-kind-kaname-oci.py`. Опция включает закреплённые патчи `native-wrapping-key-files.patch` и `native-model-publication.patch`.
+@@ -75,5 +77,5 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ | `IORI_CARRIER_DIGEST` | `sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf` |
+ | `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170` |
+-| `KANAME_IMAGE` | `iori/kaname@sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9` |
++| `KANAME_IMAGE` | `iori/kaname@sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23` |
+
+ <!-- package:helm-values -->
+@@ -141,5 +143,5 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ По умолчанию имя кластера — `iori-rollout`. Для стенда `iam-rollout` при создании Kind укажите `--name iam-rollout`. В последней команде установки Helm добавьте `--set-string kindApplication.nodeName=iam-rollout-control-plane`. Это имя узла используют CNPG, наблюдение за нагрузкой и допуск WAL. Во всех командах приёмки замените контекст `kind-iori-rollout` на `kind-iam-rollout`. Остальные параметры совпадают.
+
+-При установке Kaname CNPG читает файл `publication-reader.sql` из неизменяемого ConfigMap `kaname-publication-reader-bootstrap` через `postInitApplicationSQLRefs`. Значение передаётся файлом, поэтому kubelet сохраняет оба знака `$` в разделителях тела SQL-функции. База, роль чтения и функция создаются при первом `initdb`.
++При установке Kaname `Cluster` создаёт базу и через `postInitApplicationSQL` сразу закрывает `CONNECT` и `TEMPORARY` для `PUBLIC`. Это единственная команда в `initdb` для профиля Kaname. [DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) создаёт три роли без паролей. [Database.permissions](https://cloudnative-pg.io/docs/1.31/declarative_database_management/#managing-database-permissions) поддерживает запрет для `PUBLIC`, даёт `CONNECT` трём ролям и `TEMPORARY` двум ролям записи. Контроллер OpenBao читает идентификаторы базы по клиентскому сертификату `kaname_publication_reader`. Миграция Goose даёт этой роли `EXECUTE` для чтения квитанции. Таблицы модели доступны только через ограниченную проекцию. Создавать пользователей или менять права вручную не требуется.
+
+ При первом `helm install` для trust-manager, OpenBao и Iori задайте одинаковый профиль `iori-database`, как в командах ниже. Helm закрепляет выбор в `openbao-trust-source` и проверяет совпадение при установке. При ошибке исправьте исходные параметры и повторите установку на чистом Kind.
+diff --git a/docs/product/production/implementation.md b/docs/product/production/implementation.md
+index 39744e6568613394d6b86b79aab77879440afb09..34fc538112002af6f2d5a732d3553bd47b813ebf 100644
+--- a/docs/product/production/implementation.md
++++ b/docs/product/production/implementation.md
+@@ -222,4 +222,6 @@ M06 хранит последний зарезервированный номе
+ ## 7. Целевая поставка Iori
+
++**База Kaname в v81.** [Штатные ресурсы CNPG](../../../deploy/platform/kaname/templates/postgresql.yaml) разделяют роли и права на базу. При инициализации синхронно закрываются права `PUBLIC`. [Контроллер](../../../internal/kindidentity/kaname_model_database.go) читает системный идентификатор и OID базы под отдельной ролью без доступа к таблицам модели. [Миграция Kaname](../../../deploy/kind-mvp/prerequisites/kaname-runtime/patches/native-model-publication.patch) выдаёт этой роли право исполнения функции квитанции. Чтение до миграции и подтверждение опубликованной модели выполняются в соответствующих проходах сверки. Критерии [приёмки](quality.md#инициализация-postgresql-kaname) включают создание обоих пулов PostgreSQL сервера.
++
+ **Первое назначение Job.** В профиле установки выбор цели зависит от первой декларации. Для `web` и `worker` назначение пустого окружения создаёт цель `workloads`. Для одиночного Job без заказа БД CLI сначала сохраняет декларацию и сверяет квитанцию ревизии 1. Затем `AssignController` сверяет поколение 0 и ревизию 1, выбирает цель `jobs` и создаёт поколение 1. Сохранение декларации и назначение используют одну блокировку окружения. Успех выполнения подтверждается статусом конкретного `runKey`. Миграция базы требует отдельного одобрения. Установочные Job в этой последовательности не участвуют.
+
+diff --git a/docs/product/production/integration-contracts.md b/docs/product/production/integration-contracts.md
+index 8a8ce5ed8303bb6afb6d9dfdc21b8ae2d20610f5..78d13fbd56b6c30ac7c15f79a14deae74e70ef95 100644
+--- a/docs/product/production/integration-contracts.md
++++ b/docs/product/production/integration-contracts.md
+@@ -111,5 +111,5 @@ D2 вызывает `InternalIAMService.CheckRegistration` напрямую по
+ В установленном Kaname переменная `KANAME_IORI_ENV_WITHDRAWAL_CONFIG_FILE` указывает на конфигурацию с полями `installation`, `receiptCertificateFile`, `receiptKeyFile` и `issuerCaFile`. В Iori Helm задаёт `permitCertificateFile`, `permitKeyFile` и `issuerCaFile` в `runtime.environmentWithdrawal`. Для самостоятельных установок доступен статический профиль с `registrationClientId`, `permitPublicKey` и `receiptSeedFile` в Kaname и `permitSeedFile`, `receiptPublicKey` в Iori.
+
+-Для сборки Kaname берётся закреплённый исходный Git-объект и проверяемый runtime-патч. Сборщик проверяет SHA-256 патча и исходные и итоговые хеши protobuf, REST и каталога. Сборщик чарта сверяет тот же SHA-256 и последовательно добавляет версии миграций к версии закреплённой схемы. Хвост схемы для этой ветви `20261220050000`. Устанавливаемый образ и миграция должны соответствовать одной сводке патча. [Сборщик runtime](../../../scripts/build-kind-kaname-oci.py) · [Сводка установки](../../../deploy/kind-mvp/prerequisites/kaname/assemble-chart.py)
++Сборка Iori закрепляет исходную ревизию Kaname `f564026b1a9776b19a08a781a6ddbbd8fe239764`. Сборщик проверяет SHA-256 патчей и исходные и итоговые хеши protobuf, REST и каталога. Патч интеграции добавляет миграции до `20261220050000` включительно. Для установки на Kind профиль `--native-publication` добавляет `20261220130000_model_installation_receipt.sql`. Конечная версия схемы в образе и чарте должна совпасть с `migrationHead` в [профиле Kaname](../../../deploy/kind-mvp/prerequisites/kaname-runtime/native-runtime.json) и равна `20261220130000`. Версия публичного API исходной ветки сама по себе не подтверждает совместимость этих миграций и установленных обработчиков. [Сборщик runtime](../../../scripts/build-kind-kaname-oci.py) · [Сводка установки](../../../deploy/kind-mvp/prerequisites/kaname/assemble-chart.py)
+
+ ## D4–D5. Образ и внешняя ссылка
+diff --git a/docs/product/production/quality.md b/docs/product/production/quality.md
+index 0dcaa807aa8ae14cc8cb5e600dbb2bb0cbf1b5fb..697fc3439484bc97681dce73d8fc6154f6c8f3e3 100644
+--- a/docs/product/production/quality.md
++++ b/docs/product/production/quality.md
+@@ -7,5 +7,7 @@
+ ### Инициализация PostgreSQL Kaname
+
+-При установке чистого стенда проверьте `kaname-postgres` и запуск мигратора до проверки публикации модели. В `Cluster.spec.bootstrap.initdb.postInitApplicationSQLRefs.configMapRefs` должна быть одна ссылка на `kaname-publication-reader-bootstrap/publication-reader.sql`. [Тест чарта](../../../deploy/platform/kaname/tests/render.py) сопоставляет данные неизменяемого ConfigMap и файл в чарте, исключает передачу файла в `postInitApplicationSQL` и проверяет исходные разделители SQL. [Тест модели](../../../scripts/test-kind-kaname-model.py) проверяет миграцию и чтение через отдельную роль на PostgreSQL 16. Для подтверждения фактической доставки файла через CNPG требуется Ready-кластер с нулевой ошибкой `bootstrap-instance` и подтверждённая публикация модели Kaname.
++[Тест чарта](../../../deploy/platform/kaname/tests/render.py) проверяет единственную команду в `initdb`. Она отзывает `CONNECT` и `TEMPORARY` у `PUBLIC` до появления ролей. На чистом Kind у `kaname-postgres` должны быть готовы основной экземпляр, три `DatabaseRole` и все семь правил `Database.permissions`. Сверьте `status.applied` и `observedGeneration` с текущим поколением. Для Pod Kaname проверьте успешные `migrate`, `publish-model`, квитанцию FULL и готовность самого API с отдельной ролью записи.
++
++[Тест модели](../../../scripts/test-kind-kaname-model.py) на PostgreSQL 16 воспроизводит задержку выдачи `CONNECT`, лишний `TEMPORARY` и отсутствие роли во время миграции. Для последнего случая обязательны SQLSTATE `42704`, отсутствие записи Goose и успешный повтор штатного мигратора. Проверьте чтение идентификаторов до Goose, доступ к квитанции только по сертификату назначенной роли, отзыв и повторную выдачу `EXECUTE`, повтор в состоянии `sealed` без записи и прекращение выдачи квитанции после закрытия FULL.
+
+ ### Первый запуск одиночного Job
+diff --git a/docs/product/production/readiness.md b/docs/product/production/readiness.md
+index 760ff3ff2c03fc27959750937f722476806f2847..dcc4527c1e10a61d34d8d4da9359368a628fcab8 100644
+--- a/docs/product/production/readiness.md
++++ b/docs/product/production/readiness.md
+@@ -1,5 +1,9 @@
+ # Готовность Iori к разработке и выпуску
+
+-**Выпуск закрыт.** На 21 декабря 2026 года в [чистом Kind `iam-rollout` с `1a22314b`](evidence/1a22314b/installation.json) готовы 8 из 11 релизов, включая OpenBao, CNPG и Kyverno. Все восемь имеют первую ревизию. [CI](https://github.com/PRO-Robotech/iori/actions/runs/50880797510) сравнил архивы и [проверил восемь образов](evidence/1a22314b/ci.json) после публикации. При установке Kaname PostgreSQL вернул `42601`. Сбой произошёл до запуска мигратора модели. Издатель и Iori не устанавливались, пользовательская приёмка не начиналась.
++**Выпуск закрыт.** На 22 декабря 2026 года [чистая установка `bd08ef2c`](evidence/bd08ef2c/installation.json) остановилась на девятом из 11 релизов. [CI](https://github.com/PRO-Robotech/iori/actions/runs/50891968658) подтвердил воспроизводимость архива и [скачал восемь образов по digest](evidence/bd08ef2c/ci.json). На Kind миграции Kaname дошли до `20261220130000`, публикация первой ревизии модели завершилась. Сервер отклонил определения двух SQL-функций, обновлённых расширением Iori для удаления окружений.
++
++[Диагностическое обновление Kaname](evidence/bd08ef2c/kaname-repair.json) вернуло готовность сервера на той же базе с той же ревизией и контрольной суммой модели. После установки издателя образов обнаружились две ошибки Iori. Контроллер WAL отклонил пять дополнительных SQL-контрактов Job в начальной конфигурации CNPG. Прокси получил лишний ключ согласования миграции. Этот прогон исключён из приёмки выпуска. Следующий кандидат требует чистого Kind с первой ревизией каждого релиза.
++
++На 21 декабря 2026 года в [чистом Kind `iam-rollout` с `1a22314b`](evidence/1a22314b/installation.json) готовы 8 из 11 релизов, включая OpenBao, CNPG и Kyverno. Все восемь имеют первую ревизию. [CI](https://github.com/PRO-Robotech/iori/actions/runs/50880797510) сравнил архивы и [проверил восемь образов](evidence/1a22314b/ci.json) после публикации. При установке Kaname PostgreSQL вернул `42601`. Сбой произошёл до запуска мигратора модели. Издатель и Iori не устанавливались, пользовательская приёмка не начиналась.
+
+ В [SQL из журнала PostgreSQL](evidence/1a22314b/sql-cause.json) каждый разделитель `$$` потерял один знак при обработке команды контейнера. В v80 CNPG читает файл из неизменяемого ConfigMap. Исправление требует повторной установки с нуля. Контрольные суммы архива и подписи из тестового OpenBao не означают допуска к выпуску.
+diff --git a/docs/product/production/reviews.md b/docs/product/production/reviews.md
+index 8b71beb242fba1d3c0224e5d8a582a5c57268c19..8e1de8faeb15a61254440e0eb2248fe1c5f45256 100644
+--- a/docs/product/production/reviews.md
++++ b/docs/product/production/reviews.md
+@@ -1,7 +1,13 @@
+ # Iori production v1 — журнал независимой проверки
+
++## Запуск Iori при включённых Job
++
++На `bd08ef2c` независимая проверка обнаружила в общем томе прокси незапрошенный ключ согласования миграции. Чарт монтирует материалы миграции в существующие профильные тома. [Проверки Helm](../../../scripts/test-kind-native-job-runtime.py) и [проверки допуска к миграции](../../../scripts/test-kind-cnpg-migration-render.py) сверяют пути и точный состав общего тома. Прокси получает восемь файлов. Контроллеру нужен ещё открытый ключ владельца Job, а API дополнительно проверяет и этот ключ, и отпечаток сервера состояния БД. В итоге при включённых Job контроллер получает девять файлов, API получает десять.
++
++[Проверка исходного Cluster](../../../internal/kubeobserve/wal_genesis_inventory.go) сверяет имена ConfigMap, ключи и позицию каждой ссылки. При включённых Job ожидаются четыре файла между журналами OpenBao и пользовательских процессов, а также файл выдачи в конце списка. [Регрессия](../../../internal/kubeobserve/wal_genesis_unified_test.go) проверяет полный и неполные наборы. Воспроизведение по объектам исходного `iam-rollout` прошло локально. Готовность базы и открытие допуска проверяются отдельно на новой установке.
++
+ ## Передача SQL при создании базы Kaname
+
+-На `1a22314b` в `Cluster` и аргументе `--post-init-application-sql` совпали 1 322 байта. PostgreSQL получил 1 320 байт. Замена обоих `$$` на `$` воспроизвела [контрольную сумму запроса целиком](evidence/1a22314b/sql-cause.json). Такова [обработка команды в Pod](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/). В новом чарте задействован [штатный способ CNPG для SQL из ConfigMap](https://cloudnative-pg.io/docs/1.31/bootstrap/). Состав ролей и привилегий остаётся прежним. Восемь проверок родительского чарта и локальная проверка модели с PostgreSQL 16 прошли. Состояние установки фиксируется отдельно для каждого коммита.
++На `1a22314b` в `Cluster` и аргументе `--post-init-application-sql` совпали 1 322 байта. PostgreSQL получил 1 320 байт. Замена обоих `$$` на `$` воспроизвела [контрольную сумму запроса целиком](evidence/1a22314b/sql-cause.json). Такова [обработка команды в Pod](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/). В v80 использован [штатный способ CNPG для SQL из ConfigMap](https://cloudnative-pg.io/docs/1.31/bootstrap/). Состав ролей и привилегий остаётся прежним. Восемь проверок родительского чарта и локальная проверка модели с PostgreSQL 16 прошли. Состояние установки фиксируется отдельно для каждого коммита.
+
+ ## Порядок назначения контроллера для первого Job
+diff --git a/scripts/build-kind-kaname-oci.py b/scripts/build-kind-kaname-oci.py
+index ec9055a10dca43544ffa3299088156fddd2d3bc0..9e9e020ec4a2c4c7c0db0463787e47a488b3071c 100755
+--- a/scripts/build-kind-kaname-oci.py
++++ b/scripts/build-kind-kaname-oci.py
+@@ -53,4 +53,7 @@ NATIVE_PATCH_PATHS = {
+         )),
+         NATIVE_MODEL_MIGRATION,
++        b"internal/repo/kaname/pg/metadata_user_readiness.go",
++        b"internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go",
++        b"internal/testsupport/authoritycallbacks/footprint.go",
+     },
+ }
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index 790b1478f8bc553c49665fa95662a4e77a6e7561..a5c7c36983d78d27a41d0e7045c014e2ff530db9 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -144,6 +144,6 @@ RENDERABLE_IMAGES = {
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
+-    79: (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}) | {"iori-admin", "iori-notes"},
+-    80: (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}) | {"iori-admin", "iori-notes"},
++    **dict.fromkeys((79, 80, 81), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
++                    | {"iori-admin", "iori-notes"}),
+ }
+ V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+@@ -210,4 +210,5 @@ NATIVE_COMPONENTS = {
+     79: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     80: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    81: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532
+diff --git a/scripts/test-verify-kind-pki.py b/scripts/test-verify-kind-pki.py
+index 879fee8429b5600d803f0f52ef48ed32d07bc584..4033695da3d8748d86f068ad447b57dec185fdf5 100644
+--- a/scripts/test-verify-kind-pki.py
++++ b/scripts/test-verify-kind-pki.py
+@@ -415,5 +415,5 @@ class NativeAdmissionBundleTest(unittest.TestCase):
+         verify.assert_called_once_with(configurations, "root-pem", native_cnpg_ingress=True)
+         verify_cnpg.assert_called_once_with(read, "root-pem")
+-        self.assertIn("all seven Iori admission routes", log.getvalue())
++        self.assertIn("all 9 Iori admission routes and verified for CNPG", log.getvalue())
+
+
+@@ -692,4 +692,61 @@ class TrustDistributionTest(unittest.TestCase):
+
+
++class IssuerConnectionTest(unittest.TestCase):
++    def setUp(self):
++        self.data = {"openbao-server.ca.crt": "test-public-chain"}
++        self.issuers = {
++            ("prt-openbao", "iori-kind-selfsigned"): {"spec": {"selfSigned": {}}},
++            ("prt-openbao", "iori-kind-openbao-ca"): {"spec": {"ca": {"secretName": "iori-kind-openbao-ca"}}},
++        }
++        self.vaults = {}
++        for namespace, name, port, secret in (
++            ("prt-openbao", "bao-openbao-server", 8215, "openbao-tls"),
++            ("prt-openbao", "bao-managed-https-issuer-client", 8200, "openbao-serving-ca"),
++            ("prt-cnpg", "bao-iori-cnpg-tenant-server", 8200, None),
++        ):
++            vault = {
++                "server": f"https://openbao.prt-openbao.svc.cluster.local:{port}",
++                "path": "pki-platform/sign/" + name.removeprefix("bao-"),
++                "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name,
++                                        "serviceAccountRef": {"name": name}}},
++            }
++            if secret:
++                vault["caBundleSecretRef"] = {"name": secret, "key": "ca.crt"}
++            else:
++                vault["caBundle"] = base64.b64encode(b"test-public-chain").decode()
++            self.issuers[namespace, name] = {"spec": {"vault": vault}}
++            self.vaults[name] = vault
++
++    def test_checks_inline_and_referenced_cas_including_unbound_tenant_issuer(self):
++        with redirect_stdout(io.StringIO()) as log:
++            PKI.verify_issuer_connections(self.issuers, self.data)
++        self.assertIn("3 system Vault Issuer endpoints", log.getvalue())
++
++    def test_rejects_changed_ca_source_listener_credential_or_principal(self):
++        server = self.vaults["bao-openbao-server"]
++        local = self.vaults["bao-managed-https-issuer-client"]
++        tenant = self.vaults["bao-iori-cnpg-tenant-server"]
++        for vault, field, value in (
++            (tenant, "server", server["server"]),
++            (tenant, "caBundle", "Zm9yZWlnbg=="),
++            (tenant, "caBundleSecretRef", local["caBundleSecretRef"]),
++            (tenant, "auth", local["auth"]),
++            (tenant, "clientKeySecretRef", {"name": "other", "key": "tls.key"}),
++            (server, "caBundleSecretRef", local["caBundleSecretRef"]),
++            (local, "caBundleSecretRef", server["caBundleSecretRef"]),
++            (local, "server", server["server"]),
++            (local, "caBundle", tenant["caBundle"]),
++        ):
++            with self.subTest(name=vault["path"], field=field), mock.patch.dict(vault, {field: value}):
++                with self.assertRaisesRegex(FAILURE, "unexpected Vault Issuer"):
++                    PKI.verify_issuer_connections(self.issuers, self.data)
++
++    def test_rejects_changed_bootstrap_signer(self):
++        spec = self.issuers["prt-openbao", "iori-kind-openbao-ca"]["spec"]
++        spec["ca"]["secretName"] = "other"
++        with self.assertRaisesRegex(FAILURE, "unexpected bootstrap Issuer"):
++            PKI.verify_issuer_connections(self.issuers, self.data)
++
++
+ class OpenBaoServingCATest(unittest.TestCase):
+     namespace = "prt-openbao"
+@@ -697,4 +754,5 @@ class OpenBaoServingCATest(unittest.TestCase):
+     secret_name = "openbao-serving-ca"
+     cluster_role = "openbao-public-ca-namespaces"
++    publication_role = "openbao-certificate-publication-namespaces"
+     secret_query = ("secret", secret_name, "-n", namespace)
+     rbac_api = "rbac.authorization.k8s.io"
+@@ -724,5 +782,6 @@ class OpenBaoServingCATest(unittest.TestCase):
+         for kind, name, namespace, resource, names, verbs in (
+             ("ClusterRole", self.cluster_role, None, "namespaces",
+-             ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
++             ["prt-cnpg", "prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
++            ("ClusterRole", self.publication_role, None, "namespaces", ["prt-oci-publish"], ["get"]),
+             ("Role", self.secret_name, self.namespace, "secrets", [self.secret_name], ["get", "patch", "create"]),
+         ):
+@@ -750,4 +809,6 @@ class OpenBaoServingCATest(unittest.TestCase):
+             mock.call("clusterrole", self.cluster_role),
+             mock.call("clusterrolebinding", self.cluster_role),
++            mock.call("clusterrole", self.publication_role),
++            mock.call("clusterrolebinding", self.publication_role),
+             mock.call("role", self.secret_name, "-n", self.namespace),
+             mock.call("rolebinding", self.secret_name, "-n", self.namespace),
+@@ -786,6 +847,12 @@ class OpenBaoServingCATest(unittest.TestCase):
+     def test_refuses_missing_or_broadened_grants_before_reading_the_public_secret(self):
+         for name, field, value in (
+-            (self.cluster_role, "resourceNames", ["prt-iori", "prt-kaname", "prt-kyverno"]),
++            (self.cluster_role, "resourceNames", ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"]),
++            (self.cluster_role, "resourceNames", [n for n in self.rules[self.cluster_role]["resourceNames"] if n != "prt-cnpg"]),
++            (self.cluster_role, "resourceNames", [n for n in self.rules[self.cluster_role]["resourceNames"] if n != "prt-envoy"]),
++            (self.cluster_role, "resourceNames", [*self.rules[self.cluster_role]["resourceNames"], "prt-zot"]),
+             (self.cluster_role, "verbs", ["get", "list"]),
++            (self.publication_role, "resourceNames", []),
++            (self.publication_role, "resourceNames", ["prt-oci-publish", "prt-zot"]),
++            (self.publication_role, "verbs", ["list"]),
+             (self.secret_name, "resourceNames", [self.secret_name, "tls-openbao-server"]),
+             (self.secret_name, "verbs", ["get", "patch"]),
+diff --git a/scripts/verify-kind-pki.py b/scripts/verify-kind-pki.py
+index 27a31d34228a74bfad49a53e0cef05f0b8ddab57..a0a41bd3b959524d87230808436c69513ac1742a 100644
+--- a/scripts/verify-kind-pki.py
++++ b/scripts/verify-kind-pki.py
+@@ -376,7 +376,9 @@ def verify_openbao_serving_ca_access(read):
+     subject = {"kind": "ServiceAccount", "name": OPENBAO_CONTROLLER, "namespace": MANAGED_ISSUER_NAMESPACE}
+     grants = (
+         ("ClusterRole", "openbao-public-ca-namespaces", None, "namespaces",
+-         ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
++         ["prt-cnpg", "prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
++        ("ClusterRole", "openbao-certificate-publication-namespaces", None, "namespaces",
++         ["prt-oci-publish"], ["get"]),
+         ("Role", OPENBAO_SERVING_CA, MANAGED_ISSUER_NAMESPACE, "secrets",
+          [OPENBAO_SERVING_CA], ["create", "get", "patch"]),
+     )
+@@ -426,6 +428,40 @@ def verify_openbao_serving_ca(read, objects, public):
+     print(f"PASS {namespace}/{name} uses {OPENBAO_SERVING_CA} with the projected CA and named controller permissions")
+
+
++def verify_issuer_connections(issuers, data):
++    endpoint = "https://openbao.prt-openbao.svc.cluster.local"
++    transport = base64.b64encode(data["openbao-server.ca.crt"].encode("ascii")).decode("ascii")
++    local = {
++        (MANAGED_ISSUER_NAMESPACE, "iori-kind-selfsigned"): {"selfSigned": {}},
++        (MANAGED_ISSUER_NAMESPACE, "iori-kind-openbao-ca"): {"ca": {"secretName": "iori-kind-openbao-ca"}},
++    }
++    count = 0
++    for address, issuer in sorted(issuers.items()):
++        namespace, name = address
++        spec = issuer["spec"]
++        if address in local:
++            require(spec == local[address], f"{namespace}/{name}: unexpected bootstrap Issuer")
++            continue
++        # Only the OpenBao server renews over the bootstrap listener. Public
++        # CA references are local to prt-openbao. Other namespaces pin the PEM.
++        trust = {"caBundle": transport}
++        port = 8200
++        if namespace == MANAGED_ISSUER_NAMESPACE:
++            serving = name == "bao-openbao-server"
++            port = 8215 if serving else 8200
++            secret = "openbao-tls" if serving else OPENBAO_SERVING_CA
++            trust = {"caBundleSecretRef": {"name": secret, "key": "ca.crt"}}
++        vault = spec.get("vault", {})
++        auth = {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name, "serviceAccountRef": {"name": name}}}
++        # The profile digest binds path and certificate subjects, including
++        # on-demand database issuers that have no current Certificate.
++        require(set(spec) == {"vault"} and "path" in vault and
++                vault == {"path": vault["path"], "server": f"{endpoint}:{port}", "auth": auth, **trust},
++                f"{namespace}/{name}: unexpected Vault Issuer transport or identity")
++        count += 1
++    print(f"PASS {count} system Vault Issuer endpoints, CA bindings and Kubernetes identities")
++
++
+ def verify(objects, requests, public, managed=None):
+     system = KIND["verify_installed_certificates"](objects, managed, database=True)
+     require(public.get("immutable") is True, "mutable OpenBao PKI")
+@@ -437,6 +473,7 @@ def verify(objects, requests, public, managed=None):
+     for obj in system:
+         m = obj["metadata"]
+         (certs if obj["kind"] == "Certificate" else issuers)[m["namespace"], m["name"]] = obj
++    verify_issuer_connections(issuers, data)
+     signed = current_requests(requests)
+     leaves, authorities, key_set, count = {}, {}, {public_key(root)}, Counter()
+     for (ns, name), cert in sorted(certs.items()):
+@@ -922,7 +959,8 @@ def verify_native_admission_bundles(read, root):
+     KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"),
+                                      native_cnpg_ingress=KIND["installed_cnpg_ingress_policy"](read))
+     KIND["verify_cnpg_admission"](read, root.public_bytes(Encoding.PEM).decode("ascii"))
+-    print("PASS OpenBao CA injected into all seven Iori admission routes")
++    count = sum(len(paths) for paths in KIND["ADMISSION_PATHS"].values())
++    print(f"PASS OpenBao CA injected into all {count} Iori admission routes and verified for CNPG")
+
+
+ def verify_iori_listeners(kube, read, leaves, root):

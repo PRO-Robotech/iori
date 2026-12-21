@@ -55,7 +55,7 @@ func (h *ManagedHTTPSAdmission) readCreateAudit(ctx context.Context, auditID, wr
 	if err != nil || armed.ClosedBeforeArming {
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}
-	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h.decisionPath(auditID))
+	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h, h.decisionName(auditID))
 	if err != nil || !decision.allowed(armed) {
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}

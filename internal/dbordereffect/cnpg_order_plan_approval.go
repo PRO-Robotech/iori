@@ -162,7 +162,7 @@ func (r *CNPGOrderPlanRenderer) readBundle(ctx context.Context, file string) (cn
 	if ctx.Err() != nil {
 		return cnpgOrderPlanBundle{}, dborderowner.ErrUnavailable
 	}
-	raw, err := trustedfile.Read(filepath.Join(r.directory, file), maxReviewSize, false)
+	raw, err := r.readPlanFile(file, maxReviewSize, false)
 	if err != nil || ctx.Err() != nil {
 		return cnpgOrderPlanBundle{}, dborderowner.ErrUnavailable
 	}
@@ -171,6 +171,18 @@ func (r *CNPGOrderPlanRenderer) readBundle(ctx context.Context, file string) (cn
 		return cnpgOrderPlanBundle{}, dborderowner.ErrDenied
 	}
 	return bundle, nil
+}
+
+func (r *CNPGOrderPlanRenderer) readPlanFile(name string, limit int, private bool) ([]byte, error) {
+	if r.openJournal == nil {
+		return trustedfile.Read(filepath.Join(r.directory, name), limit, private)
+	}
+	directory, err := trustedfile.OpenPrivateDirectory(r.directory, r.openJournal)
+	if err != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	defer directory.Close()
+	return trustedfile.ReadPrivateAt(directory, name, limit)
 }
 
 func (r *CNPGOrderPlanRenderer) verifyBundle(ctx context.Context, draft CNPGOrderPlanDraft, bundle cnpgOrderPlanBundle) (CNPGOrderPlan, error) {

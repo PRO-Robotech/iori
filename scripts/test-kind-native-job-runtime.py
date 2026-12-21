@@ -410,7 +410,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(cfg["lease"]["database"]["dsnFile"], "/var/run/iori/job-migration/migration.dsn")
         db_mount = "/var/run/iori/database-workload"
         self.assertEqual(cfg["cnpgFile"], f"{db_mount}/cnpg.json")
-        self.assertEqual(cfg["approvalKeyFile"], "/var/run/iori/public-pins/iori-api-migration-approval.ed25519")
+        self.assertEqual(cfg["approvalKeyFile"], f"{db_mount}/{APPROVAL_KEY}")
         self.assertEqual(cfg["leaseWALPeerSpkiFile"], f"{db_mount}/iori-proxy-server.spki.sha256")
         self.assertNotIn("databaseProof", cfg)
         self.assertNotIn("capture", cfg)
@@ -572,11 +572,34 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                             if mount["name"] == volume["name"]:
                                 private_mounts.append((name, container["name"], mount["mountPath"], mount.get("readOnly")))
         self.assertEqual(private_mounts, [("iori-api", "iori-api", "/var/run/iori/database-migration-approval", True)])
-        for name in ("iori-controller", "iori-proxy"):
+        base_pins = [
+            "iori-api-to-proxy-client.spki.sha256", "iori-controller-to-proxy-client.spki.sha256",
+            "iori-acl-controller-to-proxy-client.spki.sha256", "iori-proxy-internal-client.spki.sha256",
+            "api-route-proof.ed25519", "vault-projection-proof-signing.ed25519", "delivery-proof.ed25519",
+            "workload-owner.ed25519",
+        ]
+        approval = {"configMap": {"name": "iori-certificates-public",
+                                  "items": [{"key": APPROVAL_KEY, "path": APPROVAL_KEY}]}}
+        migration_mounts = {"iori-api": "/var/run/iori/database-migration-approval",
+                            "iori-controller": "/var/run/iori/controller",
+                            "iori-proxy": "/var/run/iori/database-workload"}
+        for name, path in migration_mounts.items():
             pod = rendered["Deployment", name]["spec"]["template"]["spec"]
-            volume, = [v["configMap"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]
-            self.assertEqual(volume["name"], "iori-certificates-public")
-            self.assertIn({"key": APPROVAL_KEY, "path": APPROVAL_KEY}, volume["items"])
+            volumes = {v["name"]: v for v in pod["volumes"]}
+            public_pins = volumes["iori-public-pins"]
+            expected = base_pins
+            if name == "iori-controller":
+                expected = base_pins + ["job-owner.ed25519"]
+            if name == "iori-api":
+                expected = base_pins + ["iori-controller-database-provider-server.spki.sha256", "job-owner.ed25519"]
+            config_maps = public_pins.get("projected", {}).get("sources", [public_pins])
+            with self.subTest(workload=name):
+                self.assertCountEqual([item["path"] for record in config_maps
+                                       for item in record["configMap"]["items"]], expected)
+                container, = [c for c in pod["containers"] if c["name"] == name]
+                mount, = [m for m in container["volumeMounts"] if m["mountPath"] == path]
+                self.assertTrue(mount["readOnly"])
+                self.assertIn(approval, volumes[mount["name"]]["projected"]["sources"])
 
     @staticmethod
     def delivery_config(documents):

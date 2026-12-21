@@ -51,11 +51,15 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(renderer.directory, draft.ApprovalFile)
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+	exists, err := renderer.hasPlanApproval(draft.ApprovalFile)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return i.confirmInstalled(ctx, draft)
 	}
-	result, exists, err := readPendingCNPGQualification(path + ".evidence")
+	evidenceFile := draft.ApprovalFile + ".evidence"
+	result, exists, err := renderer.readPendingQualification(evidenceFile)
 	if err != nil {
 		return err
 	}
@@ -77,7 +81,7 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 	if err := i.confirmInstalled(ctx, draft); err == nil {
 		return nil
 	}
-	winner, present, readErr := readPendingCNPGQualification(path + ".evidence")
+	winner, present, readErr := renderer.readPendingQualification(evidenceFile)
 	if readErr != nil || !present || winner.Approval.Order != order {
 		return err
 	}
@@ -103,15 +107,36 @@ func (i *CNPGOrderPlanInstaller) confirmInstalled(ctx context.Context, draft CNP
 	return nil
 }
 
-func readPendingCNPGQualification(path string) (CNPGQualifiedOrderApproval, bool, error) {
-	raw, err := trustedfile.Read(path, MaxCNPGQualificationEvidenceSize, true)
+func (r *CNPGOrderPlanRenderer) hasPlanApproval(name string) (bool, error) {
+	if r.openJournal == nil {
+		_, err := os.Lstat(filepath.Join(r.directory, name))
+		return !errors.Is(err, os.ErrNotExist), nil
+	}
+	raw, err := r.readPlanFile(name, maxReviewSize, false)
+	clear(raw)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, dborderowner.ErrUnavailable
+	}
+	return true, nil
+}
+
+func (r *CNPGOrderPlanRenderer) readPendingQualification(name string) (CNPGQualifiedOrderApproval, bool, error) {
+	raw, err := r.readPlanFile(name, MaxCNPGQualificationEvidenceSize, true)
 	if err == nil {
 		defer clear(raw)
 		result, err := DecodeCNPGQualifiedOrderApproval(raw)
 		return result, true, err
 	}
-	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
 		return CNPGQualifiedOrderApproval{}, false, nil
+	}
+	if r.openJournal == nil {
+		if _, statErr := os.Lstat(filepath.Join(r.directory, name)); errors.Is(statErr, os.ErrNotExist) {
+			return CNPGQualifiedOrderApproval{}, false, nil
+		}
 	}
 	return CNPGQualifiedOrderApproval{}, true, dborderowner.ErrUnavailable
 }
@@ -164,15 +189,15 @@ func (i *CNPGOrderPlanInstaller) install(ctx context.Context, result CNPGQualifi
 	if err != nil {
 		return err
 	}
-	directory, err := trustedfile.OpenDirectory(i.verifier.renderer.directory)
-	if err != nil || ctx.Err() != nil {
-		if directory != nil {
-			_ = directory.Close()
+	var standaloneDirectory *os.File
+	if renderer.openJournal == nil {
+		standaloneDirectory, err = trustedfile.OpenDirectory(renderer.directory)
+		if err != nil {
+			return dborderowner.ErrUnavailable
 		}
-		return dborderowner.ErrUnavailable
+		defer standaloneDirectory.Close()
 	}
-	defer directory.Close()
-	if err := publishCNPGQualificationFile(directory, draft.ApprovalFile+".evidence", evidence); err != nil {
+	if err := renderer.publishQualificationFile(ctx, standaloneDirectory, draft.ApprovalFile+".evidence", evidence); err != nil {
 		return err
 	}
 	after, err := i.verifier.currentState(ctx, draft)
@@ -182,7 +207,7 @@ func (i *CNPGOrderPlanInstaller) install(ctx context.Context, result CNPGQualifi
 	if after != state {
 		return dborderowner.ErrDenied
 	}
-	if err := publishCNPGQualificationFile(directory, draft.ApprovalFile, approval); err != nil {
+	if err := renderer.publishQualificationFile(ctx, standaloneDirectory, draft.ApprovalFile, approval); err != nil {
 		return err
 	}
 	confirmed, err := i.verifier.currentState(ctx, draft)
@@ -191,6 +216,39 @@ func (i *CNPGOrderPlanInstaller) install(ctx context.Context, result CNPGQualifi
 	}
 	if confirmed != state {
 		return dborderowner.ErrDenied
+	}
+	return nil
+}
+
+func (r *CNPGOrderPlanRenderer) publishQualificationFile(ctx context.Context, standaloneDirectory *os.File, name string, raw []byte) error {
+	if ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	if standaloneDirectory != nil {
+		return publishCNPGQualificationFile(standaloneDirectory, name, raw)
+	}
+	directory, err := trustedfile.OpenPrivateDirectory(r.directory, r.openJournal)
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	defer directory.Close()
+	if ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	err = trustedfile.CreatePrivateAt(directory, name, raw)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, trustedfile.ErrExists) {
+		return dborderowner.ErrUnavailable
+	}
+	previous, err := trustedfile.ReadPrivateAt(directory, name, len(raw))
+	defer clear(previous)
+	if err != nil || !bytes.Equal(previous, raw) {
+		return dborderowner.ErrConflict
+	}
+	if err := directory.Sync(); err != nil {
+		return dborderowner.ErrUnavailable
 	}
 	return nil
 }

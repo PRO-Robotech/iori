@@ -1,0 +1,46 @@
+{
+  "archive": "74e04898ffc585631c7cbb7d70e84aec0a5c25d856a6d14530e5b1e3ca75cdf5",
+  "conclusion": "success",
+  "images": [
+    "docker.io/prorobotech/iori-adapter@sha256:080a71c31072079a80f932b2c27198c31fb42be8c373419bb185ff978805cbc3",
+    "docker.io/prorobotech/iori-admin@sha256:26e3d62cefc50b8cca309facc2738af665ebd11f4b1a5c2ca3f65f53b92c218f",
+    "docker.io/prorobotech/iori-controller@sha256:076520f3242345ebc6266e51b6c49fe74947889413b52e7021dfa2e6cce8fdb5",
+    "docker.io/prorobotech/iori-api@sha256:cdab20dbaf32f9cb5c89bd0f24c17c356da2d5c6b90e0812a923813e832aa3c5",
+    "docker.io/prorobotech/iori-launch-init@sha256:fe0668b44f75acd55ba7f2c756ef28d270a7153b172d078873e0605d904263e2",
+    "docker.io/prorobotech/iori-vault-projection-owner@sha256:37af734a2a044909265df0a645515e2fe31092538e34f4933e11148ecbf0cd80",
+    "docker.io/prorobotech/iori-wal-owner@sha256:fa803883c6d5b4f559c152bb097e1a8ad414cb36ab5f7bc3f58fb382af95d2de",
+    "docker.io/prorobotech/iori-notes@sha256:4e26ca7d23188e4094315fac45e47574da34f11b5c854aa9a1a1655005d6c13f"
+  ],
+  "job_id": 157104623426,
+  "namespaceMaskedByCI": true,
+  "publisherSHA256": "16a35a9fd9907d437a0bb226c9dd2dae484315e21dadb5c37fa1c4dfcf77a587",
+  "registryPrefixSource": ".github/scripts/publish-dockerhub.py",
+  "release": "e7fa05fac44b9e8c3b9196cc712e258df022b5db",
+  "runID": 50891968658,
+  "source": "bd08ef2c7b62d6cd4efd61a1f89c875310a2fb2b",
+  "steps": [
+    [
+      "Match the clean rebuild to both CI and the independent candidate archive",
+      "success"
+    ],
+    [
+      "Test the publisher offline and check all eight pinned layouts",
+      "success"
+    ],
+    [
+      "Verify regctl v0.12.0",
+      "success"
+    ],
+    [
+      "Copy the pinned manifests and verify Docker Hub by tag and digest",
+      "success"
+    ],
+    [
+      "Pull every image anonymously by digest and validate the complete OCI content",
+      "success"
+    ]
+  ],
+  "tree": "38e2b93a50b214afe48b7e8c740372728cc409e7",
+  "verification": "success",
+  "verificationJob": 157090280413
+}

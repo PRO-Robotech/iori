@@ -16,11 +16,6 @@
 {{- end -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-native-job-public" "items"
                   (list (dict "key" "job-owner.ed25519" "path" "job-owner.ed25519")))) -}}
-{{- if .databaseMigration -}}
-  {{- $proxy := "iori-proxy-server.spki.sha256" -}}
-  {{- $sources = append $sources (dict "configMap" (dict "name" "iori-d5-certificates-public" "items"
-                          (list (dict "key" $proxy "path" $proxy)))) -}}
-{{- end -}}
 - name: {{ $base.name }}
   projected:
     sources: {{ $sources | toYaml | nindent 6 }}

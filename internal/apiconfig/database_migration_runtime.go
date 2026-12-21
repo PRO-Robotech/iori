@@ -30,8 +30,10 @@ import (
 const (
 	installedDatabaseMigrationTarget   = "native-jobs"
 	installedDatabaseMigrationAudience = "https://openbao.prt-openbao.svc.cluster.local:8200/workload"
-	installedMigrationApprovalSeed     = "/var/run/iori/database-migration-approval/migration-approval.seed"
-	installedMigrationApprovalSPKI     = installedPublicPinsMount + "/iori-proxy-server.spki.sha256"
+	installedMigrationApprovalMount    = "/var/run/iori/database-migration-approval"
+	installedMigrationApprovalSeed     = installedMigrationApprovalMount + "/migration-approval.seed"
+	installedMigrationApprovalKey      = installedMigrationApprovalMount + "/iori-api-migration-approval.ed25519"
+	installedMigrationApprovalSPKI     = installedMigrationApprovalMount + "/iori-proxy-server.spki.sha256"
 )
 
 type databaseMigrationConfig struct {
@@ -90,7 +92,7 @@ func (p databaseMigrationConfig) load(c Config) (*dbmigrationapi.Config, error) 
 	writer.Origin, writer.PeerURI, writer.PeerSPKISHA256 = installationProxyPolicyOrigin, installedDatabaseMetadataURI, proxyPin
 	writer.Timeout = 3 * time.Second
 
-	profile.SigningKey, err = loadDatabaseMigrationSigningKey(p.SigningSeedFile, installedJobMigrationApprovalKeyFile)
+	profile.SigningKey, err = loadDatabaseMigrationSigningKey(p.SigningSeedFile, installedMigrationApprovalKey)
 	if err != nil {
 		return nil, err
 	}

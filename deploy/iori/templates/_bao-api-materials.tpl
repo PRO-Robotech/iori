@@ -235,9 +235,6 @@
       {{- range $key := keys (include "iori.baoPublicPins" . | mustFromJson) | sortAlpha }}
       - {key: {{ $key }}, path: {{ $key }}}
       {{- end }}
-      {{- if and (.Values.nativeJobs | default dict).enabled (dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict)) }}
-      - {key: iori-api-migration-approval.ed25519, path: iori-api-migration-approval.ed25519}
-      {{- end }}
 {{- end -}}
 
 {{- define "iori.kindWorkloadProfileValid" -}}

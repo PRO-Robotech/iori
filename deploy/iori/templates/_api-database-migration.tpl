@@ -7,9 +7,17 @@ true
 
 {{- define "iori.apiDatabaseMigrationMount" -}}/var/run/iori/database-migration-approval{{- end -}}
 
+{{- define "iori.migrationApprovalPublicKey" -}}iori-api-migration-approval.ed25519{{- end -}}
+
+{{- define "iori.migrationApprovalPublicKeySource" -}}
+{{- $key := include "iori.migrationApprovalPublicKey" . -}}
+{{- dict "configMap" (dict "name" "iori-certificates-public" "items" (list (dict "key" $key "path" $key))) | mustToJson -}}
+{{- end -}}
+
 {{- define "iori.apiDatabaseMigrationRuntime" -}}
-{{- dict "signingSeedFile" (printf "%s/migration-approval.seed" (include "iori.apiDatabaseMigrationMount" .))
-         "approvalPeerSpkiSha256File" "/var/run/iori/public-pins/iori-proxy-server.spki.sha256" | mustToJson -}}
+{{- $mount := include "iori.apiDatabaseMigrationMount" . -}}
+{{- dict "signingSeedFile" (printf "%s/migration-approval.seed" $mount)
+         "approvalPeerSpkiSha256File" (printf "%s/iori-proxy-server.spki.sha256" $mount) | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.apiDatabaseMigrationVolume" -}}
@@ -20,4 +28,8 @@ true
       - secret:
           name: tls-iori-api-migration-approval-signer
           items: [{key: tls.key, path: migration-approval.seed}]
+      - {{ include "iori.migrationApprovalPublicKeySource" . }}
+      - configMap:
+          name: iori-d5-certificates-public
+          items: [{key: iori-proxy-server.spki.sha256, path: iori-proxy-server.spki.sha256}]
 {{- end -}}

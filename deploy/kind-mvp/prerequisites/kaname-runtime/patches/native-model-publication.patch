@@ -1257,10 +1257,10 @@ index 63cd1538d49acb55c2c36fbbfdcdda692804daca..d076f3609562711bc64cdcf9e8cb29c3
  		delivered = append(delivered, doc.Manifest)
 diff --git a/internal/migrations/20261220130000_model_installation_receipt.sql b/internal/migrations/20261220130000_model_installation_receipt.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb7091263a
+index 0000000000000000000000000000000000000000..cfbdbae4ae00017bca2b241390c3ba991feb4518
 --- /dev/null
 +++ b/internal/migrations/20261220130000_model_installation_receipt.sql
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,108 @@
 +-- Copyright (c) PRO-Robotech
 +-- SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1298,14 +1298,19 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
 +    BEFORE UPDATE OR DELETE OR TRUNCATE ON kaname.model_installation_origin
 +    FOR EACH STATEMENT EXECUTE FUNCTION kaname.model_installation_refuses_mutation();
 +
-+-- The reader has only EXECUTE on the public projection functions. Keeping
++-- The reader receives EXECUTE on this public projection. Keeping
 +-- this function here avoids granting USAGE on the application schema.
 +-- +goose StatementBegin
 +CREATE FUNCTION public.kaname_model_installation_public_receipt() RETURNS jsonb
 +LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 +BEGIN
-+    IF session_user<>'kaname_publication_reader'
-+       OR to_regprocedure('public.kaname_installation_database_identity()') IS NULL THEN
++    -- PostgreSQL's cert authentication requires TLS and records the original
++    -- authenticated certificate identity across SECURITY DEFINER execution.
++    IF session_user<>'kaname_publication_reader' OR current_user<>'kaname_migrator'
++       OR split_part(system_user, ':', 1) IS DISTINCT FROM 'cert'
++       OR current_database()<>'kaname' OR pg_is_in_recovery()
++       OR has_database_privilege(session_user, current_database(), 'TEMPORARY,CREATE')
++       OR has_schema_privilege(session_user, 'public', 'CREATE') THEN
 +        RETURN NULL;
 +    END IF;
 +    RETURN (SELECT jsonb_build_object(
@@ -1326,9 +1331,10 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
 +    CROSS JOIN (SELECT revision,digest,catalog_id FROM kaname.publication_model_revision ORDER BY revision DESC LIMIT 1) h
 +    JOIN kaname.authority_publication_activation a ON a.singleton AND a.revision=h.revision
 +    JOIN kaname.authority_semantic_identity identity ON identity.singleton
-+    CROSS JOIN public.kaname_installation_database_identity() db
-+    WHERE c.singleton AND NOT pg_is_in_recovery()
-+      AND c.system_identifier::text=db.system_identifier AND c.database_oid::text=db.database_oid
++    CROSS JOIN pg_catalog.pg_control_system() AS control
++    JOIN pg_catalog.pg_database db ON db.datname=current_database()
++    WHERE c.singleton AND pg_get_userbyid(db.datdba)='kaname_migrator'
++      AND c.system_identifier=control.system_identifier AND c.database_oid=db.oid
 +      AND p.revision=1 AND h.digest='sha256:'||identity.model_id AND h.catalog_id=identity.catalog_id
 +      AND kaname.authority_full_contract_validate_v3(identity.model_id, identity.catalog_id, identity.projector_version));
 +END;
@@ -1339,7 +1345,9 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
 +-- +goose StatementBegin
 +DO $$
 +BEGIN
-+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='kaname_publication_reader') THEN
++    -- Iori fixes both the database and the migration login. A role that CNPG
++    -- has yet to reconcile must abort the transaction so Goose can retry it.
++    IF current_database()='kaname' AND session_user='kaname_migrator' THEN
 +        GRANT EXECUTE ON FUNCTION public.kaname_model_installation_public_receipt() TO kaname_publication_reader;
 +    END IF;
 +END;
@@ -1361,3 +1369,134 @@ index 0000000000000000000000000000000000000000..d098c894a31f6e4e019857b6ab20aedb
 +DROP FUNCTION public.kaname_model_installation_public_receipt();
 +DROP TABLE kaname.model_installation_origin, kaname.model_installation_claim;
 +DROP FUNCTION kaname.model_installation_refuses_mutation();
+diff --git a/internal/repo/kaname/pg/metadata_user_readiness.go b/internal/repo/kaname/pg/metadata_user_readiness.go
+index d2fb5f479146e5d5caf5504d1ec05eee293b374c..7d7d2cf8efaa79bbfe3d7da0dd1c2627eeab3992 100644
+--- a/internal/repo/kaname/pg/metadata_user_readiness.go
++++ b/internal/repo/kaname/pg/metadata_user_readiness.go
+@@ -85,12 +85,20 @@ WITH root AS (
+     END
+     FROM root r LEFT JOIN pg_catalog.pg_proc p ON p.pronamespace=r.namespace
+         AND p.proname='registration_native_creator_matches_v1'
++), iori_storage(database_grant, environment_withdrawal) AS (
++    SELECT pg_catalog.to_regprocedure('` + ioriDatabaseGrantReadSignature + `') IS NOT NULL,
++        pg_catalog.to_regprocedure('kaname.iori_environment_withdrawal_read_v1(jsonb,text,text)') IS NOT NULL
+ ), child_registration_storage(version) AS (
+-    SELECT CASE WHEN project.installed THEN CASE WHEN creator.installed THEN
+-                    CASE WHEN pg_catalog.to_regprocedure('` + ioriDatabaseGrantReadSignature + `') IS NULL THEN 2 ELSE 3 END
+-                WHEN NOT creator.installed THEN 1 END
+-                WHEN NOT project.installed AND NOT creator.installed THEN 0 END
+-    FROM project_child_storage project CROSS JOIN native_creator_storage creator
++    SELECT CASE
++        WHEN iori.environment_withdrawal THEN
++            CASE WHEN iori.database_grant AND project.installed AND creator.installed THEN 4 END
++        WHEN iori.database_grant THEN
++            CASE WHEN project.installed AND creator.installed THEN 3 END
++        WHEN project.installed AND creator.installed THEN 2
++        WHEN project.installed AND NOT creator.installed THEN 1
++        WHEN NOT project.installed AND NOT creator.installed THEN 0
++    END
++    FROM project_child_storage project CROSS JOIN native_creator_storage creator CROSS JOIN iori_storage iori
+ ), expected(signature,digest,result,argnames,definer,volatility) AS (
+     VALUES
+         ('kaname.authority_metadata_user_access_label_ready_v1()',
+@@ -101,6 +109,7 @@ WITH root AS (
+            WHEN true THEN CASE (SELECT installed FROM fact_point_lock)
+                WHEN true THEN CASE (SELECT version FROM policy_reservation)
+                    WHEN 3 THEN CASE (SELECT version FROM child_registration_storage)
++                       WHEN 4 THEN '77cc27a308acafc318e1d73d55af6d85a5d35d98985a892f16cd4bb7cfb5834f'
+                        WHEN 3 THEN '83f944db400331be9ee08e4c05bdd241b0dff21704c36caf5759d831b8af2821'
+                        WHEN 2 THEN 'cfffa17c279e6dba5ffe5d0ae055d620fe3c24bed509ac1d5fe7f0a91406888b'
+                        WHEN 1 THEN '4bd09a3e7c76b0c18a3bbf85c3b2a8a7935f0aeb5f9b85e12e60671e6a20ffbc'
+@@ -119,6 +128,7 @@ WITH root AS (
+            WHEN true THEN CASE (SELECT installed FROM fact_point_lock)
+                WHEN true THEN CASE (SELECT version FROM policy_reservation)
+                    WHEN 3 THEN CASE (SELECT version FROM child_registration_storage)
++                       WHEN 4 THEN 'a6ffc5b01140200ecdb636eb14f43c42382cadc70a8b670e023c9b6776ed274e'
+                        WHEN 3 THEN '04523c0c84dd3f0bb2abff12de6a0bfa59be0ed1bff1d00e7e3c79b469f357d4'
+                        WHEN 2 THEN '655a8036b271b019fac43962cb65506f217b6b9bd0429a724def596ff9e57799'
+                        WHEN 1 THEN '3ad260ac438c60c16236e3279daa270475c8c7e177c0b70997c7971f4388d12a'
+diff --git a/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go b/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go
+index efd8e8cfe963e31c6ea6af5837f3462330a63537..0052e84549d5050937b0be211054f43c60e071a2 100644
+--- a/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go
++++ b/internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go
+@@ -125,9 +125,9 @@ func TestPermanentProjectCommand_InstalledTriggerGraphIsClosed(t *testing.T) {
+         AND c.relkind='r' AND NOT (c.relispartition OR c.relhassubclass OR c.relrowsecurity OR c.relforcerowsecurity)
+         AND NOT EXISTS (SELECT FROM pg_rewrite r WHERE r.ev_class=c.oid)`).Scan(&projectionTables))
+ 	require.Equal(t, 6, projectionTables)
+-	// Остаток графа включает 16 AFTER STATEMENT epoch, два metadata и два withdrawal callback.
++	// Остаток графа включает 16 AFTER STATEMENT epoch, два metadata, два role withdrawal и Iori no-reuse callback.
+ 	// Закреплены функция, событие, режим и transition tables; новое имя,
+-	// BEFORE/ROW, условие, аргументы или иной transition alias не допускаются.
++	// BEFORE/ROW, наличие условия, аргументы или иной transition alias требуют новой проверки.
+ 	// Тела и private callees уже проверены AssertReviewedGraph выше.
+ 	var callbacks []string
+ 	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT array_agg(
+@@ -147,6 +147,7 @@ func TestPermanentProjectCommand_InstalledTriggerGraphIsClosed(t *testing.T) {
+ 		// 20261126080000 AFTER UPDATE WHEN labels change; 20261123230000 BEFORE INSERT/UPDATE.
+ 		"resource_mirror|access_labels_000_commit_freshness|kaname._authority_metadata_access_label_freshness_v1()|17|O|||0|true|false|false",
+ 		"resource_mirror|access_labels_immutable|kaname.access_labels_immutable_v1()|23|O|||0|false|false|false",
++		"resource_mirror|authority_iori_environment_no_reuse|kaname._authority_iori_environment_no_reuse_v1()|23|O|||0|true|false|false",
+ 		"resource_mirror|binding_epoch_delete|kaname.authority_binding_epoch_changed()|8|O|old_epoch_rows||0|false|false|false",
+ 		"resource_mirror|binding_epoch_insert|kaname.authority_binding_epoch_changed()|4|O||new_epoch_rows|0|false|false|false",
+ 		"resource_mirror|binding_epoch_truncate|kaname.authority_binding_epoch_changed()|32|O|||0|false|false|false",
+@@ -165,14 +166,32 @@ func TestPermanentProjectCommand_InstalledTriggerGraphIsClosed(t *testing.T) {
+ 		"resource_parent_edge|policy_epoch_insert|kaname.authority_policy_changed()|4|O||new_policy_rows|0|false|false|false",
+ 		"resource_parent_edge|policy_epoch_truncate|kaname.authority_policy_changed()|32|O|||0|false|false|false",
+ 		"resource_parent_edge|policy_epoch_update|kaname.authority_policy_changed()|16|O|old_policy_rows|new_policy_rows|0|false|false|false",
+-	}, callbacks, "ожидаются точные epoch, metadata и withdrawal callbacks")
+-	// Prove the exact WHEN expression and unrestricted column set of both metadata triggers.
+-	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_trigger t
++	}, callbacks, "ожидаются точные epoch, metadata, withdrawal и Iori no-reuse callbacks")
++	// Use the migration's search_path for the installed trigger definition.
++	tx, err := w.pool.Begin(w.ctx)
++	require.NoError(t, err)
++	defer tx.Rollback(w.ctx)
++	_, err = tx.Exec(w.ctx, "SET LOCAL search_path=pg_catalog,pg_temp")
++	require.NoError(t, err)
++	// Prove the WHEN expressions and unrestricted column sets of the metadata and Iori guards.
++	require.NoError(t, tx.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_trigger t
+  WHERE t.tgrelid='kaname.resource_mirror'::regclass AND t.tgattr=''::int2vector AND t.tgconstraint=0
+  AND ((t.tgname='access_labels_000_commit_freshness' AND pg_catalog.pg_get_triggerdef(t.oid)
+   LIKE '% WHEN ((old.access_labels IS DISTINCT FROM new.access_labels)) EXECUTE FUNCTION %')
+- OR (t.tgname='access_labels_immutable' AND t.tgqual IS NULL))`).Scan(&bad))
+-	require.Equal(t, 2, bad)
++ OR (t.tgname='access_labels_immutable' AND t.tgqual IS NULL)
++ OR (t.tgname='authority_iori_environment_no_reuse' AND t.tgargs=''::bytea
++  AND pg_catalog.pg_get_triggerdef(t.oid)='CREATE TRIGGER authority_iori_environment_no_reuse BEFORE INSERT OR UPDATE ON kaname.resource_mirror FOR EACH ROW WHEN ((new.object_type = ''iori.environment''::text)) EXECUTE FUNCTION kaname._authority_iori_environment_no_reuse_v1()'))`).Scan(&bad))
++	require.NoError(t, tx.Commit(w.ctx))
++	require.Equal(t, 3, bad)
++	// Both Iori callbacks are private to the owner of the authority protocol.
++	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_proc p
++ WHERE p.oid IN ('kaname._authority_iori_environment_no_reuse_v1()'::regprocedure,
++                 'kaname._authority_iori_environment_withdrawal_complete_v1(jsonb)'::regprocedure)
++ AND p.proowner=(SELECT relowner FROM pg_catalog.pg_class WHERE oid='kaname.authority_writer_protocol'::regclass)
++ AND NOT EXISTS (
++   SELECT FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
++   WHERE a.grantee<>p.proowner)`).Scan(&bad))
++	require.Equal(t, 2, bad, "Iori withdrawal callbacks retain their private execution privileges")
+ 	// The first withdrawal observer tracks only identity, version and parent changes.
+ 	require.NoError(t, w.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_catalog.pg_trigger t
+  WHERE t.tgrelid='kaname.resource_mirror'::regclass AND t.tgconstraint=0
+diff --git a/internal/testsupport/authoritycallbacks/footprint.go b/internal/testsupport/authoritycallbacks/footprint.go
+index dfc1f8d38ff1f0149c4d432ffedda2b1ad360821..9f0241b568cefbd59f367ce733d979e18dbbd429 100644
+--- a/internal/testsupport/authoritycallbacks/footprint.go
++++ b/internal/testsupport/authoritycallbacks/footprint.go
+@@ -91,7 +91,7 @@ func AssertReviewedGraph(t testing.TB, ctx context.Context, q interface {
+ 		{"_authority_resource_side_v2", "a38b14726e06f500616f101649fc89da7be25a3a609a522aa8553cb84ead15b6", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_resource_consume_outbox_v2", "d91f9262b60ef7014532419fa24fd2531ed590212e37586aa32099dbd12c53f1", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_resource_consume_required_v2", "bd7a01d98ea43352b70a5118140e93c04a0a4914f6526b054a1b85c220b13fe8", "v", "search_path=pg_catalog,pg_temp", true},
+-		{"_authority_resource_require_completion_v2", "8047f0ba0196eb1cff0b51a18a0ed35003cc7a9e09f8f3639cb087a63b29263d", "v", "search_path=pg_catalog,pg_temp", true},
++		{"_authority_resource_require_completion_v2", "f56af7a36934337b6f1a1c2408f4bf88669c43c1eec66793a79c4aa9fac61e6f", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_resource_effect_applied_v2", "3a2caad806355386ac48e3ee2f3f2e17909b5adf8d5316a87c8de7fe8226a13e", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"authority_policy_epoch_monotonic_v2", "c8b62494628d305d0bc031154f07f1aef6dd3df936801a387e593ca4eb1f2d94", "v", "search_path=pg_catalog", false},
+ 		{"authority_audit_id_guard_v2", "0cf104b6afeca23dd8ab6932ae5d48383132b08ce8feccf7a4cf320eac2fdc84", "v", "search_path=pg_catalog,pg_temp", true},
+@@ -178,6 +178,9 @@ func AssertReviewedGraph(t testing.TB, ctx context.Context, q interface {
+ 		{"_authority_group_add_row_v3", "_authority_group_add_row_v3(text,text,jsonb,jsonb)", "a5973b00860baf37167efaf588cd3f3fe492248214708e3db6fa94ad7367590a", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_group_add_statement_v3", "_authority_group_add_statement_v3(text,text)", "b2bad5333c59b9db498767c0a6546c089633f849799ab87efa991183ee799b11", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_group_add_subject_v3", "_authority_group_add_subject_v3(text,text,jsonb)", "93f1e1147874032a6e7f4e1c08ad7651148e6ec5f25da7ffc2486d234ae14a8c", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++		// Iori completion records the withdrawal after the signed removal. The mirror guard reads that receipt.
++		{"_authority_iori_environment_withdrawal_complete_v1", "_authority_iori_environment_withdrawal_complete_v1(jsonb)", "70943c14dddd83497b716d85ddaf7ca21c7a69d191afce610d05a533c204c2c0", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
++		{"_authority_iori_environment_no_reuse_v1", "_authority_iori_environment_no_reuse_v1()", "2d71dc28c4bc0aa9519a0970420ce44f5e159e93aba7c31922a751f65d852f06", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_protocol_snapshot_v3", "_authority_protocol_snapshot_v3()", "f994c63975e86be78b2854a4f51aed55e615ad2c380b0f58fc1e0390662fc30a", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_resource_before_write_v3", "_authority_resource_before_write_v3(jsonb,text,text,jsonb,jsonb)", "10cfd5fcbe108b1f0b62f688d7ae80b72e34a536593fae3343c730cc0cb82da5", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},
+ 		{"_authority_protocol_catalog_changed_v3", "_authority_protocol_catalog_changed_v3()", "974332f1dc2c6f42d12d35c49c89c201ac5deecf153f46070746ca0fcef6fbbb", "plpgsql", "v", "search_path=pg_catalog,pg_temp", true},

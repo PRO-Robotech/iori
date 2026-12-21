@@ -27,6 +27,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ReleaseBuilderInputsTest = runpy.run_path(str(SCRIPTS / "test-release-builder-inputs.py"))["ReleaseBuilderInputsTest"]
 HELM_INVENTORY = runpy.run_path(str(SCRIPTS / "release_helm_assets.py"))
 NAMESPACE_CHARTS = runpy.run_path(str(SCRIPTS / "release_namespace_charts.py"))
+CURRENT_RELEASE_VERSION = NAMESPACE_CHARTS["CURRENT_RELEASE_VERSION"]
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](37)
 HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
 HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
@@ -46,6 +47,7 @@ V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V73_KANAME_INSTALLATION = HELM_INVENTORY["V73_KANAME_INSTALLATION"]
 V75_KANAME_INSTALLATION = HELM_INVENTORY["V75_KANAME_INSTALLATION"]
 V78_KANAME_INSTALLATION = HELM_INVENTORY["V78_KANAME_INSTALLATION"]
+V81_KANAME_INSTALLATION = HELM_INVENTORY["V81_KANAME_INSTALLATION"]
 V72_KANAME_IMAGE_DIGEST = b"2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef"
 V73_KANAME_IMAGE_DIGEST = b"e02e7770300de9d582a22266577994152ae30918f4d87a742c2245d2aad56cd5"
 V75_KANAME_IMAGE_DIGEST = b"8ec8960bdda96f3d5ef8d8bfea7d34ce70a647eb78d1b839f49edfd712fa5686"
@@ -55,6 +57,7 @@ DATABASE_WORKLOAD_TEMPLATE = HELM_INVENTORY["DATABASE_WORKLOAD_TEMPLATE"]
 PRIVATE_ADAPTER_TEMPLATE = "deploy/iori/templates/_private-adapter.tpl"
 PLATFORM_INSTALLATIONS = HELM_INVENTORY["PLATFORM_INSTALLATIONS"]
 KANAME_PLATFORM_ROOT = "deploy/platform/kaname/"
+KANAME_PUBLICATION_READER = KANAME_PLATFORM_ROOT + "files/publication-reader.sql"
 KANAME_PLATFORM_INPUTS = ("files/migration-version", "templates/auth-edge.yaml")
 KIND_RUNBOOK = HELM_INVENTORY["KIND_RUNBOOK"]
 # Source bytes from 135f4701, before the v73 Kaname image change.
@@ -284,7 +287,7 @@ def archived_inputs(version, restored):
             destination.parent.mkdir(parents=True, exist_ok=True)
             if path in restored:
                 destination.write_bytes(restored[path])
-                if path in HELM_INVENTORY["V78_HELM_REMOVALS"]:
+                if path in (*HELM_INVENTORY["V78_HELM_REMOVALS"], KANAME_PUBLICATION_READER):
                     destination.chmod(0o644)
                 else:
                     shutil.copymode(SCRIPTS.parent / path, destination)
@@ -297,6 +300,9 @@ def archived_inputs(version, restored):
             }:
                 # These files were removed in v78. The reverse patch recreates
                 # their exact contents, checked against the v77 manifest below.
+                if (SCRIPTS.parent / path).exists():
+                    raise ValueError(f"retired chart resource is present: {path}")
+            elif version == 80 and path == KANAME_PUBLICATION_READER:
                 if (SCRIPTS.parent / path).exists():
                     raise ValueError(f"retired chart resource is present: {path}")
             else:
@@ -318,7 +324,7 @@ V78_PLATFORM_ADDITIONS = (
     "deploy/platform/cnpg/templates/_migration-broker.tpl",
     "deploy/platform/cnpg/templates/cnpg-migration-bootstrap.yaml",
     "deploy/platform/cnpg/templates/cnpg-migration-broker-network.yaml",
-    "deploy/platform/kaname/files/publication-reader.sql",
+    KANAME_PUBLICATION_READER,
     "deploy/platform/kaname/templates/environment-withdrawal.yaml",
     "deploy/platform/kaname/templates/postgresql-ingress.yaml",
     "deploy/platform/observability/templates/_cnpg-scrapes.tpl",
@@ -336,22 +342,56 @@ V78_PLATFORM_ADDITIONS = (
 
 
 @cache
+def v80_inputs():
+    # Recover the exact inputs of bd08ef2c, including the Kaname bootstrap SQL.
+    previous = archived_inputs(80, {})
+    return checked_inputs(previous, "39c90aaae4c4538a82e922acd6b1e590e477fd8c8bf13994904eb749a6c5c28b")
+
+
+def restore_v80_chart_source(root):
+    shutil.copytree(SCRIPTS.parent / "deploy", root / "deploy")
+    for path in NAMESPACE_CHARTS["IORI_DATABASE_ORDER_SQL"]:
+        if path.parts[0] == "internal":
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SCRIPTS.parent / path, root / path)
+    for path, data in v80_inputs().items():
+        if path.startswith(("deploy/", "internal/dborderowner/")):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_bytes(data)
+    return root
+
+
+@cache
+def v80_charts():
+    result = {}
+    with tempfile.TemporaryDirectory() as temporary:
+        root = restore_v80_chart_source(Path(temporary))
+        for item in NAMESPACE_CHARTS["installations"](root):
+            path = "deploy/platform/helm/" + item.archive
+            raw = NAMESPACE_CHARTS["package"](root, item, release_version=80)
+            if hashlib.sha256(raw).hexdigest() != HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][80][path]:
+                raise ValueError(f"historical namespace chart does not match v80: {path}")
+            result[path] = raw
+    return result
+
+
+@cache
 def v79_inputs():
     # Recover the exact inputs of 1a22314b, including the archived Kaname parent.
-    previous = archived_inputs(79, {})
+    previous = archived_inputs(79, v80_inputs())
     return checked_inputs(previous, "c5b7d1108d6bb3e6e0b5fa43855338ad03c80f52b512c1d473d3a163642bc7c5")
 
 
 @cache
 def v78_inputs():
-    previous = archived_inputs(78, v79_inputs())
+    previous = archived_inputs(78, v80_inputs() | v79_inputs())
     return checked_inputs(previous, "d1d937585b6658807fb0dd675d784f8af1fac7246147793f6aff4fa061e1a66b")
 
 
 @cache
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
-    previous = archived_inputs(77, v79_inputs() | v78_inputs())
+    previous = archived_inputs(77, v80_inputs() | v79_inputs() | v78_inputs())
     return checked_inputs(previous, "a2c6bac1020ef20a740d9f27484e34ca73aad740b3168bd22e6c7bedf0bfae29")
 
 
@@ -359,12 +399,7 @@ def v77_inputs():
 def v77_chart_source():
     temporary = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(temporary.cleanup)
-    root = Path(temporary.name)
-    shutil.copytree(SCRIPTS.parent / "deploy", root / "deploy")
-    for path in NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"]:
-        if path.parts[0] == "internal":
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(SCRIPTS.parent / path, root / path)
+    root = restore_v80_chart_source(Path(temporary.name))
     for path in (*HELM_INVENTORY["V78_HELM_ADDITIONS"], *V78_PLATFORM_ADDITIONS):
         if path.startswith(("deploy/iori/", "deploy/platform/")):
             (root / path).unlink()
@@ -393,7 +428,7 @@ def v77_charts():
 @cache
 def v76_inputs():
     # Recover the installed v76 sources at 03eaead72f035f1133f982fd45a5a8fb89554987.
-    previous = archived_inputs(76, v79_inputs() | v78_inputs() | v77_inputs())
+    previous = archived_inputs(76, v80_inputs() | v79_inputs() | v78_inputs() | v77_inputs())
     return checked_inputs(previous, "5b4d78cde0c94759f0e146315255add21a823139d662b263f4be806643ebc59f")
 
 
@@ -449,14 +484,14 @@ def v76_charts():
 @cache
 def v75_inputs():
     # Reverse the exact delta from 8d2da9c60c902499aee0a45be8b41069a445b957.
-    previous = archived_inputs(75, v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs())
+    previous = archived_inputs(75, v80_inputs() | v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs())
     return checked_inputs(previous, "df830ed75121ef26c73417e7d1a779d4bd1f2f5177af833e4cd0ea81efe063d6")
 
 
 @cache
 def v74_inputs():
     # Recover 8c4cde42d5b3f9a69966d884dd0f7f0d67926579 from its direct successor.
-    previous = archived_inputs(74, v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs())
+    previous = archived_inputs(74, v80_inputs() | v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs())
     # The receipt-read patch appends to the complete v74 Kaname runtime patch.
     # Read the verified v77 input, since v78 also changes files inside that prefix.
     previous[KANAME_RUNTIME_PATCH] = v77_inputs()[KANAME_RUNTIME_PATCH][:976488]
@@ -466,7 +501,7 @@ def v74_inputs():
 def v74_source_bytes(path):
     # A delta stores only changed files. Preserve the newest archived
     # baseline even when all older releases used the identical bytes.
-    inputs = v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs() | v74_inputs()
+    inputs = v80_inputs() | v79_inputs() | v78_inputs() | v77_inputs() | v76_inputs() | v75_inputs() | v74_inputs()
     return inputs[path] if path in inputs else (SCRIPTS.parent / path).read_bytes()
 
 
@@ -509,7 +544,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertIn(readme, inventory(61))
 
     def test_kind_notes_example_is_bound_to_the_release_and_only_the_last_install(self):
-        text = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
+        text = v78_inputs()[KIND_RUNBOOK].decode("utf-8")
         components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
         components["iori-notes"] = {"digest": "sha256:" + "a" * 64}
         rendered = HELM_INVENTORY["kind_runbook"](text, REVISION, components, 78)
@@ -523,7 +558,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
                 HELM_INVENTORY["kind_runbook"](altered, REVISION, components, 78)
 
     def test_kind_install_rejects_missing_or_inconsistent_database_pki(self):
-        text = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
+        text = v78_inputs()[KIND_RUNBOOK].decode("utf-8")
         plan = HELM_INVENTORY["kind_install_plan_sha256"]
         self.assertEqual(plan(text, 78), HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][78])
         for namespace, field in (("prt-trust-manager", "certificateProfile"), ("prt-openbao", "certificateProfile"),
@@ -538,7 +573,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
                         plan(text.replace(line, line.replace(flag, invalid)), 78)
 
     def test_v78_publishes_exact_helm_values_from_the_verified_components(self):
-        current = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
+        current = v78_inputs()[KIND_RUNBOOK].decode("utf-8")
         components = {name: {"digest": "sha256:" + hashlib.sha256(name.encode()).hexdigest()}
                       for name in [*HELM_INVENTORY["KIND_IMAGES"].values(), "iori-notes"]}
         bind = HELM_INVENTORY["kind_runbook"]
@@ -556,7 +591,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
                 self.assertEqual(values[variable], f"docker.io/prorobotech/{name}@" + components[name]["digest"])
         self.assertEqual(values["IORI_NOTES_DIGEST"], components["iori-notes"]["digest"])
         self.assertEqual(values["IORI_CARRIER_DIGEST"], components["iori-launch-init"]["digest"])
-        self.assertEqual(values["KANAME_IMAGE"], "172.18.0.1:30555/iori/kaname@" + HELM_INVENTORY["KANAME_NATIVE_DIGEST"])
+        self.assertEqual(values["KANAME_IMAGE"], "172.18.0.1:30555/iori/kaname@" + HELM_INVENTORY["V78_KANAME_NATIVE_DIGEST"])
         changed = book.replace(values["IORI_API_IMAGE"], values["IORI_ADMIN_IMAGE"])
         self.assertNotEqual(changed, bind(changed, REVISION, components, 78))
         with self.assertRaisesRegex(ValueError, "one Kind Helm values"):
@@ -569,16 +604,20 @@ class HelmAssetInventoryTest(unittest.TestCase):
         components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
         v76 = v76_inputs()[KIND_RUNBOOK]
         v77 = v77_inputs()[KIND_RUNBOOK]
+        v80 = v80_inputs()[KIND_RUNBOOK]
         components["iori-notes"] = {"digest": "sha256:" + "e" * 64}
-        for version in range(61, 81):
-            expected = (current if version >= 78 else v77 if version >= 77 else v76 if version >= 75
-                        else previous if version >= 73 else archived)
-            with self.subTest(version=version):
-                self._assert_installation_plan(expected.decode("utf-8"), components, version)
-                for other in (current, v77, v76, previous, archived):
-                    if other != expected:
-                        with self.assertRaisesRegex(ValueError, "unexpected Kind Helm install plan digest"):
-                            HELM_INVENTORY["kind_runbook"](other.decode("utf-8"), REVISION, components, version)
+        plans = (
+            (range(61, 73), archived), (range(73, 75), previous), (range(75, 77), v76),
+            ((77,), v77), (range(78, 81), v80), ((81,), current),
+        )
+        for versions, expected in plans:
+            for version in versions:
+                with self.subTest(version=version):
+                    self._assert_installation_plan(expected.decode("utf-8"), components, version)
+                    for _, other in plans:
+                        if other != expected:
+                            with self.assertRaisesRegex(ValueError, "unexpected Kind Helm install plan digest"):
+                                HELM_INVENTORY["kind_runbook"](other.decode("utf-8"), REVISION, components, version)
 
     def _assert_installation_plan(self, instructions, components, version):
         book = HELM_INVENTORY["kind_runbook"](instructions, REVISION, components, version)
@@ -944,25 +983,35 @@ class HelmAssetInventoryTest(unittest.TestCase):
 
 
 class KanameNativeReleaseAssetsTest(unittest.TestCase):
+    version = 80
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="iori-native-kaname-release-")))
-        self.verify_native = HELM_INVENTORY["verify_native_kaname"]
         self.native_assets = HELM_INVENTORY["KANAME_NATIVE_ASSETS"]
         self.installations = HELM_INVENTORY["PLATFORM_INSTALLATIONS"]
-        for name in (*self.native_assets, V78_KANAME_INSTALLATION, KANAME_RUNTIME_BUILDER, KANAME_RUNTIME_PATCH,
+        self.installation = HELM_INVENTORY["kaname_installation_for_version"](self.version)
+        historical = v80_inputs() if self.version <= 80 else {}
+        for name in (*self.native_assets, self.installation, KANAME_RUNTIME_BUILDER, KANAME_RUNTIME_PATCH,
                      self.installations):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(SCRIPTS.parent / name, target)
-        installation, = [item for item in NAMESPACE_CHARTS["installations"](SCRIPTS.parent) if item.domain == "kaname"]
+            target.write_bytes(historical[name] if name in historical else (SCRIPTS.parent / name).read_bytes())
+        source = SCRIPTS.parent
+        if self.version <= 80:
+            temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="iori-archived-kaname-release-"))
+            source = restore_v80_chart_source(Path(temporary))
+        installation, = [item for item in NAMESPACE_CHARTS["installations"](source) if item.domain == "kaname"]
         self.chart = self.root / PLATFORM_KANAME_CHART
         self.chart.parent.mkdir(parents=True)
-        self.members = NAMESPACE_CHARTS["members"](SCRIPTS.parent, installation)
+        self.members = NAMESPACE_CHARTS["members"](source, installation, release_version=self.version)
         self.write_chart(self.members)
         self.runbook = self.root / KIND_RUNBOOK
         self.runbook.parent.mkdir(parents=True)
-        self.image = HELM_INVENTORY["KANAME_NATIVE_DIGEST"]
+        self.image, _ = HELM_INVENTORY["KANAME_NATIVE_RELEASES"][self.version]
         self.write_runbook([self.image])
+
+    def verify_native(self):
+        HELM_INVENTORY["verify_native_kaname"](self.root, self.version)
 
     def write_chart(self, members):
         self.chart.write_bytes(NAMESPACE_CHARTS["package_members"]("iori-kaname", members))
@@ -971,30 +1020,30 @@ class KanameNativeReleaseAssetsTest(unittest.TestCase):
         rows = [f"| `KANAME_IMAGE` | `iori/kaname@{image}` |" for image in images]
         self.runbook.write_text("\n".join(["<!-- package:inputs -->", *rows, "<!-- package:end -->", ""]), encoding="ascii")
 
-    def test_v78_native_kaname_preserves_the_previous_release_inventory(self):
+    def test_native_kaname_preserves_the_previous_release_inventory(self):
         assets = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](77), V75_KANAME_INSTALLATION)
         self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](78), V78_KANAME_INSTALLATION)
         self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.27.tgz"))
         for version in range(37, 78):
             self.assertTrue(set(self.native_assets).isdisjoint(assets(version)), version)
-        self.assertLessEqual(set(self.native_assets), set(assets(78)))
-        self.verify_native(self.root)
+        self.assertLessEqual(set(self.native_assets), set(assets(self.version)))
+        self.verify_native()
 
-    def test_v78_rejects_changed_native_inputs(self):
-        for name in (*self.native_assets, KANAME_RUNTIME_BUILDER, KANAME_RUNTIME_PATCH, V78_KANAME_INSTALLATION):
+    def test_rejects_changed_native_inputs(self):
+        for name in (*self.native_assets, KANAME_RUNTIME_BUILDER, KANAME_RUNTIME_PATCH, self.installation):
             with self.subTest(asset=name):
                 path = self.root / name
                 original = path.read_bytes()
-                if name == V78_KANAME_INSTALLATION:
+                if name == self.installation:
                     path.write_bytes((SCRIPTS.parent / V75_KANAME_INSTALLATION).read_bytes())
                 else:
                     path.write_bytes(original + b"\n")
                 with self.assertRaisesRegex(ValueError, "unexpected native Kaname (?:input digest|OCI digest)"):
-                    self.verify_native(self.root)
+                    self.verify_native()
                 path.write_bytes(original)
 
-    def test_v78_rejects_a_different_dependency_in_the_installation_plan(self):
+    def test_rejects_a_different_dependency_in_the_installation_plan(self):
         path = self.root / self.installations
         plan = json.loads(path.read_bytes())
         kaname, = [entry for entry in plan if entry["namespace"] == "prt-kaname"]
@@ -1003,9 +1052,9 @@ class KanameNativeReleaseAssetsTest(unittest.TestCase):
         }
         path.write_text(json.dumps(plan), encoding="ascii")
         with self.assertRaisesRegex(ValueError, "namespace installation plan requires the pinned native Kaname dependency"):
-            self.verify_native(self.root)
+            self.verify_native()
 
-    def test_v78_rejects_parent_chart_with_different_kaname_inputs(self):
+    def test_rejects_parent_chart_with_different_kaname_inputs(self):
         for name, error in (
             ("files/migration-version", "migration head"),
             ("files/kaname/PROVENANCE", "chart provenance"),
@@ -1015,15 +1064,19 @@ class KanameNativeReleaseAssetsTest(unittest.TestCase):
                 self.assertIn(name, self.members)
                 self.write_chart({**self.members, name: self.members[name] + b"\n"})
                 with self.assertRaisesRegex(ValueError, error):
-                    self.verify_native(self.root)
+                    self.verify_native()
 
-    def test_v78_requires_one_native_kaname_image_in_the_runbook(self):
+    def test_requires_one_native_kaname_image_in_the_runbook(self):
         old = "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663"
         for images in ([], [old], [self.image, old], [self.image, self.image]):
             with self.subTest(images=images):
                 self.write_runbook(images)
                 with self.assertRaisesRegex(ValueError, "pinned native Kaname OCI image"):
-                    self.verify_native(self.root)
+                    self.verify_native()
+
+
+class KanameNativeReleaseAssetsV81Test(KanameNativeReleaseAssetsTest):
+    version = 81
 
 
 class ReleaseComponentsFixture(unittest.TestCase):
@@ -1248,7 +1301,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.assertEqual(migration, version + b"\n")
         patch = (self.bundle / KANAME_RUNTIME_PATCH).read_bytes()
         patch_lines = patch.splitlines()
-        if installation == V78_KANAME_INSTALLATION:
+        if installation in (V78_KANAME_INSTALLATION, V81_KANAME_INSTALLATION):
             for name in HELM_INVENTORY["KANAME_NATIVE_PATCHES"]:
                 path = f"{HELM_INVENTORY['KANAME_RUNTIME_DIR']}/patches/{name}"
                 patch_lines.extend((self.bundle / path).read_bytes().splitlines())
@@ -1260,7 +1313,26 @@ class ReleaseComponentsFixture(unittest.TestCase):
             self.assertEqual(archive.extractfile("iori-kaname/files/migration-version").read(), migration)
             self.assertEqual(archive.extractfile("iori-kaname/files/kaname/PROVENANCE").read(), provenance)
 
+    def downgrade_to_v80(self):
+        self.assertEqual(self.metadata["version"], 81)
+        self.restore_kaname_chart(V81_KANAME_INSTALLATION, V78_KANAME_INSTALLATION)
+        previous = v80_inputs()
+        site = self.metadata["siteAssets"]
+        for path in (previous.keys() & site.keys()) - {KIND_RUNBOOK}:
+            self.replace_site_asset(path, previous[path])
+        restored = HELM_INVENTORY["kind_runbook"](
+            previous[KIND_RUNBOOK].decode("utf-8"), REVISION, self.metadata["components"], 80,
+        )
+        self.replace_site_asset(KIND_RUNBOOK, restored.encode("utf-8"))
+        for path, raw in v80_charts().items():
+            if site[path]["sha256"] != HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][80][path]:
+                self.replace_site_asset(path, raw)
+        self.metadata["version"] = 80
+        self.update_bundle()
+
     def downgrade_to_v79(self):
+        if self.metadata["version"] == 81:
+            self.downgrade_to_v80()
         self.assertEqual(self.metadata["version"], 80)
         previous = v79_inputs()
         for path in (previous.keys() & self.metadata["siteAssets"].keys()) - {KIND_RUNBOOK}:
@@ -1283,7 +1355,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v78(self):
-        if self.metadata["version"] == 80:
+        if self.metadata["version"] >= 80:
             self.downgrade_to_v79()
         self.assertEqual(self.metadata["version"], 79)
         self.restore_oci_component(WORKLOAD_EFFECT_OWNER)
@@ -1306,7 +1378,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v77(self):
-        if self.metadata["version"] in (79, 80):
+        if self.metadata["version"] >= 79:
             self.downgrade_to_v78()
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
@@ -1362,7 +1434,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v76(self):
-        if self.metadata["version"] in (78, 79, 80):
+        if self.metadata["version"] >= 78:
             self.downgrade_to_v77()
         self.assertEqual(self.metadata["version"], 77)
         self.remove_last_migration(HELM_INVENTORY["WORKLOAD_USAGE_MIGRATION"], "workloadUsageObservationsSQL")
@@ -1386,7 +1458,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v75(self):
-        if self.metadata["version"] in (77, 78, 79, 80):
+        if self.metadata["version"] >= 77:
             self.downgrade_to_v76()
         self.assertEqual(self.metadata["version"], 76)
         previous = v75_inputs()
@@ -1409,7 +1481,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v74(self):
-        if self.metadata["version"] in (76, 77, 78, 79, 80):
+        if self.metadata["version"] >= 76:
             self.downgrade_to_v75()
         self.assertEqual(self.metadata["version"], 75)
         previous = v74_inputs()
@@ -6794,6 +6866,7 @@ class LauncherReleaseRendererTest(unittest.TestCase):
 
 class ReleaseComponentsV80Test(ReleaseComponentsFixture):
     def test_only_the_pinned_kaname_chart_changes_from_v79(self):
+        self.downgrade_to_v80()
         pins = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
         self.assertEqual(pins[79].keys(), pins[80].keys())
         self.assertEqual({path for path, pin in pins[80].items() if pin != pins[79][path]},
@@ -6806,7 +6879,7 @@ class ReleaseComponentsV80Test(ReleaseComponentsFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_v79_and_v80_can_only_use_their_own_kaname_chart(self):
-        self.assertEqual(self.metadata["version"], 80)
+        self.downgrade_to_v80()
         self.metadata["version"] = 79
         self.update_bundle()
         result = self.verify()
@@ -6822,12 +6895,50 @@ class ReleaseComponentsV80Test(ReleaseComponentsFixture):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(PLATFORM_KANAME_CHART, result.stderr)
 
+
+class ReleaseComponentsV81Test(ReleaseComponentsFixture):
+    def test_current_release_delivers_the_new_kaname_runtime(self):
+        self.assertEqual(self.metadata["version"], 81)
+        self.assertIn(V81_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        lock = json.loads((self.bundle / HELM_INVENTORY["KANAME_NATIVE_LOCK"]).read_bytes())
+        for path in ("deploy/kind-mvp/prerequisites/kaname/README.md", "docs/product/production/integration-contracts.md"):
+            guide = (self.bundle / path).read_text()
+            self.assertIn(f"`{lock['upstream']}`", guide, path)
+            self.assertIn(f"`{lock['migrationHead']}`", guide, path)
+            self.assertIn("`20261220050000`", guide, path)
+        self.assertNotIn(V78_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        member = KANAME_PUBLICATION_READER.removeprefix(KANAME_PLATFORM_ROOT)
+        with tarfile.open(self.bundle / PLATFORM_KANAME_CHART, "r:gz") as archive:
+            self.assertNotIn(f"iori-kaname/{member}", archive.getnames())
+        for check in (self.verify, self.render):
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v80_and_v81_reject_each_others_kaname_image(self):
+        path = HELM_INVENTORY["KANAME_NATIVE_IMAGE"]
+        old = v80_inputs()[path]
+        current = (self.bundle / path).read_bytes()
+        self.assertNotEqual(old, current)
+        for version, incorrect in ((81, old), (80, current)):
+            with self.subTest(version=version):
+                if version == 80:
+                    self.downgrade_to_v80()
+                self.replace_site_asset(path, incorrect)
+                self.update_bundle()
+                result = self.verify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unexpected native Kaname OCI digest", result.stderr)
+
     def test_current_and_archived_renderers_each_match_their_inputs(self):
         path = "scripts/render-release-components.py"
         current = (SCRIPTS.parent / path).read_bytes()
         self.assert_packaged_renderer(current)
+        v80 = v80_inputs()[path]
+        self.assertNotEqual(current, v80)
+        self.downgrade_to_v80()
+        self.assert_packaged_renderer(v80)
         v79 = v79_inputs()[path]
-        self.assertNotEqual(current, v79)
+        self.assertNotEqual(v80, v79)
         self.downgrade_to_v79()
         self.assert_packaged_renderer(v79)
         v78 = v78_inputs()[path]
@@ -6838,14 +6949,17 @@ class ReleaseComponentsV80Test(ReleaseComponentsFixture):
     def test_current_and_archived_publishers_each_match_their_inputs(self):
         path = "scripts/publish-project-image.sh"
         current = (SCRIPTS.parent / path).read_bytes()
-        v79 = v79_inputs().get(path, current)
+        v80 = v80_inputs().get(path, current)
+        v79 = v79_inputs().get(path, v80)
         self.assertEqual(hashlib.sha256(v79).hexdigest(),
                          "864b416f68c7b8ec116a884d5e3c774ffc1c68b7958fc0a4055dd9a55828ffc7")
         v78 = v78_inputs()[path]
         self.assertNotEqual(v79, v78)
         self.assertIn(b"IORI_BUILD_REGISTRY_TLS_DIR", current)
-        for version, expected in ((80, current), (79, v79), (78, v78)):
+        for version, expected in ((81, current), (80, v80), (79, v79), (78, v78)):
             with self.subTest(version=version):
+                if version == 80:
+                    self.downgrade_to_v80()
                 if version == 79:
                     self.downgrade_to_v79()
                 if version == 78:
@@ -6900,7 +7014,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         self.assertFalse((self.bundle / "oci" / OWNER).exists())
         self.assertFalse((self.bundle / "evidence" / f"{OWNER}.go-version-m.txt").exists())
         archived = self.render("vault-role-owner")
-        self.assertIn(f"{OWNER} is absent from component release metadata version 80", archived.stderr)
+        self.assertIn(f"{OWNER} is absent from component release metadata version {CURRENT_RELEASE_VERSION}", archived.stderr)
         self.assertNotEqual(archived.returncode, 0)
         self.assertEqual(archived.stdout, "")
         for operation, options, reason in (
@@ -7021,9 +7135,9 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.assertEqual(packaged.read(), source)
 
     def test_pins_withdrawal_and_native_job_storage(self):
-        self.assertEqual(self.metadata["version"], 80)
+        self.assertEqual(self.metadata["version"], CURRENT_RELEASE_VERSION)
         self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261221140000")
-        self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
+        self.assert_kaname_migration(V81_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
         inventory = HELM_INVENTORY["helm_assets_for_version"]
@@ -7035,7 +7149,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         })
         assets = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))["SITE_ASSETS"]
         self.assertEqual(self.metadata["siteAssets"].keys(), set(assets))
-        self.assertEqual(set(self.metadata["components"]), runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"][80])
+        evidence = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
+        self.assertEqual(set(self.metadata["components"]), evidence[CURRENT_RELEASE_VERSION])
         members = self.iori_chart_members()
         for group, paths in NAMESPACE_CHARTS["IORI_JOB_SQL"].items():
             self.assertEqual(members[f"files/kind/sql/job-{group}.sql"],

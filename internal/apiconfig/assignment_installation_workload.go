@@ -293,7 +293,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			w.databaseOrderRuntime = w.databaseNative.factory(w, cfg, *registry)
 			w.databaseMetrics, sweepDatabaseMetrics, err = w.openCNPGTenantMetrics(ctx, registry)
 			if err != nil {
-				return assignmentcontroller.InstallationWorkloadFactory{}, err
+				return assignmentcontroller.InstallationWorkloadFactory{}, fmt.Errorf("start CNPG tenant metrics: %w", err)
 			}
 		}
 		if w.databaseOrderRuntime != nil {
@@ -304,7 +304,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 	if w.config.Job != nil {
 		job, err = w.openInstallationNativeJobs(ctx, cfg, transport, targets, provisioner)
 		if err != nil {
-			return assignmentcontroller.InstallationWorkloadFactory{}, err
+			return assignmentcontroller.InstallationWorkloadFactory{}, fmt.Errorf("start native Job owner: %w", err)
 		}
 	}
 	if job != nil {

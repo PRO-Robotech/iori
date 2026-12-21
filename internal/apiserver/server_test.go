@@ -222,6 +222,130 @@ func TestMaintenanceListenerJoinsPrivateTLSAndShutdown(t *testing.T) {
 	}
 }
 
+func TestVaultProjectionListenerReloadsCertificateWithVerifiedMTLS(t *testing.T) {
+	server, listeners, _, clientTLS := testServer(t, &drainAuthority{}, healthy, healthy)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	projection := newHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || len(r.TLS.VerifiedChains) == 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	projection.Addr = listener.Addr().String()
+	var unavailable atomic.Bool
+	reload := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if unavailable.Load() {
+			return nil, errors.New("projected certificate unavailable")
+		}
+		return &server.config.PrivateCertificate, nil
+	}
+	trust := &tls.Config{
+		GetCertificate: reload, ClientCAs: server.config.ControllerRoots,
+		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true,
+	}
+	server.config.VaultProjectionAuthority = projection
+	clientCert := clientTLS.Certificates[0]
+	for _, tc := range []struct {
+		name   string
+		change func(*tls.Config)
+	}{
+		{"missing callback", func(c *tls.Config) { c.GetCertificate = nil }},
+		{"static fallback masks rotation", func(c *tls.Config) {
+			c.Certificates = []tls.Certificate{server.config.PrivateCertificate}
+		}},
+		{"missing projected pair", func(c *tls.Config) {
+			c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil }
+		}},
+		{"client-only pair", func(c *tls.Config) {
+			c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &clientCert, nil }
+		}},
+		{"mismatched server key", func(c *tls.Config) {
+			pair := server.config.PrivateCertificate
+			pair.PrivateKey = clientCert.PrivateKey
+			c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &pair, nil }
+		}},
+		{"client verification optional", func(c *tls.Config) { c.ClientAuth = tls.VerifyClientCertIfGiven }},
+		{"empty client roots", func(c *tls.Config) { c.ClientCAs = x509.NewCertPool() }},
+		{"old TLS", func(c *tls.Config) { c.MinVersion = tls.VersionTLS12 }},
+		{"session resumption", func(c *tls.Config) { c.SessionTicketsDisabled = false }},
+		{"connection config override", func(c *tls.Config) {
+			c.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			projection.TLSConfig = trust.Clone()
+			tc.change(projection.TLSConfig)
+			if err := validateConfig(server.config); err == nil {
+				t.Fatal("accepted invalid Vault projection TLS")
+			}
+		})
+	}
+	projection.TLSConfig = trust
+	t.Run("image import still requires its initial pair", func(t *testing.T) {
+		both := server.config
+		owner := newHTTPServer(http.NotFoundHandler())
+		owner.Addr = "127.0.0.1:18443"
+		owner.TLSConfig = trust.Clone()
+		both.ImageImportAuthority = owner
+		if validateConfig(both) == nil {
+			t.Fatal("accepted callback-only image import identity")
+		}
+		owner.TLSConfig.Certificates = []tls.Certificate{server.config.PrivateCertificate}
+		if err := validateConfig(both); err != nil {
+			t.Fatal(err)
+		}
+	})
+	admission := apigrpc.ClosedControllerAdmission{}
+	host, err := New(server.config, Dependencies{
+		Service: &service.Service{}, PublicAuthority: &drainAuthority{}, PrivateAuthority: admission, ControllerVerifier: admission,
+		EmptyControllerCatalog: true, CheckReadiness: func(context.Context) (error, error) { return nil, nil }, Metrics: http.NotFoundHandler(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- host.serve(ctx, append(listeners[:], listener)) }()
+	address := "https://" + projection.Addr
+	request := func(config *tls.Config, wantOK bool) {
+		t.Helper()
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}, Timeout: time.Second}
+		response, err := client.Get(address)
+		if err != nil {
+			if wantOK {
+				t.Fatal(err)
+			}
+			return
+		}
+		defer response.Body.Close()
+		if !wantOK || response.StatusCode != http.StatusNoContent {
+			t.Fatalf("unexpected Vault projection response %d (want success: %t)", response.StatusCode, wantOK)
+		}
+	}
+	request(clientTLS, true)
+	anonymous := clientTLS.Clone()
+	anonymous.Certificates = nil
+	request(anonymous, false)
+	wrongClient := testCert(t, x509.ExtKeyUsageClientAuth)
+	untrusted := clientTLS.Clone()
+	untrusted.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &wrongClient, nil }
+	request(untrusted, false)
+	unavailable.Store(true)
+	request(clientTLS, false)
+	unavailable.Store(false)
+	request(clientTLS, true)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPrivateHandshakeCannotHoldShutdown(t *testing.T) {
 	s, listeners, _, privateTLS := testServer(t, &drainAuthority{}, healthy, healthy)
 	s.config.ShutdownTimeout = time.Second

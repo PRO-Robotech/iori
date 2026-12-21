@@ -31,7 +31,7 @@ OWNER = "kaname-publication-owner"
 MODEL_DATABASE = "kaname-model-database"
 AUTHORITY_DELIVERY = "kaname-authority-delivery"
 MODEL_PROFILE = "kaname-model-installation/v1"
-KANAME_IMAGE = "fixture.test/kaname@sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
+KANAME_IMAGE = "fixture.test/kaname@sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
 PROFILE = "kaname.cloud/publication-profile"
 FINGERPRINT = "kaname.cloud/publication-delivery-fingerprint"
 PUBLIC_PATH = f"/api/v1/namespaces/{NAMESPACE}/configmaps/"
@@ -308,20 +308,19 @@ data:
             "host all all all reject", "host replication all all reject",
         ])
         initdb = cluster["bootstrap"]["initdb"]
-        self.assertNotIn("postInitApplicationSQL", initdb)
-        name, key = "kaname-publication-reader-bootstrap", "publication-reader.sql"
-        self.assertEqual(initdb["postInitApplicationSQLRefs"], {
-            "configMapRefs": [{"name": name, "key": key}],
-        })
-        script = docs["ConfigMap", name]
-        self.assertEqual(script["metadata"]["namespace"], NAMESPACE)
-        self.assertIs(script["immutable"], True)
-        sql = (CHART / "files" / key).read_text()
-        self.assertEqual(script["data"], {key: sql})
-        self.assertIn("AS $$", sql)
-        self.assertIn("$$;", sql)
-        self.assertIn("GRANT EXECUTE ON FUNCTION public.kaname_installation_database_identity()", sql)
-        self.assertIn("REVOKE TEMPORARY ON DATABASE kaname FROM PUBLIC", sql)
+        self.assertEqual(set(initdb), {"database", "owner", "secret", "dataChecksums", "encoding",
+                                      "localeCollate", "localeCType", "postInitApplicationSQL"})
+        self.assertEqual(initdb["postInitApplicationSQL"], ["REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC"])
+        self.assertNotIn(("ConfigMap", "kaname-publication-reader-bootstrap"), docs)
+        reader = docs["DatabaseRole", "kaname-postgres-publication-reader"]["spec"]
+        self.assertEqual(reader, {"cluster": {"name": "kaname-postgres"}, "name": "kaname_publication_reader",
+                                  "login": True, "inherit": False, "superuser": False, "createdb": False,
+                                  "createrole": False, "password": {"mode": "setNull"},
+                                  "databaseRoleReclaimPolicy": "retain"})
+        permissions = docs["Database", "kaname-postgres-database"]["spec"]["permissions"]
+        self.assertIn({"name": reader["name"], "type": "grant"}, permissions["connect"])
+        self.assertIn({"name": "public", "type": "revoke"}, permissions["temporary"])
+        self.assertFalse(any(entry["name"] == reader["name"] for entry in permissions["temporary"]))
         authority = docs["ConfigMap", AUTHORITY_DELIVERY]["data"]
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             self.assertEqual(authority[name], (DEPLOY / "kaname" / name).read_text())

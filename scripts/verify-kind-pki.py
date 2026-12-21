@@ -376,7 +376,9 @@ def verify_openbao_serving_ca_access(read):
     subject = {"kind": "ServiceAccount", "name": OPENBAO_CONTROLLER, "namespace": MANAGED_ISSUER_NAMESPACE}
     grants = (
         ("ClusterRole", "openbao-public-ca-namespaces", None, "namespaces",
-         ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
+         ["prt-cnpg", "prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
+        ("ClusterRole", "openbao-certificate-publication-namespaces", None, "namespaces",
+         ["prt-oci-publish"], ["get"]),
         ("Role", OPENBAO_SERVING_CA, MANAGED_ISSUER_NAMESPACE, "secrets",
          [OPENBAO_SERVING_CA], ["create", "get", "patch"]),
     )
@@ -426,6 +428,40 @@ def verify_openbao_serving_ca(read, objects, public):
     print(f"PASS {namespace}/{name} uses {OPENBAO_SERVING_CA} with the projected CA and named controller permissions")
 
 
+def verify_issuer_connections(issuers, data):
+    endpoint = "https://openbao.prt-openbao.svc.cluster.local"
+    transport = base64.b64encode(data["openbao-server.ca.crt"].encode("ascii")).decode("ascii")
+    local = {
+        (MANAGED_ISSUER_NAMESPACE, "iori-kind-selfsigned"): {"selfSigned": {}},
+        (MANAGED_ISSUER_NAMESPACE, "iori-kind-openbao-ca"): {"ca": {"secretName": "iori-kind-openbao-ca"}},
+    }
+    count = 0
+    for address, issuer in sorted(issuers.items()):
+        namespace, name = address
+        spec = issuer["spec"]
+        if address in local:
+            require(spec == local[address], f"{namespace}/{name}: unexpected bootstrap Issuer")
+            continue
+        # Only the OpenBao server renews over the bootstrap listener. Public
+        # CA references are local to prt-openbao. Other namespaces pin the PEM.
+        trust = {"caBundle": transport}
+        port = 8200
+        if namespace == MANAGED_ISSUER_NAMESPACE:
+            serving = name == "bao-openbao-server"
+            port = 8215 if serving else 8200
+            secret = "openbao-tls" if serving else OPENBAO_SERVING_CA
+            trust = {"caBundleSecretRef": {"name": secret, "key": "ca.crt"}}
+        vault = spec.get("vault", {})
+        auth = {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name, "serviceAccountRef": {"name": name}}}
+        # The profile digest binds path and certificate subjects, including
+        # on-demand database issuers that have no current Certificate.
+        require(set(spec) == {"vault"} and "path" in vault and
+                vault == {"path": vault["path"], "server": f"{endpoint}:{port}", "auth": auth, **trust},
+                f"{namespace}/{name}: unexpected Vault Issuer transport or identity")
+        count += 1
+    print(f"PASS {count} system Vault Issuer endpoints, CA bindings and Kubernetes identities")
+
+
 def verify(objects, requests, public, managed=None):
     system = KIND["verify_installed_certificates"](objects, managed, database=True)
     require(public.get("immutable") is True, "mutable OpenBao PKI")
@@ -437,6 +473,7 @@ def verify(objects, requests, public, managed=None):
     for obj in system:
         m = obj["metadata"]
         (certs if obj["kind"] == "Certificate" else issuers)[m["namespace"], m["name"]] = obj
+    verify_issuer_connections(issuers, data)
     signed = current_requests(requests)
     leaves, authorities, key_set, count = {}, {}, {public_key(root)}, Counter()
     for (ns, name), cert in sorted(certs.items()):
@@ -922,7 +959,8 @@ def verify_native_admission_bundles(read, root):
     KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"),
                                      native_cnpg_ingress=KIND["installed_cnpg_ingress_policy"](read))
     KIND["verify_cnpg_admission"](read, root.public_bytes(Encoding.PEM).decode("ascii"))
-    print("PASS OpenBao CA injected into all seven Iori admission routes")
+    count = sum(len(paths) for paths in KIND["ADMISSION_PATHS"].values())
+    print(f"PASS OpenBao CA injected into all {count} Iori admission routes and verified for CNPG")
 
 
 def verify_iori_listeners(kube, read, leaves, root):

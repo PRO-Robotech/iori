@@ -1,0 +1,108 @@
+{
+  "allReleasesDeployed": false,
+  "archive": "74e04898ffc585631c7cbb7d70e84aec0a5c25d856a6d14530e5b1e3ca75cdf5",
+  "bundles.trust.cert-manager.io": {
+    "pending": [],
+    "ready": 29,
+    "total": 29
+  },
+  "certificates.cert-manager.io": {
+    "pending": [],
+    "ready": 41,
+    "total": 41
+  },
+  "ci": 50891968658,
+  "cluster": "iam-rollout",
+  "clusters.postgresql.cnpg.io": {
+    "pending": [],
+    "ready": 1,
+    "total": 1
+  },
+  "kindUID": "c1e5a2a4-c3cd-4da3-af92-6ceeb3e5315c",
+  "releases": [
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "finish": "2026-12-21T23:30:55+03:00",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": 1,
+      "start": "2026-12-21T23:30:41+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "finish": "2026-12-21T23:31:08+03:00",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": 1,
+      "start": "2026-12-21T23:30:59+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "finish": "2026-12-21T23:59:47+03:00",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": 1,
+      "start": "2026-12-21T23:54:50+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cnpg-0.2.0",
+      "finish": "2026-12-22T00:00:23+03:00",
+      "name": "cnpg",
+      "namespace": "prt-cnpg",
+      "revision": 1,
+      "start": "2026-12-21T23:59:50+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-zot-0.2.0",
+      "finish": "2026-12-22T00:00:42+03:00",
+      "name": "zot",
+      "namespace": "prt-zot",
+      "revision": 1,
+      "start": "2026-12-22T00:00:27+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-envoy-0.2.0",
+      "finish": "2026-12-22T00:01:24+03:00",
+      "name": "envoy",
+      "namespace": "prt-envoy",
+      "revision": 1,
+      "start": "2026-12-22T00:00:46+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-observability-0.2.0",
+      "finish": "2026-12-22T00:02:32+03:00",
+      "name": "iori-observability",
+      "namespace": "prt-observability",
+      "revision": 1,
+      "start": "2026-12-22T00:01:28+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kyverno-0.2.0",
+      "finish": "2026-12-22T00:03:10+03:00",
+      "name": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "revision": 1,
+      "start": "2026-12-22T00:02:36+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kaname-0.2.0",
+      "finish": "2026-12-22T00:13:16+03:00",
+      "name": "kaname",
+      "namespace": "prt-kaname",
+      "revision": 1,
+      "start": "2026-12-22T00:03:14+03:00",
+      "status": "failed"
+    }
+  ],
+  "source": "bd08ef2c7b62d6cd4efd61a1f89c875310a2fb2b",
+  "timestamp": "2026-12-22T00:15:18+03:00",
+  "tree": "38e2b93a50b214afe48b7e8c740372728cc409e7"
+}

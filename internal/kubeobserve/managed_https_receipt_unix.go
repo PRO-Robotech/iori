@@ -9,20 +9,10 @@ import (
 	"os"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
-func lockManagedHTTPSReceipt(directory, name string) (func(), error) {
-	dir, err := trustedfile.OpenDirectory(directory)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
+func lockManagedHTTPSReceipt(dir *os.File, name string) (func(), error) {
 	var stat unix.Stat_t
-	if unix.Fstat(int(dir.Fd()), &stat) != nil || int(stat.Uid) != os.Geteuid() || stat.Mode&0777 != 0700 {
-		return nil, ErrManagedHTTPSReceipt
-	}
 	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err

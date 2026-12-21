@@ -57,6 +57,9 @@
 {{- $databasePins := list "iori-proxy-to-database-metadata-client" "iori-controller-database-provider-server" "d5-lease-server" -}}
 {{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
   {{- $databasePins = append $databasePins "iori-proxy-server" -}}
+  {{- if include "iori.nativeJobsEnabled" $root -}}
+    {{- $sources = append $sources (include "iori.migrationApprovalPublicKeySource" $root | mustFromJson) -}}
+  {{- end -}}
 {{- end -}}
 {{- range $name, $roles := dict "iori-certificates-public" $clientPins "iori-d5-certificates-public" $databasePins -}}
   {{- $items := list -}}

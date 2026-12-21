@@ -49,6 +49,13 @@ type catalogEntry struct {
 	projectEnrollments   []vaultgrant.ProjectProjectionScope
 }
 
+const (
+	errHumanProjectionScopesUnavailable projectionUnavailableError = "read human projection scopes via Iori API: unavailable"
+
+	// ErrNativeWorkloadCandidatesUnavailable identifies a failed Iori API candidate read.
+	ErrNativeWorkloadCandidatesUnavailable projectionUnavailableError = "read native workload candidates via Iori API: unavailable"
+)
+
 // catalogChange carries a reason from two validated observations to the reconciler.
 type catalogChange string
 

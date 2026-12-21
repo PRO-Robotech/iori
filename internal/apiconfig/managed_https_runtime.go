@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -85,7 +86,17 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 	if err := identity.CheckServiceAccount(ctx, cert.Namespace, cert.Name, kubeobserve.UID(cert.UID)); err != nil {
 		return nil, errors.New("managed HTTPS requires the current installed cert-manager identity")
 	}
-	receipts, err := kubeobserve.OpenManagedHTTPSReceipts(cfg.StateDirectory)
+	var receipts *kubeobserve.ManagedHTTPSReceipts
+	var openJournal func(string) (*os.File, error)
+	if cfg.StateVolume != "" {
+		if cfg.journal == nil {
+			return nil, errors.New("managed HTTPS requires the locked controller journal")
+		}
+		openJournal = cfg.journal.OpenPrivateDirectory
+		receipts, err = kubeobserve.OpenManagedHTTPSReceiptsAt(cfg.StateDirectory, openJournal)
+	} else {
+		receipts, err = kubeobserve.OpenManagedHTTPSReceipts(cfg.StateDirectory)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +108,7 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 		return nil, err
 	}
 	guard, err := nativeadmission.NewManagedHTTPSAdmission(nativeadmission.ManagedHTTPSAdmissionConfig{
-		ClusterID: profile.ClusterID, InstallationID: profile.InstallationID, StateDirectory: cfg.StateDirectory,
+		ClusterID: profile.ClusterID, InstallationID: profile.InstallationID, StateDirectory: cfg.StateDirectory, OpenJournal: openJournal,
 		Writer: actor, WriterCredential: w.effectCredential, ReadAudit: readAudit,
 		ResolveAuthorizedRoute: authority.admittedRoute, ResolveAuthorizedUpdate: authority.admittedUpdate,
 		CheckWorkload: observer.VerifyCreateWorkload,

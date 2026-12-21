@@ -576,3 +576,42 @@ func marshalManagedHTTPSFixture(t *testing.T, value any) []byte {
 	}
 	return raw
 }
+
+func TestManagedHTTPSRuntimeUsesLockedControllerVolume(t *testing.T) {
+	for _, mode := range []string{"enrolled", "omitted", "mismatched", "closed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newManagedHTTPSRuntimeFixture(t)
+			f.config.StateVolume = protectedFixtureDir(t)
+			if err := os.Chmod(f.config.StateVolume, 0770); err != nil {
+				t.Fatal(err)
+			}
+			journal, err := assignmentcontroller.OpenJournalVolume(f.config.StateVolume)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.config.journal = journal
+			f.config.StateDirectory = f.config.StateVolume + "/journal"
+			if mode == "closed" {
+				if err := journal.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				defer journal.Close()
+			}
+			switch mode {
+			case "omitted":
+				f.config.journal = nil
+			case "mismatched":
+				f.config.StateDirectory = protectedFixtureDir(t)
+			}
+			server, err := f.workload.openNativeWorkloadAdmission(f.config, nil)
+			if mode == "enrolled" {
+				if err != nil || server == nil || f.workload.managedHTTPS() == nil {
+					t.Fatalf("open controller admission on a volume with fsGroup: %v", err)
+				}
+			} else if err == nil || server != nil || f.workload.managedHTTPS() != nil {
+				t.Fatalf("%s journal accepted: %v", mode, err)
+			}
+		})
+	}
+}

@@ -56,7 +56,7 @@ RETIRED_INSTALL_JOBS = (
     "iori-kind-key-projection", "iori-kind-identity", "iori-kind-admission-client", "iori-api-oauth-",
     "openbao-authorization-controller", "iori-launch-publisher",
 )
-KANAME_NATIVE_DIGEST = "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
+KANAME_NATIVE_DIGEST = "sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
 OPENBAO_AGENT_DIGEST = "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
@@ -3100,11 +3100,20 @@ def verify_admission_control_plane(pods, daemonsets):
 
 
 def verify_admission_network(policy):
-    labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
-    require(policy.get("podSelector") == {"matchLabels": labels} and "Ingress" in policy.get("policyTypes", []) and
-            policy.get("ingress") == [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
-                                      "ports": [{"protocol": "TCP", "port": 9444}]}],
-            "expected the Kind node /32 on the controller admission port only")
+    def selector(name):
+        return {"matchLabels": {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}}
+
+    require(policy.get("podSelector") == selector("iori-controller") and
+            sorted(policy.get("policyTypes", [])) == ["Egress", "Ingress"],
+            "expected the Iori controller ingress and egress policy")
+    # The installed database profile exposes two distinct listeners. The node
+    # must never reach the database directory through the webhook rule.
+    admission = {"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+                 "ports": [{"protocol": "TCP", "port": 9444}]}
+    directory = {"from": [{"podSelector": selector(name)} for name in ("iori-api", "iori-proxy")],
+                 "ports": [{"protocol": "TCP", "port": 20443}]}
+    require(policy.get("ingress") == [admission, directory],
+            "expected Kind node /32 only on admission and Iori API and proxy only on the database directory")
 
 
 # These are the exact policy specs rendered by the packaged Helm chart.
@@ -3559,7 +3568,7 @@ class Acceptance:
         self.phase("verify the public gateway replicas, sealed OAuth receipts and accepted TLS routes")
         verify_public_gateway(self)
 
-        self.phase("verify cert-manager injection on all six admission routes and server-only TLS")
+        self.phase("verify cert-manager injection on all Iori and CNPG admission routes and server-only TLS")
         verify_admission_transport(self)
         self.phase("verify the installed managed HTTPS issuer admission policies and Deny bindings")
         verify_managed_https_issuer_admission(self)

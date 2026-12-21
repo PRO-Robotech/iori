@@ -1,0 +1,174 @@
+{
+  "allReleasesDeployed": true,
+  "bundles.trust.cert-manager.io": {
+    "pending": [],
+    "ready": 29,
+    "total": 29
+  },
+  "certificates.cert-manager.io": {
+    "pending": [],
+    "ready": 97,
+    "total": 97
+  },
+  "cleanAcceptance": false,
+  "cluster": "iam-rollout",
+  "clusters.postgresql.cnpg.io": {
+    "pending": [],
+    "ready": 2,
+    "total": 2
+  },
+  "controllerAndAPISource": "219e5e495c4d9aaeec2415a84689d786b4def20c",
+  "diagnosticOnly": true,
+  "diagnosticRecordSHA256": "ef113d198153055bffe623f25749337f3b4923f2220cf5df70999ddc2576701d",
+  "evidenceScope": "Helm repairs on the same disposable Kind cluster. Multiple revisions and mixed image sources exclude this run from release acceptance.",
+  "initialArchive": "74e04898ffc585631c7cbb7d70e84aec0a5c25d856a6d14530e5b1e3ca75cdf5",
+  "initialCI": 50891968658,
+  "initialSource": "bd08ef2c7b62d6cd4efd61a1f89c875310a2fb2b",
+  "kindUID": "c1e5a2a4-c3cd-4da3-af92-6ceeb3e5315c",
+  "persistentVolumeClaimsBound": 10,
+  "platformPodsReadyAfterHelmTests": 38,
+  "postTestReadback": "2026-12-22T01:38:07+03:00",
+  "priorContainerRestarts": {
+    "prt-iori/iori-proxy-7b6d8bc486-swt44": 3
+  },
+  "readOnlyStartupDiagnostics": {
+    "checks": [
+      "no installation Jobs",
+      "API migrations",
+      "probe isolation",
+      "Kyverno startup",
+      "platform keys",
+      "Kaname publication",
+      "Kaname federation",
+      "admin v80 package",
+      "Zot carrier",
+      "certificate inventory",
+      "gateway Pod",
+      "gateway receipts",
+      "gateway routes",
+      "admission transport",
+      "HTTPS policies",
+      "admission readiness"
+    ],
+    "finishedAt": "2026-12-22T01:40:40+03:00",
+    "userScenariosRun": false,
+    "verifierSHA256": "bb93aae5d954929eafdd1a1b364785874d376c1ffefbee352b75eb02ab68ac26"
+  },
+  "releases": [
+    {
+      "chart": "iori-oci-publish-0.2.0",
+      "name": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cnpg-0.2.0",
+      "name": "cnpg",
+      "namespace": "prt-cnpg",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-envoy-0.2.0",
+      "name": "envoy",
+      "namespace": "prt-envoy",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-0.2.0",
+      "name": "iori",
+      "namespace": "prt-iori",
+      "revision": 7,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kyverno-0.2.0",
+      "name": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-observability-0.2.0",
+      "name": "iori-observability",
+      "namespace": "prt-observability",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kaname-0.2.0",
+      "name": "kaname",
+      "namespace": "prt-kaname",
+      "revision": 3,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": 1,
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-zot-0.2.0",
+      "name": "zot",
+      "namespace": "prt-zot",
+      "revision": 1,
+      "status": "deployed"
+    }
+  ],
+  "startupRepairs": [
+    "Kaname publication writer receipt after environment withdrawal migration",
+    "Job proof and WAL inventory, projected Kubernetes CA and callback trust",
+    "Managed HTTPS journal on fsGroup storage and database assignment startup"
+  ],
+  "succeededHelmTests": [
+    "iori-openbao-https-health",
+    "iori-zot-anonymous-authentication",
+    "iori-zot-carrier-read",
+    "iori-kyverno-admission-controller-metrics",
+    "iori-kyverno-cleanup-controller-liveness",
+    "iori-kyverno-cleanup-controller-metrics",
+    "iori-kyverno-cleanup-controller-readiness",
+    "iori-kyverno-reports-controller-metrics"
+  ],
+  "timestamp": "2026-12-22T01:30:04+03:00",
+  "tlsDiagnostics": {
+    "checks": [
+      "sealed OpenBao trust catalogue and Helm trust plan, 29 Bundles and 73 exact ConfigMaps",
+      "97 system Vault Issuer endpoints, CA bindings and Kubernetes identities",
+      "96 signed requests, 96 distinct keys, 24 intermediates, 94 OpenBao leaves and 2 bootstrap certificates",
+      "prt-openbao/bao-managed-https-issuer-client uses openbao-serving-ca with the projected CA and named controller permissions",
+      "trust-manager Ready Issuer and Certificate, validating webhook CA and live Service TLS",
+      "openbao.prt-openbao.svc.cluster.local TLSv1.3 /v1/sys/health 200",
+      "zot.prt-zot.svc.cluster.local TLSv1.3 /readyz 200",
+      "zot.prt-zot.svc.cluster.local TLSv1.3 /v2/_catalog 401",
+      "zot.prt-zot.svc.cluster.local TLSv1.3 /v2/ 401",
+      "21 Iori pod TLS listeners",
+      "OpenBao CA injected into all 9 Iori admission routes and verified for CNPG",
+      "managed HTTPS issuer client identity and private credential mount",
+      "vlsingle-iori-observability.prt-observability.svc:9428 TLSv1.3 /health 200, issued tls-victoria-logs-server",
+      "vmsingle-iori-observability.prt-observability.svc:8428 TLSv1.3 /health 200, issued tls-victoria-metrics-server",
+      "kubelet TLS and cAdvisor CPU, working memory and start times for 3 current Pods",
+      "3 CNPG HTTPS exporters, fresh vmagent scrapes and primary/replica metrics in VMSingle"
+    ],
+    "finishedAt": "2026-12-22T01:36:58+03:00",
+    "verifierSHA256": "da4dbc78404bed3862e552bb2fb49322d81063512cdf3c404a23e4edf3e23cf0"
+  }
+}

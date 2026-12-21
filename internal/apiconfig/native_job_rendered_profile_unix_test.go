@@ -19,7 +19,14 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 	if dir == "" {
 		t.Skip("requires the fixture's rendered Job profiles")
 	}
-	controller := readNativeJobRenderedProfile[assignmentControllerConfig](t, dir, "controller", nil)
+	controllerPins := publicPinFixture(22)
+	controllerPins[publicPinJobOwner] = publicPinFixture(23)[publicPinWorkloadOwner]
+	controller := readNativeJobRenderedProfile(t, dir, "controller", func(cfg *assignmentControllerConfig, raw []byte) error {
+		return cfg.installedPublicReferences().resolveWithLoader(raw, func() (map[string]string, error) { return controllerPins, nil })
+	})
+	if err := controller.validateEffectOwnerControls(); err != nil {
+		t.Fatal(err)
+	}
 	if controller.AccountTemplate == nil || controller.AccountTemplate.InstallationWorkload == nil {
 		t.Fatal("controller did not receive its installation workload")
 	}
@@ -191,7 +198,16 @@ func TestNativeJobRenderedProfilesWithCNPGWorkloadObservations(t *testing.T) {
 	if dir == "" {
 		t.Skip("requires the fixture's rendered CNPG workload profile")
 	}
-	api := readNativeJobRenderedProfile[Config](t, dir, "fence-infrastructure-cnpg", nil)
+	pins := publicPinFixture(22)
+	otherPins := publicPinFixture(23)
+	pins[publicPinDatabaseProvider] = otherPins[publicPinAPICaller]
+	pins[publicPinJobOwner] = otherPins[publicPinWorkloadOwner]
+	api := readNativeJobRenderedProfile(t, dir, "fence-infrastructure-cnpg", func(cfg *Config, raw []byte) error {
+		return cfg.installedPublicReferences().resolveWithLoader(raw, func() (map[string]string, error) { return pins, nil })
+	})
+	if directory := api.DatabaseEnrollmentDirectory; directory == nil || directory.WriterSPKISHA256 != pins[publicPinControllerCaller] {
+		t.Fatal("rendered database enrollment did not resolve the installed assignment writer pin")
+	}
 	scope, err := api.workloadObservationScope()
 	if err != nil || api.CNPGKindWriterFence == nil || scope.Node != api.CNPGKindWriterFence.ControlPlaneNode {
 		t.Fatalf("database and workload controllers do not agree on the installed node: %v", err)

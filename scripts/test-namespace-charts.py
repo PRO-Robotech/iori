@@ -846,22 +846,21 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
 
-    def test_kaname_package_bootstraps_the_publication_reader_from_sql_file(self):
+    def test_kaname_package_reconciles_the_publication_reader(self):
         docs = self.render("kaname", values={"kaname": {"image": IMAGE}})
         initdb = docs["Cluster", "kaname-postgres"]["spec"]["bootstrap"]["initdb"]
-        self.assertNotIn("postInitApplicationSQL", initdb)
-        name, key = "kaname-publication-reader-bootstrap", "publication-reader.sql"
-        self.assertEqual(initdb["postInitApplicationSQLRefs"], {
-            "configMapRefs": [{"name": name, "key": key}],
-        })
-        config = docs["ConfigMap", name]
-        self.assertIs(config["immutable"], True)
-        self.assertEqual(config["metadata"]["namespace"], "prt-kaname")
-        self.assertNotIn("helm.sh/hook", config["metadata"].get("annotations", {}))
-        sql = (SOURCE / "deploy/platform/kaname/files" / key).read_bytes()
-        self.assertEqual({key: sql}, {name: value.encode() for name, value in config["data"].items()})
-        self.assertIn(b"AS $$", sql)
-        self.assertIn(b"$$;", sql)
+        self.assertEqual(set(initdb), {"database", "owner", "secret", "dataChecksums", "encoding",
+                                      "localeCollate", "localeCType", "postInitApplicationSQL"})
+        self.assertEqual(initdb["postInitApplicationSQL"], ["REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC"])
+        self.assertNotIn(("ConfigMap", "kaname-publication-reader-bootstrap"), docs)
+        reader = docs["DatabaseRole", "kaname-postgres-publication-reader"]["spec"]
+        self.assertEqual(reader["name"], "kaname_publication_reader")
+        self.assertEqual(reader["password"], {"mode": "setNull"})
+        self.assertNotIn("inRoles", reader)
+        permissions = docs["Database", "kaname-postgres-database"]["spec"]["permissions"]
+        self.assertIn({"name": reader["name"], "type": "grant"}, permissions["connect"])
+        self.assertIn({"name": "public", "type": "revoke"}, permissions["temporary"])
+        self.assertFalse(any(entry["name"] == reader["name"] for entry in permissions["temporary"]))
 
     def test_acceptance_binds_the_native_kaname_receipt_to_the_live_helm_release(self):
         self.iori_inputs()
@@ -2228,14 +2227,17 @@ class NamespaceChartTests(unittest.TestCase):
                 with archive.extractfile(prefix + store + ".sql") as content:
                     self.assertEqual(content.read(), b"\n".join((root / name).read_bytes() for name in parts))
 
-    def publish_native_job_key(self):
-        # Mirror the immutable public record established by OpenBao. Keep the
-        # default fixture empty so enabling Jobs without a key still fails.
+    def install_job_controller(self):
         self.server.documents["/api/v1/namespaces/kube-system/serviceaccounts/job-controller"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "kube-system", "name": "job-controller",
                          "uid": "5109bf52-d02b-4af5-be60-bf6cefe901b5"},
         }
+
+    def publish_native_job_key(self):
+        # Mirror the immutable public record established by OpenBao. Keep the
+        # default fixture empty so enabling Jobs without a key still fails.
+        self.install_job_controller()
         name = "openbao-native-job-public"
         public = base64.urlsafe_b64encode(sha256(b"native-job-owner").digest()).decode().rstrip("=")
         self.server.documents["/api/v1/namespaces/prt-openbao/configmaps/" + name] = publication(

@@ -36,19 +36,6 @@
                   (empty .Values.kaname.repository.postgres.slaveUrl)) -}}
     {{- fail "Kind Kaname requires the installation PostgreSQL host, database and verify-full TLS" -}}
   {{- end -}}
-{{- $readerBootstrap := "kaname-publication-reader-bootstrap" -}}
----
-# CNPG passes inline SQL in the container command. Kubelet reduces each
-# double dollar there to one. Keep the SQL file intact through the volume.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $readerBootstrap }}
-  namespace: {{ .Release.Namespace }}
-immutable: true
-data:
-  publication-reader.sql: |
-{{ required "missing publication reader bootstrap SQL" (.Files.Get "files/publication-reader.sql") | indent 4 }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -81,10 +68,8 @@ spec:
       encoding: UTF8
       localeCollate: en_US.utf8
       localeCType: en_US.utf8
-      postInitApplicationSQLRefs:
-        configMapRefs:
-          - name: {{ $readerBootstrap }}
-            key: publication-reader.sql
+      postInitApplicationSQL:
+        - REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC
   postgresql:
     pg_ident:
       - kaname_writer kaname_runtime kaname_role_writer

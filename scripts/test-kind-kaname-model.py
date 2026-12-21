@@ -2,7 +2,7 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Test the pinned Kaname OCI migrator and Iori reader on disposable PostgreSQL 16."""
+"""Test the pinned Kaname OCI migrator, server startup and Iori reader on PostgreSQL 16."""
 
 import argparse
 from contextlib import contextmanager
@@ -41,9 +41,10 @@ MIGRATOR_MEMBER = "usr/local/bin/kaname-migrator"
 PRIOR_HEAD = int(OCI["WITHDRAWAL_MIGRATION"].rsplit(b"/", 1)[1].split(b"_", 1)[0])
 OCI_METADATA_LIMIT = 64 << 10
 MANIFESTS = ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml")
-BOOTSTRAP_SQL = IORI / "deploy/platform/kaname/files/publication-reader.sql"
 ADMIN = "kaname_probe_admin"
 OWNER = "kaname_migrator"
+RUNTIME_LOGIN = "kaname_runtime"
+WRITER_TEST = "TestIoriPublishedRoleWriterStartup"
 WRITER = "kaname_role_writer"
 READER = "kaname_publication_reader"
 LOOPBACK = "127.0.0.1"
@@ -233,7 +234,7 @@ def issue_certificates(root):
         .sign(ca_key, hashes.SHA256())
     )
     certificate_paths(root / "server", ca, ca_key, SERVER_NAME, ExtendedKeyUsageOID.SERVER_AUTH, server=True)
-    for role in (OWNER, WRITER, READER):
+    for role in (OWNER, RUNTIME_LOGIN, WRITER, READER):
         certificate_paths(root / role, ca, ca_key, role, ExtendedKeyUsageOID.CLIENT_AUTH)
 
 
@@ -258,13 +259,16 @@ def configure_postgres(pg_bin, localedef, root):
     ], env=env, timeout=60)
     (data / "pg_hba.conf").write_text(
         f"local all {ADMIN} trust\n"
-        f"hostssl kaname {OWNER} 127.0.0.1/32 cert\n"
+        f"hostssl kaname {OWNER},{RUNTIME_LOGIN} 127.0.0.1/32 cert\n"
         f"hostssl kaname {WRITER} 127.0.0.1/32 cert map=kaname_writer\n"
         f"hostssl kaname {READER} 127.0.0.1/32 cert\n"
         "host all all all reject\n"
         "host replication all all reject\n", encoding="ascii",
     )
-    (data / "pg_ident.conf").write_text(f"kaname_writer {WRITER} {WRITER}\n", encoding="ascii")
+    (data / "pg_ident.conf").write_text(
+        f"kaname_writer {RUNTIME_LOGIN} {WRITER}\n"
+        f"kaname_writer {WRITER} {WRITER}\n", encoding="ascii",
+    )
     with (data / "postgresql.conf").open("a", encoding="ascii") as config:
         config.write(
             f"\nlisten_addresses = '{LOOPBACK}'\n"
@@ -326,12 +330,16 @@ def bootstrap_database(sql, pg_socket, port):
     admin = ["-h", pg_socket, "-p", str(port), "-U", ADMIN]
     sql("Create disposable roles and database", [*admin, "-d", "postgres"],
         "-c", f"CREATE ROLE {OWNER} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE",
-        "-c", "CREATE ROLE kaname_runtime LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE",
-        "-c", f"CREATE ROLE {WRITER} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE",
+        "-c", f"CREATE ROLE {RUNTIME_LOGIN} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD NULL",
+        "-c", f"CREATE ROLE {WRITER} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD NULL",
         "-c", f"CREATE DATABASE kaname OWNER {OWNER}")
     admin += ["-d", "kaname"]
-    sql("Install pinned reader bootstrap", admin, "-f", BOOTSTRAP_SQL,
-        "-c", f"GRANT TEMPORARY ON DATABASE kaname TO kaname_runtime,{WRITER}")
+    sql("Apply the CNPG initdb ACL before role and database reconciliation", admin,
+        "-c", "REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC")
+    reconcile_reader_role(sql, admin)
+    sql("Apply CNPG Database runtime and writer database ACLs", admin,
+        "-c", f"GRANT CONNECT ON DATABASE kaname TO {RUNTIME_LOGIN},{WRITER}",
+        "-c", f"GRANT TEMPORARY ON DATABASE kaname TO {RUNTIME_LOGIN},{WRITER}")
     identity = sql("Confirm database identity", admin, "-c", """
         SELECT control.system_identifier, db.oid
         FROM pg_catalog.pg_control_system() AS control
@@ -348,6 +356,48 @@ def bootstrap_database(sql, pg_socket, port):
     require(profile == "16|UTF8|on|read committed|en_US.utf8|en_US.utf8", "PostgreSQL fixture profile mismatch")
     system_id, database_oid = identity.split("|")
     return admin, {"clusterUID": str(uuid4()), "systemIdentifier": system_id, "databaseOID": database_oid}
+
+
+def reconcile_reader_role(sql, admin):
+    sql("Apply the CNPG DatabaseRole for the reader", admin,
+        "-c", f"CREATE ROLE {READER} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD NULL")
+
+
+def grant_reader_connect(sql, admin):
+    sql("Apply the CNPG Database CONNECT ACL for the reader", admin,
+        "-c", f"GRANT CONNECT ON DATABASE kaname TO {READER}")
+
+
+def check_reader_profile(sql, admin, reader_connection, database):
+    identity = sql("Read direct PostgreSQL identity and certificate login", reader_connection, "-c", """
+        SELECT system_user, current_user, db.oid, control.system_identifier, NOT pg_is_in_recovery(),
+               stat.ssl, stat.client_dn IS NOT NULL
+        FROM pg_catalog.pg_control_system() control
+        JOIN pg_catalog.pg_database db ON db.datname=current_database()
+        JOIN pg_catalog.pg_stat_ssl stat ON stat.pid=pg_backend_pid()
+    """)
+    require(identity == f"cert:CN={READER}|{READER}|{database['databaseOID']}|{database['systemIdentifier']}|t|t|t",
+            f"Unexpected direct PostgreSQL identity or certificate authentication format: {identity}")
+    attributes = sql("Check reader role and built-in function ACL", admin, "-c", f"""
+        SELECT current_setting('server_version'), r.rolcanlogin,
+               NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls OR r.rolinherit),
+               NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid),
+               has_database_privilege(r.oid,'kaname','CONNECT'),
+               has_database_privilege(r.oid,'kaname','TEMPORARY,CREATE'),
+               has_schema_privilege(r.oid,'public','CREATE'),
+               has_function_privilege(r.oid,'pg_catalog.pg_control_system()','EXECUTE'),
+               EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                       WHERE a.grantee=0 AND a.privilege_type='EXECUTE'),
+               to_regprocedure('public.kaname_installation_database_identity()') IS NULL,
+               to_regprocedure('public.kaname_model_installation_public_receipt()') IS NULL
+        FROM pg_roles r CROSS JOIN pg_proc p
+        WHERE r.rolname='{READER}' AND p.oid='pg_catalog.pg_control_system()'::regprocedure
+    """)
+    version, *acl = attributes.split("|")
+    require(acl == ["t", "t", "t", "t", "f", "f", "t", "t", "t", "t"],
+            f"Unexpected reader SQL privileges before Goose: {attributes}")
+    print(f"PASS PostgreSQL {version}: direct catalog query over {identity.split('|', 1)[0]}; default PUBLIC "
+          "EXECUTE on pg_control_system(), no membership, TEMP, CREATE or bootstrap functions", flush=True)
 
 
 def dsn(root, port, user):
@@ -407,7 +457,7 @@ def model_arguments(root, database):
     ]
 
 
-def compile_reader(go, build):
+def compile_probes(go, build, repository):
     env = BASE_ENV | {
         k: os.environ[k] for k in ("HOME", "XDG_CACHE_HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "GOTMPDIR", "GOMAXPROCS")
         if k in os.environ
@@ -418,10 +468,33 @@ def compile_reader(go, build):
     command("Compile Iori reader test", [
         go, "test", "-mod=readonly", "-c", "-o", binary, "./internal/kindidentity",
     ], env=env, cwd=IORI, timeout=600)
-    return binary
+    # Compile the production pool setup from the same Git object and pinned
+    # overlays as the image. Only the test file is added to this empty export.
+    scratch = build / "kaname"
+    scratch.mkdir()
+    source, _ = OCI["prepare_source"](repository, scratch, native_publication=True)
+    target = source / "cmd/kaname/iori_published_writers_test.go"
+    with target.open("xb") as output:
+        output.write((SCRIPTS / "testdata/kaname/published_writers_test.go").read_bytes())
+    writers = build / "kaname-writers.test"
+    command("Compile Kaname server startup test", [
+        go, "test", "-mod=readonly", "-c", "-o", writers, "./cmd/kaname",
+    ], env=env, cwd=source, timeout=600)
+    return binary, writers
 
 
-def reader_case(binary, root, port, database, stage, *, receipt=None):
+def writer_case(binary, root, port):
+    env = BASE_ENV | {
+        "IORI_TEST_KANAME_RUNTIME_DSN": dsn(root, port, RUNTIME_LOGIN),
+        "IORI_TEST_KANAME_DELIVERY": str(root / "delivery"),
+    }
+    _, output = command("Verify published Kaname role-writer startup", [
+        binary, f"-test.run=^{WRITER_TEST}$", "-test.v", "-test.timeout=60s",
+    ], env=env, cwd=root, timeout=70)
+    require(f"--- PASS: {WRITER_TEST} ".encode() in output, "Published writer test did not run")
+
+
+def reader_case(binary, root, port, database, stage, *, receipt=None, refused=False):
     directory = root / READER
     env = BASE_ENV | {
         "IORI_TEST_KANAME_READER_DIR": str(directory),
@@ -429,6 +502,8 @@ def reader_case(binary, root, port, database, stage, *, receipt=None):
         "IORI_TEST_KANAME_SYSTEM_ID": database["systemIdentifier"],
         "IORI_TEST_KANAME_DATABASE_OID": database["databaseOID"],
     }
+    if refused:
+        env["IORI_TEST_KANAME_REFUSED"] = "1"
     if receipt is not None:
         (directory / "native-receipt.json").write_bytes(receipt)
         env["IORI_TEST_KANAME_SEALED"] = "1"
@@ -478,14 +553,28 @@ def model_evidence(sql, admin):
     """))
 
 
-def run_fixture(root, migrator, migration_head, pg_bin, localedef, binary):
+def run_fixture(root, migrator, migration_head, pg_bin, localedef, binary, writers):
     issue_certificates(root)
     data, pg_socket, env = configure_postgres(pg_bin, localedef, root)
     sql = partial(psql, pg_bin, env)
     with postgres(pg_bin, data, pg_socket, env) as port:
         admin, database = bootstrap_database(sql, pg_socket, port)
         owner_env = BASE_ENV | {"MIGRATOR_DSN": dsn(root, port, OWNER)}
+        owner = ["-d", owner_env["MIGRATOR_DSN"]]
+        reader = ["-d", dsn(root, port, READER)]
         args = model_arguments(root, database)
+        command("Reader login without CONNECT is rejected on PostgreSQL", [
+            pg_bin / "psql", "-X", "-w", "-qAt", *reader, "-c", "SELECT 1",
+        ], env=env, expected_error='permission denied for database "kaname"')
+        reader_case(binary, root, port, database, "before Database.permissions grants reader CONNECT", refused=True)
+        grant_reader_connect(sql, admin)
+        sql("Grant explicit unwanted TEMP to reader", admin, "-c", f"GRANT TEMPORARY ON DATABASE kaname TO {READER}")
+        require(sql("Check the reader can start a session with unwanted TEMP", reader, "-c",
+                    "SELECT has_database_privilege(current_database(),'TEMPORARY')") == "t",
+                "Reader TEMP check did not exercise a connected role")
+        reader_case(binary, root, port, database, "connected reader has an explicit unwanted TEMP grant", refused=True)
+        sql("Restore the expected reader ACL", admin, "-c", f"REVOKE TEMPORARY ON DATABASE kaname FROM {READER}")
+        check_reader_profile(sql, admin, reader, database)
         reader_case(binary, root, port, database, "before Goose")
 
         projection = root / "publication-state"
@@ -507,11 +596,33 @@ def run_fixture(root, migrator, migration_head, pg_bin, localedef, binary):
                 "Rejected startup changed incomplete PostgreSQL evidence or created a receipt")
         print("PASS initial startup refused incomplete Goose schema without a write", flush=True)
 
-        command("Apply Goose migrations", [migrator, "up"], env=owner_env, cwd=root, timeout=180)
+        sql("Delay reader reconciliation", admin, "-c", f"REVOKE CONNECT ON DATABASE kaname FROM {READER}",
+            "-c", f"DROP ROLE {READER}")
+        command("Require reader before Iori migration can commit", [migrator, "up"], env=owner_env, cwd=root,
+                timeout=180, expected_error='role "kaname_publication_reader" does not exist (SQLSTATE 42704)')
+        require(incomplete_model_schema(sql, admin) == incomplete, "Failed migration left schema or ledger changes")
+        print("PASS embedded Goose migration rolled back on missing Iori reader role (SQLSTATE 42704)", flush=True)
+        reconcile_reader_role(sql, admin)
+        grant_reader_connect(sql, admin)
+        command("Retry Goose migrations with the reconciled reader", [migrator, "up"], env=owner_env, cwd=root,
+                timeout=180)
         head = sql("Confirm Goose migration head", admin, "-c",
                    "SELECT max(version_id) FROM public.goose_db_version WHERE is_applied")
         require(head == str(migration_head), "Unexpected Goose migration head")
         reader_case(binary, root, port, database, "after Goose, before FULL")
+        require(sql("Check receipt before FULL", reader, "-c",
+                    "SELECT public.kaname_model_installation_public_receipt() IS NULL") == "t",
+                "Receipt was issued before FULL")
+        privileges = sql("Check application isolation", admin, "-c", f"""
+            SELECT has_schema_privilege('{READER}','kaname','USAGE'),
+                   has_table_privilege('{READER}','kaname.model_installation_claim','SELECT'),
+                   has_function_privilege('{READER}','public.kaname_model_installation_public_receipt()','EXECUTE'),
+                   has_function_privilege('{READER}','public.kaname_model_installation_public_receipt()','EXECUTE WITH GRANT OPTION'),
+                   has_function_privilege('kaname_runtime','public.kaname_model_installation_public_receipt()','EXECUTE'),
+                   has_function_privilege('{WRITER}','public.kaname_model_installation_public_receipt()','EXECUTE')
+        """)
+        require(privileges == "f|f|t|f|f|f", f"Unexpected receipt ACL: {privileges}")
+        print("PASS explicit receipt EXECUTE for reader; no application schema, table or grant-option access", flush=True)
 
         _, receipt = command("Start and publish the initial FULL model", startup,
                              env=apply_env, cwd=root, timeout=240)
@@ -527,6 +638,16 @@ def run_fixture(root, migrator, migration_head, pg_bin, localedef, binary):
                 and published["claim"]["delivery_digest"] == installed["deliveryDigest"],
                 "Initial startup receipt differs from the durable PostgreSQL origin and delivery claim")
         reader_case(binary, root, port, database, "after FULL publication", receipt=receipt)
+        no_receipt = "SELECT public.kaname_model_installation_public_receipt() IS NULL"
+        require(sql("Reject owner session", owner, "-c", no_receipt) == "t", "Receipt admitted the owner login")
+        require(sql("Reject non-certificate reader session", admin, "-c",
+                    f"SET SESSION AUTHORIZATION {READER}; {no_receipt}") == "t", "Receipt admitted a socket login")
+        print("PASS FULL receipt rejects owner login and non-TLS reader session", flush=True)
+        function = "public.kaname_model_installation_public_receipt()"
+        sql("Revoke public receipt execution from reader", owner, "-c", f"REVOKE EXECUTE ON FUNCTION {function} FROM {READER}")
+        reader_case(binary, root, port, database, "FULL receipt EXECUTE revoked", refused=True)
+        sql("Restore reader receipt execution", owner, "-c", f"GRANT EXECUTE ON FUNCTION {function} TO {READER}")
+        reader_case(binary, root, port, database, "FULL receipt EXECUTE restored", receipt=receipt)
 
         state_file.write_bytes(go_json({"phase": "sealed", "database": database}))
         command("Reject sealed startup without receipt.json", startup, env=owner_env, cwd=root, timeout=10,
@@ -549,12 +670,18 @@ def run_fixture(root, migrator, migration_head, pg_bin, localedef, binary):
                 "Sealed restart changed the original receipt or PostgreSQL installation evidence")
         print("PASS sealed startup confirmed the original receipt without a write", flush=True)
 
+        writer_case(writers, root, port)
+        require(model_evidence(sql, admin) == published, "Server startup changed model publication evidence")
+        print("PASS sealed FULL startup with runtime certificate and separate role-writer login", flush=True)
+
         command("Withdraw FULL model", [migrator, "authority-bundle", "close"],
                 env=owner_env, cwd=root, timeout=60)
         withdrawn = model_evidence(sql, admin)
         require(withdrawn["origin"] == published["origin"] and withdrawn["claim"] == published["claim"],
                 "FULL withdrawal changed the durable PostgreSQL origin or delivery claim")
         reader_case(binary, root, port, database, "after FULL withdrawal")
+        require(sql("Check receipt after withdrawal", reader, "-c", no_receipt) == "t",
+                "Receipt was issued after FULL withdrawal")
 
 
 def interrupted(signum, _frame):
@@ -563,6 +690,8 @@ def interrupted(signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kaname-repository", required=True, type=Path,
+                        help="local Git repository with the pinned Kaname commit")
     parser.add_argument("--layout", required=True, type=Path, help="path to the pinned Kaname OCI image layout")
     parser.add_argument("--pg-bindir", required=True, type=Path, help="path to the PostgreSQL 16 binary directory")
     parser.add_argument("--go", type=Path, help="path to the local Go toolchain (default: go on PATH)")
@@ -583,14 +712,16 @@ def main():
             root = Path(tmp)
             migrator = root / "kaname-migrator"
             head = extract_migrator(args.layout.resolve(), migrator)
-            reader = compile_reader(Path(go).resolve(), root)
-            run_fixture(root, migrator, head, pg_bin, localedef, reader)
+            reader, writers = compile_probes(Path(go).resolve(), root, args.kaname_repository.resolve())
+            run_fixture(root, migrator, head, pg_bin, localedef, reader, writers)
     except KeyboardInterrupt:
         parser.exit(1, "Fixture interrupted\n")
     except subprocess.TimeoutExpired as exc:
         parser.exit(1, f"Fixture deadline exceeded for {Path(exc.cmd[0]).name}\n")
     except FixtureError as exc:
         parser.exit(1, f"{exc}\n")
+    except PermissionError as exc:
+        parser.exit(1, f"Fixture permission denied (errno={exc.errno}, {exc.strerror})\n")
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         parser.exit(1, f"Fixture could not read an input or process response ({type(exc).__name__})\n")
 

@@ -127,6 +127,12 @@ func (cfg assignmentControllerConfig) openDatabaseRuntimeWithTransport(claims *c
 	if err != nil {
 		return nil, fmt.Errorf("load controller CNPG profile: %w", err)
 	}
+	if cfg.StateVolume != "" && cnpg.file.ApprovedDirectory == cfg.StateDirectory {
+		if cfg.journal == nil {
+			return nil, errors.New("installed database order runtime requires the open controller journal")
+		}
+		cnpg.openJournal = cfg.journal.OpenPrivateDirectory
+	}
 	_, api, err := dir.pins()
 	if err != nil {
 		return nil, fmt.Errorf("load database directory pins: %v: %w", err, dborderowner.ErrDenied)

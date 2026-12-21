@@ -302,17 +302,29 @@ func validGenesisSQLRefs(refs []genesisSQLRef, unified bool) bool {
 		return false
 	}
 	refs = refs[len(required):]
-	// The Helm chart appends the enabled Vault ledgers and workload contracts in this order.
-	for _, optional := range []genesisSQLRef{
-		{Name: "iori-vault-route-ledger-init", Key: "attempts.sql"},
-		{Name: "iori-vault-projection-ledger-init", Key: "journal.sql"},
-		{Name: "iori-workload-fence-init", Key: "contract.sql"},
-		{Name: "iori-workload-plan-init", Key: "contract.sql"},
-		{Name: "iori-workload-readback-init", Key: "contract.sql"},
-	} {
-		if len(refs) > 0 && refs[0] == optional {
-			refs = refs[1:]
+	// Keep the exact order of postgresql.yaml. Both Vault ledgers and the
+	// workload stores are independently selectable. Job stores are one unit:
+	// the chart emits four together and defers issuance until all stores exist.
+	consume := func(name, key string) bool {
+		if len(refs) == 0 || refs[0] != (genesisSQLRef{Name: name, Key: key}) {
+			return false
 		}
+		refs = refs[1:]
+		return true
+	}
+	consume("iori-vault-route-ledger-init", "attempts.sql")
+	consume("iori-vault-projection-ledger-init", "journal.sql")
+	const contract = "contract.sql"
+	jobs := unified && consume("iori-job-ledger-init", contract)
+	if jobs && (!consume("iori-job-migration-init", contract) ||
+		!consume("iori-job-plan-init", contract) || !consume("iori-job-pod-reader-init", contract)) {
+		return false
+	}
+	consume("iori-workload-fence-init", contract)
+	consume("iori-workload-plan-init", contract)
+	consume("iori-workload-readback-init", contract)
+	if jobs && !consume("iori-job-issuance-init", contract) {
+		return false
 	}
 	return len(refs) == 0
 }

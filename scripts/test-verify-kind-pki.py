@@ -414,7 +414,7 @@ class NativeAdmissionBundleTest(unittest.TestCase):
         ])
         verify.assert_called_once_with(configurations, "root-pem", native_cnpg_ingress=True)
         verify_cnpg.assert_called_once_with(read, "root-pem")
-        self.assertIn("all seven Iori admission routes", log.getvalue())
+        self.assertIn("all 9 Iori admission routes and verified for CNPG", log.getvalue())
 
 
 def helm_resource(kind, api_version, name, namespace, release, release_namespace):
@@ -691,11 +691,69 @@ class TrustDistributionTest(unittest.TestCase):
                 PKI.verify_trust_distribution(lambda *args: documents[args])
 
 
+class IssuerConnectionTest(unittest.TestCase):
+    def setUp(self):
+        self.data = {"openbao-server.ca.crt": "test-public-chain"}
+        self.issuers = {
+            ("prt-openbao", "iori-kind-selfsigned"): {"spec": {"selfSigned": {}}},
+            ("prt-openbao", "iori-kind-openbao-ca"): {"spec": {"ca": {"secretName": "iori-kind-openbao-ca"}}},
+        }
+        self.vaults = {}
+        for namespace, name, port, secret in (
+            ("prt-openbao", "bao-openbao-server", 8215, "openbao-tls"),
+            ("prt-openbao", "bao-managed-https-issuer-client", 8200, "openbao-serving-ca"),
+            ("prt-cnpg", "bao-iori-cnpg-tenant-server", 8200, None),
+        ):
+            vault = {
+                "server": f"https://openbao.prt-openbao.svc.cluster.local:{port}",
+                "path": "pki-platform/sign/" + name.removeprefix("bao-"),
+                "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name,
+                                        "serviceAccountRef": {"name": name}}},
+            }
+            if secret:
+                vault["caBundleSecretRef"] = {"name": secret, "key": "ca.crt"}
+            else:
+                vault["caBundle"] = base64.b64encode(b"test-public-chain").decode()
+            self.issuers[namespace, name] = {"spec": {"vault": vault}}
+            self.vaults[name] = vault
+
+    def test_checks_inline_and_referenced_cas_including_unbound_tenant_issuer(self):
+        with redirect_stdout(io.StringIO()) as log:
+            PKI.verify_issuer_connections(self.issuers, self.data)
+        self.assertIn("3 system Vault Issuer endpoints", log.getvalue())
+
+    def test_rejects_changed_ca_source_listener_credential_or_principal(self):
+        server = self.vaults["bao-openbao-server"]
+        local = self.vaults["bao-managed-https-issuer-client"]
+        tenant = self.vaults["bao-iori-cnpg-tenant-server"]
+        for vault, field, value in (
+            (tenant, "server", server["server"]),
+            (tenant, "caBundle", "Zm9yZWlnbg=="),
+            (tenant, "caBundleSecretRef", local["caBundleSecretRef"]),
+            (tenant, "auth", local["auth"]),
+            (tenant, "clientKeySecretRef", {"name": "other", "key": "tls.key"}),
+            (server, "caBundleSecretRef", local["caBundleSecretRef"]),
+            (local, "caBundleSecretRef", server["caBundleSecretRef"]),
+            (local, "server", server["server"]),
+            (local, "caBundle", tenant["caBundle"]),
+        ):
+            with self.subTest(name=vault["path"], field=field), mock.patch.dict(vault, {field: value}):
+                with self.assertRaisesRegex(FAILURE, "unexpected Vault Issuer"):
+                    PKI.verify_issuer_connections(self.issuers, self.data)
+
+    def test_rejects_changed_bootstrap_signer(self):
+        spec = self.issuers["prt-openbao", "iori-kind-openbao-ca"]["spec"]
+        spec["ca"]["secretName"] = "other"
+        with self.assertRaisesRegex(FAILURE, "unexpected bootstrap Issuer"):
+            PKI.verify_issuer_connections(self.issuers, self.data)
+
+
 class OpenBaoServingCATest(unittest.TestCase):
     namespace = "prt-openbao"
     issuer_name = "bao-managed-https-issuer-client"
     secret_name = "openbao-serving-ca"
     cluster_role = "openbao-public-ca-namespaces"
+    publication_role = "openbao-certificate-publication-namespaces"
     secret_query = ("secret", secret_name, "-n", namespace)
     rbac_api = "rbac.authorization.k8s.io"
 
@@ -723,7 +781,8 @@ class OpenBaoServingCATest(unittest.TestCase):
         self.bindings = {}
         for kind, name, namespace, resource, names, verbs in (
             ("ClusterRole", self.cluster_role, None, "namespaces",
-             ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
+             ["prt-cnpg", "prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
+            ("ClusterRole", self.publication_role, None, "namespaces", ["prt-oci-publish"], ["get"]),
             ("Role", self.secret_name, self.namespace, "secrets", [self.secret_name], ["get", "patch", "create"]),
         ):
             scope = ("-n", namespace) if namespace else ()
@@ -749,6 +808,8 @@ class OpenBaoServingCATest(unittest.TestCase):
         self.assertEqual(self.read.call_args_list, [
             mock.call("clusterrole", self.cluster_role),
             mock.call("clusterrolebinding", self.cluster_role),
+            mock.call("clusterrole", self.publication_role),
+            mock.call("clusterrolebinding", self.publication_role),
             mock.call("role", self.secret_name, "-n", self.namespace),
             mock.call("rolebinding", self.secret_name, "-n", self.namespace),
             mock.call(*self.secret_query),
@@ -785,8 +846,14 @@ class OpenBaoServingCATest(unittest.TestCase):
 
     def test_refuses_missing_or_broadened_grants_before_reading_the_public_secret(self):
         for name, field, value in (
-            (self.cluster_role, "resourceNames", ["prt-iori", "prt-kaname", "prt-kyverno"]),
+            (self.cluster_role, "resourceNames", ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"]),
+            (self.cluster_role, "resourceNames", [n for n in self.rules[self.cluster_role]["resourceNames"] if n != "prt-cnpg"]),
+            (self.cluster_role, "resourceNames", [n for n in self.rules[self.cluster_role]["resourceNames"] if n != "prt-envoy"]),
+            (self.cluster_role, "resourceNames", [*self.rules[self.cluster_role]["resourceNames"], "prt-zot"]),
             (self.cluster_role, "verbs", ["get", "list"]),
+            (self.publication_role, "resourceNames", []),
+            (self.publication_role, "resourceNames", ["prt-oci-publish", "prt-zot"]),
+            (self.publication_role, "verbs", ["list"]),
             (self.secret_name, "resourceNames", [self.secret_name, "tls-openbao-server"]),
             (self.secret_name, "verbs", ["get", "patch"]),
             (self.secret_name, "verbs", ["get", "patch", "create", "delete"]),

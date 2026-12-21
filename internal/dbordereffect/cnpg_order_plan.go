@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -71,8 +72,11 @@ type CNPGOrderPlanProfile struct {
 type CNPGOrderPlanConfig struct {
 	Profile           CNPGOrderPlanProfile
 	ApprovedDirectory string
-	ApprovalKey       ed25519.PublicKey
-	ReadMigration     ReadCNPGMigrationNativeObservation
+	// OpenJournal opens the enrolled private directory for one file operation.
+	// A caller closes each returned descriptor. Nil keeps the standalone path.
+	OpenJournal   func(string) (*os.File, error)
+	ApprovalKey   ed25519.PublicKey
+	ReadMigration ReadCNPGMigrationNativeObservation
 }
 
 type CNPGOrderPlanRenderer struct {
@@ -81,6 +85,7 @@ type CNPGOrderPlanRenderer struct {
 	profiles      map[string]CNPGOrderPlanProfile
 	readMigration ReadCNPGMigrationNativeObservation
 	directory     string
+	openJournal   func(string) (*os.File, error)
 	approvalKey   ed25519.PublicKey
 }
 
@@ -115,8 +120,8 @@ func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, 
 		len(cfg.ApprovalKey) != ed25519.PublicKeySize || bytes.Equal(cfg.ApprovalKey, make([]byte, ed25519.PublicKeySize)) {
 		return nil, dborderowner.ErrInvalid
 	}
-	renderer := &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest,
-		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey), readMigration: cfg.ReadMigration}
+	renderer := &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest, directory: cfg.ApprovedDirectory,
+		openJournal: cfg.OpenJournal, approvalKey: bytes.Clone(cfg.ApprovalKey), readMigration: cfg.ReadMigration}
 	// Only the installed profile can qualify new orders. When reopening a
 	// frozen plan, recover the exact renderer committed by its signed digest.
 	// Older variants share every pin, identity and resource limit.

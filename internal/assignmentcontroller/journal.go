@@ -93,21 +93,32 @@ func (j *Journal) Close() error {
 	return errors.Join(j.lock.Close(), j.storage.Close())
 }
 
-func (j *Journal) confirmDirectory() error {
-	if trustedfile.CheckPrivateDirectory(j.storage) != nil {
-		return errJournal
+// OpenPrivateDirectory opens the already enrolled directory for one operation
+// by an installed controller component. The caller must close the returned
+// descriptor. A replaced journal or lost process lock never authorizes access.
+func (j *Journal) OpenPrivateDirectory(path string) (*os.File, error) {
+	if j == nil || path != j.directory || trustedfile.CheckPrivateDirectory(j.storage) != nil {
+		return nil, errJournal
 	}
-	dir, err := openJournalDirectory(j.directory, j.volume, false)
+	dir, err := openJournalDirectory(path, j.volume, false)
 	if err != nil {
-		return errJournal
+		return nil, errJournal
 	}
-	defer dir.Close()
 	current, currentErr := dir.Stat()
 	held, heldErr := j.storage.Stat()
 	if currentErr != nil || heldErr != nil || !os.SameFile(current, held) || !holdsDirectoryLock(j.storage, j.lock) {
-		return errJournal
+		_ = dir.Close()
+		return nil, errJournal
 	}
-	return nil
+	return dir, nil
+}
+
+func (j *Journal) confirmDirectory() error {
+	dir, err := j.OpenPrivateDirectory(j.directory)
+	if err != nil {
+		return err
+	}
+	return dir.Close()
 }
 
 func (j *Journal) syncDirectory() error {

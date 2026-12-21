@@ -34,9 +34,11 @@ var (
 	modelDigest          = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 )
 
+// ModelPin is also the wire format of the model in a CNPG migration proof.
+// The strict configuration decoder requires the exact, case-sensitive names.
 type ModelPin struct {
-	Revision string
-	Digest   string
+	Revision string `json:"Revision"`
+	Digest   string `json:"Digest"`
 }
 
 // Query describes the exact comparison predicate sent to Kaname. Project

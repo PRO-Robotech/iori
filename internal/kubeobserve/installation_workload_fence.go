@@ -6,6 +6,7 @@ package kubeobserve
 import (
 	"context"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -40,7 +41,7 @@ func (r *InstallationWorkloadFenceReader) read(ctx context.Context, key workload
 	}
 	identity, address := r.identity, key.Address
 	if object.ClusterID != identity.clusterID || object.Namespace != address.AccountID || object.Name != address.EnvironmentID ||
-		!kanameAccountID.MatchString(address.AccountID) || !jwsv1.ValidApplicationID(address.ApplicationID) ||
+		!ids.IsValid(address.AccountID, "acc") || !jwsv1.ValidApplicationID(address.ApplicationID) ||
 		!jwsv1.ValidEnvironmentID(address.EnvironmentID) || !jwsv1.ValidID(object.NamespaceUID) || !jwsv1.ValidID(object.UID) ||
 		!jwsv1.ValidID(key.InstallationID) || !jwsv1.ValidID(key.OwnerID) || !jwsv1.ValidID(key.TargetID) || !jwsv1.ValidID(address.ProjectID) {
 		return workloadfence.ObjectState{}, workloadfence.ErrInvalid

@@ -1,0 +1,95 @@
+{
+  "after": {
+    "containers": {
+      "kaname": {
+        "exitCode": null,
+        "ready": true,
+        "restartCount": 0,
+        "state": "running"
+      },
+      "migrate": {
+        "exitCode": 0,
+        "ready": true,
+        "restartCount": 0,
+        "state": "terminated"
+      },
+      "openbao-private-agent": {
+        "exitCode": null,
+        "ready": true,
+        "restartCount": 0,
+        "state": "running"
+      },
+      "publish-model": {
+        "exitCode": 0,
+        "ready": true,
+        "restartCount": 0,
+        "state": "terminated"
+      }
+    },
+    "database": {
+      "clusterUID": "7314d032-2cc3-4fb9-a53f-557eaec61e8a",
+      "databaseOID": "16387",
+      "systemIdentifier": "7721865905864126501"
+    },
+    "imageDigest": "sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23",
+    "model": {
+      "catalogId": "d5dc8e46e1b6a0e8affde4b002e0816fe70d87e18c694099e0f2c75d7a9c3411",
+      "digest": "sha256:ea3bc5eaa4a87a40382aa32e47abaaa5b11a45f15241cea51711038aa66761f1",
+      "projectorVersion": "granteffect/v2",
+      "revision": 1
+    },
+    "pod": "kaname-f886955bd-xvn76",
+    "receiptState": "sealed",
+    "revision": 3,
+    "verifiedAt": "2026-12-22T00:26:49+03:00"
+  },
+  "before": {
+    "containers": {
+      "kaname": {
+        "exitCode": null,
+        "ready": false,
+        "restartCount": 6,
+        "state": "waiting"
+      },
+      "migrate": {
+        "exitCode": 0,
+        "ready": true,
+        "restartCount": 0,
+        "state": "terminated"
+      },
+      "openbao-private-agent": {
+        "exitCode": null,
+        "ready": true,
+        "restartCount": 0,
+        "state": "running"
+      },
+      "publish-model": {
+        "exitCode": 0,
+        "ready": true,
+        "restartCount": 0,
+        "state": "terminated"
+      }
+    },
+    "database": {
+      "clusterUID": "7314d032-2cc3-4fb9-a53f-557eaec61e8a",
+      "databaseOID": "16387",
+      "systemIdentifier": "7721865905864126501"
+    },
+    "imageDigest": "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9",
+    "model": {
+      "catalogId": "d5dc8e46e1b6a0e8affde4b002e0816fe70d87e18c694099e0f2c75d7a9c3411",
+      "digest": "sha256:ea3bc5eaa4a87a40382aa32e47abaaa5b11a45f15241cea51711038aa66761f1",
+      "projectorVersion": "granteffect/v2",
+      "revision": 1
+    },
+    "pod": "kaname-7f68f79c-8lj5j",
+    "receiptState": "sealed",
+    "revision": 1,
+    "verifiedAt": "2026-12-22T00:15:29+03:00"
+  },
+  "bootstrapSQLSHA256": "050a0ed1d6ec458226a3011d86060f17ca441f582ececda06d609dc54f06e7ef",
+  "cleanAcceptance": false,
+  "initialSource": "bd08ef2c7b62d6cd4efd61a1f89c875310a2fb2b",
+  "kindUID": "c1e5a2a4-c3cd-4da3-af92-6ceeb3e5315c",
+  "migrationHead": 20261220130000
+}

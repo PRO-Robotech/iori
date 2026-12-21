@@ -6,7 +6,9 @@
 
 ### Инициализация PostgreSQL Kaname
 
-При установке чистого стенда проверьте `kaname-postgres` и запуск мигратора до проверки публикации модели. В `Cluster.spec.bootstrap.initdb.postInitApplicationSQLRefs.configMapRefs` должна быть одна ссылка на `kaname-publication-reader-bootstrap/publication-reader.sql`. [Тест чарта](../../../deploy/platform/kaname/tests/render.py) сопоставляет данные неизменяемого ConfigMap и файл в чарте, исключает передачу файла в `postInitApplicationSQL` и проверяет исходные разделители SQL. [Тест модели](../../../scripts/test-kind-kaname-model.py) проверяет миграцию и чтение через отдельную роль на PostgreSQL 16. Для подтверждения фактической доставки файла через CNPG требуется Ready-кластер с нулевой ошибкой `bootstrap-instance` и подтверждённая публикация модели Kaname.
+[Тест чарта](../../../deploy/platform/kaname/tests/render.py) проверяет единственную команду в `initdb`. Она отзывает `CONNECT` и `TEMPORARY` у `PUBLIC` до появления ролей. На чистом Kind у `kaname-postgres` должны быть готовы основной экземпляр, три `DatabaseRole` и все семь правил `Database.permissions`. Сверьте `status.applied` и `observedGeneration` с текущим поколением. Для Pod Kaname проверьте успешные `migrate`, `publish-model`, квитанцию FULL и готовность самого API с отдельной ролью записи.
+
+[Тест модели](../../../scripts/test-kind-kaname-model.py) на PostgreSQL 16 воспроизводит задержку выдачи `CONNECT`, лишний `TEMPORARY` и отсутствие роли во время миграции. Для последнего случая обязательны SQLSTATE `42704`, отсутствие записи Goose и успешный повтор штатного мигратора. Проверьте чтение идентификаторов до Goose, доступ к квитанции только по сертификату назначенной роли, отзыв и повторную выдачу `EXECUTE`, повтор в состоянии `sealed` без записи и прекращение выдачи квитанции после закрытия FULL.
 
 ### Первый запуск одиночного Job
 

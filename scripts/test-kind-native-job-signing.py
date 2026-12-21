@@ -58,6 +58,8 @@ class KindNativeJobSigningTests(database.KindNativeDatabaseRenderTests):
         baseline = self.render("iori", values=values)
         values["nativeJobs"] = {"enabled": True}
         name = "openbao-native-job-public"
+        self.render("iori", values=values, error="Job controller ServiceAccount with a confirmed UID")
+        self.install_job_controller()
         self.render("iori", values=values, error=f"sealed OpenBao ConfigMap prt-openbao/{name}")
         public = {"job-owner.ed25519": database.proof_key("native-job-owner")}
         self.publish("prt-openbao", "openbao", name, public)
@@ -73,7 +75,7 @@ class KindNativeJobSigningTests(database.KindNativeDatabaseRenderTests):
         self.install_cnpg()
         self.install_openbao()
         public = {"job-owner.ed25519": database.proof_key("native-job-owner")}
-        self.publish("prt-openbao", "openbao", "openbao-native-job-public", public)
+        self.publish_native_job_key()
         active = self.render_database_qualification(values)
         self.assert_controller_agent(active, public, "iori-database-v2-runtime-material", with_database=True)
 
@@ -94,6 +96,14 @@ class KindNativeJobSigningTests(database.KindNativeDatabaseRenderTests):
             {"key": "job-owner.ed25519", "path": "job-owner.ed25519"}]}}, pins)
         self.assertNotIn("job-owner.seed", str(api_pod))
         pod = resources["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in resources.items()
+                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        self.assertEqual(controller["proofs"]["audience"], api["runtime"]["assignmentProof"]["audience"])
+        self.assertEqual([key for key in controller["proofs"]["keys"] if key["issuer"] == "iori-job-owner"], [proof])
+        controller_pins, = [v["projected"]["sources"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]
+        self.assertEqual([s for s in controller_pins if s["configMap"]["name"] == "iori-native-job-public"],
+                         [{"configMap": {"name": "iori-native-job-public", "items": [
+                             {"key": "job-owner.ed25519", "path": "job-owner.ed25519"}]}}])
         agent, = [c for c in pod["initContainers"] if c["name"].endswith("-agent")]
         volume, = [v for v in pod["volumes"] if v["name"] == "openbao-agent"]
         agent_cfg, = [

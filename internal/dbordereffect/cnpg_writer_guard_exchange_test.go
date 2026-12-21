@@ -6,8 +6,10 @@ package dbordereffect
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -21,7 +23,14 @@ func (f *cnpgWriterGuardCollectorFixture) splitGuard() (*CNPGGuardWitness, *CNPG
 	if _, err := NewCNPGGuardWitness(cfg); err != dborderowner.ErrInvalid {
 		f.t.Fatal("audit peer accepted a writer credential")
 	}
-	prober, err := NewCNPGGuardProber(f.guard.cfg, cfg.Profile, cfg.CAFile, cfg.Credentials)
+	// The projected CA was loaded once by the configuration reader. A second
+	// file open by the HTTP client would fail for a Kubernetes ..data link.
+	roots := x509.NewCertPool()
+	pem, err := os.ReadFile(cfg.CAFile)
+	if err != nil || !roots.AppendCertsFromPEM(pem) {
+		f.t.Fatal("cannot prepare projected guard roots")
+	}
+	prober, err := NewCNPGGuardProber(f.guard.cfg, cfg.Profile, cfg.CAFile+".projected", roots, cfg.Credentials)
 	if err != nil {
 		f.t.Fatal(err)
 	}

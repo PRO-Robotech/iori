@@ -20,6 +20,7 @@ import (
 	"time"
 
 	operationpb "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/corelib/tokenpolicy"
 	corevalidate "github.com/PRO-Robotech/corelib/validate"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
@@ -49,7 +50,6 @@ var (
 	// before another attempt. A provider write or publication may have committed.
 	ErrControllerEnrollmentOutcomeUnknown = errors.New("Kaname controller enrollment outcome requires reconciliation")
 	errControllerEnrollmentAuthority      = errors.New("Kaname delegated controller enrollment authority did not verify")
-	controllerOperationID                 = regexp.MustCompile(`^iop[0-9a-hjkmnp-tv-z]{17}$`)
 	controllerIssuerSubject               = regexp.MustCompile(`^(user|service_account):[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
@@ -156,7 +156,7 @@ func (cfg ControllerEnrollmentConfig) valid() bool {
 	return err == nil && issuer == cfg.Issuance.Origin && issuer != cfg.Management.Origin &&
 		controllerIssuerSubject.MatchString(cfg.DelegatedSubject) &&
 		cfg.DelegatedSubject != "service_account:"+bootstrapPrincipalID && cfg.DelegatedSubject != "service_account:"+cfg.ServiceAccountID &&
-		controllerServiceAccountID.MatchString(cfg.ServiceAccountID) && controllerAccountID.MatchString(cfg.AccountID) &&
+		ids.IsValid(cfg.ServiceAccountID, "sva") && ids.IsValid(cfg.AccountID, "acc") &&
 		corevalidate.Name("service-account", cfg.ServiceAccountName) == nil && corevalidate.Name("controller-key", cfg.KeyName) == nil &&
 		corevalidate.Name("installation", cfg.InstallationID) == nil && ownerhttp.ValidPeerURI(cfg.ControllerPeerURI) &&
 		validEnrollmentAudience(cfg.PublicAudience) && validEnrollmentAudience(cfg.Audience) && cfg.Audience != cfg.PublicAudience &&
@@ -241,7 +241,7 @@ func (c controllerEnrollmentSession) issue(ctx context.Context, intent Controlle
 	}
 	defer clear(raw)
 	op := new(operationpb.Operation)
-	if protojson.Unmarshal(raw, op) != nil || !controllerOperationID.MatchString(op.GetId()) {
+	if protojson.Unmarshal(raw, op) != nil || !ids.IsValid(op.GetId(), "iop") {
 		return ControllerCredentialMaterial{}, errors.New("invalid native key issuance operation")
 	}
 	completed, id, err := c.completedOperation(ctx, op, intent)
@@ -259,7 +259,7 @@ func (c controllerEnrollmentSession) completedOperation(ctx context.Context, op 
 		var metadata iamv1.IssueSAKeyMetadata
 		if op.GetId() != opID || op.GetMetadata() == nil || op.GetMetadata().UnmarshalTo(&metadata) != nil ||
 			metadata.GetServiceAccountId() != intent.ServiceAccountID || metadata.GetAccountId() != intent.AccountID ||
-			!controllerKeyID.MatchString(metadata.GetKeyId()) || keyID != "" && keyID != metadata.GetKeyId() || op.GetError() != nil {
+			!ids.IsValid(metadata.GetKeyId(), "soc") || keyID != "" && keyID != metadata.GetKeyId() || op.GetError() != nil {
 			return nil, "", errors.New("Kaname key issuance operation did not confirm the exact service account and client")
 		}
 		keyID = metadata.GetKeyId()

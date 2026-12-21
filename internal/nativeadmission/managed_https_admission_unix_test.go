@@ -242,7 +242,7 @@ func TestManagedHTTPSAdmissionIsBoundToActorScopeAndLivePreparation(t *testing.T
 			if out.Allowed || out.AuditAnnotations[managedHTTPSWitnessAnnotation] != "" {
 				t.Fatalf("mismatched review admitted: %+v", out)
 			}
-			if _, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h.decisionPath(f.attempt.AuditID)); err == nil {
+			if _, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h, h.decisionName(f.attempt.AuditID)); err == nil {
 				t.Fatal("mismatched review recorded a live decision")
 			}
 		})

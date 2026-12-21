@@ -32,6 +32,15 @@ var (
 	journalDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
+// projectionUnavailableError identifies a failed stage while preserving the
+// availability classification without including a dependency error.
+type projectionUnavailableError string
+
+func (e projectionUnavailableError) Error() string { return string(e) }
+func (projectionUnavailableError) Is(target error) bool {
+	return target == ErrProjectionUnavailable
+}
+
 // ProjectionKey identifies the managed Vault Identity subject in one installation and profile.
 type ProjectionKey struct {
 	InstallationID string

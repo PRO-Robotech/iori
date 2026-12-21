@@ -474,7 +474,7 @@ func reconcileVaultProjection(ctx context.Context, path string, pass vaultProjec
 	journal, err := vaultprojection.OpenPostgresJournal(startup, database, wal)
 	cancel()
 	if err != nil {
-		return fmt.Errorf("open Vault projection journal: %w", err)
+		return err
 	}
 	defer journal.Close()
 	writer, err := vaultprojection.NewReconciler(installed, journal, native, desired)

@@ -111,6 +111,8 @@ func TestControllerCredentialEnrollmentNeverReissuesAfterClaim(t *testing.T) {
 	}{
 		{"provider response lost", 0, 0},
 		{"operation identity changed", 0, 0},
+		{"malformed operation ID", 0, 0},
+		{"malformed operation client ID", 0, 0},
 		{"wrong operation audience", 0, 0},
 		{"native key differs from private material", 0, 0},
 		{"issuance TLS pin", 0, 0},
@@ -329,7 +331,13 @@ func (w *controllerEnrollmentWorld) manage(writer http.ResponseWriter, request *
 }
 
 func (w *controllerEnrollmentWorld) operation(done bool) *operationpb.Operation {
-	keyID := controllerTestClient
+	operationID, keyID := controllerTestOp, controllerTestClient
+	if w.mode == "malformed operation ID" {
+		operationID = "iop0123456789abcdefG"
+	}
+	if w.mode == "malformed operation client ID" {
+		keyID = "soc0123456789abcdefo"
+	}
 	if done && w.mode == "operation identity changed" {
 		keyID = "soc1123456789abcdefg"
 	}
@@ -337,7 +345,7 @@ func (w *controllerEnrollmentWorld) operation(done bool) *operationpb.Operation 
 	if err != nil {
 		w.t.Error(err)
 	}
-	operation := &operationpb.Operation{Id: controllerTestOp, Done: done, Metadata: metadata}
+	operation := &operationpb.Operation{Id: operationID, Done: done, Metadata: metadata}
 	if !done {
 		return operation
 	}

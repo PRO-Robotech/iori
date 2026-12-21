@@ -165,7 +165,8 @@ func (r AssignmentDatabaseQualificationReadConfig) renderer(ns dbordereffect.Nam
 	if profile.Namespace != ns || profile.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" {
 		return nil, dborderowner.ErrDenied
 	}
-	plan := dbordereffect.CNPGOrderPlanConfig{Profile: profile, ApprovedDirectory: r.CNPG.file.ApprovedDirectory, ApprovalKey: r.CNPG.approvalKey}
+	plan := dbordereffect.CNPGOrderPlanConfig{Profile: profile, ApprovedDirectory: r.CNPG.file.ApprovedDirectory,
+		OpenJournal: r.CNPG.openJournal, ApprovalKey: r.CNPG.approvalKey}
 	if profile.MigrationBootstrap {
 		plan.ReadMigration, err = observations.migration()
 		if err != nil {

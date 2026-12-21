@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	installedJobMigrationApprovalKeyFile = installedPublicPinsMount + "/iori-api-migration-approval.ed25519"
+	installedJobMigrationApprovalKeyFile = "/var/run/iori/controller/iori-api-migration-approval.ed25519"
 	installedJobMigrationProxySPKIFile   = "/var/run/iori/controller/iori-proxy-server.spki.sha256"
 )
 

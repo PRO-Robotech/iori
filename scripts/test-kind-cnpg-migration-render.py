@@ -129,12 +129,14 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
         mount = "/var/run/iori/database-migration-approval"
         volume = "database-migration-approval"
         signer = "tls-iori-api-migration-approval-signer"
+        public_key = "iori-api-migration-approval.ed25519"
+        proxy_pin = "iori-proxy-server.spki.sha256"
         old_runtime = json.loads(old[config_key]["data"]["config.json"])["runtime"]
         api_runtime = json.loads(active[config_key]["data"]["config.json"])["runtime"]
         self.assertNotIn("databaseMigration", old_runtime)
         self.assertEqual(api_runtime["databaseMigration"], {
             "signingSeedFile": f"{mount}/migration-approval.seed",
-            "approvalPeerSpkiSha256File": "/var/run/iori/public-pins/iori-proxy-server.spki.sha256",
+            "approvalPeerSpkiSha256File": f"{mount}/{proxy_pin}",
         })
         old_pod = old[deploy_key]["spec"]["template"]["spec"]
         pod = active[deploy_key]["spec"]["template"]["spec"]
@@ -142,7 +144,11 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
         volumes = {doc["name"]: doc for doc in pod["volumes"]}
         self.assertEqual(volumes[volume], {"name": volume, "projected": {
             "defaultMode": 288,
-            "sources": [{"secret": {"name": signer, "items": [{"key": "tls.key", "path": "migration-approval.seed"}]}}],
+            "sources": [
+                {"secret": {"name": signer, "items": [{"key": "tls.key", "path": "migration-approval.seed"}]}},
+                {"configMap": {"name": "iori-certificates-public", "items": [{"key": public_key, "path": public_key}]}},
+                {"configMap": {"name": "iori-d5-certificates-public", "items": [{"key": proxy_pin, "path": proxy_pin}]}},
+            ],
         }})
         self.assertEqual([v["name"] for v in pod["volumes"] if signer in json.dumps(v)], [volume])
         api, = [c for c in pod["containers"] if c["name"] == "iori-api"]
@@ -153,10 +159,10 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
                 for item in container.get("volumeMounts", []):
                     self.assertNotEqual(item["mountPath"], mount)
                     self.assertNotIn(signer, json.dumps(volumes[item["name"]]))
-        pins = volumes["iori-public-pins"]
-        self.assertIn({"configMap": {"name": "iori-d5-certificates-public", "items": [
-            {"key": "iori-proxy-server.spki.sha256", "path": "iori-proxy-server.spki.sha256"},
-        ]}}, pins["projected"]["sources"])
+        pin_paths = [item["path"] for source in volumes["iori-public-pins"]["projected"]["sources"]
+                     for item in source["configMap"]["items"]]
+        self.assertNotIn(public_key, pin_paths)
+        self.assertNotIn(proxy_pin, pin_paths)
 
     def assert_migration_proof(self, old, active):
         def controller_directory(resources):

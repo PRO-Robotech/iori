@@ -6,6 +6,7 @@ package dbordereffect
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"net/http"
 	"sync"
 	"time"
@@ -116,11 +117,11 @@ type CNPGGuardProber struct {
 	credentials CNPGCreateCredential
 }
 
-func NewCNPGGuardProber(cfg CNPGWriterGuardConfig, profile CNPGOrderPlanProfile, caFile string, credentials CNPGCreateCredential) (*CNPGGuardProber, error) {
+func NewCNPGGuardProber(cfg CNPGWriterGuardConfig, profile CNPGOrderPlanProfile, caFile string, roots *x509.CertPool, credentials CNPGCreateCredential) (*CNPGGuardProber, error) {
 	if credentials == nil || !validCNPGWriterGuardEnrollment(cfg) || !ValidCNPGInstallationPlanSettings(profile) || caFile == "" {
 		return nil, dborderowner.ErrInvalid
 	}
-	client, err := cnpgWriterGuardClient(cfg.APIServer, caFile, nil)
+	client, err := cnpgWriterGuardClient(cfg.APIServer, caFile, roots)
 	if err != nil {
 		return nil, err
 	}

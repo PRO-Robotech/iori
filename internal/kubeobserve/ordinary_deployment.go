@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/podshape"
@@ -73,7 +74,7 @@ func (r *ProfileIdentityReader) bindOrdinaryDeployment(key workloadfence.Key, ob
 ) (*RoutedDeploymentReader, error) {
 	address := key.Address
 	if r == nil || r.http == nil || object.ClusterID != r.clusterID || object.Namespace != address.AccountID ||
-		object.Name != address.EnvironmentID || !kanameAccountID.MatchString(address.AccountID) ||
+		object.Name != address.EnvironmentID || !ids.IsValid(address.AccountID, "acc") ||
 		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
 		!jwsv1.ValidID(object.NamespaceUID) {
 		return nil, ErrInvalidConfig

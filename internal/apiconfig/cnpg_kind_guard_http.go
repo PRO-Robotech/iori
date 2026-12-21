@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"net/http"
 	"sync"
@@ -94,20 +95,24 @@ func submitCNPGGuardReceipts(ctx context.Context, call cnpgGuardStateCall, probe
 }
 
 func (p *cnpgKindGuardEnrollment) centralServerPinReader(api dbordereffect.CNPGWriterGuardAPIServer, caFile, tokenFile string) (func(context.Context) (string, error), error) {
-	if p.Reader.Origin != cnpgKindWriterFenceOrigin || p.Reader.PeerURI != cnpgKindWriterFenceServer ||
-		!jwsv1.ValidJTI(p.ClientPinsUID) || p.ClientPinsUID == api.UID ||
+	roots, err := LoadRoots(caFile)
+	if err != nil {
+		return nil, err
+	}
+	return p.centralServerPinReaderWithRoots(api, caFile, tokenFile, roots)
+}
+
+func (p *cnpgKindGuardEnrollment) centralServerPinReaderWithRoots(api dbordereffect.CNPGWriterGuardAPIServer,
+	caFile, tokenFile string, roots *x509.CertPool,
+) (func(context.Context) (string, error), error) {
+	if roots == nil || p.Reader.Origin != cnpgKindWriterFenceOrigin || p.Reader.PeerURI != cnpgKindWriterFenceServer ||
+		!jwsv1.ValidJTI(api.UID) || !jwsv1.ValidJTI(p.ClientPinsUID) || p.ClientPinsUID == api.UID ||
 		p.Reader.TLS.CertificateFile != "/var/run/iori/database-qualification/audit-reader.crt" ||
 		p.Reader.TLS.KeyFile != "/var/run/iori/database-qualification/audit-reader.key" {
 		return nil, dborderowner.ErrInvalid
 	}
-	return newCNPGKindProjectionServerPinReader(api, caFile, tokenFile, p.ClientPinsUID)
-}
-
-func newCNPGKindProjectionServerPinReader(api dbordereffect.CNPGWriterGuardAPIServer, caFile, tokenFile, pinsUID string) (func(context.Context) (string, error), error) {
-	if !jwsv1.ValidJTI(api.UID) || !jwsv1.ValidJTI(pinsUID) || pinsUID == api.UID {
-		return nil, dborderowner.ErrInvalid
-	}
-	transport, err := dbordereffect.NewCNPGKubernetesTransport(caFile, nil, api.SPKISHA256)
+	pinsUID := p.ClientPinsUID
+	transport, err := dbordereffect.NewCNPGKubernetesTransport(caFile, roots, api.SPKISHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -126,21 +131,21 @@ func newCNPGKindProjectionServerPinReader(api dbordereffect.CNPGWriterGuardAPISe
 	}, nil
 }
 
-func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
-	call, probe, err := p.guardExchange(cfg, caFile, tokenFile)
+func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string, roots *x509.CertPool) (dbordereffect.ReadCNPGWriterGuardLease, error) {
+	call, probe, err := p.guardExchange(cfg, caFile, tokenFile, roots)
 	if err != nil {
 		return nil, err
 	}
 	return boundedCNPGKindLeaseReader(cfg.Timeout, call, probe), nil
 }
 
-func (p *cnpgKindGuardEnrollment) guardExchange(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (cnpgGuardStateCall, cnpgKindGuardProbe, error) {
-	getPin, err := p.centralServerPinReader(cfg.APIServer, caFile, tokenFile)
+func (p *cnpgKindGuardEnrollment) guardExchange(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string, roots *x509.CertPool) (cnpgGuardStateCall, cnpgKindGuardProbe, error) {
+	getPin, err := p.centralServerPinReaderWithRoots(cfg.APIServer, caFile, tokenFile, roots)
 	if err != nil {
 		return nil, nil, err
 	}
 	token := effectTokenFile(databaseControllerMount+"effect-token", true)
-	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile.plan(), caFile, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
+	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile.plan(), caFile, roots, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
 		if namespace != cfg.Namespace || writer != cfg.Writer {
 			return "", dborderowner.ErrDenied
 		}
@@ -192,8 +197,8 @@ type cnpgKindOfferGuard struct {
 	running      <-chan time.Time
 }
 
-func (g *cnpgKindOfferGuard) leaseReader(p *cnpgKindGuardEnrollment, cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
-	call, probe, err := p.guardExchange(cfg, caFile, tokenFile)
+func (g *cnpgKindOfferGuard) leaseReader(p *cnpgKindGuardEnrollment, cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string, roots *x509.CertPool) (dbordereffect.ReadCNPGWriterGuardLease, error) {
+	call, probe, err := p.guardExchange(cfg, caFile, tokenFile, roots)
 	if err != nil {
 		return nil, err
 	}

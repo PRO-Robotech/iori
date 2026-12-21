@@ -92,3 +92,59 @@ func TestOpenJournalVolumeRejectsSiblingAndReplacedLock(t *testing.T) {
 		t.Fatalf("receipt changed after the lock was replaced: %v", err)
 	}
 }
+
+func TestPrivateDirectoryRequiresEnrolledVolumeAndLiveProcessLock(t *testing.T) {
+	volume := t.TempDir()
+	if err := os.Chmod(volume, 0770); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := OpenJournalVolume(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	path := filepath.Join(volume, "journal")
+	deny := func(name string) {
+		t.Helper()
+		if dir, err := journal.OpenPrivateDirectory(name); dir != nil || !errors.Is(err, errJournal) {
+			t.Fatalf("accepted directory %q: %v", name, err)
+		}
+	}
+	deny(volume)
+	deny(path + "/.")
+	deny(filepath.Join(volume, "other"))
+	first, err := journal.OpenPrivateDirectory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.confirmDirectory(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	deny(path)
+	if err := os.Rename(path, path+".replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".old", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.confirmDirectory(); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(path, directoryLockName)
+	if err := os.Rename(lock, lock+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	deny(path)
+}

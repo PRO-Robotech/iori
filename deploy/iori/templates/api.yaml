@@ -399,7 +399,7 @@ spec:
               - serviceAccountToken: {path: token, expirationSeconds: 600}
         {{- end }}
         {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
-        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus "databaseMigration" $databaseMigration) | nindent 8 }}
+        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus) | nindent 8 }}
         {{- else if $databaseStatus }}
         {{- include "iori.databaseOrderStatusPublicPinsVolume" . | nindent 8 }}
         {{- else if include "iori.useProjectedPins" . }}

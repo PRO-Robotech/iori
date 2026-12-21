@@ -29,7 +29,7 @@ def render_fixture_namespace_chart(test, item, chart_bytes, values, *, release=N
 @cache
 def _d5_admission_guards():
     admission_fixture = Path(__file__).resolve().parents[1] / "deploy/platform/openbao/tests/admission/fixture.py"
-    return runpy.run_path(str(admission_fixture))["render_guard_documents"]()
+    return runpy.run_path(str(admission_fixture))["render_guard_documents"](profile="iori-database")
 
 
 def install_d5_admission_guards(documents, rendered=None):

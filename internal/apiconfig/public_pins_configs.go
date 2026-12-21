@@ -30,10 +30,15 @@ func (c *Config) installedPublicReferences() publicPinReferences {
 	if placement := c.Platform.Placement.InitialWorkload; placement != nil && placement.JobTargetID == "native-jobs" {
 		r.nativeJobProof(&c.Runtime.AssignmentProof)
 	}
-	if authority := c.VaultProjectionAuthority; authority != nil && authority.NativeWorkloads != nil &&
-		authority.NativeWorkloads.ProfileID == kindDeliveryProfile && authority.NativeWorkloads.TargetID == "initial-workload" &&
-		authority.NativeWorkloads.ComponentID == "app" {
-		r.deliveryProfile(&authority.NativeWorkloads.ProfileDigest, deliveryProfileInputs{})
+	if authority := c.VaultProjectionAuthority; authority != nil && authority.NativeWorkloads != nil {
+		workloads := authority.NativeWorkloads
+		if workloads.ProfileID == kindDeliveryProfile && workloads.TargetID == "initial-workload" && workloads.ComponentID == "app" {
+			r.deliveryProfile(&workloads.ProfileDigest, deliveryProfileInputs{})
+		}
+		if directory := c.DatabaseEnrollmentDirectory; directory != nil && kubernetesPodPort(authority.Listen.Address, "11443") &&
+			directory.ClientCAFile == "/var/run/iori/api/database-enrollment-client-ca.crt" && directory.ClientCAFile != authority.Listen.ClientCAFile {
+			r.pin(&directory.WriterSPKISHA256, publicPinControllerCaller)
+		}
 	}
 	database := c.Platform.References.Databases
 	if status := c.Runtime.DatabaseOrderStatus; status != nil && status.Origin == installedDatabaseProviderOrigin &&

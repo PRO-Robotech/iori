@@ -31,7 +31,7 @@ SIGNER = "db-data-" + "b" * 51 + "q"
 CERTIFICATE = "tls-iori-database-" + "b" * 32 + "-client"
 
 
-def render_guard_documents():
+def render_guard_documents(*, profile=None):
     with TemporaryDirectory(prefix="iori-openbao-admission-") as directory:
         chart = Path(directory)
         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: openbao\nversion: 0.2.0\n", encoding="utf-8")
@@ -45,7 +45,8 @@ def render_guard_documents():
         shutil.copytree(inventory, chart / "files/platform")
         rendered = subprocess.run(
             ["helm", "template", "openbao", str(chart), "--namespace", "prt-openbao",
-             "--kubeconfig", os.devnull, "--values", str(OPENBAO_CHART / "values.yaml")],
+             "--kubeconfig", os.devnull, "--values", str(OPENBAO_CHART / "values.yaml"),
+             *(["--set-string", f"certificateProfile={profile}"] if profile else [])],
             capture_output=True, text=True, timeout=15, check=False,
         )
         if rendered.returncode:

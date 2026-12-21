@@ -252,6 +252,9 @@ func TestDecodeControllerEnrollmentReceipt(t *testing.T) {
 		"invalid peer":        bytes.Replace(raw, []byte(material.Profile.PeerURI), []byte("spiffe://ioritest/controller#"), 1),
 		"invalid client":      bytes.Replace(raw, []byte(controllerFenceTestClient), []byte("client-without-native-id"), 1),
 		"invalid account":     bytes.Replace(raw, []byte(material.Profile.AccountID), []byte("user:account"), 1),
+		"wrong ID prefix":     bytes.Replace(raw, []byte(material.Profile.ServiceAccountID), []byte(material.Profile.AccountID), 1),
+		"uppercase ID body":   bytes.Replace(raw, []byte(controllerFenceTestClient), []byte("soc0123456789abcdefG"), 1),
+		"ambiguous ID body":   bytes.Replace(raw, []byte(material.Profile.AccountID), []byte("acc0123456789abcdefo"), 1),
 		"noncanonical issuer": bytes.Replace(raw, []byte(material.Profile.Issuer), []byte(material.Profile.Issuer+":443"), 1),
 	} {
 		t.Run(name, func(t *testing.T) {

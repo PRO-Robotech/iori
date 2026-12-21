@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -43,6 +44,7 @@ type AssignmentDatabaseCNPG struct {
 	file              assignmentDatabaseCNPGFile
 	serverPin         [sha256.Size]byte
 	approvalKey       ed25519.PublicKey
+	openJournal       func(string) (*os.File, error)
 	serverCertificate dborderbridge.ReadCNPGServerCertificate
 	migrationMetadata readCNPGMigrationMetadata
 }
@@ -176,7 +178,7 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 		return dborderowner.ErrDenied
 	}
 	cnpg.Plan = dbordereffect.CNPGOrderPlanConfig{
-		Profile: profile, ApprovedDirectory: c.file.ApprovedDirectory, ApprovalKey: bytes.Clone(c.approvalKey),
+		Profile: profile, ApprovedDirectory: c.file.ApprovedDirectory, OpenJournal: c.openJournal, ApprovalKey: bytes.Clone(c.approvalKey),
 	}
 	if profile.MigrationBootstrap {
 		cnpg.Plan.ReadMigration, err = c.migrationObservation(reader)

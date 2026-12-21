@@ -59,6 +59,7 @@ type cnpgKindControlPlane struct {
 
 type cnpgKindAuditPeer struct {
 	enrollment cnpgKindControlPlane
+	roots      *x509.CertPool
 	epoch      dbordereffect.CNPGNativeAuditCoverageEpoch
 	client     *http.Client
 	readToken  func(context.Context) (string, error)
@@ -101,7 +102,7 @@ func (p cnpgKindControlPlane) open(ctx context.Context, timeout time.Duration) (
 	transport.DisableCompression = true
 	client := &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	api := dbordereffect.CNPGWriterGuardAPIServer{Origin: "https://" + p.Address + ":6443", UID: p.PodUID, SPKISHA256: pin}
-	peer := &cnpgKindAuditPeer{enrollment: p, client: client, readToken: effectTokenFile(p.TokenFile, true)}
+	peer := &cnpgKindAuditPeer{enrollment: p, roots: roots, client: client, readToken: effectTokenFile(p.TokenFile, true)}
 	peer.epoch.APIServer = api
 	ns, err := peer.namespace(ctx)
 	if err != nil {

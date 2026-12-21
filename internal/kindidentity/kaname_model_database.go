@@ -91,9 +91,8 @@ type kanameDatabaseView struct {
 	Receipt          []byte
 }
 
-// Both functions execute on the primary in one read-only snapshot. The first
-// is installed by CNPG initdb. Goose adds the second, so it can legitimately
-// be absent on the first pass. A missing proof after sealing is always fatal.
+// Read the primary identity and the optional Goose receipt in one read-only
+// snapshot. The caller requires the receipt once publication has been sealed.
 func observeKanameModelDatabase(ctx context.Context, cfg *pgx.ConnConfig) (kanameDatabaseView, error) {
 	var view kanameDatabaseView
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -103,11 +102,19 @@ func observeKanameModelDatabase(ctx context.Context, cfg *pgx.ConnConfig) (kanam
 	defer conn.Close(ctx)
 	err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var migrated bool
-		if err := tx.QueryRow(ctx, `SELECT system_identifier,database_oid,
+		if err := tx.QueryRow(ctx, `SELECT control.system_identifier::text, db.oid::text,
 			pg_catalog.to_regprocedure('public.kaname_model_installation_public_receipt()') IS NOT NULL
-			FROM public.kaname_installation_database_identity()
-			WHERE session_user='kaname_publication_reader' AND current_database()='kaname'
-			AND NOT pg_catalog.pg_is_in_recovery()`).Scan(&view.SystemIdentifier, &view.DatabaseOID, &migrated); err != nil {
+			FROM pg_catalog.pg_control_system() AS control
+			CROSS JOIN pg_catalog.pg_database AS db
+			WHERE db.datname=pg_catalog.current_database() AND db.datname='kaname'
+			AND pg_catalog.pg_get_userbyid(db.datdba)='kaname_migrator'
+			AND session_user='kaname_publication_reader' AND current_user=session_user
+			AND pg_catalog.split_part(system_user, ':', 1)='cert'
+			AND NOT pg_catalog.pg_is_in_recovery()
+			AND NOT pg_catalog.has_database_privilege(db.oid,'TEMPORARY,CREATE')
+			AND NOT pg_catalog.has_schema_privilege('public','CREATE')
+			AND EXISTS (SELECT FROM pg_catalog.pg_stat_ssl
+				WHERE pid=pg_catalog.pg_backend_pid() AND ssl AND client_dn IS NOT NULL)`).Scan(&view.SystemIdentifier, &view.DatabaseOID, &migrated); err != nil {
 			return err
 		}
 		if !migrated {

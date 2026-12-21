@@ -52,6 +52,9 @@ NATIVE_PATCH_PATHS = {
             "model_test", "module_roles_gen1", "module_seed_approval",
         )),
         NATIVE_MODEL_MIGRATION,
+        b"internal/repo/kaname/pg/metadata_user_readiness.go",
+        b"internal/apps/kaname/api/access_binding/permanent_project_trigger_graph_integration_test.go",
+        b"internal/testsupport/authoritycallbacks/footprint.go",
     },
 }
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"

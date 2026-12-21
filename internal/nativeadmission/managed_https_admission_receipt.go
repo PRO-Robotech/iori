@@ -39,17 +39,17 @@ type managedHTTPSCreateDecision struct {
 	ClosedWithoutAdmission bool   `json:"closedWithoutAdmission,omitempty"`
 }
 
-func (h *ManagedHTTPSAdmission) armingPath(auditID string) string {
-	return h.managedHTTPSAdmissionPath(auditID, "arming")
+func (h *ManagedHTTPSAdmission) armingName(auditID string) string {
+	return h.managedHTTPSAdmissionName(auditID, "arming")
 }
 
-func (h *ManagedHTTPSAdmission) decisionPath(auditID string) string {
-	return h.managedHTTPSAdmissionPath(auditID, "decision")
+func (h *ManagedHTTPSAdmission) decisionName(auditID string) string {
+	return h.managedHTTPSAdmissionName(auditID, "decision")
 }
 
-func (h *ManagedHTTPSAdmission) managedHTTPSAdmissionPath(auditID, kind string) string {
+func (h *ManagedHTTPSAdmission) managedHTTPSAdmissionName(auditID, kind string) string {
 	identity := strings.Join([]string{h.config.InstallationID, h.config.ClusterID, auditID}, "\x00")
-	return filepath.Join(h.config.StateDirectory, fmt.Sprintf("managed-https-create-%x-%s.json", sha256.Sum256([]byte(identity)), kind))
+	return fmt.Sprintf("managed-https-create-%x-%s.json", sha256.Sum256([]byte(identity)), kind)
 }
 
 func (a managedHTTPSCreateArming) digest() string {
@@ -62,7 +62,7 @@ func managedHTTPSAdmissionHash(raw []byte) string {
 }
 
 func (h *ManagedHTTPSAdmission) loadArming(ctx context.Context, auditID string) (managedHTTPSCreateArming, error) {
-	armed, err := readManagedHTTPSRecord[managedHTTPSCreateArming](h.armingPath(auditID))
+	armed, err := readManagedHTTPSRecord[managedHTTPSCreateArming](h, h.armingName(auditID))
 	if err != nil || armed.Version != managedHTTPSAdmissionVersion || armed.Attempt.AuditID != auditID || !h.validAttempt(ctx, armed.Attempt) ||
 		(armed.ClosedBeforeArming && armed.Actor != (kubeobserve.PreparedWorkloadCreateActor{})) ||
 		(!armed.ClosedBeforeArming && (!validManagedHTTPSWriter(armed.Actor) || armed.Actor.Username != h.config.Writer.Username || armed.Actor.UID != h.config.Writer.UID ||
@@ -81,15 +81,15 @@ func (h *ManagedHTTPSAdmission) recordManagedHTTPSAllowed(armed managedHTTPSCrea
 }
 
 func (h *ManagedHTTPSAdmission) recordCreateDecision(auditID string, decision managedHTTPSCreateDecision) bool {
-	path := h.decisionPath(auditID)
-	created, err := createManagedHTTPSRecord(path, decision)
+	name := h.decisionName(auditID)
+	created, err := h.createManagedHTTPSRecord(name, decision)
 	if err != nil {
 		return false
 	}
 	if created {
 		return true
 	}
-	current, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](path)
+	current, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h, name)
 	return err == nil && current == decision
 }
 
@@ -114,7 +114,7 @@ func (h *ManagedHTTPSAdmission) ReadCreateCandidate(ctx context.Context, attempt
 	if err != nil || armed.Attempt != attempt || armed.ClosedBeforeArming {
 		return "", kubeobserve.ErrManagedHTTPSPending
 	}
-	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h.decisionPath(attempt.AuditID))
+	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h, h.decisionName(attempt.AuditID))
 	if err != nil || !decision.allowed(armed) || ctx.Err() != nil {
 		return "", kubeobserve.ErrManagedHTTPSPending
 	}
@@ -132,7 +132,7 @@ func (h *ManagedHTTPSAdmission) CloseUnadmittedCreate(ctx context.Context, attem
 		return kubeobserve.ErrManagedHTTPSPending
 	}
 	neverArmed := managedHTTPSCreateArming{Version: managedHTTPSAdmissionVersion, Attempt: attempt, ClosedBeforeArming: true}
-	created, err := createManagedHTTPSRecord(h.armingPath(attempt.AuditID), neverArmed)
+	created, err := h.createManagedHTTPSRecord(h.armingName(attempt.AuditID), neverArmed)
 	if err != nil || ctx.Err() != nil || h.now().Before(attempt.DispatchBefore) {
 		return kubeobserve.ErrManagedHTTPSPending
 	}
@@ -153,8 +153,7 @@ func (h *ManagedHTTPSAdmission) CloseUnadmittedCreate(ctx context.Context, attem
 		}
 		return kubeobserve.ErrManagedHTTPSPending
 	}
-	path := h.decisionPath(attempt.AuditID)
-	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](path)
+	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h, h.decisionName(attempt.AuditID))
 	if err == nil {
 		if decision.rejected(armed) && ctx.Err() == nil {
 			return nil
@@ -175,21 +174,30 @@ func (h *ManagedHTTPSAdmission) CloseUnadmittedCreate(ctx context.Context, attem
 	return kubeobserve.ErrManagedHTTPSPending
 }
 
-func createManagedHTTPSRecord[T any](path string, record T) (bool, error) {
+func (h *ManagedHTTPSAdmission) createManagedHTTPSRecord(name string, record any) (bool, error) {
 	raw, err := json.Marshal(record)
 	if err != nil || len(raw) > maxManagedHTTPSAdmissionReceipt {
 		return false, kubeobserve.ErrManagedHTTPSReceipt
 	}
-	err = trustedfile.CreatePrivate(path, raw)
+	if h.config.OpenJournal == nil {
+		err = trustedfile.CreatePrivate(filepath.Join(h.config.StateDirectory, name), raw)
+	} else {
+		dir, openErr := h.config.openReceiptDirectory()
+		if openErr != nil {
+			return false, openErr
+		}
+		defer dir.Close()
+		err = trustedfile.CreatePrivateAt(dir, name, raw)
+	}
 	if errors.Is(err, trustedfile.ErrExists) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-func readManagedHTTPSRecord[T any](path string) (T, error) {
+func readManagedHTTPSRecord[T any](h *ManagedHTTPSAdmission, name string) (T, error) {
 	var result T
-	raw, err := trustedfile.Read(path, maxManagedHTTPSAdmissionReceipt, true)
+	raw, err := h.readManagedHTTPSRecordBytes(name)
 	if err != nil || json.Unmarshal(raw, &result) != nil {
 		return result, kubeobserve.ErrManagedHTTPSReceipt
 	}
@@ -198,4 +206,16 @@ func readManagedHTTPSRecord[T any](path string) (T, error) {
 		return result, kubeobserve.ErrManagedHTTPSReceipt
 	}
 	return result, nil
+}
+
+func (h *ManagedHTTPSAdmission) readManagedHTTPSRecordBytes(name string) ([]byte, error) {
+	if h.config.OpenJournal == nil {
+		return trustedfile.Read(filepath.Join(h.config.StateDirectory, name), maxManagedHTTPSAdmissionReceipt, true)
+	}
+	dir, err := h.config.openReceiptDirectory()
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return trustedfile.ReadPrivateAt(dir, name, maxManagedHTTPSAdmissionReceipt)
 }

@@ -151,6 +151,42 @@ func TestInstalledDatabaseStatusPublicPinsAreScoped(t *testing.T) {
 	}
 }
 
+func TestInstalledDatabaseEnrollmentWriterPinIsScoped(t *testing.T) {
+	const source = `{"installationId":"iori-mvp","vaultProjectionAuthority":{
+		"listen":{"address":":11443","clientCAFile":"/var/run/iori/api/candidate-client-ca.crt"},"nativeWorkloads":{}},
+		"databaseEnrollmentDirectory":{"clientCaFile":"/var/run/iori/api/database-enrollment-client-ca.crt",
+		"writerSpkiSha256":"@iori-public:iori-controller-to-proxy-client.spki.sha256"}}`
+	var api Config
+	readPublicReferenceFixture(t, source, &api, api.installedPublicReferences)
+	if api.DatabaseEnrollmentDirectory.WriterSPKISHA256 != publicPinFixture(11)[publicPinControllerCaller] {
+		t.Fatal("database enrollment did not resolve the installed assignment writer pin")
+	}
+	for _, tc := range []struct{ name, from, to string }{
+		{"different installation", "iori-mvp", "other"},
+		{"different listener", ":11443", ":11444"},
+		{"missing native workloads", `,"nativeWorkloads":{}`, ""},
+		{"different client trust", "database-enrollment-client-ca.crt", "different-ca.crt"},
+		{"shared projection client trust", "candidate-client-ca.crt", "database-enrollment-client-ca.crt"},
+		{"different caller", publicPinControllerCaller, publicPinAPICaller},
+		{"platform client field", "writerSpkiSha256", "clientSpkiSha256"},
+		{"OpenBao server field", "writerSpkiSha256", "openBaoSpkiSha256"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(strings.Replace(source, tc.from, tc.to, 1))
+			var invalid Config
+			if err := decodeStrictJSON(raw, &invalid, "API configuration"); err != nil {
+				t.Fatal(err)
+			}
+			if err := invalid.installedPublicReferences().resolveWithLoader(raw, func() (map[string]string, error) {
+				t.Fatal("invalid database enrollment reference opened the installed pins")
+				return nil, nil
+			}); !errors.Is(err, errInstalledPublicPins) {
+				t.Fatalf("accepted an uninstalled database enrollment writer: %v", err)
+			}
+		})
+	}
+}
+
 func TestInstalledPublicPinReferencesAreScopedAndRedacted(t *testing.T) {
 	const source = `{"callerUri":"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
 		"installationId":"iori-mvp","profile":"kind-single-node","localController":true,

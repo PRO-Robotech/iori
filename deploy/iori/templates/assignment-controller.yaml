@@ -288,6 +288,11 @@
     {{- fail "nativeJobs requires the controller's native webhook and local protected plan" -}}
   {{- end -}}
   {{- $prepare := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan.preparation -}}
+  {{- $proofs := $config.proofs | default dict -}}
+  {{- if not (and (eq (get $proofs "audience") "iori-assignment") (kindIs "slice" $proofs.keys) $proofs.keys) -}}
+    {{- fail "native Jobs require the installed assignment controller proof keys" -}}
+  {{- end -}}
+  {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) -}}
   {{- $admission := include "iori.nativeJobAdmissionConfig" $mount | mustFromJson -}}
   {{- $nativeJob := merge $admission (dict "database" (dict "dsnFile" "/var/run/iori/job-ledger/ledger.dsn" "caFile" "/var/run/iori/job-ledger/ca.crt")
       "planOwner" (deepCopy $prepare.policyOwner) "planOwnerCertificateFile" (printf "%s/proxy-server.crt" $mount)
@@ -298,6 +303,7 @@
     {{- $pin := "iori-proxy-server.spki.sha256" -}}
     {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "configMap"
         (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin))))) -}}
+    {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (include "iori.migrationApprovalPublicKeySource" . | mustFromJson)) -}}
   {{- end -}}
 {{- end -}}
 {{- if or $walController $nativeJobSigning -}}
@@ -1034,7 +1040,9 @@ spec:
         {{- if $controllerKeys }}
         {{- $controllerKeys.volumes | toYaml | nindent 8 }}
         {{- end }}
-        {{- if include "iori.useProjectedPins" . }}
+        {{- if $nativeJobSigning }}
+        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" .) | nindent 8 }}
+        {{- else if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
         {{- end }}
         {{- if not $coldStart }}

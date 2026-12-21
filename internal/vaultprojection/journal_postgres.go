@@ -14,12 +14,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+const errOpenPostgresJournal projectionUnavailableError = "open Vault projection SQL journal: unavailable"
+
 // OpenPostgresJournal verifies each connection to the dedicated journal schema.
 // The deployment installs the schema and grants before startup.
 func OpenPostgresJournal(ctx context.Context, configuration *pgxpool.Config, authority store.WALAuthority) (*PostgresJournal, error) {
 	reader, err := openJournal(ctx, configuration, authority, store.CheckProjectionJournalWriterGrants)
 	if err != nil {
-		return nil, err
+		return nil, errOpenPostgresJournal
 	}
 	return &PostgresJournal{reader}, nil
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -214,14 +215,67 @@ func TestUnifiedWALAdmissionPersistsOriginalPlacementInCAS(t *testing.T) {
 	}
 }
 
+func unifiedJobBootstrapRefs() []genesisSQLRef {
+	return []genesisSQLRef{
+		{"iori-db-order-bootstrap", "application.sql"},
+		{"iori-wal-observation-sql", "observation.sql"},
+		{"iori-wal-genesis-sql", "genesis.sql"},
+		{"iori-vault-route-ledger-init", "attempts.sql"},
+		{"iori-vault-projection-ledger-init", "journal.sql"},
+		{"iori-job-ledger-init", "contract.sql"},
+		{"iori-job-migration-init", "contract.sql"},
+		{"iori-job-plan-init", "contract.sql"},
+		{"iori-job-pod-reader-init", "contract.sql"},
+		{"iori-workload-fence-init", "contract.sql"},
+		{"iori-workload-plan-init", "contract.sql"},
+		{"iori-workload-readback-init", "contract.sql"},
+		{"iori-job-issuance-init", "contract.sql"},
+	}
+}
+
+func TestUnifiedJobBootstrapSQLIsAnOrderedUnit(t *testing.T) {
+	refs := unifiedJobBootstrapRefs()
+	if !validGenesisSQLRefs(refs, true) {
+		t.Fatal("rejected the installed native Job profile")
+	}
+	legacy := slices.Clone(refs)
+	legacy[2].Name = "iori-wal-genesis-intake"
+	if validGenesisSQLRefs(legacy, false) {
+		t.Fatal("accepted Job SQL outside the unified installation")
+	}
+	for i, ref := range refs {
+		if !strings.HasPrefix(ref.Name, "iori-job-") {
+			continue
+		}
+		t.Run(ref.Name, func(t *testing.T) {
+			wrongKey := slices.Clone(refs)
+			wrongKey[i].Key = "other.sql"
+			swapped := slices.Clone(refs)
+			swapped[i-1], swapped[i] = swapped[i], swapped[i-1]
+			for reason, test := range map[string][]genesisSQLRef{
+				"missing":     slices.Delete(slices.Clone(refs), i, i+1),
+				"duplicate":   slices.Insert(slices.Clone(refs), i, ref),
+				"reordered":   swapped,
+				"foreign key": wrongKey,
+			} {
+				if validGenesisSQLRefs(test, true) {
+					t.Errorf("accepted %s", reason)
+				}
+			}
+		})
+	}
+}
+
 func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		controller bool
+		nativeJobs bool
 		change     func(genesisFixture)
 	}{
 		{name: "closed then ready"},
 		{name: "controller is the initial database peer", controller: true},
+		{name: "controller with all native Job contracts", controller: true, nativeJobs: true},
 		{name: "proxy cannot also be the initial controller peer", controller: true, change: func(f genesisFixture) {
 			fence := f.part(testGenesisPolicyURL + "/" + genesisFenceName)
 			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-controller", "iori-proxy"))
@@ -259,6 +313,9 @@ func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t 
 			bootstrap := f.part(testGenesisClusterURL, "spec", "bootstrap", "initdb")
 			bootstrap["secret"] = genesisTestObject{"name": "iori-cnpg-owner"}
 			bootstrap["postInitApplicationSQLRefs"].(genesisTestObject)["configMapRefs"].([]genesisTestObject)[1]["name"] = "iori-wal-genesis-sql"
+			if tc.nativeJobs {
+				bootstrap["postInitApplicationSQLRefs"].(genesisTestObject)["configMapRefs"] = unifiedJobBootstrapRefs()
+			}
 			fence := f.part(testGenesisPolicyURL)["items"].([]genesisTestObject)[0]
 			fence["apiVersion"], fence["kind"] = genesisNetworkVersion, "NetworkPolicy"
 			unifiedFixtureOwnership(fence["metadata"].(genesisTestObject))

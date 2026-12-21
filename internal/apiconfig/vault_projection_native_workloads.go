@@ -257,7 +257,7 @@ func scanNativeWorkloads(ctx context.Context, catalog nativeWorkloadCatalogReade
 	for after := ""; ; {
 		page, err := catalog.ReadNativeWorkloads(ctx, after)
 		if err != nil || ctx.Err() != nil {
-			return nativeWorkloadScan{}, vaultprojection.ErrProjectionUnavailable
+			return nativeWorkloadScan{}, vaultprojection.ErrNativeWorkloadCandidatesUnavailable
 		}
 		for _, app := range page.UnavailableApplications {
 			unavailable[app] = true

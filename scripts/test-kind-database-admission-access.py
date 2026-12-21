@@ -9,13 +9,10 @@ from pathlib import Path
 import runpy
 import unittest
 
-import yaml
-
-from test_namespace_postgres_tls import install_d5_admission_guards, render_fixture_namespace_chart
+from test_namespace_postgres_tls import install_d5_admission_guards
 
 
 NATIVE = runpy.run_path(str(Path(__file__).with_name("test-kind-native-database-render.py")))
-FIXTURE = runpy.run_path(str(Path(__file__).with_name("test-namespace-charts.py")))
 WRITER = "iori-database-v2-certificate-writer"
 TOKEN = "iori-database-v2-enrollment-token"
 RBAC = "rbac.authorization.k8s.io"
@@ -23,18 +20,6 @@ ACTOR = {"kind": "ServiceAccount", "namespace": "prt-openbao", "name": "openbao-
 
 
 class DatabaseAdmissionAccessTests(NATIVE["KindNativeDatabaseRenderTests"]):
-    def render(self, domain, *, values=None, error=None, release=None, flags=()):
-        item = FIXTURE["PLAN"][domain]
-        archive = FIXTURE["charts"].package(FIXTURE["SOURCE"], item)
-        result = render_fixture_namespace_chart(self, item, archive, {"adapterImage": FIXTURE["IMAGE"], **(values or {})},
-                                                 release=release, flags=flags)
-        if error is not None:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(error, result.stderr)
-            return {}
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return {(doc["kind"], doc["metadata"]["name"]): doc for doc in yaml.safe_load_all(result.stdout) if doc}
-
     def test_combined_installed_authorization_and_admission(self):
         # Use the packaged OpenBao chart for the installed guards and server defaults.
         bao = self.render_openbao("iori-database")
@@ -52,7 +37,12 @@ class DatabaseAdmissionAccessTests(NATIVE["KindNativeDatabaseRenderTests"]):
 
         documents = self.server.documents
         guards = install_d5_admission_guards(documents, bao.values())
-        self.assertEqual(len(guards), 20)
+        # The packaged OpenBao release must include every expected policy and
+        # enforcing binding, including the separate trust-manager pair.
+        expected = install_d5_admission_guards({})
+        self.assertEqual(set(guards), set(expected))
+        for path, reference in expected.items():
+            self.assertEqual(guards[path]["spec"], reference["spec"], path)
         iori = self.render_database_qualification(values)
 
         expected = {

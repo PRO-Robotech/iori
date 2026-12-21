@@ -75,7 +75,13 @@ func startRouteReferenceController(lifetime context.Context, installation string
 		}
 		select {
 		case result := <-task.result:
-			if scoped.Err() != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := scoped.Err(); err != nil {
+				return nil, err
+			}
+			if !time.Now().Before(deadline) {
 				return nil, errors.New("route observation expired")
 			}
 			return result.states, result.err

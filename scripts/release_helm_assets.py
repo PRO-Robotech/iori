@@ -24,6 +24,7 @@ V59_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.20.tgz"
 V73_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.21.tgz"
 V75_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.22.tgz"
 V78_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.27.tgz"
+V81_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.28.tgz"
 KIND_HOOK_CHARTS = {
     f"{PREREQUISITES}/helm/openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b",
     f"{PREREQUISITES}/helm/zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965",
@@ -389,6 +390,10 @@ V79_BUILD_REGISTRY_SHA256 = {
     **V78_BUILD_REGISTRY_SHA256,
     "examples/config-secret-postgres/README.md": "3b40224d3ab1b5ba89eadc872c70eebec5cc99766eaa6fcfb90e8c319ddbaadc",
 }
+V81_BUILD_REGISTRY_SHA256 = {
+    **V79_BUILD_REGISTRY_SHA256,
+    "deploy/iori/templates/_database-workload.tpl": "0f1b057ff8fa80eb7e167a32be62d839eafdc0a6d7830df6f2c19dd40e96d064",
+}
 KIND_BUILD_REGISTRY_SHA256 = {
     59: V59_BUILD_REGISTRY_SHA256,
     60: V59_BUILD_REGISTRY_SHA256,
@@ -412,6 +417,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     78: V78_BUILD_REGISTRY_SHA256,
     79: V79_BUILD_REGISTRY_SHA256,
     80: V79_BUILD_REGISTRY_SHA256,
+    81: V81_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -459,13 +465,23 @@ KANAME_NATIVE_ASSETS = (
     KANAME_NATIVE_LOCK, KANAME_NATIVE_IMAGE, KANAME_NATIVE_CHART_PATCH,
     *(f"{KANAME_RUNTIME_DIR}/patches/{name}" for name in KANAME_NATIVE_PATCHES),
 )
-KANAME_NATIVE_DIGEST = "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
+V78_KANAME_NATIVE_DIGEST = "sha256:8ada0d5d6e6685199fa72a32f8d3a5178a9c8b109783d869117b5159e178aab9"
+V81_KANAME_NATIVE_DIGEST = "sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
 KANAME_NATIVE_MODEL_MIGRATION = b"20261220130000_model_installation_receipt.sql"
-KANAME_NATIVE_INPUT_SHA256 = {
+V78_KANAME_NATIVE_INPUT_SHA256 = {
     KANAME_RUNTIME_BUILDER: "54fe70d3181cab2a2a1b70f9a70a8cea7a982cc5b0f42c29009b8a909743b6b9",
     KANAME_RUNTIME_PATCH: "9187d75a08ff28dbe7dad97d7d8c9e3de2c8561cce2f22ad9876de08fd76d68f",
     KANAME_NATIVE_LOCK: "e03b96a8ce014fe659f3d7b49435fceeb677b1eb7a98287f4ea24dc4f157b925",
     KANAME_NATIVE_CHART_PATCH: "a5c47938d6060f118933008a86906cb734d2cd459d4c787c58203b668377e386",
+}
+V81_KANAME_NATIVE_INPUT_SHA256 = {
+    **V78_KANAME_NATIVE_INPUT_SHA256,
+    KANAME_RUNTIME_BUILDER: "85c83a5a17a1d99872768b2b650ae02394e8ff00d6b023f2a0074ad37194376a",
+    KANAME_NATIVE_LOCK: "144f49e38135afc7f3b9ac6cb04c271cccb978444d5377f77d41bcaad17f9ffe",
+}
+KANAME_NATIVE_RELEASES = {
+    **dict.fromkeys((78, 79, 80), (V78_KANAME_NATIVE_DIGEST, V78_KANAME_NATIVE_INPUT_SHA256)),
+    81: (V81_KANAME_NATIVE_DIGEST, V81_KANAME_NATIVE_INPUT_SHA256),
 }
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
@@ -498,6 +514,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     78: "76146a2e36ee07d3e261d57314eb4b4216e79f22118f8e63055c4a4a9e07a494",
     79: "76146a2e36ee07d3e261d57314eb4b4216e79f22118f8e63055c4a4a9e07a494",
     80: "76146a2e36ee07d3e261d57314eb4b4216e79f22118f8e63055c4a4a9e07a494",
+    81: "a04c1e4bf8ab34c32d66be3c8ecc213263f91cabd02ed1b8496ec02c451bf759",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -510,6 +527,7 @@ PLATFORM_INSTALLATIONS_SHA256 = {
     78: "83f2348c84571b5eaf078de2941bd0d73e99604ece52728338b034776ddac7d3",
     79: "83f2348c84571b5eaf078de2941bd0d73e99604ece52728338b034776ddac7d3",
     80: "83f2348c84571b5eaf078de2941bd0d73e99604ece52728338b034776ddac7d3",
+    81: "c16f4a02146cecbfbeb58a9f25d3652729d771ac42743b29723e7c9d1b187086",
 }
 V78_HELPER_SHA256 = "82f48eb2e4a0b98369c5d1fe8b9ceced4b4f417efc527877bd06af7f67405ac0"
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
@@ -658,6 +676,11 @@ V80_PLATFORM_CHARTS = {
     **V79_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "62795f3349e79b73249eec4e5e8ab040b2e9fbcd1a263e38b8b8f7d556345492",
 }
+V81_PLATFORM_CHARTS = {
+    **V80_PLATFORM_CHARTS,
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "c6a9d4a9f6a4532a934f0cd176e6443d61657b0cf6ba14fccf37e1f320965a8a",
+    UNIFIED_IORI_CHART: "3a114a389a57f33b1373b7aa0441fedfd339721ccce82d1ef13dca0cf16a6a47",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
@@ -680,6 +703,7 @@ PLATFORM_CHARTS_SHA256 = {
     78: V78_PLATFORM_CHARTS,
     79: V79_PLATFORM_CHARTS,
     80: V80_PLATFORM_CHARTS,
+    81: V81_PLATFORM_CHARTS,
 }
 V62_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
@@ -726,6 +750,7 @@ DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     78: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
     79: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
     80: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    81: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
 }
 V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
@@ -762,6 +787,7 @@ OPENBAO_BINDING_LEASE_SQL_SHA256 = {
     78: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     79: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     80: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
+    81: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
@@ -1303,19 +1329,21 @@ def _read_kaname_chart(path, root_name, wanted, dependency):
     return files
 
 
-def verify_native_kaname(root):
-    """Bind v78's installed chart and runbook to the pinned native runtime inputs."""
-    pins = {**KANAME_NATIVE_INPUT_SHA256, V78_KANAME_INSTALLATION: KANAME_INSTALLATION_SHA256[V78_KANAME_INSTALLATION]}
+def verify_native_kaname(root, version):
+    """Bind the installed chart and runbook to that release's pinned native runtime inputs."""
+    digest, inputs = KANAME_NATIVE_RELEASES[version]
+    dependency = kaname_installation_for_version(version)
+    pins = {**inputs, dependency: KANAME_INSTALLATION_SHA256[dependency]}
     for name, expected in pins.items():
         if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"unexpected native Kaname input digest: {name}")
-    if (root / KANAME_NATIVE_IMAGE).read_bytes() != (KANAME_NATIVE_DIGEST + "\n").encode("ascii"):
+    if (root / KANAME_NATIVE_IMAGE).read_bytes() != (digest + "\n").encode("ascii"):
         raise ValueError("unexpected native Kaname OCI digest")
-    dependency_name = V78_KANAME_INSTALLATION.rsplit("/", 1)[-1]
+    dependency_name = dependency.rsplit("/", 1)[-1]
     installations = json.loads((root / PLATFORM_INSTALLATIONS).read_bytes())
     kaname = [entry for entry in installations if entry["namespace"] == "prt-kaname"]
     if (len(kaname) != 1 or kaname[0]["release"] != "kaname" or kaname[0]["chart"] != "iori-kaname"
-            or kaname[0]["dependencies"] != {dependency_name: pins[V78_KANAME_INSTALLATION]}):
+            or kaname[0]["dependencies"] != {dependency_name: pins[dependency]}):
         raise ValueError("the namespace installation plan requires the pinned native Kaname dependency")
 
     lock = json.loads((root / KANAME_NATIVE_LOCK).read_bytes())
@@ -1337,7 +1365,7 @@ def verify_native_kaname(root):
     prefix = "charts/kaname/"
     head = "files/migration-version"
     provenance = "files/kaname/PROVENANCE"
-    source = _read_kaname_chart(root / V78_KANAME_INSTALLATION, "kaname-installation", {head, "PROVENANCE"}, prefix)
+    source = _read_kaname_chart(root / dependency, "kaname-installation", {head, "PROVENANCE"}, prefix)
     parent = _read_kaname_chart(root / f"{V60_PLATFORM}/helm/iori-kaname-0.2.0.tgz", "iori-kaname", {head, provenance}, prefix)
     if source[head] != migration + b"\n" or parent[head] != source[head]:
         raise ValueError("unexpected native Kaname migration head")
@@ -1358,7 +1386,7 @@ def verify_native_kaname(root):
     runbook = (root / KIND_RUNBOOK).read_text(encoding="utf-8")
     inputs = runbook.partition("<!-- package:inputs -->")[2].partition("<!-- package:end -->")[0]
     image_rows = re.findall(r"^[ \t]*\|[ \t]*`KANAME_IMAGE`.*$", inputs, re.MULTILINE)
-    if image_rows != [f"| `KANAME_IMAGE` | `iori/kaname@{KANAME_NATIVE_DIGEST}` |"]:
+    if image_rows != [f"| `KANAME_IMAGE` | `iori/kaname@{digest}` |"]:
         raise ValueError("the Kind runbook requires the pinned native Kaname OCI image")
 
 
@@ -1371,6 +1399,7 @@ V52_HELM_REMOVALS = (
     )),
 )
 KANAME_INSTALLATION_SHA256 = {
+    V81_KANAME_INSTALLATION: "68dbae654167fcb4638c60759243115c9a6a7580707bc6239b5cb8196e2ae2f9",
     V78_KANAME_INSTALLATION: "38fd9cc2c08b382c1237f1c1d301dce5a2ace7b204417f4ed98a8bd6cded9e5d",
     V75_KANAME_INSTALLATION: "9ce6cd1a0defd7c5058990c45ae037c8ebb5a02a279dfce96dc6f8cd5a6185de",
     V73_KANAME_INSTALLATION: "0a2d0b76d4c5dc99efe671c78193f2cac654c334e1f4b31690242e1948871089",
@@ -1700,6 +1729,8 @@ HELM_ASSETS = (
 
 
 def kaname_installation_for_version(version):
+    if version >= 81:
+        return V81_KANAME_INSTALLATION
     if version >= 78:
         return V78_KANAME_INSTALLATION
     if version >= 75:

@@ -23,6 +23,7 @@ import (
 
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -50,9 +51,6 @@ var (
 	ErrControllerEnrollmentClaimed   = errors.New("controller credential enrollment destination already claimed")
 	ErrControllerEnrollmentUncertain = errors.New("controller credential Secret write could not be confirmed")
 	controllerEnrollmentAttempt      = regexp.MustCompile(`^[a-z2-7]{26}$`)
-	kanameAccountID                  = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
-	controllerEnrollmentSAID         = regexp.MustCompile(`^sva[0-9a-hjkmnp-tv-z]{17}$`)
-	controllerEnrollmentClientID     = regexp.MustCompile(`^soc[0-9a-hjkmnp-tv-z]{17}$`)
 )
 
 // ControllerEnrollmentSecretConfig binds the publisher to a Secret seeded by
@@ -98,7 +96,7 @@ func NewControllerEnrollmentSecretFence(cfg ControllerEnrollmentSecretConfig) (*
 	if err != nil || issuer != intent.Issuer || !visibleASCII(intent.Audience, 512) || issuer == intent.Audience ||
 		!nameform.OK(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) || !genesisUID(cfg.SecretUID) ||
 		!nameform.OK(intent.InstallationID) || !nameform.OK(intent.KeyName) || intent.Attempt != "" ||
-		!kanameAccountID.MatchString(intent.AccountID) || !controllerEnrollmentSAID.MatchString(intent.ServiceAccountID) ||
+		!ids.IsValid(intent.AccountID, "acc") || !ids.IsValid(intent.ServiceAccountID, "sva") ||
 		!ownerhttp.ValidPeerURI(intent.PeerURI) {
 		return nil, ErrInvalidConfig
 	}
@@ -372,8 +370,8 @@ func DecodeControllerEnrollmentReceipt(raw []byte) (ControllerEnrollmentReceipt,
 	profile := receipt.Profile
 	issuer, err := ioriclient.NormalizeOrigin(profile.Issuer)
 	if err != nil || issuer != profile.Issuer || !visibleASCII(profile.Audience, 512) || issuer == profile.Audience ||
-		!ownerhttp.ValidPeerURI(profile.PeerURI) || !kanameAccountID.MatchString(profile.AccountID) ||
-		!controllerEnrollmentSAID.MatchString(profile.ServiceAccountID) || !controllerEnrollmentClientID.MatchString(profile.ClientID) ||
+		!ownerhttp.ValidPeerURI(profile.PeerURI) || !ids.IsValid(profile.AccountID, "acc") ||
+		!ids.IsValid(profile.ServiceAccountID, "sva") || !ids.IsValid(profile.ClientID, "soc") ||
 		receipt.Version != 1 || !nameform.OK(receipt.InstallationID) ||
 		receipt.KeyExpiresAt.IsZero() || receipt.KeyExpiresAt.Location() != time.UTC {
 		return ControllerEnrollmentReceipt{}, ErrInvalidResponse
@@ -401,7 +399,7 @@ func DecodeControllerEnrollmentReceipt(raw []byte) (ControllerEnrollmentReceipt,
 
 func controllerProfileMatches(intent kanameauthority.ControllerEnrollmentIntent, profile kanameauthority.ControllerCredentialProfile) bool {
 	return profile.Issuer == intent.Issuer && profile.Audience == intent.Audience && profile.PeerURI == intent.PeerURI &&
-		profile.AccountID == intent.AccountID && profile.ServiceAccountID == intent.ServiceAccountID && controllerEnrollmentClientID.MatchString(profile.ClientID)
+		profile.AccountID == intent.AccountID && profile.ServiceAccountID == intent.ServiceAccountID && ids.IsValid(profile.ClientID, "soc")
 }
 
 func controllerPrivateKeySPKI(raw []byte) (string, bool) {

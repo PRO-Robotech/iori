@@ -117,7 +117,7 @@ func (k *cnpgKindAuditPeer) guardWitness(ctx context.Context, window *dbordereff
 		return nil, err
 	}
 	kube, ns, api := cnpg.file.Kubernetes, k.epoch.Namespace, k.epoch.APIServer
-	if !kube.ManagedQualification || kube.Namespace != ns.Namespace || kube.NamespaceUID != ns.NamespaceUID || kube.ClusterID != ns.ClusterID ||
+	if k.roots == nil || !kube.ManagedQualification || kube.Namespace != ns.Namespace || kube.NamespaceUID != ns.NamespaceUID || kube.ClusterID != ns.ClusterID ||
 		kube.Origin != api.Origin || cnpg.serverPin != api.SPKISHA256 || !cnpg.approvalKey.Equal(keys.approval) ||
 		kube.CAFile != k.enrollment.CAFile || kube.TokenFile != k.enrollment.TokenFile || cnpg.file.QualificationActivation != nil ||
 		kube.ProfileConfigMap != "iori-cnpg-qualification-profile" || kube.LiveWebhookConfig != "iori-controller-cnpg-create" ||
@@ -135,7 +135,7 @@ func (k *cnpgKindAuditPeer) guardWitness(ctx context.Context, window *dbordereff
 	qualifier := cnpg.qualificationActor()
 	query := dbordereffect.CNPGWriterGuardVWCQuery{APIServer: api, Name: kube.LiveWebhookConfig, WebhookName: cnpg.file.WebhookName}
 	read, err := dbordereffect.NewCNPGWriterGuardVWCReader(dbordereffect.CNPGWriterGuardVWCReaderConfig{
-		Query: query, CAFile: kube.CAFile, Timeout: 5 * time.Second, Credentials: func(ctx context.Context, selected dbordereffect.CNPGWriterGuardAPIServer) (string, error) {
+		Query: query, CAFile: kube.CAFile, RootCAs: k.roots, Timeout: 5 * time.Second, Credentials: func(ctx context.Context, selected dbordereffect.CNPGWriterGuardAPIServer) (string, error) {
 			if selected != api {
 				return "", dborderowner.ErrDenied
 			}

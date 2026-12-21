@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -107,10 +108,7 @@ func (o *ManagedHTTPSIssuerOwner) Close() {
 
 type routeIssuerCheck func(context.Context) error
 
-var (
-	managedHTTPSRouteName = regexp.MustCompile(`^iori-web-[a-f0-9]{32}$`)
-	managedHTTPSAccount   = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
-)
+var managedHTTPSRouteName = regexp.MustCompile(`^iori-web-[a-f0-9]{32}$`)
 
 // Ensure admits the per-route issuer only after the caller independently
 // verifies the active workload assignment and the owner confirms both the
@@ -224,7 +222,7 @@ func (o *ManagedHTTPSIssuerOwner) validIssuerCall(ctx context.Context, plan kube
 }
 
 func (o *ManagedHTTPSIssuerOwner) validIssuerTarget(ctx context.Context, plan kubeobserve.ManagedHTTPSIssuerPlan) bool {
-	return o != nil && o.kubernetes.client != nil && ctx != nil && ctx.Err() == nil && managedHTTPSAccount.MatchString(plan.Namespace) &&
+	return o != nil && o.kubernetes.client != nil && ctx != nil && ctx.Err() == nil && ids.IsValid(plan.Namespace, "acc") &&
 		managedHTTPSRouteName.MatchString(plan.ServiceAccount) && plan.VaultOrigin == o.vaultOrigin && plan.Deployment.ClusterID == o.clusterID
 }
 

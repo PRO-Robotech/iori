@@ -43,7 +43,7 @@
       "caDerSha256" $enrollment.kubernetes.serverCA.rootDerSha256 "recipientUid" $enrollment.kubernetes.qualifierUid -}}
 {{- $leases := dict "database" (include "iori.nativeJobDatabase" "migration" | mustFromJson) "wal" .wal "timeout" "5s" -}}
 {{- dict "cnpgFile" (printf "%s/cnpg.json" $database)
-      "approvalKeyFile" "/var/run/iori/public-pins/iori-api-migration-approval.ed25519"
+      "approvalKeyFile" (printf "%s/%s" $database (include "iori.migrationApprovalPublicKey" $root))
       "lease" $leases "leaseWALPeerSpkiFile" (printf "%s/iori-proxy-server.spki.sha256" $database)
       "stage" $stage "centralDatabaseProof" $proof "brokerHolder" $holder
       "openBaoCaFile" (printf "%s/openbao-serving-ca.crt" $database)

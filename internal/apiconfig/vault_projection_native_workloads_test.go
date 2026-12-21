@@ -21,6 +21,7 @@ func TestScanNativeWorkloadsKeepsAllEnvironmentsOnOneCurrentKey(t *testing.T) {
 	}}
 	second := first
 	second.Identity.EnvironmentID = "env-b"
+	rpcError := errors.New(`POST https://fixture.invalid/candidates?after=fixture-id: Authorization: Bearer fixture-token; body={"fixture":"response"}`)
 	for _, tc := range []struct {
 		name       string
 		edit       func(*vaultgrant.NativeWorkloadCandidate)
@@ -56,7 +57,7 @@ func TestScanNativeWorkloadsKeepsAllEnvironmentsOnOneCurrentKey(t *testing.T) {
 					}, nil
 				case "project":
 					if tc.lateError {
-						return vaultgrant.NativeWorkloadPage{}, errors.New("authority unavailable")
+						return vaultgrant.NativeWorkloadPage{}, rpcError
 					}
 					return vaultgrant.NativeWorkloadPage{}, nil
 				default:
@@ -67,8 +68,11 @@ func TestScanNativeWorkloadsKeepsAllEnvironmentsOnOneCurrentKey(t *testing.T) {
 			scan, err := scanNativeWorkloads(t.Context(), source, "cluster", tc.credential)
 			workloads, selected := scan.candidates, scan.clients
 			if tc.failure {
-				if !errors.Is(err, vaultprojection.ErrProjectionUnavailable) || workloads != nil || selected != nil {
+				if !errors.Is(err, vaultprojection.ErrProjectionUnavailable) || workloads != nil || selected != nil || scan.memberships != nil {
 					t.Fatalf("a partial page became available for a write: %v %v %v", workloads, selected, err)
+				}
+				if tc.lateError && (err.Error() != "read native workload candidates via Iori API: unavailable" || errors.Is(err, rpcError)) {
+					t.Fatalf("candidate read reported the wrong stage or exposed the RPC error: %v", err)
 				}
 				return
 			}

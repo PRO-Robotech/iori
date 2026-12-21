@@ -19,6 +19,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 func TestKindIdentityPublicationSealsAndConfirmsExactIntent(t *testing.T) {
@@ -38,7 +41,7 @@ func TestKindIdentityPublicationSealsAndConfirmsExactIntent(t *testing.T) {
 	if intent.Issuer != fixture.discovery.Issuer || intent.Subject != controllerSubject ||
 		intent.Module != cfg.Federation.Module || intent.AccountID != cfg.Federation.AccountID ||
 		intent.ServiceAccountName != cfg.Federation.ServiceAccountName || intent.Audience != cfg.Federation.Audience ||
-		intent.KeyAlgorithm != "RS256" || !clientID.MatchString(intent.ClientID) ||
+		intent.KeyAlgorithm != "RS256" || !ids.IsValid(intent.ClientID, "soc") ||
 		intent.ExpiresAt < now.Add(45*time.Hour).Unix() || intent.ExpiresAt > now.Add(initialTrust).Unix() ||
 		data[signerKey] != fixture.keys.Keys[0].KeyID || data[intentDigest] != digest([]byte(data[intentFile])) ||
 		len(data) != 3 || calls != 1 {
@@ -50,6 +53,61 @@ func TestKindIdentityPublicationSealsAndConfirmsExactIntent(t *testing.T) {
 	replay, calls := fixture.saved()
 	if !maps.Equal(data, replay) || calls != 1 {
 		t.Fatal("replay changed the immutable identity")
+	}
+}
+
+func TestKindIdentityClientIDBoundaries(t *testing.T) {
+	identity := publicIdentity{issuer: "https://issuer.fixture.test", kid: "signer"}
+	selection := fixtureConfig().Federation
+	now := time.Now()
+	for _, tc := range []struct {
+		clientID string
+		valid    bool
+	}{
+		{"soc0123456789abcdefg", true},
+		{"sochjkmnpqrstvwxyz00", true},
+		{"acc0123456789abcdefg", false},
+		{"soc0123456789abcdef", false},
+		{"soc0123456789abcdefgh", false},
+		{"soc0123456789abcdefo", false},
+		{"soc0123456789abcdefG", false},
+		{"soc0123456789abcdefg\n", false},
+	} {
+		raw, err := encodeIntent(identity.intent(selection, tc.clientID, now.Add(time.Minute).Unix()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := map[string]string{intentFile: string(raw), intentDigest: digest(raw), signerKey: identity.kid}
+		if got := identity.matches(data, selection, now); got != tc.valid {
+			t.Errorf("installed client ID %q accepted = %t, want %t", tc.clientID, got, tc.valid)
+		}
+	}
+}
+
+func TestManagedHTTPSIssuerAccountIDBoundaries(t *testing.T) {
+	owner := ManagedHTTPSIssuerOwner{
+		kubernetes: kubernetesAPI{client: http.DefaultClient},
+		clusterID:  "cluster-a", vaultOrigin: "https://vault.fixture.test",
+	}
+	plan := kubeobserve.ManagedHTTPSIssuerPlan{
+		ServiceAccount: "iori-web-0123456789abcdef0123456789abcdef",
+		VaultOrigin:    owner.vaultOrigin,
+	}
+	plan.Deployment.ClusterID = owner.clusterID
+	for _, tc := range []struct {
+		namespace string
+		valid     bool
+	}{
+		{"acc00000000000000000", true},
+		{"acczzzzzzzzzzzzzzzzz", true},
+		{"sva00000000000000000", false},
+		{"acc-0000000000000000", false},
+		{"acc0000000000000000u", false},
+	} {
+		plan.Namespace = tc.namespace
+		if got := owner.validIssuerTarget(t.Context(), plan); got != tc.valid {
+			t.Errorf("issuer namespace %q accepted = %t, want %t", tc.namespace, got, tc.valid)
+		}
 	}
 }
 

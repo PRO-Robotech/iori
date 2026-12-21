@@ -150,10 +150,9 @@ IMAGES = {
     76: (*V32_IMAGES, "iori-admin"),
     77: (*V32_IMAGES, "iori-admin"),
     78: (*(image for image in V32_IMAGES if image != "iori-vault-role-owner"), "iori-admin", NOTES),
-    79: (*(image for image in V32_IMAGES
-           if image not in {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}), "iori-admin", NOTES),
-    80: (*(image for image in V32_IMAGES
-           if image not in {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}), "iori-admin", NOTES),
+    **dict.fromkeys((79, 80, 81), (*(image for image in V32_IMAGES
+                                   if image not in {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}),
+                                 "iori-admin", NOTES)),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -218,6 +217,7 @@ NATIVE_COMPONENTS = {
     78: ("iori", "iori-launch", "iori-runtime-guard"),
     79: ("iori", "iori-launch", "iori-runtime-guard"),
     80: ("iori", "iori-launch", "iori-runtime-guard"),
+    81: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -577,7 +577,7 @@ def verify_site_assets(root, assets, checksums, version):
             root / HELM_INVENTORY["KANAME_RUNTIME_BUILDER"], checksums[HELM_INVENTORY["KANAME_RUNTIME_PATCH"]],
         )
     if version >= 78:
-        HELM_INVENTORY["verify_native_kaname"](root)
+        HELM_INVENTORY["verify_native_kaname"](root, version)
 
     files = {root / name for name in expected}
     directories = {parent for path in files for parent in path.parents}

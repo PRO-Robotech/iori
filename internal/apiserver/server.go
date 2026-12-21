@@ -176,8 +176,8 @@ func validateConfig(cfg Config) error {
 	for _, listener := range cfg.ownerListeners() {
 		trust := listener.server.TLSConfig
 		if listener.server.Handler == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert ||
-			trust.ClientCAs == nil || trust.ClientCAs.Equal(x509.NewCertPool()) || len(trust.Certificates) != 1 ||
-			!validServerCertificate(trust.Certificates[0]) {
+			trust.ClientCAs == nil || trust.ClientCAs.Equal(x509.NewCertPool()) ||
+			!validOwnerServerCertificate(trust, listener.server == cfg.VaultProjectionAuthority) {
 			if listener.server == cfg.Maintenance {
 				return errors.New("maintenance API requires a handler and verified mTLS")
 			}

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -44,7 +45,7 @@ type DatabaseLogBinding struct {
 
 func (b DatabaseLogBinding) valid() bool {
 	a := b.Address
-	return jwsv1.ValidID(b.InstallationID) && jwsv1.ValidID(b.ClusterID) && accountNamespace.MatchString(a.AccountID) &&
+	return jwsv1.ValidID(b.InstallationID) && jwsv1.ValidID(b.ClusterID) && ids.IsValid(a.AccountID, "acc") &&
 		jwsv1.ValidID(a.ProjectID) && jwsv1.ValidApplicationID(a.ApplicationID) && jwsv1.ValidEnvironmentID(a.EnvironmentID) &&
 		databaseidentity.ValidRequestID(b.RequestID) && jwsv1.ValidJTI(b.DecisionID) && contract.ValidPodName(b.ClusterName, b.PodName) &&
 		jwsv1.ValidJTI(b.ClusterUID) && jwsv1.ValidJTI(b.DatabaseUID) && jwsv1.ValidJTI(b.PodUID) && b.ClusterUID != b.DatabaseUID &&

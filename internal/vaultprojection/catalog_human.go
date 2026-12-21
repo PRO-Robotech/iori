@@ -77,7 +77,7 @@ func NewHumanCatalogSource(ctx context.Context, config Config, primary, vaultCli
 		request.AttemptID = attempt.String()
 		page, err := list.ReadHumanProjectionPage(ctx, request)
 		if err != nil || ctx.Err() != nil || page == nil || !page.Matches(request.After, primary) {
-			return nil, ErrProjectionUnavailable
+			return nil, errHumanProjectionScopesUnavailable
 		}
 		for _, scope := range page.Enrollments {
 			key := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: scope.SubjectID}
