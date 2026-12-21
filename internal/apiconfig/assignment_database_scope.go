@@ -241,17 +241,10 @@ func databaseOrderComponentLogin(config *pgxpool.Config, role databaseOrderLogin
 	default:
 		return nil, invalid
 	}
-	if config == nil || config.ConnConfig == nil {
+	if !store.InstalledDatabaseLogin(config, source) {
 		return nil, invalid
 	}
-	conn := config.ConnConfig
-	tls := conn.TLSConfig
-	if conn.Database != "iori" || conn.User != source || conn.Password != "" ||
-		conn.Host == "" || len(conn.Fallbacks) != 0 || tls == nil || tls.RootCAs == nil || tls.InsecureSkipVerify ||
-		tls.ServerName != conn.Host || len(tls.Certificates) != 1 || len(tls.Certificates[0].Certificate) == 0 ||
-		tls.Certificates[0].PrivateKey == nil {
-		return nil, invalid
-	}
+	tls := config.ConnConfig.TLSConfig
 	leaf, err := x509.ParseCertificate(tls.Certificates[0].Certificate[0])
 	if err != nil || leaf.Subject.CommonName != cn || leaf.IsCA {
 		return nil, invalid

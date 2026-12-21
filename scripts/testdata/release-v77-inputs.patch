@@ -4957,7 +4957,7 @@ index 94f7f554c3a8374092b70e9b7ef709c01a935b3e..88e724858cb348a1511213b9462acd16
 +  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
  {{- end -}}
 diff --git a/deploy/iori/templates/postgresql.yaml b/deploy/iori/templates/postgresql.yaml
-index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b7526080510c6fa359 100644
+index af985f0d0fc35cd9952b1b8fdebff94c0a423289..549223114232c6a777330d0cf59b258a37021234 100644
 --- a/deploy/iori/templates/postgresql.yaml
 +++ b/deploy/iori/templates/postgresql.yaml
 @@ -51,16 +51,20 @@
@@ -5065,7 +5065,15 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
    affinity:
      nodeSelector:
        kubernetes.io/hostname: {{ $.Values.kindApplication.nodeName | quote }}
-@@ -209,6 +238,11 @@ spec:
+@@ -202,6 +231,7 @@ spec:
+   bootstrap:
+     initdb:
+       database: iori
++      encoding: UTF8
+       owner: iori_migrate
+       secret:
+         name: iori-cnpg-owner
+@@ -209,6 +239,11 @@ spec:
        postInitApplicationSQL:
          - CREATE ROLE iori_owner NOLOGIN NOBYPASSRLS
          - CREATE ROLE iori_runtime NOLOGIN NOBYPASSRLS
@@ -5077,7 +5085,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
          - CREATE ROLE iori_resolver NOLOGIN NOBYPASSRLS
          - CREATE ROLE iori_barrier_verifier NOLOGIN NOBYPASSRLS
          - GRANT iori_owner, iori_resolver TO iori_migrate
-@@ -233,8 +267,23 @@ spec:
+@@ -233,8 +268,23 @@ spec:
          - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
          - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
          {{- end }}
@@ -5102,7 +5110,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
          - CREATE ROLE {{ $role }}_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
          - GRANT CONNECT ON DATABASE iori TO {{ $role }}_runtime
          {{- end }}
-@@ -242,7 +291,7 @@ spec:
+@@ -242,7 +292,7 @@ spec:
          - CREATE ROLE iori_workload_fence_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
          - GRANT CONNECT ON DATABASE iori TO iori_workload_fence_reader
          {{- end }}
@@ -5111,7 +5119,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
        postInitApplicationSQLRefs:
          configMapRefs:
            {{- if $orderBootstrap }}
-@@ -265,12 +314,16 @@ spec:
+@@ -265,12 +315,16 @@ spec:
            - name: iori-vault-projection-ledger-init
              key: journal.sql
            {{- end }}
@@ -5131,7 +5139,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
        {{- end }}
    managed:
      roles: {{ $managedRoles | toYaml | nindent 6 }}
-@@ -329,14 +382,15 @@ data:
+@@ -329,14 +383,15 @@ data:
    {{- range $name, $profile := include "iori.adapterPostgresConnections" $ | fromJson }}
    {{ $name }}.dsn: {{ include "iori.adapterPostgresDSN" $profile | quote }}
    {{- end }}
@@ -5149,7 +5157,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
    namespace: {{ $.Release.Namespace | quote }}
    annotations:
      helm.sh/resource-policy: keep
-@@ -345,13 +399,50 @@ data:
+@@ -345,13 +400,50 @@ data:
    contract.sql: |-
      BEGIN;
      SET LOCAL search_path = pg_catalog, pg_temp;
@@ -5205,7 +5213,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..4abfa3e2460b84229bd445b752608051
      GRANT USAGE ON SCHEMA iori_workload_fence TO iori_workload_fence_reader;
      GRANT SELECT ON iori_workload_fence.heads, iori_workload_fence.events TO iori_workload_fence_reader;
      GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_reader;
-@@ -448,6 +539,21 @@ spec:
+@@ -448,6 +540,21 @@ spec:
                kubernetes.io/metadata.name: prt-cnpg
        ports:
          - {protocol: TCP, port: 8000}
@@ -26837,10 +26845,10 @@ index 813ea2d5856e7d2ce70f7be3f0ea041b02ed4230..2209ffe5d9533c071752afbc2f9141b9
 +
 +Эта последовательность задаёт требования к процедуре смены конфигурации. Для действующей установки нужен отдельно проверенный переход, который удерживает защиту на всех этапах.
 diff --git a/docs/deployment/job-effect-owner.md b/docs/deployment/job-effect-owner.md
-index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..8c25caa48fd0c3ddd9445317a7d2d1bcaa0ca6ce 100644
+index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..32b71c1717a4a6333fb0764a6943d7038536ac1b 100644
 --- a/docs/deployment/job-effect-owner.md
 +++ b/docs/deployment/job-effect-owner.md
-@@ -1,10 +1,37 @@
+@@ -1,10 +1,42 @@
  # Установка владельца Job
 
 -Пакет v27 содержит OCI-образ `iori-job-effect-owner` и четыре SQL-контракта журнала. Контроллер вызывает этот отдельный процесс для допуска, запуска и подтверждения исхода Job. Iori читает проверенный исход из журнала для `ReportStatus`. Один процесс обслуживает точную цель одного Environment, а общий admission обслуживает закреплённый namespace аккаунта. [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
@@ -26857,7 +26865,12 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..8c25caa48fd0c3ddd9445317a7d2d1bc
 +| `iori-controller` | `iori_job_ledger` | Запуски, попытки Pod и результаты |
 +| `iori-proxy` | `iori_job_plan` | Утверждённые планы Job |
 +| `iori-proxy` | `iori_job_issuance` | Квитанции выдачи в пределах разрешённых назначений |
++| `iori-proxy` | `iori_job_issuance_reader` | Подтверждение ранее выданной квитанции |
 +| `iori-proxy` | `iori_job_activation` | Вызов функции регистрации проверенного профиля admission |
++
++В профиле Kind `iori-controller` проверяет структуру обеих таблиц плана, состояние триггеров, привилегии и функции выдачи квитанций. Для записи и чтения квитанций действуют два независимых допуска. Утверждённый план и разрешение на миграцию проверяются одним запросом и получают общий допуск. Контроллеру не требуется доступ к строкам этих таблиц.
++
++При запуске прокси открывает пулы без запроса к собственному слушателю WAL. При работе с планом и квитанцией он передаёт идентификаторы фактического сеанса в [протокол допуска PostgreSQL](kubernetes-readback.md). После отзыва допуска или истечения его двухсекундного срока запросы к соответствующему журналу прекращаются. После восстановления публикации соединения можно использовать повторно.
 +
 +Каждый логин использует TLS-сертификат своего компонента и одну группу PostgreSQL. Пароли отключены. Правила CNPG проверяют одновременно метки Pod, имя из сертификата и логин. Внутри одного процесса эти логины разделяют права подключений, но один скомпрометированный процесс имеет доступ ко всем своим ролям.
 +
@@ -26881,7 +26894,7 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..8c25caa48fd0c3ddd9445317a7d2d1bc
  2. Закрепите `clusterId` и живой UID namespace `accountId`. Настройте одному общему удостоверению автора Job чтение этого namespace по имени и `get,create` для Job в нём. Проверка admission ограничивает `create` точным резервом. Удостоверение независимого наблюдателя имеет только чтение этого namespace и Job. Укажите короткоживущие раздельно ротируемые файлы токенов. Автор статуса соответствует фактическому Job controller kube-apiserver.
  3. Для control, readback и webhook настройте серверные сертификаты с DNS SAN соответствующего Service. У каждого входа свой точный URI SAN клиента. Исходящие соединения с Iori, владельцем WAL и владельцем фактов Job используют собственные mTLS-профили. Подключите действующий Kaname-токен исходного контроллера для аудитории приватного Iori. Храните выделенный seed Ed25519 рядом с закреплённым открытым ключом полного набора `proofs`.
  4. В одном namespace используйте общий fail-closed webhook и один общий журнал физических имён для предшественников, преемников и остальных окружений аккаунта. Согласуйте у всех процессов этого namespace удостоверение автора Job, точные одинаковые `selectorLabels` и digest служебного образа. Только профиль webhook требует допуск `verifyRunTemplate` для всех точных резервов этого namespace. Право построения плана и подтверждения результата остаётся ограничено точной областью соответствующего процесса.
-@@ -15,10 +42,10 @@
+@@ -15,10 +47,10 @@
 
  Установка `contracts/job-pod-attempts.sql` создаёт схему журнала. Для включения регистрации нужен профиль `podRegistration` владельца Job, согласованный профиль `jobPodRegistrations` launcher и отдельная запись активации покрытия namespace. Владелец отказывает при запуске с `podRegistration`, если в базе отсутствует контракт, его структура или права расходятся с ожидаемыми либо активное покрытие не подтверждено удалённым WAL.
 
@@ -26896,7 +26909,7 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..8c25caa48fd0c3ddd9445317a7d2d1bc
 
  При включённом `podRegistration` результат Job проходит два подтверждения. Владелец фактов проверяет запуск, доставку и остановку эффектов. Владелец Job закрывает набор зарегистрированных попыток в PostgreSQL под текущим gate и сверяет единственного кандидата с точным Pod в Kubernetes. Для этой проверки дайте `readTokenFile` права `list` и `get` на Pod в namespace аккаунта. Привязка использует UID Job и Pod, `resourceVersion`, имя ServiceAccount и digest финальной формы CREATE. Текущая реализация принимает ровно одну зарегистрированную попытку с сохранённым терминальным Pod. При нескольких кандидатах или отсутствии соответствующего Pod исход остаётся неподтверждённым. Уже сохранённый исход читается по тому же `runKey` после уборки Kubernetes-ресурсов.
 
-@@ -48,13 +75,13 @@
+@@ -48,13 +80,13 @@
 
  ## Установить отдельного владельца защищённого плана
 
@@ -26913,7 +26926,7 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..8c25caa48fd0c3ddd9445317a7d2d1bc
 
  Для `trusted-build` добавьте `protectedJob.trustedImageRegistry` с той же политикой и точным Environment. Выдайте владельцу плана отдельное клиентское удостоверение для OCI-владельца. Поднимите отдельный доверенный endpoint OCI для каждого вызывающего процесса. В конфигурациях Iori API, владельца Job и владельца плана закрепите их собственные endpoint и mTLS. На всех трёх сверяйте один и тот же утверждённый digest политики, репозиторий и набор платформ. Владелец Job проверяет происхождение выбранного манифеста и записывает эпоху политики, digest манифеста и срок доказательства вместе с резервом. Webhook сравнивает разрешённый манифест с фактическим PodTemplate, затем владелец плана независимо проверяет происхождение и действующую политику. Истёкший допуск требует разрешить исход прежнего резерва по штатному протоколу Job.
 
-@@ -62,61 +89,10 @@
+@@ -62,61 +94,10 @@
 
  ## Установить Service и webhook
 
@@ -27189,10 +27202,10 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..7bba0085d206775f6f0cc337a426488d
 -Для пакета, у которого SHA-256 файла `SHA256SUMS` равен `bf771b4a1815349958156ddb7294e163542a2067f830ffee3792b0594138d9a3`, ранее проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. В том прогоне было 59 сертификатов и 17 слушателей API и proxy.
 +Инвентарь закрепляет роль каждого сертификата, ожидаемый SAN и выходной Secret. Сертификатам двух издателей образов задано назначение `CodeSigning`. Для подписей API, контроллера, proxy и Kaname действуют отдельные проверки подписи и открытого ключа. Для TLS компоненты сверяют CA и ожидаемое имя или URI. [Профили выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml)
 diff --git a/docs/deployment/kubernetes-readback.md b/docs/deployment/kubernetes-readback.md
-index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..01c1d55ba6ca512db46ab1f3ed281e1be23d7ed8 100644
+index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..d30e99004e4d6895300eb097d882da44e38c71b2 100644
 --- a/docs/deployment/kubernetes-readback.md
 +++ b/docs/deployment/kubernetes-readback.md
-@@ -1,17 +1,87 @@
+@@ -1,17 +1,93 @@
  # Чтение фактического состояния Deployment
 
 +В штатном профиле Kind `iori-infrastructure-controller` читает состояние Kubernetes. `iori-proxy` получает подтверждения через Iori API. Ниже описаны их проверки и интерфейсы отдельных адаптеров для площадок со своей поставкой. Готовность подтверждается для точной ревизии в конкретной установке. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон наблюдения](../../deploy/iori/templates/_workload-observation.tpl)
@@ -27248,6 +27261,10 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..01c1d55ba6ca512db46ab1f3ed281e1b
 +| Операция | Контракт | Логин PostgreSQL |
 +| --- | --- | --- |
 +| Вход и очистка сессий CLI | `cli-login` | `iori_api` |
++| Выдача краткосрочного разрешения привязки OpenBao | `openbao-binding-lease` | `iori_db_order_lease` |
++| Запись квитанции подготовки Job | `job-receipt-write` | `iori_job_issuance` |
++| Чтение квитанции подготовки Job | `job-receipt-read` | `iori_job_issuance_reader` |
++| Утверждённый план Job и допуск миграции | `job-plan` | `iori_job_plan` |
 +| Чтение журнала изменений Deployment | `workload-fence-reader` | `iori_workload_fence_reader` |
 +| Чтение утверждённого плана и допуска Pod | `deployment-admission` | `iori_workload_fence_reader` |
 +| Сохранение и выдача снимков состояния | `workload-snapshot` | `iori_workload_readback` |
@@ -27255,7 +27272,9 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..01c1d55ba6ca512db46ab1f3ed281e1b
 +| Учёт попытки обращения приложения к OpenBao | `vault-workload-guard` | `iori_vault_workload_guard` |
 +| Чтение версии применённых прав OpenBao | `vault-projection-reader` | `iori_vault_projection_proof` |
 +
-+API и прокси проверяют удостоверение своего соединения. Внутри защищённой транзакции PostgreSQL возвращает OID базы и фактического логина вместе с данными primary. При открытии операции (`contract-open`) и при подтверждении WAL (`contract-confirm`) клиент передаёт те же OID и назначение. Нужна действующая публикация для той же установки, поколения WAL, primary, базы, логина и назначения. Клиентский сертификат API позволяет использовать только `cli-login`. В объединённой установке остальные шесть назначений принадлежат закреплённому сертификату прокси. Один логин для двух журналов не позволяет использовать подтверждение первого при чтении второго.
++API и прокси проверяют удостоверение своего соединения. Внутри защищённой транзакции PostgreSQL возвращает OID базы и фактического логина вместе с данными primary. При открытии операции (`contract-open`) и при подтверждении WAL (`contract-confirm`) клиент передаёт те же OID и назначение. Нужна действующая публикация для той же установки, поколения WAL, primary, базы, логина и назначения. Клиентский сертификат API позволяет использовать только `cli-login`. Роль `leaseSigner` с собственным сертификатом может получить только `openbao-binding-lease`. В объединённой установке остальные девять назначений принадлежат закреплённому сертификату прокси. Один логин для двух журналов не позволяет использовать подтверждение первого при чтении второго.
++
++`iori-openbao-binding-lease` открывает mTLS-порт после чтения локальных файлов. До корректного запроса процесс не подключается к PostgreSQL, не запрашивает допуск WAL и не ждёт контроллер. Для привязки и выдачи данных он использует отдельный логин. Контроллер разрешает этому логину только три функции аренды, без прямого доступа к таблицам. Если допуск отсутствует или подтверждение WAL сорвалось, подписант не выдаёт разрешение. Готовность порта проверяет запуск процесса. Для проверки всей цепочки нужен штатный запрос привязки.
 +
 +Положительный результат действует две секунды с начала запроса к каталогу. Сверка начинается через секунду после завершения предыдущей. Каждый запрос ограничен 50 мс. При превышении этого срока PostgreSQL прерывает запрос, контроллер возвращается к точке сохранения и продолжает сверку остальных прав. Потеря соединения или истечение общего срока прерывает публикацию. Пользовательский запрос не запускает сверку каталога. Текущие данные о репликации сами по себе не продлевают допуск. До миграции и при отзыве прав недоступны соответствующие операции. Обычное подтверждение WAL и открытие сетевого доступа для миграции не зависят от наличия всех журналов.
 +
@@ -27283,7 +27302,7 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..01c1d55ba6ca512db46ab1f3ed281e1b
  ### Обнаружение приложений для ACL-контроллера
 
  Для динамического профиля укажите `vaultProjectionAuthority.nativeWorkloads` в конфигурации API. Закрепите `callerUri` выделенного клиента ACL-контроллера, `controllerSubjectId` выделенной учётки Kaname и профиль доставки. В `fence` укажите TLS-материалы читателя API с URI из `proxy.fence.readers.api` и ожидаемый URI сервера прокси.
-@@ -26,27 +96,13 @@ ACL-контроллер собирает окружения одного при
+@@ -26,27 +102,13 @@ ACL-контроллер собирает окружения одного при
 
  `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
 
@@ -27315,7 +27334,7 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..01c1d55ba6ca512db46ab1f3ed281e1b
 
  Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 
-@@ -64,30 +120,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
+@@ -64,30 +126,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
 
  ## Источник статуса Deployment без маршрута
 

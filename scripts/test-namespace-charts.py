@@ -2468,7 +2468,10 @@ class NamespaceChartTests(unittest.TestCase):
             return result.stdout.strip()
 
         self.assertRegex(run(psql, "--version"), r"^psql \(PostgreSQL\) 18(?:\.|$)")
-        run("initdb", "-D", data, "-U", "postgres", "--auth-local=trust", "--auth-host=reject", "--no-locale")
+        # Match the CNPG bootstrap even when initdb --no-locale would select SQL_ASCII.
+        self.assertEqual(init["encoding"], "UTF8")
+        run("initdb", "-D", data, "-U", "postgres", "--auth-local=trust", "--auth-host=reject", "--no-locale",
+            "--encoding", init["encoding"])
         listen = "''"
         port = "5432"
         if openssl:
@@ -2496,6 +2499,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         self.assertEqual(query("SELECT current_setting('server_version_num')::integer / 10000", "postgres"), "18")
         query("CREATE ROLE iori_migrate LOGIN;\nCREATE DATABASE iori OWNER iori_migrate;", "postgres")
+        self.assertEqual(query("SHOW server_encoding"), init["encoding"])
         query(";\n".join(init["postInitApplicationSQL"]) + ";\n" + sql)
         self.assertEqual(query("""
             SELECT rolcanlogin AND rolinherit AND rolpassword IS NULL
@@ -2618,6 +2622,16 @@ class NamespaceChartTests(unittest.TestCase):
             ORDER BY rolname;
         """)
         self.assertEqual(lease_wal_privileges.splitlines(), ["iori_openbao_lease_manager|t", "iori_openbao_lease_signer|t"])
+        # Reconcile the signer's certificate login from the installed D5
+        # profile. The WAL observer gets no USAGE on the protected schema.
+        lease_role, = [role for role in database["Cluster", "iori-postgres"]["spec"]["managed"]["roles"]
+                       if role["name"] == "iori_db_order_lease"]
+        self.assertEqual(lease_role, {"name": "iori_db_order_lease", "login": True, "inherit": True,
+                                      "disablePassword": True, "inRoles": ["iori_openbao_lease_signer"],
+                                      **{flag: False for flag in
+                                         ("superuser", "createdb", "createrole", "replication", "bypassrls")}})
+        query("CREATE ROLE iori_db_order_lease LOGIN INHERIT PASSWORD NULL IN ROLE iori_openbao_lease_signer;")
+
         # Admission starts only after the API migrator has granted access to
         # the narrowly scoped local registration resolver. Use its real SQL
         # role and the same ordered migrations as the compiled API.

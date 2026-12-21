@@ -110,10 +110,27 @@ func (r *MetadataReader) Close() { r.store.Close() }
 func openRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config, wal store.WALAuthority,
 	checkRole func(context.Context, *pgx.Conn) error,
 ) (*Store, error) {
+	registry, err := newRegistry(ctx, configuration, cfg, wal, checkRole, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := registry.pool.Ping(ctx); err != nil {
+		registry.Close()
+		return nil, ErrUnavailable
+	}
+	return registry, nil
+}
+
+func newRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config, wal store.WALAuthority,
+	checkRole func(context.Context, *pgx.Conn) error, lazyConnections bool,
+) (*Store, error) {
 	if configuration == nil || wal == nil {
 		return nil, ErrInvalid
 	}
 	poolConfig := configuration.Copy()
+	if lazyConnections {
+		poolConfig.MinConns, poolConfig.MinIdleConns = 0, 0
+	}
 	if poolConfig.ConnConfig.RuntimeParams == nil {
 		poolConfig.ConnConfig.RuntimeParams = make(map[string]string)
 	}
@@ -139,10 +156,6 @@ func openRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
-		return nil, ErrUnavailable
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
 		return nil, ErrUnavailable
 	}
 	return &Store{config: cfg, pool: pool, wal: wal}, nil

@@ -231,6 +231,7 @@ spec:
   bootstrap:
     initdb:
       database: iori
+      encoding: UTF8
       owner: iori_migrate
       secret:
         name: iori-cnpg-owner

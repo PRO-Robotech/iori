@@ -35,7 +35,7 @@ type OpenBaoBindingLeaseSigner struct {
 	key      ed25519.PrivateKey
 }
 
-// OpenOpenBaoBindingLeaseSigner connects as a signer-only SQL login. The
+// OpenOpenBaoBindingLeaseSigner configures a lazy pool for the signer-only login. The
 // installation authority activates immutable enrollments with a different
 // login. A signature requires a reservation confirmed by the independent WAL
 // authority on the serving database generation.
@@ -43,9 +43,13 @@ func OpenOpenBaoBindingLeaseSigner(ctx context.Context, config *pgxpool.Config, 
 	if len(seed) != ed25519.SeedSize || ([ed25519.SeedSize]byte)(seed) == ([ed25519.SeedSize]byte{}) {
 		return nil, ErrInvalid
 	}
-	registry, err := openRegistry(ctx, config, Config{}, wal, func(ctx context.Context, conn *pgx.Conn) error {
-		return checkLeaseLogin(ctx, conn, false)
-	})
+	scoped, err := store.RequireDatabaseContract(wal, store.ContractBindingLease)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	registry, err := newRegistry(ctx, config, Config{}, scoped, func(ctx context.Context, conn *pgx.Conn) error {
+		return store.AuthenticateJournalSession(ctx, conn, store.ContractBindingLease)
+	}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -53,13 +57,6 @@ func OpenOpenBaoBindingLeaseSigner(ctx context.Context, config *pgxpool.Config, 
 }
 
 func (s *OpenBaoBindingLeaseSigner) Close() { s.registry.Close() }
-
-func (s *OpenBaoBindingLeaseSigner) ConfirmReadiness(ctx context.Context) error {
-	_, err := transact(ctx, s.registry, pgx.ReadOnly, func(tx pgx.Tx) (struct{}, error) {
-		return struct{}{}, checkLeaseLogin(ctx, tx.Conn(), false)
-	})
-	return err
-}
 
 func (s *OpenBaoBindingLeaseSigner) Sign(ctx context.Context, request OpenBaoBindingFenceRequest) (OpenBaoBindingSignedFenceLease, error) {
 	var none OpenBaoBindingSignedFenceLease
@@ -107,9 +104,7 @@ type OpenBaoBindingLeaseManager struct {
 // Provider credentials must permit changes only through the installation
 // authority implementing the activation and retirement protocol.
 func OpenOpenBaoBindingLeaseManager(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority) (*OpenBaoBindingLeaseManager, error) {
-	registry, err := openRegistry(ctx, config, Config{}, wal, func(ctx context.Context, conn *pgx.Conn) error {
-		return checkLeaseLogin(ctx, conn, true)
-	})
+	registry, err := openRegistry(ctx, config, Config{}, wal, checkLeaseManagerLogin)
 	if err != nil {
 		return nil, err
 	}
@@ -245,26 +240,26 @@ func leaseBinding(request OpenBaoBindingFenceRequest) (openBaoLeaseBinding, erro
 	}, nil
 }
 
-func checkLeaseLogin(ctx context.Context, conn *pgx.Conn, manager bool) error {
+func checkLeaseManagerLogin(ctx context.Context, conn *pgx.Conn) error {
 	const query = `SELECT current_user = session_user
-		AND pg_catalog.pg_has_role(session_user, (CASE WHEN $1::boolean THEN 'iori_openbao_lease_manager' ELSE 'iori_openbao_lease_signer' END)::name, 'USAGE')
+		AND pg_catalog.pg_has_role(session_user, 'iori_openbao_lease_manager', 'USAGE')
 		AND pg_catalog.has_schema_privilege(session_user, 'iori_openbao_lease', 'USAGE')
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.reserve(uuid,bytea,integer,timestamptz)', 'EXECUTE') = (NOT $1)
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate(uuid,name,bytea[],bytea[],bytea[])', 'EXECUTE') = $1
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.drain(uuid)', 'EXECUTE') = $1
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.retire(uuid)', 'EXECUTE') = $1
+		AND NOT pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.reserve(uuid,bytea,integer,timestamptz)', 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate(uuid,name,bytea[],bytea[],bytea[])', 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.drain(uuid)', 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.retire(uuid)', 'EXECUTE')
 		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS r WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
 			AND (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
 				OR r.rolname IN ('pg_database_owner','pg_read_all_data','pg_write_all_data','pg_read_server_files','pg_write_server_files','pg_execute_server_program')
-				OR r.rolname = CASE WHEN $1 THEN 'iori_openbao_lease_signer' ELSE 'iori_openbao_lease_manager' END
+				OR r.rolname = 'iori_openbao_lease_signer'
 				OR pg_catalog.has_schema_privilege(r.oid, 'iori_openbao_lease', 'CREATE')
 				OR pg_catalog.has_table_privilege(r.oid, 'iori_openbao_lease.generations', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
 				OR pg_catalog.has_table_privilege(r.oid, 'iori_openbao_lease.bindings', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
 				OR pg_catalog.has_any_column_privilege(r.oid, 'iori_openbao_lease.generations', 'SELECT, INSERT, UPDATE')
 				OR pg_catalog.has_any_column_privilege(r.oid, 'iori_openbao_lease.bindings', 'SELECT, INSERT, UPDATE')))`
 	var allowed bool
-	if err := conn.QueryRow(ctx, query, manager).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable
 	}
 	return nil

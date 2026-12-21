@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +23,83 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
-const testLeaseSigner = "iori_lease_fixture_signer"
+const testLeaseSigner = "iori_db_order_lease"
+
+func TestOpenBaoBindingLeasePoolDialsOnFirstValidRequest(t *testing.T) {
+	config, err := pgxpool.ParseConfig("postgresql://iori_db_order_lease@127.0.0.1/iori?sslmode=disable&pool_min_conns=1&pool_min_idle_conns=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dials atomic.Int32
+	config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("fixture has no database")
+	}
+	seed := sha256.Sum256([]byte(t.Name()))
+	if signer, err := OpenOpenBaoBindingLeaseSigner(t.Context(), config, new(fixtureWAL), seed[:]); !errors.Is(err, ErrUnavailable) || signer != nil {
+		t.Fatal("the signer accepted an unscoped WAL authority")
+	}
+	signer, err := OpenOpenBaoBindingLeaseSigner(t.Context(), config, leaseFixtureAuthority{}, seed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer signer.Close()
+	if n := dials.Load(); n != 0 || signer.registry.pool.Config().MinConns != 0 || signer.registry.pool.Config().MinIdleConns != 0 {
+		t.Fatalf("opening the signer prewarmed PostgreSQL connections: %d dials", n)
+	}
+	request := openBaoLeaseFixtureRequest(time.Now().Add(time.Minute))
+	if _, err := signer.Sign(t.Context(), request); !errors.Is(err, ErrInvalid) || dials.Load() != 0 {
+		t.Fatalf("invalid request reached PostgreSQL: %v", err)
+	}
+	request.Challenge = sha256.Sum256([]byte("fresh request"))
+	if signed, err := signer.Sign(t.Context(), request); !errors.Is(err, ErrUnavailable) || len(signed.Signature) != 0 || dials.Load() == 0 {
+		t.Fatalf("valid request did not fail closed on the unavailable database: %v", err)
+	}
+}
+
+func TestObserveBindingLeaseGrantsUsesCatalogOIDsPostgres(t *testing.T) {
+	admin, _, _ := openBaoLeaseFixture(t)
+	ctx := t.Context()
+	for _, test := range []struct {
+		name, mutate string
+		admit        bool
+	}{
+		{name: "restricted observer", admit: true},
+		{name: "missing read access", mutate: `REVOKE EXECUTE ON FUNCTION iori_openbao_lease.read_data(uuid, bytea) FROM iori_openbao_lease_signer`},
+		{name: "unexpected overload", mutate: `CREATE FUNCTION iori_openbao_lease.reserve(uuid) RETURNS boolean LANGUAGE sql AS 'SELECT true'`},
+		{name: "changed function search path", mutate: `ALTER FUNCTION iori_openbao_lease.read_data(uuid, bytea) RESET search_path`},
+		{name: "missing table", mutate: `ALTER TABLE iori_openbao_lease.bindings RENAME TO replaced_bindings`},
+		{name: "manager execution", mutate: `GRANT EXECUTE ON FUNCTION iori_openbao_lease.drain(uuid) TO iori_openbao_lease_signer`},
+		{name: "manager role", mutate: `GRANT iori_openbao_lease_manager TO iori_db_order_lease`},
+		{name: "column grant", mutate: `GRANT SELECT (phase) ON iori_openbao_lease.generations TO iori_openbao_lease_signer`},
+		{name: "table grant", mutate: `GRANT UPDATE ON iori_openbao_lease.bindings TO iori_openbao_lease_signer`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tx, err := admin.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			for _, query := range []string{`CREATE ROLE iori_lease_fixture_observer NOLOGIN`, test.mutate,
+				`SET LOCAL ROLE iori_lease_fixture_observer`} {
+				if query == "" {
+					continue
+				}
+				if _, err := tx.Exec(ctx, query); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var canUseSchema bool
+			if err := tx.QueryRow(ctx, `SELECT pg_catalog.has_schema_privilege(current_user, 'iori_openbao_lease', 'USAGE')`).Scan(&canUseSchema); err != nil || canUseSchema {
+				t.Fatalf("fixture observer can use lease schema: %v", err)
+			}
+			database, login, err := store.ObserveBindingLeaseGrants(ctx, tx)
+			if test.admit && (err != nil || database == 0 || login == 0) || !test.admit && (err == nil || database != 0 || login != 0) {
+				t.Fatalf("admit=%t, observed database %d and login %d: %v", test.admit, database, login, err)
+			}
+		})
+	}
+}
 
 func TestOpenBaoBindingLeaseRequiresPublishedFenceAndWAL(t *testing.T) {
 	admin, signerDB, managerDB := openBaoLeaseFixture(t)
@@ -34,16 +112,17 @@ func TestOpenBaoBindingLeaseRequiresPublishedFenceAndWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer manager.Close()
-	signer, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, wal, seed[:])
+	signer, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, newLeaseFixtureAuthority(t, admin, wal), seed[:])
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer signer.Close()
 
-	if other, err := OpenOpenBaoBindingLeaseSigner(t.Context(), managerDB, wal, seed[:]); err == nil {
-		other.Close()
-		t.Fatal("manager login accepted as signer")
+	other, err := OpenOpenBaoBindingLeaseSigner(t.Context(), managerDB, newLeaseFixtureAuthority(t, admin, wal), seed[:])
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer other.Close()
 	if other, err := OpenOpenBaoBindingLeaseManager(t.Context(), signerDB, wal); err == nil {
 		other.Close()
 		t.Fatal("signer login accepted as manager")
@@ -61,6 +140,9 @@ func TestOpenBaoBindingLeaseRequiresPublishedFenceAndWAL(t *testing.T) {
 	request := openBaoLeaseFixtureRequest(expiry)
 	enrollment := request
 	request.Challenge = sha256.Sum256([]byte("fresh request"))
+	if lease, err := other.Sign(t.Context(), request); !errors.Is(err, ErrUnavailable) || len(lease.Signature) != 0 {
+		t.Fatalf("manager SQL login accepted as signer: %v", err)
+	}
 	if _, err := signer.Sign(t.Context(), request); !errors.Is(err, ErrDenied) {
 		t.Fatalf("unregistered generation returned %v", err)
 	}
@@ -87,7 +169,19 @@ func TestOpenBaoBindingLeaseRequiresPublishedFenceAndWAL(t *testing.T) {
 	if _, err := signer.Sign(t.Context(), altered); !errors.Is(err, ErrDenied) {
 		t.Fatalf("altered enrollment returned %v", err)
 	}
-	unconfirmed, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, walFailure, seed[:])
+	closed, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, leaseFixtureAuthority{}, seed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closed.Close()
+	if lease, err := closed.Sign(t.Context(), request); !errors.Is(err, ErrUnavailable) || len(lease.Signature) != 0 {
+		t.Fatalf("signature released with a closed database contract: %v", err)
+	}
+	var reserved bool
+	if err := admin.QueryRow(t.Context(), `SELECT reserved_until IS NOT NULL FROM iori_openbao_lease.generations WHERE id = $1::text::uuid`, request.Generation).Scan(&reserved); err != nil || reserved {
+		t.Fatalf("closed database contract wrote a reservation: %v", err)
+	}
+	unconfirmed, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, newLeaseFixtureAuthority(t, admin, walFailure), seed[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +199,7 @@ func TestOpenBaoBindingLeaseRequiresPublishedFenceAndWAL(t *testing.T) {
 		t.Fatal("lease did not match its signed enrollment and deadline")
 	}
 	heldWAL := &leaseFixtureHeldWAL{committed: make(chan struct{}), release: make(chan struct{})}
-	delayedSigner, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, heldWAL, seed[:])
+	delayedSigner, err := OpenOpenBaoBindingLeaseSigner(t.Context(), signerDB, newLeaseFixtureAuthority(t, admin, heldWAL), seed[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +254,37 @@ func TestOpenBaoBindingLeaseRequiresPublishedFenceAndWAL(t *testing.T) {
 	if err := manager.Activate(t.Context(), enrollment.Generation, testLeaseSigner, []OpenBaoBindingFenceRequest{enrollment}); err == nil {
 		t.Fatal("retired native role and policy could be reused under a new generation")
 	}
+}
+
+type leaseFixtureAuthority struct {
+	authority store.WALAuthority
+	scope     store.WALScope
+}
+
+func newLeaseFixtureAuthority(t *testing.T, db store.QueryRower, authority store.WALAuthority) leaseFixtureAuthority {
+	t.Helper()
+	databaseOID, loginOID, err := store.ObserveBindingLeaseGrants(t.Context(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leaseFixtureAuthority{authority: authority, scope: store.WALScope{
+		Contract: store.ContractBindingLease, DatabaseOID: databaseOID, LoginOID: loginOID,
+	}}
+}
+
+func (w leaseFixtureAuthority) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	if w.authority == nil || w.scope != (store.WALScope{Contract: contract, DatabaseOID: databaseOID, LoginOID: loginOID}) {
+		return nil
+	}
+	return w.authority
+}
+
+func (leaseFixtureAuthority) Open(context.Context, store.Primary) (store.WALApproval, error) {
+	return store.WALApproval{}, store.ErrWALAuthorityUnavailable
+}
+
+func (leaseFixtureAuthority) Confirm(context.Context, store.WALApproval, store.WALBoundary) error {
+	return store.ErrWALAuthorityUnavailable
 }
 
 type leaseFixtureHeldWAL struct {

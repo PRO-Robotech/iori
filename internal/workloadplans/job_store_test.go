@@ -460,15 +460,7 @@ func jobPlanFixtureAt(t *testing.T, runKey string, generation, revision int64) A
 
 func jobPlanStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pgxpool.Config) {
 	t.Helper()
-	admin, workloadConfig := planStoreFixture(t)
-	execFixtureSQL(t, admin, `DO $group$
-		BEGIN
-			PERFORM pg_catalog.pg_advisory_xact_lock(20261207020000);
-			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_job_plan_runtime') THEN
-				CREATE ROLE iori_job_plan_runtime NOLOGIN;
-			END IF;
-		END
-	$group$`)
+	admin, workloadConfig := openPlanStoreFixture(t, true)
 	const login = "iori_approved_job_plans_login"
 	execFixtureSQL(t, admin, "CREATE ROLE "+login+" LOGIN IN ROLE iori_job_plan_runtime")
 	t.Cleanup(func() {

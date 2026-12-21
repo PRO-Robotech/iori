@@ -10,6 +10,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func (c Config) loadNativeJobOutcome(ctx context.Context) (*effectreadback.NativeJobOutcomeConfig, error) {
@@ -23,9 +24,7 @@ func (c Config) loadNativeJobOutcome(ctx context.Context) (*effectreadback.Nativ
 	if err != nil {
 		return nil, err
 	}
-	conn := database.ConnConfig
-	if conn.Password != "" || len(conn.Fallbacks) != 0 || conn.TLSConfig == nil || len(conn.TLSConfig.Certificates) != 1 ||
-		conn.TLSConfig.Certificates[0].PrivateKey == nil {
+	if !store.InstalledDatabaseLogin(database, "iori_job_outcome_reader") {
 		return nil, errors.New("native Job evidence requires its hostname-verified PostgreSQL mTLS endpoint")
 	}
 	wal, err := c.LoadWAL()

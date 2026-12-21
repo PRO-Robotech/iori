@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 // NativeJobActivationConfig binds separate admission observation and SQL roles
@@ -29,9 +30,7 @@ func (cfg NativeJobActivationConfig) open(ctx context.Context, observe jobledger
 	if err != nil {
 		return nil, err
 	}
-	conn := database.ConnConfig
-	if conn.Password != "" || len(conn.Fallbacks) != 0 || conn.TLSConfig == nil || len(conn.TLSConfig.Certificates) != 1 ||
-		conn.TLSConfig.Certificates[0].PrivateKey == nil {
+	if !store.InstalledDatabaseLogin(database, "iori_job_activation") {
 		return nil, errors.New("native Job activation requires its single hostname-verified PostgreSQL mTLS endpoint")
 	}
 	wal, err := cfg.WAL.load(cfg.InstallationID)

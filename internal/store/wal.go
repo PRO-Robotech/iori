@@ -84,10 +84,10 @@ type QueryRower interface {
 }
 
 func sampleSession(ctx context.Context, db QueryRower, checkLocalFlush bool) (databaseSession, error) {
-	return sampleBoundSession(ctx, db, checkLocalFlush, false)
+	return sampleBoundSession(ctx, db, checkLocalFlush, "")
 }
 
-func sampleBoundSession(ctx context.Context, db QueryRower, checkLocalFlush, identifyDatabase bool) (databaseSession, error) {
+func sampleBoundSession(ctx context.Context, db QueryRower, checkLocalFlush bool, contract DatabaseContract) (databaseSession, error) {
 	const projection = `WITH sample AS MATERIALIZED (
 		SELECT CASE WHEN NOT pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_current_wal_insert_lsn() END AS lsn
 	)
@@ -104,25 +104,35 @@ func sampleBoundSession(ctx context.Context, db QueryRower, checkLocalFlush, ide
 	columns := []any{&p.NodeName, &p.SystemIdentifier, &p.Timeline, &p.ServerAddress, &p.Recovery,
 		&p.SynchronousStandbyNames, &p.FSYNC, &p.FullPageWrites, &session.InsertLSN, &session.backendPID}
 	query := projection
-	if identifyDatabase {
+	var args []any
+	if contract != "" {
+		if !contract.Valid() {
+			return databaseSession{}, ErrWALSampleIneligible
+		}
+		identity := "current_user = session_user"
+		if contract.journal() {
+			identity = journalIdentity
+			args = append(args, contract.Login())
+		}
 		// Identify the actual connection in the same SQL statement as the
 		// primary and backend. Policy and schema are observed by the controller.
 		query += `, (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database()),
-			CASE WHEN current_user = session_user THEN session_user::pg_catalog.regrole::oid END`
+			CASE WHEN ` + identity + ` THEN session_user::pg_catalog.regrole::oid ELSE 0::oid END`
 		columns = append(columns, &session.databaseOID, &session.loginOID)
 	}
 	if checkLocalFlush {
 		query += localFlush
 		columns = append(columns, &session.localFlushBehind)
 	}
-	err := db.QueryRow(ctx, query+source).Scan(columns...)
+	err := db.QueryRow(ctx, query+source, args...).Scan(columns...)
 	if err != nil {
 		if checkLocalFlush && localFlushUnavailable(err) {
-			return sampleSession(ctx, db, false)
+			return sampleBoundSession(ctx, db, false, contract)
 		}
 		return databaseSession{}, fmt.Errorf("%w: sample serving session: %w", ErrWALUnavailable, err)
 	}
-	if p.Recovery || !p.FSYNC || !p.FullPageWrites || session.InsertLSN == "" {
+	if p.Recovery || !p.FSYNC || !p.FullPageWrites || session.InsertLSN == "" ||
+		(contract != "" && (session.databaseOID == 0 || session.loginOID == 0)) {
 		return databaseSession{}, ErrWALSampleIneligible
 	}
 	return session, nil
@@ -246,19 +256,24 @@ type walConfirmation struct {
 func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
 	apply func(pgx.Tx, WALApproval) (bool, error), confirmation walConfirmation) error {
 	var approval WALApproval
+	var preliminary databaseSession
 	scoped, requiresContract := authority.(databaseContractAuthority)
 	if confirmation.openBeforeAcquire {
-		if requiresContract {
-			return ErrWALSampleIneligible
-		}
 		if access != pgx.ReadOnly {
 			return fmt.Errorf("%w: preliminary primary approval requires a read-only transaction", ErrWALSampleIneligible)
 		}
 		// pgxpool.QueryRow releases the preliminary session on Scan. Waiting
 		// for the external WAL owner must not occupy a serving SQL connection.
-		preliminary, err := sampleSession(ctx, pool, false)
+		var err error
+		preliminary, err = sampleBoundSession(ctx, pool, false, scoped.contract)
 		if err != nil {
 			return err
+		}
+		if requiresContract {
+			authority, err = scoped.bind(preliminary)
+			if err != nil {
+				return err
+			}
 		}
 		approval, err = openWAL(ctx, authority, preliminary.Primary)
 		if err != nil {
@@ -281,24 +296,23 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		_ = tx.Rollback(cleanup)
 	}()
 
-	initial, err := sampleBoundSession(ctx, tx, false, requiresContract)
+	initial, err := sampleBoundSession(ctx, tx, false, scoped.contract)
 	if err != nil {
 		return err
 	}
-	if requiresContract {
-		if initial.databaseOID == 0 || initial.loginOID == 0 {
-			return ErrWALSampleIneligible
-		}
-		authority = scoped.source.ForDatabaseContract(scoped.contract, initial.databaseOID, initial.loginOID)
-		if authority == nil {
-			return ErrWALAuthorityUnavailable
-		}
-	}
 	if confirmation.openBeforeAcquire {
-		if initial.Primary != approval.Primary {
-			return fmt.Errorf("%w: primary changed after preliminary approval", ErrWALSampleIneligible)
+		// The pool can select a different backend while we wait for approval.
+		// Both sessions must belong to the same admitted primary and login.
+		if initial.Primary != approval.Primary || initial.databaseOID != preliminary.databaseOID || initial.loginOID != preliminary.loginOID {
+			return fmt.Errorf("%w: primary, database or login changed after preliminary approval", ErrWALSampleIneligible)
 		}
 	} else {
+		if requiresContract {
+			authority, err = scoped.bind(initial)
+			if err != nil {
+				return err
+			}
+		}
 		approval, err = openWAL(ctx, authority, initial.Primary)
 		if err != nil {
 			return err
@@ -325,11 +339,12 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		return nil
 	}
 
-	final, err := sampleSession(ctx, conn, confirmation.flushLocal)
+	final, err := sampleBoundSession(ctx, conn, confirmation.flushLocal, scoped.contract)
 	if err != nil {
 		return err
 	}
-	if final.backendPID != initial.backendPID || final.Primary != initial.Primary {
+	if final.backendPID != initial.backendPID || final.Primary != initial.Primary ||
+		final.databaseOID != initial.databaseOID || final.loginOID != initial.loginOID {
 		return fmt.Errorf("%w: database session or primary changed", ErrWALUnavailable)
 	}
 	if final.localFlushBehind {

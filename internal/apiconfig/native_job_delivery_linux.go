@@ -77,7 +77,7 @@ func (o *nativeWorkloadObservation) openJobObservation(ctx context.Context, proj
 		return err
 	}
 	db := NativeJobIssuanceConfig{Database: cfg.PodDatabase, WAL: o.config.WAL, Timeout: Duration(o.timeout)}
-	database, wal, err := db.load(ctx)
+	database, wal, err := db.load(ctx, "iori_job_pod_reader")
 	if err != nil {
 		return err
 	}

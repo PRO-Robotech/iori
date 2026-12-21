@@ -131,9 +131,7 @@ func (w *loadedAssignmentInstallationWorkload) openInstallationNativeJobs(ctx co
 	if err != nil {
 		return nil, err
 	}
-	conn := database.ConnConfig
-	if conn.User != "iori_job_ledger" || conn.Database != "iori" || conn.Password != "" || len(conn.Fallbacks) != 0 ||
-		conn.TLSConfig == nil || len(conn.TLSConfig.Certificates) != 1 || conn.TLSConfig.Certificates[0].PrivateKey == nil {
+	if !store.InstalledDatabaseLogin(database, "iori_job_ledger") {
 		return nil, errors.New("native Job controller requires the dedicated PostgreSQL mTLS ledger role")
 	}
 	startup, cancel := context.WithTimeout(ctx, 8*time.Second)

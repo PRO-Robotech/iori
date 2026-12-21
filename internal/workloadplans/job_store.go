@@ -67,11 +67,40 @@ type JobPostgresStore struct {
 	authority store.WALAuthority
 }
 
+// OpenJobPostgresStore admits an external owner's writer in its own database.
 func OpenJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*JobPostgresStore, error) {
-	if config == nil || authority == nil {
+	return openJobPostgresStore(ctx, config, authority, func(ctx context.Context, conn *pgx.Conn) error {
+		return store.CheckJobPlanWriterGrants(ctx, conn)
+	})
+}
+
+// OpenKindJobPostgresStore opens the installed proxy's dedicated mTLS login.
+// The connection can be admitted before the proxy starts serving. Operations
+// require a current Job plan grant observation from the WAL controller.
+func OpenKindJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*JobPostgresStore, error) {
+	if !store.InstalledDatabaseLogin(config, store.ContractJobPlan.Login()) {
 		return nil, jobledger.ErrUnavailable
 	}
-	pool, err := openPlanPool(ctx, config, checkJobPlanAdmission)
+	return openContractJobPostgresStore(ctx, config, authority)
+}
+
+func openContractJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*JobPostgresStore, error) {
+	scoped, err := store.RequireDatabaseContract(authority, store.ContractJobPlan)
+	if err != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	return openJobPostgresStore(ctx, config, scoped, func(ctx context.Context, conn *pgx.Conn) error {
+		return store.AuthenticateJournalSession(ctx, conn, store.ContractJobPlan)
+	})
+}
+
+func openJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority,
+	admit func(context.Context, *pgx.Conn) error,
+) (*JobPostgresStore, error) {
+	if config == nil || config.ConnConfig == nil || authority == nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	pool, err := openPlanPool(ctx, config, admit)
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
 	}
@@ -80,11 +109,9 @@ func OpenJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority
 
 func (s *JobPostgresStore) Close() { s.pool.Close() }
 
-const jobPlanKey = `installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
-	controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key`
+const jobPlanKey = store.JobPlanKeyColumns
 
-const jobPlanValues = `definition_digest, snapshot_digest, change_digest, image_digest, manifest_digest,
-	cluster_id, namespace_uid, job_name, pod_template, delivery_profile`
+const jobPlanValues = store.JobPlanValueColumns
 
 const jobPlanPredicate = `installation_id = $1 AND account_id = $2 AND project_id = $3 AND application_id = $4
 	AND environment_id = $5 AND owner_id = $6 AND target_id = $7 AND controller_id = $8 AND assignment_generation = $9

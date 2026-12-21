@@ -40,7 +40,7 @@ func TestOpenBaoPublicationPairsFollowRegisteredOrders(t *testing.T) {
 	ok(err)
 	t.Cleanup(manager.Close)
 	seed := sha256.Sum256([]byte(t.Name()))
-	signer, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, wal, seed[:])
+	signer, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, newLeaseFixtureAuthority(t, db, wal), seed[:])
 	ok(err)
 	t.Cleanup(signer.Close)
 	reader, err := signer.DatabaseData(key.Scope)

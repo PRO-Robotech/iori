@@ -146,16 +146,11 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	if err != nil {
 		return nil, nil, err
 	}
-	conn := database.ConnConfig
-	if conn.User != "iori_job_plan" || conn.Database != "iori" || conn.Password != "" || len(conn.Fallbacks) != 0 || conn.TLSConfig == nil ||
-		len(conn.TLSConfig.Certificates) != 1 || conn.TLSConfig.Certificates[0].PrivateKey == nil {
-		return nil, nil, errors.New("native Job plan authority requires the dedicated mTLS plan login")
-	}
 	wal, err := c.WAL.load(c.InstallationID)
 	if err != nil {
 		return nil, nil, err
 	}
-	plans, err := workloadplans.OpenJobPostgresStore(startup, database, wal)
+	plans, err := workloadplans.OpenKindJobPostgresStore(startup, database, wal)
 	if err != nil {
 		return nil, nil, err
 	}

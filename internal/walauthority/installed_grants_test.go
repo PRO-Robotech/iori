@@ -45,7 +45,14 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 		AND pg_catalog.current_setting('server_version_num')::integer BETWEEN 180000 AND 189999`).Scan(&database, &originalTimeout); err != nil {
 		t.Fatal(err)
 	}
+	var canReadProtectedSchemas bool
+	if err := conn.QueryRow(ctx, `SELECT pg_catalog.bool_or(pg_catalog.has_schema_privilege(session_user, n.oid, 'USAGE'))
+		FROM pg_catalog.pg_namespace n WHERE n.nspname IN ('iori_openbao_lease','iori_job_plan','iori_job_issuance_native')`).
+		Scan(&canReadProtectedSchemas); err != nil || canReadProtectedSchemas {
+		t.Fatalf("the WAL observer must only read the catalogs: %v", err)
+	}
 	logins := map[store.DatabaseContract]string{
+		store.ContractBindingLease:        "iori_db_order_lease",
 		store.ContractCLILogin:            "iori_api",
 		store.ContractFenceReader:         "iori_workload_fence_reader",
 		store.ContractDeploymentAdmission: "iori_workload_fence_reader",
@@ -53,6 +60,9 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 		store.ContractVaultWorkloadGuard:  "iori_vault_workload_guard",
 		store.ContractProjectionReader:    "iori_vault_projection_proof",
 		store.ContractWorkloadSnapshot:    "iori_workload_readback",
+		store.ContractJobReceiptWrite:     "iori_job_issuance",
+		store.ContractJobReceiptRead:      "iori_job_issuance_reader",
+		store.ContractJobPlan:             "iori_job_plan",
 	}
 	check := func(grants DatabaseGrants, omit store.DatabaseContract) {
 		t.Helper()

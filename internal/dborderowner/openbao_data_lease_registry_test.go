@@ -57,7 +57,7 @@ func TestOpenBaoDatabaseDataLeasePin(t *testing.T) {
 }
 
 func TestOpenBaoDatabaseDataLeaseRequiresExactPublicationAndWAL(t *testing.T) {
-	_, signerDB, managerDB := openBaoLeaseFixture(t)
+	admin, signerDB, managerDB := openBaoLeaseFixture(t)
 	key, access, enrollment := openBaoDatabaseDataLeaseFixture(t)
 	foreign := key.Scope
 	foreign.Address.EnvironmentID = "ien-00000000000000002"
@@ -82,7 +82,7 @@ func TestOpenBaoDatabaseDataLeaseRequiresExactPublicationAndWAL(t *testing.T) {
 	manager, err := OpenOpenBaoBindingLeaseManager(ctx, managerDB, wal)
 	ok(err)
 	t.Cleanup(manager.Close)
-	signer, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, wal, seed[:])
+	signer, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, newLeaseFixtureAuthority(t, admin, wal), seed[:])
 	ok(err)
 	t.Cleanup(signer.Close)
 	leaseOwner, err := signer.DatabaseData(key.Scope)
@@ -170,7 +170,23 @@ func TestOpenBaoDatabaseDataLeaseRequiresExactPublicationAndWAL(t *testing.T) {
 		t.Fatal("manager could use signer-only functions")
 	}
 
-	unconfirmed, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, failedWAL, seed[:])
+	closed, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, leaseFixtureAuthority{}, seed[:])
+	ok(err)
+	t.Cleanup(closed.Close)
+	closedOwner, err := closed.DatabaseData(key.Scope)
+	ok(err)
+	if signed, err := closedOwner.Sign(ctx, request); !errors.Is(err, ErrUnavailable) || len(signed.Signature) != 0 {
+		t.Fatalf("signature released with a closed database contract: %v", err)
+	}
+	if entry, err := closedOwner.ResolveEnrollment(ctx, access); !errors.Is(err, ErrUnavailable) || entry != (OpenBaoDatabaseDataIssuerEnrollment{}) {
+		t.Fatalf("enrollment released with a closed database contract: %v", err)
+	}
+	var reserved bool
+	ok(admin.QueryRow(ctx, `SELECT reserved_until IS NOT NULL FROM iori_openbao_lease.generations WHERE id = $1::text::uuid`, generation).Scan(&reserved))
+	if reserved {
+		t.Fatal("closed database contract wrote a data reservation")
+	}
+	unconfirmed, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, newLeaseFixtureAuthority(t, admin, failedWAL), seed[:])
 	ok(err)
 	t.Cleanup(unconfirmed.Close)
 	unconfirmedOwner, err := unconfirmed.DatabaseData(key.Scope)
@@ -208,7 +224,7 @@ func TestOpenBaoDatabaseDataLeaseRequiresExactPublicationAndWAL(t *testing.T) {
 	nextRequest.Challenge = sha256.Sum256([]byte("next data reader challenge"))
 
 	heldWAL := &leaseFixtureHeldWAL{committed: make(chan struct{}), release: make(chan struct{})}
-	delayedSigner, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, heldWAL, seed[:])
+	delayedSigner, err := OpenOpenBaoBindingLeaseSigner(ctx, signerDB, newLeaseFixtureAuthority(t, admin, heldWAL), seed[:])
 	ok(err)
 	t.Cleanup(delayedSigner.Close)
 	delayedOwner, err := delayedSigner.DatabaseData(key.Scope)

@@ -115,7 +115,7 @@ func (m *OpenBaoBindingLeaseManager) activateDatabaseData(ctx context.Context, o
 			if err := checkPublicationActivator(ctx, tx.Conn()); err != nil {
 				return false, err
 			}
-		} else if err := checkOpenBaoDatabaseDataLeaseLogin(ctx, tx, true); err != nil {
+		} else if err := checkOpenBaoDatabaseDataLeaseManagerLogin(ctx, tx); err != nil {
 			return false, err
 		}
 		var accepted bool
@@ -166,9 +166,6 @@ func (o *OpenBaoDatabaseDataLeaseOwner) ResolveEnrollment(ctx context.Context, a
 		return none, ErrInvalid
 	}
 	entry, err := transact(ctx, o.signer.registry, pgx.ReadOnly, func(tx pgx.Tx) (OpenBaoDatabaseDataIssuerEnrollment, error) {
-		if err := checkOpenBaoDatabaseDataLeaseLogin(ctx, tx, false); err != nil {
-			return none, err
-		}
 		const query = `SELECT encoded_pin, pin_digest FROM iori_openbao_lease.read_data($1::text::uuid, $2)`
 		var encoded []byte
 		var storedDigest []byte
@@ -214,9 +211,6 @@ func (o *OpenBaoDatabaseDataLeaseOwner) Sign(ctx context.Context, request OpenBa
 	}
 	lease, err := transact(ctx, o.signer.registry, pgx.ReadWrite, func(tx pgx.Tx) (OpenBaoDatabaseDataFenceLease, error) {
 		result := OpenBaoDatabaseDataFenceLease{Request: request}
-		if err := checkOpenBaoDatabaseDataLeaseLogin(ctx, tx, false); err != nil {
-			return result, err
-		}
 		const query = `SELECT issued_at, valid_until FROM iori_openbao_lease.reserve_data($1::text::uuid, $2, $3, $4)`
 		err := tx.QueryRow(ctx, query, request.Pin.Enrollment.Enrollment.Generation, binding.lookup[:], binding.digest[:],
 			int32(maxOpenBaoBindingFenceLease/time.Second)).Scan(&result.IssuedAt, &result.ValidUntil)
@@ -299,21 +293,19 @@ func openBaoDatabaseDataLeaseLookup(scope Scope, vault vaultkv.Endpoint, ref wor
 	return sha256.Sum256(append([]byte("iori/database/openbao/data-route/v1\x00"), encoded...)), nil
 }
 
-func checkOpenBaoDatabaseDataLeaseLogin(ctx context.Context, tx pgx.Tx, manager bool) error {
+func checkOpenBaoDatabaseDataLeaseManagerLogin(ctx context.Context, tx pgx.Tx) error {
 	const query = `SELECT current_user = session_user
-		AND pg_catalog.pg_has_role(session_user, (CASE WHEN $1::boolean THEN 'iori_openbao_lease_manager' ELSE 'iori_openbao_lease_signer' END)::name, 'USAGE')
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate_data(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') = $1
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate_publication(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') = $1
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.read_data(uuid,bytea)', 'EXECUTE') = (NOT $1)
-		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.reserve_data(uuid,bytea,bytea,integer)', 'EXECUTE') = (NOT $1)
+		AND pg_catalog.pg_has_role(session_user, 'iori_openbao_lease_manager', 'USAGE')
+		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate_data(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate_publication(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE')
+		AND NOT pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.read_data(uuid,bytea)', 'EXECUTE')
+		AND NOT pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.reserve_data(uuid,bytea,bytea,integer)', 'EXECUTE')
 		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
-			AND (CASE WHEN $1 THEN r.rolname IN ('iori_db_order_runtime', 'iori_db_order_metadata', 'iori_db_order_effect_runtime')
+			AND (r.rolname IN ('iori_db_order_runtime', 'iori_db_order_metadata', 'iori_db_order_effect_runtime')
 				OR pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.read_data(uuid,bytea)', 'EXECUTE')
-				OR pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.reserve_data(uuid,bytea,bytea,integer)', 'EXECUTE')
-			ELSE pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.activate_data(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE')
-				OR pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.activate_publication(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') END))`
+				OR pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.reserve_data(uuid,bytea,bytea,integer)', 'EXECUTE')))`
 	var allowed bool
-	if err := tx.QueryRow(ctx, query, manager).Scan(&allowed); err != nil || !allowed {
+	if err := tx.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable
 	}
 	return nil

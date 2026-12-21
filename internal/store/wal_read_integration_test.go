@@ -7,9 +7,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -33,6 +36,39 @@ func (w environmentReadWALFixture) Confirm(ctx context.Context, approval WALAppr
 		return err
 	}
 	return w.confirmErr
+}
+
+type boundReadWALFixture struct {
+	environmentReadWALFixture
+	database, login uint32
+	calls           int
+}
+
+func (w *boundReadWALFixture) ForDatabaseContract(contract DatabaseContract, database, login uint32) WALAuthority {
+	w.calls++
+	if contract != ContractCLILogin || database != w.database || login != w.login {
+		return nil
+	}
+	return w.environmentReadWALFixture
+}
+
+// Simulate a primary that exposes the serving identity but does not allow
+// its application login to sample the optional local flush pointer.
+type restrictedFlushQuery struct {
+	QueryRower
+	denied int
+}
+
+type deniedFlushRow struct{}
+
+func (deniedFlushRow) Scan(...any) error { return &pgconn.PgError{Code: "42501"} }
+
+func (q *restrictedFlushQuery) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if strings.Contains(sql, "pg_current_wal_flush_lsn()") {
+		q.denied++
+		return deniedFlushRow{}
+	}
+	return q.QueryRower.QueryRow(ctx, sql, args...)
 }
 
 func TestReadEnvironmentReleasesSQLDuringWALApproval(t *testing.T) {
@@ -112,6 +148,38 @@ func TestReadEnvironmentReleasesSQLDuringWALApproval(t *testing.T) {
 			}
 		})
 	}
+	t.Run("scoped reads bind both sessions without occupying the pool", func(t *testing.T) {
+		owner := &boundReadWALFixture{environmentReadWALFixture: environmentReadWALFixture{checkSession: checkSession}}
+		if err := pool.QueryRow(ctx, `SELECT oid, session_user::regrole::oid FROM pg_catalog.pg_database
+			WHERE datname = pg_catalog.current_database()`).Scan(&owner.database, &owner.login); err != nil {
+			t.Fatal(err)
+		}
+		query := &restrictedFlushQuery{QueryRower: pool}
+		sample, err := sampleBoundSession(ctx, query, true, ContractCLILogin)
+		if err != nil || query.denied != 1 || sample.databaseOID != owner.database || sample.loginOID != owner.login || sample.localFlushBehind {
+			t.Fatalf("local flush fallback lost the database contract: %+v, %v", sample, err)
+		}
+		scoped, err := RequireDatabaseContract(owner, ContractCLILogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo, err := New(pool, scoped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env, snapshot, err := repo.ReadEnvironment(ctx, address); err != nil || env.Address != address ||
+			snapshot == nil || snapshot.Revision != 1 || owner.calls != 1 {
+			t.Fatalf("scoped environment read: calls=%d err=%v", owner.calls, err)
+		}
+		if env, err := repo.ReadEnvironmentMetadata(ctx, address); err != nil || env.Address != address || owner.calls != 2 {
+			t.Fatalf("scoped metadata read: calls=%d err=%v", owner.calls, err)
+		}
+		owner.login++
+		if env, snapshot, err := repo.ReadEnvironment(ctx, address); !errors.Is(err, ErrWALAuthorityUnavailable) ||
+			env.Address != (Address{}) || snapshot != nil || owner.calls != 3 {
+			t.Fatalf("wrong SQL identity escaped: calls=%d err=%v", owner.calls, err)
+		}
+	})
 	t.Run("metadata read does not access spec tables", func(t *testing.T) {
 		reservationFixtureExec(t, admin, `REVOKE SELECT ON iori.spec_revisions, iori.spec_heads FROM iori_runtime`)
 		repo, err := New(pool, environmentReadWALFixture{checkSession: checkSession})

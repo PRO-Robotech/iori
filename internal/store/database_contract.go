@@ -3,7 +3,25 @@
 
 package store
 
-import "context"
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// InstalledDatabaseLogin checks the local DSN of a certificate-only Iori
+// component. No server connection, password or alternate endpoint is needed.
+func InstalledDatabaseLogin(config *pgxpool.Config, login string) bool {
+	if config == nil || config.ConnConfig == nil || login == "" {
+		return false
+	}
+	conn := config.ConnConfig
+	tls := conn.TLSConfig
+	return conn.Database == "iori" && conn.User == login && conn.Password == "" &&
+		conn.Host != "" && len(conn.Fallbacks) == 0 && tls != nil && tls.RootCAs != nil &&
+		!tls.InsecureSkipVerify && tls.ServerName == conn.Host && len(tls.Certificates) == 1 &&
+		len(tls.Certificates[0].Certificate) > 0 && tls.Certificates[0].PrivateKey != nil
+}
 
 // DatabaseContract selects a fixed controller observation, never a database
 // object or role supplied by the end user.
@@ -17,6 +35,10 @@ const (
 	ContractProjectionReader    DatabaseContract = "vault-projection-reader"
 	ContractWorkloadSnapshot    DatabaseContract = "workload-snapshot"
 	ContractDeploymentAdmission DatabaseContract = "deployment-admission"
+	ContractJobReceiptWrite     DatabaseContract = "job-receipt-write"
+	ContractJobReceiptRead      DatabaseContract = "job-receipt-read"
+	ContractJobPlan             DatabaseContract = "job-plan"
+	ContractBindingLease        DatabaseContract = "openbao-binding-lease"
 )
 
 func (c DatabaseContract) Valid() bool { return c.Login() != "" }
@@ -37,27 +59,40 @@ func (c DatabaseContract) Login() string {
 		return "iori_vault_projection_proof"
 	case ContractWorkloadSnapshot:
 		return "iori_workload_readback"
+	case ContractJobReceiptWrite:
+		return "iori_job_issuance"
+	case ContractJobReceiptRead:
+		return "iori_job_issuance_reader"
+	case ContractJobPlan:
+		return "iori_job_plan"
+	case ContractBindingLease:
+		return "iori_db_order_lease"
 	default:
 		return ""
 	}
 }
 
-// AuthenticateJournalSession checks this connection only. The WAL controller
-// reconciles the installed grants independently of application requests.
+// Authentication is local to the connection. The controller owns ACLs,
+// role attributes and schema checks. Use the same predicate for pool startup
+// and in the WAL statement that binds a transaction to its actual backend.
+const journalIdentity = `current_user = session_user AND session_user = $1
+	AND pg_catalog.current_setting('search_path') = 'pg_catalog, pg_temp'
+	AND pg_catalog.current_setting('server_encoding') = 'UTF8'
+	AND pg_catalog.current_setting('session_replication_role') = 'origin'
+	AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')`
+
+func (c DatabaseContract) journal() bool {
+	return c.Valid() && c != ContractCLILogin
+}
+
+// AuthenticateJournalSession authenticates one journal connection.
 func AuthenticateJournalSession(ctx context.Context, conn QueryRower, contract DatabaseContract) error {
-	if conn == nil || !contract.Valid() || contract == ContractCLILogin {
+	if ctx == nil || conn == nil || !contract.journal() {
 		return ErrWALSampleIneligible
 	}
-	const query = `SELECT current_user = session_user AND login.rolcanlogin
-		AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
-		AND pg_catalog.current_setting('search_path') = 'pg_catalog, pg_temp'
-		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
-		AND pg_catalog.current_setting('session_replication_role') = 'origin'
+	const query = `SELECT ` + journalIdentity + `
 		AND pg_catalog.current_setting('fsync') = 'on'
-		AND pg_catalog.current_setting('full_page_writes') = 'on'
-		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
-	FROM pg_catalog.pg_roles AS login
-	WHERE login.rolname = session_user AND login.rolname = $1`
+		AND pg_catalog.current_setting('full_page_writes') = 'on'`
 	var ok bool
 	if err := conn.QueryRow(ctx, query, contract.Login()).Scan(&ok); err != nil || !ok {
 		return ErrWALSampleIneligible
@@ -84,6 +119,19 @@ func RequireDatabaseContract(authority WALAuthority, contract DatabaseContract) 
 type databaseContractAuthority struct {
 	source   databaseContractSource
 	contract DatabaseContract
+}
+
+// bind selects only the controller publication that matches this connection.
+// No request may silently switch to an unrestricted WAL approval.
+func (a databaseContractAuthority) bind(s databaseSession) (WALAuthority, error) {
+	if s.databaseOID == 0 || s.loginOID == 0 {
+		return nil, ErrWALSampleIneligible
+	}
+	bound := a.source.ForDatabaseContract(a.contract, s.databaseOID, s.loginOID)
+	if bound == nil {
+		return nil, ErrWALAuthorityUnavailable
+	}
+	return bound, nil
 }
 
 // A handle without a serving session must never yield an ordinary approval.

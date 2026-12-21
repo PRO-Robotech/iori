@@ -63,7 +63,7 @@ func (e JobMigrationApprovalEvidence) expiryFor(target JobMigrationApprovalTarge
 	return approval.ExpiresAt, nil
 }
 
-const jobMigrationApprovalValues = `definition_digest, decision_id, approval_digest, receipt, expires_at`
+const jobMigrationApprovalValues = store.JobMigrationApprovalValueColumns
 
 // PutJobMigrationApproval commits the immutable permit for one Job. The plan
 // and permit INSERT triggers serialize on the same coordinates. A retry must

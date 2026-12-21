@@ -112,12 +112,10 @@ func TestNativeJobIssuancePostgresRequiresCurrentRegisteredPodAndPlan(t *testing
 	if receipt, err := writer.Record(ctx, attempt); err != ErrUnavailable || receipt != (Receipt{}) {
 		t.Fatalf("closed Job gate replayed a receipt: %v", err)
 	}
-	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_issuance_native.receipts TO iori_job_issuance_native_runtime`); err != nil {
-		t.Fatal(err)
-	}
-	if receipt, err := writer.Record(ctx, other); err != ErrUnavailable || receipt != (Receipt{}) {
-		t.Fatalf("native issuance accepted SQL privilege drift on an established pool: %v", err)
-	}
+	checkNativeReceiptPublication(t, admin, writer.pool, wal, store.ContractJobReceiptWrite, func(ctx context.Context) (Receipt, error) {
+		return writer.Record(ctx, other)
+	}, `GRANT SELECT ON iori_job_issuance_native.receipts TO iori_job_issuance_native_runtime`,
+		`REVOKE SELECT ON iori_job_issuance_native.receipts FROM iori_job_issuance_native_runtime`)
 }
 
 func TestNativeJobIssuancePostgresConfirmsHistoricalMarker(t *testing.T) {
@@ -172,12 +170,10 @@ func TestNativeJobIssuancePostgresConfirmsHistoricalMarker(t *testing.T) {
 		t.Fatalf("unconfirmed WAL exposed a historical receipt: %v", err)
 	}
 	wal.reject.Store(false)
-	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_issuance_native.receipts TO iori_job_issuance_native_reader`); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := reader.ConfirmReceipt(ctx, lookup); err != ErrUnavailable || got != (Receipt{}) {
-		t.Fatalf("reader accepted direct SQL privilege drift: %v", err)
-	}
+	checkNativeReceiptPublication(t, admin, reader.pool, wal, store.ContractJobReceiptRead, func(ctx context.Context) (Receipt, error) {
+		return reader.ConfirmReceipt(ctx, lookup)
+	}, `GRANT SELECT ON iori_job_issuance_native.receipts TO iori_job_issuance_native_reader`,
+		`REVOKE SELECT ON iori_job_issuance_native.receipts FROM iori_job_issuance_native_reader`)
 }
 
 func nativeReceiptApproval(account, environment string) workloadgrant.Approval {
@@ -263,7 +259,7 @@ func reserveNativeReceiptFixture(t *testing.T, admin *pgxpool.Pool, ledger *jobl
 	return binding, opened
 }
 
-func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *NativePostgres, *issuanceFixtureWAL, *NativeReceiptReader) {
+func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *NativePostgres, *nativeReceiptFixtureWAL, *NativeReceiptReader) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -271,6 +267,7 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 	}
 	ctx := t.Context()
 	const adminLogin, ledgerLogin = "iori_dl01_admin", "iori_job_native_ledger_fixture"
+	const observerLogin = "iori_job_receipt_observer"
 	parse := func(user, database string) *pgxpool.Config {
 		t.Helper()
 		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, user, database))
@@ -295,14 +292,14 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 		`CREATE ROLE iori_job_issuance_runtime NOLOGIN`, `CREATE ROLE iori_job_issuance_native_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_issuance LOGIN IN ROLE iori_job_issuance_native_runtime`, `CREATE ROLE iori_job_issuance_native_reader NOLOGIN`,
 		`CREATE ROLE iori_job_issuance_reader LOGIN IN ROLE iori_job_issuance_native_reader`, `CREATE ROLE iori_job_outcome_read_runtime NOLOGIN`,
-		`CREATE ROLE iori_job_outcome_reader LOGIN IN ROLE iori_job_outcome_read_runtime`} {
+		`CREATE ROLE iori_job_outcome_reader LOGIN IN ROLE iori_job_outcome_read_runtime`, `CREATE ROLE ` + observerLogin + ` LOGIN`} {
 		if _, err := cluster.Exec(ctx, query); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
 		for _, query := range []string{`DROP DATABASE iori`, `DROP ROLE iori_job_issuance`, `DROP ROLE iori_job_issuance_native_runtime`,
-			`DROP ROLE iori_job_issuance_reader`, `DROP ROLE iori_job_issuance_native_reader`,
+			`DROP ROLE iori_job_issuance_reader`, `DROP ROLE iori_job_issuance_native_reader`, `DROP ROLE ` + observerLogin,
 			`DROP ROLE iori_job_outcome_reader`, `DROP ROLE iori_job_outcome_read_runtime`,
 			`DROP ROLE iori_job_issuance_runtime`, `DROP ROLE iori_job_plan_runtime`, `DROP ROLE iori_job_native_ledger_fixture`, `DROP ROLE iori_job_ledger_runtime`} {
 			if _, err := cluster.Exec(context.Background(), query); err != nil {
@@ -337,16 +334,34 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 		t.Fatal(err)
 	}
 	t.Cleanup(ledger.Shutdown)
-	wal := new(issuanceFixtureWAL)
-	writer, err := OpenNativePostgres(ctx, parse(nativeIssuanceLogin, "iori"), wal)
+	observer, err := pgx.ConnectConfig(ctx, parse(observerLogin, "iori").ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = observer.Close(context.Background()) })
+	var observerRestricted bool
+	if err := observer.QueryRow(ctx, `SELECT count(*) = 4 AND bool_and(NOT pg_catalog.has_schema_privilege(session_user, oid, 'USAGE'))
+		FROM pg_catalog.pg_namespace WHERE nspname IN ('iori_job_ledger', 'iori_job_plan', 'iori_job_issuance', 'iori_job_issuance_native')`).Scan(&observerRestricted); err != nil || !observerRestricted {
+		t.Fatalf("fixture observer must have no Job schema access: %v", err)
+	}
+	wal := &nativeReceiptFixtureWAL{observer: observer, now: time.Now()}
+	writerConfig, readerConfig := parse(store.ContractJobReceiptWrite.Login(), "iori"), parse(store.ContractJobReceiptRead.Login(), "iori")
+	writerConfig.MaxConns, readerConfig.MaxConns = 1, 1
+	// Both SQL pools must open before any contract has been published.
+	writer, err := OpenNativePostgres(ctx, writerConfig, wal)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(writer.Close)
-	reader, err := OpenNativeReceiptReader(ctx, parse(nativeReceiptReadLogin, "iori"), wal)
+	reader, err := OpenNativeReceiptReader(ctx, readerConfig, wal)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(reader.Close)
+	for _, contract := range []store.DatabaseContract{store.ContractJobReceiptWrite, store.ContractJobReceiptRead} {
+		if grant, err := wal.publish(ctx, contract); err != nil || grant.DatabaseOID == 0 || grant.LoginOID == 0 {
+			t.Fatalf("restricted observer could not publish %s: %+v, %v", contract, grant, err)
+		}
+	}
 	return owner, ledger, writer, wal, reader
 }

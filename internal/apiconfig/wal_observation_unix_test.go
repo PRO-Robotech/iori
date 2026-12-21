@@ -49,6 +49,8 @@ func (f *walInstallationFixture) ObserveStreams(ctx context.Context, a walauthor
 	stamp := time.Now()
 	return []walauthority.StreamObservation{{
 		Grants: walauthority.DatabaseGrants{
+			// Grant ordering is not a wire contract.
+			{Contract: store.ContractBindingLease, DatabaseOID: 16401, LoginOID: 16512, ObservedAt: stamp},
 			{Contract: store.ContractCLILogin, DatabaseOID: 16401, LoginOID: 16502, ObservedAt: stamp},
 			{Contract: store.ContractFenceReader, DatabaseOID: 16401, LoginOID: 16503, ObservedAt: stamp},
 			{Contract: store.ContractVaultRoute, DatabaseOID: 16401, LoginOID: 16504, ObservedAt: stamp},
@@ -56,6 +58,9 @@ func (f *walInstallationFixture) ObserveStreams(ctx context.Context, a walauthor
 			{Contract: store.ContractProjectionReader, DatabaseOID: 16401, LoginOID: 16506, ObservedAt: stamp},
 			{Contract: store.ContractWorkloadSnapshot, DatabaseOID: 16401, LoginOID: 16507, ObservedAt: stamp},
 			{Contract: store.ContractDeploymentAdmission, DatabaseOID: 16401, LoginOID: 16503, ObservedAt: stamp},
+			{Contract: store.ContractJobReceiptWrite, DatabaseOID: 16401, LoginOID: 16509, ObservedAt: stamp},
+			{Contract: store.ContractJobReceiptRead, DatabaseOID: 16401, LoginOID: 16510, ObservedAt: stamp},
+			{Contract: store.ContractJobPlan, DatabaseOID: 16401, LoginOID: 16511, ObservedAt: stamp},
 		},
 		ObservedAt: stamp, Generation: a.Generation, Primary: a.Primary, PrimaryPeerIdentity: a.PrimaryPeerIdentity,
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: a.Standby.ApplicationName, Channel: a.Standby.Channel,
@@ -81,11 +86,19 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxyPin := sha256.Sum256(proxyLeaf.RawSubjectPublicKeyInfo)
+	const signerURI = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease"
+	signerPair := orderAdmissionTestClientPair(t, dir, ca, caKey, "lease", signerURI, 809)
+	signerLeaf, err := x509.ParseCertificate(signerPair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerPin := sha256.Sum256(signerLeaf.RawSubjectPublicKeyInfo)
 	raw := fmt.Sprintf(`{"version":1,"installationId":"iori-mvp","profile":"kind-single-node","timeout":"3s",
 		"controllerObservations":true,"callerUri":%q,
 		"listen":{"address":":10443","certificateFile":%q,"keyFile":%q,"clientCAFile":%q},
-		"allowedCallers":{"assignmentController":{"uri":%q,"spkiSha256":"%x"},"proxy":{"uri":%q,"spkiSha256":"%x"}}}`,
-		installationAPIProxyURI, proxy.CertificateFile, proxy.KeyFile, ca, installationControllerProxyURI, clientPin, installationProxyInternalURI, proxyPin)
+		"allowedCallers":{"assignmentController":{"uri":%q,"spkiSha256":"%x"},"proxy":{"uri":%q,"spkiSha256":"%x"},
+			"leaseSigner":{"uri":%q,"spkiSha256":"%x"}}}`,
+		installationAPIProxyURI, proxy.CertificateFile, proxy.KeyFile, ca, installationControllerProxyURI, clientPin, installationProxyInternalURI, proxyPin, signerURI, signerPin)
 	ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
 	defer stop()
 	path := writeFile(t, dir, "api.json", []byte(raw), 0600)
@@ -115,6 +128,11 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	}
 	clientConfig.ClientCertificate = proxyPair
 	journals, err := walauthority.New(clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConfig.ClientCertificate = signerPair
+	leases, err := walauthority.New(clientConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +191,8 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	if _, err := journals.ForDatabaseContract(store.ContractCLILogin, 16401, 16502).Open(ctx, fixture.primary); err == nil {
 		t.Fatal("proxy used the API login contract")
 	}
-	for i, contract := range []store.DatabaseContract{store.ContractFenceReader, store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractProjectionReader, store.ContractWorkloadSnapshot, store.ContractDeploymentAdmission} {
+	for i, contract := range []store.DatabaseContract{store.ContractFenceReader, store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractProjectionReader, store.ContractWorkloadSnapshot, store.ContractDeploymentAdmission,
+		store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan} {
 		login := uint32(16503 + i)
 		if contract == store.ContractDeploymentAdmission {
 			login = 16503
@@ -206,6 +225,21 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 		}
 		if _, err := client.ForDatabaseContract(contract, 16401, login).Open(ctx, fixture.primary); err == nil {
 			t.Fatalf("primary API used proxy contract %s", contract)
+		}
+	}
+	lease := leases.ForDatabaseContract(store.ContractBindingLease, 16401, 16512)
+	leaseApproval, err := lease.Open(ctx, fixture.primary)
+	if err != nil || lease.Confirm(ctx, leaseApproval, boundary) != nil {
+		t.Fatalf("pinned signer could not use its own grant: %v", err)
+	}
+	for _, denied := range []store.WALAuthority{
+		journals.ForDatabaseContract(store.ContractBindingLease, 16401, 16512),
+		client.ForDatabaseContract(store.ContractBindingLease, 16401, 16512),
+		leases.ForDatabaseContract(store.ContractJobPlan, 16401, 16511),
+		leases.ForDatabaseContract(store.ContractBindingLease, 16401, 16511),
+	} {
+		if _, err := denied.Open(ctx, fixture.primary); err == nil {
+			t.Fatal("crossed the signer, API, or proxy boundaries")
 		}
 	}
 	fixture.active.Store(false)

@@ -283,6 +283,11 @@ func (a *planFixtureAuthority) Confirm(_ context.Context, approval store.WALAppr
 
 func planStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	t.Helper()
+	return openPlanStoreFixture(t, false)
+}
+
+func openPlanStoreFixture(t *testing.T, jobPlans bool) (*pgxpool.Pool, *pgxpool.Config) {
+	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
@@ -320,6 +325,19 @@ func planStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 			END IF;
 		END
 		$group$`)
+	// The DL01 PostgreSQL server is also used by the ledger and issuance
+	// packages. Release the Job-specific group after dropping this database,
+	// including when fixture setup fails before a test starts.
+	if jobPlans {
+		execFixtureSQL(t, cluster, "CREATE ROLE iori_job_plan_runtime NOLOGIN")
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := cluster.Exec(ctx, "DROP ROLE iori_job_plan_runtime"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	execFixtureSQL(t, cluster, "CREATE ROLE "+runtime+" LOGIN IN ROLE iori_workload_plan_runtime")
 	execFixtureSQL(t, cluster, "CREATE DATABASE "+database)
 	t.Cleanup(func() {

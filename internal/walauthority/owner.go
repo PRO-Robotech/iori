@@ -265,7 +265,18 @@ func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 	// reader can request only the contract of its own listener.
 	switch a.config.AllowedCallers[caller-1].Role {
 	case "proxy":
-		return true
+		// A new grant must be assigned explicitly. Some consumers use
+		// separate certificates even in the combined installation.
+		switch scope.Contract {
+		case store.ContractFenceReader, store.ContractDeploymentAdmission, store.ContractWorkloadSnapshot,
+			store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractProjectionReader,
+			store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan:
+			return true
+		default:
+			return false
+		}
+	case "leaseSigner":
+		return scope.Contract == store.ContractBindingLease
 	case "vaultRoute":
 		return scope.Contract == store.ContractVaultRoute
 	case "vaultWorkloadGuard":
