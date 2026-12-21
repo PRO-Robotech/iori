@@ -5,6 +5,8 @@ package jobissuance
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -28,6 +31,8 @@ type nativeReceiptFixtureWAL struct {
 	now      time.Time
 	write    atomic.Pointer[nativeReceiptFixtureGrant]
 	read     atomic.Pointer[nativeReceiptFixtureGrant]
+	pod      atomic.Pointer[nativeReceiptFixtureGrant]
+	outcome  atomic.Pointer[nativeReceiptFixtureGrant]
 }
 
 func (wal *nativeReceiptFixtureWAL) publication(contract store.DatabaseContract) *atomic.Pointer[nativeReceiptFixtureGrant] {
@@ -36,6 +41,10 @@ func (wal *nativeReceiptFixtureWAL) publication(contract store.DatabaseContract)
 		return &wal.write
 	case store.ContractJobReceiptRead:
 		return &wal.read
+	case store.ContractJobPod:
+		return &wal.pod
+	case store.ContractJobOutcome:
+		return &wal.outcome
 	default:
 		return nil
 	}
@@ -46,9 +55,16 @@ func (wal *nativeReceiptFixtureWAL) publish(ctx context.Context, contract store.
 	if published == nil {
 		return store.WALScope{}, store.ErrWALAuthorityUnavailable
 	}
-	observe := store.ObserveJobReceiptWriteGrants
-	if contract == store.ContractJobReceiptRead {
+	var observe func(context.Context, store.QueryRower) (uint32, uint32, error)
+	switch contract {
+	case store.ContractJobReceiptWrite:
+		observe = store.ObserveJobReceiptWriteGrants
+	case store.ContractJobReceiptRead:
 		observe = store.ObserveJobReceiptReadGrants
+	case store.ContractJobPod:
+		observe = store.ObserveJobPodGrants
+	case store.ContractJobOutcome:
+		observe = store.ObserveJobOutcomeGrants
 	}
 	databaseOID, loginOID, err := observe(ctx, wal.observer)
 	if err != nil {
@@ -196,5 +212,113 @@ func checkNativeReceiptPublication(t *testing.T, admin, pool *pgxpool.Pool, wal 
 			}
 			requireUnavailable(t)
 		})
+	}
+}
+
+type nativeJobReadDrift struct {
+	name, apply, restore string
+}
+
+func checkNativeJobReadPublication[T any](t *testing.T, admin *pgxpool.Pool, wal *nativeReceiptFixtureWAL,
+	contract store.DatabaseContract, read func(context.Context) (*T, error), drift ...nativeJobReadDrift) {
+	t.Helper()
+	ctx := t.Context()
+	published := wal.publication(contract)
+	originalGrant := *published.Load()
+	backendPID := func(t *testing.T) int32 {
+		t.Helper()
+		var pid int32
+		const query = `SELECT min(pid) FROM pg_catalog.pg_stat_activity
+			WHERE usename = $1::pg_catalog.name AND datname = pg_catalog.current_database() HAVING count(*) = 1`
+		if err := admin.QueryRow(t.Context(), query, contract.Login()).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		return pid
+	}
+	originalPID := backendPID(t)
+	want, err := read(ctx)
+	if err != nil || want == nil {
+		t.Fatalf("fresh publication did not confirm %s: %v", contract, err)
+	}
+	requireUnavailable := func(t *testing.T) {
+		t.Helper()
+		if got, err := read(t.Context()); !errors.Is(err, jobledger.ErrUnavailable) || got != nil {
+			t.Fatalf("%s returned data without its current publication: %+v, %v", contract, got, err)
+		}
+	}
+	republish := func(t *testing.T) {
+		t.Helper()
+		if scope, err := wal.publish(t.Context(), contract); err != nil || scope != originalGrant.WALScope {
+			t.Fatalf("restored installation could not publish the original contract: %+v, %v", scope, err)
+		}
+		if got, err := read(t.Context()); err != nil || !reflect.DeepEqual(got, want) || backendPID(t) != originalPID {
+			t.Fatalf("existing reader session did not recover the same %s evidence: %+v, %v", contract, got, err)
+		}
+	}
+	t.Run("no publication", func(t *testing.T) {
+		published.Store(nil)
+		requireUnavailable(t)
+		republish(t)
+	})
+	for _, scenario := range []struct {
+		name  string
+		alter func(*nativeReceiptFixtureGrant)
+	}{
+		{"stale publication", func(grant *nativeReceiptFixtureGrant) {
+			grant.observedAt = grant.observedAt.Add(-nativeReceiptFixtureGrantLifetime)
+		}},
+		{"different database OID", func(grant *nativeReceiptFixtureGrant) { grant.DatabaseOID++ }},
+		{"different login OID", func(grant *nativeReceiptFixtureGrant) { grant.LoginOID++ }},
+		{"different contract", func(grant *nativeReceiptFixtureGrant) {
+			grant.Contract = store.ContractJobReceiptRead
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			changed := originalGrant
+			scenario.alter(&changed)
+			published.Store(&changed)
+			requireUnavailable(t)
+			republish(t)
+		})
+	}
+	const anotherFunction = `iori_job_issuance_native.confirm_native_receipt(text,text,text,text,text,uuid,text,uuid,uuid,text)`
+	drift = append(drift,
+		nativeJobReadDrift{"extra settable role",
+			`GRANT iori_job_issuance_runtime TO ` + contract.Login() + ` WITH INHERIT FALSE, SET TRUE`,
+			`REVOKE iori_job_issuance_runtime FROM ` + contract.Login()},
+		nativeJobReadDrift{"extra routine execute grant",
+			`GRANT EXECUTE ON FUNCTION ` + anotherFunction + ` TO ` + contract.Login(),
+			`REVOKE EXECUTE ON FUNCTION ` + anotherFunction + ` FROM ` + contract.Login()},
+	)
+	for _, scenario := range drift {
+		t.Run(scenario.name, func(t *testing.T) {
+			if _, err := admin.Exec(t.Context(), scenario.apply); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if _, err := admin.Exec(t.Context(), scenario.restore); err != nil {
+					t.Error(err)
+					return
+				}
+				republish(t)
+			}()
+			if scope, err := wal.publish(t.Context(), contract); err == nil || scope != (store.WALScope{}) {
+				t.Fatalf("restricted observer accepted catalog drift: %+v, %v", scope, err)
+			}
+			requireUnavailable(t)
+		})
+	}
+}
+
+func publishNativeJobReadFixture(t *testing.T, admin *pgxpool.Pool, wal *nativeReceiptFixtureWAL, contract store.DatabaseContract) {
+	t.Helper()
+	want := store.WALScope{Contract: contract}
+	const query = `SELECT db.oid, login.oid FROM pg_catalog.pg_database AS db, pg_catalog.pg_roles AS login
+		WHERE db.datname = pg_catalog.current_database() AND login.rolname = $1::pg_catalog.name`
+	if err := admin.QueryRow(t.Context(), query, contract.Login()).Scan(&want.DatabaseOID, &want.LoginOID); err != nil {
+		t.Fatal(err)
+	}
+	if scope, err := wal.publish(t.Context(), contract); err != nil || scope != want {
+		t.Fatalf("restricted observer could not publish %s: %+v, %v", contract, scope, err)
 	}
 }

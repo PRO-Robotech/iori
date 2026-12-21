@@ -16,12 +16,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-var nativePodReadAccess = nativeJobReadAccess{
-	login: "iori_job_pod_reader", role: "iori_job_pod_reader_runtime", schema: "iori_job_pod_native",
-	function:   "iori_job_pod_native.read_admitted_pod(text,uuid,text,uuid,text,uuid)",
-	bodyDigest: "c09eeb33599ad1ce5d74ef4089a16167f643adf26364e34d3ddb28d8f4132db2",
-}
-
 // NativeJobPodQuery is selected by Kubernetes TokenReview and the current
 // account Namespace. A signed guard proof must recheck the same coordinates.
 type NativeJobPodQuery struct {
@@ -44,11 +38,11 @@ type NativeJobPodPostgres struct {
 }
 
 func OpenNativeJobPodPostgres(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority) (*NativeJobPodPostgres, error) {
-	pool, err := openNativeJobReadPool(ctx, config, wal, nativePodReadAccess)
+	pool, scoped, err := openNativeJobReadPool(ctx, config, wal, store.ContractJobPod)
 	if err != nil {
 		return nil, err
 	}
-	return &NativeJobPodPostgres{pool: pool, wal: wal}, nil
+	return &NativeJobPodPostgres{pool: pool, wal: scoped}, nil
 }
 
 func (r *NativeJobPodPostgres) Close() { r.pool.Close() }
@@ -62,9 +56,6 @@ func (r *NativeJobPodPostgres) ReadAdmittedPod(ctx context.Context, q NativeJobP
 	}
 	var result *NativeJobPodReceipt
 	err := store.WithWALLocalFlush(ctx, r.pool, r.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := nativePodReadAccess.check(ctx, tx); err != nil {
-			return false, err
-		}
 		first, err := readNativeJobPod(ctx, tx, q)
 		if err != nil || first == nil {
 			return err == nil, err
@@ -74,7 +65,7 @@ func (r *NativeJobPodPostgres) ReadAdmittedPod(ctx context.Context, q NativeJobP
 			return false, ErrUnavailable
 		}
 		result = after
-		return true, nativePodReadAccess.check(ctx, tx)
+		return true, nil
 	})
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrUnavailable

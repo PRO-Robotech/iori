@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -77,7 +78,7 @@ func (o *nativeWorkloadObservation) openJobObservation(ctx context.Context, proj
 		return err
 	}
 	db := NativeJobIssuanceConfig{Database: cfg.PodDatabase, WAL: o.config.WAL, Timeout: Duration(o.timeout)}
-	database, wal, err := db.load(ctx, "iori_job_pod_reader")
+	database, wal, err := db.load(ctx, store.ContractJobPod.Login())
 	if err != nil {
 		return err
 	}

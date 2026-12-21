@@ -50,6 +50,11 @@ func (f *walInstallationFixture) ObserveStreams(ctx context.Context, a walauthor
 	return []walauthority.StreamObservation{{
 		Grants: walauthority.DatabaseGrants{
 			// Grant ordering is not a wire contract.
+			{Contract: store.ContractJobPod, DatabaseOID: 16401, LoginOID: 16513, ObservedAt: stamp},
+			{Contract: store.ContractJobActivation, DatabaseOID: 16401, LoginOID: 16514, ObservedAt: stamp},
+			{Contract: store.ContractJobMigration, DatabaseOID: 16401, LoginOID: 16515, ObservedAt: stamp},
+			{Contract: store.ContractJobOutcome, DatabaseOID: 16401, LoginOID: 16516, ObservedAt: stamp},
+			{Contract: store.ContractJobMigrationReader, DatabaseOID: 16401, LoginOID: 16517, ObservedAt: stamp},
 			{Contract: store.ContractBindingLease, DatabaseOID: 16401, LoginOID: 16512, ObservedAt: stamp},
 			{Contract: store.ContractCLILogin, DatabaseOID: 16401, LoginOID: 16502, ObservedAt: stamp},
 			{Contract: store.ContractFenceReader, DatabaseOID: 16401, LoginOID: 16503, ObservedAt: stamp},
@@ -93,12 +98,20 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 		t.Fatal(err)
 	}
 	signerPin := sha256.Sum256(signerLeaf.RawSubjectPublicKeyInfo)
+	migrationPair := orderAdmissionTestClientPair(t, dir, ca, caKey, "migration", walauthority.MigrationStageIssuerURI, 810)
+	migrationLeaf, err := x509.ParseCertificate(migrationPair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationPin := sha256.Sum256(migrationLeaf.RawSubjectPublicKeyInfo)
 	raw := fmt.Sprintf(`{"version":1,"installationId":"iori-mvp","profile":"kind-single-node","timeout":"3s",
 		"controllerObservations":true,"callerUri":%q,
 		"listen":{"address":":10443","certificateFile":%q,"keyFile":%q,"clientCAFile":%q},
 		"allowedCallers":{"assignmentController":{"uri":%q,"spkiSha256":"%x"},"proxy":{"uri":%q,"spkiSha256":"%x"},
-			"leaseSigner":{"uri":%q,"spkiSha256":"%x"}}}`,
-		installationAPIProxyURI, proxy.CertificateFile, proxy.KeyFile, ca, installationControllerProxyURI, clientPin, installationProxyInternalURI, proxyPin, signerURI, signerPin)
+			"leaseSigner":{"uri":%q,"spkiSha256":"%x"},
+			"migrationStageIssuer":{"uri":%q,"spkiSha256":"%x"}}}`,
+		installationAPIProxyURI, proxy.CertificateFile, proxy.KeyFile, ca, installationControllerProxyURI, clientPin, installationProxyInternalURI, proxyPin, signerURI, signerPin,
+		walauthority.MigrationStageIssuerURI, migrationPin)
 	ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
 	defer stop()
 	path := writeFile(t, dir, "api.json", []byte(raw), 0600)
@@ -133,6 +146,11 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	}
 	clientConfig.ClientCertificate = signerPair
 	leases, err := walauthority.New(clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConfig.ClientCertificate = migrationPair
+	migration, err := walauthority.New(clientConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,12 +209,13 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	if _, err := journals.ForDatabaseContract(store.ContractCLILogin, 16401, 16502).Open(ctx, fixture.primary); err == nil {
 		t.Fatal("proxy used the API login contract")
 	}
-	for i, contract := range []store.DatabaseContract{store.ContractFenceReader, store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractProjectionReader, store.ContractWorkloadSnapshot, store.ContractDeploymentAdmission,
-		store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan} {
-		login := uint32(16503 + i)
-		if contract == store.ContractDeploymentAdmission {
-			login = 16503
-		}
+	for contract, login := range map[store.DatabaseContract]uint32{
+		store.ContractFenceReader: 16503, store.ContractVaultRoute: 16504,
+		store.ContractVaultWorkloadGuard: 16505, store.ContractProjectionReader: 16506,
+		store.ContractWorkloadSnapshot: 16507, store.ContractDeploymentAdmission: 16503,
+		store.ContractJobReceiptWrite: 16509, store.ContractJobReceiptRead: 16510, store.ContractJobPlan: 16511,
+		store.ContractJobPod: 16513, store.ContractJobActivation: 16514, store.ContractJobMigration: 16515,
+	} {
 		journal := journals.ForDatabaseContract(contract, 16401, login)
 		authorized, err := journal.Open(ctx, fixture.primary)
 		if err != nil {
@@ -227,20 +246,39 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 			t.Fatalf("primary API used proxy contract %s", contract)
 		}
 	}
-	lease := leases.ForDatabaseContract(store.ContractBindingLease, 16401, 16512)
-	leaseApproval, err := lease.Open(ctx, fixture.primary)
-	if err != nil || lease.Confirm(ctx, leaseApproval, boundary) != nil {
-		t.Fatalf("pinned signer could not use its own grant: %v", err)
-	}
-	for _, denied := range []store.WALAuthority{
-		journals.ForDatabaseContract(store.ContractBindingLease, 16401, 16512),
-		client.ForDatabaseContract(store.ContractBindingLease, 16401, 16512),
-		leases.ForDatabaseContract(store.ContractJobPlan, 16401, 16511),
-		leases.ForDatabaseContract(store.ContractBindingLease, 16401, 16511),
+	for _, grant := range []struct {
+		contract store.DatabaseContract
+		login    uint32
+		caller   *walauthority.Client
+	}{
+		{store.ContractBindingLease, 16512, leases},
+		{store.ContractJobOutcome, 16516, client},
+		{store.ContractJobMigrationReader, 16517, migration},
 	} {
-		if _, err := denied.Open(ctx, fixture.primary); err == nil {
-			t.Fatal("crossed the signer, API, or proxy boundaries")
+		authority := grant.caller.ForDatabaseContract(grant.contract, 16401, grant.login)
+		accepted, err := authority.Open(ctx, fixture.primary)
+		if err != nil {
+			t.Fatalf("open %s: %v", grant.contract, err)
 		}
+		if err := authority.Confirm(ctx, accepted, boundary); err != nil {
+			t.Fatalf("confirm %s: %v", grant.contract, err)
+		}
+		for _, caller := range []*walauthority.Client{client, journals, leases, migration} {
+			login := grant.login
+			if caller == grant.caller {
+				login--
+			}
+			denied := caller.ForDatabaseContract(grant.contract, 16401, login)
+			if _, err := denied.Open(ctx, fixture.primary); err == nil {
+				t.Fatalf("another caller or login opened %s", grant.contract)
+			}
+			if err := denied.Confirm(ctx, accepted, boundary); err == nil {
+				t.Fatalf("another caller or login confirmed %s", grant.contract)
+			}
+		}
+	}
+	if _, err := migration.ForDatabaseContract(store.ContractJobMigration, 16401, 16515).Open(ctx, fixture.primary); err == nil {
+		t.Fatal("the staging reader received the migration writer grant")
 	}
 	fixture.active.Store(false)
 	if err := client.Confirm(ctx, approval, boundary); err == nil {

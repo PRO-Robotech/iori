@@ -194,6 +194,7 @@ func TestCLILoginAdmissionWireScope(t *testing.T) {
 
 func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
 	dedicated := map[store.DatabaseContract]string{
+		store.ContractJobMigrationReader:  MigrationStageIssuerRole,
 		store.ContractVaultRoute:          "vaultRoute",
 		store.ContractVaultWorkloadGuard:  "vaultWorkloadGuard",
 		store.ContractProjectionReader:    "projectionProof",
@@ -203,12 +204,13 @@ func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
 		store.ContractBindingLease:        "leaseSigner",
 	}
 	proxy := map[store.DatabaseContract]bool{
+		store.ContractJobPod: true, store.ContractJobActivation: true, store.ContractJobMigration: true,
 		store.ContractVaultRoute: true, store.ContractVaultWorkloadGuard: true,
 		store.ContractProjectionReader: true, store.ContractFenceReader: true,
 		store.ContractDeploymentAdmission: true, store.ContractWorkloadSnapshot: true,
 		store.ContractJobReceiptWrite: true, store.ContractJobReceiptRead: true, store.ContractJobPlan: true,
 	}
-	for _, role := range []string{"proxy", "leaseSigner", "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "databaseReader", "projectionReconciler", "assignmentController"} {
+	for _, role := range []string{"proxy", "leaseSigner", MigrationStageIssuerRole, QualificationCaptureRole, "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "databaseReader", "projectionReconciler", "assignmentController"} {
 		if !ValidPinnedCallerRole(role) {
 			t.Fatal("uninstallable WAL role", role)
 		}
@@ -216,7 +218,7 @@ func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
 		for _, check := range databaseGrantChecks {
 			scope := wireContract{Contract: check.contract, DatabaseOID: "16401", LoginOID: "16502"}
 			want := dedicated[scope.Contract] == role || (role == "proxy" && proxy[scope.Contract])
-			if owner.allowsContract(1, scope) != want || owner.allowsContract(0, scope) != (scope.Contract == store.ContractCLILogin) ||
+			if owner.allowsContract(1, scope) != want || owner.allowsContract(0, scope) != (scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome) ||
 				owner.allowsContract(-1, scope) || owner.allowsContract(2, scope) {
 				t.Errorf("role %q contract %q: incorrect caller binding", role, scope.Contract)
 			}

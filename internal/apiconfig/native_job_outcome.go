@@ -24,7 +24,7 @@ func (c Config) loadNativeJobOutcome(ctx context.Context) (*effectreadback.Nativ
 	if err != nil {
 		return nil, err
 	}
-	if !store.InstalledDatabaseLogin(database, "iori_job_outcome_reader") {
+	if !store.InstalledDatabaseLogin(database, store.ContractJobOutcome.Login()) {
 		return nil, errors.New("native Job evidence requires its hostname-verified PostgreSQL mTLS endpoint")
 	}
 	wal, err := c.LoadWAL()

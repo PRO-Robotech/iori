@@ -47,11 +47,17 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 	}
 	var canReadProtectedSchemas bool
 	if err := conn.QueryRow(ctx, `SELECT pg_catalog.bool_or(pg_catalog.has_schema_privilege(session_user, n.oid, 'USAGE'))
-		FROM pg_catalog.pg_namespace n WHERE n.nspname IN ('iori_openbao_lease','iori_job_plan','iori_job_issuance_native')`).
+		FROM pg_catalog.pg_namespace n WHERE n.nspname IN ('iori_openbao_lease','iori_job_plan','iori_job_issuance_native',
+			'iori_job_migration','iori_job_pod_native','iori_job_outcome_native','iori_job_ledger')`).
 		Scan(&canReadProtectedSchemas); err != nil || canReadProtectedSchemas {
 		t.Fatalf("the WAL observer must only read the catalogs: %v", err)
 	}
 	logins := map[store.DatabaseContract]string{
+		store.ContractJobPod:              "iori_job_pod_reader",
+		store.ContractJobActivation:       "iori_job_activation",
+		store.ContractJobMigration:        "iori_job_migration",
+		store.ContractJobOutcome:          "iori_job_outcome_reader",
+		store.ContractJobMigrationReader:  "iori_job_migration_reader",
 		store.ContractBindingLease:        "iori_db_order_lease",
 		store.ContractCLILogin:            "iori_api",
 		store.ContractFenceReader:         "iori_workload_fence_reader",

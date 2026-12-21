@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
@@ -32,7 +33,6 @@ const (
 	cnpgMigrationStageServerURI        = "spiffe://iori-kind.local/owners/openbao-platform-database"
 	cnpgMigrationStageCallerURI        = "spiffe://iori-kind.local/database-workload/verifier"
 	cnpgMigrationStageDatabaseHost     = "iori-postgres-rw.prt-iori.svc"
-	cnpgMigrationStageDatabaseLogin    = "iori_job_migration_reader"
 	cnpgMigrationStageDatabaseSubject  = "openbao_platform_controller"
 	cnpgMigrationStageDatabaseV2Mount  = "/var/run/iori/database-v2"
 	cnpgMigrationStageKubernetesToken  = "/var/run/iori/kind-identity/kubernetes/token"
@@ -257,7 +257,7 @@ func cnpgMigrationStageDatabase(files MTLS) (*pgxpool.Config, error) {
 	if _, err := readClient(nil); err != nil {
 		return nil, err
 	}
-	config, err := pgxpool.ParseConfig("host=" + cnpgMigrationStageDatabaseHost + " port=5432 dbname=iori user=" + cnpgMigrationStageDatabaseLogin +
+	config, err := pgxpool.ParseConfig("host=" + cnpgMigrationStageDatabaseHost + " port=5432 dbname=iori user=" + store.ContractJobMigrationReader.Login() +
 		" sslmode=disable passfile=/dev/null connect_timeout=3 require_auth=none target_session_attrs=read-write")
 	if err != nil {
 		return nil, dborderowner.ErrInvalid

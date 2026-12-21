@@ -50,6 +50,8 @@ func TestJobActivationDoesNotObserveBeforePlacementAdmission(t *testing.T) {
 	}
 }
 
+const postgresJobActivationPlanSignature = "iori_job_ledger.activate_job_pod_admission_for_plan(text,text,text,uuid,text,text,uuid,text,text,text,text,bigint,bigint,text,text,text,text,text,text,timestamptz)"
+
 func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 	const activationFile = "20261220060000_kind_job_activation.sql"
 	socket := os.Getenv("IORI_DL01_SOCKET")
@@ -79,6 +81,7 @@ func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 	for _, query := range []string{
 		`CREATE ROLE iori_job_ledger_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_plan_runtime NOLOGIN`,
+		`CREATE ROLE iori_job_activation_observer LOGIN NOINHERIT`,
 		`CREATE ROLE iori_job_activation_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_activation LOGIN IN ROLE iori_job_activation_runtime`,
 		`CREATE DATABASE iori`,
@@ -89,7 +92,8 @@ func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, query := range []string{`DROP DATABASE iori`, `DROP ROLE iori_job_activation`,
-			`DROP ROLE iori_job_activation_runtime`, `DROP ROLE iori_job_ledger_runtime`, `DROP ROLE iori_job_plan_runtime`} {
+			`DROP ROLE iori_job_activation_runtime`, `DROP ROLE iori_job_ledger_runtime`, `DROP ROLE iori_job_plan_runtime`,
+			`DROP ROLE iori_job_activation_observer`} {
 			if _, err := cluster.Exec(context.Background(), query); err != nil {
 				t.Error(err)
 			}
@@ -118,8 +122,23 @@ func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 	if _, err := admin.Exec(ctx, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_activation_runtime`); err != nil {
 		t.Fatal(err)
 	}
-	config := parse(activationLogin, "iori")
-	wal := new(postgresJobLedgerWAL)
+	observer, err := pgx.ConnectConfig(ctx, parse("iori_job_activation_observer", "iori").ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = observer.Close(context.Background()) })
+	var restricted bool
+	if err := observer.QueryRow(ctx, `SELECT current_user = session_user AND session_user = 'iori_job_activation_observer'
+		AND NOT pg_catalog.has_schema_privilege('iori_job_ledger', 'USAGE')
+		AND NOT pg_catalog.has_schema_privilege('iori_job_plan', 'USAGE')`).Scan(&restricted); err != nil || !restricted {
+		t.Fatalf("the activation observer must lack USAGE on both Job schemas: %v", err)
+	}
+	config := parse(store.ContractJobActivation.Login(), "iori")
+	config.MaxConns = 1
+	wal := new(postgresJobActivationWAL)
+	if _, err := admin.Exec(ctx, "REVOKE EXECUTE ON FUNCTION "+postgresJobActivationPlanSignature+" FROM iori_job_activation_runtime"); err != nil {
+		t.Fatal(err)
+	}
 	publisher, err := OpenJobActivationPostgres(ctx, config, wal, func(context.Context, string, kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error) {
 		t.Error("the SQL-only fixture attempted admission")
 		return kubeobserve.JobAdmissionSnapshot{}, ErrDenied
@@ -128,26 +147,11 @@ func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(publisher.Close)
+	if _, err := admin.Exec(ctx, "GRANT EXECUTE ON FUNCTION "+postgresJobActivationPlanSignature+" TO iori_job_activation_runtime"); err != nil {
+		t.Fatal(err)
+	}
 	ordinaryCoverage, ordinaryPlan := postgresJobActivationFixture(t, admin, false)
-	write := func() string {
-		t.Helper()
-		var result string
-		err := store.WithWAL(ctx, publisher.pool, wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
-			if err := checkJobActivationPostgres(ctx, tx); err != nil {
-				return false, err
-			}
-			var err error
-			result, err = writeJobPlanActivation(ctx, tx, ordinaryCoverage, ordinaryPlan)
-			return true, err
-		})
-		if err != nil || result == "" {
-			t.Fatalf("activation was not WAL-confirmed: %v", err)
-		}
-		return result
-	}
-	if first, again := write(), write(); first != again || wal.confirmed.Load() != 2 {
-		t.Fatal("exact activation replay did not preserve the receipt and reconfirm WAL")
-	}
+	checkPostgresJobActivationPublication(t, admin, observer, publisher, wal, ordinaryCoverage, ordinaryPlan)
 	coverage, migration := postgresJobActivationFixture(t, admin, true)
 	const legacy = `SELECT iori_job_ledger.activate_job_pod_admission($1,$2,$3,$4::text::uuid,$5,$6,$7::text::uuid)::text`
 	var result string
@@ -173,11 +177,180 @@ func TestPostgresJobActivationUsesExactExecuteOnlyRole(t *testing.T) {
 		coverage, plan := postgresJobActivationFixture(t, admin, true)
 		checkJobActivationWaitsPastExpiry(t, admin, publisher.pool, coverage, plan)
 	})
-	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_ledger.pod_admission_activations TO iori_job_activation_runtime`); err != nil {
-		t.Fatal(err)
+}
+
+type postgresJobActivationWAL struct {
+	postgresJobLedgerWAL
+	published store.WALScope
+	bound     int
+}
+
+func (*postgresJobActivationWAL) Open(context.Context, store.Primary) (store.WALApproval, error) {
+	return store.WALApproval{}, store.ErrWALAuthorityUnavailable
+}
+
+func (*postgresJobActivationWAL) Confirm(context.Context, store.WALApproval, store.WALBoundary) error {
+	return store.ErrWALAuthorityUnavailable
+}
+
+func (wal *postgresJobActivationWAL) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	wal.bound++
+	return postgresJobActivationScopedWAL{wal: wal, scope: store.WALScope{Contract: contract, DatabaseOID: databaseOID, LoginOID: loginOID}}
+}
+
+type postgresJobActivationScopedWAL struct {
+	wal   *postgresJobActivationWAL
+	scope store.WALScope
+}
+
+func (a postgresJobActivationScopedWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	if a.wal.published != a.scope {
+		return store.WALApproval{}, store.ErrWALAuthorityUnavailable
 	}
-	if err := checkJobActivationPostgres(ctx, publisher.pool); !errors.Is(err, ErrDenied) {
-		t.Fatalf("existing activation connection accepted SQL read escalation: %v", err)
+	approval, err := a.wal.postgresJobLedgerWAL.Open(ctx, primary)
+	approval.Scope = a.scope
+	return approval, err
+}
+
+func (a postgresJobActivationScopedWAL) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if a.wal.published != a.scope || approval.Scope != a.scope {
+		return store.ErrWALAuthorityUnavailable
+	}
+	return a.wal.postgresJobLedgerWAL.Confirm(ctx, approval, boundary)
+}
+
+func checkPostgresJobActivationPublication(t *testing.T, admin, observer *pgx.Conn, publisher *JobActivationPostgres,
+	wal *postgresJobActivationWAL, coverage kubeobserve.JobAdmissionActivation, plan JobActivationPlan,
+) {
+	t.Helper()
+	publish := func(t *testing.T) error {
+		t.Helper()
+		wal.published = store.WALScope{}
+		db, login, err := store.ObserveJobActivationGrants(t.Context(), observer)
+		if err == nil {
+			wal.published = store.WALScope{Contract: store.ContractJobActivation, DatabaseOID: db, LoginOID: login}
+		}
+		return err
+	}
+	backendPID := func(t *testing.T) int32 {
+		t.Helper()
+		var pid int32
+		if err := publisher.pool.QueryRow(t.Context(), `SELECT pg_catalog.pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		return pid
+	}
+	requireUnavailable := func(t *testing.T) {
+		t.Helper()
+		confirmed := wal.confirmed.Load()
+		if got, err := publisher.activatePlan(t.Context(), coverage, plan); got != "" || err != ErrUnavailable {
+			t.Fatalf("activation without the published contract returned %q, %v", got, err)
+		}
+		if wal.confirmed.Load() != confirmed {
+			t.Fatal("activation without the published contract reached WAL confirmation")
+		}
+	}
+	if wal.bound != 0 || wal.confirmed.Load() != 0 {
+		t.Fatal("opening the activation pool performed a WAL operation")
+	}
+	originalPID := backendPID(t)
+	requireUnavailable(t)
+	var count int
+	if err := admin.QueryRow(t.Context(), `SELECT count(*) FROM iori_job_ledger.pod_admission_activations
+		WHERE namespace_uid = $1`, coverage.NamespaceUID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("activation without the published contract reached the journal: count=%d, err=%v", count, err)
+	}
+	if err := publish(t); err != nil {
+		t.Fatalf("restricted observer could not publish the activation contract: %v", err)
+	}
+	originalScope := wal.published
+	activation, err := publisher.activatePlan(t.Context(), coverage, plan)
+	if err != nil || activation == "" || wal.confirmed.Load() != 1 {
+		t.Fatalf("published contract did not WAL-confirm activation: %q, %v", activation, err)
+	}
+	requireReplay := func(t *testing.T) {
+		t.Helper()
+		confirmed := wal.confirmed.Load()
+		got, err := publisher.activatePlan(t.Context(), coverage, plan)
+		if err != nil || got != activation || wal.confirmed.Load() != confirmed+1 || backendPID(t) != originalPID {
+			t.Fatalf("existing session did not WAL-confirm the exact activation replay: %q, %v", got, err)
+		}
+	}
+	requireReplay(t)
+	republish := func(t *testing.T) {
+		t.Helper()
+		if err := publish(t); err != nil || wal.published != originalScope {
+			t.Fatalf("restored installation could not publish the original scope: %+v, %v", wal.published, err)
+		}
+		requireReplay(t)
+	}
+	t.Run("different database OID", func(t *testing.T) {
+		defer republish(t)
+		wal.published.DatabaseOID++
+		requireUnavailable(t)
+	})
+	t.Run("different login OID", func(t *testing.T) {
+		defer republish(t)
+		wal.published.LoginOID++
+		requireUnavailable(t)
+	})
+	t.Run("changed serving search path", func(t *testing.T) {
+		if _, err := publisher.pool.Exec(t.Context(), `SET search_path TO public`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := publisher.pool.Exec(t.Context(), `SET search_path TO pg_catalog, pg_temp`); err != nil {
+				t.Error(err)
+				return
+			}
+			requireReplay(t)
+		}()
+		requireUnavailable(t)
+	})
+	t.Run("rejected WAL confirmation", func(t *testing.T) {
+		wal.reject.Store(true)
+		got, err := publisher.activatePlan(t.Context(), coverage, plan)
+		wal.reject.Store(false)
+		if got != "" || err != ErrUnavailable {
+			t.Fatalf("activation with failed WAL confirmation returned %q, %v", got, err)
+		}
+		requireReplay(t)
+	})
+	const baseRoutine = "iori_job_ledger.activate_job_pod_admission(text,text,text,uuid,text,text,uuid)"
+	for _, scenario := range []struct{ name, alter, restore string }{
+		{"table read grant",
+			`GRANT SELECT ON iori_job_ledger.pod_admission_activations TO iori_job_activation_runtime`,
+			`REVOKE SELECT ON iori_job_ledger.pod_admission_activations FROM iori_job_activation_runtime`},
+		{"plan column grant",
+			`GRANT SELECT (delivery_profile) ON iori_job_plan.approved_plans TO iori_job_activation_runtime`,
+			`REVOKE SELECT (delivery_profile) ON iori_job_plan.approved_plans FROM iori_job_activation_runtime`},
+		{"namespace-only execute grant", "GRANT EXECUTE ON FUNCTION " + baseRoutine + " TO iori_job_activation_runtime",
+			"REVOKE EXECUTE ON FUNCTION " + baseRoutine + " FROM iori_job_activation_runtime"},
+		{"missing plan execute grant", "REVOKE EXECUTE ON FUNCTION " + postgresJobActivationPlanSignature + " FROM iori_job_activation_runtime",
+			"GRANT EXECUTE ON FUNCTION " + postgresJobActivationPlanSignature + " TO iori_job_activation_runtime"},
+		{"extra settable role", `GRANT iori_job_ledger_runtime TO iori_job_activation WITH INHERIT FALSE, SET TRUE`,
+			`REVOKE iori_job_ledger_runtime FROM iori_job_activation`},
+		{"disabled activation guard", `ALTER TABLE iori_job_ledger.pod_admission_activations DISABLE TRIGGER guard_pod_admission_activation`,
+			`ALTER TABLE iori_job_ledger.pod_admission_activations ENABLE ALWAYS TRIGGER guard_pod_admission_activation`},
+		{"disabled migration guard", `ALTER TABLE iori_job_plan.migration_approvals DISABLE TRIGGER guard_migration_approval`,
+			`ALTER TABLE iori_job_plan.migration_approvals ENABLE ALWAYS TRIGGER guard_migration_approval`},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if _, err := admin.Exec(t.Context(), scenario.alter); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if _, err := admin.Exec(t.Context(), scenario.restore); err != nil {
+					t.Error(err)
+					return
+				}
+				republish(t)
+			}()
+			if err := publish(t); err == nil || wal.published != (store.WALScope{}) {
+				t.Fatalf("restricted observer published catalog drift: %+v, %v", wal.published, err)
+			}
+			requireUnavailable(t)
+		})
 	}
 }
 

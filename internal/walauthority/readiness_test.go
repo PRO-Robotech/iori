@@ -163,7 +163,7 @@ func TestWALReadinessCallerIsPrimaryOrPinnedProxy(t *testing.T) {
 		}
 	}
 	for _, contract := range []store.DatabaseContract{store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractFenceReader, store.ContractProjectionReader, store.ContractWorkloadSnapshot, store.ContractDeploymentAdmission,
-		store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan} {
+		store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan, store.ContractJobPod, store.ContractJobActivation, store.ContractJobMigration} {
 		journal := login
 		journal.Contract = contract
 		for _, peer := range []*tls.ConnectionState{reader, wrongPin} {

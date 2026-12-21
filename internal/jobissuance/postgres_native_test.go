@@ -340,8 +340,8 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 	}
 	t.Cleanup(func() { _ = observer.Close(context.Background()) })
 	var observerRestricted bool
-	if err := observer.QueryRow(ctx, `SELECT count(*) = 4 AND bool_and(NOT pg_catalog.has_schema_privilege(session_user, oid, 'USAGE'))
-		FROM pg_catalog.pg_namespace WHERE nspname IN ('iori_job_ledger', 'iori_job_plan', 'iori_job_issuance', 'iori_job_issuance_native')`).Scan(&observerRestricted); err != nil || !observerRestricted {
+	if err := observer.QueryRow(ctx, `SELECT count(*) = 5 AND bool_and(NOT pg_catalog.has_schema_privilege(session_user, oid, 'USAGE'))
+		FROM pg_catalog.pg_namespace WHERE pg_catalog.left(nspname, 9) = 'iori_job_'`).Scan(&observerRestricted); err != nil || !observerRestricted {
 		t.Fatalf("fixture observer must have no Job schema access: %v", err)
 	}
 	wal := &nativeReceiptFixtureWAL{observer: observer, now: time.Now()}

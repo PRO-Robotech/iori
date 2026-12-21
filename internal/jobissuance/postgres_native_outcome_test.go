@@ -4,6 +4,7 @@
 package jobissuance
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,10 +15,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestNativeJobOutcomePostgresUsesExactExecuteOnlyRole(t *testing.T) {
-	admin, ledger, _, _, _ := nativeIssuanceFixture(t)
+	admin, ledger, _, wal, _ := nativeIssuanceFixture(t)
 	ctx := t.Context()
 	const account = "acc0123456789abcdefg"
 	approval := nativeReceiptApproval(account, "ien-0123456789abcdefg")
@@ -45,7 +47,7 @@ func TestNativeJobOutcomePostgresUsesExactExecuteOnlyRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wal := new(issuanceFixtureWAL)
+	cfg.MaxConns = 1
 	reader, err := jobledger.OpenNativeOutcomePostgres(ctx, cfg, wal)
 	if err != nil {
 		t.Fatal(err)
@@ -53,6 +55,10 @@ func TestNativeJobOutcomePostgresUsesExactExecuteOnlyRole(t *testing.T) {
 	t.Cleanup(reader.Close)
 	query := jobledger.NativeJobOutcomeQuery{Key: key, Pair: gate.Pair, ControllerID: gate.ControllerID,
 		DefinitionDigest: approval.Job.DefinitionDigest, ExecutionEvidenceRef: "terminal-execution"}
+	if got, err := reader.ReadNativeOutcome(ctx, query); !errors.Is(err, jobledger.ErrUnavailable) || got != nil || wal.confirms.Load() != 0 {
+		t.Fatalf("an unpublished outcome contract permitted a database read: %v", err)
+	}
+	publishNativeJobReadFixture(t, admin, wal, store.ContractJobOutcome)
 	if got, err := reader.ReadNativeOutcome(ctx, query); err != nil || got != nil || wal.confirms.Load() != 1 {
 		t.Fatalf("unobserved Job produced terminal evidence: %v", err)
 	}
@@ -85,19 +91,31 @@ func TestNativeJobOutcomePostgresUsesExactExecuteOnlyRole(t *testing.T) {
 			}
 		})
 	}
-	conn, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(conn.Close)
-	if _, err := conn.Exec(ctx, `SELECT * FROM iori_job_ledger.outcomes`); issuanceSQLState(err) != "42501" {
-		t.Fatal("reader gained direct access to outcome tables")
-	}
 	wal.reject.Store(true)
 	if got, err := reader.ReadNativeOutcome(ctx, query); !errors.Is(err, jobledger.ErrUnavailable) || got != nil {
 		t.Fatalf("missing WAL confirmation exposed a terminal record: %v", err)
 	}
 	wal.reject.Store(false)
+	checkNativeJobReadPublication(t, admin, wal, store.ContractJobOutcome, func(ctx context.Context) (*jobledger.OutcomeRecord, error) {
+		return reader.ReadNativeOutcome(ctx, query)
+	},
+		nativeJobReadDrift{"direct table read grant",
+			`GRANT SELECT ON iori_job_ledger.outcomes TO iori_job_outcome_read_runtime`,
+			`REVOKE SELECT ON iori_job_ledger.outcomes FROM iori_job_outcome_read_runtime`},
+		nativeJobReadDrift{"outcome guard enabled only on origin",
+			`ALTER TABLE iori_job_ledger.outcomes ENABLE TRIGGER guard_outcome`,
+			`ALTER TABLE iori_job_ledger.outcomes ENABLE ALWAYS TRIGGER guard_outcome`},
+	)
+	t.Run("execute-only SQL access", func(t *testing.T) {
+		conn, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.Exec(t.Context(), `SELECT * FROM iori_job_ledger.outcomes`); issuanceSQLState(err) != "42501" {
+			t.Fatal("reader gained direct access to outcome tables")
+		}
+	})
 	gate.Open = false
 	gate.Pair.Revision++
 	if _, err := ledger.Close(ctx, gate); err != nil {
@@ -105,11 +123,5 @@ func TestNativeJobOutcomePostgresUsesExactExecuteOnlyRole(t *testing.T) {
 	}
 	if got, err := reader.ReadNativeOutcome(ctx, query); err != nil || got != nil {
 		t.Fatalf("closed scope retained current terminal evidence: %v", err)
-	}
-	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_ledger.outcomes TO iori_job_outcome_read_runtime`); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := reader.ReadNativeOutcome(ctx, query); !errors.Is(err, jobledger.ErrUnavailable) || got != nil {
-		t.Fatalf("reader accepted additional SQL privileges: %v", err)
 	}
 }

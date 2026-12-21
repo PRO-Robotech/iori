@@ -34,9 +34,6 @@ func (s *CNPGMigrationLeasePostgres) ReadNetworkIntent(ctx context.Context, deci
 	var intent json.RawMessage
 	var expiresAt time.Time
 	err := store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := checkMigrationJournal(ctx, tx, "iori_job_migration"); err != nil {
-			return false, err
-		}
 		const query = `SELECT result.decision_id::text,result.intent,result.expires_at
             FROM iori_job_migration.network_intent($1::text::uuid) result`
 		rows, err := tx.Query(ctx, query, decisionID)
@@ -83,9 +80,6 @@ func (s *CNPGMigrationLeasePostgres) ListNetworkIntents(ctx context.Context, aft
 	}
 	result := make([]CNPGMigrationNetworkRow, 0, limit)
 	err := store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := checkMigrationJournal(ctx, tx, "iori_job_migration"); err != nil {
-			return false, err
-		}
 		rows, err := tx.Query(ctx,
 			`SELECT page.decision_id::text,page.intent FROM iori_job_migration.network_intents($1::text::uuid,$2) page ORDER BY page.decision_id`, after, limit)
 		if err != nil {

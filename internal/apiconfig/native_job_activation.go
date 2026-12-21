@@ -30,7 +30,7 @@ func (cfg NativeJobActivationConfig) open(ctx context.Context, observe jobledger
 	if err != nil {
 		return nil, err
 	}
-	if !store.InstalledDatabaseLogin(database, "iori_job_activation") {
+	if !store.InstalledDatabaseLogin(database, store.ContractJobActivation.Login()) {
 		return nil, errors.New("native Job activation requires its single hostname-verified PostgreSQL mTLS endpoint")
 	}
 	wal, err := cfg.WAL.load(cfg.InstallationID)

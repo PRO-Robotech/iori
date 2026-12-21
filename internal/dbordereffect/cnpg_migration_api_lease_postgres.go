@@ -20,6 +20,6 @@ func NewCNPGMigrationAPILeaseReader(ctx context.Context, pool *pgxpool.Pool, aut
 	}
 	return func(ctx context.Context, request CNPGMigrationLeaseRequest) (CNPGMigrationLeaseRecord, error) {
 		return readCNPGMigrationLease(ctx, pool, authority, request,
-			`SELECT lease_version, lease_phase, lease_oid FROM iori_job_migration_api.read_lease(iori_job_migration_access.lease($1))`, nil)
+			`SELECT lease_version, lease_phase, lease_oid FROM iori_job_migration_api.read_lease(iori_job_migration_access.lease($1))`)
 	}, nil
 }

@@ -23,7 +23,7 @@ func TestCNPGMigrationStageUsesOnlyItsPostgresReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	connection := config.ConnConfig
-	if connection.User != cnpgMigrationStageDatabaseLogin || connection.Password != "" || connection.RequireAuth != "none" ||
+	if connection.User != "iori_job_migration_reader" || connection.Password != "" || connection.RequireAuth != "none" ||
 		connection.Host != cnpgMigrationStageDatabaseHost || connection.Port != 5432 || connection.Database != "iori" ||
 		connection.TLSConfig.InsecureSkipVerify || connection.TLSConfig.MinVersion != tls.VersionTLS12 ||
 		connection.TLSConfig.ServerName != cnpgMigrationStageDatabaseHost || len(connection.Fallbacks) != 0 {

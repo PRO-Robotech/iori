@@ -16,14 +16,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-const (
-	activationLogin         = "iori_job_activation"
-	activationBaseProcedure = "iori_job_ledger.activate_job_pod_admission(text,text,text,uuid,text,text,uuid)"
-	activationBaseDigest    = "fe939d78bb5f82289c3ff49a2600ddeb452ea23348a1822060b4ccc73162f3ea"
-	activationProcedure     = "iori_job_ledger.activate_job_pod_admission_for_plan(text,text,text,uuid,text,text,uuid,text,text,text,text,bigint,bigint,text,text,text,text,text,text,timestamptz)"
-	activationRoutineDigest = "fd5ec9cce32175b1c90b0a26afc22c23a3a7dc4be84f68be9e2954ad4c920f53"
-)
-
 // ObserveJobAdmission waits for a fresh result from the admission controller.
 // The SQL owner never receives its Kubernetes client or credential.
 type ObserveJobAdmission func(context.Context, string, kubeobserve.UID) (kubeobserve.JobAdmissionSnapshot, error)
@@ -74,10 +66,14 @@ func (p JobActivationPlan) valid(namespace string) bool {
 func OpenJobActivationPostgres(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority,
 	coverage ObserveJobAdmission, timeout time.Duration,
 ) (*JobActivationPostgres, error) {
-	if ctx == nil || cfg == nil || cfg.ConnConfig == nil || cfg.ConnConfig.User != activationLogin ||
+	if ctx == nil || cfg == nil || cfg.ConnConfig == nil || cfg.ConnConfig.User != store.ContractJobActivation.Login() ||
 		cfg.ConnConfig.Database != "iori" || wal == nil || coverage == nil || timeout <= 0 || timeout > 15*time.Second ||
 		cfg.BeforeConnect != nil || cfg.AfterConnect != nil || cfg.ConnConfig.AfterConnect != nil || cfg.PrepareConn != nil {
 		return nil, ErrInvalid
+	}
+	authority, err := store.RequireDatabaseContract(wal, store.ContractJobActivation)
+	if err != nil {
+		return nil, ErrUnavailable
 	}
 	cfg = cfg.Copy()
 	if cfg.ConnConfig.RuntimeParams == nil {
@@ -85,7 +81,9 @@ func OpenJobActivationPostgres(ctx context.Context, cfg *pgxpool.Config, wal sto
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
 	cfg.ConnConfig.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
-	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error { return checkJobActivationPostgres(ctx, conn) }
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return store.AuthenticateJournalSession(ctx, conn, store.ContractJobActivation)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, ErrUnavailable
@@ -94,7 +92,7 @@ func OpenJobActivationPostgres(ctx context.Context, cfg *pgxpool.Config, wal sto
 		pool.Close()
 		return nil, ErrUnavailable
 	}
-	return &JobActivationPostgres{pool: pool, authority: wal, coverage: coverage, timeout: timeout}, nil
+	return &JobActivationPostgres{pool: pool, authority: authority, coverage: coverage, timeout: timeout}, nil
 }
 
 func (p *JobActivationPostgres) Close() { p.pool.Close() }
@@ -126,20 +124,9 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 		ctx, expire = context.WithDeadline(ctx, plan.ExpiresAt)
 		defer expire()
 	}
-	var activation string
-	err = store.WithWAL(ctx, p.pool, p.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
-		if err := checkJobActivationPostgres(ctx, tx); err != nil {
-			return false, err
-		}
-		var err error
-		activation, err = writeJobPlanActivation(ctx, tx, before.JobAdmissionActivation, plan)
-		if err != nil || !jwsv1.ValidJTI(activation) {
-			return false, ErrUnavailable
-		}
-		return true, checkJobActivationPostgres(ctx, tx)
-	})
+	activation, err := p.activatePlan(ctx, before.JobAdmissionActivation, plan)
 	if err != nil {
-		return empty, ErrUnavailable
+		return empty, err
 	}
 	if err := admit(ctx); err != nil || ctx.Err() != nil {
 		return empty, ErrDenied
@@ -155,15 +142,33 @@ func (p *JobActivationPostgres) Activate(ctx context.Context, namespace string, 
 	return JobActivationReceipt{ID: activation, Admission: after.JobAdmissionActivation}, nil
 }
 
-type jobActivationQueryer interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func writeJobPlanActivation(ctx context.Context, conn jobActivationQueryer, coverage kubeobserve.JobAdmissionActivation,
+func (p *JobActivationPostgres) activatePlan(ctx context.Context, coverage kubeobserve.JobAdmissionActivation,
 	plan JobActivationPlan,
 ) (string, error) {
-	const query = `SELECT iori_job_ledger.activate_job_pod_admission_for_plan($1,$2,$3,$4::text::uuid,$5,$6,$7::text::uuid,
-		$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)::text`
+	var activation string
+	err := store.WithWAL(ctx, p.pool, p.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		var err error
+		activation, err = writeJobPlanActivation(ctx, tx, coverage, plan)
+		if err != nil || !jwsv1.ValidJTI(activation) {
+			return false, ErrUnavailable
+		}
+		return true, nil
+	})
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	return activation, nil
+}
+
+func writeJobPlanActivation(ctx context.Context, conn store.QueryRower, coverage kubeobserve.JobAdmissionActivation,
+	plan JobActivationPlan,
+) (string, error) {
+	const query = `SELECT iori_job_ledger.activate_job_pod_admission_for_plan(
+		$1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.text, $4::pg_catalog.text::pg_catalog.uuid,
+		$5::pg_catalog.text, $6::pg_catalog.text, $7::pg_catalog.text::pg_catalog.uuid, $8::pg_catalog.text,
+		$9::pg_catalog.text, $10::pg_catalog.text, $11::pg_catalog.text, $12::pg_catalog.int8, $13::pg_catalog.int8,
+		$14::pg_catalog.text, $15::pg_catalog.text, $16::pg_catalog.text, $17::pg_catalog.text,
+		$18::pg_catalog.text, $19::pg_catalog.text, $20::pg_catalog.timestamptz)::pg_catalog.text`
 	var decision, digest, expires any
 	if !plan.ExpiresAt.IsZero() {
 		decision, digest, expires = plan.DecisionID, plan.ApprovalDigest, plan.ExpiresAt
@@ -175,43 +180,4 @@ func writeJobPlanActivation(ctx context.Context, conn jobActivationQueryer, cove
 		address.ApplicationID, address.EnvironmentID, gate.ControllerID, gate.Pair.Generation, gate.Pair.Revision,
 		gate.Pair.TargetsDigest, key.ComponentID, key.RunKey, plan.DefinitionDigest, decision, digest, expires).Scan(&activation)
 	return activation, err
-}
-
-func checkJobActivationPostgres(ctx context.Context, conn jobActivationQueryer) error {
-	const query = `WITH reachable AS (
-		SELECT oid, rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
-		FROM pg_catalog.pg_roles WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
-	)
-	SELECT current_user = session_user AND session_user = 'iori_job_activation'
-	AND NOT pg_catalog.pg_is_in_recovery()
-	AND pg_catalog.current_setting('search_path') = 'pg_catalog, pg_temp'
-	AND pg_catalog.pg_has_role(session_user, role.oid, 'USAGE') AND NOT role.rolcanlogin
-	AND NOT EXISTS (SELECT FROM reachable r WHERE r.rolname NOT IN ('iori_job_activation', 'iori_job_activation_runtime')
-		OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication)
-	AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m
-		WHERE m.member IN (SELECT oid FROM reachable) AND m.admin_option)
-	AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE')
-	AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
-	AND NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'CREATE')
-	AND NOT EXISTS (SELECT FROM pg_catalog.pg_class rel WHERE rel.relnamespace = schema.oid AND rel.relkind IN ('r','p','v','m','f')
-		AND (pg_catalog.has_table_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
-			OR pg_catalog.has_any_column_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, REFERENCES')))
-	AND pg_catalog.has_function_privilege(session_user, fn.oid, 'EXECUTE')
-	AND fn.proowner = schema.nspowner AND fn.prokind = 'f' AND fn.prosecdef AND NOT fn.proretset
-	AND fn.prorettype = 'uuid'::regtype AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
-	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(fn.prosrc, 'UTF8')), 'hex') = $2
-	AND NOT pg_catalog.has_function_privilege(session_user, base.oid, 'EXECUTE')
-	AND base.proowner = schema.nspowner AND base.prokind = 'f' AND base.prosecdef AND NOT base.proretset
-	AND base.prorettype = 'uuid'::regtype AND base.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
-	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(base.prosrc, 'UTF8')), 'hex') = $4
-	FROM pg_catalog.pg_namespace schema, pg_catalog.pg_proc fn, pg_catalog.pg_proc base, pg_catalog.pg_roles role
-	WHERE schema.nspname = 'iori_job_ledger' AND fn.pronamespace = schema.oid AND fn.oid = pg_catalog.to_regprocedure($1)
-	AND base.pronamespace = schema.oid AND base.oid = pg_catalog.to_regprocedure($3)
-	AND role.rolname = 'iori_job_activation_runtime'`
-	var admitted bool
-	if err := conn.QueryRow(ctx, query, activationProcedure, activationRoutineDigest, activationBaseProcedure, activationBaseDigest).
-		Scan(&admitted); err != nil || !admitted {
-		return ErrDenied
-	}
-	return ctx.Err()
 }

@@ -14,14 +14,22 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestNativeJobPodPostgresReadsOnlyCurrentRegisteredPod(t *testing.T) {
-	admin, ledger, _, _, _ := nativeIssuanceFixture(t)
+	admin, ledger, _, wal, _ := nativeIssuanceFixture(t)
 	cfg := installNativePodReadback(t, admin)
 	ctx := t.Context()
-	witness := new(issuanceFixtureWAL)
-	reader, err := jobledger.OpenNativeJobPodPostgres(ctx, cfg, witness)
+	var observerRestricted bool
+	const checkObserver = `SELECT NOT pg_catalog.has_schema_privilege(session_user, oid, 'USAGE')
+		FROM pg_catalog.pg_namespace WHERE nspname = 'iori_job_pod_native'`
+	if err := wal.observer.QueryRow(ctx, checkObserver).Scan(&observerRestricted); err != nil || !observerRestricted {
+		t.Fatalf("fixture observer must have no admitted-Pod schema access: %v", err)
+	}
+	publishNativeJobReadFixture(t, admin, wal, store.ContractJobOutcome)
+	cfg.MaxConns = 1
+	reader, err := jobledger.OpenNativeJobPodPostgres(ctx, cfg, wal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +40,11 @@ func TestNativeJobPodPostgresReadsOnlyCurrentRegisteredPod(t *testing.T) {
 	q := jobledger.NativeJobPodQuery{Namespace: account, NamespaceUID: approval.Scope.NamespaceUID,
 		ServiceAccount: approval.Scope.ApplicationID, ServiceAccountUID: approval.Scope.ServiceAccountUID,
 		PodName: approval.Query.PodName, PodUID: approval.Query.PodUID}
-	if got, err := reader.ReadAdmittedPod(ctx, q); err != nil || got != nil || witness.confirms.Load() != 1 {
+	if got, err := reader.ReadAdmittedPod(ctx, q); !errors.Is(err, jobledger.ErrUnavailable) || got != nil || wal.confirms.Load() != 0 {
+		t.Fatalf("an unpublished Pod contract permitted a database read: %v", err)
+	}
+	publishNativeJobReadFixture(t, admin, wal, store.ContractJobPod)
+	if got, err := reader.ReadAdmittedPod(ctx, q); err != nil || got != nil || wal.confirms.Load() != 1 {
 		t.Fatalf("unregistered Pod had readback: %v", err)
 	}
 	_, gate := reserveNativeReceiptFixture(t, admin, ledger, approval)
@@ -41,8 +53,8 @@ func TestNativeJobPodPostgresReadsOnlyCurrentRegisteredPod(t *testing.T) {
 		got.Run.DefinitionDigest != approval.Job.DefinitionDigest || got.Run.ChangeDigest != approval.Job.ChangeDigest ||
 		got.Run.JobUID != approval.Job.UID || got.Run.Slot.Name != approval.Job.Name || got.Admission.AdmissionUID != approval.Query.PodUID ||
 		got.Admission.ShapeDigest != approval.Scope.ProfileDigest || got.ActivationID != issuanceUUID("b") ||
-		got.Admission.CreatorUID != issuanceUUID("c") || witness.confirms.Load() != 2 {
-		t.Fatalf("authoritative readback was unavailable after %d WAL confirmations: %v", witness.confirms.Load(), err)
+		got.Admission.CreatorUID != issuanceUUID("c") || wal.confirms.Load() != 2 {
+		t.Fatalf("authoritative readback was unavailable after %d WAL confirmations: %v", wal.confirms.Load(), err)
 	}
 	for name, alter := range map[string]func(*jobledger.NativeJobPodQuery){
 		"other namespace":               func(q *jobledger.NativeJobPodQuery) { q.Namespace = "acc00000000000000002" },
@@ -60,22 +72,34 @@ func TestNativeJobPodPostgresReadsOnlyCurrentRegisteredPod(t *testing.T) {
 			}
 		})
 	}
-	witness.reject.Store(true)
+	wal.reject.Store(true)
 	if got, err := reader.ReadAdmittedPod(ctx, q); !errors.Is(err, jobledger.ErrUnavailable) || got != nil {
 		t.Fatalf("unconfirmed WAL exposed an admitted Pod: %v", err)
 	}
-	witness.reject.Store(false)
-	role, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(role.Close)
-	if _, err := role.Exec(ctx, `SELECT * FROM iori_job_ledger.pod_attempts`); issuanceSQLState(err) != "42501" {
-		t.Fatal("the Pod reader gained direct ledger access")
-	}
-	if _, err := role.Exec(ctx, `SELECT * FROM iori_job_issuance_native.read_native_receipt('iori-mvp','first','second')`); issuanceSQLState(err) != "42501" {
-		t.Fatal("the Pod reader gained issuance readback")
-	}
+	wal.reject.Store(false)
+	checkNativeJobReadPublication(t, admin, wal, store.ContractJobPod, func(ctx context.Context) (*jobledger.NativeJobPodReceipt, error) {
+		return reader.ReadAdmittedPod(ctx, q)
+	},
+		nativeJobReadDrift{"direct column read grant",
+			`GRANT SELECT (pod_uid) ON iori_job_ledger.pod_attempts TO iori_job_pod_reader_runtime`,
+			`REVOKE SELECT (pod_uid) ON iori_job_ledger.pod_attempts FROM iori_job_pod_reader_runtime`},
+		nativeJobReadDrift{"disabled Pod attempt guard",
+			`ALTER TABLE iori_job_ledger.pod_attempts DISABLE TRIGGER guard_pod_attempt`,
+			`ALTER TABLE iori_job_ledger.pod_attempts ENABLE ALWAYS TRIGGER guard_pod_attempt`},
+	)
+	t.Run("execute-only SQL access", func(t *testing.T) {
+		role, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer role.Close()
+		if _, err := role.Exec(t.Context(), `SELECT * FROM iori_job_ledger.pod_attempts`); issuanceSQLState(err) != "42501" {
+			t.Fatal("the Pod reader gained direct ledger access")
+		}
+		if _, err := role.Exec(t.Context(), `SELECT * FROM iori_job_issuance_native.confirm_native_receipt(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`); issuanceSQLState(err) != "42501" {
+			t.Fatal("the Pod reader gained issuance readback")
+		}
+	})
 	gate.Open = false
 	gate.Pair.Revision++
 	if _, err := ledger.Close(ctx, gate); err != nil {
@@ -83,12 +107,6 @@ func TestNativeJobPodPostgresReadsOnlyCurrentRegisteredPod(t *testing.T) {
 	}
 	if got, err := reader.ReadAdmittedPod(ctx, q); err != nil || got != nil {
 		t.Fatalf("closing the exact gate retained Pod readback: %v", err)
-	}
-	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_ledger.pod_attempts TO iori_job_pod_reader_runtime`); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := reader.ReadAdmittedPod(ctx, q); !errors.Is(err, jobledger.ErrUnavailable) || got != nil {
-		t.Fatalf("broader SQL privileges were accepted on an existing connection: %v", err)
 	}
 }
 

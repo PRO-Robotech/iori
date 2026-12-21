@@ -23,11 +23,16 @@ import (
 )
 
 type migrationFixtureWAL struct {
+	observer store.QueryRower
+	writer   atomic.Pointer[store.WALScope]
+	reader   atomic.Pointer[store.WALScope]
+	opens    atomic.Uint64
 	confirms atomic.Uint64
 	reject   atomic.Bool
 }
 
-func (*migrationFixtureWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+func (a *migrationFixtureWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	a.opens.Add(1)
 	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
 		return store.WALApproval{}, errors.New("expected isolated PostgreSQL primary")
 	}
@@ -288,7 +293,16 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin, observer *pgxpool.Po
 func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	admin, writeCfg, readCfg := migrationJournalDatabase(t)
 	ctx := t.Context()
-	wal := &migrationFixtureWAL{}
+	observer := openMigrationFixturePool(t, writeCfg, "iori_db_order_scope_directory")
+	var hasMigrationUsage bool
+	const migrationUsage = `SELECT EXISTS (
+		SELECT FROM pg_catalog.pg_namespace
+		WHERE nspname IN ('iori_job_migration', 'iori_job_migration_api', 'iori_job_migration_observation', 'iori_job_migration_access', 'iori_job_migration_broker', 'iori_job_migration_holder_stage')
+		  AND pg_catalog.has_schema_privilege(current_user, oid, 'USAGE'))`
+	if err := observer.QueryRow(ctx, migrationUsage).Scan(&hasMigrationUsage); err != nil || hasMigrationUsage {
+		t.Fatal("controller fixture must have no access to the migration schemas", err)
+	}
+	wal := &migrationFixtureWAL{observer: observer}
 	if bad, err := OpenCNPGMigrationLeasePostgres(ctx, readCfg, wal); bad != nil || !errors.Is(err, dborderowner.ErrUnavailable) {
 		t.Fatalf("writer accepted reader login: %v", err)
 	}
@@ -305,6 +319,9 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 		t.Fatal("open reader", err)
 	}
 	t.Cleanup(r.Close)
+	if wal.opens.Load() != 0 || wal.confirms.Load() != 0 {
+		t.Fatal("opening the journal pools requested a WAL approval")
+	}
 	target := newCNPGMigrationFixture(t).approval.Target
 	request := func(n int) CNPGMigrationLeaseRequest {
 		t.Helper()
@@ -326,6 +343,19 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	}
 	denied, unavailable := dborderowner.ErrDenied, dborderowner.ErrUnavailable
 	q := request(300)
+	if got, err := w.Reserve(ctx, q); got.Valid() || !errors.Is(err, unavailable) {
+		t.Fatal("writer accepted an operation without a publication", err)
+	}
+	writeScope, err := wal.publish(ctx, store.ContractJobMigration)
+	check(err, nil)
+	if got, err := r.ReadLease(ctx, q); got.Valid() || !errors.Is(err, unavailable) {
+		t.Fatal("reader accepted the writer's publication", err)
+	}
+	readScope, err := wal.publish(ctx, store.ContractJobMigrationReader)
+	check(err, nil)
+	if writeScope.DatabaseOID != readScope.DatabaseOID || writeScope.LoginOID == readScope.LoginOID {
+		t.Fatalf("migration publications did not identify two dedicated logins in the same database: %+v, %+v", writeScope, readScope)
+	}
 	if _, err := r.ReadLease(ctx, q); !errors.Is(err, denied) {
 		t.Fatal("unreserved lease", err)
 	}
@@ -401,15 +431,6 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	check(w.FinishRevoke(ctx, closing), nil)
 	if got, err := r.ReadLease(ctx, q); err != nil || got.Phase != CNPGMigrationRetired || got.Version != 4 || got.LoginOID != 71 {
 		t.Fatal("retired read", err)
-	}
-	observer := openMigrationFixturePool(t, writeCfg, "iori_db_order_scope_directory")
-	var hasMigrationUsage bool
-	const migrationUsage = `SELECT EXISTS (
-		SELECT FROM pg_catalog.pg_namespace
-		WHERE nspname IN ('iori_job_migration', 'iori_job_migration_api', 'iori_job_migration_observation', 'iori_job_migration_access', 'iori_job_migration_broker')
-		  AND pg_catalog.has_schema_privilege(current_user, oid, 'USAGE'))`
-	if err := observer.QueryRow(ctx, migrationUsage).Scan(&hasMigrationUsage); err != nil || hasMigrationUsage {
-		t.Fatal("controller fixture must have no access to the migration schemas", err)
 	}
 	t.Run("central API can only confirm a complete lease", func(t *testing.T) {
 		checkCNPGMigrationAPILeaseFixture(t, admin, observer, writeCfg, wal, q)
@@ -615,17 +636,7 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	if _, err := w.pool.Exec(ctx, `SELECT * FROM iori_job_migration.read_lease('{}')`); err == nil {
 		t.Fatal("writer used readback")
 	}
-	if _, err := admin.Exec(ctx, `GRANT SELECT ON iori_job_migration.leases TO iori_job_migration_reader`); err != nil {
-		t.Fatal(err)
-	}
-	_, err = r.ReadLease(ctx, q)
-	check(err, unavailable)
-	if _, err := admin.Exec(ctx, `REVOKE SELECT ON iori_job_migration.leases FROM iori_job_migration_reader; ALTER FUNCTION iori_job_migration.revocable(integer) RESET search_path`); err != nil {
-		t.Fatal(err)
-	}
-	_, err = w.FindRevocable(ctx, 1)
-	check(err, unavailable)
-	if drifted, err := OpenCNPGMigrationLeasePostgres(ctx, writeCfg, wal); drifted != nil || !errors.Is(err, unavailable) {
-		t.Fatal("accepted drift on startup", err)
-	}
+	t.Run("controller withdraws and restores each journal publication on the same pools", func(t *testing.T) {
+		checkMigrationJournalPublications(t, admin, writeCfg, readCfg, wal, w, r, q, writeScope, readScope)
+	})
 }

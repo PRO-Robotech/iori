@@ -17,11 +17,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-const (
-	nativeOutcomeFunction = "iori_job_outcome_native.read_outcome(text,text,text,text,text,bigint,bigint,text,text,text,text,text)"
-	nativeOutcomeBody     = "2e66ab364846d169741d81499072a6336b4ee1a9bdbd040cd70d00d380cad8d4"
-)
-
 type NativeJobOutcomeQuery struct {
 	Key                  Key
 	Pair                 Pair
@@ -38,26 +33,24 @@ type NativeOutcomePostgres struct {
 }
 
 func OpenNativeOutcomePostgres(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority) (*NativeOutcomePostgres, error) {
-	pool, err := openNativeJobReadPool(ctx, config, wal, nativeOutcomeAccess)
+	pool, scoped, err := openNativeJobReadPool(ctx, config, wal, store.ContractJobOutcome)
 	if err != nil {
 		return nil, err
 	}
-	return &NativeOutcomePostgres{pool: pool, wal: wal}, nil
+	return &NativeOutcomePostgres{pool: pool, wal: scoped}, nil
 }
 
-type nativeJobReadAccess struct {
-	login, role, schema, function, bodyDigest string
-}
-
-var nativeOutcomeAccess = nativeJobReadAccess{"iori_job_outcome_reader", "iori_job_outcome_read_runtime", "iori_job_outcome_native",
-	nativeOutcomeFunction, nativeOutcomeBody}
-
-func openNativeJobReadPool(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority, access nativeJobReadAccess) (*pgxpool.Pool, error) {
-	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User != access.login ||
+func openNativeJobReadPool(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority,
+	contract store.DatabaseContract) (*pgxpool.Pool, store.WALAuthority, error) {
+	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User != contract.Login() ||
 		config.ConnConfig.Database != "iori" || wal == nil || config.BeforeConnect != nil || config.AfterConnect != nil ||
 		config.ConnConfig.AfterConnect != nil || config.PrepareConn != nil || config.BeforeAcquire != nil ||
 		config.AfterRelease != nil || config.BeforeClose != nil {
-		return nil, ErrInvalid
+		return nil, nil, ErrInvalid
+	}
+	scoped, err := store.RequireDatabaseContract(wal, contract)
+	if err != nil {
+		return nil, nil, ErrUnavailable
 	}
 	config = config.Copy()
 	if config.ConnConfig.RuntimeParams == nil {
@@ -65,16 +58,18 @@ func openNativeJobReadPool(ctx context.Context, config *pgxpool.Config, wal stor
 	}
 	config.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
 	config.ConnConfig.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
-	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error { return access.check(ctx, conn) }
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return store.AuthenticateJournalSession(ctx, conn, contract)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, nil, ErrUnavailable
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, ErrUnavailable
+		return nil, nil, ErrUnavailable
 	}
-	return pool, nil
+	return pool, scoped, nil
 }
 
 func (p *NativeOutcomePostgres) Close() { p.pool.Close() }
@@ -90,9 +85,6 @@ func (p *NativeOutcomePostgres) ReadNativeOutcome(ctx context.Context, q NativeJ
 	}
 	var result *OutcomeRecord
 	err := store.WithWALLocalFlush(ctx, p.pool, p.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := nativeOutcomeAccess.check(ctx, tx); err != nil {
-			return false, err
-		}
 		first, err := readNativeOutcome(ctx, tx, q)
 		if err != nil || first == nil {
 			return err == nil, err
@@ -102,7 +94,7 @@ func (p *NativeOutcomePostgres) ReadNativeOutcome(ctx context.Context, q NativeJ
 			return false, ErrUnavailable
 		}
 		result = after
-		return true, nativeOutcomeAccess.check(ctx, tx)
+		return true, nil
 	})
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrUnavailable
@@ -138,41 +130,4 @@ func readNativeOutcome(ctx context.Context, tx pgx.Tx, q NativeJobOutcomeQuery) 
 		return nil, ErrUnavailable
 	}
 	return result, nil
-}
-
-func (a nativeJobReadAccess) check(ctx context.Context, conn jobActivationQueryer) error {
-	const query = `WITH members AS (
-		SELECT oid, rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
-		FROM pg_catalog.pg_roles WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
-	)
-	SELECT current_user = session_user AND session_user = $3::name AND NOT role.rolcanlogin
-	AND NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('search_path') = 'pg_catalog, pg_temp'
-	AND pg_catalog.pg_has_role(session_user, role.oid, 'USAGE')
-	AND NOT EXISTS (SELECT FROM members m WHERE m.rolname NOT IN ($3::name, $4::name)
-		OR m.rolsuper OR m.rolbypassrls OR m.rolcreaterole OR m.rolcreatedb OR m.rolreplication)
-	AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member IN (SELECT oid FROM members) AND m.admin_option)
-	AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE')
-	AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
-	AND NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'CREATE')
-	AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-	AND pg_catalog.has_function_privilege(session_user, fn.oid, 'EXECUTE')
-	AND fn.proowner = schema.nspowner AND fn.prokind = 'f' AND fn.prosecdef AND fn.proretset AND fn.provolatile = 's'
-	AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
-	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(fn.prosrc, 'UTF8')), 'hex') = $2
-	AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS other JOIN pg_catalog.pg_namespace AS ns ON ns.oid = other.pronamespace
-		WHERE pg_catalog.left(ns.nspname, 9) = 'iori_job_'
-		AND other.oid <> fn.oid AND pg_catalog.has_function_privilege(session_user, other.oid, 'EXECUTE'))
-	AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
-		WHERE pg_catalog.left(ns.nspname, 9) = 'iori_job_'
-		AND rel.relkind IN ('r','p','v','m','f') AND (pg_catalog.has_table_privilege(session_user, rel.oid,
-			'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
-			OR pg_catalog.has_any_column_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, REFERENCES')))
-	FROM pg_catalog.pg_namespace schema, pg_catalog.pg_proc fn, pg_catalog.pg_roles role
-	WHERE schema.nspname = $5::name AND fn.pronamespace = schema.oid AND fn.oid = pg_catalog.to_regprocedure($1)
-	AND role.rolname = $4::name`
-	var admitted bool
-	if err := conn.QueryRow(ctx, query, a.function, a.bodyDigest, a.login, a.role, a.schema).Scan(&admitted); err != nil || !admitted {
-		return ErrDenied
-	}
-	return ctx.Err()
 }

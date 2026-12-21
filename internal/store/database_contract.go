@@ -39,6 +39,11 @@ const (
 	ContractJobReceiptRead      DatabaseContract = "job-receipt-read"
 	ContractJobPlan             DatabaseContract = "job-plan"
 	ContractBindingLease        DatabaseContract = "openbao-binding-lease"
+	ContractJobPod              DatabaseContract = "job-pod"
+	ContractJobActivation       DatabaseContract = "job-activation"
+	ContractJobMigration        DatabaseContract = "job-migration"
+	ContractJobOutcome          DatabaseContract = "job-outcome"
+	ContractJobMigrationReader  DatabaseContract = "job-migration-reader"
 )
 
 func (c DatabaseContract) Valid() bool { return c.Login() != "" }
@@ -67,6 +72,16 @@ func (c DatabaseContract) Login() string {
 		return "iori_job_plan"
 	case ContractBindingLease:
 		return "iori_db_order_lease"
+	case ContractJobPod:
+		return "iori_job_pod_reader"
+	case ContractJobActivation:
+		return "iori_job_activation"
+	case ContractJobMigration:
+		return "iori_job_migration"
+	case ContractJobOutcome:
+		return "iori_job_outcome_reader"
+	case ContractJobMigrationReader:
+		return "iori_job_migration_reader"
 	default:
 		return ""
 	}

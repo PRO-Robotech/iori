@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
@@ -276,7 +277,7 @@ func (cfg NativeCNPGJobMigrationConfig) loadLease() (*pgxpool.Config, *walauthor
 		return nil, nil, err
 	}
 	conn := cfgDB.ConnConfig
-	if conn.User != "iori_job_migration" || conn.Database != "iori" || conn.Host != cnpgMigrationStageDatabaseHost ||
+	if conn.User != store.ContractJobMigration.Login() || conn.Database != "iori" || conn.Host != cnpgMigrationStageDatabaseHost ||
 		conn.Port != 5432 || conn.Password != "" || len(conn.Fallbacks) != 0 || conn.TLSConfig == nil ||
 		len(conn.TLSConfig.Certificates) != 1 || conn.TLSConfig.Certificates[0].PrivateKey == nil {
 		return nil, nil, dborderowner.ErrDenied

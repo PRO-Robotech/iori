@@ -48,6 +48,11 @@ var databaseGrantChecks = [...]contractCheck{
 	{store.ContractJobReceiptRead, store.ObserveJobReceiptReadGrants},
 	{store.ContractJobPlan, store.ObserveJobPlanGrants},
 	{store.ContractBindingLease, store.ObserveBindingLeaseGrants},
+	{store.ContractJobPod, store.ObserveJobPodGrants},
+	{store.ContractJobActivation, store.ObserveJobActivationGrants},
+	{store.ContractJobMigration, store.ObserveJobMigrationGrants},
+	{store.ContractJobOutcome, store.ObserveJobOutcomeGrants},
+	{store.ContractJobMigrationReader, store.ObserveJobMigrationReaderGrants},
 }
 
 // The server interrupts each slow statement without disconnecting the

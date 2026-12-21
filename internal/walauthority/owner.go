@@ -255,7 +255,7 @@ func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 	if !scope.valid() {
 		return false
 	}
-	if scope.Contract == store.ContractCLILogin {
+	if scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome {
 		return caller == 0
 	}
 	if caller <= 0 || caller > len(a.config.AllowedCallers) {
@@ -270,11 +270,14 @@ func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 		switch scope.Contract {
 		case store.ContractFenceReader, store.ContractDeploymentAdmission, store.ContractWorkloadSnapshot,
 			store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractProjectionReader,
-			store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan:
+			store.ContractJobReceiptWrite, store.ContractJobReceiptRead, store.ContractJobPlan,
+			store.ContractJobPod, store.ContractJobActivation, store.ContractJobMigration:
 			return true
 		default:
 			return false
 		}
+	case MigrationStageIssuerRole:
+		return scope.Contract == store.ContractJobMigrationReader
 	case "leaseSigner":
 		return scope.Contract == store.ContractBindingLease
 	case "vaultRoute":
