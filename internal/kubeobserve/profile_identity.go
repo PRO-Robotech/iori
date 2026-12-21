@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
@@ -99,7 +100,7 @@ func (r *ProfileIdentityReader) CheckNamespace(ctx context.Context, clusterID, a
 	if r == nil || r.http == nil {
 		return ErrInvalidConfig
 	}
-	if clusterID != r.clusterID || !dnsLabel.MatchString(accountID) || !visibleASCII(string(uid), 512) {
+	if clusterID != r.clusterID || !nameform.OK(accountID) || !visibleASCII(string(uid), 512) {
 		return ErrInvalidProfileIdentityQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -120,7 +121,7 @@ func (r *ProfileIdentityReader) CheckServiceAccount(ctx context.Context, namespa
 	if r == nil || r.http == nil {
 		return ErrInvalidConfig
 	}
-	if !dnsLabel.MatchString(namespace) || !dnsSubdomain(name) || !visibleASCII(string(uid), 512) {
+	if !nameform.OK(namespace) || !dnsSubdomain(name) || !visibleASCII(string(uid), 512) {
 		return ErrInvalidProfileIdentityQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -156,7 +157,7 @@ func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentity
 }
 
 func (r *ProfileIdentityReader) validIdentityQuery(query ProfileIdentityQuery) bool {
-	return query.ClusterID == r.clusterID && dnsLabel.MatchString(query.AccountID) &&
+	return query.ClusterID == r.clusterID && nameform.OK(query.AccountID) &&
 		dnsSubdomain(query.ApplicationID) && visibleASCII(string(query.NamespaceUID), 512) &&
 		visibleASCII(string(query.ServiceAccountUID), 512)
 }
@@ -165,7 +166,7 @@ func (r *ProfileIdentityReader) validIdentityQuery(query ProfileIdentityQuery) b
 // ServiceAccount for an already authorized installation selection.
 func (r *ProfileIdentityReader) ReadInstalledProfileIdentity(ctx context.Context, account, application string) (ProfileIdentityQuery, error) {
 	var empty ProfileIdentityQuery
-	if r == nil || r.http == nil || ctx == nil || !dnsLabel.MatchString(account) || !jwsv1.ValidApplicationID(application) {
+	if r == nil || r.http == nil || ctx == nil || !nameform.OK(account) || !jwsv1.ValidApplicationID(application) {
 		return empty, ErrInvalidProfileIdentityQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)

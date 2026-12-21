@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/managedroute"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -97,9 +98,9 @@ func (p ManagedHTTPSProfile) valid() bool {
 	issuerURL, err := url.Parse(p.VaultOrigin)
 	return p.VaultAuthMount == ManagedHTTPSVaultAuthMount && p.VaultPKIMount == ManagedHTTPSVaultPKIMount &&
 		jwsv1.ValidID(p.InstallationID) && jwsv1.ValidID(p.ClusterID) &&
-		p.GatewayClass.valid("") && dnsLabel.MatchString(p.CertificateRequester.Namespace) &&
+		p.GatewayClass.valid("") && nameform.OK(p.CertificateRequester.Namespace) &&
 		p.CertificateRequester.valid(p.CertificateRequester.Namespace) &&
-		dnsLabel.MatchString(p.EnvoyNamespace) && qualified && dnsSubdomain(domain) && visibleASCII(controller, 253) &&
+		nameform.OK(p.EnvoyNamespace) && qualified && dnsSubdomain(domain) && visibleASCII(controller, 253) &&
 		len(p.ControllerName) <= 253 && routeReferenceHostname(p.ClusterDomain) &&
 		(p.ExternalDomain == "" || routeReferenceHostname(p.ExternalDomain)) &&
 		err == nil && issuerURL.Scheme == "https" && routeReferenceHostname(issuerURL.Hostname()) && issuerURL.User == nil &&
@@ -109,9 +110,9 @@ func (p ManagedHTTPSProfile) valid() bool {
 func (t ManagedHTTPSTarget) valid(cluster string) bool {
 	address, deployment := t.Address, t.Deployment
 	_, selectorOK := equalitySelector(t.Selector)
-	return dnsLabel.MatchString(address.AccountID) && jwsv1.ValidID(address.ProjectID) &&
+	return nameform.OK(address.AccountID) && jwsv1.ValidID(address.ProjectID) &&
 		jwsv1.ValidApplicationID(address.ApplicationID) && jwsv1.ValidEnvironmentID(address.EnvironmentID) &&
-		dnsLabel.MatchString(t.ComponentID) && t.Port != 0 && managedroute.ValidProbePath(t.ProbePath) &&
+		nameform.OK(t.ComponentID) && t.Port != 0 && managedroute.ValidProbePath(t.ProbePath) &&
 		deployment.ClusterID == cluster && deployment.Namespace == address.AccountID && dnsSubdomain(deployment.Name) &&
 		routeReferenceUID(deployment.NamespaceUID) && routeReferenceUID(deployment.UID) && routeReferenceUID(string(t.ServiceAccountUID)) &&
 		deployment.NamespaceUID != deployment.UID && deployment.NamespaceUID != string(t.ServiceAccountUID) &&

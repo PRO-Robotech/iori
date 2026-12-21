@@ -388,7 +388,8 @@ def ownership_violations(docs):
                         violations.append(f"{name} mounts Kubernetes host credentials or a runtime socket through {mount['name']}")
                 credential = access.credentials(doc, pod, container)
                 if doc.namespace == "prt-iori" and (
-                        doc.name == "iori-gateway" or (doc.name == "iori-api" and container["name"] == "iori-migrate")):
+                        doc.name == "iori-gateway"
+                        or (doc.name == "iori-api" and container["name"] in {"iori-api", "iori-migrate"})):
                     if credential:
                         violations.append(f"{name} receives Kubernetes credentials for application startup")
                     if doc.name == "iori-gateway" and stage != "containers":
@@ -514,7 +515,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertFalse(check({"readinessProbe": {"exec": {"command": ["/bin/busybox", "test", "-S", "/agent"]}}}))
 
     def test_application_startup_cannot_receive_a_read_only_kubernetes_token(self):
-        for name, container, stage in (("iori-api", "iori-migrate", "initContainers"),
+        for name, container, stage in (("iori-api", "iori-api", "containers"),
+                                       ("iori-api", "iori-migrate", "initContainers"),
                                        ("iori-gateway", "iori-gateway", "containers")):
             with self.subTest(name=name):
                 pod = {"automountServiceAccountToken": False, "serviceAccountName": name,
@@ -570,7 +572,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         for case, changed in cases.items():
             with self.subTest(canary=case):
                 violations = [problem for problem in ownership_violations(changed) if "prt-iori/Deployment/iori-api " in problem]
-                self.assertTrue(any("containers/iori-api" in problem for problem in violations), violations)
+                self.assertTrue(any("containers/iori-infrastructure-controller" in problem for problem in violations), violations)
+                self.assertFalse(any(" containers/iori-api " in problem for problem in violations), violations)
                 self.assertFalse(any("initContainers/iori-migrate" in problem for problem in violations), violations)
 
     def test_kyverno_registry_helper_isolates_the_api_token(self):

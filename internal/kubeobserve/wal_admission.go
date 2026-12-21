@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
@@ -47,7 +48,7 @@ var _ walauthority.AdmissionReader = (*WALAdmissionReader)(nil)
 func NewWALAdmissionReader(config WALAdmissionConfig) (*WALAdmissionReader, error) {
 	uid, err := uuid.Parse(config.UID)
 	if err != nil || uid == uuid.Nil || uid.String() != config.UID ||
-		!dnsLabel.MatchString(config.Namespace) || len(config.Namespace) > 63 ||
+		!nameform.OK(config.Namespace) || len(config.Namespace) > 63 ||
 		!dnsName.MatchString(config.Name) || len(config.Name) > 253 || config.InstallationID == "" || !config.Profile.Valid() {
 		return nil, ErrInvalidConfig
 	}

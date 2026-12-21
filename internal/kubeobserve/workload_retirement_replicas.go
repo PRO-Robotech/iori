@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 const maxRetirementReplicaSets = 256
@@ -145,7 +147,7 @@ func (item *retirementReplicaSet) UnmarshalJSON(raw []byte) error {
 	if readObject(metadata, map[string]any{
 		"name": &item.name, "namespace": &item.namespace, "uid": &item.uid, "resourceVersion": &item.version,
 		"labels": &item.labels, "ownerReferences": &item.owners,
-	}) != nil || !dnsSubdomain(item.name) || !dnsLabel.MatchString(item.namespace) ||
+	}) != nil || !dnsSubdomain(item.name) || !nameform.OK(item.namespace) ||
 		!visibleASCII(string(item.uid), 512) || !validVersion(item.version) || !validOwnerReferences(item.owners) {
 		return ErrInvalidResponse
 	}

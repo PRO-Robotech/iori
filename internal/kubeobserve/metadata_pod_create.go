@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
@@ -20,7 +21,7 @@ type MetadataPodCreateSelector struct {
 }
 
 func NewMetadataPodCreateSelector(webhook, namespace, creator string) (*MetadataPodCreateSelector, error) {
-	if !dnsSubdomain(webhook) || !dnsLabel.MatchString(namespace) || !visibleASCII(creator, 512) {
+	if !dnsSubdomain(webhook) || !nameform.OK(namespace) || !visibleASCII(creator, 512) {
 		return nil, ErrInvalidPodCreateAudit
 	}
 	return &MetadataPodCreateSelector{namespace: namespace, webhook: webhook, creator: creator}, nil

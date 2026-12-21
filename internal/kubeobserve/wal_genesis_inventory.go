@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
@@ -118,7 +119,7 @@ func ReadKindWALGenesisInventory(ctx context.Context, config KindWALGenesisInven
 
 func (c KindWALGenesisInventoryConfig) validScope() bool {
 	digest, err := hex.DecodeString(c.IntakeIdentity)
-	if !c.OwnerWorkload.Valid() || !dnsLabel.MatchString(c.Namespace) || !dnsLabel.MatchString(c.ClusterName) || len(c.ClusterName) > 60 ||
+	if !c.OwnerWorkload.Valid() || !nameform.OK(c.Namespace) || !nameform.OK(c.ClusterName) || len(c.ClusterName) > 60 ||
 		(c.NodeName != "" && !dnsSubdomain(c.NodeName)) || err != nil || len(digest) != sha256.Size ||
 		hex.EncodeToString(digest) != c.IntakeIdentity || bytes.Equal(digest, make([]byte, sha256.Size)) {
 		return false
@@ -521,7 +522,7 @@ func validGenesisNode(node genesisObject, nodeUID string, topology walauthority.
 	provider, ok := strings.CutPrefix(spec.ProviderID, "kind://")
 	parts := strings.Split(provider, "/")
 	if !ok || len(parts) != 3 || !slices.Contains([]string{"docker", "podman", "nerdctl"}, parts[0]) ||
-		!dnsLabel.MatchString(parts[1]) || parts[2] != node.name || node.name != parts[1]+"-control-plane" {
+		!nameform.OK(parts[1]) || parts[2] != node.name || node.name != parts[1]+"-control-plane" {
 		return false
 	}
 	prefix, err := netip.ParsePrefix(spec.PodCIDR)

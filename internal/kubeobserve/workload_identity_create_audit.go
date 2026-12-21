@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 // WorkloadIdentityCreateAudit pins the lost-reply recovery authority. Read
@@ -29,7 +31,7 @@ func (a WorkloadIdentityCreateAudit) valid() bool {
 	}
 	actor, ok := strings.CutPrefix(a.Writer, "system:serviceaccount:")
 	namespace, name, separated := strings.Cut(actor, ":")
-	return ok && separated && dnsLabel.MatchString(namespace) && dnsSubdomain(name) && visibleASCII(a.WriterUID, 512)
+	return ok && separated && nameform.OK(namespace) && dnsSubdomain(name) && visibleASCII(a.WriterUID, 512)
 }
 
 func (a WorkloadIdentityCreateAudit) recover(ctx context.Context, resource workloadIdentityResource, attempt WorkloadIdentityRecord) UID {

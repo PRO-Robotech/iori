@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/cnpgmetrics"
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/envwithdrawal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
@@ -260,6 +261,10 @@ type Provisioner struct {
 // LoadRuntime loads the server's file-backed inputs. The authority clients and
 // the database's runtime privileges are checked during runtime construction.
 func (c Config) LoadRuntime() (apiruntime.Config, error) {
+	return c.loadRuntime(nil)
+}
+
+func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error) {
 	var result apiruntime.Config
 	var err error
 	if result.Listeners, err = c.LoadServer(); err != nil {
@@ -285,7 +290,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		if runtime.ApplicationMetrics != nil || runtime.WorkloadUsage != nil || runtime.IngressLogs != nil || runtime.WorkloadLogs != nil {
 			return apiruntime.Config{}, errors.New("runtime.victoria requires exclusive native readers")
 		}
-		if err := runtime.Victoria.load(&result); err != nil {
+		if err := runtime.Victoria.load(&result, tasks); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.victoria: %w", err)
 		}
 	}

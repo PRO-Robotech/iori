@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	containers "github.com/containerd/containerd/api/services/containers/v1"
 	content "github.com/containerd/containerd/api/services/content/v1"
 	images "github.com/containerd/containerd/api/services/images/v1"
@@ -133,8 +134,8 @@ func (r *ContainerdMetadataReader) ObserveCreated(ctx context.Context, created C
 	}
 	pod := created.Pod
 	if pod.NodeName != r.config.NodeName || pod.DeletionTimestamp != nil || !dnsSubdomain(pod.Name) ||
-		!dnsLabel.MatchString(pod.Namespace) || !visibleASCII(string(pod.UID), 512) ||
-		!dnsLabel.MatchString(created.ContainerName) || !containerdID.MatchString(created.ContainerID) ||
+		!nameform.OK(pod.Namespace) || !visibleASCII(string(pod.UID), 512) ||
+		!nameform.OK(created.ContainerName) || !containerdID.MatchString(created.ContainerID) ||
 		!containerdID.MatchString(created.SandboxID) || created.ContainerID == created.SandboxID {
 		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
 	}

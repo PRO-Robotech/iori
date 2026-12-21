@@ -43,6 +43,8 @@ class BaoAPI(fixture.ProxyRenderTests):
         self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
 
         volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertTrue({"infrastructure-control", "infrastructure-control-input", "cnpg-writer-fence", "observations"}
+                        .isdisjoint(volumes))
         self.assertEqual(volumes["openbao-keys"]["emptyDir"], {"medium": "Memory", "sizeLimit": "1Mi"})
         self.assertEqual(volumes["openbao-identity"]["projected"], {
             "defaultMode": 0o440, "sources": [{"serviceAccountToken": {

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -70,7 +71,7 @@ func (r *WorkloadSlotCreator) RecoverCreated(ctx context.Context, intent Workloa
 func validWorkloadSlotAudit(cfg WorkloadSlotCreateAudit, auditID string) bool {
 	actor, ok := strings.CutPrefix(cfg.Writer, "system:serviceaccount:")
 	namespace, name, separated := strings.Cut(actor, ":")
-	return ok && separated && dnsLabel.MatchString(namespace) && dnsSubdomain(name) &&
+	return ok && separated && nameform.OK(namespace) && dnsSubdomain(name) &&
 		validJobFenceAuditPrincipal(auditID, cfg.Writer, cfg.WriterUID) && dnsSubdomain(cfg.Webhook) && strings.Contains(cfg.Webhook, ".")
 }
 

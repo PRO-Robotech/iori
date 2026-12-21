@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -190,8 +191,8 @@ func openBaoPortalReceipt(cfg OpenBaoPortalEnrollmentConfig) (openBaoPortalEnrol
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
 	callback := origin + cliportal.KanameOAuthCallbackPath
 	if cfg.SecretName != "" || !cfg.Purpose.Valid() || !dnsSubdomain(cfg.ReceiptName) ||
-		!dnsLabel.MatchString(cfg.Namespace) || !dnsLabel.MatchString(cfg.ReleaseName) ||
-		!dnsLabel.MatchString(cfg.InstallationID) || !dnsLabel.MatchString(cfg.ClientName) ||
+		!nameform.OK(cfg.Namespace) || !nameform.OK(cfg.ReleaseName) ||
+		!nameform.OK(cfg.InstallationID) || !nameform.OK(cfg.ClientName) ||
 		issuerErr != nil || issuer != cfg.Issuer || originErr != nil || origin != cfg.PortalOrigin || len(callback) > 512 ||
 		cfg.Audience == "" || len(cfg.Audience) > 512 || !utf8.ValidString(cfg.Audience) || strings.IndexFunc(cfg.Audience, invalidPortalAudienceRune) >= 0 ||
 		(cfg.Mode != platformsecrets.ModeBootstrap && cfg.Mode != platformsecrets.ModeVerify) {

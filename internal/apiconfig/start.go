@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
@@ -69,7 +70,19 @@ func OpenInstalledRuntime(ctx context.Context, path string, kubernetes bool) (*a
 }
 
 func (config Config) openRuntime(ctx context.Context, owners InstalledAuthorities) (_ *apiruntime.Runtime, _ func() error, err error) {
-	loaded, err := config.LoadRuntime()
+	var tasks *controlpull.Queue
+	if config.CNPGKindWriterFence != nil || config.Runtime.Victoria != nil {
+		tasks, err = controlpull.Listen(ctx, infrastructureSocket)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open local infrastructure API: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, tasks.Close())
+			}
+		}()
+	}
+	loaded, err := config.loadRuntime(tasks)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -107,7 +120,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := config.attachCNPGKindWriterFence(ctx, projection); err != nil {
+	if err := config.attachCNPGKindWriterFence(ctx, projection, tasks); err != nil {
 		return nil, nil, fmt.Errorf("configure Kind CNPG writer fence: %w", err)
 	}
 	loaded.DatabaseEnrollmentDirectory, err = config.loadDatabaseEnrollmentDirectory(projection)
@@ -229,6 +242,9 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		defer manifests.Close()
 		defer evidence.Close()
 		err := errors.Join(runtime.Close(), effectReader.Close(), closeScoped())
+		if tasks != nil {
+			err = errors.Join(err, tasks.Close())
+		}
 		if closeKaname != nil {
 			err = errors.Join(err, closeKaname())
 		}

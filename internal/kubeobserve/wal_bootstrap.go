@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
@@ -40,7 +41,7 @@ func VerifyInitialClosedWALAdmission(ctx context.Context, config WALAdmissionCon
 }
 
 func verifyInitialClosedWALAdmission(ctx context.Context, config WALAdmissionConfig, templateIdentity string) (ClosedWALBootstrap, error) {
-	if !dnsLabel.MatchString(config.Namespace) || !dnsSubdomain(config.Name) ||
+	if !nameform.OK(config.Namespace) || !dnsSubdomain(config.Name) ||
 		!walBootstrapInstallationID.MatchString(config.InstallationID) || !config.Profile.Valid() {
 		return ClosedWALBootstrap{}, ErrInvalidConfig
 	}

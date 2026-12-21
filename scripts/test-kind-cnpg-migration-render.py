@@ -137,13 +137,12 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
             "sources": [{"secret": {"name": signer, "items": [{"key": "tls.key", "path": "migration-approval.seed"}]}}],
         }})
         self.assertEqual([v["name"] for v in pod["volumes"] if signer in json.dumps(v)], [volume])
-        api, = pod["containers"]
-        self.assertEqual(api["name"], "iori-api")
+        api, = [c for c in pod["containers"] if c["name"] == "iori-api"]
         self.assertIn({"name": volume, "mountPath": mount, "readOnly": True}, api["volumeMounts"])
         self.assertTrue(pod["initContainers"])
-        for init in pod["initContainers"]:
-            with self.subTest(init=init["name"]):
-                for item in init.get("volumeMounts", []):
+        for container in pod["initContainers"] + [c for c in pod["containers"] if c != api]:
+            with self.subTest(container=container["name"]):
+                for item in container.get("volumeMounts", []):
                     self.assertNotEqual(item["mountPath"], mount)
                     self.assertNotIn(signer, json.dumps(volumes[item["name"]]))
         pins = volumes["iori-public-pins"]

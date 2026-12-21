@@ -37,6 +37,21 @@
 {{- $profile | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.apiCNPGKindWriterFenceServerCertificate" -}}
+{{- $config := get .Values.api.materialFiles "config.json" | mustFromJson -}}
+{{- $listener := dig "vaultProjectionAuthority" "listen" (dict) $config -}}
+{{- $certificate := get $listener "certificateFile" -}}
+{{- if not (and (eq (get $listener "address") ":11443") (kindIs "string" $certificate)
+                (regexMatch `^/var/run/iori/api/[a-z-]+\.crt$` $certificate)) -}}
+  {{- fail "Kind CNPG writer fence requires a projected API server certificate on the projection listener :11443" -}}
+{{- end -}}
+{{- $role := get (include "iori.apiBaoLeaves" . | fromJson) (trimSuffix ".crt" (base $certificate)) -}}
+{{- if ne $role "iori-api-server" -}}
+  {{- fail "Kind CNPG writer fence requires a projected API server certificate on the projection listener :11443" -}}
+{{- end -}}
+{{- include "iori.baoCertificateSecret" $role -}}
+{{- end -}}
+
 {{- define "iori.apiCNPGKindWriterFenceVolume" -}}
 - name: cnpg-writer-fence
   projected:

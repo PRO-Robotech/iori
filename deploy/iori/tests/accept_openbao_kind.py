@@ -2088,6 +2088,26 @@ def verify_api_migrations(read):
                 and spec.get("serviceAccountName") == "iori-api" and len(main) == 1
                 and [c.get("name") for c in init] == ["openbao-agent", "iori-migrate"],
                 "unexpected API bootstrap or identity")
+        controllers = [c for c in spec["containers"] if c.get("name") == "iori-infrastructure-controller"]
+        require(len(spec["containers"]) == 2 and len(controllers) == 1
+                and not spec.get("shareProcessNamespace") and not spec.get("ephemeralContainers"),
+                "unexpected infrastructure controller boundary")
+        api, control = main[0], controllers[0]
+        token_volumes = {v["name"] for v in spec.get("volumes", [])
+                         if any("serviceAccountToken" in source for source in v.get("projected", {}).get("sources", []))}
+        mounts = {m["name"] for m in api.get("volumeMounts", [])}
+        require("infrastructure-control" in mounts and "cnpg-writer-fence" in token_volumes
+                and not mounts.intersection(token_volumes | {"observations", "infrastructure-control-input"})
+                and not any(m.get("name") in {"infrastructure-control", "cnpg-writer-fence"}
+                            for c in init for m in c.get("volumeMounts", []))
+                and control.get("image") == api["image"] and not control.get("command")
+                and control.get("args") == ["infrastructure-controller", "--config",
+                                            "/var/run/iori/control-input/config.json"]
+                and control.get("volumeMounts") == [
+                    {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
+                    {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+                    {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}],
+                "Kubernetes and signing credentials must belong to the infrastructure controller")
         migration = init[-1]
         require(migration.get("image") == main[0]["image"]
                 and migration.get("args") == ["migrate", "--dsn-file", "/var/run/iori/migrate/dsn",

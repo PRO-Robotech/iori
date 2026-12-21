@@ -1,0 +1,198 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/controlpull"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
+	"github.com/PRO-Robotech/iori/internal/observationregistry"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+const (
+	infrastructureSocket = "/run/iori/control/api/controller.sock"
+	infrastructureInput  = "/var/run/iori/control-input/"
+	controlPins          = "qualification-clients"
+	controlGuard         = "guard-peer"
+	controlFence         = "writer-fence"
+	controlTenant        = "log-tenant"
+)
+
+// The controller derives endpoints, Kubernetes objects and credentials from
+// its own mounts. Incoming tasks cannot select another object or address.
+type infrastructureRequest struct {
+	Operation                     string
+	ServingPin, PeerPin           [sha256.Size]byte
+	Query                         *dbordereffect.CNPGWriterGuardFenceQuery
+	RegistryUID                   string
+	Account, Project, Application string
+}
+
+type infrastructureResult struct {
+	Operation                         string
+	Serving, Reader, Verifier, Target [sha256.Size]byte
+	Epoch                             *cnpgKindWriterFenceEpoch
+	Fence                             *cnpgKindWriterFenceResponse
+	Tenant                            observationregistry.Tenant
+	Found                             bool
+}
+
+type infrastructureReconciler struct {
+	fence       *cnpgFenceController
+	registryUID string
+	tenant      observabilityhttp.TenantResolver
+}
+
+// RunInfrastructureController opens no public listener, database or OpenBao
+// session. Only this container receives the Kubernetes audience token.
+func RunInfrastructureController(ctx context.Context, path string) error {
+	if path != infrastructureInput+"config.json" {
+		return dborderowner.ErrInvalid
+	}
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return errors.New("read infrastructure controller configuration")
+	}
+	defer clear(raw)
+	var cfg Config
+	// Do not resolve the server's key or credential references in this process.
+	if decodeConfig(raw, &cfg) != nil || cfg.Version != 1 || cfg.InstallationID != "iori-mvp" ||
+		(cfg.CNPGKindWriterFence == nil && cfg.Runtime.Victoria == nil) {
+		return dborderowner.ErrInvalid
+	}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var controller infrastructureReconciler
+	mount := observationMount
+	if p := cfg.CNPGKindWriterFence; p != nil {
+		mount = cnpgKindFenceMount
+		chain, err := readMaterial(infrastructureInput+"server.crt", maxCertificateSize, false)
+		if err != nil {
+			return dborderowner.ErrUnavailable
+		}
+		block, _ := pem.Decode(chain)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return dborderowner.ErrInvalid
+		}
+		leaf, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return dborderowner.ErrInvalid
+		}
+		controller.fence, err = p.newFenceController(ctx, leaf)
+		if err != nil {
+			return err
+		}
+		defer controller.fence.stop()
+	}
+	if v := cfg.Runtime.Victoria; v != nil {
+		roots, err := LoadRoots(mount + "kube-ca.crt")
+		if err != nil {
+			return err
+		}
+		uid := kubeobserve.UID(v.RegistryUID)
+		reader, err := kubeobserve.NewObservationRegistryClient(kubeobserve.RouteReferenceReaderConfig{
+			Origin: "https://kubernetes.default.svc", RootCAs: roots,
+			Credentials: effectTokenFile(mount+"token", true), Timeout: time.Second,
+		}, uid)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		controller.registryUID = v.RegistryUID
+		controller.tenant = resolveVictoriaTenant(uid, reader.Read)
+	}
+	return controlpull.Run(ctx, infrastructureSocket, 16, controller.reconcile)
+}
+
+type reconciliationConfirmKey struct{}
+
+// Only the serving API has a SQL identity for the protected confirmation.
+// The intermediate response is accepted once on the same pending exchange.
+func confirmDuringReconciliation(ctx context.Context, installation string, fingerprint [sha256.Size]byte) (string, time.Time, time.Time, error) {
+	confirm, ok := ctx.Value(reconciliationConfirmKey{}).(controlpull.Confirm)
+	if !ok || confirm == nil || ctx.Err() != nil || installation != "iori-mvp" || fingerprint == ([sha256.Size]byte{}) {
+		return "", time.Time{}, time.Time{}, dborderowner.ErrDenied
+	}
+	return confirm(ctx, installation, fingerprint)
+}
+
+func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, confirm controlpull.Confirm) ([]byte, error) {
+	var q infrastructureRequest
+	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (confirm != nil) != (q.Operation == controlFence) {
+		return nil, dborderowner.ErrDenied
+	}
+	result := infrastructureResult{Operation: q.Operation}
+	var empty [sha256.Size]byte
+	if q.Operation == controlTenant {
+		if c.tenant == nil || q.RegistryUID == "" || q.RegistryUID != c.registryUID || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
+			!jwsv1.ValidID(q.Account) || !jwsv1.ValidID(q.Project) || !jwsv1.ValidID(q.Application) {
+			return nil, dborderowner.ErrDenied
+		}
+		tenant, found, err := c.tenant(ctx, store.Address{AccountID: q.Account, ProjectID: q.Project, ApplicationID: q.Application})
+		if err != nil || ctx.Err() != nil {
+			return nil, dborderowner.ErrUnavailable
+		}
+		result.Tenant, result.Found = tenant, found
+		return json.Marshal(result)
+	}
+	a := c.fence
+	if a == nil || a.lifetime.Err() != nil || q.ServingPin == empty || q.ServingPin != a.servingPin ||
+		q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" ||
+		(q.Operation != controlFence && (q.Query != nil || q.PeerPin != empty)) {
+		return nil, dborderowner.ErrDenied
+	}
+	result.Serving = a.servingPin
+	switch q.Operation {
+	case controlPins:
+		pins, err := a.qualificationClientPins(ctx)
+		if err != nil {
+			return nil, err
+		}
+		result.Reader, result.Verifier = pins.reader, pins.verifier
+	case controlGuard:
+		peer, err := a.guardStatePeer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		result.Reader, result.Verifier = peer.clients.reader, peer.clients.verifier
+		result.Target, result.Epoch = peer.targetPin, &peer.epoch
+
+	case controlFence:
+		if q.Query == nil || !jwsv1.ValidJTI(q.Query.Challenge) || q.PeerPin == empty {
+			return nil, dborderowner.ErrDenied
+		}
+		fence, pin, err := a.open(ctx)
+		if err != nil || pin != q.PeerPin {
+			return nil, dborderowner.ErrDenied
+		}
+		observation, signature, err := fence.ReadFence(context.WithValue(ctx, reconciliationConfirmKey{}, confirm), *q.Query)
+		if err != nil {
+			return nil, err
+		}
+		_, currentPin, err := a.open(ctx)
+		if err != nil || currentPin != pin {
+			return nil, dborderowner.ErrDenied
+		}
+		result.Target = pin
+		result.Fence = &cnpgKindWriterFenceResponse{Version: 1, Observation: observation, Signature: signature}
+	default:
+		return nil, dborderowner.ErrInvalid
+	}
+	if ctx.Err() != nil || a.lifetime.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return json.Marshal(result)
+}

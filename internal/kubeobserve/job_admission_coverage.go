@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 )
@@ -50,7 +51,7 @@ type NativeJobAdmissionCoverage struct {
 }
 
 func NewNativeJobAdmissionCoverage(cfg NativeJobAdmissionCoverageConfig) (*NativeJobAdmissionCoverage, error) {
-	if !jwsv1.ValidID(cfg.InstallationID) || !dnsLabel.MatchString(cfg.ServiceNamespace) || !dnsLabel.MatchString(cfg.ServiceName) ||
+	if !jwsv1.ValidID(cfg.InstallationID) || !nameform.OK(cfg.ServiceNamespace) || !nameform.OK(cfg.ServiceName) ||
 		!jwsv1.ValidJTI(string(cfg.CreatorUID)) || len(cfg.CABundle) > 1<<20 || !publicDeliveryOwnerCA(cfg.CABundle) {
 		return nil, ErrInvalidConfig
 	}

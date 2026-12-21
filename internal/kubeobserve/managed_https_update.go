@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
@@ -36,10 +37,10 @@ type ManagedHTTPSUpdateAttempt struct {
 }
 
 func (a ManagedHTTPSUpdateAttempt) Valid() bool {
-	if !jwsv1.ValidID(a.InstallationID) || !jwsv1.ValidID(a.ClusterID) || !dnsLabel.MatchString(a.ComponentID) ||
-		!dnsLabel.MatchString(a.Address.AccountID) || !jwsv1.ValidID(a.Address.ProjectID) ||
+	if !jwsv1.ValidID(a.InstallationID) || !jwsv1.ValidID(a.ClusterID) || !nameform.OK(a.ComponentID) ||
+		!nameform.OK(a.Address.AccountID) || !jwsv1.ValidID(a.Address.ProjectID) ||
 		!jwsv1.ValidApplicationID(a.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(a.Address.EnvironmentID) ||
-		!dnsLabel.MatchString(a.Name) || !routeReferenceUID(a.UID) || !routeReferenceUID(a.NamespaceUID) ||
+		!nameform.OK(a.Name) || !routeReferenceUID(a.UID) || !routeReferenceUID(a.NamespaceUID) ||
 		!routeReferenceUID(a.DeploymentUID) || a.UID == a.NamespaceUID || a.UID == a.DeploymentUID ||
 		a.NamespaceUID == a.DeploymentUID || !routeReferenceUID(string(a.ServiceAccountUID)) ||
 		string(a.ServiceAccountUID) == a.UID || string(a.ServiceAccountUID) == a.NamespaceUID ||

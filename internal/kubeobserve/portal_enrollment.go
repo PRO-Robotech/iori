@@ -19,6 +19,7 @@ import (
 
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 )
@@ -106,7 +107,7 @@ func EnrollPortalClient(ctx context.Context, cfg PortalEnrollmentConfig, registr
 // ReadPortalEnrollmentClientID accepts only a sealed delivery receipt from the
 // configured Helm release. A pristine Secret still needs native enrollment.
 func ReadPortalEnrollmentClientID(ctx context.Context, cfg PortalEnrollmentConfig) (string, error) {
-	if !dnsLabel.MatchString(cfg.ReleaseName) {
+	if !nameform.OK(cfg.ReleaseName) {
 		return "", ErrInvalidConfig
 	}
 	enrollment, err := openPortalEnrollment(ctx, cfg)
@@ -131,9 +132,9 @@ func ReadPortalEnrollmentClientID(ctx context.Context, cfg PortalEnrollmentConfi
 func openPortalEnrollment(ctx context.Context, cfg PortalEnrollmentConfig) (portalEnrollment, error) {
 	issuer, issuerErr := ioriclient.NormalizeOrigin(cfg.Issuer)
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
-	if ctx == nil || !dnsLabel.MatchString(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) ||
-		(cfg.ReleaseName != "" && !dnsLabel.MatchString(cfg.ReleaseName)) ||
-		!dnsLabel.MatchString(cfg.InstallationID) || !dnsLabel.MatchString(cfg.ClientName) ||
+	if ctx == nil || !nameform.OK(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) ||
+		(cfg.ReleaseName != "" && !nameform.OK(cfg.ReleaseName)) ||
+		!nameform.OK(cfg.InstallationID) || !nameform.OK(cfg.ClientName) ||
 		issuerErr != nil || issuer != cfg.Issuer || originErr != nil || origin != cfg.PortalOrigin ||
 		cfg.Audience == "" || len(cfg.Audience) > 512 {
 		return portalEnrollment{}, ErrInvalidConfig

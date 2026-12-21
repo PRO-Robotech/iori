@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 
 REVISION = "044eca450142dfdcb33ee467eb39ee658f66bc2e"
@@ -166,6 +167,17 @@ def require_remote_digest(ref, expected_digest, *, allow_missing=False):
     return True
 
 
+def verify_publication(ref, expected_digest, *, just_copied):
+    # Docker Hub может ещё возвращать 404 сразу после успешного PUT.
+    # Повторяем только чтение. Конфликт digest и прочие ошибки фатальны.
+    if just_copied:
+        for delay in (1, 2, 4, 8):
+            if require_remote_digest(ref, expected_digest, allow_missing=True):
+                return
+            time.sleep(delay)
+    require_remote_digest(ref, expected_digest)
+
+
 def publish(root):
     present = {}
     for name, digest in IMAGES.items():
@@ -176,7 +188,8 @@ def publish(root):
         repository = f"{REGISTRY_PREFIX}{name}"
         tag_ref = f"{repository}:{REVISION}"
         # Повторная проверка сужает интервал между чтением тега и его записью.
-        if not present[name] and not require_remote_digest(tag_ref, digest, allow_missing=True):
+        copy_needed = not present[name] and not require_remote_digest(tag_ref, digest, allow_missing=True)
+        if copy_needed:
             source = f"ocidir://{root / name}@{digest}"
             result = subprocess.run(
                 ["regctl", "image", "copy", source, tag_ref],
@@ -189,8 +202,8 @@ def publish(root):
                     f"regctl image copy {tag_ref} завершился с кодом {result.returncode}: {message}"
                 )
 
-        require_remote_digest(tag_ref, digest)
-        require_remote_digest(f"{repository}@{digest}", digest)
+        verify_publication(tag_ref, digest, just_copied=copy_needed)
+        verify_publication(f"{repository}@{digest}", digest, just_copied=copy_needed)
 
 
 def main():

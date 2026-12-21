@@ -32,12 +32,12 @@ func (m *cnpgWorkloadNetwork) run(ctx context.Context) {
 			case <-ticker.C:
 				break wait
 			case address := <-m.wake:
+				m.forgetHint(address)
 				// This hint contains no policy coordinates. An empty queue
 				// or a restart cannot prevent discovery from the WAL.
 				if m.synced {
 					m.reconcileAddress(ctx, cnpgNetworkCandidate{address: address}, m.existing(address))
 				}
-				m.forgetHint(address)
 			}
 		}
 	}
@@ -147,13 +147,11 @@ func (m *cnpgWorkloadNetwork) forgetHint(address store.Address) {
 func (m *cnpgWorkloadNetwork) dispatch(ctx context.Context, pending map[store.Address][]cnpgNetworkIntent, candidates map[store.Address]cnpgNetworkCandidate) {
 	const concurrency = 4
 	completed := make(chan store.Address, concurrency)
+	// The value records a hint received during the active reconciliation.
 	active := make(map[store.Address]bool)
-	finish := func(address store.Address) {
-		delete(active, address)
-		m.forgetHint(address)
-	}
 	start := func(address store.Address) {
-		if active[address] {
+		if _, busy := active[address]; busy {
+			active[address] = true
 			return
 		}
 		existing, known := pending[address]
@@ -163,11 +161,19 @@ func (m *cnpgWorkloadNetwork) dispatch(ctx context.Context, pending map[store.Ad
 		candidate := candidates[address]
 		candidate.address = address
 		delete(pending, address)
-		active[address] = true
+		active[address] = false
 		go func() {
 			defer func() { completed <- address }()
 			m.reconcileAddress(ctx, candidate, existing)
 		}()
+	}
+	finish := func(address store.Address) {
+		recheck := active[address]
+		delete(active, address)
+		if recheck && ctx.Err() == nil {
+			delete(candidates, address)
+			start(address)
+		}
 	}
 	// Bound priority work per sweep so a busy tenant cannot starve revocation.
 	priority := m.wake
@@ -186,6 +192,7 @@ func (m *cnpgWorkloadNetwork) dispatch(ctx context.Context, pending map[store.Ad
 				finish(address)
 			case address := <-priority:
 				budget--
+				m.forgetHint(address)
 				start(address)
 			case <-ctx.Done():
 			}
@@ -194,6 +201,7 @@ func (m *cnpgWorkloadNetwork) dispatch(ctx context.Context, pending map[store.Ad
 		select {
 		case address := <-priority:
 			budget--
+			m.forgetHint(address)
 			start(address)
 		default:
 			for address := range pending {
@@ -209,6 +217,18 @@ func (m *cnpgWorkloadNetwork) dispatch(ctx context.Context, pending map[store.Ad
 
 func (m *cnpgWorkloadNetwork) reconcileAddress(ctx context.Context, candidate cnpgNetworkCandidate, existing []cnpgNetworkIntent) {
 	address := candidate.address
+	previous := make(map[string]cnpgIngressObservation, len(existing))
+	m.mu.Lock()
+	m.sequence++
+	sequence := m.sequence
+	// Keep prior UID and revision for the controller's stable rule check.
+	// Withdraw the published results while that address is revalidated.
+	for _, old := range existing {
+		name := old.name()
+		previous[name] = m.observed[name]
+		delete(m.observed, name)
+	}
+	m.mu.Unlock()
 	read, cancel := context.WithTimeout(ctx, m.kube.timeout)
 	desired, err := m.desired(read, candidate)
 	if read.Err() != nil {
@@ -217,7 +237,7 @@ func (m *cnpgWorkloadNetwork) reconcileAddress(ctx context.Context, candidate cn
 	cancel()
 	want := make(map[string]cnpgNetworkIntent, len(desired))
 	for _, intent := range desired {
-		if !intent.valid() || intent.address() != address || intent.NamespaceUID != m.kube.namespaceUID {
+		if !intent.valid() || intent.address() != address || intent.NamespaceUID != m.namespaceUID {
 			err = dborderowner.ErrDenied
 			break
 		}
@@ -234,8 +254,8 @@ func (m *cnpgWorkloadNetwork) reconcileAddress(ctx context.Context, candidate cn
 	if !revoked || err != nil || ctx.Err() != nil {
 		return
 	}
-	for _, intent := range want {
-		m.reconcile(ctx, intent)
+	for name, intent := range want {
+		m.reconcile(ctx, intent, previous[name], sequence)
 	}
 }
 
@@ -262,7 +282,7 @@ func (m *cnpgWorkloadNetwork) withdraw(ctx context.Context, intent cnpgNetworkIn
 	return true
 }
 
-func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkIntent) {
+func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkIntent, previous cnpgIngressObservation, sequence uint64) {
 	bounded, cancel := context.WithTimeout(ctx, m.kube.timeout)
 	defer cancel()
 	until, err := m.verify(bounded, intent)
@@ -272,13 +292,10 @@ func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkI
 	}
 	live, stop := context.WithDeadline(bounded, until)
 	defer stop()
-	m.mu.Lock()
-	previous := m.observed[intent.name()]
-	m.mu.Unlock()
 	if previous.uid != "" {
 		// An unchanged rule still needs current authorization and a
 		// fresh guard read. A new UID or revision takes the full path.
-		current, err := m.readIngress(live, intent)
+		current, err := m.kube.readIngress(live, intent)
 		if err != nil || live.Err() != nil {
 			m.withdraw(ctx, intent, false)
 			return
@@ -289,7 +306,7 @@ func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkI
 				m.withdraw(ctx, intent, false)
 				return
 			}
-			current.until = until
+			current.until, current.sequence = until, sequence
 			m.publish(intent, current)
 			return
 		}
@@ -304,7 +321,7 @@ func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkI
 		m.withdraw(ctx, intent, false)
 		return
 	}
-	observed, err := m.readIngress(live, intent)
+	observed, err := m.kube.readIngress(live, intent)
 	if err != nil || observed.uid == "" {
 		m.withdraw(ctx, intent, false)
 		return
@@ -314,11 +331,30 @@ func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkI
 		m.withdraw(ctx, intent, false)
 		return
 	}
-	observed.until = until
 	if confirmed.Before(until) {
-		observed.until = confirmed
+		until = confirmed
 	}
+	observed.until, observed.sequence = until, sequence
 	m.publish(intent, observed)
+}
+
+func (k *cnpgNetworkKubernetes) readIngress(ctx context.Context, intent cnpgNetworkIntent) (cnpgIngressObservation, error) {
+	var none cnpgIngressObservation
+	token, err := k.credentials(ctx)
+	if err != nil || validateCNPGProxyToken(token) != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	if err := k.readGuard(ctx, token, false); err != nil {
+		return none, err
+	}
+	object, found, err := k.read(ctx, token, cnpgNetworkPolicyPath+"/"+intent.name(), intent)
+	if err != nil {
+		return none, err
+	}
+	if !found || len(object.Spec.Ingress) == 0 {
+		return none, nil
+	}
+	return cnpgIngressObservation{uid: object.Metadata.UID, version: object.Metadata.ResourceVersion}, nil
 }
 
 func (m *cnpgWorkloadNetwork) publish(intent cnpgNetworkIntent, observed cnpgIngressObservation) {

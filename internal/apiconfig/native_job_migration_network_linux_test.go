@@ -350,7 +350,7 @@ func TestNativeJobMigrationNetworkClosesKnownGrantAfterFailedList(t *testing.T) 
 	intent, _ := migrationNetworkFixture(t, 0)
 	api, fake := migrationNetworkKubeFixture(t, intent)
 	fake.additional = []json.RawMessage{migrationCNPGInstances}
-	log := &cnpgNetworkObserverTransport{allowed: true, next: api.client.Transport}
+	log := &cnpgNetworkObserverTransport{next: api.client.Transport}
 	api.client.Transport = log
 	network := newNativeJobMigrationNetwork(api)
 	read := migrationNetworkJournalFixture(t, intent)

@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
@@ -155,9 +156,20 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
 		return
 	}
+	if httpbody.Cap(w, r, maxRequestBytes) {
+		if r.ProtoMajor == 1 {
+			// Avoid draining the oversized body before writing the response.
+			w.Header().Set("Connection", "close")
+		}
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), o.timeout)
 	defer cancel()
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {

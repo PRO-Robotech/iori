@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 // UID and ResourceVersion are opaque Kubernetes identifiers. Versions of a
@@ -151,7 +153,7 @@ func (pod *podJSON) decode(raw []byte, requireType bool) error {
 	if err := readObject(metadata, map[string]any{
 		"name": &pod.Name, "namespace": &pod.Namespace, "uid": &pod.UID, "resourceVersion": &pod.ResourceVersion,
 		"labels": &pod.labels, "ownerReferences": &pod.OwnerReferences, "deletionTimestamp": &pod.DeletionTimestamp,
-	}); err != nil || !dnsSubdomain(pod.Name) || !dnsLabel.MatchString(pod.Namespace) ||
+	}); err != nil || !dnsSubdomain(pod.Name) || !nameform.OK(pod.Namespace) ||
 		!visibleASCII(string(pod.UID), 512) || !validVersion(pod.ResourceVersion) || !validOwnerReferences(pod.OwnerReferences) {
 		return ErrInvalidResponse
 	}
@@ -226,7 +228,7 @@ func (container *ContainerStatus) UnmarshalJSON(raw []byte) error {
 	if err := readObject(raw, map[string]any{
 		"name": &container.Name, "image": &container.Image, "imageID": &container.ImageID,
 		"containerID": &container.ContainerID, "ready": &ready, "restartCount": &restarts, "state": &state,
-	}); err != nil || !dnsLabel.MatchString(container.Name) || ready == nil || restarts == nil || *restarts < 0 {
+	}); err != nil || !nameform.OK(container.Name) || ready == nil || restarts == nil || *restarts < 0 {
 		return ErrInvalidResponse
 	}
 	container.Ready, container.RestartCount = *ready, *restarts

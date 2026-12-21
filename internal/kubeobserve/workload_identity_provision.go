@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 	"github.com/google/uuid"
@@ -129,7 +130,7 @@ func (p *WorkloadIdentityProvisioner) Ensure(parent context.Context, query Workl
 	if p == nil || p.native == nil || parent == nil || authorize == nil {
 		return ProfileIdentityQuery{}, ErrInvalidConfig
 	}
-	if !dnsLabel.MatchString(query.AccountID) || !jwsv1.ValidApplicationID(query.ApplicationID) {
+	if !nameform.OK(query.AccountID) || !jwsv1.ValidApplicationID(query.ApplicationID) {
 		return ProfileIdentityQuery{}, ErrInvalidProfileIdentityQuery
 	}
 	if scope := query.CreateScope; (p.readWitness != nil || scope != (PreparedWorkloadCreateScope{})) &&
@@ -191,7 +192,7 @@ func (p *WorkloadIdentityProvisioner) ReadConfirmed(ctx context.Context, account
 	if p == nil || p.native == nil || p.readWitness == nil || ctx == nil {
 		return empty, ErrInvalidConfig
 	}
-	if !dnsLabel.MatchString(account) || !jwsv1.ValidApplicationID(application) {
+	if !nameform.OK(account) || !jwsv1.ValidApplicationID(application) {
 		return empty, ErrInvalidProfileIdentityQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.native.timeout)

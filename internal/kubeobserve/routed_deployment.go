@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
@@ -90,7 +91,7 @@ type RoutedDeploymentReader struct {
 }
 
 func NewRoutedDeploymentReader(cfg RoutedDeploymentConfig) (*RoutedDeploymentReader, error) {
-	if cfg.Deployment == nil || !visibleASCII(cfg.ClusterID, 512) || !dnsLabel.MatchString(cfg.ContainerName) {
+	if cfg.Deployment == nil || !visibleASCII(cfg.ClusterID, 512) || !nameform.OK(cfg.ContainerName) {
 		return nil, ErrInvalidConfig
 	}
 	if _, exists := cfg.MatchLabels[podTemplateHashLabel]; exists {

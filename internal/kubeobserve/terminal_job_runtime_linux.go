@@ -10,6 +10,7 @@ import (
 
 	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
@@ -87,7 +88,7 @@ func (r *TerminalJobRuntimeReader) Observe(ctx context.Context, pod Pod, namespa
 
 func selectedTerminalJobApp(pod Pod, node string) (string, ContainerTermination, bool) {
 	if pod.NodeName != node || pod.DeletionTimestamp != nil || pod.Ready == ReadyTrue ||
-		!dnsSubdomain(pod.Name) || !dnsLabel.MatchString(pod.Namespace) || !jwsv1.ValidJTI(string(pod.UID)) ||
+		!dnsSubdomain(pod.Name) || !nameform.OK(pod.Namespace) || !jwsv1.ValidJTI(string(pod.UID)) ||
 		!validVersion(pod.ResourceVersion) || len(pod.ContainerStatuses) != 1 {
 		return "", ContainerTermination{}, false
 	}

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
@@ -27,8 +28,8 @@ func ManagedHTTPSProjectedWriter(credential string) (PreparedWorkloadCreateActor
 // object's full shape are checked separately.
 func (a ManagedHTTPSCreateAttempt) Valid() bool {
 	if !jwsv1.ValidID(a.InstallationID) || !jwsv1.ValidID(a.ClusterID) || a.Namespace != a.AccountID ||
-		!dnsLabel.MatchString(a.AccountID) || !jwsv1.ValidID(a.ProjectID) || !jwsv1.ValidApplicationID(a.ApplicationID) ||
-		!jwsv1.ValidEnvironmentID(a.EnvironmentID) || !dnsLabel.MatchString(a.ComponentID) || !dnsLabel.MatchString(a.Name) ||
+		!nameform.OK(a.AccountID) || !jwsv1.ValidID(a.ProjectID) || !jwsv1.ValidApplicationID(a.ApplicationID) ||
+		!jwsv1.ValidEnvironmentID(a.EnvironmentID) || !nameform.OK(a.ComponentID) || !nameform.OK(a.Name) ||
 		!routeReferenceUID(a.NamespaceUID) || !routeReferenceUID(a.DeploymentUID) || a.NamespaceUID == a.DeploymentUID ||
 		!jwsv1.ValidJTI(a.AuditID) || !validWorkloadMarker(a.BodySHA256, "sha256:") || !a.Revision.valid() ||
 		a.DispatchBefore.IsZero() || a.DispatchBefore.Location() != time.UTC || a.DispatchBefore.Year() > 9999 {

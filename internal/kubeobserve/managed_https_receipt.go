@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -124,7 +125,7 @@ func OpenManagedHTTPSReceipts(directory string) (*ManagedHTTPSReceipts, error) {
 }
 
 func (j *ManagedHTTPSReceipts) lock(key string) (func(), error) {
-	if j == nil || !dnsLabel.MatchString(key) {
+	if j == nil || !nameform.OK(key) {
 		return nil, ErrInvalidConfig
 	}
 	release, err := lockManagedHTTPSReceipt(j.directory, "."+key+".lock")

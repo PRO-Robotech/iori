@@ -24,10 +24,14 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	controller := false
 	if len(args) != 0 {
 		switch args[0] {
 		case "migrate":
 			return migratecmd.Run(args[1:], stdout, stderr)
+		case "infrastructure-controller":
+			controller = true
+			args = args[1:]
 		case "serve":
 			args = args[1:]
 		}
@@ -45,6 +49,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if controller {
+		if *kubernetes {
+			return 2
+		}
+		if err := apiconfig.RunInfrastructureController(ctx, *path); err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if err := serve(ctx, *path, *kubernetes); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

@@ -204,7 +204,10 @@ class BaoInstallTests(CNPGMutualTLS):
         for container in spec["containers"]:
             mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
             self.assertNotIn("openbao-identity", mounts)
-            self.assertTrue(mounts["openbao-keys"]["readOnly"])
+            if container["name"] == "iori-infrastructure-controller":
+                self.assertNotIn("openbao-keys", mounts)
+            else:
+                self.assertTrue(mounts["openbao-keys"]["readOnly"])
         return hcl
 
     def assert_receipt_permissions(self, docs):
@@ -299,8 +302,12 @@ class BaoInstallTests(CNPGMutualTLS):
         ):
             with self.subTest(workload=name):
                 workload = pod(docs, kind, name)
-                container, = workload["containers"]
-                self.assertEqual(container["image"], IMAGES[image])
+                if name == "iori-api":
+                    self.assertEqual([c["name"] for c in workload["containers"]],
+                                     ["iori-api", "iori-infrastructure-controller"])
+                else:
+                    self.assertEqual(len(workload["containers"]), 1)
+                self.assertTrue(all(c["image"] == IMAGES[image] for c in workload["containers"]))
                 self.assertFalse(workload["automountServiceAccountToken"])
                 self.assertEqual(docs[kind, name]["metadata"]["namespace"], NAMESPACE)
                 for volume in workload["volumes"]:

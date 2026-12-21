@@ -7,11 +7,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/cnpgmetrics"
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -30,23 +30,15 @@ type victoriaConfig struct {
 	Database    bool   `json:"database,omitempty"`
 }
 
-func (v victoriaConfig) load(result *apiruntime.Config) error {
+func (v victoriaConfig) load(result *apiruntime.Config, tasks *controlpull.Queue) error {
 	if !jwsv1.ValidID(v.ClusterID) || (v.Database && result.DatabaseOrderStatus == nil) {
 		return errors.New("invalid Victoria cluster, registry or order profile")
 	}
-	roots, err := LoadRoots(observationMount + "kube-ca.crt")
-	if err != nil {
-		return err
+	if tasks == nil || !jwsv1.ValidJTI(v.RegistryUID) {
+		return errors.New("missing installed observation controller")
 	}
-	uid := kubeobserve.UID(v.RegistryUID)
-	reader, err := kubeobserve.NewObservationRegistryClient(kubeobserve.RouteReferenceReaderConfig{
-		Origin: "https://kubernetes.default.svc", RootCAs: roots,
-		Credentials: effectTokenFile(observationMount+"token", true), Timeout: time.Second,
-	}, uid)
-	if err != nil {
-		return err
-	}
-	resolve := resolveVictoriaTenant(uid, reader.Read)
+	var err error
+	resolve := publishedVictoriaTenant(tasks, v.RegistryUID)
 	loadTLS := func() (*tls.Config, error) {
 		roots, err := LoadRoots(v.CAFile)
 		if err != nil {

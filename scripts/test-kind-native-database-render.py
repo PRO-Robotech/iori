@@ -145,14 +145,46 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(deployment["replicas"], 2)
         pod = deployment["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "iori-api")
-        self.assertEqual([c["name"] for c in pod["containers"] + pod.get("initContainers", [])
-                          if any(m["name"] == "cnpg-writer-fence" for m in c.get("volumeMounts", []))], ["iori-api"])
-        projected, = [volume["projected"] for volume in pod["volumes"] if volume["name"] == "cnpg-writer-fence"]
-        self.assertEqual([s["secret"] for s in projected["sources"] if "secret" in s], [
-            {"name": "tls-iori-cnpg-operator-fence-signer", "items": [{"key": "tls.key", "path": "operator-fence.key"}]},
+        api, control = pod["containers"]
+        self.assertEqual(api["name"], "iori-api")
+        self.assertEqual(control["name"], "iori-infrastructure-controller")
+        self.assertEqual(control["volumeMounts"], [
+            {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
+            {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+            {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True},
+        ])
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertIn({"name": "infrastructure-control", "mountPath": "/run/iori/control"}, api["volumeMounts"])
+        for container in pod["initContainers"] + [api]:
+            mount_names = {m["name"] for m in container["volumeMounts"]}
+            self.assertTrue({"cnpg-writer-fence", "observations", "infrastructure-control-input"}.isdisjoint(mount_names))
+            self.assertEqual("openbao-identity" in mount_names, container["name"] == "openbao-agent")
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertNotIn("observations", volumes)
+        self.assertEqual({name for name, volume in volumes.items()
+                          if any("serviceAccountToken" in s for s in volume.get("projected", {}).get("sources", []))},
+                         {"cnpg-writer-fence", "openbao-identity"})
+        self.assertEqual(volumes["cnpg-writer-fence"]["projected"]["sources"], [
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
+            {"configMap": {"name": "trust-native-admission-server", "items": [{"key": "ca.crt", "path": "webhook-ca.crt"}]}},
+            {"configMap": {"name": "iori-certificates-public", "items": [
+                {"key": "iori-cnpg-operator-fence-signing.ed25519", "path": "operator-fence.ed25519"}]}},
+            {"secret": {"name": "tls-iori-cnpg-operator-fence-signer",
+                        "items": [{"key": "tls.key", "path": "operator-fence.key"}]}},
+            {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
         ])
         self.assertIn("apiServer", json.loads(epoch["data"]["authority.json"]))
         config = json.loads(active["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        listener = config["vaultProjectionAuthority"]["listen"]
+        self.assertEqual(listener["address"], ":11443")
+        server_cert = Path(listener["certificateFile"]).name
+        server_tls, = [s["secret"]["name"] for s in volumes["material"]["projected"]["sources"]
+                       if {"key": "tls.crt", "path": server_cert} in s.get("secret", {}).get("items", [])]
+        self.assertEqual(volumes["infrastructure-control-input"]["projected"], {
+            "defaultMode": 0o440,
+            "sources": [{"configMap": {"name": "iori-api-config", "items": [{"key": "config.json", "path": "config.json"}]}},
+                        {"secret": {"name": server_tls, "items": [{"key": "tls.crt", "path": "server.crt"}]}}],
+        })
         body = json.loads(epoch["data"]["authority.json"])
         self.assertNotIn("cnpgKindWriterFence", json.loads(inactive["ConfigMap", "iori-api-config"]["data"]["config.json"]))
         self.assertEqual(config["cnpgKindWriterFence"], {

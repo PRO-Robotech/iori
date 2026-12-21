@@ -311,6 +311,49 @@ func TestListTransportAndInstalledScope(t *testing.T) {
 	}
 }
 
+func TestReaderNamespaceDNSLabel(t *testing.T) {
+	_, cfg := testReader(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("creating a reader must not call Kubernetes")
+	}, nil)
+	for _, tc := range []struct {
+		name, namespace string
+		valid           bool
+	}{
+		{name: "single letter", namespace: "a", valid: true},
+		{name: "single digit", namespace: "7", valid: true},
+		{name: "internal hyphens", namespace: "7--a", valid: true},
+		{name: "maximum length", namespace: "7" + strings.Repeat("-", 61) + "z", valid: true},
+		{name: "empty"},
+		{name: "oversized", namespace: "7" + strings.Repeat("-", 62) + "z"},
+		{name: "leading hyphen", namespace: "-a"},
+		{name: "trailing hyphen", namespace: "a-"},
+		{name: "uppercase", namespace: "aB"},
+		{name: "underscore", namespace: "a_b"},
+		{name: "subdomain", namespace: "a.b"},
+		{name: "non-ASCII", namespace: "aé"},
+		{name: "trailing newline", namespace: "a\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cfg
+			cfg.Namespace = tc.namespace
+			reader, err := New(cfg)
+			if !tc.valid {
+				if reader != nil || !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("New namespace %q = %v, %v; want ErrInvalidConfig", tc.namespace, reader, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("New namespace %q: %v", tc.namespace, err)
+			}
+			wantPath := "/api/v1/namespaces/" + tc.namespace + "/pods"
+			if reader.endpoint.Path != wantPath {
+				t.Fatalf("reader path = %q; want %q", reader.endpoint.Path, wantPath)
+			}
+		})
+	}
+}
+
 func testReader(t *testing.T, handler http.HandlerFunc, setup func(*Config)) (*Reader, Config) {
 	t.Helper()
 	server := httptest.NewTLSServer(handler)

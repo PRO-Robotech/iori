@@ -87,7 +87,7 @@ func (a *cnpgKindWriterFenceAuthority) qualificationVerifierPin(ctx context.Cont
 	return pins.verifier, err
 }
 
-func (a *cnpgKindWriterFenceAuthority) qualificationClientPins(ctx context.Context) (cnpgProjectionClientPins, error) {
+func (a *cnpgFenceController) qualificationClientPins(ctx context.Context) (cnpgProjectionClientPins, error) {
 	var zero cnpgProjectionClientPins
 	token, err := a.credentials(ctx)
 	if err != nil {
@@ -112,7 +112,7 @@ func (a *cnpgKindWriterFenceAuthority) qualificationClientPins(ctx context.Conte
 	return cnpgProjectionClientPins{reader: reader, verifier: verifier}, nil
 }
 
-func (a *cnpgKindWriterFenceAuthority) guardStatePeer(ctx context.Context) (cnpgGuardStatePeer, error) {
+func (a *cnpgFenceController) guardStatePeer(ctx context.Context) (cnpgGuardStatePeer, error) {
 	var zero cnpgGuardStatePeer
 	_, targetPin, err := a.open(ctx)
 	if err != nil {

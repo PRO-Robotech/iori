@@ -536,9 +536,18 @@ class APIMigrationIsolationTest(unittest.TestCase):
                      "volumeMounts": [{"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True}]}
         pod = {"metadata": {"uid": "one"}, "spec": {
             "serviceAccountName": "iori-api", "automountServiceAccountToken": False,
-            "containers": [{"name": "iori-api", "image": "api"}],
+            "containers": [
+                {"name": "iori-api", "image": "api", "volumeMounts": [
+                    {"name": "infrastructure-control", "mountPath": "/run/iori/control"}]},
+                {"name": "iori-infrastructure-controller", "image": "api",
+                 "args": ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"],
+                 "volumeMounts": [
+                     {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
+                     {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+                     {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}]}],
             "initContainers": [{"name": "openbao-agent"}, migration],
-            "volumes": [{"name": "migration-material", "projected": projection}]},
+            "volumes": [{"name": "migration-material", "projected": projection},
+                        {"name": "cnpg-writer-fence", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]},
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
                        "initContainerStatuses": [{"name": "iori-migrate", "state": {"terminated": {"exitCode": 0}}}]}}
         def read(*args):
@@ -548,6 +557,10 @@ class APIMigrationIsolationTest(unittest.TestCase):
         other["metadata"]["uid"] = "two"
         acceptance.verify_api_migrations(read)
         for fault in (
+            lambda s: s["containers"][0]["volumeMounts"].append({"name": "cnpg-writer-fence"}),
+            lambda s: s["containers"][1]["volumeMounts"].append({"name": "migration-material"}),
+            lambda s: s.update(shareProcessNamespace=True),
+            lambda s: s["containers"].pop(),
             lambda s: s["initContainers"][-1]["args"].append("--require-wal"),
             lambda s: s["initContainers"].insert(0, {"name": "wait-database-clients"}),
             lambda s: s["initContainers"][-1].update(envFrom=[{"secretRef": {"name": "foreign"}}]),

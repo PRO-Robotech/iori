@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
@@ -130,7 +131,7 @@ func (s ManifestBirthScope) valid() bool {
 
 func (k ManifestBirthKey) valid() bool {
 	return k.Scope.valid() && jwsv1.ValidID(string(k.NamespaceUID)) && jwsv1.ValidID(string(k.PodUID)) &&
-		containerdID.MatchString(k.SandboxID) && dnsLabel.MatchString(k.ContainerName) && containerdID.MatchString(k.ContainerID)
+		containerdID.MatchString(k.SandboxID) && nameform.OK(k.ContainerName) && containerdID.MatchString(k.ContainerID)
 }
 
 func (b ManifestBirth) valid() bool {

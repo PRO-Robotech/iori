@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/podshape"
 	"github.com/PRO-Robotech/iori/internal/registry"
@@ -294,5 +295,5 @@ func ordinaryInitSucceeded(init routedContainer, status, app ContainerStatus, pr
 
 func validOrdinaryContainerID(value string) bool {
 	scheme, opaque, found := strings.Cut(value, "://")
-	return found && dnsLabel.MatchString(scheme) && visibleASCII(opaque, 512)
+	return found && nameform.OK(scheme) && visibleASCII(opaque, 512)
 }

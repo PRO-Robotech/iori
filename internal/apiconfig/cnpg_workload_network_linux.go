@@ -95,21 +95,24 @@ type cnpgWorkloadNetworkTarget struct {
 }
 
 type cnpgWorkloadNetwork struct {
-	directory databaseMetadataDirectory
-	observe   func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
-	kube      *cnpgNetworkKubernetes
-	page      func(context.Context, store.Address) ([]cnpgNetworkCandidate, error)
-	desired   func(context.Context, cnpgNetworkCandidate) ([]cnpgNetworkIntent, error)
-	verify    func(context.Context, cnpgNetworkIntent) (time.Time, error)
-	mu        sync.Mutex
-	observed  map[string]cnpgIngressObservation
-	known     map[string]cnpgNetworkIntent
-	synced    bool
-	changed   chan struct{}
-	queued    map[store.Address]bool
-	wake      chan store.Address
-	done      chan struct{}
-	stop      func()
+	directory    databaseMetadataDirectory
+	observe      func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
+	namespaceUID string
+	kube         *cnpgNetworkKubernetes
+	page         func(context.Context, store.Address) ([]cnpgNetworkCandidate, error)
+	desired      func(context.Context, cnpgNetworkCandidate) ([]cnpgNetworkIntent, error)
+	verify       func(context.Context, cnpgNetworkIntent) (time.Time, error)
+	mu           sync.Mutex
+	sequence     uint64
+	observed     map[string]cnpgIngressObservation
+	known        map[string]cnpgNetworkIntent
+	synced       bool
+	changed      chan struct{}
+	queued       map[store.Address]bool
+	wake         chan store.Address
+	stopping     <-chan struct{}
+	done         chan struct{}
+	stop         func()
 }
 
 func openCNPGWorkloadNetwork(ctx context.Context, runtime DatabaseWorkloadRuntime, directory databaseMetadataDirectory,
@@ -129,12 +132,12 @@ func openCNPGWorkloadNetwork(ctx context.Context, runtime DatabaseWorkloadRuntim
 	if err != nil {
 		return nil, err
 	}
-	manager := &cnpgWorkloadNetwork{directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry, kube: kube,
-		wake: make(chan store.Address, 64), done: make(chan struct{}),
+	live, cancel := context.WithCancel(ctx)
+	manager := &cnpgWorkloadNetwork{directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry,
+		namespaceUID: kube.namespaceUID, kube: kube, wake: make(chan store.Address, 64), stopping: live.Done(), done: make(chan struct{}),
 		changed: make(chan struct{}), observed: make(map[string]cnpgIngressObservation)}
 	source := cnpgNetworkSource{observation: observation, network: manager}
 	manager.page, manager.desired, manager.verify = source.page, source.desired, manager.check
-	live, cancel := context.WithCancel(ctx)
 	manager.stop = sync.OnceFunc(func() {
 		cancel()
 		<-manager.done
@@ -189,7 +192,7 @@ func (m *cnpgWorkloadNetwork) target(ctx context.Context, scope workloaddelivery
 	if err != nil {
 		return none, err
 	}
-	if scoped.Registry.NamespaceUID != m.kube.namespaceUID || scoped.Registry.ClusterID != scope.ClusterID ||
+	if scoped.Registry.NamespaceUID != m.namespaceUID || scoped.Registry.ClusterID != scope.ClusterID ||
 		scoped.Confirm == nil || !time.Now().Before(scoped.ValidUntil) {
 		return none, dborderowner.ErrDenied
 	}
@@ -222,7 +225,7 @@ func (m *cnpgWorkloadNetwork) target(ctx context.Context, scope workloaddelivery
 }
 
 func (m *cnpgWorkloadNetwork) check(ctx context.Context, intent cnpgNetworkIntent) (time.Time, error) {
-	if !intent.valid() || intent.NamespaceUID != m.kube.namespaceUID || intent.Scope.ClusterID != m.directory.cluster ||
+	if !intent.valid() || intent.NamespaceUID != m.namespaceUID || intent.Scope.ClusterID != m.directory.cluster ||
 		intent.Scope.ComponentID != m.directory.component {
 		return time.Time{}, dborderowner.ErrDenied
 	}

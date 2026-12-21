@@ -12,7 +12,10 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -22,19 +25,32 @@ import (
 )
 
 type cnpgNetworkObserverTransport struct {
-	allowed              bool
+	mu                   sync.Mutex
 	failList, failDelete bool
 	seen                 []string
+	deliveryCalls        atomic.Int32
 	next                 http.RoundTripper
 }
 
+type cnpgNetworkDeliveryContextKey struct{}
+
+func (tr *cnpgNetworkObserverTransport) fromDelivery(ctx context.Context) bool {
+	if ctx.Value(cnpgNetworkDeliveryContextKey{}) != true {
+		return false
+	}
+	tr.deliveryCalls.Add(1)
+	return true
+}
+
 func (tr *cnpgNetworkObserverTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.mu.Lock()
 	tr.seen = append(tr.seen, r.Method)
+	tr.mu.Unlock()
+	if tr.fromDelivery(r.Context()) {
+		return nil, errors.New("Kubernetes request from database delivery")
+	}
 	if (tr.failList && r.Method == http.MethodGet && r.URL.Path == cnpgNetworkPolicyPath) || (tr.failDelete && r.Method == http.MethodDelete) {
 		return nil, errors.New("simulated Kubernetes failure")
-	}
-	if !tr.allowed && r.Method != http.MethodGet {
-		return nil, errors.New("write from database delivery")
 	}
 	return tr.next.RoundTrip(r)
 }
@@ -43,9 +59,16 @@ func networkControllerFixture(t *testing.T) (*cnpgWorkloadNetwork, cnpgNetworkIn
 	t.Helper()
 	intent := networkIntentFixture()
 	kube, fake := newNetworkKubeFixture(t, intent)
-	log := &cnpgNetworkObserverTransport{allowed: true, next: fake}
+	log := &cnpgNetworkObserverTransport{next: fake}
 	kube.client.Transport = log
-	m := &cnpgWorkloadNetwork{kube: kube, observed: make(map[string]cnpgIngressObservation),
+	credentials := kube.credentials
+	kube.credentials = func(ctx context.Context) (string, error) {
+		if log.fromDelivery(ctx) {
+			return "", errors.New("Kubernetes credentials requested by database delivery")
+		}
+		return credentials(ctx)
+	}
+	m := &cnpgWorkloadNetwork{kube: kube, namespaceUID: kube.namespaceUID, observed: make(map[string]cnpgIngressObservation),
 		wake: make(chan store.Address, 8), done: make(chan struct{}), changed: make(chan struct{})}
 	m.page = func(_ context.Context, after store.Address) ([]cnpgNetworkCandidate, error) {
 		if after != (store.Address{}) {
@@ -68,34 +91,166 @@ func networkControllerFixture(t *testing.T) (*cnpgWorkloadNetwork, cnpgNetworkIn
 	return m, intent, fake, log
 }
 
-func TestCNPGNetworkDeliveryNeverCreatesOrChangesPolicies(t *testing.T) {
-	m, intent, fake, log := networkControllerFixture(t)
-	wait := func() error { return m.awaitIngress(t.Context(), intent, time.Now().Add(40*time.Millisecond)) }
-	log.allowed = false
-	if err := wait(); err == nil || len(log.seen) != 0 || fake.object != nil || len(m.wake) != 1 || <-m.wake != intent.address() {
-		t.Fatalf("unconfirmed request reached Kubernetes: %v %v", err, log.seen)
-	}
-	log.allowed = true
-	m.sweep(t.Context(), store.Address{})
-	if len(fake.mutations) != 1 || fake.object == nil {
-		t.Fatalf("no autonomous creation %v", fake.mutations)
-	}
-	log.allowed, log.seen = false, nil
-	if err := wait(); err != nil {
-		t.Fatal(err)
-	}
-	fake.expired = true
-	if err := wait(); err == nil {
-		t.Fatal("delivered during admission guard drift")
-	}
-	fake.expired = false
-	fake.object.Metadata.ResourceVersion = "209"
-	if err := wait(); err == nil {
-		t.Fatal("unobserved resource version was accepted")
-	}
-	if len(log.seen) == 0 || slices.ContainsFunc(log.seen, func(s string) bool { return s != http.MethodGet }) || len(fake.mutations) != 1 {
-		t.Fatalf("delivery attempted a write or dry run: %v", log.seen)
-	}
+func startCNPGIngressWait(t *testing.T, m *cnpgWorkloadNetwork, intent cnpgNetworkIntent, timeout time.Duration) <-chan error {
+	t.Helper()
+	ctx := context.WithValue(t.Context(), cnpgNetworkDeliveryContextKey{}, true)
+	result := make(chan error, 1)
+	go func() {
+		result <- m.awaitIngress(ctx, intent, time.Now().Add(timeout))
+	}()
+	return result
+}
+
+func TestCNPGNetworkDeliveryNeverReadsKubernetes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, intent, fake, log := networkControllerFixture(t)
+		wait := func() <-chan error { return startCNPGIngressWait(t, m, intent, 40*time.Millisecond) }
+		if err := <-wait(); !errors.Is(err, dborderowner.ErrUnavailable) || len(log.seen) != 0 ||
+			fake.object != nil || len(m.wake) != 1 || <-m.wake != intent.address() {
+			t.Fatalf("unconfirmed request reached Kubernetes: %v %v", err, log.seen)
+		}
+		m.forgetHint(intent.address())
+		m.sweep(t.Context(), store.Address{})
+		if len(fake.mutations) != 1 || fake.object == nil {
+			t.Fatalf("no autonomous creation %v", fake.mutations)
+		}
+		log.seen = nil
+		if err := <-wait(); !errors.Is(err, dborderowner.ErrUnavailable) || len(log.seen) != 0 {
+			t.Fatalf("repeated delivery accepted an old receipt or contacted Kubernetes: %v %v", err, log.seen)
+		}
+
+		fake.expired = true
+		duringDrift := wait()
+		synctest.Wait()
+		m.sweep(t.Context(), store.Address{})
+		if err := <-duringDrift; !errors.Is(err, dborderowner.ErrUnavailable) ||
+			len(m.observed) != 0 || len(fake.object.Spec.Ingress) != 0 {
+			t.Fatalf("admission guard drift left a receipt or an open policy: %v", err)
+		}
+		fake.expired = false
+		m.sweep(t.Context(), store.Address{})
+		fake.object.Metadata.ResourceVersion = "209"
+		log.seen = nil
+		if err := <-wait(); !errors.Is(err, dborderowner.ErrUnavailable) || len(log.seen) != 0 {
+			t.Fatalf("unobserved resource version was accepted or read by delivery: %v %v", err, log.seen)
+		}
+		revalidated := wait()
+		synctest.Wait()
+		m.sweep(t.Context(), store.Address{})
+		if err := <-revalidated; err != nil || m.observed[intent.name()].version != "209" {
+			t.Fatalf("changed resource version was not revalidated by the controller: %v", err)
+		}
+		if calls := log.deliveryCalls.Load(); calls != 0 {
+			t.Fatalf("delivery reached Kubernetes credentials or transport %d times", calls)
+		}
+	})
+}
+
+func TestCNPGNetworkDeliveryWaitsForFreshReconciliationForEachRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, intent, _, log := networkControllerFixture(t)
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		desired := m.desired
+		m.desired = func(ctx context.Context, candidate cnpgNetworkCandidate) ([]cnpgNetworkIntent, error) {
+			started <- struct{}{}
+			select {
+			case <-release:
+				return desired(ctx, candidate)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		live, stop := context.WithCancel(t.Context())
+		m.stopping = live.Done()
+		go m.run(live)
+		defer func() {
+			stop()
+			<-m.done
+		}()
+		nextCheck := func() {
+			t.Helper()
+			select {
+			case <-started:
+			case <-time.After(250 * time.Millisecond):
+				t.Fatal("address hint did not start a reconciliation")
+			}
+		}
+		nextCheck()
+		results := make([]<-chan error, 8)
+		for i := range results {
+			results[i] = startCNPGIngressWait(t, m, intent, time.Second)
+		}
+		synctest.Wait()
+		release <- struct{}{}
+		nextCheck()
+		synctest.Wait()
+		for _, result := range results {
+			select {
+			case err := <-result:
+				t.Fatalf("accepted a reconciliation that was already in flight: %v", err)
+			default:
+			}
+		}
+		release <- struct{}{}
+		for _, result := range results {
+			if err := <-result; err != nil {
+				t.Fatalf("fresh reconciliation did not serve concurrent requests: %v", err)
+			}
+		}
+		synctest.Wait()
+		if len(started) != 0 {
+			t.Fatal("concurrent requests did not coalesce into one recheck")
+		}
+		replay := startCNPGIngressWait(t, m, intent, time.Second)
+		nextCheck()
+		synctest.Wait()
+		select {
+		case err := <-replay:
+			t.Fatalf("new request reused the earlier result: %v", err)
+		default:
+		}
+		stop()
+		if err := <-replay; !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("stopped controller authorized delivery: %v", err)
+		}
+		if calls := log.deliveryCalls.Load(); calls != 0 {
+			t.Fatalf("delivery reached Kubernetes credentials or transport %d times", calls)
+		}
+	})
+}
+
+func TestCNPGNetworkDeliveryRequiresExactUnexpiredConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, intent, _, log := networkControllerFixture(t)
+		changed := intent
+		changed.Bindings = slices.Clone(intent.Bindings)
+		changed.Bindings[0].Selector.Version = "v2"
+		other := startCNPGIngressWait(t, m, changed, 40*time.Millisecond)
+		synctest.Wait()
+		m.sweep(t.Context(), store.Address{})
+		if _, ok := m.observed[intent.name()]; !ok {
+			t.Fatal("controller did not confirm the original binding")
+		}
+		if err := <-other; !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("different database version accepted the original confirmation: %v", err)
+		}
+
+		expired := startCNPGIngressWait(t, m, intent, 40*time.Millisecond)
+		synctest.Wait()
+		// Simulate delivery being scheduled after a newer result expired.
+		m.mu.Lock()
+		observation := m.observed[intent.name()]
+		m.sequence++
+		observation.sequence, observation.until = m.sequence, time.Now()
+		m.mu.Unlock()
+		m.publish(intent, observation)
+		if err := <-expired; !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("expired controller confirmation was accepted: %v", err)
+		}
+		if calls := log.deliveryCalls.Load(); calls != 0 {
+			t.Fatalf("delivery reached Kubernetes credentials or transport %d times", calls)
+		}
+	})
 }
 
 func TestCNPGWorkloadNetworkRecoversFromWALWithoutLaunchRequest(t *testing.T) {

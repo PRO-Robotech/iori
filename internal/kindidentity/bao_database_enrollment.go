@@ -287,14 +287,14 @@ func (b databaseEnrollmentClient) ensureDatabaseEnrollmentMount(ctx context.Cont
 		return "", err
 	}
 	configPath := base + mount + "/config"
-	config, err := b.readDatabaseEnrollmentRecord(ctx, reader, configPath)
+	config, err := b.readKVConfig(ctx, reader, configPath)
 	if err != nil {
 		return "", err
 	}
 	if config["cas_required"] == false || config == nil {
 		body := []byte(`{"cas_required":true}`)
 		writeErr := b.write(ctx, configPath, writer, body)
-		config, err = b.readDatabaseEnrollmentRecord(ctx, reader, configPath)
+		config, err = b.readKVConfig(ctx, reader, configPath)
 		if err != nil || config["cas_required"] != true {
 			return "", errors.Join(errors.New("could not confirm CAS for OpenBao database enrollment"), writeErr, err)
 		}
@@ -496,6 +496,9 @@ func (b baoClient) observeDatabaseEnrollment(ctx context.Context, method, token,
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusNoContent {
 		return nil, nil
+	}
+	if method == http.MethodGet && response.StatusCode == http.StatusBadRequest && strings.HasSuffix(path, "/config") && kvUpgradeInProgress(response.Body) {
+		return nil, errKVUpgrade
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("OpenBao database enrollment readback %s returned HTTP %d", path, response.StatusCode)

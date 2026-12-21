@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 // JobObservation projects native Kubernetes fields for the external Job
@@ -69,7 +71,7 @@ func (j *jobJSON) readMetadata(raw []byte, commandAnnotation string) error {
 	if err := readObject(raw, map[string]any{
 		"name": &j.Name, "namespace": &j.Namespace, "uid": &j.UID, "resourceVersion": &j.ResourceVersion,
 		"labels": &j.labels, "annotations": &annotations, "deletionTimestamp": &j.DeletionTimestamp,
-	}); err != nil || !dnsSubdomain(j.Name) || !dnsLabel.MatchString(j.Namespace) ||
+	}); err != nil || !dnsSubdomain(j.Name) || !nameform.OK(j.Namespace) ||
 		!visibleASCII(string(j.UID), 512) || !validVersion(j.ResourceVersion) {
 		return ErrInvalidResponse
 	}

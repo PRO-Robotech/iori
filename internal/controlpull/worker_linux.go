@@ -1,0 +1,139 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package controlpull
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Run maintains up to concurrency worker streams. Each stream the API gives a
+// job is closed after that job. Disconnected workers reconnect without retrying
+// any job. A handler must honor cancellation of its context.
+func Run(ctx context.Context, path string, concurrency int, handle Handler) error {
+	if !validPath(path) || concurrency < 1 || concurrency > maxConnections || handle == nil {
+		return ErrConfiguration
+	}
+	var workers sync.WaitGroup
+	for range concurrency {
+		workers.Go(func() { workLoop(ctx, path, handle) })
+	}
+	workers.Wait()
+	return ctx.Err()
+}
+
+func workLoop(ctx context.Context, path string, handle Handler) {
+	const minBackoff, maxBackoff = 100 * time.Millisecond, 2 * time.Second
+	backoff := minBackoff
+	for ctx.Err() == nil {
+		dialCtx, cancel := context.WithTimeout(ctx, time.Second)
+		conn, err := dial(dialCtx, path)
+		cancel()
+		if err == nil && runJob(ctx, conn, handle) {
+			backoff = minBackoff
+			continue
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, maxBackoff)
+	}
+}
+
+const (
+	confirmAvailable = iota
+	confirmCalling
+	confirmUsed
+	handlerFinished
+)
+
+func runJob(parent context.Context, conn *net.UnixConn, handle Handler) bool {
+	defer conn.Close()
+	if conn.SetDeadline(time.Now().Add(idleTimeout)) != nil {
+		return false
+	}
+	s := startSession(parent, conn, true)
+	defer s.cancel()
+	message, err := s.receive(parent)
+	if err != nil || (message.kind != job && message.kind != jobWithConfirm) {
+		return false
+	}
+	deadline := time.Unix(0, int64(binary.BigEndian.Uint64(message.body[:deadlineSize])))
+	remaining := time.Until(deadline)
+	if remaining <= 0 || remaining > exchangeTimeout || conn.SetDeadline(deadline) != nil {
+		return false
+	}
+	ctx, cancel := context.WithDeadline(s.ctx, deadline)
+	defer cancel()
+	stop := context.AfterFunc(ctx, s.cancel)
+	defer stop()
+	var state atomic.Int32
+	var confirm Confirm
+	if message.kind == jobWithConfirm {
+		confirm = func(call context.Context, value string, digest [32]byte) (string, time.Time, time.Time, error) {
+			if !state.CompareAndSwap(confirmAvailable, confirmCalling) {
+				return "", time.Time{}, time.Time{}, ErrUnavailable
+			}
+			defer state.CompareAndSwap(confirmCalling, confirmUsed)
+			return requestConfirmation(ctx, call, s, value, digest)
+		}
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	response, err := handle(ctx, message.body[deadlineSize:], confirm)
+	if state.Swap(handlerFinished) == confirmCalling || ctx.Err() != nil {
+		return false
+	}
+	kind := byte(result)
+	if err != nil || len(response) > maxResponseSize {
+		kind, response = resultFailed, nil
+	}
+	if writeFrame(conn, kind, response) != nil {
+		return false
+	}
+	// Keep the stream alive until the API receives the result and closes it.
+	_, _ = s.receive(ctx)
+	return true
+}
+
+func requestConfirmation(ctx, call context.Context, s *session, value string, digest [32]byte) (string, time.Time, time.Time, error) {
+	if err := call.Err(); err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	if ctx.Err() != nil || len(value) > maxRequestSize-digestSize {
+		return "", time.Time{}, time.Time{}, ErrUnavailable
+	}
+	stop := context.AfterFunc(call, s.cancel)
+	defer stop()
+	request := make([]byte, 0, digestSize+len(value))
+	request = append(request, digest[:]...)
+	if call.Err() != nil || ctx.Err() != nil || writeFrame(s.conn, confirmRequest, append(request, value...)) != nil {
+		return "", time.Time{}, time.Time{}, ErrUnavailable
+	}
+	message, err := s.receive(ctx)
+	if err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	if err := call.Err(); err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	switch message.kind {
+	case confirmOK:
+		return decodeConfirmation(message.body)
+	case confirmFailed:
+		return "", time.Time{}, time.Time{}, ErrRemote
+	default:
+		s.cancel()
+		return "", time.Time{}, time.Time{}, ErrUnavailable
+	}
+}

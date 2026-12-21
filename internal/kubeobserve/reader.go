@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
@@ -44,7 +45,6 @@ var (
 	ErrInvalidResponse = fmt.Errorf("%w: invalid Kubernetes response or snapshot continuity", ErrUnavailable)
 	ErrLimit           = fmt.Errorf("%w: read budget exceeded", ErrUnavailable)
 
-	dnsLabel  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	dnsName   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 	labelName = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,61}[a-zA-Z0-9])?$`)
 	bearer    = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
@@ -92,7 +92,7 @@ func New(cfg Config) (*Reader, error) {
 }
 
 func newKubernetesClient(cfg Config) (url.URL, *http.Client, error) {
-	if !dnsLabel.MatchString(cfg.Namespace) {
+	if !nameform.OK(cfg.Namespace) {
 		return url.URL{}, nil, ErrInvalidConfig
 	}
 	return newPinnedKubernetesClient(cfg.Origin, cfg.RootCAs, cfg.Credentials, cfg.Timeout)

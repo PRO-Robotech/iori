@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"google.golang.org/grpc"
 	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -65,7 +66,7 @@ type SandboxRelay struct {
 
 func NewSandboxRelay(cfg SandboxRelayConfig) (*SandboxRelay, error) {
 	origin, valid := sandboxStreamOrigin(cfg.StreamOrigin)
-	if !valid || cfg.StreamRoots == nil || cfg.Port == 0 || !dnsLabel.MatchString(cfg.ContainerName) {
+	if !valid || cfg.StreamRoots == nil || cfg.Port == 0 || !nameform.OK(cfg.ContainerName) {
 		return nil, ErrSandboxRelayConfig
 	}
 	provenance, err := NewPodProvenanceReader(cfg.Provenance)

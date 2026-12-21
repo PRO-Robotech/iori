@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"io"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 const (
@@ -31,7 +33,7 @@ type podMetadataWatchEvent struct {
 func readPodMetadataWatchProof(ctx context.Context, source io.Reader, first, last uint64,
 	namespace string, selector map[string]string, originallySelected map[UID]struct{},
 ) error {
-	if first == 0 || first >= last || !dnsLabel.MatchString(namespace) || len(selector) == 0 {
+	if first == 0 || first >= last || !nameform.OK(namespace) || len(selector) == 0 {
 		return ErrInvalidResponse
 	}
 	reader := bufio.NewReaderSize(io.LimitReader(source, maxPodMetadataWatchBytes+1), maxPodMetadataWatchLineBytes+1)

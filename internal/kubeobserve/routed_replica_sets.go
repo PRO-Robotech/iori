@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 type routedReplicaSet struct {
@@ -288,7 +290,7 @@ type routedContainer struct {
 
 func (c *routedContainer) UnmarshalJSON(raw []byte) error {
 	if readObject(raw, map[string]any{"name": &c.Name, "image": &c.Image, "command": &c.Command, "args": &c.Args}) != nil ||
-		!dnsLabel.MatchString(c.Name) || !visibleASCII(c.Image, maxPageBytes) {
+		!nameform.OK(c.Name) || !visibleASCII(c.Image, maxPageBytes) {
 		return ErrInvalidResponse
 	}
 	return nil

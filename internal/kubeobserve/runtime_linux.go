@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -146,7 +147,7 @@ func (r *RuntimeReader) Observe(ctx context.Context, pod Pod, name string) (Runt
 
 func selectedRuntimeContainer(pod Pod, node, name string) (string, time.Time, bool) {
 	if pod.NodeName != node || pod.Ready != ReadyTrue || pod.Phase != PodRunning || pod.DeletionTimestamp != nil ||
-		!dnsSubdomain(pod.Name) || !dnsLabel.MatchString(pod.Namespace) || !dnsLabel.MatchString(name) ||
+		!dnsSubdomain(pod.Name) || !nameform.OK(pod.Namespace) || !nameform.OK(name) ||
 		!visibleASCII(string(pod.UID), 512) || !validVersion(pod.ResourceVersion) {
 		return "", time.Time{}, false
 	}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -67,7 +68,7 @@ type cnpgKindWriterFenceEpoch struct {
 	} `json:"node"`
 }
 
-func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *apiruntime.VaultProjectionAuthorityConfig) error {
+func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *apiruntime.VaultProjectionAuthorityConfig, tasks *controlpull.Queue) error {
 	p := c.CNPGKindWriterFence
 	if p == nil {
 		return nil
@@ -82,10 +83,14 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 	}
 	projection.CNPGKindWriterFence = func(repository *store.Store) (apiruntime.CNPGKindWriterFenceHandlers, error) {
 		listener := projection.Listener.TLSConfig
-		authority, err := p.newAuthority(lifetime, listener, repository)
-		if err != nil {
-			return apiruntime.CNPGKindWriterFenceHandlers{}, err
+		if tasks == nil || repository == nil || listener == nil || len(listener.Certificates) != 1 || listener.ClientAuth != tls.RequireAndVerifyClientCert {
+			return apiruntime.CNPGKindWriterFenceHandlers{}, dborderowner.ErrInvalid
 		}
+		leaf := listener.Certificates[0].Leaf
+		if !validProjectionServer(leaf) {
+			return apiruntime.CNPGKindWriterFenceHandlers{}, dborderowner.ErrDenied
+		}
+		authority := &cnpgKindWriterFenceAuthority{profile: *p, lifetime: lifetime, tasks: tasks, servingPin: sha256.Sum256(leaf.RawSubjectPublicKeyInfo), confirmInterval: repository.ConfirmCNPGKindWriterFence}
 		if p.MigrationObservations {
 			projection.CNPGMigrationReadPeer = authority.migrationReadPeer
 			if p.MigrationBroker {
@@ -125,7 +130,12 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 	return nil
 }
 
-func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, listener *tls.Config, repository *store.Store) (*cnpgKindWriterFenceAuthority, error) {
+func validProjectionServer(leaf *x509.Certificate) bool {
+	return leaf != nil && leaf.VerifyHostname(cnpgKindWriterFenceHost) == nil &&
+		ownerhttp.MatchesPeerURI(leaf, cnpgKindWriterFenceServer) && ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now())
+}
+
+func (p cnpgKindWriterFenceProfile) newFenceController(lifetime context.Context, leaf *x509.Certificate) (*cnpgFenceController, error) {
 	origin, err := ioriclient.NormalizeOrigin(p.APIServer.Origin)
 	server, urlErr := url.Parse(origin)
 	if err != nil || urlErr != nil || origin != p.APIServer.Origin || server.Port() == "" ||
@@ -133,7 +143,7 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 		!jwsv1.ValidJTI(p.AuditEpochUID) || !jwsv1.ValidJTI(p.QualificationPublicUID) || p.AuditEpochUID == p.QualificationPublicUID ||
 		!jwsv1.ValidJTI(p.QualificationClientsUID) || p.QualificationClientsUID == p.AuditEpochUID ||
 		p.QualificationClientsUID == p.QualificationPublicUID || !jwsv1.ValidJTI(p.QualifierUID) ||
-		repository == nil || listener == nil || len(listener.Certificates) != 1 || listener.ClientAuth != tls.RequireAndVerifyClientCert {
+		lifetime == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	address, addrErr := netip.ParseAddr(server.Hostname())
@@ -141,9 +151,7 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 	if addrErr != nil || !address.Is4() || address.IsUnspecified() || pinErr != nil || pin == ([sha256.Size]byte{}) {
 		return nil, dborderowner.ErrInvalid
 	}
-	leaf := listener.Certificates[0].Leaf
-	if leaf == nil || leaf.VerifyHostname(cnpgKindWriterFenceHost) != nil ||
-		!ownerhttp.MatchesPeerURI(leaf, cnpgKindWriterFenceServer) {
+	if !validProjectionServer(leaf) {
 		return nil, dborderowner.ErrDenied
 	}
 	caFile := cnpgKindFenceMount + "kube-ca.crt"
@@ -182,11 +190,11 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 		clear(private)
 		return nil, err
 	}
-	a := &cnpgKindWriterFenceAuthority{profile: p, kubeCAFile: caFile, tokenFile: cnpgKindFenceMount + "token",
+	a := &cnpgFenceController{profile: p, kubeCAFile: caFile, tokenFile: cnpgKindFenceMount + "token",
 		lifetime: lifetime, roots: roots, webhookCA: ca, leaseKey: leaseKey, auditKey: auditKey, captureKey: captureKey, signingKey: private, signingPin: signingPin, servingPin: servingPin, kubePin: pin,
 		kube: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
-		}}, confirmInterval: repository.ConfirmCNPGKindWriterFence}
+		}}, confirmInterval: confirmDuringReconciliation}
 	context.AfterFunc(lifetime, a.stop)
 	return a, nil
 }
@@ -199,7 +207,17 @@ type cnpgKindWriterFenceAdmission struct {
 	SigningPin [sha256.Size]byte
 }
 
+// The serving process owns only the public profile and its central API.
+// All Kubernetes credentials and the operator key live in the controller.
 type cnpgKindWriterFenceAuthority struct {
+	profile         cnpgKindWriterFenceProfile
+	lifetime        context.Context
+	servingPin      [sha256.Size]byte
+	tasks           *controlpull.Queue
+	confirmInterval controlpull.Confirm
+}
+
+type cnpgFenceController struct {
 	profile                         cnpgKindWriterFenceProfile
 	lifetime                        context.Context
 	kubeCAFile, tokenFile           string
@@ -216,7 +234,7 @@ type cnpgKindWriterFenceAuthority struct {
 	fence                           *dbordereffect.CNPGKindWriterFence
 }
 
-func (a *cnpgKindWriterFenceAuthority) stop() {
+func (a *cnpgFenceController) stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.stopped = true
@@ -255,26 +273,16 @@ func (a *cnpgKindWriterFenceAuthority) ServeHTTP(w http.ResponseWriter, r *http.
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	fence, pin, err := a.open(ctx)
-	if err != nil {
+	pin := sha256.Sum256(r.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
+	result, err := a.reconcile(ctx, infrastructureRequest{Operation: controlFence, PeerPin: pin, Query: &packet.Query})
+	if err != nil || result.Fence == nil || result.Fence.Version != 1 || result.Fence.Observation.Query != packet.Query ||
+		len(result.Fence.Signature) != ed25519.SignatureSize || result.Target != pin ||
+		!databaseOwnerPeerIdentity(qualificationCaptureTargetURI, pin, r.TLS) || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
+		ctx.Err() != nil || a.lifetime.Err() != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if !databaseOwnerPeerIdentity(qualificationCaptureTargetURI, pin, r.TLS) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	observation, signature, err := fence.ReadFence(ctx, packet.Query)
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	_, currentPin, err := a.open(ctx)
-	if err != nil || currentPin != pin || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) || ctx.Err() != nil || a.lifetime.Err() != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	body, err := json.Marshal(cnpgKindWriterFenceResponse{Version: 1, Observation: observation, Signature: signature})
+	body, err := json.Marshal(result.Fence)
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -283,7 +291,7 @@ func (a *cnpgKindWriterFenceAuthority) ServeHTTP(w http.ResponseWriter, r *http.
 	_, _ = w.Write(body)
 }
 
-func (a *cnpgKindWriterFenceAuthority) open(ctx context.Context) (*dbordereffect.CNPGKindWriterFence, [sha256.Size]byte, error) {
+func (a *cnpgFenceController) open(ctx context.Context) (*dbordereffect.CNPGKindWriterFence, [sha256.Size]byte, error) {
 	var empty [sha256.Size]byte
 	token, err := a.credentials(ctx)
 	if err != nil {
@@ -358,7 +366,7 @@ func (a *cnpgKindWriterFenceAuthority) open(ctx context.Context) (*dbordereffect
 	return fence, peerPin, nil
 }
 
-func (a *cnpgKindWriterFenceAuthority) credentials(ctx context.Context) (string, error) {
+func (a *cnpgFenceController) credentials(ctx context.Context) (string, error) {
 	raw, err := readMaterial(a.tokenFile, 16<<10, true)
 	if err != nil || ctx.Err() != nil {
 		return "", dborderowner.ErrUnavailable
@@ -389,7 +397,7 @@ type cnpgKindWriterFenceConfigMap struct {
 	} `json:"metadata"`
 }
 
-func (a *cnpgKindWriterFenceAuthority) configMap(ctx context.Context, token, name string) (cnpgKindWriterFenceConfigMap, error) {
+func (a *cnpgFenceController) configMap(ctx context.Context, token, name string) (cnpgKindWriterFenceConfigMap, error) {
 	return readCNPGKindSealedConfigMap(ctx, a.kube, a.profile.APIServer.Origin, token, name)
 }
 

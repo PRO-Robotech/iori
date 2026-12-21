@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -126,7 +127,7 @@ func (r *PodProvenanceReader) readAppsController(ctx context.Context, credential
 	if readObject(metadata, map[string]any{
 		"name": &name, "namespace": &namespace, "uid": &uid, "resourceVersion": &version,
 		"ownerReferences": &owners, "deletionTimestamp": &deleting,
-	}) != nil || !dnsSubdomain(name) || !dnsLabel.MatchString(namespace) ||
+	}) != nil || !dnsSubdomain(name) || !nameform.OK(namespace) ||
 		!visibleASCII(string(uid), 512) || !validVersion(version) || !validOwnerReferences(owners) {
 		return "", nil, ErrInvalidResponse
 	}

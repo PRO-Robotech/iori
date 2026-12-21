@@ -119,14 +119,14 @@ func (b databaseEnrollmentClient) installCNPGMigrationStagingKV(ctx context.Cont
 		return err
 	}
 	configPath := base + mount + "/config"
-	config, err := b.readDatabaseEnrollmentRecord(ctx, token, configPath)
+	config, err := b.readKVConfig(ctx, token, configPath)
 	if err != nil {
 		return err
 	}
 	// OpenBao returns an unconfigured KV v2 mount with its native defaults.
 	if config == nil || config["cas_required"] == false && config["max_versions"] == json.Number("0") && config["delete_version_after"] == "0s" {
 		writeErr := b.write(ctx, configPath, token, []byte(`{"cas_required":true,"max_versions":1,"delete_version_after":"0s"}`))
-		config, err = b.readDatabaseEnrollmentRecord(ctx, token, configPath)
+		config, err = b.readKVConfig(ctx, token, configPath)
 		if err != nil || config == nil {
 			return errors.Join(errors.New("could not confirm the migration staging KV configuration"), writeErr, err)
 		}

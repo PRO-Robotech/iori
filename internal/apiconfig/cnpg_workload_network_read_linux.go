@@ -18,48 +18,40 @@ func (i cnpgNetworkIntent) address() store.Address {
 		ApplicationID: i.Scope.ApplicationID, EnvironmentID: i.Scope.EnvironmentID}
 }
 
-// Delivery can expedite a scan of an address. No desired state, permit,
-// context, credential, callback or DSN crosses this boundary.
+// Delivery can expedite a scan of an address and wait for a publication
+// from a reconciliation that starts after this wait begins.
 func (m *cnpgWorkloadNetwork) awaitIngress(ctx context.Context, intent cnpgNetworkIntent, until time.Time) error {
-	if ctx == nil || ctx.Err() != nil || !time.Now().Before(until) || !intent.valid() || intent.NamespaceUID != m.kube.namespaceUID {
+	if ctx == nil || ctx.Err() != nil || !time.Now().Before(until) || !intent.valid() || intent.NamespaceUID != m.namespaceUID {
 		return dborderowner.ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
-	woken := false
+	deadline, _ := ctx.Deadline()
+	name := intent.name()
+	m.mu.Lock()
+	after := m.sequence
+	m.mu.Unlock()
+	m.notify(intent.address())
 	for {
 		m.mu.Lock()
-		confirmed, changed := m.observed[intent.name()], m.changed
-		m.mu.Unlock()
+		confirmed, changed := m.observed[name], m.changed
 		select {
-		case <-ctx.Done():
-			return dborderowner.ErrUnavailable
-		case <-m.done:
+		case <-m.stopping:
+			m.mu.Unlock()
 			return dborderowner.ErrUnavailable
 		default:
 		}
-		if time.Now().Before(confirmed.until) {
-			current, err := m.readIngress(ctx, intent)
-			if err != nil {
-				return err
-			}
-			m.mu.Lock()
-			stillCurrent := m.observed[intent.name()] == confirmed
-			m.mu.Unlock()
-			if stillCurrent && current.uid == confirmed.uid && current.version == confirmed.version && current.uid != "" &&
-				ctx.Err() == nil && time.Now().Before(confirmed.until) {
-				return nil
-			}
-		}
-		if !woken {
-			m.notify(intent.address())
-			woken = true
+		now := time.Now()
+		current := confirmed.sequence > after && now.Before(confirmed.until) && now.Before(deadline) && ctx.Err() == nil
+		m.mu.Unlock()
+		if current {
+			return nil
 		}
 		select {
 		case <-changed:
 		case <-ctx.Done():
 			return dborderowner.ErrUnavailable
-		case <-m.done:
+		case <-m.stopping:
 			return dborderowner.ErrUnavailable
 		}
 	}
@@ -68,27 +60,7 @@ func (m *cnpgWorkloadNetwork) awaitIngress(ctx context.Context, intent cnpgNetwo
 type cnpgIngressObservation struct {
 	uid, version string
 	until        time.Time
-}
-
-// Read the exact object and the enforcing policy. Only the controller
-// performs the additional admission dry run before opening ingress.
-func (m *cnpgWorkloadNetwork) readIngress(ctx context.Context, intent cnpgNetworkIntent) (cnpgIngressObservation, error) {
-	var none cnpgIngressObservation
-	token, err := m.kube.credentials(ctx)
-	if err != nil || validateCNPGProxyToken(token) != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	if err := m.kube.readGuard(ctx, token, false); err != nil {
-		return none, err
-	}
-	object, found, err := m.kube.read(ctx, token, cnpgNetworkPolicyPath+"/"+intent.name(), intent)
-	if err != nil {
-		return none, err
-	}
-	if !found || len(object.Spec.Ingress) == 0 {
-		return none, nil
-	}
-	return cnpgIngressObservation{uid: object.Metadata.UID, version: object.Metadata.ResourceVersion}, nil
+	sequence     uint64
 }
 
 // Concurrent replicas share a single address hint. The queue is bounded

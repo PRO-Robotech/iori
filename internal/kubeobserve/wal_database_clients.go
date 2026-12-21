@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/gowebpki/jcs"
 )
 
@@ -44,7 +45,7 @@ type KindDatabaseClientsConfig struct {
 // resourceVersion. An explicit withdrawal closes it even after a restart.
 func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig) error {
 	c := cfg.Admission
-	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) ||
+	if !nameform.OK(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) ||
 		(cfg.QualificationCapture || cfg.MigrationIssuer) && (cfg.TemplateIdentity == "" || cfg.ClusterName != "iori-postgres" || c.Namespace != "prt-iori") {
 		return ErrInvalidConfig
 	}

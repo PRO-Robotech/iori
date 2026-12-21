@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 var errNamespaceIdentityMismatch = errors.New("Kubernetes namespace identity mismatch")
@@ -91,7 +93,7 @@ func decodeCoreIdentity(raw []byte, expectedKind string) (coreIdentity, error) {
 		"name": &identity.name, "namespace": &identity.namespace, "uid": &identity.uid,
 		"resourceVersion": &versionOfObject, "deletionTimestamp": &identity.deletionTimestamp,
 	}); err != nil || !dnsSubdomain(identity.name) ||
-		(identity.namespace != "" && !dnsLabel.MatchString(identity.namespace)) ||
+		(identity.namespace != "" && !nameform.OK(identity.namespace)) ||
 		!visibleASCII(string(identity.uid), 512) || !validVersion(versionOfObject) {
 		return coreIdentity{}, ErrInvalidResponse
 	}

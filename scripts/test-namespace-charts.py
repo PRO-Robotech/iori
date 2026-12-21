@@ -1197,12 +1197,43 @@ class NamespaceChartTests(unittest.TestCase):
                                                "caFile": "/var/run/iori/api/backend-servers-ca.crt"})
         pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "iori-api")
-        self.assertEqual([c["name"] for c in pod.get("initContainers", []) + pod["containers"]
-                          if any(m["name"] == "observations" for m in c.get("volumeMounts", []))], ["iori-api"])
-        observed, = [v["projected"] for v in pod["volumes"] if v["name"] == "observations"]
-        self.assertEqual(observed["sources"], [
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
+        api, control = pod["containers"]
+        self.assertEqual(api["name"], "iori-api")
+        self.assertEqual(control["name"], "iori-infrastructure-controller")
+        self.assertEqual(control["image"], api["image"])
+        self.assertEqual(control["args"], ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"])
+        self.assertEqual(control["securityContext"], {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertEqual(control["volumeMounts"], [
+            {"name": "infrastructure-control", "mountPath": "/run/iori/control", "readOnly": True},
+            {"name": "infrastructure-control-input", "mountPath": "/var/run/iori/control-input", "readOnly": True},
+            {"name": "observations", "mountPath": "/var/run/iori/observations", "readOnly": True},
+        ])
+        self.assertIn({"name": "infrastructure-control", "mountPath": "/run/iori/control"}, api["volumeMounts"])
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["infrastructure-control"]["emptyDir"], {"medium": "Memory", "sizeLimit": "1Mi"})
+        self.assertEqual(volumes["infrastructure-control-input"]["projected"], {
+            "defaultMode": 0o440,
+            "sources": [{"configMap": {"name": "iori-api-config", "items": [{"key": "config.json", "path": "config.json"}]}}],
+        })
+        self.assertEqual(volumes["observations"]["projected"]["sources"], [
             {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
             {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}}])
+        self.assertEqual([c["name"] for c in [*pod["initContainers"], *pod["containers"]]
+                          if any(m["name"] == "infrastructure-control" for m in c.get("volumeMounts", []))],
+                         ["iori-api", "iori-infrastructure-controller"])
+        for container in [*pod["initContainers"], *pod["containers"]]:
+            with self.subTest(container=container["name"]):
+                tokens = [source["serviceAccountToken"] for mount in container["volumeMounts"]
+                          for source in volumes[mount["name"]].get("projected", {}).get("sources", [])
+                          if "serviceAccountToken" in source]
+                expected = {"openbao-agent": [{"audience": "iori://kind/iori-reader",
+                                               "expirationSeconds": 600, "path": "token"}],
+                            "iori-infrastructure-controller": [{"expirationSeconds": 600, "path": "token"}]}
+                self.assertEqual(tokens, expected.get(container["name"], []))
         self.assertNotIn(base64.b64encode(b"import-only CA").decode(), json.dumps(list(docs.values())))
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])

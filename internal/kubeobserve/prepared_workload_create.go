@@ -13,6 +13,7 @@ import (
 
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
@@ -36,11 +37,11 @@ func (k PreparedWorkloadCreateKey) Valid() bool {
 	}
 	switch k.Kind {
 	case "Namespace":
-		return k.Namespace == "" && dnsLabel.MatchString(k.Name)
+		return k.Namespace == "" && nameform.OK(k.Name)
 	case "ServiceAccount":
-		return dnsLabel.MatchString(k.Namespace) && jwsv1.ValidApplicationID(k.Name)
+		return nameform.OK(k.Namespace) && jwsv1.ValidApplicationID(k.Name)
 	case "Deployment":
-		return dnsLabel.MatchString(k.Namespace) && jwsv1.ValidEnvironmentID(k.Name)
+		return nameform.OK(k.Namespace) && jwsv1.ValidEnvironmentID(k.Name)
 	default:
 		return false
 	}
@@ -63,9 +64,9 @@ type PreparedWorkloadCreateScope struct {
 
 func (s PreparedWorkloadCreateScope) valid() bool {
 	return jwsv1.ValidID(s.InstallationID) && jwsv1.ValidID(s.ControllerID) &&
-		dnsLabel.MatchString(s.Address.AccountID) && jwsv1.ValidID(s.Address.ProjectID) &&
+		nameform.OK(s.Address.AccountID) && jwsv1.ValidID(s.Address.ProjectID) &&
 		jwsv1.ValidApplicationID(s.Address.ApplicationID) && jwsv1.ValidEnvironmentID(s.Address.EnvironmentID) &&
-		jwsv1.ValidID(s.TargetID) && dnsLabel.MatchString(s.ComponentID) && s.Generation == 1 && s.Revision > 0 &&
+		jwsv1.ValidID(s.TargetID) && nameform.OK(s.ComponentID) && s.Generation == 1 && s.Revision > 0 &&
 		validWorkloadMarker(s.TargetsDigest, "sha256:") && validWorkloadMarker(s.SpecDigest, "sha256:") &&
 		validWorkloadMarker(s.PolicyDigest, "sha256:")
 }
@@ -83,7 +84,7 @@ type PreparedWorkloadCreateActor struct {
 }
 
 func (a PreparedWorkloadCreateActor) valid() bool {
-	return dnsLabel.MatchString(a.Namespace) && dnsSubdomain(a.ServiceAccount) &&
+	return nameform.OK(a.Namespace) && dnsSubdomain(a.ServiceAccount) &&
 		a.Username == "system:serviceaccount:"+a.Namespace+":"+a.ServiceAccount && jwsv1.ValidID(a.UID) &&
 		dnsSubdomain(a.PodName) && jwsv1.ValidJTI(a.PodUID) &&
 		(a.CredentialID == "" || (strings.HasPrefix(a.CredentialID, "JTI=") && jwsv1.ValidJTI(strings.TrimPrefix(a.CredentialID, "JTI="))))

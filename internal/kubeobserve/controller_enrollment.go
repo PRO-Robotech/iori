@@ -23,6 +23,7 @@ import (
 
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -95,8 +96,8 @@ func NewControllerEnrollmentSecretFence(cfg ControllerEnrollmentSecretConfig) (*
 	intent := cfg.Intent
 	issuer, err := ioriclient.NormalizeOrigin(intent.Issuer)
 	if err != nil || issuer != intent.Issuer || !visibleASCII(intent.Audience, 512) || issuer == intent.Audience ||
-		!dnsLabel.MatchString(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) || !genesisUID(cfg.SecretUID) ||
-		!dnsLabel.MatchString(intent.InstallationID) || !dnsLabel.MatchString(intent.KeyName) || intent.Attempt != "" ||
+		!nameform.OK(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) || !genesisUID(cfg.SecretUID) ||
+		!nameform.OK(intent.InstallationID) || !nameform.OK(intent.KeyName) || intent.Attempt != "" ||
 		!kanameAccountID.MatchString(intent.AccountID) || !controllerEnrollmentSAID.MatchString(intent.ServiceAccountID) ||
 		!ownerhttp.ValidPeerURI(intent.PeerURI) {
 		return nil, ErrInvalidConfig
@@ -373,7 +374,7 @@ func DecodeControllerEnrollmentReceipt(raw []byte) (ControllerEnrollmentReceipt,
 	if err != nil || issuer != profile.Issuer || !visibleASCII(profile.Audience, 512) || issuer == profile.Audience ||
 		!ownerhttp.ValidPeerURI(profile.PeerURI) || !kanameAccountID.MatchString(profile.AccountID) ||
 		!controllerEnrollmentSAID.MatchString(profile.ServiceAccountID) || !controllerEnrollmentClientID.MatchString(profile.ClientID) ||
-		receipt.Version != 1 || !dnsLabel.MatchString(receipt.InstallationID) ||
+		receipt.Version != 1 || !nameform.OK(receipt.InstallationID) ||
 		receipt.KeyExpiresAt.IsZero() || receipt.KeyExpiresAt.Location() != time.UTC {
 		return ControllerEnrollmentReceipt{}, ErrInvalidResponse
 	}

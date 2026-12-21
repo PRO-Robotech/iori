@@ -7,11 +7,13 @@
 import argparse
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 PUBLISHER = Path(__file__).resolve().with_name("publish-dockerhub.py")
@@ -63,6 +65,11 @@ elif len(args) == 5 and args[:4] == ["manifest", "get", "--format", "raw-body"]:
         blob = manifests[0] if manifests else None
     else:
         blob = tags.get(ref)
+    if blob is not None and ref == os.environ.get("IORI_TEST_DELAYED_REF"):
+        first_read = directory / "delayed"
+        if not first_read.exists():
+            first_read.touch()
+            blob = None
     if blob is None:
         sys.exit(f'failed to get manifest {ref}: request failed: not found [http 404]: '
                  '{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}')
@@ -92,7 +99,7 @@ class PublishTests(unittest.TestCase):
         blob = DIGESTS[name].removeprefix("sha256:")
         return self.oci_root / name / "blobs" / "sha256" / blob
 
-    def run_publisher(self, *, root=None, publish=True, altered_ref="", denied_ref=""):
+    def run_publisher(self, *, root=None, publish=True, altered_ref="", denied_ref="", delayed_ref=""):
         self.calls.unlink(missing_ok=True)
         command = [sys.executable, "-IB", str(PUBLISHER), str(root or self.oci_root)]
         if publish:
@@ -104,6 +111,7 @@ class PublishTests(unittest.TestCase):
                 "PATH": str(self.directory),
                 "IORI_TEST_REGISTRY": str(self.directory),
                 "IORI_TEST_DENIED_REF": denied_ref,
+                "IORI_TEST_DELAYED_REF": delayed_ref,
                 "IORI_TEST_ALTER_REF": altered_ref,
                 "IORI_TEST_ALTER_BLOB": str(self.manifest_blob("iori-admin")),
             },
@@ -160,6 +168,39 @@ class PublishTests(unittest.TestCase):
         )
         self.assertEqual({call[4] for call in calls}, expected_reads)
         self.assertEqual(self.state.read_text(encoding="utf-8"), remote)
+
+    def test_transient_404_after_copy_retries_reads_only(self):
+        name = "iori-wal-owner"
+        for ref in (TAGS[name], DIGEST_REFS[name]):
+            with self.subTest(ref=ref):
+                self.state.write_text("{}", encoding="utf-8")
+                (self.directory / "delayed").unlink(missing_ok=True)
+                result, calls = self.run_publisher(delayed_ref=ref)
+                self.assert_success(result)
+                writes = [args[-1] for args in calls if args[:2] == ["image", "copy"]]
+                self.assertCountEqual(writes, TAGS.values())
+                start = next(i for i, args in enumerate(calls) if args[:2] == ["image", "copy"] and args[-1] == TAGS[name])
+                reads = [args for args in calls[start + 1:] if args[-1] == ref]
+                self.assertEqual(reads, [["manifest", "get", "--format", "raw-body", ref]] * 2)
+
+    def test_verification_bounds_404_and_propagates_other_errors_immediately(self):
+        verify = runpy.run_path(str(PUBLISHER))["verify_publication"]
+        ref = TAGS["iori-wal-owner"]
+        digest = DIGESTS["iori-wal-owner"]
+        for copied, detail, attempts in (
+            (True, "not found [http 404]", 5),
+            (False, "not found [http 404]", 1),
+            (True, "unauthorized", 1),
+            (True, "request failed: internal error [http 500]", 1),
+        ):
+            failure = subprocess.CompletedProcess([], 1, b"", detail.encode())
+            with self.subTest(detail=detail, copied=copied), mock.patch("time.sleep") as sleep, \
+                    mock.patch("subprocess.run", return_value=failure) as read:
+                with self.assertRaisesRegex(ValueError, "regctl manifest get"):
+                    verify(ref, digest, just_copied=copied)
+                self.assertEqual(read.call_count, attempts)
+                self.assertEqual(sleep.call_args_list, [mock.call(i) for i in (1, 2, 4, 8)][:attempts - 1])
+                self.assertTrue(all(c.args[0][1:3] == ["manifest", "get"] for c in read.call_args_list))
 
     def test_tag_collision_stops_before_any_copy(self):
         collision = TAGS["iori-wal-owner"]

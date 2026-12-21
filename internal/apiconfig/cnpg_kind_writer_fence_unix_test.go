@@ -118,7 +118,7 @@ func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			authority := cnpgKindWriterFenceAuthority{
+			authority := cnpgFenceController{
 				profile: cnpgKindWriterFenceProfile{APIServer: cnpgAuditAPIServerFile{Origin: origin, UID: uid, SPKISHA256: hex.EncodeToString(serverPin[:])},
 					ControlPlaneNode: "iori-control-plane", AuditEpochUID: uid, QualificationPublicUID: peerUID},
 				kubeCAFile: "/test/roots", tokenFile: token, kubePin: kubePin,

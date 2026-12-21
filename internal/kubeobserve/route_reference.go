@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
@@ -70,10 +71,10 @@ func (b RouteReferenceBinding) Valid() bool {
 	account := b.Address.AccountID
 	domain, path, qualified := strings.Cut(b.ControllerName, "/")
 	if !jwsv1.ValidID(b.InstallationID) || strings.ContainsRune(b.InstallationID, '~') ||
-		!dnsLabel.MatchString(account) || !jwsv1.ValidID(b.Address.ProjectID) ||
+		!nameform.OK(account) || !jwsv1.ValidID(b.Address.ProjectID) ||
 		!jwsv1.ValidApplicationID(b.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(b.Address.EnvironmentID) ||
-		!dnsLabel.MatchString(b.ComponentID) || !jwsv1.ValidID(b.RouteID) || !jwsv1.ValidID(b.RouteVersion) ||
-		!dnsLabel.MatchString(b.ListenerName) || !routeReferenceHostname(b.Hostname) ||
+		!nameform.OK(b.ComponentID) || !jwsv1.ValidID(b.RouteID) || !jwsv1.ValidID(b.RouteVersion) ||
+		!nameform.OK(b.ListenerName) || !routeReferenceHostname(b.Hostname) ||
 		!qualified || !dnsSubdomain(domain) || !visibleASCII(path, 253) || len(b.ControllerName) > 253 ||
 		!dnsSubdomain(b.TLSSecretName) || b.BackendProtocol != "http" || b.ServicePort == 0 {
 		return false
@@ -98,7 +99,7 @@ func routeReferenceHostname(hostname string) bool {
 		return false
 	}
 	for _, part := range strings.Split(hostname, ".") {
-		if !dnsLabel.MatchString(part) {
+		if !nameform.OK(part) {
 			return false
 		}
 	}

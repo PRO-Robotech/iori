@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -500,6 +501,99 @@ func TestWALOwnerRejectsMalformedOrOutOfScopeRequests(t *testing.T) {
 			handler.ServeHTTP(w, r)
 			if w.Code != tt.want || w.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("response = %d %s; want %d and no-store", w.Code, w.Body.String(), tt.want)
+			}
+		})
+	}
+}
+
+func TestWALOwnerRequestBodyLimit(t *testing.T) {
+	state := testOwnerTLS(t, newAuthorityTestCA(t))
+	open := testOwnerBody(t, testOwnerPacket(openPhase))
+	atLimit := open + strings.Repeat(" ", maxRequestBytes-len(open))
+	overLimit := atLimit + strings.Repeat(" ", 32)
+	for _, tt := range []struct {
+		name          string
+		body          string
+		contentLength int64
+		alter         func(*http.Request)
+		readError     error
+		wantCode      int
+		wantBody      string
+		wantRead      int
+	}{
+		{
+			name: "declared size exceeds limit", body: overLimit, contentLength: int64(len(overLimit)),
+			wantCode: http.StatusRequestEntityTooLarge, wantBody: "request too large\n",
+		},
+		{
+			name: "stream exceeds limit", body: overLimit, contentLength: -1,
+			wantCode: http.StatusRequestEntityTooLarge, wantBody: "request too large\n", wantRead: maxRequestBytes + 1,
+		},
+		{
+			name: "declared body at limit", body: atLimit, contentLength: maxRequestBytes,
+			wantCode: http.StatusOK, wantRead: maxRequestBytes,
+		},
+		{
+			name: "stream at limit", body: atLimit, contentLength: -1,
+			wantCode: http.StatusOK, wantRead: maxRequestBytes,
+		},
+		{
+			name: "other read error", body: open, contentLength: -1, readError: io.ErrUnexpectedEOF,
+			wantCode: http.StatusBadRequest, wantBody: "invalid WAL request\n", wantRead: len(open),
+		},
+		{
+			name: "authorization precedes body limit", body: overLimit, contentLength: int64(len(overLimit)),
+			alter: func(r *http.Request) { r.TLS = nil }, wantCode: http.StatusForbidden, wantBody: "forbidden\n",
+		},
+		{
+			name: "media type precedes body limit", body: overLimit, contentLength: int64(len(overLimit)),
+			alter:    func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+			wantCode: http.StatusUnsupportedMediaType, wantBody: "unsupported media type\n",
+		},
+		{
+			name: "missing body", alter: func(r *http.Request) { r.Body = nil },
+			wantCode: http.StatusBadRequest, wantBody: "invalid WAL request\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var backendCalled bool
+			handler := mustTestOwner(t, testOwnerConfig(),
+				admissionReaderFunc(func(ctx context.Context, scope string) (Admission, error) {
+					backendCalled = true
+					return stableTestAdmission(ctx, scope)
+				}),
+				streamObserverFunc(func(ctx context.Context, admission Admission) ([]StreamObservation, error) {
+					backendCalled = true
+					return stableTestStream(ctx, admission)
+				}),
+			)
+			source := strings.NewReader(tt.body)
+			var body io.Reader = source
+			if tt.readError != nil {
+				body = io.MultiReader(body, iotest.ErrReader(tt.readError))
+			}
+			r := testOwnerRequest(t.Context(), state, "")
+			r.Body = io.NopCloser(body)
+			r.ContentLength = tt.contentLength
+			if tt.alter != nil {
+				tt.alter(r)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != tt.wantCode || w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("response = %d %q; want %d and no-store", w.Code, w.Body.String(), tt.wantCode)
+			}
+			if tt.wantBody != "" && (w.Body.String() != tt.wantBody || w.Header().Get("Content-Type") != "text/plain; charset=utf-8") {
+				t.Fatalf("error response = %q %q; want plain text %q", w.Header().Get("Content-Type"), w.Body.String(), tt.wantBody)
+			}
+			if tt.wantCode == http.StatusRequestEntityTooLarge && tt.contentLength > maxRequestBytes && w.Header().Get("Connection") != "close" {
+				t.Error("over-limit declared size must close the HTTP/1.1 connection")
+			}
+			if read := len(tt.body) - source.Len(); read != tt.wantRead {
+				t.Errorf("read %d bytes; want %d", read, tt.wantRead)
+			}
+			if backendCalled != (tt.wantCode == http.StatusOK) {
+				t.Errorf("backend called = %t; want %t", backendCalled, tt.wantCode == http.StatusOK)
 			}
 		})
 	}

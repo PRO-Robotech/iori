@@ -11,9 +11,6 @@
 {{- if not $bao.enabled }}
   {{- fail "api.enabled requires api.baoCertificates.enabled and OpenBao Agent" }}
 {{- end }}
-{{- if not (semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version) }}
-  {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
-{{- end }}
 {{- include "iori.validateApiBaoInputs" . }}
 {{- end }}
 {{- include "iori.validateApiPublicFiles" . }}
@@ -69,6 +66,7 @@
   {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
 {{- end }}
 {{- $imageImports := (.Values.kindApplication | default dict).enabled }}
+{{- $infrastructureController := or $cnpgWriterFence $imageImports }}
 {{- if $imageImports }}
   {{- $lanes = append $lanes (dict "name" "image-imports" "port" 18443) }}
 {{- end }}
@@ -222,14 +220,11 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
-            {{- if $imageImports }}
-            - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
+            {{- if $infrastructureController }}
+            - {name: infrastructure-control, mountPath: /run/iori/control}
             {{- end }}
             {{- if $databaseMigration }}
             - {name: database-migration-approval, mountPath: {{ include "iori.apiDatabaseMigrationMount" . }}, readOnly: true}
-            {{- end }}
-            {{- if $cnpgWriterFence }}
-            - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
             {{- end }}
             {{- list $agent.mount | toYaml | nindent 12 }}
             {{- if $cliLogin }}
@@ -263,8 +258,42 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 2
+        {{- if $infrastructureController }}
+        - name: iori-infrastructure-controller
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [infrastructure-controller, --config, /var/run/iori/control-input/config.json]
+          securityContext: {{ $security | toYaml | nindent 12 }}
+          resources:
+            requests: {cpu: 30m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          volumeMounts:
+            - {name: infrastructure-control, mountPath: /run/iori/control, readOnly: true}
+            - {name: infrastructure-control-input, mountPath: /var/run/iori/control-input, readOnly: true}
+            {{- if $cnpgWriterFence }}
+            - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
+            {{- else }}
+            - {name: observations, mountPath: /var/run/iori/observations, readOnly: true}
+            {{- end }}
+        {{- end }}
       volumes:
-        {{- if $imageImports }}
+        {{- if $infrastructureController }}
+        - name: infrastructure-control
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: infrastructure-control-input
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: iori-api-config
+                  items: [{key: config.json, path: config.json}]
+              {{- if $cnpgWriterFence }}
+              - secret:
+                  name: {{ include "iori.apiCNPGKindWriterFenceServerCertificate" . | quote }}
+                  items: [{key: tls.crt, path: server.crt}]
+              {{- end }}
+        {{- end }}
+        {{- if and $imageImports (not $cnpgWriterFence) }}
         - name: observations
           projected:
             defaultMode: 0440
