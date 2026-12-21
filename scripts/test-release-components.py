@@ -1043,6 +1043,16 @@ class ReleaseComponentsFixture(unittest.TestCase):
         return subprocess.run([sys.executable, "-IB", SCRIPTS / script, *arguments],
                               capture_output=True, text=True, check=False)
 
+    def assert_packaged_renderer(self, expected):
+        path = "scripts/render-release-components.py"
+        renderer = self.bundle / path
+        self.assertEqual(renderer.read_bytes(), expected)
+        self.assertEqual(renderer.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.metadata["siteAssets"][path], {
+            "path": path, "sha256": hashlib.sha256(expected).hexdigest(),
+        })
+        return renderer
+
     def render(self, operation=None, *options):
         version = self.metadata["version"]
         if operation is None:
@@ -5726,13 +5736,8 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         )
         endpoints = ("--egress-endpoint", "10.43.0.1:443", "--egress-endpoint", "state:app=reader:8443",
                      "--egress-endpoint", "[fd01::5]:443")
-        package_renderer = self.bundle / "scripts/render-release-components.py"
-        renderer_bytes = (SCRIPTS / package_renderer.name).read_bytes()
-        self.assertEqual(package_renderer.read_bytes(), renderer_bytes)
-        self.assertEqual(package_renderer.stat().st_mode & 0o777, 0o755)
-        self.assertEqual(self.metadata["siteAssets"]["scripts/render-release-components.py"], {
-            "path": "scripts/render-release-components.py", "sha256": hashlib.sha256(renderer_bytes).hexdigest(),
-        })
+        # This fixture was downgraded through v78, the last release before local-only effects.
+        package_renderer = self.assert_packaged_renderer(v78_inputs()["scripts/render-release-components.py"])
         result = subprocess.run([
             sys.executable, "-IB", package_renderer, operation, "--release", self.release,
             "--namespace", "platform", "--image-repository", f"registry.example/{WORKLOAD}", *options, *endpoints,
@@ -6757,6 +6762,15 @@ class LauncherReleaseRendererTest(unittest.TestCase):
 
 
 class ReleaseComponentsV79Test(ReleaseComponentsFixture):
+    def test_v79_renderer_matches_source_and_v78_retains_its_pinned_renderer(self):
+        path = "scripts/render-release-components.py"
+        current = (SCRIPTS.parent / path).read_bytes()
+        self.assert_packaged_renderer(current)
+        archived = v78_inputs()[path]
+        self.assertNotEqual(current, archived)
+        self.downgrade_to_v78()
+        self.assert_packaged_renderer(archived)
+
     def test_v79_retires_remote_execution_without_dropping_native_journals(self):
         self.assertEqual(self.metadata["version"], 79)
         expected = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
