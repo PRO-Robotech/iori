@@ -114,7 +114,7 @@ func (s *Store) CheckRuntime(ctx context.Context) error {
 	return checkRuntime(ctx, s.pool)
 }
 
-func checkRuntime(ctx context.Context, db dbQueryRower) error {
+func checkRuntime(ctx context.Context, db QueryRower) error {
 	const query = `SELECT current_user = session_user
 		AND r.rolcanlogin
 		AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication)

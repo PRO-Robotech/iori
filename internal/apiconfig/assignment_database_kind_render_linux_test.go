@@ -40,6 +40,12 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 		proxy.QualificationIssuer.CentralCapture.Owner.TLS != proxy.MetadataVerifier.TLS {
 		t.Fatal("the rendered profiles enroll different admission or capture material")
 	}
+	if native.Close.SQL.Directory != (Database{
+		DSNFile: "/var/run/iori/database-qualification/qualification-directory.dsn",
+		CAFile:  "/var/run/iori/database-qualification/ca.crt",
+	}) {
+		t.Fatal("the controller offer must use the installed qualification-directory projection")
+	}
 
 	dir := protectedFixtureDir(t)
 	ca, caKey := writeTLSFiles(t, dir)

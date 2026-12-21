@@ -157,7 +157,7 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			}
 			return guard.Confirm(ctx, target, writer)
 		}
-		observations = append(observations, offer.checkComponents(checks.registry, checkCNPG, checks.bao))
+		observations = append(observations, offer.checkComponents(checks.checkOfferRegistry, checkCNPG, checks.bao))
 	}
 	server, err := OpenNativeDatabaseInstallationDirectory(NativeDatabaseInstallationDirectory{
 		InstallationID: cfg.InstallationID, offer: offer,

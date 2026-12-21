@@ -48,9 +48,6 @@ func TestDatabasePublicationActivationsPostgres(t *testing.T) {
 	}
 	reservationFixtureExec(t, admin, "GRANT iori_runtime TO iori_api")
 	api := reservationFixturePool(t, socket, "iori_api", database)
-	if err := CheckDatabasePublicationActivationStorage(ctx, api); err != nil {
-		t.Fatal(err)
-	}
 	wal := reservationFixtureWAL{}
 	address := Address{AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
 		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}

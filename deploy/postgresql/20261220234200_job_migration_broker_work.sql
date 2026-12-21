@@ -199,4 +199,55 @@ $pending$;
 REVOKE ALL ON FUNCTION iori_job_migration_holder_stage.pending(uuid, integer, numeric) FROM PUBLIC;
 GRANT USAGE ON SCHEMA iori_job_migration_holder_stage TO iori_job_migration_read;
 GRANT EXECUTE ON FUNCTION iori_job_migration_holder_stage.pending(uuid, integer, numeric) TO iori_job_migration_read;
+
+-- Authorize the argument in the same statement and snapshot as the operation.
+CREATE FUNCTION iori_job_migration_access.broker(argument numeric) RETURNS numeric
+LANGUAGE plpgsql STABLE STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp
+AS $access$
+BEGIN
+    IF current_user <> session_user OR session_user <> 'iori_api' OR NOT coalesce((
+-- begin catalog predicate
+WITH expected(signature, digest, can_execute, volatile, returns_set) AS (
+    VALUES
+    ('current(iori_job_migration_broker.work,timestamptz,boolean)', '69ed64d98d4aa0b6698c90f03dbb74649d7bebb12ca90ba5201e7071656e1389', false, 's', false),
+    ('submit(jsonb,numeric)', '9844f5133c9bc7d92bcce3afb50e8717444642926e91e0551f88c7b6b98e95dc', true, 'v', false),
+    ('read(jsonb,numeric)', 'd9f47f1a65c1faa86f7213a08171d26c6798d9dc2ad83413083eaffe3f76693f', true, 'v', true),
+    ('claim(uuid,uuid,numeric)', '2b5ee9c35c2d589d1de4b2028bfbe87497acba8d20b0507ff4da0ced38ea77de', true, 'v', true),
+    ('read_claim(jsonb,uuid,uuid,numeric)', '05e49e82fea7b7a1d9195d1902aa3c6d432741c8736d7a1ae153714844dadf35', true, 'v', true),
+    ('complete(jsonb,uuid,uuid,numeric,jsonb)', 'c2b2658769d50ba094625f719eb4a66d0b6e1fab785dd91f18ca799a2ab7e2f2', true, 'v', false)
+)
+SELECT pg_catalog.current_database() = 'iori' AND NOT pg_catalog.pg_is_in_recovery()
+   AND pg_catalog.has_schema_privilege(login.oid, ns.oid, 'USAGE') AND NOT pg_catalog.has_schema_privilege(login.oid, ns.oid, 'CREATE')
+   AND NOT pg_catalog.pg_has_role(login.oid, ns.nspowner, 'MEMBER')
+   AND work.relkind = 'r' AND work.relpersistence = 'p' AND work.relowner = ns.nspowner
+   AND NOT pg_catalog.has_table_privilege(login.oid, work.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+   AND NOT pg_catalog.has_any_column_privilege(login.oid, work.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+   AND (SELECT count(*) FROM pg_catalog.pg_proc WHERE pronamespace = ns.oid) = (SELECT count(*) FROM expected)
+   AND (SELECT count(*) FROM expected e JOIN pg_catalog.pg_proc fn ON fn.pronamespace = ns.oid
+          AND fn.proname || '(' || pg_catalog.replace(pg_catalog.replace(pg_catalog.oidvectortypes(fn.proargtypes),
+              ', ', ','), 'timestamp with time zone', 'timestamptz') || ')' = e.signature
+        WHERE fn.pronamespace = ns.oid AND fn.proowner = ns.nspowner AND fn.prosecdef = e.can_execute AND fn.proisstrict
+          AND fn.provolatile::text = e.volatile AND fn.proretset = e.returns_set AND fn.prokind = 'f'
+          AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+          AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(fn.prosrc, 'UTF8')), 'hex') = e.digest
+          AND pg_catalog.has_function_privilege(login.oid, fn.oid, 'EXECUTE') = e.can_execute
+          AND NOT EXISTS (
+              SELECT FROM pg_catalog.aclexplode(coalesce(fn.proacl, pg_catalog.acldefault('f', fn.proowner))) acl
+              WHERE acl.grantee <> ns.nspowner AND
+                 (NOT e.can_execute OR acl.grantee <> login.oid OR acl.privilege_type <> 'EXECUTE' OR acl.is_grantable))
+       ) = (SELECT count(*) FROM expected)
+FROM pg_catalog.pg_namespace ns
+JOIN pg_catalog.pg_roles owner ON owner.oid = ns.nspowner AND owner.rolname = 'iori_job_migration_owner' AND NOT owner.rolcanlogin
+JOIN pg_catalog.pg_class work ON work.relnamespace = ns.oid AND work.relname = 'work'
+JOIN pg_catalog.pg_roles login ON login.rolname = 'iori_api'
+WHERE ns.nspname = 'iori_job_migration_broker'
+-- end catalog predicate
+    ), false) THEN
+        RAISE EXCEPTION 'migration broker access unavailable' USING ERRCODE = '42501';
+    END IF;
+    RETURN argument;
+END
+$access$;
+REVOKE ALL ON FUNCTION iori_job_migration_access.broker(numeric) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iori_job_migration_access.broker(numeric) TO iori_api;
 COMMIT;

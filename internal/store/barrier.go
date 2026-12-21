@@ -71,7 +71,7 @@ type transitionBarrierEvidence struct {
 
 // CheckBarrierVerifierRole checks the report login's transition proof authority.
 // The same check can be used on a pool or on each replacement connection.
-func CheckBarrierVerifierRole(ctx context.Context, db dbQueryRower, required bool) error {
+func CheckBarrierVerifierRole(ctx context.Context, db QueryRower, required bool) error {
 	query := `SELECT NOT EXISTS (
 		SELECT FROM pg_catalog.pg_roles AS r WHERE r.rolname = 'iori_barrier_verifier'
 			AND pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')

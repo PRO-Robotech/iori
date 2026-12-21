@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -54,27 +53,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "Iori PostgreSQL migrations applied")
 	return 0
-}
-
-// ServeReadiness serves only the completion signal for a migration sidecar.
-func ServeReadiness(ctx context.Context) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	server := &http.Server{
-		Addr:              ":18081",
-		Handler:           mux,
-		ReadHeaderTimeout: 2 * time.Second,
-		WriteTimeout:      2 * time.Second,
-		IdleTimeout:       2 * time.Second,
-	}
-	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
-	defer stop()
-	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
 }
 
 func run(ctx context.Context, dsnFile, caFile string, timeout time.Duration) error {

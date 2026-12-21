@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-func checkMigrationJobObservationFixture(t *testing.T, base *pgxpool.Config, wal *migrationFixtureWAL, writer *CNPGMigrationLeasePostgres,
+func checkMigrationJobObservationFixture(t *testing.T, admin, observer *pgxpool.Pool, base *pgxpool.Config, wal *migrationFixtureWAL, writer *CNPGMigrationLeasePostgres,
 	req CNPGMigrationLeaseRequest,
 ) {
 	t.Helper()
@@ -33,21 +34,14 @@ func checkMigrationJobObservationFixture(t *testing.T, base *pgxpool.Config, wal
 	if err != nil || lease.Phase != CNPGMigrationReserved {
 		t.Fatal("could not reserve the exact Job for the observation", err)
 	}
-	open := func(user string) *pgxpool.Pool {
-		t.Helper()
-		cfg := base.Copy()
-		cfg.ConnConfig.User = user
-		pool, err := pgxpool.NewWithConfig(ctx, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(pool.Close)
-		return pool
+	api := openMigrationFixturePool(t, base, "iori_api")
+	neighbor := openMigrationFixturePool(t, base, "iori_job_migration_neighbor")
+	if err := store.ConfirmMigrationAPIGrants(ctx, observer); err != nil {
+		t.Fatal("controller could not confirm the PostgreSQL observation contract", err)
 	}
-	api, neighbor := open("iori_api"), open("iori_job_migration_neighbor")
 	journal, err := store.NewMigrationJobObservationStore(ctx, api, wal)
 	if err != nil {
-		t.Fatal("the PostgreSQL observation contract was not installed", err)
+		t.Fatal("could not construct the API observation store", err)
 	}
 	if _, err := store.NewMigrationJobObservationStore(ctx, neighbor, wal); !errors.Is(err, store.ErrWALUnavailable) {
 		t.Fatal("neighbor login was admitted", err)
@@ -58,6 +52,7 @@ func checkMigrationJobObservationFixture(t *testing.T, base *pgxpool.Config, wal
 	}{
 		{api, `SELECT nonce FROM iori_job_migration_observation.requests WHERE false`},
 		{neighbor, `SELECT nonce FROM iori_job_migration_observation.read('iori-mvp', NULL::uuid, 1)`},
+		{observer, `SELECT nonce FROM iori_job_migration_observation.read('iori-mvp', NULL::uuid, 1)`},
 	} {
 		var pgErr *pgconn.PgError
 		var nonce string
@@ -133,6 +128,57 @@ func checkMigrationJobObservationFixture(t *testing.T, base *pgxpool.Config, wal
 	wal.reject.Store(false)
 	if got, err := restarted.Read(ctx, nonce); err != nil || got == nil || !bytes.Equal(got.Result, raw) {
 		t.Fatal("could not read the original WAL-confirmed result", err)
+	}
+	const backendPID = `SELECT pg_catalog.pg_backend_pid()`
+	var originalBackend, currentBackend int
+	if err := api.QueryRow(ctx, backendPID).Scan(&originalBackend); err != nil {
+		t.Fatal(err)
+	}
+	// Change only the body. Its signature, owner, search path and ACL stay
+	// intact, including on the already connected API backend.
+	var original string
+	if err := admin.QueryRow(ctx, `SELECT pg_catalog.pg_get_functiondef(
+		'iori_job_migration_observation.read(text,uuid,numeric)'::regprocedure)`).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	changedBody := strings.Replace(original, "SELECT r.*", "SELECT /* changed */ r.*", 1)
+	if original == changedBody {
+		t.Fatal("observation body fixture did not change")
+	}
+	for _, change := range []struct{ remove, restore string }{
+		{changedBody, original},
+		{"GRANT SELECT ON iori_job_migration_observation.requests TO iori_api",
+			"REVOKE SELECT ON iori_job_migration_observation.requests FROM iori_api"},
+		{"GRANT EXECUTE ON FUNCTION iori_job_migration_observation.read(text, uuid, numeric) TO PUBLIC",
+			"REVOKE EXECUTE ON FUNCTION iori_job_migration_observation.read(text, uuid, numeric) FROM PUBLIC"},
+		{"REVOKE EXECUTE ON FUNCTION iori_job_migration_access.observation(text) FROM iori_api",
+			"GRANT EXECUTE ON FUNCTION iori_job_migration_access.observation(text) TO iori_api"},
+		{"REVOKE EXECUTE ON FUNCTION iori_job_migration_observation.read(text, uuid, numeric) FROM iori_api",
+			"GRANT EXECUTE ON FUNCTION iori_job_migration_observation.read(text, uuid, numeric) TO iori_api"},
+		{"REVOKE USAGE ON SCHEMA iori_job_migration_observation FROM iori_api",
+			"GRANT USAGE ON SCHEMA iori_job_migration_observation TO iori_api"},
+	} {
+		if _, err := admin.Exec(ctx, change.remove); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ConfirmMigrationAPIGrants(ctx, observer); !errors.Is(err, store.ErrWALUnavailable) {
+			t.Fatalf("controller accepted observation grant drift after %q: %v", change.remove, err)
+		}
+		if _, err := store.NewMigrationJobObservationStore(ctx, api, wal); err != nil {
+			t.Fatalf("constructor checked observation grants after %q: %v", change.remove, err)
+		}
+		if got, err := restarted.Read(ctx, nonce); got != nil || !errors.Is(err, store.ErrWALUnavailable) {
+			t.Fatalf("existing API session accepted %q: %v", change.remove, err)
+		}
+		if _, err := admin.Exec(ctx, change.restore); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := api.QueryRow(ctx, backendPID).Scan(&currentBackend); err != nil || originalBackend != currentBackend {
+		t.Fatalf("grant revocation checks changed the API backend from %d to %d: %v", originalBackend, currentBackend, err)
+	}
+	if err := store.ConfirmMigrationAPIGrants(ctx, observer); err != nil {
+		t.Fatal("controller could not confirm the restored observation contract", err)
 	}
 	if issued, err := writer.ConfirmIssued(ctx, lease, 991); err != nil || issued.Phase != CNPGMigrationIssued {
 		t.Fatal("could not move the lease to its next version", err)

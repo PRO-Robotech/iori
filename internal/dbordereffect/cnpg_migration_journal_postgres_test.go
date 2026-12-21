@@ -88,7 +88,7 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 			return
 		}
 		if createdRoles {
-			if _, err := cluster.Exec(clean, `DROP ROLE iori_api, iori_job_migration_neighbor,
+			if _, err := cluster.Exec(clean, `DROP ROLE iori_api, iori_job_migration_neighbor, iori_db_order_scope_directory,
 				iori_job_migration, iori_job_migration_reader, iori_job_migration_owner,
 				iori_job_migration_runtime, iori_job_migration_read`); err != nil {
 				t.Errorf("clean up migration roles: %v", err)
@@ -103,12 +103,13 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
         REVOKE ALL ON DATABASE iori FROM public;
         CREATE ROLE iori_api LOGIN IN ROLE iori_runtime;
         CREATE ROLE iori_job_migration_neighbor LOGIN IN ROLE iori_runtime;
+        CREATE ROLE iori_db_order_scope_directory LOGIN NOINHERIT;
         CREATE ROLE iori_job_migration_owner NOLOGIN;
         CREATE ROLE iori_job_migration_runtime NOLOGIN;
         CREATE ROLE iori_job_migration_read NOLOGIN;
         CREATE ROLE iori_job_migration LOGIN IN ROLE iori_job_migration_runtime;
         CREATE ROLE iori_job_migration_reader LOGIN IN ROLE iori_job_migration_read;
-        GRANT CONNECT ON DATABASE iori TO iori_runtime, iori_job_migration_runtime, iori_job_migration_read;
+        GRANT CONNECT ON DATABASE iori TO iori_runtime, iori_job_migration_runtime, iori_job_migration_read, iori_db_order_scope_directory;
         GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_runtime;
     `, pgx.QueryExecModeSimpleProtocol)
 	if err != nil {
@@ -157,21 +158,26 @@ func cnpgMigrationJournalFixtureSQL(t *testing.T) string {
         COMMIT;`
 }
 
-func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *pgxpool.Config, wal *migrationFixtureWAL, request CNPGMigrationLeaseRequest) {
+func openMigrationFixturePool(t *testing.T, base *pgxpool.Config, user string) *pgxpool.Pool {
+	t.Helper()
+	config := base.Copy()
+	config.ConnConfig.User = user
+	pool, err := pgxpool.NewWithConfig(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin, observer *pgxpool.Pool, base *pgxpool.Config, wal *migrationFixtureWAL, request CNPGMigrationLeaseRequest) {
 	t.Helper()
 	ctx := t.Context()
-	open := func(user string) *pgxpool.Pool {
-		t.Helper()
-		config := base.Copy()
-		config.ConnConfig.User = user
-		pool, err := pgxpool.NewWithConfig(ctx, config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(pool.Close)
-		return pool
+	api := openMigrationFixturePool(t, base, "iori_api")
+	neighbor := openMigrationFixturePool(t, base, "iori_job_migration_neighbor")
+	if err := store.ConfirmMigrationAPIGrants(ctx, observer); err != nil {
+		t.Fatal("controller could not confirm the API lease contract", err)
 	}
-	api, neighbor := open("iori_api"), open("iori_job_migration_neighbor")
 	read, err := NewCNPGMigrationAPILeaseReader(ctx, api, wal)
 	if err != nil {
 		t.Fatal("API exact lease readback is unavailable after bootstrap", err)
@@ -230,7 +236,7 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 	}{
 		{api, `SELECT lease_version FROM iori_job_migration.read_lease($1::jsonb)`},
 		{api, `SELECT version FROM iori_job_migration.leases WHERE request = $1::jsonb`},
-		{open("iori_job_migration_reader"), `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`},
+		{openMigrationFixturePool(t, base, "iori_job_migration_reader"), `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`},
 	} {
 		if err := check.pool.QueryRow(ctx, check.sql, raw).Scan(&version); pgfault.Classify(err).SQLState != "42501" {
 			t.Fatal("API readback changed permissions on an adjacent lane", err)
@@ -247,6 +253,10 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 		t.Fatal(err)
 	}
 	for _, change := range []struct{ apply, restore string }{
+		{"REVOKE USAGE ON SCHEMA iori_job_migration_api FROM iori_api",
+			"GRANT USAGE ON SCHEMA iori_job_migration_api TO iori_api"},
+		{"REVOKE EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) FROM iori_api",
+			"GRANT EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) TO iori_api"},
 		{"GRANT EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) TO PUBLIC",
 			"REVOKE EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) FROM PUBLIC"},
 		{"ALTER FUNCTION iori_job_migration_api.read_lease(jsonb) SET search_path TO pg_catalog",
@@ -257,12 +267,21 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 		if _, err := admin.Exec(ctx, change.apply); err != nil {
 			t.Fatal(err)
 		}
+		if err := store.ConfirmMigrationAPIGrants(ctx, observer); !errors.Is(err, store.ErrWALUnavailable) {
+			t.Fatalf("controller accepted lease contract drift after %q: %v", change.apply, err)
+		}
+		if _, err := NewCNPGMigrationAPILeaseReader(ctx, api, wal); err != nil {
+			t.Fatalf("constructor queried the lease contract after %q: %v", change.apply, err)
+		}
 		if got, err := read(ctx, request); got.Valid() || !errors.Is(err, dborderowner.ErrUnavailable) {
 			t.Fatalf("an existing API connection accepted contract drift: %v", err)
 		}
 		if _, err := admin.Exec(ctx, change.restore); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := store.ConfirmMigrationAPIGrants(ctx, observer); err != nil {
+		t.Fatal("controller could not confirm the restored API lease contract", err)
 	}
 }
 
@@ -383,14 +402,23 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	if got, err := r.ReadLease(ctx, q); err != nil || got.Phase != CNPGMigrationRetired || got.Version != 4 || got.LoginOID != 71 {
 		t.Fatal("retired read", err)
 	}
+	observer := openMigrationFixturePool(t, writeCfg, "iori_db_order_scope_directory")
+	var hasMigrationUsage bool
+	const migrationUsage = `SELECT EXISTS (
+		SELECT FROM pg_catalog.pg_namespace
+		WHERE nspname IN ('iori_job_migration', 'iori_job_migration_api', 'iori_job_migration_observation', 'iori_job_migration_access', 'iori_job_migration_broker')
+		  AND pg_catalog.has_schema_privilege(current_user, oid, 'USAGE'))`
+	if err := observer.QueryRow(ctx, migrationUsage).Scan(&hasMigrationUsage); err != nil || hasMigrationUsage {
+		t.Fatal("controller fixture must have no access to the migration schemas", err)
+	}
 	t.Run("central API can only confirm a complete lease", func(t *testing.T) {
-		checkCNPGMigrationAPILeaseFixture(t, admin, writeCfg, wal, q)
+		checkCNPGMigrationAPILeaseFixture(t, admin, observer, writeCfg, wal, q)
 	})
 	t.Run("central Job witness follows the exact lease and WAL generation", func(t *testing.T) {
-		checkMigrationJobObservationFixture(t, writeCfg, wal, w, request(947))
+		checkMigrationJobObservationFixture(t, admin, observer, writeCfg, wal, w, request(947))
 	})
 	t.Run("broker intent survives delivery retry and closes before drain", func(t *testing.T) {
-		checkMigrationBrokerWorkFixture(t, writeCfg, wal, w, request(948))
+		checkMigrationBrokerWorkFixture(t, admin, observer, writeCfg, wal, w, request(948))
 	})
 	_, err = w.Reserve(ctx, q)
 	check(err, denied)

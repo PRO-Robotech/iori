@@ -57,12 +57,26 @@ func TestScopeDirectoryEnrollmentAPIPostgres(t *testing.T) {
 	t.Cleanup(pool.Close)
 	api, err := NewScopeEnrollmentDirectory(scope.InstallationID, pool, wal)
 	providerTestError(t, err, nil)
-	providerTestError(t, api.CheckRuntime(ctx), nil)
-	providerTestError(t, api.CheckWitnessRuntime(ctx), nil)
+	directory := f.pool(scopeDirectoryLogin)
+	checkGrants := func(want error) {
+		t.Helper()
+		providerTestError(t, observeDirectoryReadiness(ctx, directory, wal, confirmEnrollmentAPIGrants), want)
+	}
+	checkGrants(nil)
 	const listFunction = "iori_db_order.list_scope_directory_enrollment_candidates(text,text,text,text,text,integer)"
 	f.exec(f.dba, "REVOKE EXECUTE ON FUNCTION "+listFunction+" FROM iori_api")
-	providerTestError(t, api.CheckRuntime(ctx), ErrUnavailable)
+	checkGrants(ErrUnavailable)
 	f.exec(f.dba, "GRANT EXECUTE ON FUNCTION "+listFunction+" TO iori_api")
+	checkGrants(nil)
+	for _, sig := range []string{
+		"iori_db_order.lookup_scope_directory_enrollment(text,text,text,text,text)",
+		"iori_db_order.lock_scope_enrollment_witness_pair(text,text,text,text,text,uuid)",
+	} {
+		f.exec(f.dba, "REVOKE EXECUTE ON FUNCTION "+sig+" FROM iori_api")
+		checkGrants(ErrUnavailable)
+		f.exec(f.dba, "GRANT EXECUTE ON FUNCTION "+sig+" TO iori_api")
+		checkGrants(nil)
+	}
 
 	allocate := func(t *testing.T, scope Scope) ScopeEnrollment {
 		t.Helper()

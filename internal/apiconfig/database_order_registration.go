@@ -28,11 +28,9 @@ type DatabaseRegistrationRuntime struct {
 	Kaname KanameAuthorities
 	IAM    KanameScopedPeer
 	Model  kanameregistry.ModelPin
-	// On a shared installation this checks provisioning capacity before
-	// the first spec. Binding reads still use the exact scoped provider.
-	Probe dborderowner.DatabaseProviderProbe
-	// Shared installations read the last local SQL-directory observation.
-	offerReady      func(context.Context) error
+	// On a shared installation the writer checks the order registry, WAL,
+	// catalog and provisioning capacity before the first spec.
+	Probe           dborderowner.DatabaseProviderProbe
 	Workloads       []dbordereffect.DatabaseComponentProfile
 	ResolveWorkload DatabaseMetadataWorkloadResolver
 }
@@ -44,7 +42,7 @@ type DatabaseMetadataWorkloadResolver func(context.Context, workloaddelivery.Sco
 
 func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
 	r := cfg.Registered
-	if cfg.Registry.EnvironmentScoped && (r == nil || cfg.ResolveScope == nil || cfg.Registry.Vault.Namespace != "" || r.offerReady == nil || r.Probe == nil) {
+	if cfg.Registry.EnvironmentScoped && (r == nil || cfg.ResolveScope == nil || cfg.Registry.Vault.Namespace != "") {
 		return false
 	}
 	if r == nil {
@@ -58,7 +56,7 @@ func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
 		return r.ResolveWorkload == nil && r.Probe != nil && len(r.Workloads) > 0
 	}
 	registry := cfg.Registry
-	return r.ResolveWorkload != nil && (r.Probe != nil) == cfg.Registry.EnvironmentScoped && (r.offerReady != nil) == cfg.Registry.EnvironmentScoped && len(r.Workloads) == 0 &&
+	return r.ResolveWorkload != nil && (r.Probe != nil) == cfg.Registry.EnvironmentScoped && len(r.Workloads) == 0 &&
 		cfg.Database == (Database{}) && cfg.Issue == nil && registry.Scope.Address == (store.Address{}) &&
 		registry.ClusterID == "" && registry.NamespaceUID == "" && registry.VaultPathPrefix == ""
 }

@@ -81,7 +81,7 @@ func Open(ctx context.Context, configuration *pgxpool.Config, cfg Config, wal st
 		return nil, ErrInvalid
 	}
 	return openRegistry(ctx, configuration, cfg, wal, func(ctx context.Context, conn *pgx.Conn) error {
-		return checkRegistryRole(ctx, conn, cfg.Scope, false)
+		return authorizeRegistrySession(ctx, conn, cfg.Scope, false)
 	})
 }
 
@@ -97,7 +97,7 @@ func OpenMetadataReader(ctx context.Context, configuration *pgxpool.Config, cfg 
 	}
 	cfg.VerifyAdmission, cfg.VerifyResources, cfg.VerifyPublication = nil, nil, nil
 	registry, err := openRegistry(ctx, configuration, cfg, wal, func(ctx context.Context, conn *pgx.Conn) error {
-		return checkRegistryRole(ctx, conn, cfg.Scope, true)
+		return authorizeRegistrySession(ctx, conn, cfg.Scope, true)
 	})
 	if err != nil {
 		return nil, err
@@ -148,52 +148,10 @@ func openRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config
 	return &Store{config: cfg, pool: pool, wal: wal}, nil
 }
 
-func checkRegistryRole(ctx context.Context, conn *pgx.Conn, scope Scope, metadataOnly bool) error {
-	const query = `SELECT current_user = session_user
-		AND pg_catalog.pg_has_role(session_user,
-			(CASE WHEN $6::boolean THEN 'iori_db_order_metadata' ELSE 'iori_db_order_runtime' END)::pg_catalog.name, 'USAGE')
-		AND pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'USAGE')
-		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-		AND iori_db_order.scope_matches($1,$2,$3,$4,$5)
-		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
-			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
-			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
-				OR role.rolname IN ('pg_database_owner','pg_read_all_data','pg_write_all_data','pg_read_server_files','pg_write_server_files','pg_execute_server_program')
-				OR role.rolname = 'iori_openbao_lease_manager'
-				OR ($6 AND role.rolname IN ('iori_db_order_runtime', 'iori_db_order_effect_runtime'))
-				OR pg_catalog.has_schema_privilege(role.oid, 'iori_db_order', 'CREATE')
-				OR pg_catalog.has_table_privilege(role.oid, 'iori_db_order.runtime_scopes', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
-				OR pg_catalog.has_any_column_privilege(role.oid, 'iori_db_order.runtime_scopes', 'SELECT, INSERT, UPDATE')))
-		AND (SELECT count(*) = 3 AND bool_and(rel.relkind = 'r' AND rel.relpersistence = 'p'
-			AND rel.relrowsecurity AND rel.relforcerowsecurity
-			AND pg_catalog.has_table_privilege(session_user, rel.oid, 'SELECT')
-			AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
-				WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
-				AND (role.oid = rel.relowner OR pg_catalog.has_table_privilege(role.oid, rel.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
-					OR pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'UPDATE')
-					OR ($6 AND pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'INSERT'))))
-			AND (SELECT count(*) FILTER (WHERE p.polname <> 'scoped_qualification') = 2
-				AND bool_and(p.polpermissive AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
-					'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
-				AND ((p.polname = 'scoped_runtime' AND p.polcmd = '*'
-					AND p.polroles = ARRAY[('iori_db_order_runtime'::pg_catalog.regrole)::oid]
-					AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
-				OR (p.polname = 'scoped_metadata' AND p.polcmd = 'r'
-					AND p.polroles = ARRAY[('iori_db_order_metadata'::pg_catalog.regrole)::oid] AND p.polwithcheck IS NULL)
-				OR (rel.relname = 'orders' AND (` + qualificationPolicy + `))))
-				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = rel.oid))
-			FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
-			WHERE ns.nspname = 'iori_db_order' AND rel.relname IN ('orders','resources','publications'))
-		AND (NOT $6 OR NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel
-			JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
-			CROSS JOIN pg_catalog.pg_roles AS role
-			WHERE ns.nspname = 'iori_db_order' AND rel.relkind IN ('r', 'p', 'v', 'm', 'f')
-				AND rel.relname NOT IN ('orders','resources','publications')
-				AND pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
-				AND (role.oid = rel.relowner OR pg_catalog.has_table_privilege(role.oid, rel.oid, 'DELETE, TRUNCATE, TRIGGER')
-					OR pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'SELECT, INSERT, UPDATE'))))
-		AND NOT pg_catalog.has_column_privilege(session_user, 'iori_db_order.orders', 'accepted_at', 'INSERT')
-		AND NOT pg_catalog.has_column_privilege(session_user, 'iori_db_order.publications', 'published_at', 'INSERT')`
+// PostgreSQL authorizes this session against the requested scope. Use the
+// current transaction so an activation and its read share one WAL snapshot.
+func authorizeRegistrySession(ctx context.Context, conn *pgx.Conn, scope Scope, metadataOnly bool) error {
+	const query = `SELECT iori_db_order.authorize_scope($1,$2,$3,$4,$5,$6)`
 	var allowed bool
 	if err := conn.QueryRow(ctx, query, append(scopeArgs(scope), metadataOnly)...).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable

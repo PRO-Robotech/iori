@@ -129,7 +129,7 @@ func openDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMet
 			dispatch.preflight, err = dborderowner.NewEnvironmentOffers(dborderowner.EnvironmentOfferConfig{
 				InstallationID: routes.InstallationID, DeclarationPeers: readers.clients.declarations,
 				CheckSubject: readers.clients.iam.CheckSubject, Registered: readers.clients.environment,
-				Ready: readers.registered.offerReady, Probe: readers.registered.Probe,
+				Probe: readers.registered.Probe,
 			})
 			if err != nil {
 				return nil, nil, err

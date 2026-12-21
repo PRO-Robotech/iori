@@ -55,7 +55,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
 
 OpenBao Agent получает независимые ключи предпосылок, курсоров и дайджестов Vault и записывает их в память Pod. Cert-manager получает TLS-пары через Issuer OpenBao. API и мигратор используют отдельные пары и DSN без пароля. Доверенные CA и параметры PostgreSQL проецируются при запуске.
 
-В каждом Pod API запускается `iori-migrate` с тем же образом по digest. Он применяет миграции и закрывает PostgreSQL-подключение. Затем он отвечает на внутреннюю проверку готовности kubelet и остаётся в Pod до его остановки. Если миграция завершится ошибкой, kubelet перезапустит sidecar. API запустится после успешной стартовой проверки.
+В каждом Pod API `iori-migrate` запускается как обычный init-контейнер с тем же digest образа, что у API. Он подключается к PostgreSQL по TLS под ролью `iori_migrate`, применяет SQL-миграции и завершается. Если подключение или миграция не удались, kubelet повторяет запуск init-контейнера. Основной контейнер API запускается после успешного завершения миграции. Сетевым доступом управляет контроллер. Мигратор не обращается к Kubernetes API и не обслуживает HTTP-запросы.
 
 Профиль монтирует публичный дескриптор CheckRegistration из пакета чарта. В `runtime.kanameAuthorities` укажите путь `/var/run/iori/api/kaname-api.pb`, SHA-256 из `contracts.kanameRegistration.sha256` в `release.json` и полный Git SHA установленного Kaname из `PROVENANCE` его Helm-архива.
 

@@ -21,20 +21,40 @@ const scopeDirectoryLogin = "iori_db_order_scope_directory"
 // it from its own authorities. A zero expiry indicates a denied scope.
 type ScopeDirectoryConfirm func(context.Context, Scope) (time.Time, error)
 
-// ConfirmScopeDirectoryReadiness verifies the directory login and the
-// primary WAL boundary without resolving a tenant role or exposing records.
-// A new Environment gets its role pair only after its first assignment.
-func ConfirmScopeDirectoryReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) error {
+// ConfirmScopeDirectoryReadiness observes the directory login, the API grants
+// and the primary WAL boundary without resolving a tenant role. The controller
+// supplies the extra catalog checks for enabled features in the same WAL snapshot.
+func ConfirmScopeDirectoryReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority,
+	extra ...func(context.Context, store.QueryRower) error,
+) error {
+	checks := []func(context.Context, store.QueryRower) error{confirmEnrollmentAPIGrants, store.ConfirmDatabaseAPIGrants}
+	return observeDirectoryReadiness(ctx, db, wal, append(checks, extra...)...)
+}
+
+// The standalone directory has no central API. The installed offer always
+// includes both groups of API grants on this same restricted connection.
+func observeDirectoryReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority, grants ...func(context.Context, store.QueryRower) error) error {
 	if ctx == nil || db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeDirectoryLogin || db.ConnConfig.Password != "" || wal == nil {
 		return ErrInvalid
 	}
-	registry, err := openRegistry(ctx, db, Config{}, wal, checkScopeDirectoryRole)
+	registry, err := openRegistry(ctx, db, Config{}, wal, authorizeDirectorySession)
 	if err != nil {
 		return ErrUnavailable
 	}
 	defer registry.Close()
-	primary, flush := store.CheckWALReadiness(ctx, registry.pool, wal)
-	if primary != nil || flush != nil || ctx.Err() != nil {
+	err = store.WithWAL(ctx, registry.pool, wal, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		var allowed bool
+		if err := tx.QueryRow(ctx, `SELECT iori_db_order.directory_authorized()`).Scan(&allowed); err != nil || !allowed {
+			return false, ErrUnavailable
+		}
+		for _, observe := range grants {
+			if observe == nil || observe(ctx, tx) != nil {
+				return false, ErrUnavailable
+			}
+		}
+		return true, nil
+	})
+	if err != nil || ctx.Err() != nil {
 		return ErrUnavailable
 	}
 	return nil
@@ -66,7 +86,7 @@ func resolveScopeDirectory(ctx context.Context, db *pgxpool.Config, scope Scope,
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	registry, err := openRegistry(ctx, db, Config{}, wal, checkScopeDirectoryRole)
+	registry, err := openRegistry(ctx, db, Config{}, wal, authorizeDirectorySession)
 	if err != nil {
 		return noPair, noLogin, err
 	}
@@ -148,29 +168,12 @@ func confirmScopeDirectory(ctx context.Context, scope Scope, confirm ScopeDirect
 	}
 }
 
-func checkScopeDirectoryRole(ctx context.Context, conn *pgx.Conn) error {
+// Only the authenticated login can see its own TLS client certificate in
+// pg_stat_ssl. PostgreSQL enforces the directory ACL inside each lookup.
+func authorizeDirectorySession(ctx context.Context, conn *pgx.Conn) error {
 	const query = `SELECT session_user = $1 AND current_user = session_user
 		AND (pg_catalog.inet_client_addr() IS NULL OR EXISTS (SELECT FROM pg_catalog.pg_stat_ssl AS connection
-			WHERE connection.pid = pg_catalog.pg_backend_pid() AND connection.ssl AND connection.client_dn IS NOT NULL))
-		AND EXISTS (SELECT FROM pg_catalog.pg_roles AS role WHERE role.rolname = session_user AND role.rolcanlogin
-			AND NOT (role.rolinherit OR role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication)
-			AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS membership
-				WHERE role.oid IN (membership.member, membership.roleid)))
-		AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE, TEMPORARY')
-		AND pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'USAGE')
-		AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname !~ '^pg_'
-			AND pg_catalog.has_schema_privilege(session_user, ns.oid, 'CREATE'))
-		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-		AND (SELECT count(*) = 1 AND pg_catalog.bool_and(fn.prosecdef AND
-				fn.proowner = 'iori_db_order_scope_provider'::pg_catalog.regrole AND
-				fn.oid = 'iori_db_order.lookup_scope_directory(text,text,text,text,text)'::pg_catalog.regprocedure)
-			FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
-			WHERE ns.nspname = 'iori_db_order' AND pg_catalog.has_function_privilege(session_user, fn.oid, 'EXECUTE'))
-		AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
-			WHERE ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND rel.relkind IN ('r', 'p', 'v', 'm', 'f')
-			AND pg_catalog.has_schema_privilege(session_user, ns.oid, 'USAGE')
-			AND (pg_catalog.has_any_column_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
-				OR pg_catalog.has_table_privilege(session_user, rel.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')))`
+			WHERE connection.pid = pg_catalog.pg_backend_pid() AND connection.ssl AND connection.client_dn IS NOT NULL))`
 	var allowed bool
 	if err := conn.QueryRow(ctx, query, scopeDirectoryLogin).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable

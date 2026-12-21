@@ -69,11 +69,12 @@ func WALOperationFromContext(ctx context.Context) (name string, started time.Tim
 	return operation.name, operation.started
 }
 
-type dbQueryRower interface {
+// QueryRower is the read-only query surface shared by a pool and a WAL transaction.
+type QueryRower interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func sampleSession(ctx context.Context, db dbQueryRower, checkLocalFlush bool) (databaseSession, error) {
+func sampleSession(ctx context.Context, db QueryRower, checkLocalFlush bool) (databaseSession, error) {
 	const projection = `WITH sample AS MATERIALIZED (
 		SELECT CASE WHEN NOT pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_current_wal_insert_lsn() END AS lsn
 	)
@@ -110,7 +111,7 @@ func sampleSession(ctx context.Context, db dbQueryRower, checkLocalFlush bool) (
 // flushLocalWAL advances an unflushed prefix on the same primary and backend.
 // The empty marker can wake the physical sender. Confirmation still requires
 // independent proof of the original boundary on the remote standby.
-func flushLocalWAL(ctx context.Context, db dbQueryRower, session databaseSession) error {
+func flushLocalWAL(ctx context.Context, db QueryRower, session databaseSession) error {
 	const query = `SELECT CASE
 		WHEN pg_catalog.pg_is_in_recovery() THEN false
 		WHEN pg_catalog.pg_backend_pid() <> $2

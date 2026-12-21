@@ -125,10 +125,6 @@ func (r *databaseOfferReadiness) failLocked(attempt *databaseOfferAttempt) {
 	}
 }
 
-func (r *databaseOfferReadiness) refresh(ctx context.Context, check func(context.Context) (time.Time, error)) {
-	r.observe(ctx, r.begin(false), check)
-}
-
 func (r *databaseOfferReadiness) observe(ctx context.Context, attempt *databaseOfferAttempt, check func(context.Context) (time.Time, error)) bool {
 	const minimumInterval = 750 * time.Millisecond
 	bounded, cancel := context.WithDeadline(ctx, attempt.started.Add(dborderowner.DatabaseProviderProbeLifetime))
@@ -163,14 +159,6 @@ func (r *databaseOfferReadiness) observe(ctx context.Context, attempt *databaseO
 		})
 	}
 	return true
-}
-
-func (r *databaseOfferReadiness) run(ctx context.Context, check func(context.Context) (time.Time, error), renew func(context.Context)) {
-	checks := []func(context.Context) (time.Time, error){check}
-	if renew == nil {
-		checks = append(checks, check, check)
-	}
-	r.runWithOverlap(ctx, checks, renew)
 }
 
 // Each check has its own slot and cannot overlap with itself. Only the first
@@ -238,30 +226,5 @@ func (r *databaseOfferReadiness) runWithOverlap(ctx context.Context, checks []fu
 		if timer != nil {
 			timer.Stop()
 		}
-	}
-}
-
-// Bound the proxy's provider observation by the local directory proof as
-// well. The provider transport and its request binding stay per scope.
-func (r *databaseOfferReadiness) boundProbe(probe dborderowner.DatabaseProviderProbe) dborderowner.DatabaseProviderProbe {
-	return func(ctx context.Context, scope dborderowner.Scope, class string) (time.Time, error) {
-		localUntil, err := r.read(ctx)
-		if err != nil {
-			return time.Time{}, err
-		}
-		ctx, cancel := context.WithDeadline(ctx, localUntil)
-		defer cancel()
-		until, err := probe(ctx, scope, class)
-		if err != nil {
-			return time.Time{}, err
-		}
-		currentUntil, err := r.read(ctx)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if currentUntil.Before(until) {
-			until = currentUntil
-		}
-		return until, nil
 	}
 }

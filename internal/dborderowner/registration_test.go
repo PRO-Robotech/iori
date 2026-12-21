@@ -460,13 +460,13 @@ func TestRegisteredDatabaseOfferBracketsProviderWithBothPermissions(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			offers := &databaseOffers{policy: policy, ready: func(context.Context) error {
+			probe := withMetadataOfferReadiness(func(context.Context) error {
 				events = append(events, "wal")
 				if tc.failWAL {
 					return ErrUnavailable
 				}
 				return nil
-			}, probe: func(_ context.Context, scope Scope, class string) (time.Time, error) {
+			}, func(_ context.Context, scope Scope, class string) (time.Time, error) {
 				events = append(events, "probe")
 				if scope != cfg.Scope || class != q.Class {
 					t.Fatal("provider probed the wrong installation, Environment or class")
@@ -481,7 +481,8 @@ func TestRegisteredDatabaseOfferBracketsProviderWithBothPermissions(t *testing.T
 				default:
 					return expiry, nil
 				}
-			}}
+			})
+			offers := &databaseOffers{policy: policy, probe: probe}
 			got, err := offers.CheckDatabaseOffer(t.Context(), q)
 			if !errors.Is(err, tc.wantErr) || got.Available != tc.want || !slices.Equal(events, tc.events) ||
 				(tc.want && !got.ExpiresAt.Equal(expiry)) || (!tc.want && !got.ExpiresAt.IsZero()) {

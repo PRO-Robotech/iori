@@ -110,6 +110,9 @@ func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 		})
 	}
 
+	const authorize = "iori_db_order.authorize_scope(text,text,text,text,text,boolean)"
+	const authorizeExecute = "EXECUTE ON FUNCTION " + authorize
+	const authorizeAlter = "ALTER FUNCTION " + authorize
 	for _, test := range []struct {
 		name, change, restore string
 	}{
@@ -138,15 +141,70 @@ func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 			change:  "REVOKE INSERT ON iori_db_order.scope_provider_pairs FROM iori_db_order_scope_provider",
 			restore: "GRANT INSERT ON iori_db_order.scope_provider_pairs TO iori_db_order_scope_provider",
 		},
+		{
+			name:    "scope authorization signature is missing",
+			change:  authorizeAlter + " RENAME TO former_authorize_scope",
+			restore: "ALTER FUNCTION iori_db_order.former_authorize_scope(text,text,text,text,text,boolean) RENAME TO authorize_scope",
+		},
+		{
+			name:    "scope authorization runs with definer rights",
+			change:  authorizeAlter + " SECURITY DEFINER",
+			restore: authorizeAlter + " SECURITY INVOKER",
+		},
+		{
+			name:    "scope authorization has a different search path",
+			change:  authorizeAlter + " RESET search_path",
+			restore: authorizeAlter + " SET search_path = pg_catalog, pg_temp",
+		},
+		{
+			name:    "writer cannot use the registry schema",
+			change:  "REVOKE USAGE ON SCHEMA iori_db_order FROM iori_db_order_runtime",
+			restore: "GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_runtime",
+		},
+		{
+			name:    "reader cannot use the registry schema",
+			change:  "REVOKE USAGE ON SCHEMA iori_db_order FROM iori_db_order_metadata",
+			restore: "GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_metadata",
+		},
+		{
+			name:    "writer cannot authorize a scope",
+			change:  "REVOKE " + authorizeExecute + " FROM iori_db_order_runtime",
+			restore: "GRANT " + authorizeExecute + " TO iori_db_order_runtime",
+		},
+		{
+			name:    "reader cannot authorize a scope",
+			change:  "REVOKE " + authorizeExecute + " FROM iori_db_order_metadata",
+			restore: "GRANT " + authorizeExecute + " TO iori_db_order_metadata",
+		},
+		{
+			name:    "PUBLIC can use the registry schema",
+			change:  "GRANT USAGE ON SCHEMA iori_db_order TO PUBLIC",
+			restore: "REVOKE USAGE ON SCHEMA iori_db_order FROM PUBLIC",
+		},
+		{
+			name:    "PUBLIC can execute scope authorization",
+			change:  "GRANT " + authorizeExecute + " TO PUBLIC",
+			restore: "REVOKE " + authorizeExecute + " FROM PUBLIC",
+		},
+		{
+			name:    "registrar can execute scope authorization",
+			change:  "GRANT " + authorizeExecute + registrarGrant,
+			restore: "REVOKE " + authorizeExecute + registrarRevoke,
+		},
+		{
+			name:    "writer can delegate scope authorization",
+			change:  "GRANT " + authorizeExecute + " TO iori_db_order_runtime WITH GRANT OPTION",
+			restore: "REVOKE GRANT OPTION FOR " + authorizeExecute + " FROM iori_db_order_runtime",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f.exec(f.dba, test.change)
 			t.Cleanup(func() { f.exec(f.dba, test.restore) })
 			check(t, privilegePhase)
 		})
+		check(t, "")
 	}
 
-	check(t, "")
 	for _, relation := range []string{"scope_provider_pairs", "runtime_scopes", "runtime_scope_retirements"} {
 		if count := f.rows(relation); count != 0 {
 			t.Errorf("readiness wrote %d rows to %s", count, relation)

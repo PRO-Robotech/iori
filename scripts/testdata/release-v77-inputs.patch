@@ -1,5 +1,5 @@
 diff --git a/deploy/iori/README.md b/deploy/iori/README.md
-index 5562bf9acef70d7f2840ddf03492466f181cd88e..e3623aad7845a68fba334042933ea3ddffaf4beb 100644
+index 5562bf9acef70d7f2840ddf03492466f181cd88e..607da3f6099289f3c5446045bd76410088a87f7c 100644
 --- a/deploy/iori/README.md
 +++ b/deploy/iori/README.md
 @@ -5,8 +5,8 @@
@@ -47,6 +47,15 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..e3623aad7845a68fba334042933ea3dd
 +Проверки установки и ограничений доступа находятся в [тестах полного релиза](../../scripts/test-namespace-charts.py), [сетевых проверках](../../scripts/test-kind-database-install-network.py) и [тестах профилей WAL](tests/unified_wal.py).
 
  Эксплуатационный профиль `production` требует копию в отдельном домене отказа. Для восстановленной базы требуются ограждение прежнего primary и подтверждение сохранённого префикса WAL. Издатель связывает решение с UID записи и CNPG Cluster, удостоверениями и адресами двух Ready Pod, идентификатором системы PostgreSQL и timeline. Он проверяет TLS-удостоверение WAL-клиента, живой sender и receiver на одном физическом слоте и достижение границы flush на standby. Порядок сверки линии WAL описан в файле репозитория `docs/product/production/postgresql-authority.md` · [Привязка CNPG](../postgresql/wal-admission-mvp.md#физическая-реплика-внутри-cloudnativepg)
+
+@@ -47,7 +55,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
+
+ OpenBao Agent получает независимые ключи предпосылок, курсоров и дайджестов Vault и записывает их в память Pod. Cert-manager получает TLS-пары через Issuer OpenBao. API и мигратор используют отдельные пары и DSN без пароля. Доверенные CA и параметры PostgreSQL проецируются при запуске.
+
+-В каждом Pod API запускается `iori-migrate` с тем же образом по digest. Он применяет миграции и закрывает PostgreSQL-подключение. Затем он отвечает на внутреннюю проверку готовности kubelet и остаётся в Pod до его остановки. Если миграция завершится ошибкой, kubelet перезапустит sidecar. API запустится после успешной стартовой проверки.
++В каждом Pod API `iori-migrate` запускается как обычный init-контейнер с тем же digest образа, что у API. Он подключается к PostgreSQL по TLS под ролью `iori_migrate`, применяет SQL-миграции и завершается. Если подключение или миграция не удались, kubelet повторяет запуск init-контейнера. Основной контейнер API запускается после успешного завершения миграции. Сетевым доступом управляет контроллер. Мигратор не обращается к Kubernetes API и не обслуживает HTTP-запросы.
+
+ Профиль монтирует публичный дескриптор CheckRegistration из пакета чарта. В `runtime.kanameAuthorities` укажите путь `/var/run/iori/api/kaname-api.pb`, SHA-256 из `contracts.kanameRegistration.sha256` в `release.json` и полный Git SHA установленного Kaname из `PROVENANCE` его Helm-архива.
 
 @@ -55,13 +63,19 @@ OpenBao Agent получает независимые ключи предпос
 
@@ -25162,10 +25171,10 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..563c65b3234aeafd02ed913324de055a
 -Для пакета, у которого SHA-256 файла `SHA256SUMS` равен `bf771b4a1815349958156ddb7294e163542a2067f830ffee3792b0594138d9a3`, ранее проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. В том прогоне было 59 сертификатов и 17 слушателей API и proxy.
 +Инвентарь закрепляет роль каждого сертификата, ожидаемый SAN и выходной Secret. Сертификатам двух издателей образов задано назначение `CodeSigning`. Для подписей API, контроллера, proxy и Kaname действуют отдельные проверки подписи и открытого ключа. Для TLS компоненты сверяют CA и ожидаемое имя или URI. [Профили выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml)
 diff --git a/docs/deployment/kubernetes-readback.md b/docs/deployment/kubernetes-readback.md
-index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..209c205668891aa6aafb969cabfc7b4a364a92ed 100644
+index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..23c30033b65f88857d05d8e9957e0eb8bea45295 100644
 --- a/docs/deployment/kubernetes-readback.md
 +++ b/docs/deployment/kubernetes-readback.md
-@@ -1,17 +1,40 @@
+@@ -1,17 +1,48 @@
  # Чтение фактического состояния Deployment
 
 +В штатном профиле Kind `iori-infrastructure-controller` читает состояние Kubernetes. `iori-proxy` получает подтверждения через Iori API. Ниже описаны их проверки и интерфейсы отдельных адаптеров для площадок со своей поставкой. Готовность подтверждается для точной ревизии в конкретной установке. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон наблюдения](../../deploy/iori/templates/_workload-observation.tpl)
@@ -25185,15 +25194,15 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..209c205668891aa6aafb969cabfc7b4a
 +Инфраструктурный контроллер сам выводит Kubernetes-селектор из выбранного окружения. Он выбирает готовые Pod для поиска записи допуска, сверяет Deployment и ReplicaSet со всеми репликами, подтверждает UID узла и проверяет остановку при нуле реплик. Для проверки файлов доставки он выводит имя неизменяемого ConfigMap из SHA-256 конфигурации и CA, сверяет их содержимое и возвращает только результат сравнения. При пересоздании Namespace, Deployment или ServiceAccount прежняя привязка становится непригодной.
 +
 +Между замерами контроллер проверяет неизменность выбранных Pod по версиям коллекции. Для разрыва до восьми версий он читает точные снимки, при большем разрыве использует WATCH метаданных. На эту проверку отведено до семи секунд и ещё до секунды на передачу запроса и ответа. В API уходят только сведения о составе и состоянии реплик. Тела Pod и файлы ConfigMap остаются в контроллере. В объединённом профиле `iori-proxy` не получает через RBAC права `get`, `list` или `watch` для Namespace, ServiceAccount, Deployment, ReplicaSet, Pod и ConfigMap.
-+
-+### Подтверждение Pod перед выдачей данных
-+
-+Для Deployment прокси проверяет подпись записи допуска CREATE, для Job — запись о допущенном запуске и актуальность его назначения. Прокси передаёт в Iori API идентификаторы владельца и Pod, отпечаток итогового CREATE и описание утверждённого запуска без значений секретов. В запросе нет токена Kubernetes, тела Pod или произвольного пути к API. Профиль разрешает `native-jobs` только при включённых Job.
 
 -Читатель доступен внутри `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений. При запросе прокси берёт точный UID Deployment из подтверждённого снимка в `iori-postgres`. Он сверяет Namespace аккаунта, Deployment окружения и ServiceAccount приложения с Kubernetes. Если ограждение закрыто, есть незавершённая запись или снимок изменился во время чтения, прокси возвращает, что состояние подтвердить не удалось.
-+Контроллер читает конкретный Pod, проверяет его форму, UID Namespace, ServiceAccount и связь с владельцем. Для Deployment он также подтверждает цепочку ReplicaSet и Deployment. Проверка охватывает Pod в фазе `Pending`, которому нужны данные для запуска. Ответ содержит только результат сопоставления. Несовпадение, ошибка чтения или истечение срока запроса останавливают выдачу. Прямого чтения Kubernetes в обход контроллера при ошибке нет.
++### Подтверждение Pod перед выдачей данных
 
 -Для чтения используются отдельная роль PostgreSQL `iori_workload_fence_reader` и проецируемый токен ServiceAccount прокси с правом `get` на Namespace, Deployment и ServiceAccount. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
++Для Deployment прокси проверяет подпись записи допуска CREATE, для Job — запись о допущенном запуске и актуальность его назначения. Прокси передаёт в Iori API идентификаторы владельца и Pod, отпечаток итогового CREATE и описание утверждённого запуска без значений секретов. В запросе нет токена Kubernetes, тела Pod или произвольного пути к API. Профиль разрешает `native-jobs` только при включённых Job.
++
++Контроллер читает конкретный Pod, проверяет его форму, UID Namespace, ServiceAccount и связь с владельцем. Для Deployment он также подтверждает цепочку ReplicaSet и Deployment. Проверка охватывает Pod в фазе `Pending`, которому нужны данные для запуска. Ответ содержит только результат сопоставления. Несовпадение, ошибка чтения или истечение срока запроса останавливают выдачу. Прямого чтения Kubernetes в обход контроллера при ошибке нет.
++
 +В профилях guard и наблюдения нет подключения к Kubernetes. Для аутентификации через `TokenReview` чарт передаёт профиль API и проецируемый на 600 секунд токен в том `workload-delivery` того же процесса `iori-proxy`. Разделение файлов внутри одного контейнера не изолирует его полномочия. Ограничение операций задаёт RBAC. Право на данные по-прежнему определяет Kaname для федеративного ServiceAccount приложения. У реплик с одним ServiceAccount общие права. UID Pod связывает предъявленный токен с конкретным допущенным запуском.
 
  Для `deployment.managedAcl` контроллер ACL читает декларацию через свой существующий mTLS-клиент `runtime`. Приватный `POST /v1/read-workload-vault-target` проверяет зарегистрированную область workload и `targetId` в `workloadEnrollments`. Iori перепроверяет регистрацию Kaname и текущую ревизию назначения. Доверенный клиент получает каноническую декларацию только своего закреплённого Environment, сверяет её дайджест и выбирает зарегистрированный компонент. Допуск субъекта workload к значениям по-прежнему решается через проверку конкретных привязок в Kaname.
@@ -25206,21 +25215,28 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..209c205668891aa6aafb969cabfc7b4a
 +
 +В `prt-iori` право `get` на конкретный TLS Secret выдаётся ServiceAccount `iori-api` через Role с `resourceNames`. Только контейнер `iori-infrastructure-controller` в Pod API монтирует API-токен и два JWT с разными аудиториями. Для списка ключей используется `iori://kind/iori-database-binding-probe`, для данных — `iori://kind/iori-database-data-probe`. Каждый JWT действует 600 секунд. Роли одного назначения не принимают второй JWT. Все контейнеры Pod используют один ServiceAccount, поэтому разделение томов ограничивает доставку токенов, а RBAC действует на весь ServiceAccount. Если выдача остановилась, проверяйте регистрацию заказа, доступ контроллера к именованному Secret и состояние публикации в OpenBao. Не выводите токены или приватные ключи при диагностике.
 +
++### Доступность заказа PostgreSQL
++
++В профиле Kind за доступность услуги отвечает `iori-controller`. Он проверяет подключение регистратора и роли реестра, состояние CNPG, настройки OpenBao и права API в PostgreSQL. Для чтения каталога используется уже выданный сертификат `iori_database_qualification_directory` и логин `iori_db_order_scope_directory`. Контроллер не получает ключ `iori_api` или доступ к строкам журналов миграции. Права каталога и функций API он сверяет в одной транзакции `REPEATABLE READ READ ONLY` с подтверждением WAL. Для регистратора используется отдельное подключение со своим подтверждением WAL.
++
++Прокси запрашивает опубликованный результат для зарегистрированного окружения. Код HTTP 503 означает, что положительного результата сейчас нет или срок его действия истёк. При диагностике проверьте состояние контроллера, подключение регистратора и каталога, доступность primary и подтверждение WAL. Контроллер автоматически возобновит выдачу после успешной сверки. Прокси сохраняет проверки прав пользователя в Kaname до и после запроса.
++
++API не опрашивает системный каталог при открытии журналов миграции. PostgreSQL проверяет полномочия в том же SQL-операторе, который читает аренду, передаёт наблюдение Job или выполняет запрос брокера. Функции `iori_job_migration_access` выполняются с правами вызывающего. Отзыв доступа действует и на ранее открытом соединении. Контроллер использует те же условия из закреплённого SQL чарта. В SQL первичной инициализации изменены функции доступа. Для этого кандидата нужна новая база, созданная родительским чартом на чистом стенде.
++
  ### Обнаружение приложений для ACL-контроллера
 
  Для динамического профиля укажите `vaultProjectionAuthority.nativeWorkloads` в конфигурации API. Закрепите `callerUri` выделенного клиента ACL-контроллера, `controllerSubjectId` выделенной учётки Kaname и профиль доставки. В `fence` укажите TLS-материалы читателя API с URI из `proxy.fence.readers.api` и ожидаемый URI сервера прокси.
-@@ -26,27 +49,13 @@ ACL-контроллер собирает окружения одного при
+@@ -26,27 +57,13 @@ ACL-контроллер собирает окружения одного при
 
  `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
 
 -Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. В `slot` укажите точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приклада равно ID приложения. В качестве Kubernetes-учётных данных адаптера используйте отдельный проецируемый токен с аудиторией kube-apiserver. Выдайте адаптеру `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
+-
+-## Установка из пакета v32
 +Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. `slot` содержит точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приложения равно ID приложения. Профиль RBAC ограничивает отдельный проецируемый токен правами `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
 
--## Установка из пакета v32
-+## Контракт отдельного адаптера
-
 -Опубликуйте OCI-образ `iori-adapter` из проверенного пакета с сохранением digest. В `config.json` задайте адрес listener `0.0.0.0:8443`, путь `/var/run/iori/kubernetes-identity/token` для `kubernetes.tokenFile` и пути к доверенным материалам под `/var/run/iori/kubernetes`. Укажите DNS-имя Service в SAN сертификата адаптера. Включите в сертификат отдельный URI удостоверения. Параметр `--peer` указывает точный namespace и метку Pod Iori API для входящей NetworkPolicy. Подставьте те же имена Namespace, ServiceAccount и Deployment, которые закреплены в конфигурации слота.
-+Отдельный процесс требует собственной поставки площадки через Helm или непрерывную сверку. Её входы включают закреплённый digest `iori-adapter`, отдельный ServiceAccount, Service, NetworkPolicy и привязки RBAC для одного физического слота. `config.json` использует `0.0.0.0:8443`, путь проецируемого токена `/var/run/iori/kubernetes-identity/token` и материалы под `/var/run/iori/kubernetes`. Сертификат содержит DNS SAN Service и отдельный URI. Входящая NetworkPolicy ограничена точным namespace и метками Pod Iori API.
++## Контракт отдельного адаптера
 
 -```bash
 -kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_READBACK_SECRET" \
@@ -25235,13 +25251,14 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..209c205668891aa6aafb969cabfc7b4a
 -kubectl apply -f kubernetes-readback-k8s.json
 -kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --timeout=2m
 -```
--
++Отдельный процесс требует собственной поставки площадки через Helm или непрерывную сверку. Её входы включают закреплённый digest `iori-adapter`, отдельный ServiceAccount, Service, NetworkPolicy и привязки RBAC для одного физического слота. `config.json` использует `0.0.0.0:8443`, путь проецируемого токена `/var/run/iori/kubernetes-identity/token` и материалы под `/var/run/iori/kubernetes`. Сертификат содержит DNS SAN Service и отдельный URI. Входящая NetworkPolicy ограничена точным namespace и метками Pod Iori API.
+
 -Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, Deployment и пары RBAC. Используйте операторский namespace, где право создавать Pod принадлежит администрации площадки. Задайте отдельное имя адаптера для каждого физического слота. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт создайте новую установку адаптера. После переключения удалите прежние привязки и ServiceAccount, чтобы отозвать выданные права.
 +В namespace аккаунта адаптер отбирает Pod и ReplicaSet по меткам и владельцу. Приёмка проверяет отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт поставка закрепляет новую идентичность и отзывает прежние привязки после переключения.
 
  Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 
-@@ -64,30 +73,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
+@@ -64,30 +81,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
 
  ## Источник статуса Deployment без маршрута
 
@@ -26970,6 +26987,132 @@ index 32f16b0a8cd91f9620322e03ca32cd2f3ee641dd..d551df57b05e95939cff2ec940ac0f3e
 +    TO iori_db_order_qualification;
 
  COMMIT;
+diff --git a/internal/dborderowner/schema.sql b/internal/dborderowner/schema.sql
+index d996efad77d73a702b6518633e12b726758c8500..ec885c94d893c2411ee574f24feb4a9ecdb2345c 100644
+--- a/internal/dborderowner/schema.sql
++++ b/internal/dborderowner/schema.sql
+@@ -368,11 +368,69 @@ CREATE POLICY scoped_metadata ON iori_db_order.resources FOR SELECT TO iori_db_o
+ CREATE POLICY scoped_metadata ON iori_db_order.publications FOR SELECT TO iori_db_order_metadata
+     USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+
++-- Authorize one authenticated registry session for exactly one scope.
++-- This is evaluated with the caller's rights even when the same connection
++-- is reused after changes to role membership or row security.
++CREATE FUNCTION iori_db_order.authorize_scope(
++    target_installation text, target_account text, target_project text, target_application text, target_environment text,
++    metadata_only boolean
++) RETURNS boolean
++LANGUAGE sql STABLE STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp
++AS $authority$
++    SELECT current_user = session_user
++            AND pg_catalog.pg_has_role(session_user,
++                (CASE WHEN metadata_only::boolean THEN 'iori_db_order_metadata' ELSE 'iori_db_order_runtime' END)::pg_catalog.name, 'USAGE')
++            AND pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'USAGE')
++            AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
++            AND iori_db_order.scope_matches($1,$2,$3,$4,$5)
++            AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
++                WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
++                AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
++                    OR role.rolname IN ('pg_database_owner','pg_read_all_data','pg_write_all_data','pg_read_server_files','pg_write_server_files','pg_execute_server_program')
++                    OR role.rolname = 'iori_openbao_lease_manager'
++                    OR (metadata_only AND role.rolname IN ('iori_db_order_runtime', 'iori_db_order_effect_runtime'))
++                    OR pg_catalog.has_schema_privilege(role.oid, 'iori_db_order', 'CREATE')
++                    OR pg_catalog.has_table_privilege(role.oid, 'iori_db_order.runtime_scopes', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
++                    OR pg_catalog.has_any_column_privilege(role.oid, 'iori_db_order.runtime_scopes', 'SELECT, INSERT, UPDATE')))
++            AND (SELECT count(*) = 3 AND bool_and(rel.relkind = 'r' AND rel.relpersistence = 'p'
++                AND rel.relrowsecurity AND rel.relforcerowsecurity
++                AND pg_catalog.has_table_privilege(session_user, rel.oid, 'SELECT')
++                AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
++                    WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
++                    AND (role.oid = rel.relowner OR pg_catalog.has_table_privilege(role.oid, rel.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
++                        OR pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'UPDATE')
++                        OR (metadata_only AND pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'INSERT'))))
++                AND (SELECT count(*) FILTER (WHERE p.polname <> 'scoped_qualification') = 2
++                    AND bool_and(p.polpermissive AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
++                        'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
++                    AND ((p.polname = 'scoped_runtime' AND p.polcmd = '*'
++                        AND p.polroles = ARRAY[('iori_db_order_runtime'::pg_catalog.regrole)::oid]
++                        AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
++                    OR (p.polname = 'scoped_metadata' AND p.polcmd = 'r'
++                        AND p.polroles = ARRAY[('iori_db_order_metadata'::pg_catalog.regrole)::oid] AND p.polwithcheck IS NULL)
++                    OR (rel.relname = 'orders' AND (p.polname = 'scoped_qualification' AND p.polcmd = 'r'
++                        AND p.polroles = ARRAY[pg_catalog.to_regrole('iori_db_order_qualification')::oid] AND p.polwithcheck IS NULL))))
++                    FROM pg_catalog.pg_policy AS p WHERE p.polrelid = rel.oid))
++                FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
++                WHERE ns.nspname = 'iori_db_order' AND rel.relname IN ('orders','resources','publications'))
++            AND (NOT metadata_only OR NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel
++                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
++                CROSS JOIN pg_catalog.pg_roles AS role
++                WHERE ns.nspname = 'iori_db_order' AND rel.relkind IN ('r', 'p', 'v', 'm', 'f')
++                    AND rel.relname NOT IN ('orders','resources','publications')
++                    AND pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
++                    AND (role.oid = rel.relowner OR pg_catalog.has_table_privilege(role.oid, rel.oid, 'DELETE, TRUNCATE, TRIGGER')
++                        OR pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'SELECT, INSERT, UPDATE'))))
++            AND NOT pg_catalog.has_column_privilege(session_user, 'iori_db_order.orders', 'accepted_at', 'INSERT')
++            AND NOT pg_catalog.has_column_privilege(session_user, 'iori_db_order.publications', 'published_at', 'INSERT');
++$authority$;
++
+ REVOKE ALL ON SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
+ REVOKE ALL ON ALL TABLES IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
+ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
+ GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_runtime, iori_db_order_metadata;
+ GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text),
++    iori_db_order.authorize_scope(text, text, text, text, text, boolean),
+     iori_db_order.runtime_scope_matches(text, text, text, text, text) TO iori_db_order_runtime, iori_db_order_metadata;
+ GRANT SELECT ON iori_db_order.orders, iori_db_order.resources, iori_db_order.publications TO iori_db_order_runtime, iori_db_order_metadata;
+ GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, request_id,
+diff --git a/internal/dborderowner/scope_directory.sql b/internal/dborderowner/scope_directory.sql
+index 557da336815bc83fd26d63a944ea4f04a582fa17..55e978654f1023329c1b9492b3b4cdbd3e07a73a 100644
+--- a/internal/dborderowner/scope_directory.sql
++++ b/internal/dborderowner/scope_directory.sql
+@@ -22,6 +22,38 @@ BEGIN
+ END
+ $directory$;
+
++-- This predicate never reads tenant data. The controller calls it before
++-- advertising PostgreSQL. Both versions of the lookup also apply it to the
++-- authenticated login, independently of any previous successful offer.
++CREATE FUNCTION iori_db_order.directory_authorized() RETURNS boolean
++LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp
++AS $allowed$
++    SELECT session_user = 'iori_db_order_scope_directory'
++            AND EXISTS (SELECT FROM pg_catalog.pg_roles AS role WHERE role.rolname = session_user AND role.rolcanlogin
++                AND NOT (role.rolinherit OR role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication)
++                AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS membership
++                    WHERE role.oid IN (membership.member, membership.roleid)))
++            AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE, TEMPORARY')
++            AND pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'USAGE')
++            AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname !~ '^pg_'
++                AND pg_catalog.has_schema_privilege(session_user, ns.oid, 'CREATE'))
++            AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
++            AND (SELECT count(*) = 2 AND pg_catalog.bool_and(
++                    fn.proowner = 'iori_db_order_scope_provider'::pg_catalog.regrole
++                    AND ((fn.prosecdef AND fn.oid = pg_catalog.to_regprocedure('iori_db_order.lookup_scope_directory(text,text,text,text,text)'))
++                        OR (NOT fn.prosecdef AND fn.oid = 'iori_db_order.directory_authorized()'::pg_catalog.regprocedure)))
++                FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
++                WHERE ns.nspname = 'iori_db_order' AND pg_catalog.has_function_privilege(session_user, fn.oid, 'EXECUTE'))
++            AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
++                WHERE ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND rel.relkind IN ('r', 'p', 'v', 'm', 'f')
++                AND pg_catalog.has_schema_privilege(session_user, ns.oid, 'USAGE')
++                AND (pg_catalog.has_any_column_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
++                    OR pg_catalog.has_table_privilege(session_user, rel.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')));
++$allowed$;
++ALTER FUNCTION iori_db_order.directory_authorized() OWNER TO iori_db_order_scope_provider;
++REVOKE ALL ON FUNCTION iori_db_order.directory_authorized() FROM PUBLIC;
++GRANT EXECUTE ON FUNCTION iori_db_order.directory_authorized() TO iori_db_order_scope_directory;
++
+ CREATE FUNCTION iori_db_order.lookup_scope_directory(
+     target_installation text, target_account text, target_project text, target_application text, target_environment text
+ ) RETURNS TABLE (outcome text, generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text,
+@@ -32,7 +64,7 @@ DECLARE
+     pair record;
+ BEGIN
+     outcome := 'unavailable';
+-    IF session_user <> 'iori_db_order_scope_directory' OR pg_catalog.pg_is_in_recovery()
++    IF iori_db_order.directory_authorized() IS NOT TRUE OR pg_catalog.pg_is_in_recovery()
+         OR pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+         RETURN NEXT;
+         RETURN;
 diff --git a/scripts/build-kind-kaname-oci.py b/scripts/build-kind-kaname-oci.py
 index a81c1e45d9c70d829ffa1b83b779d8ca9b422f5a..610728ab7100c54ee3cf600ab3964544321e6853 100755
 --- a/scripts/build-kind-kaname-oci.py

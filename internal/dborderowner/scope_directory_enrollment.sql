@@ -100,7 +100,7 @@ CREATE OR REPLACE FUNCTION iori_db_order.lookup_scope_directory(
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $lookup$
 BEGIN
-    IF session_user <> 'iori_db_order_scope_directory' THEN
+    IF iori_db_order.directory_authorized() IS NOT TRUE THEN
         outcome := 'unavailable';
         RETURN NEXT;
         RETURN;

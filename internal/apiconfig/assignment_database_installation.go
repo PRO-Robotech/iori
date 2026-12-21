@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
@@ -20,8 +21,10 @@ import (
 )
 
 const (
-	databaseControllerMount = "/var/run/iori/kubernetes/"
-	databaseOpenBaoOrigin   = "https://openbao.prt-openbao.svc.cluster.local:8200"
+	databaseControllerMount          = "/var/run/iori/kubernetes/"
+	databaseOpenBaoOrigin            = "https://openbao.prt-openbao.svc.cluster.local:8200"
+	databaseOfferDirectoryLogin      = "iori_db_order_scope_directory"
+	databaseOfferDirectoryCommonName = "iori_database_qualification_directory"
 )
 
 var (
@@ -32,6 +35,7 @@ var (
 
 type databaseInstallationChecks struct {
 	registry         func(context.Context) error
+	directory        func(context.Context) error
 	bao              func(context.Context) (time.Time, error)
 	offerProjection  kindidentity.DatabaseOfferReadConfig
 	reconcileOffer   func(context.Context)
@@ -51,6 +55,32 @@ func checkDatabaseRegistrar(ctx context.Context, db Database, wal store.WALAutho
 		return store.WrapPostgresStartupError(dborderowner.ErrUnavailable, "controller certificate and registrar login", err)
 	}
 	return dborderowner.ConfirmScopeProviderReadiness(ctx, registry, wal, installation)
+}
+
+// Read the projected qualification-directory credential afresh for each offer.
+func loadDatabaseOfferDirectory(db Database) (*pgxpool.Config, error) {
+	directory, err := db.Load()
+	if err != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	leaf := qualificationConnectionLeaf(directory, databaseOfferDirectoryLogin)
+	if leaf == nil || leaf.Subject.CommonName != databaseOfferDirectoryCommonName {
+		return nil, dborderowner.ErrUnavailable
+	}
+	directory.MinConns, directory.MinIdleConns, directory.MaxConns = 0, 0, 1
+	return directory, nil
+}
+
+func (c *databaseInstallationChecks) checkOfferRegistry(ctx context.Context) error {
+	// An external writer can still serve its profiles, but only the installed
+	// native directory credential can support an installation offer.
+	if c.directory == nil {
+		return dborderowner.ErrUnavailable
+	}
+	if err := c.registry(ctx); err != nil {
+		return err
+	}
+	return c.directory(ctx)
 }
 
 func databaseOfferProjection(scope installationKubernetesTokenScope, kube controllerTokenRequest, origin string) (kindidentity.DatabaseOfferReadConfig, error) {
@@ -79,7 +109,7 @@ func (w *loadedAssignmentInstallationWorkload) databaseInstallation(cfg assignme
 	if err != nil {
 		return nil, err
 	}
-	return &databaseInstallationChecks{
+	checks := &databaseInstallationChecks{
 		registry: func(ctx context.Context) error {
 			return checkDatabaseRegistrar(ctx, w.embedded.effect.Database, w.embedded.wal, cfg.InstallationID)
 		},
@@ -87,7 +117,22 @@ func (w *loadedAssignmentInstallationWorkload) databaseInstallation(cfg assignme
 			return kindidentity.CheckBaoDatabaseOffer(ctx, projection)
 		},
 		offerProjection: projection,
-	}, nil
+	}
+	if runtime := cfg.DatabaseOrderRuntime; runtime != nil {
+		db := runtime.Close.SQL.Directory
+		var extra []func(context.Context, store.QueryRower) error
+		if profile := cfg.DatabaseOrderDirectory; profile != nil && profile.MigrationProof != nil {
+			extra = append(extra, store.ConfirmMigrationAPIGrants)
+		}
+		checks.directory = func(ctx context.Context) error {
+			directory, err := loadDatabaseOfferDirectory(db)
+			if err != nil {
+				return err
+			}
+			return dborderowner.ConfirmScopeDirectoryReadiness(ctx, directory, w.embedded.wal, extra...)
+		}
+	}
+	return checks, nil
 }
 
 func (c *databaseInstallationChecks) confirm(ctx context.Context) error {

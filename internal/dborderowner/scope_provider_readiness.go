@@ -58,11 +58,10 @@ func ConfirmScopeProviderReadiness(ctx context.Context, db *pgxpool.Config, wal 
 	return nil
 }
 
-// These are the catalog prerequisites of allocate_scope_provider_pair,
-// scope_provider_login_matches and change_scope_enrollment. The installation
-// check has its own Boolean function and requires no Environment.
+// These are the catalog prerequisites for provisioning, enrolling, and
+// authorizing scoped logins. Readiness requires no Environment.
 const scopeProviderReadinessSQL = `WITH role_groups AS (
-	SELECT g.oid, g.rolname = 'iori_db_order_metadata' AS reader,
+	SELECT g.oid, g.rolname, g.rolname = 'iori_db_order_metadata' AS reader,
 		pg_catalog.has_database_privilege(g.oid, current_database(), 'CONNECT') AS can_connect,
 		pg_catalog.has_function_privilege(g.oid, 'pg_catalog.pg_control_system()', 'EXECUTE') AS can_sample_wal
 	FROM pg_catalog.pg_roles AS g
@@ -76,6 +75,10 @@ const scopeProviderReadinessSQL = `WITH role_groups AS (
 SELECT EXISTS (
 	SELECT FROM pg_catalog.pg_roles AS provider
 	JOIN pg_catalog.pg_namespace AS registry ON registry.nspname = 'iori_db_order'
+	JOIN role_groups AS writer ON writer.rolname = 'iori_db_order_runtime'
+	JOIN role_groups AS reader ON reader.rolname = 'iori_db_order_metadata'
+	JOIN pg_catalog.pg_proc AS authority ON authority.oid =
+		pg_catalog.to_regprocedure('iori_db_order.authorize_scope(pg_catalog.text,pg_catalog.text,pg_catalog.text,pg_catalog.text,pg_catalog.text,pg_catalog.bool)')
 	-- The registrar cannot resolve names through the application schema.
 	-- Catalog OIDs let it verify the definer's privileges without schema access.
 	JOIN pg_catalog.pg_namespace AS app ON app.nspname = 'iori'
@@ -101,6 +104,22 @@ SELECT EXISTS (
 		AND enroll.prokind = 'f' AND enroll.prosecdef AND enroll.proowner = registry.nspowner
 		AND installation_match.prokind = 'f' AND installation_match.prosecdef
 		AND installation_match.provolatile = 's' AND installation_match.proowner = provider.oid
+		AND authority.proowner = registry.nspowner AND authority.prokind = 'f'
+		AND authority.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'sql')
+		AND authority.proisstrict AND authority.provolatile = 's' AND NOT authority.prosecdef
+		AND NOT authority.proretset AND NOT authority.proleakproof
+		AND authority.pronargdefaults = 0 AND authority.provariadic = 0
+		AND authority.prorettype = 'pg_catalog.bool'::pg_catalog.regtype
+		AND authority.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+		AND pg_catalog.has_schema_privilege(writer.oid, registry.oid, 'USAGE')
+		AND pg_catalog.has_schema_privilege(reader.oid, registry.oid, 'USAGE')
+		AND pg_catalog.has_function_privilege(writer.oid, authority.oid, 'EXECUTE')
+		AND pg_catalog.has_function_privilege(reader.oid, authority.oid, 'EXECUTE')
+		AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(registry.nspacl) AS acl WHERE acl.grantee = 0)
+		AND NOT EXISTS (
+			SELECT FROM pg_catalog.aclexplode(coalesce(authority.proacl, pg_catalog.acldefault('f', authority.proowner))) AS acl
+			WHERE acl.grantee <> authority.proowner
+				AND (acl.grantee NOT IN (writer.oid, reader.oid) OR acl.privilege_type <> 'EXECUTE' OR acl.is_grantable))
 		AND pg_catalog.has_function_privilege(session_user, allocate.oid, 'EXECUTE')
 		AND pg_catalog.has_function_privilege(session_user, confirm.oid, 'EXECUTE')
 		AND pg_catalog.has_function_privilege(session_user, enroll.oid, 'EXECUTE')

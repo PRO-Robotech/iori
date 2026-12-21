@@ -21,7 +21,7 @@ func (s *Store) ConfirmProviderWriter(ctx context.Context, scope Scope) error {
 		return ErrUnavailable
 	}
 	_, err := transact(ctx, s, pgx.ReadOnly, func(tx pgx.Tx) (struct{}, error) {
-		if err := checkRegistryRole(ctx, tx.Conn(), scope, false); err != nil {
+		if err := authorizeRegistrySession(ctx, tx.Conn(), scope, false); err != nil {
 			return struct{}{}, err
 		}
 		if err := checkEffectFenceRole(ctx, tx); err != nil {

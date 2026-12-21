@@ -165,4 +165,68 @@ GRANT EXECUTE ON FUNCTION iori_job_migration_observation.submit(text, uuid, time
     iori_job_migration_observation.read(text, uuid, numeric),
     iori_job_migration_observation.claim(text, uuid, numeric),
     iori_job_migration_observation.complete(text, uuid, uuid, numeric, bytea, bytea, timestamptz) TO iori_api;
+
+-- Authorize the argument in the same statement and snapshot as the operation.
+CREATE FUNCTION iori_job_migration_access.observation(argument text) RETURNS text
+LANGUAGE plpgsql STABLE STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp
+AS $access$
+BEGIN
+    IF current_user <> session_user OR session_user <> 'iori_api' OR NOT coalesce((
+-- begin catalog predicate
+WITH expected(name, argtypes, digest, can_execute, volatile, returns_set) AS (
+    VALUES
+    ('live', ARRAY['pg_catalog.timestamptz'::pg_catalog.regtype]::pg_catalog.oid[],
+     '04e0f98e2485495763479414fe31c4ee02beb90226a4deba45f70d3b6bfe0d54', false, 's', false),
+    ('submit', ARRAY['pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.uuid'::pg_catalog.regtype,
+                     'pg_catalog.timestamptz'::pg_catalog.regtype, 'pg_catalog.timestamptz'::pg_catalog.regtype,
+                     'pg_catalog.numeric'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype]::pg_catalog.oid[],
+     '113be03be048b2274554ffdd0e9b2989022adece1a0d91fc8c09b99bea3f01a6', true, 'v', false),
+    ('read', ARRAY['pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.uuid'::pg_catalog.regtype,
+                   'pg_catalog.numeric'::pg_catalog.regtype]::pg_catalog.oid[],
+     '39e2ba674b8bbdf74f8db3ee601a9de1b44e9ea40dc5532db840d69337d1811a', true, 'v', true),
+    ('claim', ARRAY['pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.uuid'::pg_catalog.regtype,
+                    'pg_catalog.numeric'::pg_catalog.regtype]::pg_catalog.oid[],
+     '4ed6dc9c0119a027cb9fd97b2663ffa59812cd05384c65ec9b0795e5e2ad85d2', true, 'v', true),
+    ('complete', ARRAY['pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.uuid'::pg_catalog.regtype,
+                       'pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.numeric'::pg_catalog.regtype,
+                       'pg_catalog.bytea'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype,
+                       'pg_catalog.timestamptz'::pg_catalog.regtype]::pg_catalog.oid[],
+     '7242a51397339b93de8c64198fe99e149ef72820209ebe2539c176317f772904', true, 'v', false)
+)
+
+SELECT pg_catalog.current_database() = 'iori' AND NOT pg_catalog.pg_is_in_recovery()
+   AND pg_catalog.has_schema_privilege(login.oid, ns.oid, 'USAGE') AND NOT pg_catalog.has_schema_privilege(login.oid, ns.oid, 'CREATE')
+   AND NOT pg_catalog.pg_has_role(login.oid, ns.nspowner, 'MEMBER')
+   AND journal.relkind = 'r' AND journal.relpersistence = 'p' AND journal.relowner = ns.nspowner
+   AND NOT pg_catalog.has_table_privilege(login.oid, journal.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+   AND NOT pg_catalog.has_any_column_privilege(login.oid, journal.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+   AND (SELECT count(*) FROM pg_catalog.pg_proc WHERE pronamespace = ns.oid) = (SELECT count(*) FROM expected)
+   AND (SELECT count(*) FROM expected AS e
+        JOIN pg_catalog.pg_proc AS fn ON fn.pronamespace = ns.oid AND fn.proname = e.name
+          AND ARRAY(SELECT pg_catalog.unnest(fn.proargtypes::pg_catalog.oid[])) =
+              CASE WHEN e.name = 'live' THEN pg_catalog.array_prepend(journal.reltype, e.argtypes) ELSE e.argtypes END
+        WHERE fn.proowner = ns.nspowner AND fn.prosecdef = e.can_execute AND fn.proisstrict
+          AND fn.provolatile::text = e.volatile AND fn.proretset = e.returns_set AND fn.prokind = 'f'
+          AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+          AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(fn.prosrc, 'UTF8')), 'hex') = e.digest
+          AND pg_catalog.has_function_privilege(login.oid, fn.oid, 'EXECUTE') = e.can_execute
+          AND NOT EXISTS (
+              SELECT FROM pg_catalog.aclexplode(coalesce(fn.proacl, pg_catalog.acldefault('f', fn.proowner))) AS acl
+              WHERE acl.grantee <> ns.nspowner AND
+                 (NOT e.can_execute OR acl.grantee <> login.oid OR acl.privilege_type <> 'EXECUTE' OR acl.is_grantable))
+       ) = (SELECT count(*) FROM expected)
+FROM pg_catalog.pg_namespace AS ns
+JOIN pg_catalog.pg_roles AS owner ON owner.oid = ns.nspowner AND owner.rolname = 'iori_job_migration_owner' AND NOT owner.rolcanlogin
+JOIN pg_catalog.pg_class AS journal ON journal.relnamespace = ns.oid AND journal.relname = 'requests'
+JOIN pg_catalog.pg_roles AS login ON login.rolname = 'iori_api'
+WHERE ns.nspname = 'iori_job_migration_observation'
+-- end catalog predicate
+    ), false) THEN
+        RAISE EXCEPTION 'migration observation access unavailable' USING ERRCODE = '42501';
+    END IF;
+    RETURN argument;
+END
+$access$;
+REVOKE ALL ON FUNCTION iori_job_migration_access.observation(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iori_job_migration_access.observation(text) TO iori_api;
 COMMIT;

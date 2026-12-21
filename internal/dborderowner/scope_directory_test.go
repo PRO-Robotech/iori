@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 //go:embed scope_directory.sql
@@ -46,11 +48,41 @@ func TestDatabaseOrderScopeDirectoryPostgres(t *testing.T) {
 	t.Cleanup(registrar.Close)
 	directory := f.pool(scopeDirectoryLogin)
 	t.Run("can check installation before allocating the first pair", func(t *testing.T) {
-		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), directory, wal), nil)
+		providerTestError(t, observeDirectoryReadiness(t.Context(), directory, wal), nil)
+		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), directory, wal), ErrUnavailable)
 		unavailable := new(fixtureWAL)
 		unavailable.unavailable.Store(true)
-		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), directory, unavailable), ErrUnavailable)
+		providerTestError(t, observeDirectoryReadiness(t.Context(), directory, unavailable), ErrUnavailable)
 		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), f.pool(scopeRegistrarLogin), wal), ErrInvalid)
+	})
+	t.Run("all directory checks share the confirmed read-only snapshot", func(t *testing.T) {
+		var pid int
+		var snapshot string
+		seen := 0
+		verify := func(ctx context.Context, reader store.QueryRower) error {
+			tx, ok := reader.(pgx.Tx)
+			if !ok {
+				t.Fatal("directory observer was given an unbound connection")
+			}
+			var currentPID int
+			var currentSnapshot, isolation, readOnly string
+			const query = `SELECT pg_backend_pid(), pg_current_snapshot()::text,
+				current_setting('transaction_isolation'), current_setting('transaction_read_only')`
+			if err := tx.QueryRow(ctx, query).Scan(&currentPID, &currentSnapshot, &isolation, &readOnly); err != nil {
+				t.Fatal(err)
+			}
+			if isolation != "repeatable read" || readOnly != "on" || currentSnapshot == "" ||
+				(seen != 0 && (currentPID != pid || currentSnapshot != snapshot)) {
+				t.Fatal("directory grants and primary were not observed in a single read-only snapshot")
+			}
+			pid, snapshot = currentPID, currentSnapshot
+			seen++
+			return nil
+		}
+		providerTestError(t, observeDirectoryReadiness(t.Context(), directory, wal, verify, verify), nil)
+		if seen != 2 {
+			t.Fatal("skipped a directory observation")
+		}
 	})
 	resolve := func(t *testing.T, scope Scope, expected ScopeEnrollment, want error) {
 		t.Helper()
@@ -114,9 +146,36 @@ func TestDatabaseOrderScopeDirectoryPostgres(t *testing.T) {
 		} {
 			providerTestSQLState(t, limited, "42501", sql)
 		}
-		f.exec(f.dba, `GRANT SELECT ON iori_db_order.scope_provider_pairs TO iori_db_order_scope_directory`)
-		defer f.exec(f.dba, `REVOKE SELECT ON iori_db_order.scope_provider_pairs FROM iori_db_order_scope_directory`)
-		resolve(t, scope, absent, ErrUnavailable)
+	})
+
+	t.Run("directory lookup rejects excess privileges", func(t *testing.T) {
+		limited := f.connect(scopeDirectoryLogin, f.database)
+		const query = `SELECT outcome, generation IS NULL AND writer_oid IS NULL AND writer_name IS NULL
+			AND reader_oid IS NULL AND reader_name IS NULL AND qualifier_oid IS NULL AND qualifier_name IS NULL
+			FROM iori_db_order.lookup_scope_directory($1,$2,$3,$4,$5)`
+		assertLookup := func(t *testing.T, expected string, expectedEmpty bool) {
+			t.Helper()
+			var outcome string
+			var empty bool
+			err := limited.QueryRow(t.Context(), query, scopeArgs(scope)...).Scan(&outcome, &empty)
+			if err != nil || outcome != expected || empty != expectedEmpty {
+				t.Fatalf("lookup outcome=%q empty=%v: %v; want outcome=%q empty=%v", outcome, empty, err, expected, expectedEmpty)
+			}
+		}
+		assertLookup(t, "ok", false)
+		for _, test := range []struct{ name, privilege string }{
+			{"table SELECT", "SELECT ON iori_db_order.scope_provider_pairs"},
+			{"function EXECUTE", "EXECUTE ON FUNCTION iori_db_order.scope_matches(text,text,text,text,text)"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				f.exec(f.dba, "GRANT "+test.privilege+" TO iori_db_order_scope_directory")
+				defer f.exec(f.dba, "REVOKE "+test.privilege+" FROM iori_db_order_scope_directory")
+				resolve(t, scope, absent, ErrUnavailable)
+				assertLookup(t, "unavailable", true)
+			})
+			resolve(t, scope, pair, nil)
+			assertLookup(t, "ok", false)
+		}
 	})
 
 	t.Run("requires live authority on both sides and independent WAL", func(t *testing.T) {

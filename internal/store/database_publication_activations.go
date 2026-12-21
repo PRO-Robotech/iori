@@ -31,20 +31,6 @@ type DatabasePublicationActivation struct {
 	Payload                                                          []byte
 }
 
-func CheckDatabasePublicationActivationStorage(ctx context.Context, pool *pgxpool.Pool) error {
-	if ctx == nil || !databasePublicationActivationPool(pool) {
-		return ErrDatabasePublicationActivationConflict
-	}
-	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
-		AND has_function_privilege(to_regprocedure('iori.record_database_publication_activation(iori.database_publication_activations,boolean)'), 'EXECUTE')
-		AND has_function_privilege(to_regprocedure('iori.read_database_publication_activation(text,text,text,text,text,uuid,numeric)'), 'EXECUTE')`
-	var ready bool
-	if err := pool.QueryRow(ctx, query).Scan(&ready); err != nil || !ready {
-		return ErrDatabasePublicationActivationConflict
-	}
-	return nil
-}
-
 // RecordDatabasePublicationActivation submits a pending receipt or completes
 // the identical, unexpired receipt after the writer's confirmed transaction.
 // An exact repeat returns the existing state without extending the deadline.

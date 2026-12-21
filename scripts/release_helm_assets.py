@@ -279,9 +279,9 @@ V78_BUILD_REGISTRY_SHA256 = {
     "deploy/postgresql/20261220090000_kind_job_native_issuance_readback.sql": "c4308cbf5b028b0e9d9b4db1c405b03750888ff8a79be9507d743d9dc2e3edda",
     "deploy/postgresql/20261220070000_job_migration_leases.sql": "2fdecb8867c1cd43812360f50004811011ece3c813b54e51922201532a0afa7b",
     "deploy/postgresql/20261220191000_job_migration_network.sql": "194952c84b2c5ac377a2d554f0d0cdb7f4aade3858467f52960558b4b69c61e6",
-    "deploy/postgresql/20261220234000_job_migration_api_readback.sql": "3dd501fc60f2a79493e662ee6f7be57e7dea4c02a31c70035991c325c4fa062d",
-    "deploy/postgresql/20261220234100_job_migration_job_observations.sql": "e386e53e372f8963de83433f7620930b5cd5d1ba6fd77028e82c2a1f9a82d621",
-    "deploy/postgresql/20261220234200_job_migration_broker_work.sql": "be78dc5dd4fd53247643e161d9bacc5e30f42c5979cc3b4e544ef228126a6fc2",
+    "deploy/postgresql/20261220234000_job_migration_api_readback.sql": "c93b19b843af67182e6da6a1bf0f086e1307299094a395f529c33af8b3c2ca73",
+    "deploy/postgresql/20261220234100_job_migration_job_observations.sql": "a74fb9692ca0540f38a03b1128db62b300adc603c8489f710573ae1d1b4d2d7b",
+    "deploy/postgresql/20261220234200_job_migration_broker_work.sql": "f9da34ae92e0173507624b77ba1537db9b14be3b18e28e01da7efca3a933ed89",
     "deploy/postgresql/20261220120000_kind_job_admitted_pod_readback.sql": "1fc6d080271fa752948925115417872d2e53492a0337d76d823157590fbdfdba",
     "examples/config-secret-postgres/go.mod": "dec7dc61a7316483d5a6f59d3581cdfca7bb889cc86cad47971a809f797222fb",
     "examples/config-secret-postgres/go.sum": "10f85f016b4bb4919ddc6453cc8c09962bc186a29d39ed064332a23ed5a58115",
@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "68b0c49421f81a5b512cf58f95664a0428391fddac7659cd5b33d968f0a91678",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "43ee69b5d470cd6a0ad1fbdcc26d00d8ecc39ac9ca36cd864fed9ef1ae28561d",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "3d7c5294ffc9f3982f4cf718bf6a21788938c4c507e677941e7ef5abfd4695b7",
-    "deploy/platform/helm/iori-0.2.0.tgz": "e8b289dae4689d89b30e2fd009e355be0d1a7aa0b1b422ab3e7293f55d63e3aa",
+    "deploy/platform/helm/iori-0.2.0.tgz": "f6eba7ee6b2ac2267c3b5eddd7c9e3bb507b62b2794b8cfcbe63de2256933520",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -591,7 +591,8 @@ V77_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
 }
 V78_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     **V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
-    "scope_directory_enrollment.sql": "7ee819c3ea66c93168a8cbd45abfcb313824e64ad9ed3d9ee84b55142fd5a1db",
+    "scope_directory.sql": "d461029c3d011a45c84ac3b63e343b489a2a68445ef12bde1aa323d1a938a363",
+    "scope_directory_enrollment.sql": "8afa10d79251af48b391a11f6c7a854c86e3feb1d005e98a92894b2bdcd3a80f",
     "scope_directory_enrollment_witness.sql": "705b250c9ad77305b76f688c1ae8585e3ff262a9c71fb78ad320faf97fbb3ad6",
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
@@ -624,6 +625,7 @@ V77_DATABASE_ORDER_WAL_SQL_SHA256 = {
 }
 V78_DATABASE_ORDER_WAL_SQL_SHA256 = {
     **V77_DATABASE_ORDER_WAL_SQL_SHA256,
+    "schema.sql": "da46386928d92525db7659f0fbe624adc4b82db3584cad572eb4b39cf7047c55",
     "effects.sql": "c1b36d1d028abd6838c512636ae922dae98c14d76e97582c63b5fe75c595fec8",
     "qualification.sql": "bda7ed16c370756c725c1f590e3c1fd2578fba39cec5f5c2b22e0b74b322e1c5",
 }

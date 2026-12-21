@@ -38,16 +38,18 @@ func NewScopeEnrollmentDirectory(installation string, pool *pgxpool.Pool, wal st
 	return &ScopeEnrollmentDirectory{installation: installation, pool: pool, wal: wal}, nil
 }
 
-// CheckRuntime verifies that the central API sees the installed read-only
-// functions. Each request independently binds its reads to confirmed WAL.
-func (d *ScopeEnrollmentDirectory) CheckRuntime(ctx context.Context) error {
-	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
-		AND pg_catalog.has_function_privilege(
+// The installation controller observes the API role without opening a pool
+// as that role. Each actual lookup remains authorized inside PostgreSQL.
+func confirmEnrollmentAPIGrants(ctx context.Context, observer store.QueryRower) error {
+	const query = `SELECT pg_catalog.has_schema_privilege('iori_api','iori_db_order','USAGE')
+		AND pg_catalog.has_function_privilege('iori_api',
 			pg_catalog.to_regprocedure('iori_db_order.lookup_scope_directory_enrollment(text,text,text,text,text)'), 'EXECUTE')
-		AND pg_catalog.has_function_privilege(
-			pg_catalog.to_regprocedure('iori_db_order.list_scope_directory_enrollment_candidates(text,text,text,text,text,integer)'), 'EXECUTE')`
+		AND pg_catalog.has_function_privilege('iori_api',
+			pg_catalog.to_regprocedure('iori_db_order.list_scope_directory_enrollment_candidates(text,text,text,text,text,integer)'), 'EXECUTE')
+		AND pg_catalog.has_function_privilege('iori_api',
+			pg_catalog.to_regprocedure('iori_db_order.lock_scope_enrollment_witness_pair(text,text,text,text,text,uuid)'), 'EXECUTE')`
 	var valid bool
-	if err := d.pool.QueryRow(ctx, query).Scan(&valid); err != nil || !valid {
+	if err := observer.QueryRow(ctx, query).Scan(&valid); err != nil || !valid {
 		return ErrUnavailable
 	}
 	return nil
@@ -176,17 +178,6 @@ func (d *ScopeEnrollmentDirectory) LockCurrentPair(ctx context.Context, tx pgx.T
 	const query = `SELECT iori_db_order.lock_scope_enrollment_witness_pair($1,$2,$3,$4,$5,$6)`
 	var exact bool
 	if err := tx.QueryRow(ctx, query, append(scopeArgs(scope), generation)...).Scan(&exact); err != nil || !exact {
-		return ErrUnavailable
-	}
-	return nil
-}
-
-func (d *ScopeEnrollmentDirectory) CheckWitnessRuntime(ctx context.Context) error {
-	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
-		AND pg_catalog.has_function_privilege(pg_catalog.to_regprocedure(
-			'iori_db_order.lock_scope_enrollment_witness_pair(text,text,text,text,text,uuid)'), 'EXECUTE')`
-	var ready bool
-	if err := d.pool.QueryRow(ctx, query).Scan(&ready); err != nil || !ready {
 		return ErrUnavailable
 	}
 	return nil

@@ -36,7 +36,7 @@ func (s *Store) ReadProviderOrderStatus(ctx context.Context, key Key) (ProviderO
 		return result, err
 	}
 	err := store.WithWALApproval(ctx, s.pool, s.wal, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx, wal store.WALApproval) (bool, error) {
-		if err := checkRegistryRole(ctx, tx.Conn(), key.Scope, false); err != nil {
+		if err := authorizeRegistrySession(ctx, tx.Conn(), key.Scope, false); err != nil {
 			return false, err
 		}
 		if err := checkEffectFenceRole(ctx, tx); err != nil {

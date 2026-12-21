@@ -35,11 +35,12 @@ func TestDatabaseEnrollmentWitnessesPostgres(t *testing.T) {
 	}
 	reservationFixtureExec(t, cluster, "CREATE DATABASE "+database)
 	reservationFixtureExec(t, cluster, "CREATE ROLE iori_api LOGIN NOSUPERUSER NOBYPASSRLS")
+	reservationFixtureExec(t, cluster, "CREATE ROLE iori_db_order_scope_directory LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS")
 	reservationFixtureExec(t, cluster, "CREATE ROLE iori_db_order_scope_registrar LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS")
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, query := range []string{"DROP DATABASE " + database, "DROP ROLE iori_api, iori_db_order_scope_registrar"} {
+		for _, query := range []string{"DROP DATABASE " + database, "DROP ROLE iori_api, iori_db_order_scope_registrar, iori_db_order_scope_directory"} {
 			if _, err := cluster.Exec(cleanup, query); err != nil {
 				t.Errorf("clean up enrollment witness fixture: %v", err)
 			}
@@ -56,14 +57,36 @@ func TestDatabaseEnrollmentWitnessesPostgres(t *testing.T) {
 		CREATE FUNCTION witness_test.pair() RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
 		REVOKE ALL ON FUNCTION witness_test.pair() FROM PUBLIC;
 		GRANT EXECUTE ON FUNCTION witness_test.pair() TO iori_api`)
+	reservationFixtureExec(t, admin, "GRANT CONNECT ON DATABASE "+database+" TO iori_db_order_scope_directory")
+	t.Run("controller observes only catalog grants", func(t *testing.T) {
+		checker := reservationFixturePool(t, socket, "iori_db_order_scope_directory", database)
+		var access bool
+		if err := checker.QueryRow(ctx, `SELECT pg_catalog.has_schema_privilege(current_user,'iori','USAGE')
+			OR pg_catalog.has_schema_privilege(current_user,'iori_database_enrollment','USAGE')`).Scan(&access); err != nil || access {
+			t.Fatalf("expected an observer without access to application schemas: %v", err)
+		}
+		if err := ConfirmDatabaseAPIGrants(ctx, checker); err != nil {
+			t.Fatal(err)
+		}
+		for _, signature := range []string{
+			"iori.submit_database_enrollment_witness(iori.database_enrollment_witnesses,timestamptz)",
+			"iori_database_enrollment.read_witness(text,text,text,text,text,uuid)",
+			"iori.record_database_publication_activation(iori.database_publication_activations,boolean)",
+			"iori.submit_database_binding_control(iori.database_binding_control)",
+			"iori.complete_database_publication_read(text,text,text,text,text,uuid,uuid,numeric,bytea,bytea,timestamptz)",
+		} {
+			reservationFixtureExec(t, admin, "REVOKE EXECUTE ON FUNCTION "+signature+" FROM iori_api")
+			if err := ConfirmDatabaseAPIGrants(ctx, checker); err == nil {
+				t.Fatalf("controller kept the database offer after losing %s", signature)
+			}
+			reservationFixtureExec(t, admin, "GRANT EXECUTE ON FUNCTION "+signature+" TO iori_api")
+			if err := ConfirmDatabaseAPIGrants(ctx, checker); err != nil {
+				t.Fatalf("controller did not recover after restoring %s: %v", signature, err)
+			}
+		}
+	})
 	api := reservationFixturePool(t, socket, "iori_api", database)
 	reader := reservationFixturePool(t, socket, "iori_api", database)
-	if err := CheckDatabaseEnrollmentWitnessWrites(ctx, api); err != nil {
-		t.Fatal(err)
-	}
-	if err := CheckDatabaseEnrollmentWitnessReads(ctx, api); err != nil {
-		t.Fatal(err)
-	}
 	address := Address{AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
 		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}
 	wal := reservationFixtureWAL{}

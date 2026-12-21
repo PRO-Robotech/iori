@@ -19,6 +19,10 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+func (r *databaseOfferReadiness) refresh(ctx context.Context, check func(context.Context) (time.Time, error)) {
+	r.observe(ctx, r.begin(false), check)
+}
+
 func TestDatabaseOfferObservationExpiresAndRevokes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var readiness databaseOfferReadiness
@@ -65,7 +69,7 @@ func TestDatabaseOfferObservationRefreshesBeforeExpiryWithSlowChecks(t *testing.
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					readiness.run(owner, func(ctx context.Context) (time.Time, error) {
+					check := func(ctx context.Context) (time.Time, error) {
 						if running := active.Add(1); running > 3 || work < time.Second && running > 1 {
 							t.Errorf("unexpected number of checks for %v: %d", work, running)
 						}
@@ -74,7 +78,8 @@ func TestDatabaseOfferObservationRefreshesBeforeExpiryWithSlowChecks(t *testing.
 						time.Sleep(work)
 						until, _ := ctx.Deadline()
 						return until, ctx.Err()
-					}, nil)
+					}
+					readiness.runWithOverlap(owner, []func(context.Context) (time.Time, error){check, check, check}, nil)
 				}()
 				defer func() {
 					cancel()
@@ -212,12 +217,13 @@ func TestDatabaseOfferObservationJoinsOverlappingChecksOnCancellation(t *testing
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			readiness.run(owner, func(ctx context.Context) (time.Time, error) {
+			check := func(ctx context.Context) (time.Time, error) {
 				active.Add(1)
 				defer active.Add(-1)
 				<-ctx.Done()
 				return time.Now().Add(time.Minute), nil
-			}, nil)
+			}
+			readiness.runWithOverlap(owner, []func(context.Context) (time.Time, error){check, check, check}, nil)
 		}()
 		synctest.Wait()
 		time.Sleep(1700 * time.Millisecond)
@@ -244,7 +250,7 @@ func TestDatabaseOfferCheckKeepsAuthorizationPerSubject(t *testing.T) {
 		Role: referencemeta.DatabaseDeclarationRole, URI: "spiffe://iori.example/declaration", SPKISHA256: [32]byte{1},
 	}
 	version := time.Unix(1700000000, 567000).UTC()
-	var readiness databaseOfferReadiness
+	until := time.Now().Add(time.Second)
 	var providerCalls int
 	a, err := dborderowner.NewEnvironmentOffers(dborderowner.EnvironmentOfferConfig{
 		InstallationID: scope.InstallationID, DeclarationPeers: []referencemeta.DatabaseOwnerPeer{peer},
@@ -257,17 +263,13 @@ func TestDatabaseOfferCheckKeepsAuthorizationPerSubject(t *testing.T) {
 			}
 			return subject == "user:allowed" || relation == "v_writespec", nil
 		},
-		Ready: func(ctx context.Context) error {
-			_, err := readiness.read(ctx)
-			return err
-		},
-		Probe: readiness.boundProbe(func(_ context.Context, asked dborderowner.Scope, class string) (time.Time, error) {
+		Probe: func(_ context.Context, asked dborderowner.Scope, class string) (time.Time, error) {
 			providerCalls++
 			if asked != scope || class != spec.DatabaseClassPostgresSmall {
 				t.Fatalf("unexpected provider request %v, %s", asked, class)
 			}
-			return time.Now().Add(time.Minute), nil
-		}),
+			return until, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -279,8 +281,6 @@ func TestDatabaseOfferCheckKeepsAuthorizationPerSubject(t *testing.T) {
 			SubjectID: "user:allowed", ClientID: "client", ACRLevel: 1, ExpiresAt: time.Now().Add(time.Minute).Truncate(time.Second),
 		},
 	}
-	until := time.Now().Add(time.Second)
-	readiness.refresh(t.Context(), func(context.Context) (time.Time, error) { return until, nil })
 	if offer, err := a.CheckDatabaseOffer(t.Context(), query); err != nil || !offer.Available || !offer.ExpiresAt.Equal(until) {
 		t.Fatalf("authorized caller did not receive its own bounded offer: %+v %v", offer, err)
 	}
@@ -292,34 +292,5 @@ func TestDatabaseOfferCheckKeepsAuthorizationPerSubject(t *testing.T) {
 	query.EnvironmentVersion = version.Add(time.Microsecond)
 	if offer, err := a.CheckDatabaseOffer(t.Context(), query); err != nil || offer.Available || providerCalls != 1 {
 		t.Fatalf("the ready installation bypassed the current environment version: %+v %v", offer, err)
-	}
-}
-
-func TestDatabaseOfferDirectoryProofBoundsProvider(t *testing.T) {
-	var readiness databaseOfferReadiness
-	scope := dborderowner.Scope{InstallationID: "iori-test"}
-	until := time.Now().Add(time.Second)
-	var calls int
-	probe := readiness.boundProbe(func(ctx context.Context, gotScope dborderowner.Scope, class string) (time.Time, error) {
-		calls++
-		deadline, _ := ctx.Deadline()
-		if gotScope != scope || class != spec.DatabaseClassPostgresSmall || !deadline.Equal(until) {
-			t.Fatalf("wrong scope, class or local expiry: %v %v %v", gotScope, class, deadline)
-		}
-		if calls == 2 {
-			readiness.revoke()
-		}
-		return time.Now().Add(time.Minute), nil
-	})
-	takeOffer := func() (time.Time, error) { return probe(t.Context(), scope, spec.DatabaseClassPostgresSmall) }
-	if _, err := takeOffer(); !errors.Is(err, dborderowner.ErrUnavailable) || calls != 0 {
-		t.Fatalf("an absent directory observation reached the provider: %d %v", calls, err)
-	}
-	readiness.refresh(t.Context(), func(context.Context) (time.Time, error) { return until, nil })
-	if got, err := takeOffer(); err != nil || !got.Equal(until) {
-		t.Fatalf("provider expiry exceeded the local proof: %v %v", got, err)
-	}
-	if got, err := takeOffer(); !errors.Is(err, dborderowner.ErrUnavailable) || !got.IsZero() || calls != 2 {
-		t.Fatalf("a provider response survived revocation of the local proof: %v %d %v", got, calls, err)
 	}
 }

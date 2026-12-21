@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -44,8 +43,8 @@ type databaseWorkloadOpen struct {
 	release func()
 }
 
-// OpenDatabaseWorkloadListeners prepares both proxy listeners with a shared
-// observation and attempt ledger. The caller binds both before serving.
+// OpenDatabaseWorkloadListeners prepares both proxy listeners. The caller
+// binds both before serving.
 func OpenDatabaseWorkloadListeners(ctx context.Context, path string, config DatabaseWorkloadRuntime) (guard, metadata *http.Server, release func(), err error) {
 	cfg, err := loadVaultWorkloadRouteConfiguration(path)
 	if err != nil {
@@ -56,7 +55,7 @@ func OpenDatabaseWorkloadListeners(ctx context.Context, path string, config Data
 
 func openLoadedDatabaseWorkloadListeners(ctx context.Context, cfg vaultWorkloadRouteConfiguration, config DatabaseWorkloadRuntime) (guard, metadata *http.Server, release func(), err error) {
 	if config.Provider == nil || config.DataProfile == nil || config.Registration.ResolveWorkload != nil ||
-		config.Registration.Probe == nil || config.Registration.offerReady != nil || len(config.Registration.Workloads) != 0 {
+		config.Registration.Probe == nil || len(config.Registration.Workloads) != 0 {
 		return nil, nil, nil, dborderowner.ErrInvalid
 	}
 	pending := &databaseWorkloadOpen{runtime: config}
@@ -95,24 +94,6 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 		return nil, err
 	}
 	registration := runtime.Registration
-	offer := &databaseOfferReadiness{}
-	registration.offerReady = func(ctx context.Context) error {
-		_, err := offer.read(ctx)
-		return err
-	}
-	registration.Probe = offer.boundProbe(registration.Probe)
-	checkDirectory := func(ctx context.Context) (time.Time, error) {
-		db, err := cfg.Database.Load()
-		if err != nil {
-			return time.Time{}, dborderowner.ErrUnavailable
-		}
-		directory, err := databaseOrderComponentLogin(db, databaseOrderDirectory)
-		if err != nil {
-			return time.Time{}, dborderowner.ErrUnavailable
-		}
-		deadline, _ := ctx.Deadline()
-		return deadline, dborderowner.ConfirmScopeDirectoryReadiness(ctx, directory, wal)
-	}
 	registration.ResolveWorkload, err = o.databaseMetadataWorkloadResolver(runtime.ComponentID, db, read)
 	if err != nil {
 		return nil, err
@@ -185,18 +166,6 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 			return nil, err
 		}
 	}
-	observe, stop := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		offer.run(observe, checkDirectory, nil)
-	}()
-	release := p.release
-	p.release = sync.OnceFunc(func() {
-		stop()
-		<-done
-		release()
-	})
 	return workloadMountHandler{primary: base, database: guard, prefix: "/v1/" + db.KVMount + "/data/"}, nil
 }
 

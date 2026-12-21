@@ -26,25 +26,6 @@ type DatabasePublicationRead struct {
 	ClaimedAt, ResultUntil                      time.Time
 }
 
-func CheckDatabasePublicationReadStorage(ctx context.Context, pool *pgxpool.Pool) error {
-	if ctx == nil || !databasePublicationActivationPool(pool) {
-		return ErrDatabasePublicationReadConflict
-	}
-	const check = `SELECT current_user = session_user AND session_user = 'iori_api' AND bool_and(COALESCE(has_function_privilege(to_regprocedure(signature), 'EXECUTE'),false))
-		FROM unnest($1::text[]) AS f(signature)`
-	signatures := []string{
-		"iori.submit_database_publication_read(iori.database_publication_reads)",
-		"iori.read_database_publication_read(text,text,text,text,text,uuid,numeric)",
-		"iori.claim_database_publication_read(text,text,text,text,text,uuid,numeric)",
-		"iori.complete_database_publication_read(text,text,text,text,text,uuid,uuid,numeric,bytea,bytea,timestamptz)",
-	}
-	var ready bool
-	if err := pool.QueryRow(ctx, check, signatures).Scan(&ready); err != nil || !ready {
-		return ErrDatabasePublicationReadConflict
-	}
-	return nil
-}
-
 func SubmitDatabasePublicationRead(ctx context.Context, pool *pgxpool.Pool, wal WALAuthority, item DatabasePublicationRead,
 	lockPair func(context.Context, pgx.Tx) error,
 ) error {

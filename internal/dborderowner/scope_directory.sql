@@ -22,6 +22,38 @@ BEGIN
 END
 $directory$;
 
+-- This predicate never reads tenant data. The controller calls it before
+-- advertising PostgreSQL. Both versions of the lookup also apply it to the
+-- authenticated login, independently of any previous successful offer.
+CREATE FUNCTION iori_db_order.directory_authorized() RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp
+AS $allowed$
+    SELECT session_user = 'iori_db_order_scope_directory'
+            AND EXISTS (SELECT FROM pg_catalog.pg_roles AS role WHERE role.rolname = session_user AND role.rolcanlogin
+                AND NOT (role.rolinherit OR role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication)
+                AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS membership
+                    WHERE role.oid IN (membership.member, membership.roleid)))
+            AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE, TEMPORARY')
+            AND pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'USAGE')
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname !~ '^pg_'
+                AND pg_catalog.has_schema_privilege(session_user, ns.oid, 'CREATE'))
+            AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
+            AND (SELECT count(*) = 2 AND pg_catalog.bool_and(
+                    fn.proowner = 'iori_db_order_scope_provider'::pg_catalog.regrole
+                    AND ((fn.prosecdef AND fn.oid = pg_catalog.to_regprocedure('iori_db_order.lookup_scope_directory(text,text,text,text,text)'))
+                        OR (NOT fn.prosecdef AND fn.oid = 'iori_db_order.directory_authorized()'::pg_catalog.regprocedure)))
+                FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
+                WHERE ns.nspname = 'iori_db_order' AND pg_catalog.has_function_privilege(session_user, fn.oid, 'EXECUTE'))
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
+                WHERE ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND rel.relkind IN ('r', 'p', 'v', 'm', 'f')
+                AND pg_catalog.has_schema_privilege(session_user, ns.oid, 'USAGE')
+                AND (pg_catalog.has_any_column_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                    OR pg_catalog.has_table_privilege(session_user, rel.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')));
+$allowed$;
+ALTER FUNCTION iori_db_order.directory_authorized() OWNER TO iori_db_order_scope_provider;
+REVOKE ALL ON FUNCTION iori_db_order.directory_authorized() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iori_db_order.directory_authorized() TO iori_db_order_scope_directory;
+
 CREATE FUNCTION iori_db_order.lookup_scope_directory(
     target_installation text, target_account text, target_project text, target_application text, target_environment text
 ) RETURNS TABLE (outcome text, generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text,
@@ -32,7 +64,7 @@ DECLARE
     pair record;
 BEGIN
     outcome := 'unavailable';
-    IF session_user <> 'iori_db_order_scope_directory' OR pg_catalog.pg_is_in_recovery()
+    IF iori_db_order.directory_authorized() IS NOT TRUE OR pg_catalog.pg_is_in_recovery()
         OR pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
         RETURN NEXT;
         RETURN;

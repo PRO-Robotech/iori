@@ -15,21 +15,20 @@ import (
 )
 
 // EnvironmentOfferConfig has no workload, publication or data credential.
-// Probe checks the installed writer, CNPG and binding provider for a possible
-// order. It must work before the first spec has an assignment.
+// Probe confirms the writer, WAL, catalog, CNPG and binding provider before
+// the first spec has an assignment.
 type EnvironmentOfferConfig struct {
 	InstallationID   string
 	DeclarationPeers []referencemeta.DatabaseOwnerPeer
 	CheckSubject     DatabaseSubjectCheck
 	Registered       func(context.Context, store.Address, time.Time) (bool, error)
-	Ready            func(context.Context) error
 	Probe            DatabaseProviderProbe
 }
 
 type environmentOffers struct{ config EnvironmentOfferConfig }
 
 func NewEnvironmentOffers(c EnvironmentOfferConfig) (referencemeta.DatabaseOfferAuthority, error) {
-	if !jwsv1.ValidID(c.InstallationID) || len(c.DeclarationPeers) == 0 || c.CheckSubject == nil || c.Registered == nil || c.Ready == nil || c.Probe == nil {
+	if !jwsv1.ValidID(c.InstallationID) || len(c.DeclarationPeers) == 0 || c.CheckSubject == nil || c.Registered == nil || c.Probe == nil {
 		return nil, ErrInvalid
 	}
 	c.DeclarationPeers = slices.Clone(c.DeclarationPeers)
@@ -49,6 +48,6 @@ func (o *environmentOffers) CheckDatabaseOffer(ctx context.Context, q referencem
 	if err != nil {
 		return denied, ErrUnavailable
 	}
-	offer := databaseOffers{policy: p, ready: c.Ready, probe: c.Probe, environment: c.Registered}
+	offer := databaseOffers{policy: p, probe: c.Probe, environment: c.Registered}
 	return offer.CheckDatabaseOffer(ctx, q)
 }

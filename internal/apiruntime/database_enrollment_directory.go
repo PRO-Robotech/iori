@@ -82,27 +82,6 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 	if err != nil {
 		return err
 	}
-	if err := directory.CheckRuntime(ctx); err != nil {
-		return err
-	}
-	if err := directory.CheckWitnessRuntime(ctx); err != nil {
-		return err
-	}
-	if err := store.CheckDatabaseEnrollmentWitnessWrites(ctx, pool); err != nil {
-		return err
-	}
-	if err := store.CheckDatabaseEnrollmentWitnessReads(ctx, pool); err != nil {
-		return err
-	}
-	if err := store.CheckDatabasePublicationActivationStorage(ctx, pool); err != nil {
-		return err
-	}
-	if err := store.CheckDatabasePublicationReadStorage(ctx, pool); err != nil {
-		return err
-	}
-	if err := store.CheckDatabaseBindingControlStorage(ctx, pool); err != nil {
-		return err
-	}
 	installation := native.Installation
 	controller := "service_account:" + installation.ControllerSubjectID
 	cursor, err := c.Cursors.NewDatabaseEnrollmentCursor(c.Vault.InstallationID, kindidentity.DatabaseEnrollmentDirectoryClientURI,

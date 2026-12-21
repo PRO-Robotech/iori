@@ -54,12 +54,21 @@ func (r *MetadataReader) RegisteredMetadata(cfg RegisteredDatabaseConfig, worklo
 		return nil, nil, err
 	}
 	a.registered, a.checkSubject = cfg.Registration, cfg.CheckSubject
-	return a, &databaseOffers{policy: policy, ready: r.ConfirmReadiness, probe: cfg.Probe}, nil
+	probe := withMetadataOfferReadiness(r.ConfirmReadiness, cfg.Probe)
+	return a, &databaseOffers{policy: policy, probe: probe}, nil
+}
+
+func withMetadataOfferReadiness(confirm func(context.Context) error, probe DatabaseProviderProbe) DatabaseProviderProbe {
+	return func(ctx context.Context, scope Scope, class string) (time.Time, error) {
+		if err := confirm(ctx); err != nil || ctx.Err() != nil {
+			return time.Time{}, ErrUnavailable
+		}
+		return probe(ctx, scope, class)
+	}
 }
 
 type databaseOffers struct {
 	policy      *DatabaseDeclarationIAM
-	ready       func(context.Context) error
 	probe       DatabaseProviderProbe
 	environment func(context.Context, store.Address, time.Time) (bool, error)
 }
@@ -68,7 +77,7 @@ const databaseOfferWindow = 3 * time.Second
 
 func (o *databaseOffers) CheckDatabaseOffer(ctx context.Context, q referencemeta.DatabaseOfferCheck) (referencemeta.DatabaseOfferObservation, error) {
 	var result referencemeta.DatabaseOfferObservation
-	if o == nil || o.policy == nil || o.ready == nil || o.probe == nil || ctx == nil || ctx.Err() != nil {
+	if o == nil || o.policy == nil || o.probe == nil || ctx == nil || ctx.Err() != nil {
 		return result, ErrUnavailable
 	}
 	p := o.policy
@@ -88,9 +97,6 @@ func (o *databaseOffers) CheckDatabaseOffer(ctx context.Context, q referencemeta
 	until, _ := ctx.Deadline()
 	if allowed, err := o.checkRights(ctx, q); err != nil || !allowed {
 		return result, err
-	}
-	if err := o.ready(ctx); err != nil || ctx.Err() != nil {
-		return result, ErrUnavailable
 	}
 	expiry, err := o.probe(ctx, p.scope, q.Class)
 	if err != nil || ctx.Err() != nil {

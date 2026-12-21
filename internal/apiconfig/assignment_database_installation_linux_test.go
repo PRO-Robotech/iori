@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
@@ -267,6 +269,91 @@ func TestDatabaseOfferProjectionUsesBoundControllerAndIndependentToken(t *testin
 		if _, err := databaseOfferProjection(s, k, origin); err == nil {
 			t.Fatalf("accepted %s drift", change)
 		}
+	}
+}
+
+func TestAssignmentDatabaseOfferLoadsDedicatedDirectoryCredential(t *testing.T) {
+	authority := newDatabaseReferenceTestAuthority(t)
+	dedicated := authority.credential(t, "iori_database_qualification_directory", 61, "")
+	proxy := authority.credential(t, "iori_proxy", 62, "")
+	const login = "iori_db_order_scope_directory"
+	for _, test := range []struct {
+		name       string
+		user       string
+		sslMode    string
+		credential databaseReferenceCertificate
+		allowed    bool
+	}{
+		{"installed controller profile", login, "verify-full", dedicated, true},
+		{"proxy certificate", login, "verify-full", proxy, false},
+		{"registrar login", "iori_db_order_scope_registrar", "verify-full", dedicated, false},
+		{"password authentication", login + ":fixture-password", "verify-full", dedicated, false},
+		{"server name verification missing", login, "verify-ca", dedicated, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dsn := fmt.Sprintf("postgresql://%s@postgresql.fixture/iori?sslmode=%s&sslcert=%s&sslkey=%s",
+				test.user, test.sslMode, test.credential.CertificateFile, test.credential.KeyFile)
+			db := Database{DSNFile: writeFile(t, protectedFixtureDir(t), "directory.dsn", []byte(dsn), 0600), CAFile: authority.ca}
+			got, err := loadDatabaseOfferDirectory(db)
+			if !test.allowed {
+				if got != nil || !errors.Is(err, dborderowner.ErrUnavailable) {
+					t.Fatalf("unavailable directory credentials produced a SQL config: %v", err)
+				}
+				return
+			}
+			if err != nil || got.ConnConfig.User != login || got.MaxConns != 1 || got.MinConns != 0 || got.MinIdleConns != 0 {
+				t.Fatalf("installed profile did not produce a bounded directory connection: %v", err)
+			}
+		})
+	}
+}
+
+func TestAssignmentDatabaseOfferRequiresFreshDirectoryObservation(t *testing.T) {
+	available := func(context.Context) (time.Time, error) { return time.Now().Add(time.Minute), nil }
+	checks := databaseInstallationChecks{registry: func(context.Context) error { return nil }, bao: available}
+	var offer databaseOfferReadiness
+	observe := offer.checkComponents(checks.checkOfferRegistry, available, checks.bao)
+	scope := directoryWireSelection().Scope
+	request := directoryWireJSON(t, databaseProviderProbeRequest{Version: 1, RequestID: "00000000-0000-4000-8000-000000000004",
+		Scope: scope, Class: spec.DatabaseClassPostgresSmall})
+	assertOffer := func(wantStatus int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), dborderowner.DatabaseProviderProbeLifetime)
+		defer cancel()
+		reply, status := readDatabaseProviderDirectoryProbe(ctx, request, scope.InstallationID,
+			func(ctx context.Context, _ dborderowner.Scope, _ string) (time.Time, error) { return offer.read(ctx) })
+		if status != wantStatus || reply.ValidUntil.IsZero() != (wantStatus != http.StatusOK) {
+			t.Fatalf("offer validity %v with response %d, want %d", reply.ValidUntil, status, wantStatus)
+		}
+	}
+
+	// A caller-supplied writer can use the directory listener without the
+	// native profile, but it cannot publish an installation offer.
+	offer.refresh(t.Context(), observe)
+	assertOffer(http.StatusServiceUnavailable)
+
+	var calls int
+	var directoryErr error
+	checks.directory = func(ctx context.Context) error {
+		calls++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("directory check has no deadline")
+		}
+		return directoryErr
+	}
+	if err := checks.confirm(t.Context()); err != nil || calls != 0 {
+		t.Fatalf("startup checks used the offer's directory probe: %d %v", calls, err)
+	}
+	offer.refresh(t.Context(), observe)
+	assertOffer(http.StatusOK)
+	directoryErr = dborderowner.ErrUnavailable
+	offer.refresh(t.Context(), observe)
+	assertOffer(http.StatusServiceUnavailable)
+	directoryErr = nil
+	offer.refresh(t.Context(), observe)
+	assertOffer(http.StatusOK)
+	if calls != 3 {
+		t.Fatalf("got %d directory checks for three offers", calls)
 	}
 }
 

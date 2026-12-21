@@ -174,10 +174,12 @@ func readCNPGMigrationLease(ctx context.Context, pool *pgxpool.Pool, authority s
 	var version, oid int64
 	var phase string
 	err = store.WithWALLocalFlush(ctx, pool, authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := check(ctx, tx); err != nil {
-			return false, err
+		if check != nil {
+			if err := check(ctx, tx); err != nil {
+				return false, err
+			}
 		}
-		err := tx.QueryRow(ctx, query, encoded).Scan(&version, &phase, &oid)
+		err := tx.QueryRow(ctx, query, pgx.QueryExecModeDescribeExec, encoded).Scan(&version, &phase, &oid)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, dborderowner.ErrDenied
 		}

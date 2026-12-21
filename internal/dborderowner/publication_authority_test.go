@@ -8,6 +8,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -110,4 +112,49 @@ func TestFindProviderPublicationConfirmsExactWALPostgres(t *testing.T) {
 	if got, approval, err := owner.FindProviderPublication(ctx, foreign); !errors.Is(err, ErrDenied) || got != (Order{}) || approval != (store.WALApproval{}) {
 		t.Fatalf("reader accepted a neighboring scope: %+v, %+v, %v", got, approval, err)
 	}
+
+	t.Run("open metadata reader rechecks forced row security", func(t *testing.T) {
+		ctx := t.Context()
+		config := owner.pool.Config()
+		config.AfterConnect = nil
+		config.ConnConfig.User = "iori_database_order_fixture_metadata_login"
+		boundary := &publicationAuthorityWAL{WALAuthority: wal}
+		reader, err := OpenMetadataReader(ctx, config, owner.config, boundary)
+		providerTestError(t, err, nil)
+		t.Cleanup(reader.Close)
+		operatorConfig := config.ConnConfig.Copy()
+		operatorConfig.User = "iori_dl01_admin"
+		operator, err := pgx.ConnectConfig(ctx, operatorConfig)
+		providerTestError(t, err, nil)
+		t.Cleanup(func() { _ = operator.Close(context.Background()) })
+
+		assertRead := func(t *testing.T, want error) {
+			t.Helper()
+			boundary.confirmed = store.WALApproval{}
+			got, approval, err := reader.store.readProviderOrder(t.Context(), order.Key, publishedMetadata)
+			providerTestError(t, err, want)
+			if want != nil {
+				if got != (Order{}) || approval != (store.WALApproval{}) {
+					t.Fatalf("rejected metadata read returned publication data or WAL approval: %+v, %+v", got, approval)
+				}
+				return
+			}
+			if got.Accepted.Key != order.Key || got.Publication == nil || *got.Publication != publication ||
+				approval.Generation != 41 || approval != boundary.confirmed {
+				t.Fatalf("metadata read did not return the confirmed publication and WAL approval: %+v, %+v", got, approval)
+			}
+		}
+		assertRead(t, nil)
+		t.Run("orders without forced row security", func(t *testing.T) {
+			_, err := operator.Exec(t.Context(), `ALTER TABLE iori_db_order.orders NO FORCE ROW LEVEL SECURITY`)
+			providerTestError(t, err, nil)
+			t.Cleanup(func() {
+				if _, err := operator.Exec(context.Background(), `ALTER TABLE iori_db_order.orders FORCE ROW LEVEL SECURITY`); err != nil {
+					t.Error(err)
+				}
+			})
+			assertRead(t, ErrUnavailable)
+		})
+		assertRead(t, nil)
+	})
 }

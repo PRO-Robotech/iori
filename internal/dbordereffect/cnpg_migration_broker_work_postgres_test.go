@@ -16,7 +16,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-func checkMigrationBrokerWorkFixture(t *testing.T, base *pgxpool.Config, wal *migrationFixtureWAL, writer *CNPGMigrationLeasePostgres,
+func checkMigrationBrokerWorkFixture(t *testing.T, admin, observer *pgxpool.Pool, base *pgxpool.Config, wal *migrationFixtureWAL, writer *CNPGMigrationLeasePostgres,
 	req CNPGMigrationLeaseRequest,
 ) {
 	t.Helper()
@@ -73,6 +73,24 @@ func checkMigrationBrokerWorkFixture(t *testing.T, base *pgxpool.Config, wal *mi
 	}
 	original := issue(uuid.NewString(), req.Key.PodUID)
 	freshAttempt := issue(uuid.NewString(), req.Key.PodUID)
+	if _, err := admin.Exec(ctx, "GRANT EXECUTE ON FUNCTION iori_job_migration_broker.submit(jsonb,numeric) TO PUBLIC"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfirmMigrationAPIGrants(ctx, observer); !errors.Is(err, store.ErrWALUnavailable) {
+		t.Fatalf("controller accepted an unintended broker grant: %v", err)
+	}
+	if _, err := store.NewMigrationBrokerWorkStore(ctx, pool, wal); err != nil {
+		t.Fatalf("broker constructor audited the installed contract: %v", err)
+	}
+	if err := journal.Submit(ctx, original); !errors.Is(err, store.ErrWALUnavailable) {
+		t.Fatalf("broker submitted work after ACL drift: %v", err)
+	}
+	if _, err := admin.Exec(ctx, "REVOKE EXECUTE ON FUNCTION iori_job_migration_broker.submit(jsonb,numeric) FROM PUBLIC"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfirmMigrationAPIGrants(ctx, observer); err != nil {
+		t.Fatal("controller rejected restored broker grants", err)
+	}
 	if err := journal.Submit(ctx, original); err != nil {
 		t.Fatal("store issue", err)
 	}

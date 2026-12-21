@@ -33,34 +33,6 @@ type DatabaseEnrollmentWitness struct {
 	Payload                              []byte
 }
 
-func CheckDatabaseEnrollmentWitnessWrites(ctx context.Context, pool *pgxpool.Pool) error {
-	if ctx == nil || pool == nil || pool.Config().ConnConfig.User != "iori_api" {
-		return ErrDatabaseEnrollmentWitnessConflict
-	}
-	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
-		AND has_function_privilege(to_regprocedure(
-			'iori.submit_database_enrollment_witness(iori.database_enrollment_witnesses,timestamptz)'), 'EXECUTE')`
-	var ready bool
-	if err := pool.QueryRow(ctx, query).Scan(&ready); err != nil || !ready {
-		return ErrDatabaseEnrollmentWitnessConflict
-	}
-	return nil
-}
-
-func CheckDatabaseEnrollmentWitnessReads(ctx context.Context, pool *pgxpool.Pool) error {
-	if ctx == nil || pool == nil || pool.Config().ConnConfig.User != "iori_api" {
-		return ErrDatabaseEnrollmentWitnessConflict
-	}
-	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
-		AND has_function_privilege(to_regprocedure(
-			'iori_database_enrollment.read_witness(text,text,text,text,text,uuid)'), 'EXECUTE')`
-	var ready bool
-	if err := pool.QueryRow(ctx, query).Scan(&ready); err != nil || !ready {
-		return ErrDatabaseEnrollmentWitnessConflict
-	}
-	return nil
-}
-
 func SubmitDatabaseEnrollmentWitness(ctx context.Context, pool *pgxpool.Pool, wal WALAuthority, w DatabaseEnrollmentWitness,
 	lockCurrentPair func(context.Context, pgx.Tx) error,
 ) error {

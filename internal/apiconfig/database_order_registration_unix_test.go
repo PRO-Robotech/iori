@@ -164,6 +164,27 @@ func TestDynamicDatabaseGrantProfileRejectsMixedConfiguration(t *testing.T) {
 			t.Fatal("mixed or incomplete dynamic configuration accepted")
 		}
 	}
+
+	config.Registry.EnvironmentScoped = true
+	if config.validGrantProfile() {
+		t.Fatal("shared Environment profile accepted without its controller probe")
+	}
+	config.Registered.Probe = func(context.Context, dborderowner.Scope, string) (time.Time, error) {
+		return time.Time{}, dborderowner.ErrUnavailable
+	}
+	if !config.validGrantProfile() {
+		t.Fatal("shared Environment profile rejected with its controller probe")
+	}
+	bad := config
+	bad.ResolveScope = nil
+	if bad.validGrantProfile() {
+		t.Fatal("shared Environment profile accepted without scoped resolution")
+	}
+	bad = config
+	bad.Registry.Vault.Namespace = "tenant"
+	if bad.validGrantProfile() {
+		t.Fatal("shared Environment profile accepted a fixed Vault namespace")
+	}
 }
 
 func TestDynamicDatabaseWorkloadResolutionPinsEnvironmentClusterAndVault(t *testing.T) {

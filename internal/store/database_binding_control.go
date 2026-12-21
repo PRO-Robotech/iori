@@ -28,25 +28,6 @@ type DatabaseBindingControl struct {
 	ClaimedAt, ResultUntil                      time.Time
 }
 
-func CheckDatabaseBindingControlStorage(ctx context.Context, pool *pgxpool.Pool) error {
-	if ctx == nil || !databasePublicationActivationPool(pool) {
-		return ErrDatabaseBindingControlConflict
-	}
-	const check = `SELECT current_user = session_user AND session_user = 'iori_api' AND bool_and(COALESCE(has_function_privilege(to_regprocedure(signature), 'EXECUTE'),false))
-		FROM unnest($1::text[]) AS f(signature)`
-	signatures := []string{
-		"iori.submit_database_binding_control(iori.database_binding_control)",
-		"iori.read_database_binding_control(text,uuid,numeric)",
-		"iori.claim_database_binding_control(text,uuid,numeric)",
-		"iori.complete_database_binding_control(text,uuid,uuid,numeric,bytea,bytea,timestamptz)",
-	}
-	var ready bool
-	if err := pool.QueryRow(ctx, check, signatures).Scan(&ready); err != nil || !ready {
-		return ErrDatabaseBindingControlConflict
-	}
-	return nil
-}
-
 func SubmitDatabaseBindingControl(ctx context.Context, pool *pgxpool.Pool, wal WALAuthority, item DatabaseBindingControl,
 	lockPair func(context.Context, pgx.Tx) error,
 ) error {
