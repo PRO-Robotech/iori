@@ -15,16 +15,17 @@ import sys
 import time
 
 
-REVISION = "044eca450142dfdcb33ee467eb39ee658f66bc2e"
+REVISION = "9d0798056568290fd49636fc6180df3cecdac12e"
 REGISTRY_PREFIX = "docker.io/prorobotech/"
 IMAGES = {
-    "iori-adapter": "sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67",
-    "iori-admin": "sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858",
-    "iori-controller": "sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45",
-    "iori-api": "sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4",
-    "iori-launch-init": "sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf",
-    "iori-vault-projection-owner": "sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2",
-    "iori-wal-owner": "sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170",
+    "iori-adapter": "sha256:f863f2d28c6f714870a2171da7cc6dd46b6750201050f0098141051a8c4a0682",
+    "iori-admin": "sha256:e790c33e1821bcb43721e3588dc4159d36cf1388cdea4bf9966a0b0d2a23b2f6",
+    "iori-controller": "sha256:715e412f038c6587bbf4f0362058f3c0eca4327fa7677005fa74a68e8f31bf74",
+    "iori-api": "sha256:36f55b91a0c3d61f865dc71f0568f454bf90bf108594822aa572af0d1493d6d5",
+    "iori-launch-init": "sha256:4a7ef76303805b994dd525595754deb240d347b12e73d11b93ec88e48d587202",
+    "iori-vault-projection-owner": "sha256:a4c69b4c884ef4266c60871dd5961e7ca246eefd701f363ccc95acf1a65ecfa7",
+    "iori-wal-owner": "sha256:b7825b35be81ed74929459e1b752e78a0e61690faac9f0c61bd4c323b48b79a1",
+    "iori-notes": "sha256:006fbc6290208e53490cf4dc5705c14b2ac964b58f8a16d904590d209075a5db",
 }
 INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
