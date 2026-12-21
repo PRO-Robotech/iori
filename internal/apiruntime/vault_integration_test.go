@@ -110,7 +110,7 @@ type runtimeVaultRoleSelection struct {
 
 func newRuntimeVault(t *testing.T, database *pgxpool.Config, policy RegistrationPolicy, installation, token string, revoked *atomic.Bool) *runtimeVault {
 	t.Helper()
-	pool, err := store.OpenRuntimePool(t.Context(), database)
+	pool, err := store.OpenRuntimePool(t.Context(), database, runtimeWAL{}, store.ContractAPIRuntime, false)
 	if err != nil {
 		t.Fatal(err)
 	}

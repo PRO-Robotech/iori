@@ -31,7 +31,7 @@ func ObserveCLILoginGrants(ctx context.Context, db QueryRower) (uint32, uint32, 
 		AND pg_catalog.pg_has_role(login.oid, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
 			SELECT FROM pg_catalog.pg_roles AS extra
-			WHERE (extra.rolname IN ('iori_owner', 'iori_resolver', 'pg_database_owner', 'pg_read_all_data',
+			WHERE (extra.rolname IN ('iori_owner', 'iori_resolver', 'iori_barrier_verifier', 'pg_database_owner', 'pg_read_all_data',
 					'pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
 				AND pg_catalog.pg_has_role(login.oid, extra.oid, 'MEMBER'))
 			OR ((extra.rolsuper OR extra.rolbypassrls OR extra.rolcreaterole OR extra.rolcreatedb OR extra.rolreplication)

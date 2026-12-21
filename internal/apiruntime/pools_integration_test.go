@@ -25,7 +25,7 @@ import (
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -52,29 +52,89 @@ const (
 		`"image":"registry.example/catalog@sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}`
 )
 
-func TestStartupSchemaErrorWithNativePostgres(t *testing.T) {
+func TestRuntimePublicationWithNativePostgres(t *testing.T) {
 	ctx := t.Context()
 	admin, ordinary := runtimeDatabase(t)
-	management, err := pgxpool.NewWithConfig(ctx, admin)
+	controller, err := pgxpool.NewWithConfig(ctx, admin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer management.Close()
-	if _, err := management.Exec(ctx, `REVOKE SELECT ON iori.schema_migrations FROM iori_runtime`); err != nil {
+	defer controller.Close()
+	var calls atomic.Int32
+	wal := runtimeWAL{catalog: controller, calls: &calls}
+	ordinary.MaxConns = 4
+	pools, err := openRuntimePools(ctx, ordinary, nil, wal)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	pools, err := openRuntimePools(ctx, ordinary, nil, runtimeWAL{})
-	if err == nil {
-		pools.close()
-		t.Fatal("runtime startup allowed a login that cannot read the required migration ledger")
+	defer pools.close()
+	if calls.Load() != 0 {
+		t.Fatal("startup requested a grant")
 	}
-	if got := fmt.Sprintln(err); got != "verify PostgreSQL startup schema (ordinary pool)\n" {
-		t.Fatalf("unexpected startup diagnostic: %q", got)
+	trusted, err := store.RuntimeAuthority(wal, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var driver *pgconn.PgError
-	if !errors.As(err, &driver) || driver.Code != "42501" {
-		t.Fatal("expected PostgreSQL permission denial in the internal error chain")
+	probe, err := store.New(pools.probes, trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pools.ordinary.Exec(ctx, `SELECT version FROM iori.schema_migrations`); err == nil {
+		t.Fatal("API can still read the migration ledger")
+	}
+	if _, err := pools.ordinary.Exec(ctx, `SELECT version FROM iori_api_readiness.schema_migrations`); err == nil {
+		t.Fatal("API can read the controller view")
+	}
+	sessions := map[*pgxpool.Pool]int32{}
+	read := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		var pid int32
+		if err := pool.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		if before := sessions[pool]; before != 0 && pid != before {
+			t.Fatalf("reconnected after recovery: %d -> %d", before, pid)
+		}
+		sessions[pool] = pid
+	}
+	for _, pool := range []*pgxpool.Pool{pools.ordinary, pools.heavy, pools.reports} {
+		read(t, pool)
+	}
+	if db, durable := probe.CheckReadiness(ctx, nil); db != nil || durable != nil {
+		t.Fatalf("readiness with no ledger access: %v %v", db, durable)
+	}
+	if _, err := controller.Exec(ctx, `CREATE ROLE iori_test_elevated NOLOGIN BYPASSRLS`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := controller.Exec(context.Background(), `DROP ROLE iori_test_elevated`); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := controller.Exec(ctx, `GRANT iori_test_elevated TO iori_runtime_fixture WITH INHERIT FALSE, SET TRUE`); err != nil {
+		t.Fatal(err)
+	}
+	if db, _ := probe.CheckReadiness(ctx, nil); !errors.Is(db, store.ErrWALAuthorityUnavailable) {
+		t.Fatalf("stale readiness: %v", db)
+	}
+	for pool := range sessions {
+		if err := pool.Ping(ctx); !errors.Is(err, store.ErrWALAuthorityUnavailable) {
+			t.Fatalf("withdrawn grant admitted direct SQL: %v", err)
+		}
+		called := false
+		err := store.WithWAL(ctx, pool, trusted, pgx.ReadCommitted, pgx.ReadOnly, func(pgx.Tx) (bool, error) { called = true; return false, nil })
+		if called || !errors.Is(err, store.ErrWALAuthorityUnavailable) {
+			t.Fatalf("withdrawn grant admitted transaction: %v %v", called, err)
+		}
+	}
+	if _, err := controller.Exec(ctx, `REVOKE iori_test_elevated FROM iori_runtime_fixture`); err != nil {
+		t.Fatal(err)
+	}
+	for pool := range sessions {
+		read(t, pool)
+	}
+	if db, durable := probe.CheckReadiness(ctx, nil); db != nil || durable != nil {
+		t.Fatalf("recovered readiness: %v %v", db, durable)
 	}
 }
 
@@ -86,6 +146,7 @@ func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer management.Close()
+	ordinary.MaxConns = 12
 	const reportUser = "iori_verified_report_fixture"
 	if _, err := management.Exec(ctx, `CREATE ROLE iori_verified_report_fixture LOGIN
         IN ROLE iori_runtime, iori_barrier_verifier NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`); err != nil {
@@ -101,8 +162,9 @@ func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 	report := ordinary.Copy()
 	report.ConnConfig.User = reportUser
 	t.Run("base profile rejects a verifier login", func(t *testing.T) {
-		base, err := openRuntimePools(t.Context(), report, nil, runtimeWAL{})
+		base, err := openRuntimePools(t.Context(), report, nil, runtimeWAL{catalog: management})
 		if base != nil {
+			err = base.ordinary.Ping(ctx)
 			base.close()
 		}
 		if err == nil {
@@ -122,7 +184,7 @@ func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 				test.config.ConnConfig.Database = "postgres"
 			}
 			denied := &TrustedBuildTransitionConfig{ReportDatabase: test.config}
-			pools, err := openRuntimePools(ctx, ordinary, denied, runtimeWAL{})
+			pools, err := openRuntimePools(ctx, ordinary, denied, runtimeWAL{catalog: management})
 			if pools != nil {
 				pools.close()
 			}
@@ -132,14 +194,14 @@ func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 		})
 	}
 
-	pools, err := openRuntimePools(ctx, ordinary, profile, runtimeWAL{})
+	pools, err := openRuntimePools(ctx, ordinary, profile, runtimeWAL{catalog: management})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pools.close()
 	for _, entry := range pools.entries() {
 		wanted := ordinary.ConnConfig.User
-		if entry.name == "reports" {
+		if entry.name == "reports" || entry.name == "report_probes" {
 			wanted = reportUser
 		}
 		var username string
@@ -147,14 +209,94 @@ func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 			t.Fatalf("incorrect %s pool login: %q (%v)", entry.name, username, err)
 		}
 	}
+	authority, err := store.RuntimeAuthority(runtimeWAL{catalog: management}, pools.reports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := store.New(pools.probes, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db, _ := probe.CheckReadiness(ctx, nil); !errors.Is(db, store.ErrWALAuthorityUnavailable) {
+		t.Fatalf("omitted report probe: %v", db)
+	}
+	t.Run("saturated_report_pool_still_probes_the_report_login", func(t *testing.T) {
+		var total int32
+		for _, entry := range pools.entries() {
+			total += (*entry.pool).Stat().MaxConns()
+		}
+		if total != 12 {
+			t.Fatalf("changed total pool budget: %d", total)
+		}
+		holdRuntimePool(t, measuredRuntimePool{"reports", pools.reports, 3}, map[int32]string{})
+		deadline, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if db, durable := probe.CheckReadiness(deadline, pools.reportProbes); db != nil || durable != nil {
+			t.Fatalf("report readiness competed for serving slots: %v %v", db, durable)
+		}
+	})
 	if _, err := management.Exec(ctx, `REVOKE iori_barrier_verifier FROM iori_verified_report_fixture`); err != nil {
 		t.Fatal(err)
+	}
+	if err := pools.ordinary.Ping(ctx); err != nil {
+		t.Fatalf("unrelated ordinary access closed: %v", err)
+	}
+	if db, _ := probe.CheckReadiness(ctx, pools.reportProbes); !errors.Is(db, store.ErrWALAuthorityUnavailable) {
+		t.Fatalf("readiness missed revoked report role: %v", db)
+	}
+	if err := pools.reports.Ping(ctx); !errors.Is(err, store.ErrWALAuthorityUnavailable) {
+		t.Fatalf("already open verified session after withdrawal: %v", err)
 	}
 	pools.reports.Reset()
 	check, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := pools.reports.Ping(check); err == nil {
 		t.Fatal("replacement report connection opened without verifier membership")
+	}
+	if _, err := management.Exec(ctx, `GRANT iori_barrier_verifier TO iori_verified_report_fixture`); err != nil {
+		t.Fatal(err)
+	}
+	if db, durable := probe.CheckReadiness(ctx, pools.reportProbes); db != nil || durable != nil {
+		t.Fatalf("restored report readiness: %v %v", db, durable)
+	}
+}
+
+type cliOnlyWAL struct {
+	runtimeWAL
+	cli *runtimePoolWAL
+}
+
+func (w cliOnlyWAL) ForDatabaseContract(contract store.DatabaseContract, db, login uint32) store.WALAuthority {
+	if contract == store.ContractCLILogin && db != 0 && login != 0 {
+		return w.cli
+	}
+	return w.runtimeWAL.ForDatabaseContract(contract, db, login)
+}
+
+func TestRuntimeCLISessionUsesOnlyItsOwnPublication(t *testing.T) {
+	_, profile := runtimeDatabase(t)
+	var offline atomic.Bool
+	offline.Store(true)
+	var checks atomic.Int32
+	source := cliOnlyWAL{runtimeWAL: runtimeWAL{offline: &offline, calls: &checks}, cli: &runtimePoolWAL{}}
+	pools, err := openRuntimePools(t.Context(), profile, nil, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pools.close()
+	cli, err := store.RequireDatabaseContract(source, store.ContractCLILogin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.WithWAL(t.Context(), pools.ordinary, cli, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		_, err := tx.Exec(t.Context(), `SELECT 1`)
+		return true, err
+	})
+	if err != nil || source.cli.opened.Load() != 1 || source.cli.confirmed.Load() != 1 || checks.Load() != 0 {
+		t.Fatalf("unexpected CLI publication traffic: opened=%d, confirmed=%d, metadata=%d, err=%v", source.cli.opened.Load(), source.cli.confirmed.Load(), checks.Load(), err)
+	}
+	if err := pools.ordinary.Ping(t.Context()); !errors.Is(err, store.ErrWALAuthorityUnavailable) || checks.Load() != 1 {
+		t.Fatalf("independent metadata query used CLI grant: %d %v", checks.Load(), err)
 	}
 }
 
@@ -176,10 +318,11 @@ func TestAPIRuntimePoolIsolation(t *testing.T) {
 		if pool.pool == nil {
 			t.Fatalf("%s pool is missing", pool.name)
 		}
-		stat := pool.pool.Stat()
-		if stat.MaxConns() != pool.max || stat.TotalConns() == 0 {
-			t.Fatalf("%s startup pool: max=%d, total=%d, want max=%d and a live connection",
-				pool.name, stat.MaxConns(), stat.TotalConns(), pool.max)
+		if max := pool.pool.Stat().MaxConns(); max != pool.max {
+			t.Fatalf("%s pool limit %d, want %d", pool.name, max, pool.max)
+		}
+		if err := pool.pool.Ping(t.Context()); err != nil || pool.pool.Stat().TotalConns() == 0 {
+			t.Fatalf("%s first use did not open a serving connection: %v", pool.name, err)
 		}
 	}
 	t.Run("distinct_postgresql_sessions", func(t *testing.T) {

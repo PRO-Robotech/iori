@@ -16,6 +16,32 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// These tests run the controller observer through a separate management
+// session. The API can only submit its authenticated database and login OIDs.
+type reservationProbe struct {
+	WALAuthority
+	observer              *pgxpool.Pool
+	login                 string
+	databaseOID, loginOID uint32
+}
+
+func (p reservationProbe) ForDatabaseContract(contract DatabaseContract, databaseOID, loginOID uint32) WALAuthority {
+	if contract != ContractAPIRuntime || databaseOID == 0 || loginOID == 0 {
+		return nil
+	}
+	p.databaseOID, p.loginOID = databaseOID, loginOID
+	return p
+}
+
+func (p reservationProbe) ReadWALReadiness(ctx context.Context, b WALBoundary) (error, error) {
+	db, login, err := ObserveRuntimeLogin(ctx, p.observer, p.observer.Config().ConnConfig.Database, p.login, false)
+	reader, ok := p.WALAuthority.(WALReadiness)
+	if !ok || err != nil || db != p.databaseOID || login != p.loginOID {
+		return ErrWALAuthorityUnavailable, nil
+	}
+	return reader.ReadWALReadiness(ctx, b)
+}
+
 type reservationFixtureWAL struct{}
 
 func (reservationFixtureWAL) Open(_ context.Context, primary Primary) (WALApproval, error) {
@@ -114,11 +140,19 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 
 	t.Run("readiness_checks_the_runtime_database_without_confirming_a_write", func(t *testing.T) {
 		ctx := t.Context()
+		probe := func(pool *pgxpool.Pool, wal WALAuthority) *Store {
+			trusted, err := RuntimeAuthority(reservationProbe{WALAuthority: wal, observer: admin, login: runtimeRole}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &Store{pool: pool, authority: trusted}
+		}
+		repo := probe(runtime, reservationFixtureWAL{})
 		checkDatabase := func(ctx context.Context, repo *Store) error {
-			database, _ := repo.CheckReadiness(ctx)
+			database, _ := repo.CheckReadiness(ctx, nil)
 			return database
 		}
-		if database, durability := repo.CheckReadiness(ctx); database != nil || durability != nil {
+		if database, durability := repo.CheckReadiness(ctx, nil); database != nil || durability != nil {
 			t.Fatalf("serving migrated database and confirmed WAL boundary failed check: database=%v, durability=%v", database, durability)
 		}
 		// An authority that only exposes transaction operations must never
@@ -127,11 +161,11 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		if err := checkDatabase(ctx, writeOnly); !errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("missing readiness publication caused a synthetic WAL check: %v", err)
 		}
-		unconfirmed := &Store{pool: runtime, authority: readinessFixtureWAL{}}
-		if database, durability := unconfirmed.CheckReadiness(ctx); database != nil || !errors.Is(durability, ErrWALAuthorityUnavailable) {
+		unconfirmed := probe(runtime, readinessFixtureWAL{})
+		if database, durability := unconfirmed.CheckReadiness(ctx, nil); database != nil || !errors.Is(durability, ErrWALAuthorityUnavailable) {
 			t.Fatalf("readiness misclassified an unconfirmed WAL boundary: database=%v, durability=%v", database, durability)
 		}
-		if err := checkDatabase(ctx, &Store{pool: admin, authority: reservationFixtureWAL{}}); err == nil {
+		if err := checkDatabase(ctx, probe(admin, reservationFixtureWAL{})); err == nil {
 			t.Fatal("database readiness accepted the migration login")
 		}
 		t.Run("rejects_a_runtime_login_that_can_assume_an_rls_bypass_role", func(t *testing.T) {
@@ -148,11 +182,11 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 				t.Fatal("database readiness accepted an assumable RLS bypass role")
 			}
 		})
-		fenced := &Store{pool: runtime, authority: readinessFixtureWAL{wrongPrimary: true}}
+		fenced := probe(runtime, readinessFixtureWAL{wrongPrimary: true})
 		if err := checkDatabase(ctx, fenced); !errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("database readiness accepted a different primary: %v", err)
 		}
-		ineligible := &Store{pool: runtime, authority: readinessFixtureWAL{rejectSample: true}}
+		ineligible := probe(runtime, readinessFixtureWAL{rejectSample: true})
 		if err := checkDatabase(ctx, ineligible); !errors.Is(err, ErrWALSampleIneligible) ||
 			!errors.Is(err, ErrWALUnavailable) || errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("readiness misclassified an ineligible local sample: %v", err)

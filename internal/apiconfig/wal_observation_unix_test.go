@@ -50,6 +50,8 @@ func (f *walInstallationFixture) ObserveStreams(ctx context.Context, a walauthor
 	return []walauthority.StreamObservation{{
 		Grants: walauthority.DatabaseGrants{
 			// Grant ordering is not a wire contract.
+			{Contract: store.ContractAPIRuntime, DatabaseOID: 16401, LoginOID: 16502, ObservedAt: stamp},
+			{Contract: store.ContractAPIReport, DatabaseOID: 16401, LoginOID: 16518, ObservedAt: stamp},
 			{Contract: store.ContractJobPod, DatabaseOID: 16401, LoginOID: 16513, ObservedAt: stamp},
 			{Contract: store.ContractJobActivation, DatabaseOID: 16401, LoginOID: 16514, ObservedAt: stamp},
 			{Contract: store.ContractJobMigration, DatabaseOID: 16401, LoginOID: 16515, ObservedAt: stamp},
@@ -251,11 +253,25 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 		login    uint32
 		caller   *walauthority.Client
 	}{
+		{store.ContractAPIRuntime, 16502, client},
+		{store.ContractAPIReport, 16518, client},
 		{store.ContractBindingLease, 16512, leases},
 		{store.ContractJobOutcome, 16516, client},
 		{store.ContractJobMigrationReader, 16517, migration},
 	} {
 		authority := grant.caller.ForDatabaseContract(grant.contract, 16401, grant.login)
+		isAPI := grant.contract == store.ContractAPIRuntime || grant.contract == store.ContractAPIReport
+		if isAPI {
+			if primary, flush := authority.(store.WALReadiness).ReadWALReadiness(ctx, boundary); primary != nil || flush != nil {
+				t.Fatalf("read published %s: primary=%v, flush=%v", grant.contract, primary, flush)
+			}
+			lookup := authority.(interface {
+				ReadDatabaseGrant(context.Context, store.WALBoundary) (time.Time, error)
+			})
+			if stamp, err := lookup.ReadDatabaseGrant(ctx, boundary); err != nil || stamp.IsZero() {
+				t.Fatalf("read %s before metadata: %v", grant.contract, err)
+			}
+		}
 		accepted, err := authority.Open(ctx, fixture.primary)
 		if err != nil {
 			t.Fatalf("open %s: %v", grant.contract, err)
@@ -269,6 +285,11 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 				login--
 			}
 			denied := caller.ForDatabaseContract(grant.contract, 16401, login)
+			if isAPI {
+				if primary, _ := denied.(store.WALReadiness).ReadWALReadiness(ctx, boundary); primary == nil {
+					t.Fatalf("another caller or login got readiness for %s", grant.contract)
+				}
+			}
 			if _, err := denied.Open(ctx, fixture.primary); err == nil {
 				t.Fatalf("another caller or login opened %s", grant.contract)
 			}

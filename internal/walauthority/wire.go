@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	wireVersion          = 1
-	openPhase            = "open"
-	confirmPhase         = "confirm"
-	readinessPhase       = "readiness"
-	contractOpenPhase    = "contract-open"
-	contractConfirmPhase = "contract-confirm"
+	wireVersion            = 1
+	openPhase              = "open"
+	confirmPhase           = "confirm"
+	readinessPhase         = "readiness"
+	contractOpenPhase      = "contract-open"
+	contractConfirmPhase   = "contract-confirm"
+	contractReadinessPhase = "contract-readiness"
 
 	maxStandbySettingBytes = 1024
 )
@@ -75,9 +76,16 @@ type wireFlush struct {
 }
 
 func contractPhase(phase string) bool {
-	return phase == contractOpenPhase || phase == contractConfirmPhase
+	return phase == contractOpenPhase || phase == contractConfirmPhase || phase == contractReadinessPhase
 }
 func confirmsWAL(phase string) bool { return phase == confirmPhase || phase == contractConfirmPhase }
+func readsWALReadiness(phase string) bool {
+	return phase == readinessPhase || phase == contractReadinessPhase
+}
+
+func apiDatabaseContract(contract store.DatabaseContract) bool {
+	return contract == store.ContractAPIRuntime || contract == store.ContractAPIReport
+}
 
 type wireContract struct {
 	Contract    store.DatabaseContract `json:"contract,omitempty"`
@@ -121,20 +129,29 @@ type wireResponse struct {
 }
 
 type wireReadinessResponse struct {
-	Version        int     `json:"version"`
-	RequestID      string  `json:"requestId"`
-	InstallationID string  `json:"installationId"`
-	Phase          string  `json:"phase"`
-	Profile        Profile `json:"profile"`
-	Status         string  `json:"status"`
-	ObservedAt     string  `json:"observedAt"`
+	wireContract
+	ContractObservedAt *string `json:"contractObservedAt,omitempty"`
+	Version            int     `json:"version"`
+	RequestID          string  `json:"requestId"`
+	InstallationID     string  `json:"installationId"`
+	Phase              string  `json:"phase"`
+	Profile            Profile `json:"profile"`
+	Status             string  `json:"status"`
+	ObservedAt         string  `json:"observedAt"`
 }
 
 func decodeReadinessResponse(raw []byte, packet wireRequest, profile Profile) (wireReadinessResponse, error) {
 	var reply wireReadinessResponse
-	if !utf8.Valid(raw) || decodeObject(raw, &reply, "version", "requestId", "installationId", "phase", "profile", "status", "observedAt") != nil ||
+	keys := []string{"version", "requestId", "installationId", "phase", "profile", "status", "observedAt"}
+	if packet.Phase == contractReadinessPhase {
+		if !packet.wireContract.valid() || !apiDatabaseContract(packet.Contract) {
+			return wireReadinessResponse{}, errInvalidResponse
+		}
+		keys = append(keys, "contract", "databaseOid", "loginOid", "contractObservedAt")
+	}
+	if !readsWALReadiness(packet.Phase) || !utf8.Valid(raw) || decodeObject(raw, &reply, keys...) != nil ||
 		reply.Version != packet.Version || reply.RequestID != packet.RequestID || reply.InstallationID != packet.InstallationID ||
-		reply.Phase != packet.Phase || reply.Profile == "" || !profile.Matches(reply.Profile) {
+		reply.Phase != packet.Phase || reply.Profile == "" || !profile.Matches(reply.Profile) || reply.wireContract != packet.wireContract {
 		return wireReadinessResponse{}, errInvalidResponse
 	}
 	return reply, nil
@@ -142,6 +159,9 @@ func decodeReadinessResponse(raw []byte, packet wireRequest, profile Profile) (w
 
 func decodeResponse(raw []byte, phase string, profile Profile) (wireResponse, error) {
 	var response wireResponse
+	if readsWALReadiness(phase) {
+		return response, errInvalidResponse
+	}
 	keys := []string{"version", "requestId", "installationId", "phase", "observedAt", "approval"}
 	if contractPhase(phase) {
 		keys = append(keys, "contract", "databaseOid", "loginOid", "contractObservedAt")

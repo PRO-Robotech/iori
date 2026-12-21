@@ -37,7 +37,11 @@ type contractCheck struct {
 }
 
 var databaseGrantChecks = [...]contractCheck{
+	// Publish the API logins first even when several optional journal
+	// statements consume their full server-side timeout.
+	{store.ContractAPIRuntime, store.ObserveAPIRuntimeGrants},
 	{store.ContractCLILogin, store.ObserveCLILoginGrants},
+	{store.ContractAPIReport, store.ObserveAPIReportGrants},
 	{store.ContractFenceReader, store.ObserveFenceReaderGrants},
 	{store.ContractVaultRoute, routeGrantCheck(store.ContractVaultRoute)},
 	{store.ContractVaultWorkloadGuard, routeGrantCheck(store.ContractVaultWorkloadGuard)},
@@ -59,8 +63,10 @@ var databaseGrantChecks = [...]contractCheck{
 // observed primary. Keep a separate bound on the complete round trip and
 // reserve time for the final topology and admission checks.
 const (
-	catalogStatementTimeout   = 50 * time.Millisecond
-	catalogObservationTimeout = time.Duration(len(databaseGrantChecks)+2) * catalogStatementTimeout
+	catalogStatementTimeout = 50 * time.Millisecond
+	// Multiple slow or missing optional contracts must not lengthen a pass
+	// beyond the freshness budget of an already observed grant.
+	catalogObservationTimeout = 900 * time.Millisecond
 )
 
 func observeDatabaseGrants(ctx context.Context, conn *pgx.Conn) DatabaseGrants {
@@ -102,6 +108,12 @@ func readGrantSet(ctx context.Context, db store.QueryRower, checks [len(database
 	for i, entry := range checks {
 		if ctx.Err() != nil {
 			return DatabaseGrants{}
+		}
+		// Reserve one statement budget for the next query and another for
+		// savepoint recovery and rollback. Never reuse an omitted grant
+		// from a previous pass. An actual transaction error fails closed.
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*catalogStatementTimeout {
+			break
 		}
 		start := time.Now()
 		database, login, err := entry.check(ctx, db)

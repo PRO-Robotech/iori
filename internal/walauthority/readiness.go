@@ -182,11 +182,13 @@ func (o *walVerification) contractPublication(admission Admission, packet wireRe
 	if fact.admission != admission || fact.primary != packet.Primary {
 		return time.Time{}, false
 	}
-	now := time.Now()
+	return fact.grantObservedAt(packet.wireContract, time.Now())
+}
+
+func (fact readinessPublication) grantObservedAt(scope wireContract, now time.Time) (time.Time, bool) {
+	want := scope.walScope()
 	for _, grant := range fact.grants {
-		if grant.Contract == packet.Contract &&
-			uint64(grant.DatabaseOID) == decimalID(packet.DatabaseOID) &&
-			uint64(grant.LoginOID) == decimalID(packet.LoginOID) &&
+		if grant.Contract == want.Contract && grant.DatabaseOID == want.DatabaseOID && grant.LoginOID == want.LoginOID &&
 			!grant.ObservedAt.After(fact.observedAt) && now.Before(grant.ObservedAt.Add(readinessMaxAge)) {
 			return grant.ObservedAt, true
 		}
@@ -204,6 +206,28 @@ func (reply wireResponse) matchesContract(packet wireRequest, now time.Time) boo
 		!stamp.After(now.Add(clockSkew)) && now.Before(stamp.Add(readinessMaxAge))
 }
 
+func (reply wireReadinessResponse) validateObservation(now time.Time) (time.Time, error) {
+	if reply.Status == primaryUnavailable && reply.ObservedAt == "" &&
+		(reply.ContractObservedAt == nil || *reply.ContractObservedAt == "") {
+		return time.Time{}, nil
+	}
+	observed, err := time.Parse(time.RFC3339Nano, reply.ObservedAt)
+	if err != nil || !utcInstant.MatchString(reply.ObservedAt) || observed.After(now.Add(clockSkew)) ||
+		!now.Before(observed.Add(readinessMaxAge+clockSkew)) ||
+		(reply.Status != readinessReady && reply.Status != durabilityUnavailable) {
+		return time.Time{}, errInvalidResponse
+	}
+	if reply.ContractObservedAt == nil {
+		return time.Time{}, nil
+	}
+	grant, err := time.Parse(time.RFC3339Nano, *reply.ContractObservedAt)
+	if err != nil || !utcInstant.MatchString(*reply.ContractObservedAt) || grant.After(observed) ||
+		!now.Before(grant.Add(readinessMaxAge)) {
+		return time.Time{}, errInvalidResponse
+	}
+	return grant, nil
+}
+
 func (o *walVerification) readReadiness(ctx context.Context, packet wireRequest) wireReadinessResponse {
 	profile := o.profile
 	if profile == "" {
@@ -212,6 +236,14 @@ func (o *walVerification) readReadiness(ctx context.Context, packet wireRequest)
 	reply := wireReadinessResponse{
 		Version: packet.Version, RequestID: packet.RequestID, InstallationID: packet.InstallationID,
 		Phase: packet.Phase, Profile: profile, Status: primaryUnavailable,
+	}
+	scoped := packet.Phase == contractReadinessPhase
+	if scoped {
+		reply.wireContract = packet.wireContract
+		reply.ContractObservedAt = new(string)
+		if !packet.wireContract.valid() || !apiDatabaseContract(packet.Contract) {
+			return reply
+		}
 	}
 	if o.readiness == nil {
 		return reply
@@ -224,14 +256,27 @@ func (o *walVerification) readReadiness(ctx context.Context, packet wireRequest)
 	for {
 		o.mu.Lock()
 		publication, changed := o.readiness.publication, o.readiness.changed
+		current := o.usable && o.latest == publication.admission
 		o.mu.Unlock()
+		now := time.Now()
 		if o.readiness.ctx.Err() != nil || publication.primary != packet.Primary ||
-			!time.Now().Before(publication.observedAt.Add(readinessMaxAge)) ||
+			!now.Before(publication.observedAt.Add(readinessMaxAge)) ||
 			(previous.Generation != 0 && !publication.admission.sameGrant(previous)) {
 			return reply
 		}
+		var grant time.Time
+		if scoped {
+			observedAt, ok := publication.grantObservedAt(packet.wireContract, now)
+			if !current || !ok || publication.observedAt.After(now) || verificationExpired(ctx) {
+				return reply
+			}
+			grant = observedAt
+		}
 		if publication.flush >= insert || waitCtx.Err() != nil {
 			reply.ObservedAt = publication.observedAt.UTC().Format(time.RFC3339Nano)
+			if scoped {
+				*reply.ContractObservedAt = grant.UTC().Format(time.RFC3339Nano)
+			}
 			reply.Status = durabilityUnavailable
 			if publication.flush >= insert {
 				reply.Status = readinessReady

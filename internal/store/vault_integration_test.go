@@ -431,6 +431,23 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		}
 	}
 
+	t.Run("audit_rejects_an_incomplete_history_and_recovers", func(t *testing.T) {
+		reservationFixtureExec(t, admin, `ALTER TABLE iori.vault_intents RENAME TO unavailable_audit_source`)
+		restore := func() {
+			reservationFixtureExec(t, admin, `ALTER TABLE iori.unavailable_audit_source RENAME TO vault_intents`)
+		}
+		partial, err := repo.ListAuditEvents(t.Context(), target, nil, 10)
+		restore()
+		if err == nil || partial != nil {
+			t.Fatalf("incomplete audit history returned %d events, err=%v", len(partial), err)
+		}
+		assertReservationSQLState(t, err, "42P01")
+		recovered, err := repo.ListAuditEvents(t.Context(), target, nil, 10)
+		if err != nil || !reflect.DeepEqual(events, recovered) {
+			t.Fatalf("recovery changed the audit page: count=%d err=%v", len(recovered), err)
+		}
+	})
+
 	anotherCreate := request("create", "vault-op-create-second-item", 0)
 	anotherCreate.ItemID, anotherCreate.Name = "ise-00000000000000003", "backup-password"
 	another := commit(reserve(anotherCreate))

@@ -335,7 +335,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "4685bd62f6133f6e0ae0ae6989bda110468b14f37f4470836ff85a083e5ec81e")
+    return checked_inputs(previous, "3b483f4602bd15fdb83705b46479a723fab4c12bd25458cf8852c6aa039af46a")
 
 
 @cache
@@ -1233,6 +1233,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.remove_component("iori-notes")
         self.remove_component(ADAPTER)
         self.restore_oci_component(ADAPTER, cmd=("--help",))
+        self.remove_last_migration(HELM_INVENTORY["RUNTIME_READINESS_MIGRATION"], "runtimeObserverReadinessSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_BINDING_CONTROL_MIGRATION"], "databaseBindingControlSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_PUBLICATION_READS_MIGRATION"], "databasePublicationReadsSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION"], "databasePublicationActivationsSQL")
@@ -6753,7 +6754,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
 
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220233000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261221140000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
@@ -6892,7 +6893,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
 
     def test_requires_the_v78_migrations_in_order(self):
-        for key, variable in (("DATABASE_BINDING_CONTROL_MIGRATION", "databaseBindingControlSQL"),
+        for key, variable in (("RUNTIME_READINESS_MIGRATION", "runtimeObserverReadinessSQL"),
+                              ("DATABASE_BINDING_CONTROL_MIGRATION", "databaseBindingControlSQL"),
                               ("DATABASE_PUBLICATION_READS_MIGRATION", "databasePublicationReadsSQL"),
                               ("DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION", "databasePublicationActivationsSQL"),
                               ("CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION", "cnpgKindQualificationCaptureSQL"),

@@ -109,32 +109,11 @@ func New(pool *pgxpool.Pool, authority WALAuthority) (*Store, error) {
 		catalogSlots: make(chan struct{}, min(pool.Stat().MaxConns(), maxConcurrentCatalogSnapshots))}, nil
 }
 
-// CheckRuntime verifies that the connection login can use only the runtime path.
+// CheckRuntime authenticates the session used by isolated database fixtures.
+// Privileges and the migration history are observed by the WAL controller.
 func (s *Store) CheckRuntime(ctx context.Context) error {
-	return checkRuntime(ctx, s.pool)
-}
-
-func checkRuntime(ctx context.Context, db QueryRower) error {
-	const query = `SELECT current_user = session_user
-		AND r.rolcanlogin
-		AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication)
-		AND pg_catalog.pg_has_role(session_user, 'iori_runtime', 'USAGE')
-		AND NOT EXISTS (
-		    SELECT 1 FROM pg_catalog.pg_roles AS extra
-		    WHERE (extra.rolname IN ('iori_owner', 'iori_resolver', 'pg_database_owner', 'pg_read_all_data',
-		         'pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
-		         AND pg_catalog.pg_has_role(session_user, extra.oid, 'MEMBER'))
-		       OR ((extra.rolsuper OR extra.rolbypassrls OR extra.rolcreaterole OR extra.rolcreatedb OR extra.rolreplication)
-		         AND pg_catalog.pg_has_role(session_user, extra.oid, 'SET')))
-		FROM pg_catalog.pg_roles AS r WHERE r.rolname = session_user`
-	var allowed bool
-	if err := db.QueryRow(ctx, query).Scan(&allowed); err != nil {
-		return fmt.Errorf("check PostgreSQL runtime role: %w", err)
-	}
-	if !allowed {
-		return errors.New("PostgreSQL runtime requires a restricted Iori login")
-	}
-	return nil
+	config := s.pool.Config().ConnConfig
+	return authenticateRuntimeSession(ctx, s.pool, config.User, config.Database)
 }
 
 // GetApplication resolves metadata for authorization of the exact application address.

@@ -233,7 +233,7 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 		{runtime, false, true}, {runtime, true, false},
 		{reports, false, false}, {reports, true, true},
 	} {
-		if err := CheckBarrierVerifierRole(ctx, test.pool, test.required); (err == nil) != test.want {
+		if _, _, err := ObserveRuntimeLogin(ctx, admin, config.Database, test.pool.Config().ConnConfig.User, test.required); (err == nil) != test.want {
 			t.Fatalf("role check for %s with required=%t: %v", test.pool.Config().ConnConfig.User, test.required, err)
 		}
 	}

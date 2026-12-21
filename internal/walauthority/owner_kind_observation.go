@@ -99,7 +99,7 @@ func exchangeKindObservation(ctx context.Context, packet wireRequest, observe fu
 		return nil, errInvalidResponse
 	}
 	switch {
-	case reply.Result == observationUnavailable && len(reply.Response) == 0 && packet.Phase != readinessPhase:
+	case reply.Result == observationUnavailable && len(reply.Response) == 0 && !readsWALReadiness(packet.Phase):
 		return nil, errUnavailable
 	case reply.Result == observationVerified && len(reply.Response) != 0:
 		return kindObservationBody(reply.Response, packet, started)
@@ -135,7 +135,7 @@ func (o *walVerification) answerKindObservation(ctx context.Context, raw []byte)
 		return nil, errUnavailable
 	}
 	reply := kindObservationReply{IntentSHA256: kindObservationBinding(raw), Result: observationVerified}
-	if packet.Phase == readinessPhase {
+	if readsWALReadiness(packet.Phase) {
 		reply.Response, err = json.Marshal(o.readReadiness(ctx, packet))
 	} else if observed, verified := o.verify(ctx, packet); verified {
 		encodeObservationPrimary(&observed.Approval.Primary)
@@ -184,19 +184,13 @@ func decodeObservationPrimary(primary *wirePrimary) bool {
 
 func kindObservationBody(raw []byte, packet wireRequest, started time.Time) ([]byte, error) {
 	now := time.Now()
-	if packet.Phase == readinessPhase {
+	if readsWALReadiness(packet.Phase) {
 		reply, err := decodeReadinessResponse(raw, packet, ProfileKindSingleNode)
 		if err != nil {
 			return nil, err
 		}
-		if reply.Status == primaryUnavailable && reply.ObservedAt == "" {
-			return raw, nil
-		}
-		observed, err := time.Parse(time.RFC3339Nano, reply.ObservedAt)
-		if err != nil || !utcInstant.MatchString(reply.ObservedAt) || observed.After(now.Add(clockSkew)) ||
-			!now.Before(observed.Add(readinessMaxAge+clockSkew)) ||
-			(reply.Status != readinessReady && reply.Status != durabilityUnavailable) {
-			return nil, errInvalidResponse
+		if _, err := reply.validateObservation(now); err != nil {
+			return nil, err
 		}
 		return raw, nil
 	}

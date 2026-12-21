@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -161,6 +162,9 @@ var databasePublicationReadsSQL string
 //go:embed migrations/20261220233000_database_binding_control.sql
 var databaseBindingControlSQL string
 
+//go:embed migrations/20261221140000_runtime_readiness.sql
+var runtimeObserverReadinessSQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -225,6 +229,19 @@ var migrations = []migration{
 	{20261220225000, databasePublicationActivationsSQL},
 	{20261220232000, databasePublicationReadsSQL},
 	{20261220233000, databaseBindingControlSQL},
+	{20261221140000, runtimeObserverReadinessSQL},
+}
+
+func runtimeMigrationDigest() [sha256.Size]byte {
+	digest := sha256.New()
+	var version [8]byte
+	for _, m := range migrations {
+		binary.BigEndian.PutUint64(version[:], uint64(m.version))
+		checksum := sha256.Sum256([]byte(m.sql))
+		digest.Write(version[:])
+		digest.Write(checksum[:])
+	}
+	return [sha256.Size]byte(digest.Sum(nil))
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.
@@ -307,8 +324,8 @@ func (m migration) run(ctx context.Context, tx pgx.Tx, rollback bool) error {
 	return nil
 }
 
-// A nil cap checks the entire ledger for migration. Runtime checks its required
-// prefix so an additive upgrade can serve both revisions during rollout.
+// The migrator checks the entire ledger, including unexpected newer versions.
+// A cap is used by tests of historical upgrade boundaries.
 func appliedMigrations(ctx context.Context, tx pgx.Tx, maxVersion *int64) (int, error) {
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT pg_catalog.to_regclass('iori.schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {

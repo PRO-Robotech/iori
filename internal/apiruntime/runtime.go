@@ -265,7 +265,15 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		}
 		cfg.Listeners.PublicLogin = cliLogin
 	}
-	repository, err := store.NewWithRequestPools(pools.ordinary, pools.heavy, pools.reports, authorities.WAL)
+	var isolatedReports *pgxpool.Pool
+	if cfg.TrustedBuildTransition != nil {
+		isolatedReports = pools.reports
+	}
+	runtimeWAL, err := store.RuntimeAuthority(authorities.WAL, isolatedReports)
+	if err != nil {
+		return nil, err
+	}
+	repository, err := store.NewWithRequestPools(pools.ordinary, pools.heavy, pools.reports, runtimeWAL)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +289,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		authorities.VaultRegistration = registration
 		authorities.Vault.Model = registration.VaultModel()
 	}
-	probeStore, err := store.New(pools.probes, authorities.WAL)
+	probeStore, err := store.New(pools.probes, runtimeWAL)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +382,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			return nil, err
 		}
 		if cfg.DatabaseEnrollmentDirectory != nil {
-			if err := cfg.mountDatabaseEnrollmentDirectory(startup, listener, pools.ordinary, svc, authorities.WAL); err != nil {
+			if err := cfg.mountDatabaseEnrollmentDirectory(startup, listener, pools.ordinary, svc, runtimeWAL); err != nil {
 				return nil, fmt.Errorf("configure database enrollment directory: %w", err)
 			}
 		}
@@ -423,8 +431,10 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		EmptyControllerCatalog: cfg.EmptyControllerCatalog,
 		VaultCredentials:       vaultCredentials, ScopedObservationSlots: cfg.ScopedObservationSlots, ScopedObservationGuards: cfg.ScopedObservationGuards,
 		ProjectionMetadataSlots: cfg.ProjectionMetadataSlots,
-		CheckReadiness:          probeStore.CheckReadiness,
-		Metrics:                 promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
+		CheckReadiness: func(ctx context.Context) (error, error) {
+			return probeStore.CheckReadiness(ctx, pools.reportProbes)
+		},
+		Metrics: promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
 	})
 	if err != nil {
 		return nil, err

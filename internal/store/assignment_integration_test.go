@@ -339,12 +339,28 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.audit_events WHERE operation_id = 'legacy-operation'`)
 		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.operation_receipts WHERE operation_id = 'legacy-operation' AND revision = 1`)
 		assertReservationCount(t, admin, 0, `SELECT count(*) FROM iori.operation_receipts WHERE result = 'requested'`)
-		events, err := repo.ListAuditEvents(t.Context(), legacy, nil, 10)
-		if err != nil || len(events) != 1 || events[0].OperationID != "legacy-operation" || events[0].AssignmentGeneration != nil {
-			t.Fatalf("prior audit is unavailable after downgrade: %v (%v)", events, err)
+		// A downgraded schema is served by its matching reader. Verify the
+		// original receipt and audit linkage under the scoped runtime login.
+		var operation string
+		err = repo.protected(t.Context(), legacy, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+			return true, tx.QueryRow(t.Context(), `SELECT a.operation_id FROM iori.audit_events AS a
+                JOIN iori.operation_receipts AS r
+                USING (account_id,project_id,application_id,environment_id,operation_id)
+                WHERE (a.account_id,a.project_id,a.application_id,a.environment_id)=($1,$2,$3,$4)
+                AND r.revision=1`, legacy.args()...).Scan(&operation)
+		})
+		if err != nil || operation != "legacy-operation" {
+			t.Fatalf("downgraded audit linkage %q: %v", operation, err)
+		}
+		if events, err := repo.ListAuditEvents(t.Context(), legacy, nil, 10); err == nil || events != nil {
+			t.Fatal("the current reader returned a partial page on a downgraded schema")
 		}
 		if err := Migrate(t.Context(), admin); err != nil {
 			t.Fatal(err)
+		}
+		events, err := repo.ListAuditEvents(t.Context(), legacy, nil, 10)
+		if err != nil || len(events) != 1 || events[0].OperationID != operation || events[0].AssignmentGeneration != nil {
+			t.Fatalf("prior audit is unavailable after reapplying migrations: %v (%v)", events, err)
 		}
 		checkCount(t, project, "controller-a", 0)
 		if err := Rollback(t.Context(), admin); err != nil {

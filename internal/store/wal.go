@@ -258,6 +258,13 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 	var approval WALApproval
 	var preliminary databaseSession
 	scoped, requiresContract := authority.(databaseContractAuthority)
+	acquireCtx := ctx
+	if requiresContract && (scoped.contract == ContractAPIRuntime || scoped.contract == ContractCLILogin) {
+		if scoped.reports != nil && pool == scoped.reports {
+			scoped.contract = ContractAPIReport
+		}
+		acquireCtx = context.WithValue(ctx, runtimeTransactionKey{}, scoped.contract)
+	}
 	if confirmation.openBeforeAcquire {
 		if access != pgx.ReadOnly {
 			return fmt.Errorf("%w: preliminary primary approval requires a read-only transaction", ErrWALSampleIneligible)
@@ -265,7 +272,7 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		// pgxpool.QueryRow releases the preliminary session on Scan. Waiting
 		// for the external WAL owner must not occupy a serving SQL connection.
 		var err error
-		preliminary, err = sampleBoundSession(ctx, pool, false, scoped.contract)
+		preliminary, err = sampleBoundSession(acquireCtx, pool, false, scoped.contract)
 		if err != nil {
 			return err
 		}
@@ -281,7 +288,7 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		}
 	}
 
-	conn, err := pool.Acquire(ctx)
+	conn, err := pool.Acquire(acquireCtx)
 	if err != nil {
 		return fmt.Errorf("acquire PostgreSQL session: %w", err)
 	}

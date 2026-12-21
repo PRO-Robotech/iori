@@ -126,8 +126,13 @@ func TestAPIRuntime(t *testing.T) {
 		environment:   reservation.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339),
 		configVersion: vault.item.SourceVersion,
 	}
+	catalog, err := pgxpool.NewWithConfig(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.Close()
 	dependencies := Authorities{
-		WAL: runtimeWAL{offline: &walOffline}, KanameRegistration: &registration,
+		WAL: runtimeWAL{offline: &walOffline, catalog: catalog}, KanameRegistration: &registration,
 		Manifests: owners, Assignments: owners, StatusEvidence: owners,
 		Vault: VaultAuthorities{Roles: vault.roleOwner, Exchange: vault},
 	}
@@ -150,10 +155,15 @@ func TestAPIRuntime(t *testing.T) {
 	}
 	elevated := cfg
 	elevated.Database = admin
-	if ignored, err := New(ctx, elevated, dependencies); err == nil {
-		_ = ignored.Close()
-		t.Fatal("allowed the migration login in the running API")
+	denied, err := New(ctx, elevated, dependencies)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := denied.pools.ordinary.Ping(ctx); !errors.Is(err, store.ErrWALAuthorityUnavailable) {
+		denied.Close()
+		t.Fatalf("migration login obtained a serving backend: %v", err)
+	}
+	denied.Close()
 	missingOwner := dependencies
 	missingOwner.StatusEvidence = nil
 	if ignored, err := New(ctx, cfg, missingOwner); err == nil {
@@ -167,7 +177,7 @@ func TestAPIRuntime(t *testing.T) {
 		t.Fatal("allowed startup without the Vault grant exchanger")
 	}
 
-	t.Run("refuses_incompatible_schema_at_startup", func(t *testing.T) {
+	t.Run("withholds_serving_access_on_incompatible_schema", func(t *testing.T) {
 		pool, err := pgxpool.NewWithConfig(t.Context(), admin)
 		if err != nil {
 			t.Fatal(err)
@@ -192,11 +202,13 @@ func TestAPIRuntime(t *testing.T) {
 				t.Errorf("restore migration checksum: %v", err)
 			}
 		}()
-		if unexpected, err := New(t.Context(), cfg, dependencies); err == nil {
-			_ = unexpected.Close()
-			t.Fatal("assembled an API runtime with an incompatible required migration")
-		} else if err.Error() != "verify PostgreSQL startup schema (ordinary pool)" || errors.Unwrap(err) == nil {
-			t.Fatalf("unexpected startup refusal: %v", err)
+		pending, err := New(t.Context(), cfg, dependencies)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pending.Close()
+		if err := pending.pools.ordinary.Ping(t.Context()); !errors.Is(err, store.ErrWALAuthorityUnavailable) {
+			t.Fatalf("served an incompatible migration: %v", err)
 		}
 	})
 
@@ -463,7 +475,11 @@ func (runtimeOwners) ApplicationConfirmed(context.Context, store.Address) (bool,
 	return false, errors.New("unexpected application lookup")
 }
 
-type runtimeWAL struct{ offline *atomic.Bool }
+type runtimeWAL struct {
+	offline *atomic.Bool
+	catalog *pgxpool.Pool
+	calls   *atomic.Int32
+}
 
 func (w runtimeWAL) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (error, error) {
 	if w.offline != nil && w.offline.Load() || boundary.InsertLSN == "" || store.RequestClassFromContext(ctx) != store.ReadinessProbeRequest {

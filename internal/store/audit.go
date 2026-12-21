@@ -25,12 +25,12 @@ type AuditEvent struct {
 
 // ListAuditEvents reads exact, locally confirmed Environment events in a scoped snapshot.
 func (s *Store) ListAuditEvents(ctx context.Context, address Address, after *pagetoken.Cursor, limit int) ([]AuditEvent, error) {
-	const legacyEvents = `SELECT a.event_id AS audit_id, a.operation_id, a.request_id, r.committed_at AS event_at,
+	const receiptEvents = `SELECT a.event_id AS audit_id, a.operation_id, a.request_id, r.committed_at AS event_at,
 		r.subject_id, r.client_id, r.rpc, r.result, r.revision,
 		CASE r.rpc
-			WHEN '` + AssignControllerRPC + `' THEN (pg_catalog.to_jsonb(r)->>'assignment_generation')::bigint
-			WHEN '` + ReportAssignmentBarrierRPC + `' THEN (pg_catalog.to_jsonb(r)->>'barrier_generation')::bigint
-			WHEN '` + ReportStatusRPC + `' THEN (pg_catalog.to_jsonb(r)->>'status_generation')::bigint
+			WHEN '` + AssignControllerRPC + `' THEN r.assignment_generation
+			WHEN '` + ReportAssignmentBarrierRPC + `' THEN r.barrier_generation
+			WHEN '` + ReportStatusRPC + `' THEN r.status_generation
 		END AS assignment_generation,
 		a.account_id, a.project_id, a.application_id, a.environment_id
 		FROM iori.operation_receipts AS r JOIN iori.audit_events AS a
@@ -70,15 +70,9 @@ func (s *Store) ListAuditEvents(ctx context.Context, address Address, after *pag
 		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
 			return false, err
 		}
-		var hasVault bool
-		if err := tx.QueryRow(ctx, `SELECT pg_catalog.to_regclass('iori.vault_intents') IS NOT NULL`).Scan(&hasVault); err != nil {
-			return false, fmt.Errorf("check Vault audit schema: %w", err)
-		}
-		query := `WITH events AS (` + legacyEvents
-		if hasVault {
-			query += vaultEvents
-		}
-		query += `) ` + selectEvents
+		// Both sources are required. A partial audit page is indistinguishable
+		// from missing events to a caller following a pagination cursor.
+		query := `WITH events AS (` + receiptEvents + vaultEvents + `) ` + selectEvents
 		if after != nil {
 			query += afterEvent
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/workloadusage"
 )
@@ -259,7 +260,7 @@ type Provisioner struct {
 }
 
 // LoadRuntime loads the server's file-backed inputs. The authority clients and
-// the database's runtime privileges are checked during runtime construction.
+// the WAL controller publishes the database role and schema observed on the primary.
 func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	return c.loadRuntime(nil)
 }
@@ -272,6 +273,9 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 	}
 	if result.Database, err = c.LoadDatabase(); err != nil {
 		return apiruntime.Config{}, err
+	}
+	if db := result.Database.ConnConfig; db.Database != "iori" || db.User != store.ContractAPIRuntime.Login() {
+		return apiruntime.Config{}, errors.New("API database profile must select database iori and login iori_api")
 	}
 	runtime := c.Runtime
 	if runtime.EnvironmentWithdrawal != nil {
@@ -558,6 +562,9 @@ func (c TrustedBuildTransition) load(installationID string) (*apiruntime.Trusted
 	database, err := c.ReportDatabase.Load()
 	if err != nil {
 		return nil, fmt.Errorf("load verifier report database: %w", err)
+	}
+	if db := database.ConnConfig; db.Database != "iori" || db.User != store.ContractAPIReport.Login() {
+		return nil, errors.New("trusted-build report profile must select database iori and login iori_api_report")
 	}
 	keys, err := c.Proofs.loadKeys()
 	if err != nil {

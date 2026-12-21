@@ -40,6 +40,13 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 		loaded.PrivateKaname.RevocationAddress != "" || loaded.PrivateKaname.RevocationTLSConfig != nil {
 		t.Fatal("legacy installation configured a dedicated revocation transport")
 	}
+	for _, dsn := range []string{"postgres://iori_migrate@db.test/iori?sslmode=verify-full", "postgres://iori_api@db.test/other?sslmode=verify-full"} {
+		invalid := config
+		invalid.Database.DSNFile = writeFile(t, t.TempDir(), "other-dsn", []byte(dsn), 0600)
+		if _, err := invalid.LoadRuntime(); err == nil || !strings.Contains(err.Error(), "login iori_api") {
+			t.Fatalf("unregistered API profile: %v", err)
+		}
+	}
 	peer := "spiffe://test/controller-1"
 	if profile, found, err := loaded.Controllers.ReadControllerProfile(t.Context(), peer); err != nil || !found ||
 		profile.SubjectID != "service_account:controller-1" {
@@ -240,7 +247,7 @@ func writeInstalledFixture(t *testing.T) string {
 	tls := MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}
 	profiles := writeFile(t, directory, "controllers.json", []byte(`{"version":1,"installationId":"test","profiles":[
 		{"peerUri":"spiffe://test/controller-1","subjectId":"service_account:controller-1","clientId":"cont-key","accountId":"acct"}]}`), 0600)
-	dsn := writeFile(t, directory, "pg-dsn", []byte("postgres://user@db.test/iori?sslmode=verify-full"), 0600)
+	dsn := writeFile(t, directory, "pg-dsn", []byte("postgres://iori_api@db.test/iori?sslmode=verify-full"), 0600)
 	makeRing := func(name string, marker byte) KeyRing {
 		file := writeFile(t, directory, name, bytes.Repeat([]byte{marker}, 32), 0600)
 		return KeyRing{Active: "v1", Files: map[string]string{"v1": file}}

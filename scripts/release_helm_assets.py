@@ -682,6 +682,8 @@ DATABASE_PUBLICATION_READS_MIGRATION = "20261220232000_database_publication_read
 DATABASE_PUBLICATION_READS_MIGRATION_SHA256 = "dc52cb610da1cc84db1fac335bf2d4fe09995cc435b9a043b5dffe00443590f8"
 DATABASE_BINDING_CONTROL_MIGRATION = "20261220233000_database_binding_control.sql"
 DATABASE_BINDING_CONTROL_MIGRATION_SHA256 = "0c9cab4b06bf133b9232861789d7156e6e687ad17e3439507ca539d9cb8fee1d"
+RUNTIME_READINESS_MIGRATION = "20261221140000_runtime_readiness.sql"
+RUNTIME_READINESS_MIGRATION_SHA256 = "6e1a2a8cd579985bfa70b2a51482c4d7d5ee315d2705cb22fd4ebde17c57a04c"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -808,7 +810,9 @@ def verify_release_migration_tail(names, digest, version):
                  (DATABASE_PUBLICATION_READS_MIGRATION, DATABASE_PUBLICATION_READS_MIGRATION_SHA256,
                   "database publication reads"),
                  (DATABASE_BINDING_CONTROL_MIGRATION, DATABASE_BINDING_CONTROL_MIGRATION_SHA256,
-                  "database binding control"))
+                  "database binding control"),
+                 (RUNTIME_READINESS_MIGRATION, RUNTIME_READINESS_MIGRATION_SHA256,
+                  "runtime readiness"))
         missing = "release requires these final migrations in order: " + ", ".join(name for name, _, _ in pins)
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)

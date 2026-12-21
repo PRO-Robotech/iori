@@ -218,7 +218,8 @@ func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
 		for _, check := range databaseGrantChecks {
 			scope := wireContract{Contract: check.contract, DatabaseOID: "16401", LoginOID: "16502"}
 			want := dedicated[scope.Contract] == role || (role == "proxy" && proxy[scope.Contract])
-			if owner.allowsContract(1, scope) != want || owner.allowsContract(0, scope) != (scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome) ||
+			if owner.allowsContract(1, scope) != want || owner.allowsContract(0, scope) != (scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome ||
+				scope.Contract == store.ContractAPIRuntime || scope.Contract == store.ContractAPIReport) ||
 				owner.allowsContract(-1, scope) || owner.allowsContract(2, scope) {
 				t.Errorf("role %q contract %q: incorrect caller binding", role, scope.Contract)
 			}

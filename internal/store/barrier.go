@@ -69,29 +69,6 @@ type transitionBarrierEvidence struct {
 	Proofs         []barrierEvidenceRecord `json:"proofs"`
 }
 
-// CheckBarrierVerifierRole checks the report login's transition proof authority.
-// The same check can be used on a pool or on each replacement connection.
-func CheckBarrierVerifierRole(ctx context.Context, db QueryRower, required bool) error {
-	query := `SELECT NOT EXISTS (
-		SELECT FROM pg_catalog.pg_roles AS r WHERE r.rolname = 'iori_barrier_verifier'
-			AND pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
-	)`
-	if required {
-		query = `SELECT iori.is_barrier_verifier()`
-	}
-	var allowed bool
-	if err := db.QueryRow(ctx, query).Scan(&allowed); err != nil {
-		return fmt.Errorf("check PostgreSQL barrier verifier role: %w", err)
-	}
-	if !allowed {
-		if required {
-			return errors.New("controller report login requires isolated PostgreSQL barrier verifier membership")
-		}
-		return errors.New("PostgreSQL runtime login has barrier verifier membership")
-	}
-	return nil
-}
-
 // FindBarrierReceipt recovers an exact receipt while the reporting controller
 // still owns the generation. A new matching key is bound before returning.
 func (s *Store) FindBarrierReceipt(ctx context.Context, request BarrierRequest) (*Receipt, error) {

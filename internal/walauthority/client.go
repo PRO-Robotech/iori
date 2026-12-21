@@ -125,6 +125,18 @@ func (a contractAuthority) Confirm(ctx context.Context, approval store.WALApprov
 	return a.client.confirm(ctx, approval, boundary, contractConfirmPhase, a.scope)
 }
 
+func (a contractAuthority) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (primary, durability error) {
+	_, primary, durability = a.client.readWALReadiness(ctx, boundary, contractReadinessPhase, a.scope, readinessMaxWait)
+	return primary, durability
+}
+
+// ReadDatabaseGrant reads the catalog timestamp from the last reconciliation.
+// It does not wait for standby flush or return an approval for a write.
+func (a contractAuthority) ReadDatabaseGrant(ctx context.Context, boundary store.WALBoundary) (time.Time, error) {
+	observedAt, err, _ := a.client.readWALReadiness(ctx, boundary, contractReadinessPhase, a.scope, 0)
+	return observedAt, err
+}
+
 func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
 	return c.verify(ctx, wireRequest{Phase: openPhase, Primary: wirePrimary(primary)}, 0)
 }
@@ -148,52 +160,61 @@ func (c *Client) confirm(ctx context.Context, approval store.WALApproval, bounda
 // ReadWALReadiness compares a sampled boundary with the owner's independent
 // health publication and reports primary and durability availability.
 func (c *Client) ReadWALReadiness(ctx context.Context, boundary store.WALBoundary) (primary, durability error) {
-	if c == nil || c.probes == nil {
-		return errUnavailable, nil
+	_, primary, durability = c.readWALReadiness(ctx, boundary, readinessPhase, wireContract{}, readinessMaxWait)
+	return primary, durability
+}
+
+func (c *Client) readWALReadiness(ctx context.Context, boundary store.WALBoundary, phase string, scope wireContract, maxWait time.Duration) (grant time.Time, primary, durability error) {
+	if ctx == nil || c == nil || c.probes == nil {
+		return time.Time{}, errUnavailable, nil
+	}
+	if phase == contractReadinessPhase && (!scope.valid() || !apiDatabaseContract(scope.Contract)) {
+		return time.Time{}, store.ErrWALSampleIneligible, nil
 	}
 	serving := wirePrimary(boundary.Primary)
 	if serving.standbyName() == "" || parseLSN(boundary.InsertLSN) == 0 {
-		return store.ErrWALSampleIneligible, nil
+		return time.Time{}, store.ErrWALSampleIneligible, nil
 	}
 	call, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	id, err := uuid.NewRandom()
 	if err != nil || call.Err() != nil {
-		return errUnavailable, nil
+		return time.Time{}, errUnavailable, nil
 	}
 	deadline, _ := call.Deadline()
-	waitMillis := int(max(0, min(readinessMaxWait, time.Until(deadline)/2)).Milliseconds())
+	waitMillis := int(max(0, min(maxWait, time.Until(deadline)/2)).Milliseconds())
 	packet := wireRequest{
-		Version: wireVersion, RequestID: id.String(), InstallationID: c.installationID,
-		Phase: readinessPhase, Primary: serving, InsertLSN: boundary.InsertLSN, WaitMillis: &waitMillis,
+		wireContract: scope,
+		Version:      wireVersion, RequestID: id.String(), InstallationID: c.installationID,
+		Phase: phase, Primary: serving, InsertLSN: boundary.InsertLSN, WaitMillis: &waitMillis,
 	}
-	raw, _, err := c.read(store.WithReadinessProbe(call), packet)
+	// Reserve the probe transport for health requests. Metadata reads
+	// stay on the request or report transport and never wait for WAL.
+	if maxWait > 0 {
+		call = store.WithReadinessProbe(call)
+	}
+	raw, _, err := c.read(call, packet)
 	if err != nil {
-		return err, nil
+		return time.Time{}, err, nil
 	}
 	reply, err := decodeReadinessResponse(raw, packet, c.profile)
 	if err != nil {
-		return err, nil
+		return time.Time{}, err, nil
 	}
 	if call.Err() != nil {
-		return errUnavailable, nil
+		return time.Time{}, errUnavailable, nil
 	}
-	if reply.Status == primaryUnavailable && reply.ObservedAt == "" {
-		return errApprovalChanged, nil
-	}
-	observed, err := time.Parse(time.RFC3339Nano, reply.ObservedAt)
-	now := time.Now()
-	if err != nil || !utcInstant.MatchString(reply.ObservedAt) || observed.After(now.Add(clockSkew)) ||
-		!now.Before(observed.Add(readinessMaxAge+clockSkew)) {
-		return errInvalidResponse, nil
+	grant, err = reply.validateObservation(time.Now())
+	if err != nil {
+		return time.Time{}, err, nil
 	}
 	switch reply.Status {
 	case readinessReady:
-		return nil, nil
+		return grant, nil, nil
 	case durabilityUnavailable:
-		return nil, errFlushUnproven
+		return grant, nil, errFlushUnproven
 	default:
-		return errInvalidResponse, nil
+		return time.Time{}, errApprovalChanged, nil
 	}
 }
 

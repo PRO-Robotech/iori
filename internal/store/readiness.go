@@ -5,19 +5,10 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-// CheckSchema verifies the binary's required migration prefix before startup.
-// Compatible newer migrations remain available to other serving versions.
-func (s *Store) CheckSchema(ctx context.Context) error {
-	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
-		func(tx pgx.Tx) error { return checkRequiredSchema(ctx, tx) })
-}
 
 // WALReadiness only reads the WAL controller's published observation. It
 // cannot authorize a transaction or trigger a fresh infrastructure probe.
@@ -25,27 +16,39 @@ type WALReadiness interface {
 	ReadWALReadiness(context.Context, WALBoundary) (primary, durability error)
 }
 
-// CheckReadiness observes the API's own login, schema and primary in one
-// read-only snapshot. The WAL controller supplies the readiness of that
-// primary and the remote flush status for the sampled boundary.
-func (s *Store) CheckReadiness(ctx context.Context) (database, durability error) {
-	var session databaseSession
-	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
-		func(tx pgx.Tx) error {
-			if err := checkRuntime(ctx, tx); err != nil {
-				return err
-			}
-			if err := checkRequiredSchema(ctx, tx); err != nil {
-				return err
-			}
-			sample, err := sampleSession(ctx, tx, false)
-			session = sample
-			return err
-		})
-	if err != nil {
-		return fmt.Errorf("check database readiness: %w", err), nil
+// CheckReadiness releases its reserved SQL connection before reading the
+// controller publication. A grant for another database, login or migration
+// prefix cannot make the API ready. No transaction is opened or approved.
+func (s *Store) CheckReadiness(ctx context.Context, reportProbe *pgxpool.Pool) (database, durability error) {
+	if ctx == nil || s == nil || s.pool == nil || ctx.Err() != nil {
+		return ErrWALSampleIneligible, nil
 	}
-	return publishedWALReadiness(ctx, s.authority, session.WALBoundary)
+	scoped, ok := s.authority.(databaseContractAuthority)
+	if !ok || scoped.contract != ContractAPIRuntime || (scoped.reports == nil) != (reportProbe == nil) {
+		return ErrWALAuthorityUnavailable, nil
+	}
+	session, err := sampleBoundSession(ctx, s.pool, false, scoped.contract)
+	if err != nil {
+		return fmt.Errorf("sample PostgreSQL readiness: %w", err), nil
+	}
+	if reportProbe != nil {
+		report, err := sampleBoundSession(ctx, reportProbe, false, ContractAPIReport)
+		if err != nil {
+			return fmt.Errorf("sample PostgreSQL report readiness: %w", err), nil
+		}
+		if report.Primary != session.Primary || report.databaseOID != session.databaseOID || report.loginOID == session.loginOID {
+			return ErrWALSampleIneligible, nil
+		}
+		verifier := databaseContractAuthority{source: scoped.source, contract: ContractAPIReport}
+		if err := verifier.readGrant(WithReadinessProbe(ctx), report); err != nil {
+			return err, nil
+		}
+	}
+	bound, err := scoped.bind(session)
+	if err != nil {
+		return err, nil
+	}
+	return publishedWALReadiness(ctx, bound, session.WALBoundary)
 }
 
 // CheckWALReadiness samples the directory's own connection without opening a
@@ -74,16 +77,4 @@ func publishedWALReadiness(ctx context.Context, authority WALAuthority, boundary
 		return nil, walAuthorityFailure("read standby flush", flush)
 	}
 	return nil, ctx.Err()
-}
-
-func checkRequiredSchema(ctx context.Context, tx pgx.Tx) error {
-	latest := migrations[len(migrations)-1].version
-	applied, err := appliedMigrations(ctx, tx, &latest)
-	if err != nil {
-		return err
-	}
-	if applied != len(migrations) {
-		return errors.New("Iori PostgreSQL schema is incomplete")
-	}
-	return nil
 }

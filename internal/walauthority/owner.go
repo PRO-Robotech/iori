@@ -219,7 +219,7 @@ func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if a.config.Activity != nil && packet.Phase != readinessPhase {
+	if a.config.Activity != nil && !readsWALReadiness(packet.Phase) {
 		role := "primary"
 		if caller > 0 {
 			role = a.config.AllowedCallers[caller-1].Role
@@ -255,7 +255,7 @@ func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 	if !scope.valid() {
 		return false
 	}
-	if scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome {
+	if apiDatabaseContract(scope.Contract) || scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome {
 		return caller == 0
 	}
 	if caller <= 0 || caller > len(a.config.AllowedCallers) {
@@ -296,7 +296,7 @@ func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 }
 
 func (o *walVerification) respondLocal(ctx context.Context, packet wireRequest) ([]byte, error) {
-	if packet.Phase == readinessPhase {
+	if readsWALReadiness(packet.Phase) {
 		return json.Marshal(o.readReadiness(ctx, packet))
 	}
 	reply, ok := o.verify(ctx, packet)
@@ -365,7 +365,7 @@ func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	case openPhase, contractOpenPhase:
 	case confirmPhase, contractConfirmPhase:
 		keys = append(keys, "generation", "standbyChannel", "insertLsn")
-	case readinessPhase:
+	case readinessPhase, contractReadinessPhase:
 		keys = append(keys, "insertLsn", "waitMillis")
 	default:
 		return packet, false
@@ -380,12 +380,13 @@ func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	if err != nil || id.String() != packet.RequestID || id.Variant() != uuid.RFC4122 {
 		return wireRequest{}, false
 	}
-	if contractPhase(packet.Phase) && !packet.wireContract.valid() {
+	if contractPhase(packet.Phase) && !packet.wireContract.valid() ||
+		packet.Phase == contractReadinessPhase && !apiDatabaseContract(packet.Contract) {
 		return wireRequest{}, false
 	}
 	if packet.Phase != openPhase && packet.Phase != contractOpenPhase && parseLSN(packet.InsertLSN) == 0 ||
 		confirmsWAL(packet.Phase) && (decimalID(packet.Generation) == 0 || !validWALChannel(packet.StandbyChannel)) ||
-		packet.Phase == readinessPhase && (packet.WaitMillis == nil || *packet.WaitMillis < 0 ||
+		readsWALReadiness(packet.Phase) && (packet.WaitMillis == nil || *packet.WaitMillis < 0 ||
 			*packet.WaitMillis > int(readinessMaxWait.Milliseconds())) {
 		return wireRequest{}, false
 	}

@@ -2476,6 +2476,9 @@ class NamespaceChartTests(unittest.TestCase):
         port = "5432"
         if openssl:
             tls = prepare_order_role_tls(openssl, data, cluster["postgresql"])
+            # The migration driver connects as the owner over the private fixture socket.
+            with (data / "pg_hba.conf").open("a") as hba:
+                hba.write("local iori iori_migrate trust\n")
             listen = "127.0.0.1"
             with socket.socket() as port_probe:
                 port_probe.bind((listen, 0))
@@ -2496,6 +2499,17 @@ class NamespaceChartTests(unittest.TestCase):
         def query(statement, database="iori", *, expected_error=None):
             return run(psql, "-XwqAt", "-h", directory, "-p", port, "-U", "postgres", "-d", database,
                        "-v", "ON_ERROR_STOP=1", sql=statement, expected_error=expected_error)
+
+        def run_installed_contracts(tests, packages, **connection):
+            check = subprocess.run(
+                ["go", "test", "-mod=readonly", "-count=1", "-p=1", "-v", "-run",
+                 "^(" + "|".join(tests) + ")$", *packages],
+                cwd=SOURCE, text=True, capture_output=True, timeout=180,
+                env=env | {"GOWORK": "off", "IORI_CHART_GRANTS_SOCKET": str(directory),
+                           "IORI_CHART_GRANTS_PORT": port} | connection)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            for test in tests:
+                self.assertIn(f"--- PASS: {test} ", check.stdout)
 
         self.assertEqual(query("SELECT current_setting('server_version_num')::integer / 10000", "postgres"), "18")
         query("CREATE ROLE iori_migrate LOGIN;\nCREATE DATABASE iori OWNER iori_migrate;", "postgres")
@@ -2649,9 +2663,7 @@ class NamespaceChartTests(unittest.TestCase):
         query(execute + "CREATE SCHEMA iori_db_order;\n" + activate + deactivate + "\nCOMMIT;", "legacy_iori")
         query(execute + "CREATE TABLE iori_db_order.scope_provider_installation (id int);\n" +
               activate + "\nCOMMIT;", "legacy_iori", expected_error="invalid database order scope provider")
-        body = "\n".join((migrate.parent / "migrations" / f).read_text().split("-- +goose Down\n", 1)[0]
-                         for f in embedded)
-        query("SET SESSION AUTHORIZATION iori_migrate;\nBEGIN;\n" + body + "\nCOMMIT;")
+        run_installed_contracts(("TestInstalledWALMigratePostgres",), ("./internal/walauthority",))
         self.assertEqual(query("""
             SELECT NOT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolinherit
                 AND NOT role.rolbypassrls AND role.rolcreaterole
@@ -2697,15 +2709,9 @@ class NamespaceChartTests(unittest.TestCase):
 
             # Exercise the actual controller queries with each restricted login.
             # The server, CA and loopback endpoint belong only to this test.
-            check = subprocess.run(
-                ["go", "test", "-mod=readonly", "-count=1", "-p=1", "-v", "-run",
-                 "^TestInstalled(ControllerGrants|WALContracts)Postgres$",
-                 "./internal/dborderowner", "./internal/walauthority"], cwd=SOURCE, text=True, capture_output=True, timeout=180,
-                env={**os.environ, "GOWORK": "off", "IORI_CHART_GRANTS_TLS": str(tls),
-                     "IORI_CHART_GRANTS_PORT": str(port)})
-            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-            self.assertIn("--- PASS: TestInstalledControllerGrantsPostgres ", check.stdout)
-            self.assertIn("--- PASS: TestInstalledWALContractsPostgres ", check.stdout)
+            run_installed_contracts(("TestInstalledControllerGrantsPostgres", "TestInstalledWALContractsPostgres"),
+                                    ("./internal/dborderowner", "./internal/walauthority"),
+                                    IORI_CHART_GRANTS_TLS=str(tls))
 
     def test_iori_rejects_unified_carrier_input_drift(self):
         values = self.iori_inputs()

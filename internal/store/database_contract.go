@@ -27,7 +27,12 @@ func InstalledDatabaseLogin(config *pgxpool.Config, login string) bool {
 // object or role supplied by the end user.
 type DatabaseContract string
 
+// Both sides name the complete embedded migration prefix. A different API
+// binary cannot accidentally consume an observation of an older schema.
 const (
+	runtimeSchemaID                              = "c86e6f88fd6191c9fe2583486968760de9c78b3ad1e214068f8ce69fe7c758c5"
+	ContractAPIRuntime          DatabaseContract = "api-runtime-" + runtimeSchemaID
+	ContractAPIReport           DatabaseContract = "api-report-" + runtimeSchemaID
 	ContractCLILogin            DatabaseContract = "cli-login"
 	ContractFenceReader         DatabaseContract = "workload-fence-reader"
 	ContractVaultRoute          DatabaseContract = "vault-route"
@@ -52,7 +57,9 @@ func (c DatabaseContract) Valid() bool { return c.Login() != "" }
 // grant access to the other contract using that login.
 func (c DatabaseContract) Login() string {
 	switch c {
-	case ContractCLILogin:
+	case ContractAPIReport:
+		return "iori_api_report"
+	case ContractAPIRuntime, ContractCLILogin:
 		return "iori_api"
 	case ContractFenceReader, ContractDeploymentAdmission:
 		return "iori_workload_fence_reader"
@@ -97,7 +104,7 @@ const journalIdentity = `current_user = session_user AND session_user = $1
 	AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')`
 
 func (c DatabaseContract) journal() bool {
-	return c.Valid() && c != ContractCLILogin
+	return c.Valid() && c != ContractCLILogin && c != ContractAPIRuntime && c != ContractAPIReport
 }
 
 // AuthenticateJournalSession authenticates one journal connection.
@@ -134,6 +141,7 @@ func RequireDatabaseContract(authority WALAuthority, contract DatabaseContract) 
 type databaseContractAuthority struct {
 	source   databaseContractSource
 	contract DatabaseContract
+	reports  *pgxpool.Pool
 }
 
 // bind selects only the controller publication that matches this connection.
