@@ -294,7 +294,7 @@ func TestProxyDatabaseWorkloadReleasesPairOnStartupFailure(t *testing.T) {
 	}
 }
 
-func TestProxyWALUsesNativeAdmissionProfile(t *testing.T) {
+func TestProxyWALRejectsLocalAdmissionSource(t *testing.T) {
 	dir := proxyFixtureDir(t)
 	wal := proxyJSONFile(t, dir, "wal.json", map[string]any{
 		"version": 1, "timeout": "1s", "profile": "kind-single-node",
@@ -303,8 +303,8 @@ func TestProxyWALUsesNativeAdmissionProfile(t *testing.T) {
 		Name: "wal", Mode: "postgres-wal", ConfigFile: wal,
 	})
 	err := runProxy(t.Context(), config)
-	if err == nil || !strings.Contains(err.Error(), "requires Kubernetes admission and CNPG observation") {
-		t.Fatalf("proxy WAL did not enforce its native admission profile: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "WAL source does not match the configured controller role") {
+		t.Fatalf("proxy without a controller accepted a local admission profile: %v", err)
 	}
 }
 

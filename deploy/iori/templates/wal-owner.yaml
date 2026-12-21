@@ -83,6 +83,7 @@
 
 {{- define "iori.kindWALOwnerProfile" -}}
 {{- $unified := include "iori.kindUnifiedWALInstallation" . -}}
+{{- $walController := include "iori.assignmentWALController" . -}}
 {{- $owner := .Values.walOwner -}}
 {{- include "iori.rejectWALOwnerInlineMaterial" $owner -}}
 {{- $wal := .Values.walAdmission -}}
@@ -171,7 +172,7 @@
                  (regexMatch $dns $admissionName) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` $installation)) -}}
 {{- fail "invalid WAL owner cluster, admission or installation identifier" -}}
 {{- end -}}
-{{- if .Values.api.baoCertificates.enabled -}}
+{{- if or .Values.api.baoCertificates.enabled $walController -}}
   {{- if or (ne $workload "iori-proxy") (ne .Release.Name "iori") (ne $caller "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy") -}}
     {{- fail "the OpenBao WAL listener requires iori-proxy with the installed API caller and cert-manager projections only" -}}
   {{- end -}}
@@ -368,13 +369,19 @@
                        "cnpgServerCertificateFile" (printf "%s/postgres-server.crt" $mount)
                        "cnpgReplicationCertificateFile" (printf "%s/postgres-replication.crt" $mount) -}}
 {{- $config := dict "version" 1 "installationId" $installation "profile" "kind-single-node" "callerUri" $caller
-                     "timeout" "3s" "listen" $listen "kubernetes" $kubernetes "postgres" $postgres -}}
-{{- if $unified -}}
-  {{- $_ := set $config "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
+                     "timeout" "3s" "listen" $listen -}}
+{{- if $walController -}}
+  {{- $_ := set $config "controllerObservations" true -}}
 {{- else -}}
-  {{- $_ := set $postgres "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
-                                       "primary" $instances.primary "standby" $instances.standby) -}}
-  {{- $_ := set $postgres "kindPlacement" $kindPlacement -}}
+  {{- $_ := set $config "kubernetes" $kubernetes -}}
+  {{- $_ := set $config "postgres" $postgres -}}
+  {{- if $unified -}}
+    {{- $_ := set $config "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
+  {{- else -}}
+    {{- $_ := set $postgres "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
+                                         "primary" $instances.primary "standby" $instances.standby) -}}
+    {{- $_ := set $postgres "kindPlacement" $kindPlacement -}}
+  {{- end -}}
 {{- end -}}
 {{- if $additional -}}
   {{- $_ := set $config "allowedCallers" $additional -}}
@@ -389,7 +396,7 @@
   "consumerDSNFile" (printf "%s/consumer.dsn" $genesisMount) -}}
 {{- if $unified -}}
   {{- $_ := set $genesisConfig "templateIdentity" $templateIdentity -}}
-  {{- if include "iori.assignmentWALController" . -}}
+  {{- if $walController -}}
     {{- $_ := set $genesisConfig "assignmentController" true -}}
   {{- end -}}
 {{- end -}}
@@ -414,8 +421,11 @@
     "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" $stage "app.kubernetes.io/instance" $stage))) -}}
 {{- end -}}
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
-{{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
-{{- $egress := append $api.egress (dict "to" (list $postgresPeer) "ports" (list (dict "port" 5432 "protocol" "TCP"))) -}}
+{{- $egress := list -}}
+{{- if not $walController -}}
+  {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
+  {{- $egress = append $api.egress (dict "to" (list $postgresPeer) "ports" (list (dict "port" 5432 "protocol" "TCP"))) -}}
+{{- end -}}
 {{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
           "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
@@ -459,6 +469,7 @@
 {{- define "iori.walInventoryRBAC" -}}
 {{- $name := .name -}}
 {{- $namespace := .namespace -}}
+{{- $reader := ternary "iori-controller" .workload (.genesis.assignmentController | default false) -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -490,10 +501,7 @@ metadata:
   namespace: {{ $namespace }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .workload }}, namespace: {{ $namespace }}}
-  {{- if .genesis.assignmentController }}
-  - {kind: ServiceAccount, name: iori-controller, namespace: {{ $namespace }}}
-  {{- end }}
+  - {kind: ServiceAccount, name: {{ $reader }}, namespace: {{ $namespace }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -517,10 +525,7 @@ metadata:
   name: {{ $name }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .workload }}, namespace: {{ $namespace }}}
-  {{- if .genesis.assignmentController }}
-  - {kind: ServiceAccount, name: iori-controller, namespace: {{ $namespace }}}
-  {{- end }}
+  - {kind: ServiceAccount, name: {{ $reader }}, namespace: {{ $namespace }}}
 {{- end -}}
 
 {{- $owner := .Values.walOwner | default dict -}}

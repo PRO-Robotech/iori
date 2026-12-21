@@ -290,17 +290,19 @@
   {{- $prepare := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan.preparation -}}
   {{- $admission := include "iori.nativeJobAdmissionConfig" $mount | mustFromJson -}}
   {{- $nativeJob := merge $admission (dict "database" (dict "dsnFile" "/var/run/iori/job-ledger/ledger.dsn" "caFile" "/var/run/iori/job-ledger/ca.crt")
-      "planOwner" (deepCopy $prepare.policyOwner) "planOwnerCertificateFile" (printf "%s/job-proxy.crt" $mount)
+      "planOwner" (deepCopy $prepare.policyOwner) "planOwnerCertificateFile" (printf "%s/proxy-server.crt" $mount)
       "podCreatorUid" (include "iori.nativeJobCreatorUID" .)) -}}
   {{- $_ := set $config.accountTemplate.installationWorkload "job" (dict "targetId" "native-jobs" "native" $nativeJob) -}}
   {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources (include "iori.nativeJobAdmissionSources" . | fromJsonArray)) -}}
-  {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "secret" (dict "name" "tls-iori-proxy-server"
-      "items" (list (dict "key" "tls.crt" "path" "job-proxy.crt"))))) -}}
   {{- if dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict) -}}
     {{- $pin := "iori-proxy-server.spki.sha256" -}}
     {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "configMap"
         (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin))))) -}}
   {{- end -}}
+{{- end -}}
+{{- if or $walController $nativeJobSigning -}}
+  {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "secret" (dict "name" "tls-iori-proxy-server"
+      "items" (list (dict "key" "tls.crt" "path" "proxy-server.crt"))))) -}}
 {{- end -}}
 {{- if $databaseV2 -}}
   {{- $controllerKeys = $databaseV2.agent -}}
@@ -400,6 +402,12 @@
   {{- $walPeer := dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" $walWorkload | fromJson)) -}}
   {{- $egress = append $egress (dict "to" (list $walPeer)
       "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" $walWorkload | int)))) -}}
+{{- end -}}
+{{- $kubeEgress := list (dict "to" (list (dict "ipBlock" (dict "cidr" $kubePeer.cidr)))
+    "ports" (list (dict "protocol" "TCP" "port" (int $kubePeer.port)))) -}}
+{{- if $walController -}}
+  {{- $walAPI := include "iori.kubernetesAPI" $walOwner.kubernetes | fromJson -}}
+  {{- $kubeEgress = concat $kubeEgress $walAPI.egress -}}
 {{- end -}}
 {{- if $prepareDeliveryMaterial -}}
   {{- $plan := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan -}}
@@ -597,9 +605,7 @@ spec:
               - {key: gateway.envoyproxy.io/owning-gateway-namespace, operator: NotIn, values: [prt-iori, prt-envoy]}
       ports: [{protocol: TCP, port: 10443}]
     {{- end }}
-    - to:
-        - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
-      ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
+    {{- $kubeEgress | toJson | fromJsonArray | uniq | toYaml | nindent 4 }}
     {{- if or $workloadJournal $walController }}
     - to:
         - podSelector:

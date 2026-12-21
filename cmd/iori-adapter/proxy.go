@@ -64,7 +64,10 @@ func proxyProfileMode(mode string) proxyOpenProfile {
 	case apiconfig.ProxyInstallationObservationMode:
 		return pairedProxyOpener(apiconfig.OpenInstallationObservation)
 	}
-	open := proxyMode(mode)
+	return singleProxyOpener(proxyMode(mode))
+}
+
+func singleProxyOpener(open proxyOpenListener) proxyOpenProfile {
 	if open == nil {
 		return nil
 	}
@@ -101,7 +104,7 @@ func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server)
 	}
 	config := server.TLSConfig
 	if len(config.Certificates) == 0 {
-		if profile.Mode != "vault-projection-proof" || config.GetCertificate == nil || config.GetConfigForClient != nil ||
+		if (profile.Mode != "vault-projection-proof" && profile.Mode != "postgres-wal") || config.GetCertificate == nil || config.GetConfigForClient != nil ||
 			config.MinVersion != tls.VersionTLS13 || !config.SessionTicketsDisabled {
 			return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
 		}
@@ -136,11 +139,20 @@ type proxyListener struct {
 }
 
 func runProxy(ctx context.Context, path string) error {
+	return runProxyWith(ctx, path, func(mode string) proxyOpenProfile {
+		if mode == "postgres-wal" {
+			return singleProxyOpener(apiconfig.OpenWALPublication)
+		}
+		return proxyProfileMode(mode)
+	})
+}
+
+func runProxyWith(ctx context.Context, path string, resolve func(string) proxyOpenProfile) error {
 	profiles, err := apiconfig.LoadProxyListeners(path)
 	if err != nil {
 		return err
 	}
-	return serveProxy(ctx, profiles, proxyProfileMode)
+	return serveProxy(ctx, profiles, resolve)
 }
 
 func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode func(string) proxyOpenProfile) (err error) {

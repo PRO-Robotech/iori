@@ -310,6 +310,9 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assert_path("prt-iori", controller, iori["NetworkPolicy", "iori-controller"],
                          "prt-iori", api, api_policy, iori["Service", "iori-api-projection"], 11443)
         self.assert_path("prt-cnpg", capture, capture_policy, "prt-iori", proxy, proxy_policy, iori["Service", "iori-wal-owner"], 443)
+        wal = iori["Service", "iori-wal-owner"]
+        self.assertTrue(wal["spec"]["publishNotReadyAddresses"])
+        self.assert_path("prt-iori", controller, controller_policy, "prt-iori", proxy, proxy_policy, wal, 443)
         directory = iori["Service", "iori-controller-native-create"]
         # The API render enforces ingress and does not isolate its egress.
         self.assertFalse(any(kind == "NetworkPolicy" and doc["metadata"].get("namespace", "prt-iori") == "prt-iori"

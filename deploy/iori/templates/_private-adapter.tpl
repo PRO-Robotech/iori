@@ -409,7 +409,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $revision = $wal.revision -}}
   {{- $runtime := deepCopy $wal -}}
   {{- $_ := set $runtime "image" $image -}}
-  {{- $_ := set $runtime "projectedSources" (concat ($wal.projectedSources | default list) (include "iori.walReadSources" $wal | fromJsonArray)) -}}
+  {{- if not $wal.config.controllerObservations -}}
+    {{- $_ := set $runtime "projectedSources" (concat ($wal.projectedSources | default list) (include "iori.walReadSources" $wal | fromJsonArray)) -}}
+  {{- end -}}
   {{- $profiles = append $profiles $runtime -}}
 {{- else -}}
   {{- $image = (first $profiles).image -}}
@@ -524,6 +526,10 @@ metadata:
   namespace: {{ $namespace | quote }}
 spec:
   type: ClusterIP
+  {{- if and (eq $mode "postgres-wal") $profile.config.controllerObservations }}
+  # The controller uses this listener while other proxy providers are starting.
+  publishNotReadyAddresses: true
+  {{- end }}
   selector: {{ $selector | toYaml | nindent 4 }}
   ports:
     - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}

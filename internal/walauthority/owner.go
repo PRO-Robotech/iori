@@ -66,14 +66,16 @@ func ValidPinnedCallerRole(name string) bool {
 }
 
 type walOwner struct {
+	*walPublication
+	*walVerification
+}
+
+type walVerification struct {
 	installationID string
 	profile        Profile
-	callerURI      string
-	allowedCallers []OwnerCaller
 	timeout        time.Duration
 	reader         AdmissionReader
 	observer       StreamObserver
-	activity       *OwnerActivity
 	kindBackend    *kindOwnerBackend
 	readiness      *ownerReadiness
 
@@ -81,6 +83,12 @@ type walOwner struct {
 	latest     Admission
 	generation uint64
 	usable     bool
+}
+
+type walPublication struct {
+	config   OwnerConfig
+	lifetime context.Context
+	respond  func(context.Context, wireRequest) ([]byte, error)
 }
 
 // NewOwner constructs the read-only WAL verification handler. The server must
@@ -98,15 +106,19 @@ func newOwnerWithBackend(config OwnerConfig, reader AdmissionReader, observer St
 	if reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
-	owner, err := newOwner(config)
+	api, err := newWALPublication(config)
 	if err != nil {
 		return nil, err
 	}
-	owner.reader, owner.observer = reader, observer
-	return owner, nil
+	verifier := &walVerification{
+		installationID: config.InstallationID, profile: config.Profile, timeout: api.config.Timeout,
+		reader: reader, observer: observer,
+	}
+	api.respond = verifier.respondLocal
+	return &walOwner{walPublication: api, walVerification: verifier}, nil
 }
 
-func newOwner(config OwnerConfig) (*walOwner, error) {
+func newWALPublication(config OwnerConfig) (*walPublication, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
@@ -134,18 +146,14 @@ func newOwner(config OwnerConfig) (*walOwner, error) {
 	if len(config.AllowedCallers) > maxPinnedOwnerCallers && !seenURIs[MigrationStageIssuerURI] {
 		return nil, errInvalidConfig
 	}
-	var activity *OwnerActivity
-	if config.Profile == ProfileKindSingleNode {
-		activity = config.Activity
+	if config.Profile != ProfileKindSingleNode {
+		config.Activity = nil
 	}
-	return &walOwner{
-		installationID: config.InstallationID, profile: config.Profile, callerURI: config.CallerURI,
-		allowedCallers: slices.Clone(config.AllowedCallers), timeout: config.Timeout,
-		activity: activity,
-	}, nil
+	config.AllowedCallers = slices.Clone(config.AllowedCallers)
+	return &walPublication{config: config}, nil
 }
 
-func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.URL.EscapedPath() != verifyPath || r.URL.ForceQuery || r.URL.RawQuery != "" {
 		http.NotFound(w, r)
@@ -156,7 +164,7 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	caller := verifiedWALCaller(r.TLS, o.callerURI, o.allowedCallers...)
+	caller := verifiedWALCaller(r.TLS, a.config.CallerURI, a.config.AllowedCallers...)
 	if caller < 0 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -176,7 +184,7 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body == nil {
 		r.Body = http.NoBody
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), o.timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), a.config.Timeout)
 	defer cancel()
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -193,47 +201,40 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid WAL request", http.StatusBadRequest)
 		return
 	}
-	if packet.InstallationID != o.installationID {
+	if packet.InstallationID != a.config.InstallationID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if o.kindBackend != nil {
-		stop := context.AfterFunc(o.kindBackend.ctx, cancel)
+	if a.lifetime != nil {
+		stop := context.AfterFunc(a.lifetime, cancel)
 		defer stop()
 	}
-	if packet.Phase == readinessPhase && caller > 0 && o.allowedCallers[caller-1].Role != "proxy" {
+	if packet.Phase == readinessPhase && caller > 0 && a.config.AllowedCallers[caller-1].Role != "proxy" {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if o.activity != nil && packet.Phase != readinessPhase {
+	if a.config.Activity != nil && packet.Phase != readinessPhase {
 		role := "primary"
 		if caller > 0 {
-			role = o.allowedCallers[caller-1].Role
+			role = a.config.AllowedCallers[caller-1].Role
 			if role == "" {
 				role = "additional"
 			}
 		}
-		o.activity.record(role, packet.Phase)
+		a.config.Activity.record(role, packet.Phase)
 	}
 	started := time.Now()
-	var body []byte
-	if packet.Phase == readinessPhase {
-		body, err = json.Marshal(o.readReadiness(ctx, packet))
-	} else {
-		reply, ok := o.verify(ctx, packet)
-		if !ok {
-			http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		body, err = json.Marshal(reply)
+	body, err := a.respond(ctx, packet)
+	if errors.Is(err, errUnavailable) {
+		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
+		return
 	}
-	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) ||
-		(o.kindBackend != nil && o.kindBackend.ctx.Err() != nil) {
+	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) || (a.lifetime != nil && a.lifetime.Err() != nil) {
 		logWALOwnerFailure(ctx, packet, "response_finalize", started)
 		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !authorizedWALCaller(r.TLS, o.callerURI, o.allowedCallers...) {
+	if !authorizedWALCaller(r.TLS, a.config.CallerURI, a.config.AllowedCallers...) {
 		logWALOwnerFailure(ctx, packet, "caller_revalidation", started)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -242,6 +243,17 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(body); err != nil {
 		logWALOwnerFailure(ctx, packet, "response_write", started)
 	}
+}
+
+func (o *walVerification) respondLocal(ctx context.Context, packet wireRequest) ([]byte, error) {
+	if packet.Phase == readinessPhase {
+		return json.Marshal(o.readReadiness(ctx, packet))
+	}
+	reply, ok := o.verify(ctx, packet)
+	if !ok {
+		return nil, errUnavailable
+	}
+	return json.Marshal(reply)
 }
 
 func verificationExpired(ctx context.Context) bool {
@@ -286,6 +298,11 @@ func walJSONRequest(headers http.Header) bool {
 }
 
 func decodeWALRequest(raw []byte) (wireRequest, bool) {
+	packet, valid := decodeWALRequestFields(raw)
+	return packet, valid && packet.Primary.standbyName() != ""
+}
+
+func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	var packet wireRequest
 	var envelope struct {
 		Phase string `json:"phase"`
@@ -303,8 +320,7 @@ func decodeWALRequest(raw []byte) (wireRequest, bool) {
 	default:
 		return packet, false
 	}
-	if decodeObject(raw, &packet, keys...) != nil || packet.Version != wireVersion ||
-		!wireID.MatchString(packet.InstallationID) || packet.Primary.standbyName() == "" {
+	if decodeObject(raw, &packet, keys...) != nil || packet.Version != wireVersion || !wireID.MatchString(packet.InstallationID) {
 		return wireRequest{}, false
 	}
 	id, err := uuid.Parse(packet.RequestID)
@@ -320,7 +336,7 @@ func decodeWALRequest(raw []byte) (wireRequest, bool) {
 	return packet, true
 }
 
-func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse, bool) {
+func (o *walVerification) verify(ctx context.Context, packet wireRequest) (wireResponse, bool) {
 	started := time.Now()
 	// Only log fixed stage names and the validated phase. Admission details,
 	// addresses, database errors and request bodies must not reach the log.
@@ -390,7 +406,7 @@ type kindAddressObserver interface {
 	observeKindAddress(context.Context, Admission, string) ([]StreamObservation, error)
 }
 
-func (o *walOwner) observeStream(ctx context.Context, published, admission Admission) (StreamObservation, bool) {
+func (o *walVerification) observeStream(ctx context.Context, published, admission Admission) (StreamObservation, bool) {
 	started := time.Now()
 	var observations []StreamObservation
 	var err error
@@ -414,7 +430,7 @@ func (o *walOwner) observeStream(ctx context.Context, published, admission Admis
 }
 
 // awaitFlush keeps the original boundary and waits only on a proven lagging sender.
-func (o *walOwner) awaitFlush(ctx context.Context, admission, observationAdmission Admission, observed StreamObservation, boundary uint64) (StreamObservation, bool) {
+func (o *walVerification) awaitFlush(ctx context.Context, admission, observationAdmission Admission, observed StreamObservation, boundary uint64) (StreamObservation, bool) {
 	flush := parseLSN(observed.FlushLSN)
 	if flush >= boundary {
 		return observed, true

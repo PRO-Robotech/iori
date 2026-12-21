@@ -951,7 +951,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(baseline[service_key]["spec"]["ports"], [guard_port])
         proxy = ("Certificate", "tls-iori-proxy-server")
         api_server = ("Certificate", "tls-iori-api-server")
-        self.assertEqual(baseline[proxy]["spec"]["privateKey"]["rotationPolicy"], "Always")
+        # The installed WAL controller pins the proxy key even without D5.
+        self.assertEqual(baseline[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         self.assertEqual(baseline[api_server]["spec"]["privateKey"]["rotationPolicy"], "Always")
         signer = "iori-openbao-binding-lease"
         self.assertNotIn(("Deployment", signer), baseline)
@@ -1334,7 +1335,8 @@ class NamespaceChartTests(unittest.TestCase):
             for init in spec.get("initContainers", []):
                 self.assertFalse(set(init.get("args", [])) & {"genesis", "database-clients", "--wal-controller", "--wal-clients", "--open"})
                 self.assertNotIn("genesis-material", {m["name"] for m in init.get("volumeMounts", [])})
-        for binding in ("iori-postgres-clients-opener", "iori-wal-admission-publisher", "iori-wal-genesis-intake"):
+        for binding in ("iori-postgres-clients-opener", "iori-wal-admission-publisher", "iori-wal-genesis-intake",
+                        "iori-wal-owner"):
             self.assertEqual(docs["RoleBinding", binding]["subjects"],
                              [{"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
         for guard in ("iori-kind-database-clients", "iori-kind-wal-genesis", "iori-kind-wal-genesis-intake"):
@@ -1343,7 +1345,10 @@ class NamespaceChartTests(unittest.TestCase):
                           [m["expression"] for m in matches])
         for kind in ("Role", "RoleBinding"):
             self.assertNotIn((kind, "iori-postgres-clients-reader"), docs)
-        self.assertTrue(all(r["verbs"] == ["get"] for r in docs["Role", "iori-wal-admission-reader"]["rules"]))
+        self.assertEqual(docs["ClusterRoleBinding", "iori-wal-owner"]["subjects"],
+                         [{"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
+        for kind in ("Role", "RoleBinding"):
+            self.assertNotIn((kind, "iori-wal-admission-reader"), docs)
         genesis, = [json.loads(cm["data"]["config.json"]) for (kind, name), cm in docs.items()
                     if kind == "ConfigMap" and name.startswith("iori-wal-genesis-config-")]
         managed_hook, = [hook for (kind, _), resource in docs.items() if kind == "ValidatingWebhookConfiguration"

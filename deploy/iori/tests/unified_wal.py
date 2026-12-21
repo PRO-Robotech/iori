@@ -15,7 +15,10 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
     def test_unified_wal_proxy_and_migration(self):
         self.assert_unified_wal_graph(api=True)
 
-    def assert_unified_wal_graph(self, api):
+    def test_unified_wal_uses_existing_assignment_controller(self):
+        self.assert_unified_wal_graph(api=True, assignment_controller=True)
+
+    def assert_unified_wal_graph(self, api, assignment_controller=False):
         from bao_materials import install_bao_adapter_materials
         from cold_install_values import runtime_values
 
@@ -38,7 +41,14 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             "walGenesisSQL": (proxy.CHART.parent / "postgresql/wal-genesis.sql").read_text(),
         }
         self.install_wal_trust()
-        install_bao_adapter_materials(self, values)
+        pins = install_bao_adapter_materials(self, values)
+        if assignment_controller:
+            self.enable_cold_controller_fixture(values)
+            values["walOwner"]["allowedCallers"] = {"assignmentController": {
+                "uri": proxy.CONTROLLER_TO_PROXY_URI,
+                "spkiSha256": pins["iori-controller-to-proxy-client.spki.sha256"],
+            }}
+            values["walOwner"]["kubernetes"]["apiServerEndpoints"] = [{"ip": "192.0.2.10", "port": 6443}]
         self.server.requests.clear()
         docs = self.render(values, release="iori")
         # Server dry-run makes one ownership GET per rendered resource. Extra
@@ -85,28 +95,76 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
 
         proxy_pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertFalse(proxy_pod.get("initContainers"))
-        bootstrap, = proxy_pod["containers"]
-        self.assertIn("--wal-controller", bootstrap["args"])
-        self.assertEqual("--wal-clients" in bootstrap["args"], api)
-        self.assertEqual("database-clients" in [m["name"] for m in bootstrap["volumeMounts"]], api)
+        proxy_container, = proxy_pod["containers"]
+        wal_pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"] if assignment_controller else proxy_pod
+        wal_controller, = wal_pod["containers"]
+        self.assertIn("--wal-controller", wal_controller["args"])
+        self.assertEqual("--wal-clients" in proxy_container["args"], api and not assignment_controller)
+        self.assertEqual("database-clients" in [m["name"] for m in wal_controller["volumeMounts"]], api)
         if api:
             migration = api_pod["initContainers"][-1]
             self.assertNotIn("--require-wal", migration["args"])
             self.assertNotIn("database-clients", {v["name"] for v in api_pod["volumes"]})
             self.assertNotIn("restartPolicy", migration)
             self.assertNotIn("--authorize-clients", migration["args"])
-        for volume in proxy_pod["volumes"]:
-            sources = volume.get("projected", {}).get("sources", [])
-            for source in sources:
-                config_map = source.get("configMap", {})
-                if config_map.get("name") == "iori-wal-genesis-intake":
-                    self.assertTrue(config_map.get("optional"), "proxy startup must precede intake projection")
-        material = next(volume for volume in proxy_pod["volumes"] if volume["name"] == "genesis-material")
+        material = next(volume for volume in wal_pod["volumes"] if volume["name"] == "genesis-material")
+        if api:
+            clients_volume = next(volume for volume in wal_pod["volumes"] if volume["name"] == "database-clients")
+            intake_source, = [source["configMap"] for source in clients_volume["projected"]["sources"]
+                              if source.get("configMap", {}).get("name") == "iori-wal-genesis-intake"]
+            self.assertIs(intake_source.get("optional"), True, "WAL startup must precede intake projection")
         configs = [source["configMap"]["name"] for source in material["projected"]["sources"] if "configMap" in source]
         config_name, = [name for name in configs if name.startswith("iori-wal-genesis-config-")]
         config = json.loads(docs["ConfigMap", config_name]["data"]["config.json"])
         self.assertEqual(config["templateIdentity"], identity)
         self.assertEqual(config["nodeName"], proxy.WAL_NODE)
+        service = docs["Service", "iori-wal-owner"]["spec"]
+        self.assertEqual(bool(service.get("publishNotReadyAddresses")), assignment_controller)
+        wal_volume = next(v for v in proxy_pod["volumes"] if v["name"] == "postgres-wal")
+        listener_sources = wal_volume["projected"]["sources"]
+        listener_files = self.projected_files(listener_sources)
+        material_name = listener_sources[0]["configMap"]["name"]
+        listener = json.loads(docs["ConfigMap", material_name]["data"]["config.json"])
+        self.assertEqual(listener["timeout"], "3s")
+        self.assertEqual(listener["listen"]["address"], ":10443")
+        if assignment_controller:
+            self.assertEqual(listener["allowedCallers"], values["walOwner"]["allowedCallers"])
+            self.assertIs(listener["controllerObservations"], True)
+            self.assertFalse({"kubernetes", "postgres", "kindInstallation", "quorum"} & listener.keys())
+            self.assertEqual(set(listener_files), {"config.json", "client-ca.crt", "tls.crt", "tls.key"})
+            self.assertFalse(any("serviceAccountToken" in s for s in listener_sources))
+            self.assertEqual(proxy_container["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
+            self.assertFalse({"genesis-material", "database-clients"} & {v["name"] for v in proxy_pod["volumes"]})
+            self.assertEqual(docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"], [])
+            self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "postgres-wal", "protocol": "TCP"}])
+            controller_egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
+            self.assertIn({"to": [{"podSelector": {"matchLabels": service["selector"]}}],
+                           "ports": [{"protocol": "TCP", "port": 10443}]}, controller_egress)
+            self.assertIn({"to": [{"ipBlock": {"cidr": "192.0.2.10/32"}}],
+                           "ports": [{"protocol": "TCP", "port": 6443}]}, controller_egress)
+            genesis_files = self.projected_files(material["projected"]["sources"])
+            self.assertEqual(genesis_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "genesis-primary.dsn"))
+            self.assertEqual(genesis_files["standby.dsn"], ("configMap", "iori-wal-postgres-connections", "genesis-standby.dsn"))
+            self.assert_tls_aliases(genesis_files, "tls-iori-wal-observer-to-postgres-client", "observer")
+            controller_material = next(v for v in wal_pod["volumes"] if v["name"] == "material")
+            controller_files = self.projected_files(controller_material["projected"]["sources"])
+            self.assertEqual(controller_files["backend-servers-ca.crt"], ("configMap", "trust-backend-servers", "ca.crt"))
+            self.assert_tls_aliases(controller_files, "tls-iori-controller-to-proxy-client", "controller-wal")
+            proxy_leaf, = [s["secret"]["items"] for s in controller_material["projected"]["sources"]
+                           if s.get("secret", {}).get("name") == "tls-iori-proxy-server"]
+            self.assertEqual(proxy_leaf, [{"key": "tls.crt", "path": "proxy-server.crt"}])
+            self.assertNotIn("iori-proxy-server.spki.sha256", controller_files)
+            for kind in ("RoleBinding", "ClusterRoleBinding"):
+                self.assertEqual(docs[kind, "iori-wal-owner"]["subjects"], [
+                    {"kind": "ServiceAccount", "name": "iori-controller", "namespace": proxy.NAMESPACE}])
+            for kind in ("Role", "RoleBinding"):
+                self.assertNotIn((kind, "iori-wal-admission-reader"), docs)
+        else:
+            self.assertNotIn("controllerObservations", listener)
+            self.assertIn("kindInstallation", listener)
+            self.assertIn("primary.dsn", listener_files)
+            self.assertIn("observer.key", listener_files)
+            self.assertEqual(docs["RoleBinding", "iori-wal-admission-reader"]["subjects"][0]["name"], "iori-proxy")
 
         intake_role = docs["Role", "iori-wal-genesis-intake"]["rules"]
         self.assertEqual(intake_role, [{"apiGroups": [""], "resources": ["configmaps"],
@@ -137,8 +195,12 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
             self.assertEqual(rule["resources"], [resource])
             self.assertEqual(rule["resourceNames"], [name])
             self.assertEqual(rule["operations"], ["UPDATE"])
+        if assignment_controller:
+            values["walOwner"]["allowedCallers"].clear()
+            self.render(values, release="iori", expected="requires the installed WAL owner and issued controller-to-proxy caller pin")
 
 
 if __name__ == "__main__":
     unittest.main(defaultTest=("UnifiedWALRender.test_unified_wal_and_proxy_without_api",
-                               "UnifiedWALRender.test_unified_wal_proxy_and_migration"))
+                               "UnifiedWALRender.test_unified_wal_proxy_and_migration",
+                               "UnifiedWALRender.test_unified_wal_uses_existing_assignment_controller"))

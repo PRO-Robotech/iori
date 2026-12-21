@@ -28,11 +28,15 @@ func currentAdmissionClientCertificate(files MTLS) func(context.Context) (tls.Ce
 }
 
 func nativeJobServerPin(path string, owner ownerhttp.Config) ([sha256.Size]byte, error) {
+	return installedProxyServerPin(path, owner, installationProxyPolicyOrigin)
+}
+
+func installedProxyServerPin(path string, owner ownerhttp.Config, expectedOrigin string) ([sha256.Size]byte, error) {
 	var empty [sha256.Size]byte
-	invalid := errors.New("native Job requires its projected proxy server certificate and verified TLS identity")
+	invalid := errors.New("expected the projected proxy server certificate and verified TLS identity")
 	origin, err := url.Parse(owner.Origin)
 	if err != nil || !validMaterialPath(path) || owner.RootCAs == nil ||
-		!installedProxyEndpoint(owner.Origin, owner.PeerURI, installationProxyPolicyOrigin) {
+		!installedProxyEndpoint(owner.Origin, owner.PeerURI, expectedOrigin) {
 		return empty, invalid
 	}
 	raw, err := readMaterial(path, maxCertificateSize, false)
@@ -72,18 +76,21 @@ func nativeJobServerPin(path string, owner ownerhttp.Config) ([sha256.Size]byte,
 	return sha256.Sum256(chain[0].RawSubjectPublicKeyInfo), nil
 }
 
-// The plan server and its clients pin the key, not the serial number. Read
-// the leaf and key from one mounted generation on every new handshake. With
-// no static fallback, a non-SNI client cannot select the startup certificate.
 func refreshJobPlanServer(config *tls.Config, files ControllerListener) error {
-	invalid := errors.New("native Job plan server requires its current projected TLS identity")
+	return refreshProxyPublicationServer(config, files, installationProxyPolicyOrigin)
+}
+
+// A new handshake reads a single mounted generation. A renewed leaf must keep
+// the enrolled public key, URI and service DNS name, including for non-SNI clients.
+func refreshProxyPublicationServer(config *tls.Config, files ControllerListener, service string) error {
+	invalid := errors.New("proxy publication server requires its current projected TLS identity")
 	if config == nil || len(config.Certificates) != 1 || config.Certificates[0].Leaf == nil ||
 		config.GetConfigForClient != nil || config.GetCertificate != nil ||
 		config.MinVersion != tls.VersionTLS13 || config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil {
 		return invalid
 	}
 	pin := sha256.Sum256(config.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	origin, err := url.Parse(installationProxyPolicyOrigin)
+	origin, err := url.Parse(service)
 	if err != nil {
 		return invalid
 	}

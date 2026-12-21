@@ -73,11 +73,17 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.publish_native_job_key()
         rendered = self.render("iori", values=values | {"nativeJobs": {"enabled": True}})
         self.verify_job_observer_rbac(rendered, enabled=True)
+        for docs in (disabled, rendered):
+            pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+            material = next(v for v in pod["volumes"] if v["name"] == "material")
+            proxy_leaves = [ref["secret"]["items"] for ref in material["projected"]["sources"]
+                            if ref.get("secret", {}).get("name") == "tls-iori-proxy-server"]
+            self.assertEqual(proxy_leaves, [[{"key": "tls.crt", "path": "proxy-server.crt"}]])
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in rendered.items()
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         owner = controller["accountTemplate"]["installationWorkload"]["job"]
         self.assertEqual(owner["native"]["podCreatorUid"], self.server.documents[CREATOR_PATH]["metadata"]["uid"])
-        self.assertEqual(owner["native"]["planOwnerCertificateFile"], "/var/run/iori/controller/job-proxy.crt")
+        self.assertEqual(owner["native"]["planOwnerCertificateFile"], "/var/run/iori/controller/proxy-server.crt")
         self.assertEqual(owner["native"]["admissionCaFile"], "/var/run/iori/controller/job-admission-ca.crt")
         self.assertEqual(owner["native"]["kubernetesVersion"], "v1.37.0")
         policy_owner = controller["accountTemplate"]["owners"][0]["embeddedWorkload"]["localPlan"]["preparation"]["policyOwner"]
@@ -99,15 +105,27 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                                      "resourceNames": [JOB_WRITER], "verbs": ["get", "patch", "create"]}])
 
         profiles = {"controller": controller}
+        connections = rendered["ConfigMap", "iori-wal-postgres-connections"]["data"]
+        for role, service in (("primary", "rw"), ("standby", "ro")):
+            self.assertEqual(connections[f"genesis-{role}.dsn"],
+                             f"postgresql://iori_wal_observer@iori-postgres-{service}.prt-iori.svc:5432/iori?"
+                             "sslmode=verify-full&sslcert=/var/run/iori/wal-genesis/observer.crt&"
+                             "sslkey=/var/run/iori/wal-genesis/observer.key")
         for (kind, name), obj in rendered.items():
             if kind != "ConfigMap" or not name.startswith("iori-") or "config.json" not in obj.get("data", {}):
                 continue
             cfg = json.loads(obj["data"]["config.json"])
+            if cfg.get("controllerObservations") is True:
+                self.assertNotIn("wal-api", profiles)
+                profiles["wal-api"] = cfg
+            if cfg.get("assignmentController") is True and "templateIdentity" in cfg:
+                self.assertNotIn("wal-genesis", profiles)
+                profiles["wal-genesis"] = cfg
             if cfg.get("proof", {}).get("nativeJobs"):
                 profiles["proof"] = cfg
             if cfg.get("nativeObservation", {}).get("job"):
                 profiles["delivery" if cfg.get("jobIssuance") else "guard"] = cfg
-        self.assertEqual(set(profiles), {"controller", "proof", "guard", "delivery"})
+        self.assertEqual(set(profiles), {"controller", "proof", "guard", "delivery", "wal-api", "wal-genesis"})
         proxy_job = profiles["proof"]["proof"]["nativeJobs"]
         activation = proxy_job["activation"]
         self.assertEqual(proxy_job["kubernetesVersion"], owner["native"]["kubernetesVersion"])

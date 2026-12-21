@@ -54,6 +54,16 @@
 {{- $registry := dict -}}
 {{- $signer := dict -}}
 {{- $account := get $config "accountTemplate" | default dict -}}
+{{- $pins := dict -}}
+{{- if or $account.installationWorkload (include "iori.assignmentWALController" $root) -}}
+  {{- $pins = include "iori.baoPublicPins" $root | fromJson -}}
+  {{- $walCaller := dig "allowedCallers" "assignmentController" (dict) $root.Values.walOwner -}}
+  {{- if not (and $root.Values.walOwner.enabled (eq $walCaller.uri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy")
+                   (eq $walCaller.spkiSha256 (get $pins (printf "%s.spki.sha256" $proxyClientLeaf)))) -}}
+    {{- fail "OpenBao assignmentController requires the installed WAL owner and issued controller-to-proxy caller pin" -}}
+  {{- end -}}
+  {{- $_ := set $leaves "controller-wal" $proxyClientLeaf -}}
+{{- end -}}
 {{- $scopes := list $account -}}
 {{- range $field := list "environments" "projectTemplates" -}}
   {{- $scoped := get $config $field -}}
@@ -123,7 +133,6 @@
     {{- $_ := set $public "plan-owner-ca.crt" (include "iori.assignmentExternalTrust" (dict "root" $root "profile" $profile "purpose" "planOwner")) -}}
     {{- $_ := set $leaves "controller-plan-owner" "controller-plan-owner" -}}
   {{- end -}}
-  {{- $_ := set $leaves "controller-wal" $proxyClientLeaf -}}
   {{- $registry = include "iori.nativeZotRegistry" (dict "root" $root "namespace" $root.Release.Namespace "mount" $mount) | fromJson -}}
   {{- $oldRegistry := get $embedded "registry" | default dict -}}
   {{- range $key, $value := $oldRegistry -}}
@@ -137,12 +146,6 @@
   {{- $_ := set $embedded "registry" $registry.config -}}
   {{- $public = merge $public $registry.files -}}
   {{- $signer = get $embedded "signer" | default dict -}}
-  {{- $pins := include "iori.baoPublicPins" $root | fromJson -}}
-  {{- $walCaller := dig "allowedCallers" "assignmentController" (dict) $root.Values.walOwner -}}
-  {{- if not (and $root.Values.walOwner.enabled (eq $walCaller.uri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy")
-                   (eq $walCaller.spkiSha256 (get $pins (printf "%s.spki.sha256" $proxyClientLeaf)))) -}}
-    {{- fail "OpenBao assignmentController requires the installed WAL owner and issued controller-to-proxy caller pin" -}}
-  {{- end -}}
   {{- $pin := get $pins "workload-owner.ed25519" -}}
   {{- if not (and (or (regexMatch `^[A-Za-z0-9_-]{43}$` $pin)
                    (and (include "iori.useProjectedPins" $root) (eq $pin "@iori-public:workload-owner.ed25519"))) (get $signer "issuer") (get $signer "keyId")

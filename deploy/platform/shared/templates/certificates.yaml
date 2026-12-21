@@ -177,7 +177,7 @@ spec:
     size: {{ ternary 2048 256 (eq (default "ECDSA" $certificate.algorithm) "RSA") }}
     {{- end }}
     encoding: PKCS8
-    rotationPolicy: {{ if or $certificate.persistent (and (not $base) (eq $role "iori-proxy-server")) (and $database (eq $role "iori-api-server")) }}Never{{ else }}Always{{ end }}
+    rotationPolicy: {{ if or $certificate.persistent (eq $role "iori-proxy-server") (and $database (eq $role "iori-api-server")) }}Never{{ else }}Always{{ end }}
   usages:
     - digital signature
     {{- if $certificate.usage }}

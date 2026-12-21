@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	kindWALControllerConfig = "/var/run/iori/wal-genesis/config.json"
+	kindWALGenesisMount     = "/var/run/iori/wal-genesis"
+	kindWALControllerConfig = kindWALGenesisMount + "/config.json"
 	walControllerInterval   = 30 * time.Second
 )
 
@@ -54,7 +55,14 @@ func RunWithKindWALController(ctx context.Context, clients bool, serve func(cont
 		_, err = config.verifyPublished(ctx, admission, pinned, pinned.closedAdmission())
 		return err
 	}
-	return runWALController(ctx, reconcile, serve)
+	if !config.AssignmentController {
+		return runWALController(ctx, reconcile, serve)
+	}
+	return runWALController(ctx, reconcile, func(live context.Context) error {
+		// The assignment loop itself needs WAL. Start its observation worker
+		// after enrollment, before opening any dependent services.
+		return config.runWALObservations(live, pinned, serve)
+	})
 }
 
 func runWALController(ctx context.Context, reconcile, serve func(context.Context) error) error {

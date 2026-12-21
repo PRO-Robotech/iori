@@ -46,7 +46,7 @@ type readinessPublication struct {
 	observedAt time.Time
 }
 
-func (o *walOwner) startReadiness(ctx context.Context, closeBackend func() error) func() error {
+func (o *walVerification) startReadiness(ctx context.Context, closeBackend func() error) func() error {
 	ctx, cancel := context.WithCancel(ctx)
 	o.readiness = &ownerReadiness{ctx: ctx, changed: make(chan struct{})}
 	done := make(chan struct{})
@@ -76,7 +76,7 @@ func (o *walOwner) startReadiness(ctx context.Context, closeBackend func() error
 	})
 }
 
-func (o *walOwner) reconcileReadiness(ctx context.Context) {
+func (o *walVerification) reconcileReadiness(ctx context.Context) {
 	if !o.publishReadiness(ctx) {
 		o.mu.Lock()
 		o.invalidateReadinessLocked()
@@ -84,7 +84,7 @@ func (o *walOwner) reconcileReadiness(ctx context.Context) {
 	}
 }
 
-func (o *walOwner) publishReadiness(ctx context.Context) bool {
+func (o *walVerification) publishReadiness(ctx context.Context) bool {
 	if o.kindBackend != nil && !o.kindBackend.prepare(ctx, o) {
 		return false
 	}
@@ -116,7 +116,7 @@ func (o *walOwner) publishReadiness(ctx context.Context) bool {
 	return true
 }
 
-func (o *walOwner) invalidateReadinessLocked() {
+func (o *walVerification) invalidateReadinessLocked() {
 	if o.readiness == nil {
 		return
 	}
@@ -128,7 +128,7 @@ func (o *walOwner) invalidateReadinessLocked() {
 }
 
 // Bind stream loss to the admission and serving address the operation checked.
-func (o *walOwner) invalidateReadinessStream(a Admission, primary wirePrimary) {
+func (o *walVerification) invalidateReadinessStream(a Admission, primary wirePrimary) {
 	if o.readiness == nil {
 		return
 	}
@@ -149,7 +149,7 @@ type readinessStreamObserver interface {
 	observeReadinessStreams(context.Context, Admission) ([]StreamObservation, error)
 }
 
-func (o *walOwner) observeReadinessStream(ctx context.Context, a Admission) (StreamObservation, bool) {
+func (o *walVerification) observeReadinessStream(ctx context.Context, a Admission) (StreamObservation, bool) {
 	started := time.Now()
 	var observations []StreamObservation
 	var err error
@@ -167,7 +167,7 @@ func (o *walOwner) observeReadinessStream(ctx context.Context, a Admission) (Str
 	return observations[0], true
 }
 
-func (o *walOwner) readReadiness(ctx context.Context, packet wireRequest) wireReadinessResponse {
+func (o *walVerification) readReadiness(ctx context.Context, packet wireRequest) wireReadinessResponse {
 	profile := o.profile
 	if profile == "" {
 		profile = ProfileProduction

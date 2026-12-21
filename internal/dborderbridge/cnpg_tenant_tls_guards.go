@@ -72,7 +72,7 @@ type tenantTLSGuard struct{ name, release, digest, migrationDigest string }
 // The profile reader canonicalizes each entire Kubernetes response before
 // extracting the spec. Only the two per-installation UIDs may differ here.
 var tenantTLSGuards = [...]tenantTLSGuard{
-	{"openbao-consumer-cas", "openbao", "6a78d2d89fab371ef4a6c009c9e5456f61a8e272928f3e5deed316e21ef46826", ""},
+	{"openbao-consumer-cas", "openbao", "09f569dd7c6b439c2ae5af8bf798ceb631bcf9fac1f3f7f0c2d291a75371e5f0", ""},
 	{"iori-cnpg-tenant-certificates", "iori", "ef256e136fb759be4c590095555507087c0a485721b500dca1c2a4b220384703",
 		"690c86b37979fa141a9476b05ec53d2b40427ba7727a13a0c9ec793d01bf5a58"},
 	{"iori-cnpg-tenant-certificaterequests", "iori", "fd4e8af4319c644a3ff59b1567d677a0848cc936ea724fd4c70abb14bfdca038",

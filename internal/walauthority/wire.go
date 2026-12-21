@@ -20,6 +20,8 @@ const (
 	openPhase      = "open"
 	confirmPhase   = "confirm"
 	readinessPhase = "readiness"
+
+	maxStandbySettingBytes = 1024
 )
 
 const (
@@ -240,7 +242,7 @@ func pgName(name string) bool {
 // PostgreSQL admits a bare or double-quoted name and a one-member FIRST/ANY
 // group. The special wildcard and any set with alternatives are insufficient.
 func singleStandbyName(setting string) string {
-	if len(setting) > 1024 {
+	if len(setting) > maxStandbySettingBytes {
 		return ""
 	}
 	const pgSpace = " \t\n\r\f\v"

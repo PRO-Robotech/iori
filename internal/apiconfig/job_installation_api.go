@@ -229,14 +229,7 @@ func (cfg NativeJobActivationConfig) observationAPI(ctx context.Context, pin [sh
 	}
 	queue := ownerhttp.NewObservationQueue(ctx)
 	api := &jobInstallationAPI{creator: cfg.PodCreatorUID, observe: queue.Observe}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.RequestURI != jobObservationPath || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 ||
-			len(r.TLS.PeerCertificates) == 0 || !ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], installationControllerProxyURI) {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		servePinnedJobPeer(w, r, pin, queue)
-	})
+	handler := controllerObservationHandler(jobObservationPath, pin, queue)
 	return api, handler, nil
 }
 

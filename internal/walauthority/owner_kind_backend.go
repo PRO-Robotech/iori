@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // NewLazyKindOwner serves before enrollment is available. Its readiness
@@ -24,16 +25,33 @@ func NewLazyKindOwner(ctx context.Context, config OwnerConfig,
 func newLazyKindOwner(ctx context.Context, config OwnerConfig,
 	open func(context.Context) (AdmissionReader, StreamObserver, func() error, error),
 ) (*walOwner, func() error, error) {
-	if ctx == nil || config.Profile != ProfileKindSingleNode || open == nil {
+	if config.Profile != ProfileKindSingleNode {
 		return nil, nil, errInvalidConfig
 	}
-	owner, err := newOwner(config)
+	api, err := newWALPublication(config)
 	if err != nil {
 		return nil, nil, err
 	}
+	verifier, release, err := newKindVerificationEngine(ctx, config.InstallationID, api.config.Timeout, open)
+	if err != nil {
+		return nil, nil, err
+	}
+	api.lifetime, api.respond = verifier.kindBackend.ctx, verifier.respondLocal
+	return &walOwner{walPublication: api, walVerification: verifier}, release, nil
+}
+
+func newKindVerificationEngine(ctx context.Context, installationID string, timeout time.Duration,
+	open func(context.Context) (AdmissionReader, StreamObserver, func() error, error),
+) (*walVerification, func() error, error) {
+	if timeout == 0 {
+		timeout = defaultTimeout
+	}
+	if ctx == nil || !wireID.MatchString(installationID) || timeout < 0 || timeout > maxTimeout || open == nil {
+		return nil, nil, errInvalidConfig
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	backend := &kindOwnerBackend{ctx: ctx, open: open}
-	owner.kindBackend = backend
+	verifier := &walVerification{installationID: installationID, profile: ProfileKindSingleNode, timeout: timeout, kindBackend: backend}
 	release := sync.OnceValue(func() error {
 		cancel()
 		backend.mu.Lock()
@@ -47,7 +65,7 @@ func newLazyKindOwner(ctx context.Context, config OwnerConfig,
 		}
 		return nil
 	})
-	return owner, release, nil
+	return verifier, release, nil
 }
 
 type kindOwnerBackend struct {
@@ -59,7 +77,7 @@ type kindOwnerBackend struct {
 	release func() error
 }
 
-func (b *kindOwnerBackend) prepare(ctx context.Context, owner *walOwner) bool {
+func (b *kindOwnerBackend) prepare(ctx context.Context, owner *walVerification) bool {
 	b.mu.Lock()
 	if b.ctx.Err() != nil || verificationExpired(ctx) || b.release != nil {
 		ready := b.release != nil && b.ctx.Err() == nil && !verificationExpired(ctx)

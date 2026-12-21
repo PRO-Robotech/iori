@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,23 @@ func TestRenderedTenantTLSGuards(t *testing.T) {
 		RootDERSHA256: "sha256:" + strings.Repeat("a", 64), IssuerName: "bao-iori-cnpg-tenant-server", IssuerUID: "2a83e409-b66c-4928-8e9e-eb88b2c03f16",
 		CASecretWriter:  dbordereffect.WriterIdentity{Username: "system:serviceaccount:prt-openbao:openbao-platform-controller", UID: ownerUID},
 		TLSSecretWriter: dbordereffect.WriterIdentity{Username: "system:serviceaccount:prt-cert-manager:cert-manager", UID: tlsUID}}
-	for _, fault := range []string{"", "recreated CA writer", "stale", "warning", "other selector", "audit only", "altered signer", "superseded namespace", "unowned", "no binding"} {
+	for _, test := range []struct {
+		fault string
+		want  error
+	}{
+		{"valid", nil},
+		{"recreated CA writer", dborderowner.ErrDenied},
+		{"altered CA destination", dborderowner.ErrDenied},
+		{"stale", dborderowner.ErrDenied},
+		{"warning", dborderowner.ErrDenied},
+		{"other selector", dborderowner.ErrDenied},
+		{"audit only", dborderowner.ErrDenied},
+		{"altered signer", dborderowner.ErrDenied},
+		{"superseded namespace", dborderowner.ErrDenied},
+		{"unowned", dborderowner.ErrDenied},
+		{"no binding", dborderowner.ErrUnavailable},
+	} {
+		fault := test.fault
 		t.Run(fault, func(t *testing.T) {
 			type object = map[string]any
 			var list []object
@@ -80,6 +97,10 @@ func TestRenderedTenantTLSGuards(t *testing.T) {
 					constraints["objectSelector"], constraints["namespaceSelector"] = object{}, object{}
 					status := object{"observedGeneration": 1, "typeChecking": object{}}
 					obj["status"] = status
+					if name == "openbao-consumer-cas" && fault == "altered CA destination" {
+						condition := spec["matchConditions"].([]any)[0].(object)
+						condition["expression"] = strings.ReplaceAll(condition["expression"].(string), "iori-cnpg-server-ca", "other-ca")
+					}
 					if name == "iori-cnpg-tenant-secrets" {
 						switch fault {
 						case "stale":
@@ -141,8 +162,8 @@ func TestRenderedTenantTLSGuards(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = reader.ConfirmTenantTLSGuards(t.Context()); (err == nil) != (fault == "") {
-				t.Fatalf("rendered TLS guard validation for %q: %v", fault, err)
+			if err = reader.ConfirmTenantTLSGuards(t.Context()); !errors.Is(err, test.want) {
+				t.Fatalf("rendered TLS guard validation: got %v, want %v", err, test.want)
 			}
 		})
 	}

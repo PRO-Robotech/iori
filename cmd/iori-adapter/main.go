@@ -170,7 +170,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err := runWithOpenBaoV2Authority(ctx, kindidentity.DatabaseCurrentBindingValues, func(ctx context.Context) error {
 			if walController {
 				return apiconfig.RunWithKindWALController(ctx, walClients, func(ctx context.Context) error {
-					return runProxy(ctx, *path)
+					return runProxyWith(ctx, *path, proxyProfileMode)
 				})
 			}
 			return runProxy(ctx, *path)

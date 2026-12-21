@@ -16,3 +16,7 @@ func readProjectedKubernetesToken(string, int) ([]byte, error) { return nil, tru
 func readProjectedKeyPair(string, string) ([]byte, []byte, error) {
 	return nil, nil, trustedfile.ErrUnsafe
 }
+
+func walTLSGeneration(string) func() ([32]byte, error) {
+	return func() ([32]byte, error) { return [32]byte{}, trustedfile.ErrUnsafe }
+}

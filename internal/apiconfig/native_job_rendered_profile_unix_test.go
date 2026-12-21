@@ -25,10 +25,21 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 	}
 	assignment := controller.AccountTemplate.InstallationWorkload.Job
 	if assignment == nil || assignment.TargetID != "native-jobs" || assignment.Native == nil ||
-		!jwsv1.ValidJTI(assignment.Native.PodCreatorUID) || assignment.Native.PlanOwnerCertificate != "/var/run/iori/controller/job-proxy.crt" {
+		!jwsv1.ValidJTI(assignment.Native.PodCreatorUID) || assignment.Native.PlanOwnerCertificate != "/var/run/iori/controller/proxy-server.crt" {
 		t.Fatal("controller did not receive the installed native Job admission and proxy pin")
 	}
 	loadPins := func() (map[string]string, error) { return publicPinFixture(22), nil }
+	walAPI := readNativeJobRenderedProfile(t, dir, "wal-api", func(cfg *walOwnerConfiguration, raw []byte) error {
+		return cfg.installedPublicReferences().resolveWithLoader(raw, loadPins)
+	})
+	genesis := readNativeJobRenderedProfile[genesisConfig](t, dir, "wal-genesis", nil)
+	controllerCaller := walAPI.AllowedCallers["assignmentController"]
+	if !walAPI.ControllerObservations || walAPI.validateObservationSource() != nil ||
+		!genesis.AssignmentController || !genesis.installedWALObservationPaths() || genesis.TemplateIdentity == "" || genesis.InstallationID != controller.InstallationID ||
+		walAPI.InstallationID != genesis.InstallationID || controllerCaller.URI != installationControllerProxyURI ||
+		controllerCaller.SPKISHA256 != publicPinFixture(22)[publicPinControllerCaller] {
+		t.Fatal("WAL publication and controller profiles do not agree on their installed authority")
+	}
 	proof := readNativeJobRenderedProfile(t, dir, "proof", func(cfg *vaultProjectionOwnerConfig, raw []byte) error {
 		return cfg.installedJobProfileReferences().resolveWithLoader(raw, loadPins)
 	})

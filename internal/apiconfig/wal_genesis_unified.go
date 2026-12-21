@@ -115,6 +115,9 @@ type walOwnerKindInstallation struct {
 }
 
 func (c walOwnerConfiguration) validateKindWALPlacement() error {
+	if c.Postgres == nil {
+		return errors.New("missing Kind WAL observation profile")
+	}
 	_, primaryOK := c.Postgres.Peers["primary"]
 	_, standbyOK := c.Postgres.Peers["standby"]
 	if c.Profile != walauthority.ProfileKindSingleNode || c.Quorum != nil || c.Kubernetes == nil || c.Kubernetes.UID != "" ||
@@ -132,6 +135,7 @@ func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error 
 		Origin: kube.Origin, CAFile: kube.CAFile, TokenFile: kube.TokenFile,
 		Namespace: kube.Namespace, Admission: kube.Name, Cluster: kind.Cluster, NodeName: kind.NodeName,
 		InstallationID: c.InstallationID, TemplateIdentity: kind.TemplateIdentity, OwnerWorkload: kubeobserve.KindWALGenesisProxy,
+		AssignmentController: c.expectedIntake != nil,
 	}
 	ctx, cancel := context.WithTimeout(ctx, genesisKubeBudget)
 	defer cancel()
@@ -142,6 +146,9 @@ func (c *walOwnerConfiguration) loadKindWALPlacement(ctx context.Context) error 
 	intake, err := genesis.openIntake(ctx, admission, false)
 	if err != nil {
 		return err
+	}
+	if c.expectedIntake != nil && *c.expectedIntake != intake {
+		return errors.New("WAL observation no longer matches the controller's confirmed installation")
 	}
 	admission.UID = intake.AdmissionUID
 	placement, _, err := kubeobserve.ReadPublishedKindWALPlacement(ctx, admission, intake.closedAdmission(), intake.Identity, kind.TemplateIdentity)

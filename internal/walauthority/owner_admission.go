@@ -114,7 +114,7 @@ func (s StreamObservation) proves(a Admission, started, finished time.Time) bool
 		s.SystemIdentifier == a.Primary.SystemIdentifier && s.Timeline == a.Primary.Timeline
 }
 
-func (o *walOwner) readAdmission(ctx context.Context) (Admission, bool) {
+func (o *walVerification) readAdmission(ctx context.Context) (Admission, bool) {
 	if verificationExpired(ctx) {
 		return Admission{}, false
 	}
@@ -132,7 +132,7 @@ func (o *walOwner) readAdmission(ctx context.Context) (Admission, bool) {
 
 // The local high-water marks only veto older or conflicting quorum reads. A
 // known closure or conflicting grant requires a newly published generation.
-func (o *walOwner) observeAdmission(ctx context.Context, a Admission) bool {
+func (o *walVerification) observeAdmission(ctx context.Context, a Admission) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if verificationExpired(ctx) || a.Revision < o.latest.Revision {
