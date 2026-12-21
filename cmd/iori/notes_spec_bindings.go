@@ -58,15 +58,8 @@ func prepareNotesBindings(ctx context.Context, session profileSession, catalog *
 		{"secret", secret.GetId(), "secret/" + secret.GetId()},
 		{"database", source, notesDatabaseRequest},
 	} {
-		grant := notesSpecGrant{
-			grant: ioriclient.WorkloadProjectGrant(target.ProjectID, enrollment.GetServiceAccountId(), item.kind, item.id),
-			kind:  item.kind, item: item.selector,
-		}
-		grant.bindingID, err = catalog.kaname.FindWorkloadGrant(ctx, catalog.actor.SubjectID, grant.grant)
+		grant, err := readNotesSpecGrant(ctx, catalog, target, enrollment.GetServiceAccountId(), item.kind, item.id, item.selector)
 		if err != nil {
-			return result, grant.diagnostic(target, err)
-		}
-		if err := grant.confirm(ctx, catalog, target); err != nil {
 			return result, err
 		}
 		result.grants = append(result.grants, grant)
@@ -110,6 +103,21 @@ func readNotesVaultRef(ctx context.Context, client *ioriclient.Client, target cl
 	// ValidateSpec checks the key in the exact immutable version, including
 	// earlier versions whose keys differ from the current metadata.
 	return &ioriv1.ExternalRef{Id: id, Version: strconv.FormatInt(version, 10)}, nil
+}
+
+func readNotesSpecGrant(ctx context.Context, catalog *projectCatalog, target cliintent.Target,
+	serviceAccountID, kind, id, selector string,
+) (notesSpecGrant, error) {
+	grant := notesSpecGrant{
+		grant: ioriclient.WorkloadProjectGrant(target.ProjectID, serviceAccountID, kind, id),
+		kind:  kind, item: selector,
+	}
+	var err error
+	grant.bindingID, err = catalog.kaname.FindWorkloadGrant(ctx, catalog.actor.SubjectID, grant.grant)
+	if err != nil {
+		return notesSpecGrant{}, grant.diagnostic(target, err)
+	}
+	return grant, grant.confirm(ctx, catalog, target)
 }
 
 func (g notesSpecGrant) diagnostic(target cliintent.Target, err error) error {

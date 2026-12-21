@@ -67,7 +67,7 @@ curl -fsS "$origin/notes/$id"
 
 ## Проверка из консоли Iori
 
-В [консоли admin](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin) сначала закажите PostgreSQL через `spec render notes env/staging --stage order`. После подтверждения доступа подготовьте рабочую декларацию командой `spec render notes env/staging --stage application` с идентификаторами Config и Secret. Файл `iori.yaml` показывает структуру рабочей декларации. Для первого заказа нужен этап `order`.
+В [консоли admin](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin) сначала закажите PostgreSQL через `spec render notes env/staging --stage order`. После подтверждения доступа создайте в том же приложении отдельное пустое окружение `migration`. До его первого назначения выполните `spec render notes env/migration --stage migration --database-env env/staging --out-file migration.yaml`. Сохраните Job через `apply` с `--if-empty` без ожидания. Выполните показанные команды `env assign`, `get assignment` и `database migration preview`. Сверьте цель, подтвердите её через `database migration approve` и дождитесь завершения Job. Вернитесь к `staging` и подготовьте рабочую декларацию командой `spec render notes env/staging --stage application` с идентификаторами Config и Secret. Файл `iori.yaml` показывает структуру рабочей декларации. Для первого заказа нужен этап `order`.
 
 В штатном профиле Kind компонент `app` с типом `web` получает внутренний HTTPS-адрес автоматически. В YAML поле `route` должно отсутствовать. TLS выпускает cert-manager через OpenBao. Дождитесь готовности ревизии и проверьте адрес командой `describe env/ENVIRONMENT_ID`.
 

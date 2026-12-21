@@ -335,7 +335,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "0dd9915abdd37df074c17887d25bca58ec9d27fce945827b275e88f877e98e04")
+    return checked_inputs(previous, "7253cbfdac7d78cacd3743a5cdb587c1d7b3d32706c27d26222ef158bb76cc3c")
 
 
 @cache
@@ -6719,6 +6719,22 @@ class LauncherReleaseRendererTest(unittest.TestCase):
 
 
 class ReleaseComponentsV78Test(ReleaseComponentsFixture):
+    def test_admin_instructions_link_to_packaged_files(self):
+        assets = self.metadata["siteAssets"]
+        root = self.bundle.resolve()
+        for entry in ("docs/deployment/cli.md", "docs/deployment/kaname-cli-quickstart.md",
+                      "examples/config-secret-postgres/README.md"):
+            guide = root / entry
+            self.assertIn(entry, assets)
+            for relative in re.findall(r"\]\(([^#):]+)(?=[#)])", guide.read_text()):
+                with self.subTest(guide=entry, link=relative):
+                    path = (guide.parent / relative).resolve().relative_to(root)
+                    self.assertIn(path.as_posix(), assets)
+                    self.assertTrue((root / path).is_file())
+        self.assertIn("proto/kacho/cloud/iori/v1/resources.proto", assets)
+        for path in ("docs/deployment/kaname-cli-quickstart.md", "docs/product/production/api-contract.md"):
+            self.assertNotIn(path, HELM_INVENTORY["helm_assets_for_version"](77))
+
     def test_retired_bootstrap_jobs_cannot_be_installed_from_the_package(self):
         for component in ("bao-agent-keys", "bao-certificates"):
             base = Path(HELM_INVENTORY["PREREQUISITES"]) / "helm" / component

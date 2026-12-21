@@ -242,6 +242,8 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		switch {
 		case adminConsoleWord(flag, "--stage", partial):
 			return "notes-stage", true
+		case adminConsoleWord(flag, "--database-env", partial):
+			return "env-ref", true
 		case adminConsoleWord(flag, "--config", partial):
 			return "config-ref", true
 		case adminConsoleWord(flag, "--secret", partial):
@@ -429,7 +431,7 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	case "migration-decision":
 		return jwsv1.ValidJTI(word)
 	case "notes-stage":
-		return adminConsoleWord(word, "order application", partial)
+		return adminConsoleWord(word, notesRenderStages, partial)
 	case "spec-format":
 		return adminConsoleWord(word, "yaml json", partial)
 	case "", "hidden":

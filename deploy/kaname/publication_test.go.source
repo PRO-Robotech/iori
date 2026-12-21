@@ -5,6 +5,7 @@
 package publication
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -13,10 +14,18 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/corelib/operations"
+	"github.com/PRO-Robotech/corelib/pgtest"
+	accessbindingapp "github.com/PRO-Robotech/kaname/internal/apps/kaname/api/access_binding"
+	accountapp "github.com/PRO-Robotech/kaname/internal/apps/kaname/api/account"
+	internaliam "github.com/PRO-Robotech/kaname/internal/apps/kaname/api/internal_iam"
 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/modulecatalog"
 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/moduleroles"
 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/seed"
+	"github.com/PRO-Robotech/kaname/internal/authzcascade"
 	"github.com/PRO-Robotech/kaname/internal/authzmodel"
 	"github.com/PRO-Robotech/kaname/internal/authzplan"
 	"github.com/PRO-Robotech/kaname/internal/catalog"
@@ -24,7 +33,18 @@ import (
 	"github.com/PRO-Robotech/kaname/internal/grantcoverage"
 	"github.com/PRO-Robotech/kaname/internal/granteffect"
 	"github.com/PRO-Robotech/kaname/internal/manifest"
+	"github.com/PRO-Robotech/kaname/internal/migrations"
+	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
+	"github.com/PRO-Robotech/kaname/internal/repo/kaname/pg/personmarks"
+	"github.com/PRO-Robotech/kaname/internal/repo/kaname/pg/relverdict"
 	"github.com/PRO-Robotech/kaname/internal/servicemanifest"
+	"github.com/PRO-Robotech/kaname/internal/testsupport/activewayin"
+	"github.com/PRO-Robotech/kaname/internal/testsupport/catalogfixture"
+	"github.com/PRO-Robotech/kaname/internal/testsupport/registrationwriterfixture"
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
 )
 
@@ -50,23 +70,41 @@ type policyDocument struct {
 	Supplemental []target    `json:"supplemental"`
 }
 
+type openAPIParameterSchema struct {
+	Type    string `yaml:"type"`
+	Format  string `yaml:"format"`
+	Pattern string `yaml:"pattern"`
+	Minimum int64  `yaml:"minimum"`
+}
+
+type openAPIParameter struct {
+	Ref      string                 `yaml:"$ref"`
+	Name     string                 `yaml:"name"`
+	In       string                 `yaml:"in"`
+	Required bool                   `yaml:"required"`
+	Schema   openAPIParameterSchema `yaml:"schema"`
+}
+
 type openAPIOperation struct {
-	HTTPOnly          bool   `yaml:"x-iori-http-only"`
-	RPC               string `yaml:"x-proto-rpc"`
-	Permission        string `yaml:"x-kaname-permission"`
-	Lane              string `yaml:"x-authz-lane"`
-	Target            string `yaml:"x-kaname-resource"`
-	Action            string `yaml:"x-kaname-action"`
-	Project           string `yaml:"x-kaname-project-relation"`
-	ProjectField      string `yaml:"x-kaname-project-field"`
-	Item              string `yaml:"x-kaname-item-action"`
-	ItemSummary       string `yaml:"x-kaname-item-summary-action"`
-	Summary           string `yaml:"x-kaname-summary-action"`
-	DraftCreator      string `yaml:"x-kaname-draft-owner-relation"`
-	DraftSupport      string `yaml:"x-kaname-draft-support-relation"`
-	IncludeValues     string `yaml:"x-kaname-include-values-action"`
-	DatabaseOrder     string `yaml:"x-kaname-new-database-request-action"`
-	DatabaseMigration string `yaml:"x-kaname-database-migration-action"`
+	OperationID           string             `yaml:"operationId"`
+	HTTPOnly              bool               `yaml:"x-iori-http-only"`
+	RPC                   string             `yaml:"x-proto-rpc"`
+	Permission            string             `yaml:"x-kaname-permission"`
+	Lane                  string             `yaml:"x-authz-lane"`
+	Target                string             `yaml:"x-kaname-resource"`
+	Action                string             `yaml:"x-kaname-action"`
+	Project               string             `yaml:"x-kaname-project-relation"`
+	ProjectField          string             `yaml:"x-kaname-project-field"`
+	Item                  string             `yaml:"x-kaname-item-action"`
+	ItemSummary           string             `yaml:"x-kaname-item-summary-action"`
+	Summary               string             `yaml:"x-kaname-summary-action"`
+	DraftCreator          string             `yaml:"x-kaname-draft-owner-relation"`
+	DraftSupport          string             `yaml:"x-kaname-draft-support-relation"`
+	IncludeValues         string             `yaml:"x-kaname-include-values-action"`
+	DatabaseOrder         string             `yaml:"x-kaname-new-database-request-action"`
+	DatabaseMigration     string             `yaml:"x-kaname-database-migration-action"`
+	AdditionalPermissions []string           `yaml:"x-kaname-additional-permissions"`
+	Parameters            []openAPIParameter `yaml:"parameters"`
 }
 
 type openAPIDocument struct {
@@ -159,6 +197,177 @@ func TestIoriPublication(t *testing.T) {
 	expected := expectedVerbs(t, policy, plans)
 	checkCatalog(t, module, rowset, expected, plans)
 	t.Logf("compared %d HTTP paths, %d private RPCs, %d catalog types and %d exact actor grants", len(api.Paths), len(api.Private), len(rowset.Resources), len(expected))
+	t.Run("database migration authority in Postgres", func(t *testing.T) {
+		checkDatabaseMigrationAuthority(t, module, plans)
+	})
+}
+
+func checkDatabaseMigrationAuthority(t *testing.T, module *manifest.Manifest, plans *authzmodel.Plans) {
+	const env = "IORI_PUBLICATION_POSTGRES_DSN"
+	dsn := os.Getenv(env)
+	if dsn == "" {
+		t.Skip("set " + env + " to a disposable empty PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	config, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	config.ConnConfig.RuntimeParams["search_path"] = "kaname,public"
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	var clean bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT current_database() NOT IN ('postgres', 'template0', 'template1')
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace
+			WHERE nspname NOT IN ('information_schema', 'public') AND nspname !~ '^pg_')
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend
+			WHERE refclassid = 'pg_catalog.pg_namespace'::regclass AND refobjid = to_regnamespace('public'))
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql')`).Scan(&clean))
+	require.True(t, clean, env+" must refer to an empty disposable database")
+	require.NoError(t, pgtest.Goose(migrations.FS)(ctx, dsn))
+
+	repo := kanamepg.New(pool, nil)
+	logger := slog.New(slog.DiscardHandler)
+	require.NoError(t, catalogfixture.ApplyDelivery(ctx, modulecatalog.NewApplier(kanamepg.NewCatalogWriteRepo(pool)), module))
+	halves, err := kanamepg.NewCatalogRepo(pool).ReadCatalogHalves(ctx)
+	require.NoError(t, err)
+	facts, err := catalog.NewFacts(halves)
+	require.NoError(t, err)
+	registry, err := seed.LoadPermissionRegistry(ctx, logger)
+	require.NoError(t, err)
+	rights, _, _, err := moduleroles.BuildCatalogRightsExport(halves.Live, registry)
+	require.NoError(t, err)
+	roleReport, err := moduleroles.NewApplier(moduleroles.NewRepoTxRunner(repo), rights).Apply(ctx, module, moduleroles.BootActorID)
+	require.NoError(t, err)
+	require.Zero(t, roleReport.Skipped)
+	require.NoError(t, seed.SyncAllSystemRoleSelectorsWithFacts(ctx, pool, facts))
+	_, err = seed.ReseedSystemRoleVerbs(ctx, repo, pool, facts, nil)
+	require.NoError(t, err)
+
+	owner := seedPublicationUser(t, ctx, pool, "owner")
+	outsider := seedPublicationUser(t, ctx, pool, "outsider")
+	member := seedPublicationUser(t, ctx, pool, "member")
+	ownerCtx := operations.WithPrincipal(ctx, operations.Principal{Type: "user", ID: owner})
+	ops := operations.NewRepo(pool, "kaname")
+	op, err := accountapp.NewCreateAccountUseCase(repo, ops).Execute(ownerCtx, domain.Account{Name: "migration-publication"})
+	require.NoError(t, err)
+	awaitPublicationOperation(t, ctx, ops, op)
+	var account iamv1.CreateAccountMetadata
+	require.NoError(t, op.Metadata.UnmarshalTo(&account))
+	accountID, projectID := account.GetAccountId(), account.GetDefaultProjectId()
+	require.NotEmpty(t, projectID)
+
+	// Account.Create is the only source of the owner's grant in this fixture.
+	var ownerGrant bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM kaname.accounts a
+		JOIN kaname.access_bindings b ON b.resource_type = 'account' AND b.resource_id = a.id
+		JOIN kaname.access_binding_subjects s ON s.binding_id = b.id
+		WHERE a.id = $1 AND a.owner_user_id = $2 AND s.subject_type = 'user' AND s.subject_id = $2
+		  AND b.role_id = $3 AND b.status = 'ACTIVE' AND b.deletion_protection
+		  AND b.target = '{"allInScope":true}'::jsonb)`, accountID, owner, domain.OwnerRoleID).Scan(&ownerGrant))
+	require.True(t, ownerGrant, "Account.Create must commit the active, protected whole-account owner binding")
+	_, err = pool.Exec(ctx, `INSERT INTO kaname.memberships (id, user_id, account_id, state, invited_by)
+		VALUES (kaname.membership_mirror_id($1, $2), $1, $2, 'ACTIVE', $3)`, member, accountID, owner)
+	require.NoError(t, err)
+	serviceAccount := ids.NewID(domain.PrefixServiceAccount)
+	_, err = pool.Exec(ctx, `INSERT INTO kaname.service_accounts(id, account_id, name)
+		VALUES ($1, $2, 'migration-workload')`, serviceAccount, accountID)
+	require.NoError(t, err)
+
+	source := catalog.Fixed{F: facts}
+	registrar := internaliam.NewRegisterResourceUseCase(
+		kanamepg.NewFGAOutboxEmitter(), kanamepg.NewResourceMirrorEmitter(), kanamepg.NewPoolTxBeginner(pool),
+		kanamepg.NewCatalogTypeReader(), kanamepg.NewPublicReadPublisher(),
+		accessbindingapp.NewUnregisteredKeyWithdrawal(kanamepg.NewUnregisteredKeyStore(), source),
+		kanamepg.NewRegistrationAudit(), kanamepg.NewRegistrationScopeReader(),
+	).WithRegistrationAuthority(registrationwriterfixture.Authority{Module: "iori"}).
+		WithAccountResolver(kanamepg.NewProjectAccountResolver())
+	register := func(object string, chain ...string) {
+		t.Helper()
+		require.NoError(t, registrar.Register(ctx, &iamv1.RegisterResourceRequest{
+			SubjectId: chain[0], Relation: "parent", Object: object, ParentChain: chain,
+			ParentProjectId: projectID, ParentAccountId: accountID, SourceVersion: timestamppb.Now(),
+		}), "register %s", object)
+	}
+	app := "iori_application:iap-00000000000000001"
+	environment := "iori_environment:ien-00000000000000001"
+	primary := "db-" + strings.Repeat("a", 64)
+	sibling := "db-" + strings.Repeat("b", 64)
+	project, anchor := "project:"+projectID, "account:"+accountID
+	register(app, project, anchor)
+	register(environment, app, project, anchor)
+	register("iori_database:"+primary, environment, app, project, anchor)
+	register("iori_database:"+sibling, environment, app, project, anchor)
+
+	verdict := authzcascade.WrapAdmitted(relverdict.NewPreparedAsker(pool, plans), personmarks.New(pool))
+	check := func(subject, relation, database string, want bool) {
+		t.Helper()
+		allowed, err := verdict.Check(ctx, subject, relation, "iori_database:"+database)
+		require.NoError(t, err)
+		require.Equalf(t, want, allowed, "%s on %s for %s", relation, database, subject)
+	}
+	const migrate = "v_migratedatabase"
+	for _, database := range []string{primary, sibling} {
+		check("user:"+owner, migrate, database, true)
+		check("user:"+outsider, migrate, database, false)
+		check("user:"+member, migrate, database, false)
+	}
+	createBinding := accessbindingapp.NewCreateAccessBindingUseCase(repo, ops, source).
+		WithRegisteredKeys(kanamepg.NewRegisteredKeys(pool)).WithRelationStore(verdict, logger)
+	grant := func(role domain.RoleName, subjectType domain.SubjectType, subjectID string) domain.AccessBindingID {
+		t.Helper()
+		op, err := createBinding.Execute(ownerCtx, domain.AccessBinding{
+			RoleID: domain.SystemRoleID(role), ResourceType: "project", ResourceID: projectID, Scope: domain.ScopeProject,
+			Subjects: []domain.Subject{{Type: subjectType, ID: domain.SubjectID(subjectID)}},
+			Target:   domain.AccessTarget{Resources: []domain.ResourceRef{{Type: "iori.database", ID: primary}}},
+		})
+		require.NoError(t, err, "grant %s", role)
+		awaitPublicationOperation(t, ctx, ops, op)
+		var metadata iamv1.CreateAccessBindingMetadata
+		require.NoError(t, op.Metadata.UnmarshalTo(&metadata))
+		return domain.AccessBindingID(metadata.GetAccessBindingId())
+	}
+	grant("iori.workload_use", domain.SubjectTypeServiceAccount, serviceAccount)
+	check("service_account:"+serviceAccount, "v_usedatabase", primary, true)
+	check("service_account:"+serviceAccount, migrate, primary, false)
+	check("service_account:"+serviceAccount, "v_usedatabase", sibling, false)
+
+	binding := grant("iori.database_migrator", domain.SubjectTypeUser, member)
+	check("user:"+member, migrate, primary, true)
+	check("user:"+member, migrate, sibling, false)
+	explicitRevoke := accessbindingapp.NewRevokeAccessBindingUseCase(repo, ops).WithRelationStore(verdict, logger)
+	op, err = explicitRevoke.Execute(ownerCtx, binding)
+	require.NoError(t, err)
+	awaitPublicationOperation(t, ctx, ops, op)
+	check("user:"+member, migrate, primary, false)
+	check("user:"+owner, migrate, primary, true)
+}
+
+func seedPublicationUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, name string) string {
+	t.Helper()
+	user, home := ids.NewID(domain.PrefixUser), ids.NewID(domain.PrefixAccount)
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `INSERT INTO kaname.accounts (id, name, owner_user_id) VALUES ($1, $2, $3)`, home, name+"-home", user)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `INSERT INTO kaname.users (id, account_id, external_id, email, invite_status, email_verified_at)
+		VALUES ($1, $2, $1, $3, 'ACTIVE', now())`, user, home, name+"@example.test")
+	require.NoError(t, err)
+	activewayin.Seed(t, ctx, tx)
+	require.NoError(t, tx.Commit(ctx))
+	return user
+}
+
+func awaitPublicationOperation(t *testing.T, ctx context.Context, ops operations.Repo, op *operations.Operation) {
+	t.Helper()
+	require.NotNil(t, op)
+	require.NoError(t, operations.Wait(ctx))
+	done, err := ops.Get(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, done.Done, "operation %s", op.Description)
+	require.Nil(t, done.Error, "operation %s", op.Description)
 }
 
 func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecatalog.Declared, model string) {
@@ -486,10 +695,12 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 			endpoint string
 		}{op, endpoint}
 	}
+	const databaseMetricsEndpoint = "GET /environments/{environment_id}/databaseRequests/{request_id}/metrics"
 	httpOnly := map[string]struct{ permission, action string }{
 		"GET /environments/{environment_id}/metrics":                              {"iori.environments.getRevisionStatus", "readRevisionStatus"},
 		"GET /environments/{environment_id}/resources":                            {"iori.environments.getRevisionStatus", "readRevisionStatus"},
 		"GET /environments/{environment_id}/databaseRequests/{request_id}/status": {"iori.environments.readEnvironment", "readEnvironment"},
+		databaseMetricsEndpoint:                                                   {"iori.environments.getRevisionStatus", "readRevisionStatus"},
 		"GET /environments/{environment_id}/ingressLogs":                          {"iori.environments.readIngressLogs", "readIngressLogs"},
 		"GET /environments/{environment_id}/buildLogs":                            {"iori.environments.readBuildLogs", "readBuildLogs"},
 		"GET /environments/{environment_id}/applicationLogs":                      {"iori.environments.readApplicationLogs", "readApplicationLogs"},
@@ -502,6 +713,9 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 				if !op.HTTPOnly || op.RPC != "" || op.Permission != want.permission ||
 					op.Lane != "scope_filtered" || op.Target != "iori_environment" || op.Action != want.action {
 					t.Errorf("%s must be HTTP-only with the exact Environment permission %s", endpoint, want.action)
+				}
+				if endpoint == databaseMetricsEndpoint {
+					checkDatabaseMetricsOpenAPI(t, op)
 				}
 				delete(httpOnly, endpoint)
 				continue
@@ -578,6 +792,23 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 	for rpc := range operations {
 		t.Errorf("%s OpenAPI RPC missing from the policy", rpc)
 	}
+}
+
+func checkDatabaseMetricsOpenAPI(t *testing.T, op openAPIOperation) {
+	t.Helper()
+	if op.OperationID != "DatabaseMetrics_Read" ||
+		!slices.Equal(op.AdditionalPermissions, []string{"iori.environments.readEnvironment"}) {
+		t.Errorf("database metrics must use operation DatabaseMetrics_Read and also require iori.environments.readEnvironment")
+	}
+	positiveUnixSeconds := openAPIParameterSchema{Type: "integer", Format: "int64", Minimum: 1}
+	require.ElementsMatch(t, []openAPIParameter{
+		{Ref: "#/components/parameters/environment_id"},
+		{Name: "request_id", In: "path", Required: true, Schema: openAPIParameterSchema{
+			Type: "string", Pattern: `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`,
+		}},
+		{Name: "start", In: "query", Required: true, Schema: positiveUnixSeconds},
+		{Name: "end", In: "query", Required: true, Schema: positiveUnixSeconds},
+	}, op.Parameters, "database metrics parameters must match the HTTP handler")
 }
 
 // These checks describe branches owned by Iori or an external profile. Several

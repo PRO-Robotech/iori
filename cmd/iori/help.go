@@ -172,6 +172,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "spec render":
 		fmt.Fprintln(stdout, "In the installed admin console, select the application and import the pinned Notes example with image import --example notes.")
 		fmt.Fprintln(stdout, "The order stage renders a suspended worker and the notes-db request for an empty environment. Apply that file with --if-empty and wait for PostgreSQL.")
+		fmt.Fprintln(stdout, "Use a new environment in the same application for the migration stage. Set --database-env to the environment containing the order.")
+		fmt.Fprintln(stdout, "Apply the Job with --if-empty. Run database migration preview and approve for the Job environment before waiting for completion.")
 		fmt.Fprintln(stdout, "The application stage checks the saved order and existing workload grants. Specify registered Config and Secret IDs. Optional version flags pin earlier versions.")
 		fmt.Fprintln(stdout, "Render to the console or save with --out-file. Complete the separate schema migration before applying the application declaration.")
 	case "delete":

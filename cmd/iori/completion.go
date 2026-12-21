@@ -13,6 +13,8 @@ import (
 const contextSelectionFlags = "--account --app --project"
 const appCreationFlags = "--confirm-grant --env-name --name --plan --project --reserve-only --timeout"
 const imageImportFlags = "--app --example --source"
+const notesRenderStages = "application migration order"
+const notesRenderFlags = "--config --config-version --database-env --out-file --output --secret --secret-version --stage -o"
 const databaseMigrationActions = "approve preview"
 const databaseMigrationPreviewFlags = "--env --output -o"
 const databaseMigrationApproveFlags = "--decision-id --env --output --target-digest -o"
@@ -104,6 +106,18 @@ func consoleCompletion(line string) (string, string) {
 			}
 		case "spec render":
 			words = imageImportNotesExample
+			if rest, ok := strings.CutPrefix(prefix, imageImportNotesExample+" "); ok {
+				words = ""
+				target, rest, hasTarget := strings.Cut(strings.TrimLeft(rest, " \t"), " ")
+				if hasTarget && strings.HasPrefix(target, "env/") {
+					prefix = strings.TrimLeft(rest, " \t")
+					words = notesRenderFlags
+					if stage, found := strings.CutPrefix(prefix, "--stage "); found {
+						prefix = strings.TrimLeft(stage, " \t")
+						words = notesRenderStages
+					}
+				}
+			}
 		default:
 			words = ""
 		}
@@ -187,9 +201,13 @@ _iori_complete() {
            fi ;;
         5) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port ]]; then
                choices='auth console register'
+           elif [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* ]]; then
+               choices='` + notesRenderFlags + `'
            fi ;;
         6) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port && ${COMP_WORDS[5]} == auth ]]; then
                choices='recover register verify-email'
+           elif [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* && ${COMP_WORDS[5]} == --stage ]]; then
+               choices='` + notesRenderStages + `'
            fi ;;
     esac
     for word in $choices; do

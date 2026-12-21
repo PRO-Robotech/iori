@@ -27,14 +27,15 @@ import (
 const notesDatabaseRequest = "notes-db"
 
 type notesSpecOptions struct {
-	stage, configID, secretID    string
-	configVersion, secretVersion int64
+	stage, databaseEnv, configID, secretID string
+	configVersion, secretVersion           int64
 }
 
-func parseNotesSpecRender(cmd command, flags *commandFlags, args []string) (command, error) {
+func parseNotesSpecRender(cmd *command, flags *commandFlags, args []string) (command, error) {
 	options := &cmd.notesSpec
 	var configVersion, secretVersion string
 	singleStringFlag(flags, "stage", &options.stage)
+	singleStringFlag(flags, "database-env", &options.databaseEnv)
 	singleStringFlag(flags, "config", &options.configID)
 	singleStringFlag(flags, "secret", &options.secretID)
 	singleStringFlag(flags, "config-version", &configVersion)
@@ -42,35 +43,51 @@ func parseNotesSpecRender(cmd command, flags *commandFlags, args []string) (comm
 	singleStringFlag(flags, "out-file", &cmd.outFile)
 	positional, err := flags.parseArgs(args, true)
 	if err != nil {
-		return cmd, err
+		return *cmd, err
 	}
 	if len(positional) != 2 || positional[0] != "notes" || !strings.HasPrefix(positional[1], "env/") {
-		return cmd, flags.argumentError("use spec render notes env/NAME or env/ID with the selected application")
+		return *cmd, flags.argumentError("use spec render notes env/NAME or env/ID with the selected application")
 	}
 	cmd.envID = resourceArgument("env", positional[1])
 	if !validEnvironmentSelection(cmd.envID) || !profileName.MatchString(cmd.profile) {
-		return cmd, flags.argumentError("specify an exact environment name or ID and a valid Iori profile")
+		return *cmd, flags.argumentError("specify an exact environment name or ID and a valid Iori profile")
 	}
+	if options.stage != "migration" && options.databaseEnv != "" {
+		return *cmd, flags.argumentError("--database-env requires --stage migration")
+	}
+	hasBindings := options.configID != "" || options.secretID != "" || configVersion != "" || secretVersion != ""
 	switch options.stage {
 	case "order":
-		if options.configID != "" || options.secretID != "" || configVersion != "" || secretVersion != "" {
-			return cmd, flags.argumentError("the order stage uses only the database request. Use --stage application for bindings")
+		if hasBindings {
+			return *cmd, flags.argumentError("the order stage uses only the database request. Use --stage application for bindings")
 		}
+	case "migration":
+		if hasBindings {
+			return *cmd, flags.argumentError("the migration stage receives its PostgreSQL login from Iori. Use --stage application for bindings")
+		}
+		databaseEnv, hasPrefix := strings.CutPrefix(options.databaseEnv, "env/")
+		if !hasPrefix || !validEnvironmentSelection(databaseEnv) {
+			return *cmd, flags.argumentError("the migration stage requires --database-env env/NAME or env/ID")
+		}
+		if databaseEnv == cmd.envID {
+			return *cmd, flags.argumentError("choose different environments for the Job and PostgreSQL order")
+		}
+		options.databaseEnv = databaseEnv
 	case "application":
 		options.configID = resourceArgument("config", options.configID)
 		options.secretID = resourceArgument("secret", options.secretID)
 		if !vaultinput.ValidItemID("config", options.configID) || !vaultinput.ValidItemID("secret", options.secretID) {
-			return cmd, flags.argumentError("the application stage requires exact --config config/ID and --secret secret/ID")
+			return *cmd, flags.argumentError("the application stage requires exact --config config/ID and --secret secret/ID")
 		}
 		options.configVersion = parseRevisionNumber(configVersion)
 		options.secretVersion = parseRevisionNumber(secretVersion)
 		if (configVersion != "" && options.configVersion == 0) || (secretVersion != "" && options.secretVersion == 0) {
-			return cmd, flags.argumentError("use positive exact versions for --config-version and --secret-version")
+			return *cmd, flags.argumentError("use positive exact versions for --config-version and --secret-version")
 		}
 	default:
-		return cmd, flags.argumentError("use --stage order or --stage application")
+		return *cmd, flags.argumentError("use --stage order, --stage migration or --stage application")
 	}
-	return cmd, flags.validateOutput(cmd.output, "yaml", "json")
+	return *cmd, flags.validateOutput(cmd.output, "yaml", "json")
 }
 
 func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -89,7 +106,7 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	}
 	ctx = context.WithValue(ctx, registrationAccountKey{}, selected.Scope.AccountID)
 	mode := boundReads
-	if cmd.notesSpec.stage == "application" {
+	if cmd.notesSpec.stage != "order" {
 		mode = boundWithRegistration
 	}
 	ctx, session, code, err := openSelectedResourceSession(ctx, selected, mode)
@@ -116,6 +133,9 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 		return reportContextNameError(stderr, meta, errNamedScope)
 	}
 	image := fmt.Sprintf("%s/iori/apps/%s--%s@%s", imageImportRegistry, target.AccountID, target.ApplicationID, digest)
+	if cmd.notesSpec.stage == "migration" {
+		return runNotesMigrationRender(ctx, cmd, selected, session, target, view, image, stdout, stderr)
+	}
 	rendered := notesOrderSpec(image)
 	var source string
 	var bindings notesApplicationBindings
@@ -184,7 +204,18 @@ func runNotesSpecRender(ctx context.Context, cmd command, stdout, stderr io.Writ
 	if err := ctx.Err(); err != nil {
 		return notesRenderError(ctx, stderr, "writing the declaration", ioriclient.ResponseMeta{}, err, "")
 	}
-	return writeNotesDeclaration(cmd, validated, target, view.GetCurrent().GetRevision(), source, stdout, stderr)
+	file, code := writeNotesDeclaration(cmd, validated, stdout, stderr)
+	if code != 0 {
+		return code
+	}
+	if source == "" {
+		fmt.Fprintf(stderr, "Apply the PostgreSQL order.\napply env/%s -f %s --if-empty\n", id, file)
+		fmt.Fprintf(stderr, "Find the source and wait for the owner to confirm PostgreSQL readiness.\nget databases --env env/%s -o wide\n", id)
+	} else {
+		fmt.Fprintf(stderr, "Notes expects its schema migration for database/%s in env/%s. Confirm that migration before applying.\n", source, id)
+		fmt.Fprintf(stderr, "Apply the Notes workload.\napply env/%s -f %s --if-revision %d --wait\n", id, file, view.GetCurrent().GetRevision())
+	}
+	return 0
 }
 
 func notesEnvironmentMatches(view *ioriv1.EnvironmentView, target cliintent.Target) bool {
@@ -242,9 +273,7 @@ func validateNotesDeclaration(ctx context.Context, client *ioriclient.Client, id
 	return normalized.Spec, meta, nil
 }
 
-func writeNotesDeclaration(cmd command, declaration *ioriv1.ApplicationSpec, target cliintent.Target, revision int64, source string,
-	stdout, stderr io.Writer,
-) int {
+func writeNotesDeclaration(cmd command, declaration *ioriv1.ApplicationSpec, stdout, stderr io.Writer) (string, int) {
 	raw, err := ioriclient.EncodeSpec(declaration)
 	if err == nil && cmd.output == "yaml" {
 		var object map[string]any
@@ -259,28 +288,20 @@ func writeNotesDeclaration(cmd command, declaration *ioriv1.ApplicationSpec, tar
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "Cannot encode the verified Notes declaration.")
-		return 1
+		return "", 1
 	}
 	file := "FILE"
 	if cmd.outFile != "" {
 		if err := savePrivateSpec(cmd.outFile, raw); err != nil {
 			fmt.Fprintln(stderr, err)
-			return 2
+			return "", 2
 		}
 		file = filepath.Base(cmd.outFile)
 	} else if n, err := stdout.Write(raw); err != nil || n != len(raw) {
 		fmt.Fprintln(stderr, "Cannot write the verified Notes declaration.")
-		return 1
+		return "", 1
 	}
-	env := target.EnvironmentID
-	if source == "" {
-		fmt.Fprintf(stderr, "Apply the PostgreSQL order with apply env/%s -f %s --if-empty.\n", env, file)
-		fmt.Fprintf(stderr, "Find the source with get databases --env env/%s -o wide and wait for the owner to confirm PostgreSQL readiness.\n", env)
-	} else {
-		fmt.Fprintf(stderr, "Notes expects its schema migration for database/%s in env/%s. Confirm that migration before applying.\n", source, env)
-		fmt.Fprintf(stderr, "Apply the Notes workload with apply env/%s -f %s --if-revision %d --wait.\n", env, file, revision)
-	}
-	return 0
+	return file, 0
 }
 
 func notesRenderError(ctx context.Context, stderr io.Writer, stage string, meta ioriclient.ResponseMeta, err error, hint string) int {

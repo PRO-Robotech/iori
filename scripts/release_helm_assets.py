@@ -291,7 +291,7 @@ V78_BUILD_REGISTRY_SHA256 = {
     "examples/config-secret-postgres/migrate.go": "42c0cdb96ea9c50d9120a4d96bc0be18031ae33aeabab04f1b4f3bca21826943",
     "examples/config-secret-postgres/migrate_test.go": "00eb7266c9a718111e00c61ba75e060769b0a3c679915186f8ba032cf9fa1721",
     "examples/config-secret-postgres/migrations/001_notes.sql": "e301b43bb4f64f902a35a68c67dfba997bd2569a65a18c3b715aeec75e160a7f",
-    "examples/config-secret-postgres/README.md": "73706e5f62f9fad6dd7322fb60dc9b7724c872c1851e9539687ca019469ee6c7",
+    "examples/config-secret-postgres/README.md": "af64a618de6e78c8a1a17374cca2e2e417dc3d10e61e8b79ce7750e69c8f9b4d",
     "examples/config-secret-postgres/iori.yaml": "3683798c6cfad612113f7845ea3b1d1935b4b2d653d205685c9c83bbb858b2ed",
 }
 KIND_BUILD_REGISTRY_SHA256 = {
@@ -1678,6 +1678,8 @@ V78_HELM_ADDITIONS = (
     "deploy/iori/templates/_native-job-signing.tpl",
     "deploy/iori/templates/_openbao-database-admission.tpl",
     "deploy/iori/templates/cnpg-migration-broker-network.yaml",
+    "deploy/database-qualification/README.md",
+    "deploy/kaname/README.md",
     "deploy/kind-mvp/prerequisites/node/openbao-runtime.json",
     "deploy/kind-mvp/prerequisites/upstream/vmagent-reloader.index.json",
     "deploy/kind-mvp/prerequisites/upstream/vmagent-reloader.manifest.json",
@@ -1701,8 +1703,16 @@ V78_HELM_ADDITIONS = (
     "deploy/postgresql/20261220234000_job_migration_api_readback.sql",
     "deploy/postgresql/20261220234100_job_migration_job_observations.sql",
     "deploy/postgresql/20261220234200_job_migration_broker_work.sql",
+    "docs/deployment/api.md",
     "docs/deployment/cnpg-writer-fence.md",
+    "docs/deployment/kaname-cli-quickstart.md",
     "docs/deployment/kind-certificates.md",
+    "docs/product/production/api-contract.md",
+    "docs/product/production/integration-contracts.md",
+    "docs/product/production/kaname-adapter.md",
+    "docs/product/production/openapi-v1.yaml",
+    "docs/product/production/release-design.md",
+    "docs/product/production/vault-contract.md",
     "examples/config-secret-postgres/README.md",
     "examples/config-secret-postgres/config.go",
     "examples/config-secret-postgres/go.mod",
@@ -1715,6 +1725,8 @@ V78_HELM_ADDITIONS = (
     "examples/config-secret-postgres/notes.go",
     "internal/dborderowner/scope_directory_enrollment.sql",
     "internal/dborderowner/scope_directory_enrollment_witness.sql",
+    "proto/kacho/cloud/iori/v1/iori_service.proto",
+    "proto/kacho/cloud/iori/v1/resources.proto",
 )
 
 

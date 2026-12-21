@@ -100,7 +100,7 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 	script := firstApplyScript{steps: []func() string{
 		func() string { signIn(); return choose + order },
 		func() string {
-			assertOutput(reservationApp, "apply env/"+reservationEnv+" -f order.yaml --if-empty")
+			assertOutput(reservationApp, "\napply env/"+reservationEnv+" -f order.yaml --if-empty\n")
 			file, err := readSpec("order.yaml")
 			if err != nil || !proto.Equal(file, f.order.Spec) {
 				t.Fatal("the staged order file did not contain one exact suspended-worker declaration", err)
@@ -152,7 +152,7 @@ func TestNotesRenderThroughAttachedAdmin(t *testing.T) {
 			return final + final
 		},
 		func() string {
-			assertOutput("", "apply env/"+reservationEnv+" -f notes.yaml --if-revision 1 --wait")
+			assertOutput("", "\napply env/"+reservationEnv+" -f notes.yaml --if-revision 1 --wait\n")
 			declaration, err := readSpec("notes.yaml")
 			if err != nil || len(declaration.GetDatabaseRequests()) != 1 || declaration.GetDatabaseRequests()[0].GetId() != notesDatabaseRequest ||
 				len(declaration.GetComponents()) != 1 {
@@ -213,6 +213,7 @@ type notesRenderFixture struct {
 	notesBindings                                   map[string]*iamv1.AccessBinding
 	ready, foreignConfig, revokeOnValidate, revoked bool
 	duplicateOnValidate, duplicateTarget            bool
+	serveExtraIori                                  func(http.ResponseWriter, *http.Request) bool
 }
 
 func newNotesRenderFixture(t *testing.T) *notesRenderFixture {
@@ -338,6 +339,9 @@ func (f *notesRenderFixture) serveNotesKaname(w http.ResponseWriter, r *http.Req
 }
 
 func (f *notesRenderFixture) serveNotesIori(w http.ResponseWriter, r *http.Request) {
+	if f.serveExtraIori != nil && f.serveExtraIori(w, r) {
+		return
+	}
 	env := &ioriv1.Environment{Id: reservationEnv, AccountId: adminProjectAccount, ProjectId: adminProjectFixtureID,
 		ApplicationId: reservationApp, Name: firstApplyTestName, Registration: "confirmed", CreatedAt: timestamppb.New(f.created)}
 	view := &ioriv1.EnvironmentView{Environment: env, SpecState: proto.String("absent"), WritePrecondition: proto.String(firstApplyTestCAS)}

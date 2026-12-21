@@ -87,6 +87,9 @@ func TestConsoleCompletion(t *testing.T) {
 		{"image import --ex", "ample ", ""}, {"image import --example n", "otes ", ""},
 		{"image import --example other", "", ""},
 		{"image import --source hidden", "", ""},
+		{"spec render n", "otes ", ""}, {"spec render notes env/test --data", "base-env ", ""},
+		{"spec render notes env/test --stage m", "igration ", ""}, {"spec render notes env/test --stage ", "", "application  migration  order"},
+		{"spec render notes env/test --database-env private", "", ""}, {"spec render notes private --stage m", "", ""},
 		{"database mi", "gration ", ""}, {"database migration appr", "ove ", ""},
 		{"database migration approve --dec", "ision-id ", ""}, {"database migration preview --targ", "", ""},
 		{"copy en", "v ", ""},
@@ -142,6 +145,10 @@ check "--example" image import --ex
 check "notes" image import --example n
 check "" image import --example other
 check "" image import --source hidden
+check "notes" spec render n
+check "--database-env" spec render notes env/test --data
+check "migration" spec render notes env/test --stage m
+check "" spec render notes env/test --database-env private
 check "migration" database mi
 check "approve" database migration appr
 check "--decision-id" database migration approve --dec
