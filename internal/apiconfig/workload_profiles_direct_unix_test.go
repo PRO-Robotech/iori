@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -27,13 +28,12 @@ import (
 
 func TestLoadDirectWorkloadProfileReadsLiveAuthorities(t *testing.T) {
 	const peerBase = "spiffe://fixture.test/"
-	const namespacePath = "/api/v1/namespaces/" + effectTestAccount
-	const serviceAccountPath = namespacePath + "/serviceaccounts/" + effectTestApplication
+	const account = "acc0123456789abcdefg"
 	target := store.FenceTarget{Kind: "workloads", TargetID: "target-a"}
 	_, inventory, _ := store.CanonicalFenceTargets([]store.FenceTarget{target})
 	digest := "sha256:" + strings.Repeat("a", 64)
 	query := effectreadback.WorkloadProfileQuery{InstallationID: "installation", Target: target, ComponentID: "worker", ProfileID: "profile-a",
-		Scope: statusevidence.Scope{Address: store.Address{AccountID: effectTestAccount, ProjectID: "project-a", ApplicationID: effectTestApplication, EnvironmentID: effectTestEnvironment},
+		Scope: statusevidence.Scope{Address: store.Address{AccountID: account, ProjectID: "project-a", ApplicationID: effectTestApplication, EnvironmentID: effectTestEnvironment},
 			AssignmentGeneration: 3, SpecRevision: 5, ProtectedTargetsDigest: inventory}}
 	plan, err := effectreadback.CanonicalApprovedWorkloadPlan(effectreadback.ApprovedWorkloadPlan{Selection: query, Data: json.RawMessage(fmt.Sprintf(`{
 		"profileId":"profile-a","clusterId":"cluster-a","namespaceUid":"namespace-a","serviceAccountUid":"sa-a","vaultAudience":"urn:vault:workload",
@@ -45,22 +45,26 @@ func TestLoadDirectWorkloadProfileReadsLiveAuthorities(t *testing.T) {
 	}
 	dir := protectedFixtureDir(t)
 	ca, caKey := writeTLSFiles(t, dir)
-	token := writeFile(t, dir, "kube-token", []byte("fixture-kubernetes-token"), 0600)
 	for _, tc := range []struct {
 		name, wantCalls string
+		wantProfile     bool
+		wantError       bool
 	}{
-		{"confirmed", "fence workload_plan ns sa ns projection ns sa ns fence"},
-		{"revoked", "fence workload_plan ns sa ns projection fence"},
-		{"projection unavailable", "fence workload_plan ns sa ns projection"},
-		{"fence closed", "fence workload_plan ns sa ns projection ns sa ns fence"},
-		{"service account replaced", "fence workload_plan ns sa ns projection ns sa fence"},
+		{name: "confirmed", wantCalls: "fence workload_plan identity projection identity fence", wantProfile: true},
+		{name: "identity mismatch", wantCalls: "fence workload_plan identity fence"},
+		{name: "initial identity unavailable", wantCalls: "fence workload_plan identity", wantError: true},
+		{name: "final identity unavailable", wantCalls: "fence workload_plan identity projection identity", wantError: true},
+		{name: "revoked", wantCalls: "fence workload_plan identity projection fence"},
+		{name: "projection unavailable", wantCalls: "fence workload_plan identity projection", wantError: true},
+		{name: "fence closed", wantCalls: "fence workload_plan identity projection identity fence", wantError: true},
+		{name: "service account replaced", wantCalls: "fence workload_plan identity projection identity fence"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := make(chan string, 32)
-			start := func(name string, serial int64, handle http.HandlerFunc) string {
+			start := func(name, serverPeer, caller string, serial int64, handle http.HandlerFunc) string {
 				server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if name != "kube" && (r.Method != http.MethodPost || r.Header.Get("Authorization") != "" ||
-						!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], peerBase+name+"-client")) {
+					if r.Method != http.MethodPost || r.Header.Get("Authorization") != "" || len(r.TLS.PeerCertificates) == 0 ||
+						!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], caller) {
 						t.Error("unexpected read owner credential or method")
 						w.WriteHeader(http.StatusForbidden)
 						return
@@ -68,21 +72,20 @@ func TestLoadDirectWorkloadProfileReadsLiveAuthorities(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					handle(w, r)
 				}))
-				identity := effectTestCertificate(t, dir, ca, caKey, name+"-owner", peerBase+name+"-owner", x509.ExtKeyUsageServerAuth, serial)
+				identity := effectTestCertificate(t, dir, ca, caKey, name+"-owner", serverPeer, x509.ExtKeyUsageServerAuth, serial)
 				config, err := identity.Load()
 				if err != nil {
 					t.Fatal(err)
 				}
-				if name != "kube" {
-					config.ClientAuth, config.ClientCAs = tls.RequireAndVerifyClientCert, config.RootCAs
-				}
+				config.ClientAuth, config.ClientCAs = tls.RequireAndVerifyClientCert, config.RootCAs
 				server.TLS = config
+				server.EnableHTTP2 = true
 				server.StartTLS()
 				t.Cleanup(server.Close)
 				return server.URL
 			}
 			now := func() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z") }
-			planURL := start("plan", 2, func(w http.ResponseWriter, r *http.Request) {
+			planURL := start("plan", peerBase+"plan-owner", peerBase+"plan-client", 2, func(w http.ResponseWriter, r *http.Request) {
 				var packet struct {
 					RequestID string
 					Scope     json.RawMessage
@@ -103,7 +106,7 @@ func TestLoadDirectWorkloadProfileReadsLiveAuthorities(t *testing.T) {
 				stamp := now()
 				fmt.Fprintf(w, `{"version":1,"requestId":%q,"scope":%s,"results":[{"itemId":%q,"kind":%q,"target":{"kind":"workloads","targetId":"target-a"},"result":"confirmed","value":{"snapshotId":"snapshot-a","measuredAt":%q,"readAt":%q,"data":%s}}]}`, packet.RequestID, packet.Scope, item.ItemID, item.Kind, stamp, stamp, data)
 			})
-			projectionURL := start("projection", 4, func(w http.ResponseWriter, r *http.Request) {
+			projectionURL := start("projection", peerBase+"projection-owner", peerBase+"projection-client", 4, func(w http.ResponseWriter, r *http.Request) {
 				calls <- "projection"
 				var request struct {
 					RequestID string
@@ -124,40 +127,41 @@ func TestLoadDirectWorkloadProfileReadsLiveAuthorities(t *testing.T) {
 				stamp := now()
 				fmt.Fprintf(w, `{"version":1,"requestId":%q,"requestDigest":"sha256:%x","result":%q,"measuredAt":%q,"readAt":%q}`, request.RequestID, sha256.Sum256(body), result, stamp, stamp)
 			})
-			kubeURL := start("kube", 6, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-kubernetes-token" {
-					t.Error("invalid Kubernetes read")
+			identityURL := start("identity", cnpgKindWriterFenceServer, deliveryProfileCaller, 6, func(w http.ResponseWriter, r *http.Request) {
+				first := len(calls) == 2
+				calls <- "identity"
+				var request deliveryObservationRequest
+				if r.URL.RequestURI() != apiruntime.DeliveryObservationPath || json.NewDecoder(r.Body).Decode(&request) != nil ||
+					request.Caller != deliveryProfileCaller || request.Installation != query.InstallationID || request.Cluster != "cluster-a" ||
+					request.Target != target.TargetID || request.Account != account || request.Application != effectTestApplication ||
+					request.NamespaceUID != "namespace-a" || request.ServiceAccountUID != "sa-a" || request.ConfigMap != "" ||
+					request.MaterialDigest != "" || request.Expected != ([sha256.Size]byte{}) {
+					t.Error("central identity verification did not receive the exact approved scope")
+					w.WriteHeader(http.StatusBadRequest)
+					return
 				}
-				switch r.URL.RequestURI() {
-				case namespacePath:
-					calls <- "ns"
-					fmt.Fprintf(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"namespace-a","resourceVersion":"17"},"status":{"phase":"Active"}}`, effectTestAccount)
-				case serviceAccountPath:
-					calls <- "sa"
-					uid := "sa-a"
-					if len(calls) > 6 && tc.name == "service account replaced" {
-						uid = "sa-b"
-					}
-					fmt.Fprintf(w, `{"kind":"ServiceAccount","apiVersion":"v1","metadata":{"name":%q,"namespace":%q,"uid":%q,"resourceVersion":"29"}}`, effectTestApplication, effectTestAccount, uid)
-				default:
-					t.Errorf("unexpected Kubernetes path %s", r.URL.RequestURI())
-					http.NotFound(w, r)
+				if (first && tc.name == "initial identity unavailable") || (!first && tc.name == "final identity unavailable") {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
 				}
+				matched := tc.name != "identity mismatch" && (first || tc.name != "service account replaced")
+				raw, _ := json.Marshal(deliveryObservationResult{RequestSHA256: request.digest(), Matched: &matched})
+				_, _ = w.Write(raw)
 			})
 			owner := func(url, name string, serial int64) ReadOwner {
 				return ReadOwner{Origin: url, PeerURI: peerBase + name + "-owner",
 					TLS: effectTestCertificate(t, dir, ca, caKey, name+"-client", peerBase+name+"-client", x509.ExtKeyUsageClientAuth, serial)}
 			}
 			entry := workloadProfileAuthority{TargetID: target.TargetID, ClusterID: "cluster-a", PlanOwner: owner(planURL, "plan", 3),
-				Kubernetes:       workloadKubernetesReader{Origin: kubeURL, CAFile: ca, ReadTokenFile: token},
+				MaterialAuthority: &ReadOwner{Origin: identityURL, PeerURI: cnpgKindWriterFenceServer,
+					TLS: effectTestCertificate(t, dir, ca, caKey, "identity-client", deliveryProfileCaller, x509.ExtKeyUsageClientAuth, 7)},
 				DirectProjection: &workloadProjectionReader{Owner: owner(projectionURL, "projection", 5), Origin: "https://vault.test", Namespace: "tenant-a", IoriMount: "iori"}}
-			reader, closeReader, err := entry.load(query.InstallationID, peerBase+"status", peerBase+"publisher", 2*time.Second)
+			reader, err := entry.load(query.InstallationID, peerBase+"status", peerBase+"publisher", 2*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(closeReader)
 			got, err := reader.ReadWorkloadProfile(t.Context(), query)
-			if (got != nil) != (tc.name == "confirmed") || (err != nil) != (tc.name == "fence closed" || tc.name == "projection unavailable") {
+			if (got != nil) != tc.wantProfile || (err != nil) != tc.wantError {
 				t.Errorf("profile present=%t, error=%v", got != nil, err)
 			}
 			for _, want := range strings.Fields(tc.wantCalls) {

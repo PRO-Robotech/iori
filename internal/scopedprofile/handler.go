@@ -25,6 +25,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
+// IdentityReader confirms the two UID lifetimes for this signed opening.
+type IdentityReader interface {
+	Check(context.Context, kubeobserve.ProfileIdentityQuery) error
+}
+
 // ClaimClient uses the separately enrolled Profile mTLS credential to reserve
 // its read and retrieve the coordinator's signed reservation.
 type ClaimClient interface {
@@ -38,7 +43,7 @@ type HandlerConfig struct {
 	CallerURI string
 	Proofs    *workloadgrant.Verifier
 	Openings  *workloadobservation.ObservationOpeningVerifier
-	Identity  *kubeobserve.ProfileIdentityReader
+	Identity  IdentityReader
 	Claims    ClaimClient
 	Signer    *workloadobservation.OwnerReceiptSigner
 	Timeout   time.Duration

@@ -34,8 +34,8 @@ func TestNativeGuardDeploymentPlanMaterial(t *testing.T) {
 		t.Fatal("cannot read versioned Plan from the canonical rendered release")
 	}
 	plan := release.Plan
-	installation, authority := readNativeGuardPlanMaterialAuthority(t, directory, plan)
-	verify, err := authority.load(installation, 12*time.Second)
+	installation, authority := readNativeGuardPlanMaterialAuthority(t, directory, plan, true)
+	verify, err := authority.loadControllerReader(installation, 12*time.Second)
 	if err != nil {
 		t.Fatal("cannot configure the installed Plan material authority")
 	}
@@ -56,7 +56,7 @@ func TestNativeGuardDeploymentPlanMaterial(t *testing.T) {
 	}
 }
 
-func readNativeGuardPlanMaterialAuthority(t *testing.T, directory string, plan *effectreadback.WorkloadPlan) (string, workloadPlanMaterialAuthority) {
+func readNativeGuardPlanMaterialAuthority(t *testing.T, directory string, plan *effectreadback.WorkloadPlan, controllerReader bool) (string, workloadPlanMaterialAuthority) {
 	t.Helper()
 	if !filepath.IsAbs(directory) {
 		t.Fatal("native Plan material fixture directory must be absolute")
@@ -91,16 +91,19 @@ func readNativeGuardPlanMaterialAuthority(t *testing.T, directory string, plan *
 		plan.DirectDelivery.MaterialDigest != pins.MaterialDigest || plan.DirectDelivery.FederationTokenAudience != pins.FederationIssuer {
 		t.Fatal("installed Plan material pins and canonical release disagree")
 	}
-	return pins.InstallationID, workloadPlanMaterialAuthority{
-		ClusterID: pins.ClusterID,
-		Kubernetes: workloadKubernetesReader{
-			Origin: pins.Origin, CAFile: filepath.Join(directory, "ca.pem"),
-			ReadTokenFile: filepath.Join(directory, "plan-material.token"),
-		},
+	authority := workloadPlanMaterialAuthority{
+		ClusterID:   pins.ClusterID,
 		IoriKVMount: pins.IoriKVMount, KanameOrigin: pins.KanameOrigin,
 		VaultOrigin: pins.VaultOrigin, VaultNamespace: pins.VaultNamespace,
 		Issuer: pins.FederationIssuer, KeyID: pins.DeliveryKeyID,
 		ProtectedOwnerOrigin: pins.ProtectedOwnerOrigin, ProtectedOwnerCADigest: pins.OwnerCADigest,
 		Subjects: map[string]string{pins.Namespace + "/" + pins.ServiceAccount: pins.SubjectID},
 	}
+	if controllerReader {
+		authority.Kubernetes = workloadKubernetesReader{
+			Origin: pins.Origin, CAFile: filepath.Join(directory, "ca.pem"),
+			ReadTokenFile: filepath.Join(directory, "plan-material.token"),
+		}
+	}
+	return pins.InstallationID, authority
 }

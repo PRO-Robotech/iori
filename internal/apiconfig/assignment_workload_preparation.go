@@ -66,7 +66,7 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 		return nil, errors.New("local workload plan preparation requires protected delivery trust and live enrollment")
 	}
 	ca, err := readMaterial(p.ProtectedOwnerCAFile, maxCertificateSize, false)
-	if err != nil || !workloadMaterialDigestMatches(ca, a.ProtectedOwnerCADigest) {
+	if err != nil || deliveryTrustDigest(ca) != a.ProtectedOwnerCADigest {
 		return nil, errors.New("local workload plan delivery owner CA did not match its pin")
 	}
 	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(ca); err != nil {

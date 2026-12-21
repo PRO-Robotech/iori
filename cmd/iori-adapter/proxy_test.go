@@ -219,7 +219,7 @@ func TestProxyWorkloadDeliveryUsesNativeOwner(t *testing.T) {
 	path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
 		Name: "delivery", Mode: workloadDeliveryMode, ConfigFile: owner,
 	})
-	want := `open proxy listener "delivery": workload delivery owner requires version 1, exact installation and profile pins`
+	want := `open proxy listener "delivery": workload delivery requires installed native observation`
 	if runtime.GOOS != "linux" {
 		want = `open proxy listener "delivery": the protected workload delivery requires Linux`
 	}

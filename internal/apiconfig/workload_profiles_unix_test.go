@@ -24,19 +24,20 @@ import (
 
 func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 	dir := protectedFixtureDir(t)
-	ca, _ := writeInstallationCertificate(t, dir)
+	ca, caKey := writeTLSFiles(t, dir)
 	const inspector = "spiffe://fixture.test/profile/plan-read"
 	const status = "spiffe://fixture.test/iori/status"
 	const publisher = "spiffe://fixture.test/workload/publish"
 	cert, key := writeProfilePlanIdentity(t, inspector)
 	kubeRead := writeFile(t, dir, "kube-read", []byte("synthetic.kube.token"), 0600)
-	vaultRead := writeFile(t, dir, "vault-read", []byte("synthetic.vault.token"), 0600)
 	entry := workloadProfileAuthority{
 		TargetID: "target-1", ClusterID: "cluster-1",
-		PlanOwner:  ReadOwner{Origin: "https://plans.test", PeerURI: "spiffe://fixture.test/profile/owner", TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: ca}},
-		Kubernetes: workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: ca, ReadTokenFile: kubeRead},
-		Vault: &workloadVaultReader{Origin: "https://vault.test", KubernetesMount: "kubernetes-cluster1", KVMounts: []string{"iori", "db"}, IoriKVMount: "iori",
-			CAFile: ca, ReadTokenFile: vaultRead, MaxTokenTTL: Duration(5 * time.Minute)},
+		PlanOwner: ReadOwner{Origin: "https://plans.test", PeerURI: "spiffe://fixture.test/profile/owner", TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: ca}},
+		MaterialAuthority: &ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer,
+			TLS: effectTestCertificate(t, dir, ca, caKey, "identity-reader", deliveryProfileCaller, x509.ExtKeyUsageClientAuth, 51)},
+		DirectProjection: &workloadProjectionReader{Origin: "https://vault.test", Namespace: "tenant-a", IoriMount: "iori",
+			Owner: ReadOwner{Origin: "https://projection.test", PeerURI: "spiffe://fixture.test/projection/owner",
+				TLS: effectTestCertificate(t, dir, ca, caKey, "projection-reader", "spiffe://fixture.test/projection/reader", x509.ExtKeyUsageClientAuth, 52)}},
 	}
 	config := workloadReadbackConfiguration{InstallationID: "installation", Reader: workloadReadbackListener{CallerURI: status},
 		Publisher: workloadReadbackListener{CallerURI: publisher}, ProfileAuthorities: []workloadProfileAuthority{entry}}
@@ -52,14 +53,38 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 	}{
 		{name: "status certificate", edit: func(c *workloadReadbackConfiguration) { c.Reader.CallerURI = inspector }},
 		{name: "publisher certificate", edit: func(c *workloadReadbackConfiguration) { c.Publisher.CallerURI = inspector }},
+		{name: "status reuses identity reader credential", edit: func(c *workloadReadbackConfiguration) { c.Reader.CallerURI = deliveryProfileCaller }},
+		{name: "publisher reuses identity reader credential", edit: func(c *workloadReadbackConfiguration) { c.Publisher.CallerURI = deliveryProfileCaller }},
+		{name: "plan reader reuses identity reader credential", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].PlanOwner.TLS = c.ProfileAuthorities[0].MaterialAuthority.TLS
+		}},
+		{name: "foreign identity authority", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].MaterialAuthority.PeerURI = c.ProfileAuthorities[0].PlanOwner.PeerURI
+		}},
+		{name: "insecure identity authority", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].MaterialAuthority.Origin = "http://identity.test"
+		}},
+		{name: "identity authority with plan reader credential", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].MaterialAuthority.TLS = c.ProfileAuthorities[0].PlanOwner.TLS
+		}},
+		{name: "Kubernetes fallback configured", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].Kubernetes = workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: ca, ReadTokenFile: kubeRead}
+		}},
+		{name: "Kubernetes token configured", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].Kubernetes.ReadTokenFile = kubeRead
+		}},
+		{name: "missing identity authority", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].MaterialAuthority = nil }},
 		{name: "multiple certificate URIs", edit: func(c *workloadReadbackConfiguration) {
 			c.ProfileAuthorities[0].PlanOwner.TLS.CertificateFile, c.ProfileAuthorities[0].PlanOwner.TLS.KeyFile = writeProfilePlanIdentity(t, inspector, status)
 		}},
 		{name: "foreign client identity scheme", edit: func(c *workloadReadbackConfiguration) {
 			c.ProfileAuthorities[0].PlanOwner.TLS.CertificateFile, c.ProfileAuthorities[0].PlanOwner.TLS.KeyFile = writeProfilePlanIdentity(t, "https://fixture.test/profile/plan-read")
 		}},
-		{name: "no Vault token lifetime bound", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].Vault.MaxTokenTTL = 0 }},
-		{name: "Iori mount outside allowed list", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].Vault.IoriKVMount = "other" }},
+		{name: "missing direct projection", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].DirectProjection = nil }},
+		{name: "infrastructure mount", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].DirectProjection.IoriMount = "sys" }},
+		{name: "projection reuses plan reader credential", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].DirectProjection.Owner.TLS = c.ProfileAuthorities[0].PlanOwner.TLS
+		}},
 		{name: "duplicate target", edit: func(c *workloadReadbackConfiguration) {
 			c.ProfileAuthorities = append(c.ProfileAuthorities, entry)
 		}},
@@ -67,8 +92,10 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := config
 			changed.ProfileAuthorities = []workloadProfileAuthority{entry}
-			vault := *entry.Vault
-			changed.ProfileAuthorities[0].Vault = &vault
+			identity := *entry.MaterialAuthority
+			changed.ProfileAuthorities[0].MaterialAuthority = &identity
+			projection := *entry.DirectProjection
+			changed.ProfileAuthorities[0].DirectProjection = &projection
 			tc.edit(&changed)
 			profiles, closeRejected, err := changed.loadProfileAuthorities(time.Second)
 			if closeRejected != nil {
@@ -76,6 +103,24 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 			}
 			if err == nil || profiles != nil {
 				t.Fatalf("invalid profile authority configuration accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkloadReadbackRejectsRawVaultProfile(t *testing.T) {
+	const legacy = `"vault":{"origin":"https://vault.test","namespace":"tenant-a","kubernetesMount":"kubernetes-cluster1","kvMounts":["iori"],"ioriKvMount":"iori","caFile":"/run/vault/ca.crt","readTokenFile":"/run/vault/token","maxTokenTtl":"5m"}`
+	const direct = `"directProjection":{"origin":"https://vault.test","namespace":"tenant-a","ioriKvMount":"iori"}`
+	for _, tc := range []struct{ name, profile string }{
+		{"legacy only", legacy},
+		{"legacy alongside direct projection", direct + "," + legacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"profileAuthorities":[{` + tc.profile + `}]}`)
+			file := writeFile(t, protectedFixtureDir(t), "workload-readback.json", raw, 0600)
+			reader, publisher, release, err := OpenWorkloadReadback(t.Context(), file)
+			if err == nil || !strings.Contains(err.Error(), "profileAuthorities[] has an unknown JSON property") || reader != nil || publisher != nil || release != nil {
+				t.Fatalf("raw Vault profile was not rejected during configuration decoding: %v", err)
 			}
 		})
 	}

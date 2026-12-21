@@ -6748,6 +6748,26 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                                   if p.is_file() and "__pycache__" not in p.parts}, expected)
             self.assertIn(str(base / "Chart.yaml"), v77_inputs())
 
+    def test_profile_reader_receives_only_its_api_identity(self):
+        options = ("--secret", "profile-material", "--service-account", "profile-reader", "--peer", "control:app=guard")
+        retired = self.render("workload-profile-owner", *options, "--kubernetes-token-audience", "kube-api")
+        self.assertEqual(retired.returncode, 2)
+        self.assertIn("--kubernetes-token-audience is retired", retired.stderr)
+        result = self.render("workload-profile-owner", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, deployment, _ = json.loads(result.stdout)["items"]
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], "profile-reader")
+        volume, = pod["volumes"]
+        source, = volume["projected"]["sources"]
+        self.assertEqual(set(source), {"secret"})
+        self.assertEqual({x["key"] for x in source["secret"]["items"]}, {
+            "config.json", "tls.crt", "tls.key", "guard-ca.crt", "coordinator-ca.crt",
+            "coordinator-client.crt", "coordinator-client.key", "receipt.seed",
+            "material-authority-ca.crt", "material-authority-client.crt", "material-authority-client.key",
+        })
+
     def test_workload_services_use_controller_observations_without_audit_pvc(self):
         secret = ("--secret", "workload-material-v1")
         audit = ("--audit-claim", "old-audit")

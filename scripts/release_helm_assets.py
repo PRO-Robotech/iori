@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "a1fc8f8b43be0b268ff405b0ec1150e02554794d1bbc37db74ff560048ae09f4",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "118919dbd507c23782abe9c25d5434e0f493366dfbe7907601e5e1cf1adfd064",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "725e3bb70df64592b1143eded2a8eb4eafa969a2d614683c0f9b713c4402e6d0",
-    "deploy/platform/helm/iori-0.2.0.tgz": "689cc074c780329502f2f855c57a42d0702a46153ded2b4b97ff47728eaa5623",
+    "deploy/platform/helm/iori-0.2.0.tgz": "7f81e35bc23105672349b7181fa9162e08379d0dff57aaeb6c458ab530124ef9",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1677,6 +1677,7 @@ V78_HELM_ADDITIONS = (
     "deploy/iori/templates/_native-job-runtime.tpl",
     "deploy/iori/templates/_native-job-signing.tpl",
     "deploy/iori/templates/_openbao-database-admission.tpl",
+    "deploy/iori/templates/_workload-observation-readers.tpl",
     "deploy/database-qualification/README.md",
     "deploy/kaname/README.md",
     "deploy/kind-mvp/prerequisites/node/openbao-runtime.json",

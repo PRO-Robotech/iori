@@ -216,6 +216,28 @@
   {{- $_ := set $nativeWorkloads "jobTargetId" "native-jobs" }}
   {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) }}
 {{- end }}
+{{- $deliveryReaders := (include "iori.workloadObservationReaders" . | mustFromJson).grants }}
+{{- if $deliveryReaders }}
+  {{- $projectionListener := dig "vaultProjectionAuthority" "listen" (dict) $config }}
+  {{- $initial := dig "placement" "initialWorkload" (dict) $platform }}
+  {{- $projectionCallers := dig "vaultProjectionAuthority" "callerUris" (list) $config }}
+  {{- $proofCaller := "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api" }}
+  {{- if not (and $workloadObservationNode $nativeWorkloads (eq (get $initial "workloadTargetId") "initial-workload")
+                  (has $proofCaller $projectionCallers) (eq $nativeWorkloads.proofCallerUri $proofCaller)
+                  (deepEqual $projectionListener (dict "address" ":11443" "certificateFile" "/var/run/iori/api/api-projection.crt"
+                           "keyFile" "/var/run/iori/api/api-projection.key" "clientCAFile" "/var/run/iori/api/candidate-client-ca.crt"))) }}
+    {{- fail "api.workloadObservationReaders requires the installed API workload observation and projection mTLS listener" }}
+  {{- end }}
+  {{- range $grant := $deliveryReaders }}
+    {{- if or (has $grant.callerUri $projectionCallers) (eq $grant.accountId $initial.accountId)
+              (not (or (eq $grant.targetId $initial.workloadTargetId)
+                       (and (eq $grant.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-owner")
+                            (eq $grant.targetId "native-jobs") (eq $grant.targetId $initial.jobTargetId)))) }}
+      {{- fail "api.workloadObservationReaders requires the installed target, a tenant account and a separate reader identity" }}
+    {{- end }}
+  {{- end }}
+  {{- $_ := set (get $config "workloadObservations") "materialReaders" $deliveryReaders }}
+{{- end }}
 {{- $runtime := get $config "runtime" | default dict }}
 {{- if hasKey $runtime "databaseMigration" }}
   {{- fail "the installed CNPG migration profile owns runtime.databaseMigration" }}

@@ -46,7 +46,8 @@ func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context,
 		return nil, errors.New("embedded local plan requires an installed workload profile in the same cluster")
 	}
 	kube := cfg.Iori.FederatedCredential.Kubernetes
-	if plan.Material.Kubernetes.Origin != kube.Origin || plan.Material.Kubernetes.CAFile != kube.CAFile {
+	if plan.Material.MaterialAuthority != nil || plan.Material.Kubernetes.Origin != kube.Origin ||
+		plan.Material.Kubernetes.CAFile != kube.CAFile {
 		return nil, errors.New("embedded local plan material must use the installed Kubernetes API and trust")
 	}
 	readTokenFile := plan.Material.Kubernetes.ReadTokenFile
@@ -73,7 +74,7 @@ func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context,
 	}
 	loaded := &loadedAssignmentLocalPlan{profile: plan.ProfileID}
 	if plan.Preparation == nil {
-		loaded.material, err = plan.Material.load(cfg.InstallationID, budget)
+		loaded.material, err = plan.Material.loadControllerReader(cfg.InstallationID, budget)
 	} else {
 		loaded.preparation, err = plan.Preparation.load(cfg.InstallationID, plan.Material, budget, claims, identityCredential)
 	}

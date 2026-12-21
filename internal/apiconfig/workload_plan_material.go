@@ -5,10 +5,7 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +19,8 @@ import (
 
 type workloadPlanMaterialAuthority struct {
 	ClusterID              string                   `json:"clusterId"`
-	Kubernetes             workloadKubernetesReader `json:"kubernetes"`
+	Kubernetes             workloadKubernetesReader `json:"kubernetes,omitzero"`
+	MaterialAuthority      *ReadOwner               `json:"materialAuthority,omitempty"`
 	IoriKVMount            string                   `json:"ioriKvMount"`
 	KanameOrigin           string                   `json:"kanameOrigin"`
 	VaultOrigin            string                   `json:"vaultOrigin"`
@@ -43,16 +41,16 @@ func (c workloadPlanOwnerConfiguration) loadDirectMaterials(budget time.Duration
 		if _, known := c.FenceOwners[target]; !known {
 			return nil, errors.New("workload material authority requires an installed fence owner")
 		}
-		reader, err := authority.load(c.InstallationID, budget)
+		verifier, err := authority.loadCentralVerifier(c.InstallationID, target, deliveryPlanCaller, budget)
 		if err != nil {
 			return nil, err
 		}
-		verify[target] = reader
+		verify[target] = verifier
 	}
 	return verify, nil
 }
 
-func (a workloadPlanMaterialAuthority) load(installation string, budget time.Duration) (effectreadback.WorkloadProfileVerifier, error) {
+func (a workloadPlanMaterialAuthority) validatedPins() (workloadPlanMaterialAuthority, error) {
 	kaname, kanameErr := ioriclient.NormalizeOrigin(a.KanameOrigin)
 	vault, vaultErr := ioriclient.NormalizeOrigin(a.VaultOrigin)
 	mode := vaultkv.AuthKanameJWT
@@ -66,27 +64,75 @@ func (a workloadPlanMaterialAuthority) load(installation string, budget time.Dur
 			a.KanameCADigest == "" && a.VaultCADigest == "" && a.SigningKeyDigest == ""
 	}
 	endpoint := vaultkv.Endpoint{Origin: vault, Namespace: a.VaultNamespace, KVMount: a.IoriKVMount, AuthMode: mode}
-	if kanameErr != nil || vaultErr != nil || endpoint.Validate() != nil ||
+	if !jwsv1.ValidID(a.ClusterID) || kanameErr != nil || vaultErr != nil || endpoint.Validate() != nil ||
 		!workloaddelivery.ValidSubjectTokenAudience(a.Issuer) || !jwsv1.ValidID(a.KeyID) ||
 		!validTrust || len(a.Subjects) == 0 {
-		return nil, errors.New("invalid workload material authority or delivery trust pins")
+		return workloadPlanMaterialAuthority{}, errors.New("invalid workload material authority or delivery trust pins")
 	}
 	for workload, subject := range a.Subjects {
 		account, app, found := strings.Cut(workload, "/")
 		if !found || !jwsv1.ValidID(account) || !jwsv1.ValidApplicationID(app) || !workloaddelivery.ValidSubjectID(subject) {
-			return nil, errors.New("invalid workload material authority subject pin")
+			return workloadPlanMaterialAuthority{}, errors.New("invalid workload material authority subject pin")
 		}
 	}
 	a.KanameOrigin, a.VaultOrigin = kaname, vault
+	return a, nil
+}
+
+func (a workloadPlanMaterialAuthority) acceptsPlan(plan *effectreadback.WorkloadPlan) bool {
+	if plan == nil || plan.DirectDelivery == nil || plan.ClusterID != a.ClusterID {
+		return false
+	}
+	_, valid := workloadPlanPaths(plan, a.IoriKVMount)
+	return valid
+}
+
+func (a workloadPlanMaterialAuthority) centralOwner() (ReadOwner, error) {
+	if a.Kubernetes != (workloadKubernetesReader{}) || a.MaterialAuthority == nil {
+		return ReadOwner{}, errors.New("workload material verification requires the central API and forbids Kubernetes reader configuration")
+	}
+	return *a.MaterialAuthority, nil
+}
+
+func (a workloadPlanMaterialAuthority) loadCentralVerifier(installation, target, caller string, budget time.Duration) (effectreadback.WorkloadProfileVerifier, error) {
+	owner, err := a.centralOwner()
+	if err != nil {
+		return nil, err
+	}
+	a, err = a.validatedPins()
+	if err != nil {
+		return nil, err
+	}
+	verify, err := openDeliveryMaterialVerification(owner, budget, installation, a.ClusterID, target, caller)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
+		if !a.acceptsPlan(plan) || plan.Target.TargetID != target {
+			return false, nil
+		}
+		expected, valid := expectedDeliveryMaterial(installation, a, plan)
+		if !valid {
+			return false, nil
+		}
+		return verify(ctx, plan, expected)
+	}, nil
+}
+
+func (a workloadPlanMaterialAuthority) loadControllerReader(installation string, budget time.Duration) (effectreadback.WorkloadProfileVerifier, error) {
+	if a.MaterialAuthority != nil {
+		return nil, errors.New("controller workload material reader requires direct Kubernetes access")
+	}
+	a, err := a.validatedPins()
+	if err != nil {
+		return nil, err
+	}
 	reader, err := a.Kubernetes.load(a.ClusterID, budget)
 	if err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
-		if plan.ClusterID != a.ClusterID {
-			return false, nil
-		}
-		if _, valid := workloadPlanPaths(plan, a.IoriKVMount); !valid {
+		if !a.acceptsPlan(plan) {
 			return false, nil
 		}
 		address := plan.Scope.Address
@@ -105,72 +151,10 @@ func (a workloadPlanMaterialAuthority) load(installation string, budget time.Dur
 }
 
 func (a workloadPlanMaterialAuthority) matches(installation string, plan *effectreadback.WorkloadPlan, material kubeobserve.DeliveryMaterial) bool {
-	config, err := workloaddelivery.DecodeFileConfig(material.Config)
-	if err != nil || !config.ApprovedPaths() || config.Delivery.Validate() != nil ||
-		plan.DirectDelivery == nil || !a.materialTrustMatches(*plan.DirectDelivery, config, material) {
+	expected, ok := expectedDeliveryMaterial(installation, a, plan)
+	if !ok {
 		return false
 	}
-
-	delivery := config.Delivery
-	address := plan.Scope.Address
-	expected := workloaddelivery.Scope{
-		InstallationID: installation, ClusterID: plan.ClusterID, AccountID: address.AccountID, ProjectID: address.ProjectID,
-		ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, ComponentID: plan.ComponentID,
-		NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID, ProfileID: plan.ProfileID,
-		ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest, VaultNamespace: a.VaultNamespace,
-		AssignmentGeneration: strconv.FormatInt(plan.Scope.AssignmentGeneration, 10), Revision: strconv.FormatInt(plan.Scope.SpecRevision, 10),
-	}
-	kaname, kanameErr := ioriclient.NormalizeOrigin(delivery.KanameOrigin)
-	vault, vaultErr := ioriclient.NormalizeOrigin(delivery.VaultOrigin)
-	return delivery.Scope == expected && delivery.JobMigration == plan.DirectDelivery.JobMigration &&
-		(delivery.JobMigration.IsZero() || plan.Target.Kind == "jobs") && delivery.SubjectID == a.Subjects[address.AccountID+"/"+address.ApplicationID] &&
-		delivery.SubjectTokenAudience == plan.DirectDelivery.SubjectTokenAudience &&
-		delivery.VaultAudience == plan.VaultAudience && delivery.Issuer == a.Issuer && delivery.KeyID == a.KeyID &&
-		kanameErr == nil && vaultErr == nil && kaname == a.KanameOrigin && vault == a.VaultOrigin &&
-		workloadMaterialBindingsMatch(plan, delivery.Bindings)
-}
-
-func (a workloadPlanMaterialAuthority) materialTrustMatches(plan effectreadback.DirectDeliveryPlan, config workloaddelivery.FileConfig,
-	material kubeobserve.DeliveryMaterial) bool {
-	if plan.FederationTokenAudience != "" {
-		if config.Protected == nil || a.ProtectedOwnerOrigin == "" || config.Protected.Origin != a.ProtectedOwnerOrigin ||
-			config.Protected.FederationTokenAudience != plan.FederationTokenAudience || plan.FederationTokenAudience != a.Issuer ||
-			workloaddelivery.ProtectedMaterialDigest(material.Config, material.OwnerCA) != plan.MaterialDigest ||
-			!workloadMaterialDigestMatches(material.OwnerCA, a.ProtectedOwnerCADigest) {
-			return false
-		}
-		_, err := workloaddelivery.DecodeProtectedOwnerRoots(material.OwnerCA)
-		return err == nil
-	}
-	if config.Protected != nil || a.ProtectedOwnerOrigin != "" || len(material.OwnerCA) != 0 ||
-		workloaddelivery.MaterialDigest(material.Config, material.KanameCA, material.VaultCA, material.SigningKey) != plan.MaterialDigest ||
-		!workloadMaterialDigestMatches(material.KanameCA, a.KanameCADigest) ||
-		!workloadMaterialDigestMatches(material.VaultCA, a.VaultCADigest) ||
-		!workloadMaterialDigestMatches(material.SigningKey, a.SigningKeyDigest) {
-		return false
-	}
-	_, err := workloaddelivery.DecodeTrust(material.KanameCA, material.VaultCA, material.SigningKey)
-	return err == nil
-}
-
-func workloadMaterialDigestMatches(raw []byte, pin string) bool {
-	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) == pin
-}
-
-func workloadMaterialBindingsMatch(plan *effectreadback.WorkloadPlan, files []workloaddelivery.Binding) bool {
-	expected, ok := plan.DeliveryBindings()
-	if !ok || len(files) != len(expected) {
-		return false
-	}
-	bindings := make(map[workloaddelivery.Binding]struct{}, len(expected))
-	for _, binding := range expected {
-		bindings[binding] = struct{}{}
-	}
-	for _, file := range files {
-		if _, found := bindings[file]; !found {
-			return false
-		}
-		delete(bindings, file)
-	}
-	return len(bindings) == 0
+	observed, ok := observedDeliveryMaterial(material, plan.DirectDelivery.MaterialDigest)
+	return ok && expected == observed
 }

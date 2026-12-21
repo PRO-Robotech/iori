@@ -70,10 +70,17 @@ func TestWorkloadProfileOwnerOpensFromStrictConfiguration(t *testing.T) {
 			t.Fatalf("Profile owner accepted an unrelated credential field: %s", field)
 		}
 	}
+	legacy := append([]byte(`{"kubernetes":{"origin":"https://kubernetes.site.test","caFile":"/run/ca.crt","readTokenFile":"/run/token"},`), raw[1:]...)
+	if server, err := OpenWorkloadProfileOwner(writeFile(t, dir, "legacy-profile.json", legacy, 0400)); err == nil || server != nil {
+		t.Fatal("Profile owner accepted a Kubernetes fallback alongside its identity authority")
+	}
 }
 
 func TestWorkloadProfileOwnerRejectsConflictingEnrollment(t *testing.T) {
 	fixture, _, _, _ := profileOwnerFixture(t)
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	otherReader := effectTestCertificate(t, dir, ca, caKey, "delivery-profile-reader", deliveryProfileCaller, x509.ExtKeyUsageClientAuth, 83)
 	for _, test := range []struct {
 		name   string
 		change func(*scopedWorkloadProfileOwnerConfiguration)
@@ -82,10 +89,20 @@ func TestWorkloadProfileOwnerRejectsConflictingEnrollment(t *testing.T) {
 		{"wrong Claim pin", func(c *scopedWorkloadProfileOwnerConfiguration) { c.ClaimPeerKeySHA256 = strings.Repeat("c", 64) }},
 		{"same inbound and outbound pins", func(c *scopedWorkloadProfileOwnerConfiguration) { c.GuardPeerKeySHA256 = c.ClaimPeerKeySHA256 }},
 		{"same Guard and signed coordinator URI", func(c *scopedWorkloadProfileOwnerConfiguration) { c.GuardPeerURI = c.Opening.CoordinatorURI }},
-		{"agent service account mount", func(c *scopedWorkloadProfileOwnerConfiguration) {
-			c.Kubernetes.ReadTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+		{"missing identity authority", func(c *scopedWorkloadProfileOwnerConfiguration) { c.MaterialAuthority = nil }},
+		{"insecure identity authority", func(c *scopedWorkloadProfileOwnerConfiguration) {
+			c.MaterialAuthority.Origin = "http://authority.site.test"
 		}},
-		{"shared private files", func(c *scopedWorkloadProfileOwnerConfiguration) { c.Kubernetes.ReadTokenFile = c.Receipt.SeedFile }},
+		{"unexpected identity authority peer", func(c *scopedWorkloadProfileOwnerConfiguration) {
+			c.MaterialAuthority.PeerURI = c.Coordinator.PeerURI
+		}},
+		{"wrong identity authority client role", func(c *scopedWorkloadProfileOwnerConfiguration) { c.MaterialAuthority.TLS = otherReader }},
+		{"identity authority reuses Claim key path", func(c *scopedWorkloadProfileOwnerConfiguration) {
+			c.MaterialAuthority.TLS.KeyFile = c.Coordinator.TLS.KeyFile
+		}},
+		{"identity authority key reused by Guard", func(c *scopedWorkloadProfileOwnerConfiguration) {
+			c.GuardPeerKeySHA256 = scopedOwnerTestPin(scopedOwnerTestLeaf(t, c.MaterialAuthority.TLS))
+		}},
 		{"Profile uses opening Effect as predecessor", func(c *scopedWorkloadProfileOwnerConfiguration) { c.Layout.After = 1 }},
 		{"receipt key used to sign proof", func(c *scopedWorkloadProfileOwnerConfiguration) { c.Proof.Key.PublicKey = c.Opening.Steps[3].PublicKey }},
 		{"TLS key used to sign receipt", func(c *scopedWorkloadProfileOwnerConfiguration) {
@@ -94,6 +111,8 @@ func TestWorkloadProfileOwnerRejectsConflictingEnrollment(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config := fixture
+			materialAuthority := *fixture.MaterialAuthority
+			config.MaterialAuthority = &materialAuthority
 			test.change(&config)
 			if server, err := config.open(); err == nil || server != nil {
 				t.Fatal("conflicting Profile credentials or graph accepted")
@@ -156,6 +175,7 @@ func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration,
 	server := effectTestCertificate(t, dir, ca, caKey, "profile-reader", "spiffe://site.test/profile-reader", x509.ExtKeyUsageServerAuth, 79)
 	claim := effectTestCertificate(t, dir, ca, caKey, "profile-claim", "spiffe://site.test/profile-claim", x509.ExtKeyUsageClientAuth, 80)
 	projection := effectTestCertificate(t, dir, ca, caKey, "projection-to-profile", "spiffe://site.test/projection-to-profile", x509.ExtKeyUsageClientAuth, 81)
+	identity := effectTestCertificate(t, dir, ca, caKey, "scoped-profile-to-api", deliveryScopedProfileCaller, x509.ExtKeyUsageClientAuth, 82)
 	guardLeaf, otherLeaf, claimLeaf := scopedOwnerTestLeaf(t, guard), scopedOwnerTestLeaf(t, other), scopedOwnerTestLeaf(t, claim)
 	pub := func(seedByte byte) string {
 		key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seedByte}, ed25519.SeedSize))
@@ -180,8 +200,7 @@ func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration,
 		ClaimPeerKeySHA256: scopedOwnerTestPin(claimLeaf), Opening: slot.Opening, Layout: scopedProfileOwnerLayout{After: 3, Profile: 4},
 		Receipt: scopedPlanReceiptConfig{OwnerURI: receiptURI, KeyID: "profile-receipt",
 			SeedFile: writeFile(t, dir, "profile.seed", bytes.Repeat([]byte{170}, ed25519.SeedSize), 0400)},
-		Kubernetes: workloadKubernetesReader{Origin: "https://kubernetes.site.test", CAFile: ca,
-			ReadTokenFile: writeFile(t, dir, "identity.token", []byte("fixture-kubernetes-reader"), 0400)},
+		MaterialAuthority: &ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer, TLS: identity},
 		Proof: scopedGuardProofConfig{ProfileID: "profile-a", ProfileDigest: "sha256:" + strings.Repeat("f", 64),
 			Audience: "delivery-proof", Key: VaultRoleKey{Issuer: "delivery-owner", KeyID: "delivery-key", PublicKey: pub(171)}},
 		VaultOrigin: "https://vault.site.test", KVMount: "config", VaultAudience: "https://vault.site.test/workload",

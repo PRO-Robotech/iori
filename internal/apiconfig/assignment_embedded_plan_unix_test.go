@@ -151,6 +151,9 @@ func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
 				embedded.LocalPlan.Database.DSNFile = writeFile(t, cfg.StateDirectory, "other-role.dsn",
 					[]byte(fmt.Sprintf("host=127.0.0.1 port=%s dbname=iori user=iori_api sslmode=verify-full", port)), 0400)
 			}, func() { embedded.LocalPlan.Database = database }},
+		{"central API material authority", "installed Kubernetes API and trust",
+			func() { embedded.LocalPlan.Material.MaterialAuthority = &oldPlanOwner },
+			func() { embedded.LocalPlan.Material.MaterialAuthority = nil }},
 		{"foreign material Kubernetes authority", "installed Kubernetes API and trust",
 			func() { embedded.LocalPlan.Material.Kubernetes.Origin = "https://other-kube.fixture.test" },
 			func() { embedded.LocalPlan.Material.Kubernetes.Origin = kube.Origin }},

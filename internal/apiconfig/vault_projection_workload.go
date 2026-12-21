@@ -101,11 +101,15 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 		material.ProtectedOwnerOrigin == "" {
 		return nil, nil, errors.New("Vault workload projection requires a pinned slot, its enrolled identity and protected material")
 	}
-	verify, err := material.load(config.InstallationID, c.Timeout.Value())
-	if err != nil {
-		return nil, nil, err
-	}
 	managedACL := usesManagedDeploymentACL(w)
+	var verify effectreadback.WorkloadProfileVerifier
+	if !managedACL {
+		var err error
+		verify, err = material.loadCentralVerifier(config.InstallationID, w.TargetID, deliveryProjectionCaller, c.Timeout.Value())
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	owners := []ReadOwner{w.PlanOwner}
 	if managedACL {
 		if c.Proof != nil || w.PlanOwner != (ReadOwner{}) || w.Deployment.ProfileOwner != (ReadOwner{}) ||
@@ -206,8 +210,8 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 }
 
 func (c vaultProjectionOwnerConfig) openProjectionDeploymentTarget(w projectionWorkloadSlot, conn ownerhttp.Config) (*controllertarget.Client, error) {
-	controller := w.Deployment.Controller
-	if !validMaterialPath(controller.BearerFile) || controller.BearerFile == w.Material.Kubernetes.ReadTokenFile {
+	controller, material := w.Deployment.Controller, w.Material.MaterialAuthority
+	if material == nil || !validMaterialPath(controller.BearerFile) || controller.BearerFile == material.TLS.KeyFile {
 		return nil, errors.New("Vault workload target reader requires a separate credential file")
 	}
 	return controllertarget.Open(controllertarget.Config{Origin: conn.Origin, PeerURI: conn.PeerURI, RootCAs: conn.RootCAs,
@@ -329,7 +333,10 @@ func (c vaultProjectionOwnerConfig) checkProjectionMetadataFiles(p *vaultProject
 	protectedFiles := []string{c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile, c.Authority.TLS.KeyFile, c.WAL.Owner.TLS.KeyFile,
 		c.Database.DSNFile, w.Deployment.Controller.BearerFile,
 		w.Deployment.Controller.Connection.TLS.KeyFile, w.Deployment.FenceOwner.TLS.KeyFile, w.Deployment.ProfileOwner.TLS.KeyFile,
-		w.PlanOwner.TLS.KeyFile, w.Material.Kubernetes.ReadTokenFile}
+		w.PlanOwner.TLS.KeyFile}
+	if material := w.Material.MaterialAuthority; material != nil {
+		protectedFiles = append(protectedFiles, material.TLS.KeyFile)
+	}
 	protectedFiles = append(protectedFiles, c.Vault.nativeCredentialFiles()...)
 	for _, upstream := range []*ReadOwner{c.Runtime, c.DatabaseOwner, c.DatabasePreparationOwner} {
 		if upstream != nil {

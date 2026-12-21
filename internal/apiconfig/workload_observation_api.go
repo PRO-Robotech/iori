@@ -31,8 +31,9 @@ const (
 )
 
 type workloadObservationSettings struct {
-	NodeName          string `json:"nodeName"`
-	DatabaseComponent string `json:"databaseComponent,omitempty"`
+	MaterialReaders   []deliveryReader `json:"materialReaders,omitempty"`
+	NodeName          string           `json:"nodeName"`
+	DatabaseComponent string           `json:"databaseComponent,omitempty"`
 }
 
 // The API and its infrastructure controller derive this scope independently
@@ -200,6 +201,10 @@ func (c Config) attachWorkloadObservations(ctx context.Context, projection *apir
 			return err
 		}
 		handler.scope = scope
+		handler.readers, err = c.deliveryReaderGrants(scope)
+		if err != nil {
+			return err
+		}
 		handler.databaseComponent = c.WorkloadObservations.DatabaseComponent
 		handler.slots = make(chan struct{}, 8)
 	}
@@ -220,6 +225,7 @@ func (c Config) attachWorkloadObservations(ctx context.Context, projection *apir
 }
 
 type workloadObservationAPI struct {
+	readers           deliveryReaderGrants
 	proof             *vaultProofAuthority
 	databaseComponent string
 	lifetime          context.Context
@@ -230,6 +236,10 @@ type workloadObservationAPI struct {
 
 func (a *workloadObservationAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.RequestURI == apiruntime.DeliveryObservationPath && r.URL.Path == r.RequestURI {
+		a.serveDeliveryObservation(w, r)
+		return
+	}
 	if (r.RequestURI != apiruntime.WorkloadObservationPath && r.RequestURI != apiruntime.DatabaseLoginPath && r.RequestURI != apiruntime.VaultProofPath) ||
 		r.TLS == nil || r.TLS.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
 		!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], apiruntime.WorkloadObservationCaller) {

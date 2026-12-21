@@ -196,11 +196,10 @@ func (cfg nativeWorkloadSamplerConfig) open(reserved ...string) (sampler *worklo
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	profiles, closeProfiles, err := cfg.ProfileAuthority.loadWithTransport(cfg.InstallationID, budget, transports.profile, transports.projection)
+	profiles, err := cfg.ProfileAuthority.loadWithTransport(cfg.InstallationID, budget, transports.profile, transports.projection)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	closeSteps = append(closeSteps, closeProfiles)
 	publish := transports.publisher
 	publisher, err = effectreadback.NewWorkloadPublishClient(effectreadback.WorkloadPublishClientConfig{
 		InstallationID: cfg.InstallationID, Origin: publish.Origin, PeerURI: publish.PeerURI, RootCAs: publish.RootCAs,
@@ -268,7 +267,7 @@ func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 		cfg.ProfileAuthority.TargetID != cfg.SlotTargetID || cfg.ProfileAuthority.ClusterID != cfg.Slot.ClusterID {
 		return errors.New("native workload profile authority must match the installed workload slot and Kubernetes API")
 	}
-	if cfg.ProfileAuthority.DirectProjection == nil || cfg.ProfileAuthority.Vault != nil ||
+	if cfg.ProfileAuthority.DirectProjection == nil ||
 		cfg.Render.VaultAddress != "" || cfg.Render.VaultAgentImage != "" || cfg.Render.VaultTLSSecret != "" || cfg.Render.VaultTLSCAFile != "" {
 		return errors.New("native workload sampler requires direct Iori workload projection and rendering")
 	}

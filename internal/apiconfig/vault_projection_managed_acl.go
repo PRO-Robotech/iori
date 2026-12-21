@@ -34,13 +34,20 @@ func (c vaultProjectionOwnerConfig) openManagedDeploymentACL(w projectionWorkloa
 	pin vaultprojection.WorkloadSlotConfig, target store.FenceTarget, runtime, fenceOwner ownerhttp.Config,
 	bindings vaultprojection.RuntimeBindingAuthority, database vaultprojection.DatabaseBindingAuthority,
 ) (*vaultprojection.WorkloadSlot, func(), error) {
+	materialOwner, err := w.Material.centralOwner()
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := w.Material.validatedPins(); err != nil {
+		return nil, nil, err
+	}
 	native := w.Deployment.ManagedACL
 	registry, render := native.Registry, native.Render
+	privateFiles := []string{c.Database.DSNFile, materialOwner.TLS.KeyFile}
 	if !exactHTTPSOrigin(registry.Origin) || slices.Contains([]string{
-		runtime.Origin, fenceOwner.Origin, config.Endpoint.Origin, w.Material.Kubernetes.Origin,
-	}, registry.Origin) || (registry.PasswordFile != "" && slices.Contains([]string{
-		w.Material.Kubernetes.ReadTokenFile, c.Database.DSNFile,
-	}, registry.PasswordFile)) || render.VaultAgentImage != "" {
+		runtime.Origin, fenceOwner.Origin, config.Endpoint.Origin, materialOwner.Origin,
+	}, registry.Origin) || (registry.PasswordFile != "" && slices.Contains(privateFiles, registry.PasswordFile)) ||
+		render.VaultAgentImage != "" {
 		return nil, nil, errors.New("managed Deployment ACL requires a separate OCI registry and native rendering")
 	}
 	key := workloadfence.Key{InstallationID: config.InstallationID, OwnerID: pin.OwnerID, TargetID: pin.TargetID, Address: pin.Address}
@@ -51,7 +58,8 @@ func (c vaultProjectionOwnerConfig) openManagedDeploymentACL(w projectionWorkloa
 		route = &routeledger.Scope{InstallationID: key.InstallationID, Address: key.Address, TargetID: native.Route.TargetID,
 			RouteID: native.Route.RouteID, RouteVersion: native.Route.RouteVersion}
 	}
-	identity, err := w.Material.Kubernetes.load(w.ClusterID, c.Timeout.Value())
+	identity, err := openDeliveryIdentityVerification(materialOwner, c.Timeout.Value(), config.InstallationID, pin.ClusterID,
+		pin.TargetID, deliveryProjectionCaller)
 	if err != nil {
 		return nil, nil, err
 	}

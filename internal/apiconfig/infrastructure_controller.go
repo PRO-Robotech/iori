@@ -31,6 +31,7 @@ const (
 	controlFence         = "writer-fence"
 	controlTenant        = "log-tenant"
 	controlWorkload      = "workload-observation"
+	controlDelivery      = "delivery-observation"
 	controlDatabaseLogin = "database-data-login"
 	controlVaultProof    = "vault-projection-proof"
 )
@@ -38,10 +39,11 @@ const (
 // The controller derives endpoints, Kubernetes objects and credentials from
 // its own mounts. Incoming tasks cannot select another object or address.
 type infrastructureRequest struct {
-	VaultProof                    *vaultProofRequest   `json:",omitempty"`
-	DatabaseLogin                 *databaseLoginIntent `json:",omitempty"`
-	Workload                      *workloadFactRequest `json:",omitempty"`
-	Profile                       *cnpgProfileRequest  `json:",omitempty"`
+	Delivery                      *deliveryObservationTask `json:",omitempty"`
+	VaultProof                    *vaultProofRequest       `json:",omitempty"`
+	DatabaseLogin                 *databaseLoginIntent     `json:",omitempty"`
+	Workload                      *workloadFactRequest     `json:",omitempty"`
+	Profile                       *cnpgProfileRequest      `json:",omitempty"`
 	Operation                     string
 	ServingPin, PeerPin           [sha256.Size]byte
 	Query                         *dbordereffect.CNPGWriterGuardFenceQuery
@@ -50,9 +52,10 @@ type infrastructureRequest struct {
 }
 
 type infrastructureResult struct {
-	VaultProof                        *vaultProofResult        `json:",omitempty"`
-	Workload                          *workloadFactPublication `json:",omitempty"`
-	Profile                           *cnpgProfilePublication  `json:",omitempty"`
+	Delivery                          *deliveryObservationResult `json:",omitempty"`
+	VaultProof                        *vaultProofResult          `json:",omitempty"`
+	Workload                          *workloadFactPublication   `json:",omitempty"`
+	Profile                           *cnpgProfilePublication    `json:",omitempty"`
 	Operation                         string
 	Serving, Reader, Verifier, Target [sha256.Size]byte
 	Epoch                             *cnpgKindWriterFenceEpoch
@@ -62,6 +65,7 @@ type infrastructureResult struct {
 }
 
 type infrastructureReconciler struct {
+	readers     deliveryReaderGrants
 	proof       *vaultProofController
 	database    *databaseLoginController
 	workloads   *workloadFactReconciler
@@ -138,6 +142,10 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 				return err
 			}
 		}
+		controller.readers, err = cfg.deliveryReaderGrants(scope)
+		if err != nil {
+			return err
+		}
 		controller.workloads = observations
 	}
 	if v := cfg.Runtime.Victoria; v != nil {
@@ -177,6 +185,7 @@ func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, co
 	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (q.Profile != nil) != (q.Operation == controlProfile) ||
 		(q.DatabaseLogin != nil) != (q.Operation == controlDatabaseLogin) ||
 		(q.VaultProof != nil) != (q.Operation == controlVaultProof) ||
+		(q.Delivery != nil) != (q.Operation == controlDelivery) ||
 		(q.Workload != nil) != (q.Operation == controlWorkload) || (confirm != nil) != (q.Operation == controlFence || q.Operation == controlDatabaseLogin) {
 		return nil, dborderowner.ErrDenied
 	}
@@ -201,10 +210,18 @@ func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, co
 		}
 		return c.database.issue(ctx, *q.DatabaseLogin, confirm)
 	}
-	if q.Operation == controlWorkload {
+	if q.Operation == controlWorkload || q.Operation == controlDelivery {
 		if c.workloads == nil || q.ServingPin != empty || q.PeerPin != empty || q.Query != nil ||
 			q.RegistryUID != "" || q.Account != "" || q.Project != "" || q.Application != "" {
 			return nil, dborderowner.ErrDenied
+		}
+		if q.Delivery != nil {
+			publication, err := c.observeDelivery(ctx, *q.Delivery)
+			if err != nil {
+				return nil, err
+			}
+			result.Delivery = &publication
+			return json.Marshal(result)
 		}
 		publication, err := c.workloads.observe(ctx, *q.Workload)
 		if err != nil {

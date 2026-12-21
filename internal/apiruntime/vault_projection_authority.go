@@ -23,10 +23,15 @@ import (
 )
 
 const (
-	WorkloadObservationPath   = "/internal/iori/v1/workload-observations"
-	DatabaseLoginPath         = "/internal/iori/v1/database-data-login"
-	VaultProofPath            = "/internal/iori/v1/vault-projection-proof"
-	WorkloadObservationCaller = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
+	DeliveryPlanCaller          = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-plan-owner"
+	DeliveryProjectionCaller    = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-owner"
+	DeliveryScopedProfileCaller = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-profile-owner"
+	DeliveryProfileCaller       = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-readback"
+	DeliveryObservationPath     = "/internal/iori/v1/delivery-observations"
+	WorkloadObservationPath     = "/internal/iori/v1/workload-observations"
+	DatabaseLoginPath           = "/internal/iori/v1/database-data-login"
+	VaultProofPath              = "/internal/iori/v1/vault-projection-proof"
+	WorkloadObservationCaller   = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
 )
 
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
@@ -143,10 +148,24 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	return cfg.Listener, nil
 }
 
+func validObservationPeer(leaf *x509.Certificate, path string) bool {
+	if path != DeliveryObservationPath {
+		return ownerhttp.MatchesPeerURI(leaf, WorkloadObservationCaller)
+	}
+	return ownerhttp.MatchesPeerURI(leaf, DeliveryPlanCaller) ||
+		ownerhttp.MatchesPeerURI(leaf, DeliveryProjectionCaller) ||
+		ownerhttp.MatchesPeerURI(leaf, DeliveryProfileCaller) || ownerhttp.MatchesPeerURI(leaf, DeliveryScopedProfileCaller)
+}
+
 func workloadObservationRoutes(base, observations http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != DeliveryObservationPath && r.TLS != nil && len(r.TLS.PeerCertificates) != 0 &&
+			validObservationPeer(r.TLS.PeerCertificates[0], DeliveryObservationPath) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		switch r.URL.Path {
-		case WorkloadObservationPath, DatabaseLoginPath, VaultProofPath:
+		case WorkloadObservationPath, DatabaseLoginPath, VaultProofPath, DeliveryObservationPath:
 		default:
 			base.ServeHTTP(w, r)
 			return
@@ -157,7 +176,7 @@ func workloadObservationRoutes(base, observations http.Handler) http.Handler {
 		}
 		state := r.TLS
 		if state == nil || state.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, time.Now()) ||
-			!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], WorkloadObservationCaller) {
+			!validObservationPeer(state.PeerCertificates[0], r.URL.Path) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

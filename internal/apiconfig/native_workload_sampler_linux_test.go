@@ -175,6 +175,8 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 	insecureProjection.Origin = "http://vault.test"
 	invalidProjectionNamespace := projection
 	invalidProjectionNamespace.Namespace = "../other"
+	profileWithoutProjection := maps.Clone(profile)
+	delete(profileWithoutProjection, "directProjection")
 	for _, tc := range []struct {
 		name  string
 		field string
@@ -187,6 +189,7 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		{"reject null runtime peer UID", "runtime", withoutPeer},
 		{"reject group-readable runtime scope", "runtime", unprotectedScope},
 		{"reject incomplete managed route", "managedRoute", nativeWorkloadRoute{RouteID: "route-a"}},
+		{"reject missing projection", "profileAuthority", profileWithoutProjection},
 		{"reject insecure projection origin", "profileAuthority", profileWithProjection(insecureProjection)},
 		{"reject invalid projection namespace", "profileAuthority", profileWithProjection(invalidProjectionNamespace)},
 		{"reject shared publication identity", "publisher", ReadOwner{Origin: publisher.Origin, PeerURI: publisher.PeerURI, TLS: approvedPlan.TLS}},

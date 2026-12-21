@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -45,8 +44,8 @@ const (
 
 // TestNativeGuardStockPlanOwner serves the two installed Plan handlers until
 // its process receives SIGINT or SIGTERM. The private input has the stock owner
-// profile shape. The fixture can fill directMaterials from the exact installed
-// ConfigMap pins. Database and WAL inputs remain the stock TLS profiles.
+// profile, including the central API route for verifying the installed
+// workload material. Database and WAL inputs remain the stock TLS profiles.
 func TestNativeGuardStockPlanOwner(t *testing.T) {
 	profile := os.Getenv(nativeGuardStockPlanConfigEnv)
 	if profile == "" {
@@ -63,17 +62,24 @@ func TestNativeGuardStockPlanOwner(t *testing.T) {
 	defer stop()
 
 	selection, plan := readNativeGuardStockPlanRelease(t)
-	installation, material := readNativeGuardPlanMaterialAuthority(t, os.Getenv("IORI_TEST_NATIVE_GUARD_PLAN_MATERIAL_DIR"), plan)
+	installation, material := readNativeGuardPlanMaterialAuthority(t, os.Getenv("IORI_TEST_NATIVE_GUARD_PLAN_MATERIAL_DIR"), plan, false)
 	if installation != selection.InstallationID {
 		t.Fatal("the installed Plan material belongs to a different release installation")
 	}
-	path, cfg := prepareNativeGuardStockPlanProfile(t, profile, selection, plan, material)
-	reader, publisher, closeStore, err := OpenWorkloadPlanOwner(ctx, path)
+	cfg := readNativeGuardStockPlanProfile(t, profile, selection, plan, material)
+	reader, publisher, closeStore, err := OpenWorkloadPlanOwner(ctx, profile)
 	if err != nil {
 		t.Fatal("stock Plan owner could not open the protected profile")
 	}
 	defer closeStore()
 	checkNativeGuardStockPlanTLS(t, cfg, reader, publisher)
+	verify, err := cfg.loadDirectMaterials(cfg.Timeout.Value())
+	if err != nil {
+		t.Fatal("cannot configure stock Plan material verification")
+	}
+	if matched, err := verify[selection.Target.TargetID](ctx, plan); err != nil || !matched {
+		t.Fatalf("the installed central API did not confirm the exact workload material: %v", err)
+	}
 	bootstrapNativeGuardStockPlan(t, ctx, cfg, selection, plan)
 	if err := serveNativeGuardStockPlan(ctx, reader, publisher, ready); err != nil {
 		t.Fatal(err)
@@ -112,9 +118,9 @@ func readNativeGuardStockPlanRelease(t *testing.T) (effectreadback.WorkloadProfi
 	return selection, plan
 }
 
-func prepareNativeGuardStockPlanProfile(t *testing.T, path string, selection effectreadback.WorkloadProfileQuery,
+func readNativeGuardStockPlanProfile(t *testing.T, path string, selection effectreadback.WorkloadProfileQuery,
 	plan *effectreadback.WorkloadPlan, material workloadPlanMaterialAuthority,
-) (string, workloadPlanOwnerConfiguration) {
+) workloadPlanOwnerConfiguration {
 	t.Helper()
 	var cfg workloadPlanOwnerConfiguration
 	raw, err := readMaterial(path, maxConfigSize, true)
@@ -149,28 +155,15 @@ func prepareNativeGuardStockPlanProfile(t *testing.T, path string, selection eff
 			t.Fatal("native scoped Plan profile differs from the rendered workload or installed Vault pins")
 		}
 	}
-	materials := map[string]workloadPlanMaterialAuthority{target: material}
-	if len(cfg.DirectMaterials) != 0 {
-		if !reflect.DeepEqual(cfg.DirectMaterials, materials) {
-			t.Fatal("native Plan owner directMaterials differs from the installed ConfigMap authority")
-		}
-		return path, cfg
+	installed, ok := cfg.DirectMaterials[target]
+	if !ok || len(cfg.DirectMaterials) != 1 || installed.MaterialAuthority == nil {
+		t.Fatal("native Plan owner requires the exact central material authority in directMaterials")
 	}
-
-	// Keep the stock profile's exact duration strings and credential paths.
-	var profile map[string]json.RawMessage
-	directMaterials, err := json.Marshal(materials)
-	if err != nil || json.Unmarshal(raw, &profile) != nil {
-		t.Fatal("cannot construct exact native Plan material profile")
+	installed.MaterialAuthority = nil
+	if !reflect.DeepEqual(installed, material) {
+		t.Fatal("native Plan owner directMaterials differs from the independently installed delivery pins")
 	}
-	profile["directMaterials"] = directMaterials
-	combined, err := json.Marshal(profile)
-	path = filepath.Join(t.TempDir(), "plan-owner.json")
-	if err != nil || trustedfile.WritePrivate(path, combined) != nil {
-		t.Fatal("cannot write private stock Plan owner profile")
-	}
-	cfg.DirectMaterials = materials
-	return path, cfg
+	return cfg
 }
 
 func nativeGuardLoopbackListener(address string) bool {
@@ -193,6 +186,9 @@ func checkNativeGuardStockPlanTLS(t *testing.T, cfg workloadPlanOwnerConfigurati
 	outbound := []MTLS{cfg.WAL.Owner.TLS}
 	for _, fence := range cfg.FenceOwners {
 		outbound = append(outbound, fence.TLS)
+	}
+	for _, material := range cfg.DirectMaterials {
+		outbound = append(outbound, material.MaterialAuthority.TLS)
 	}
 	if scoped := cfg.ScopedObservation; scoped != nil {
 		outbound = append(outbound, scoped.Effect.TLS, scoped.Coordinator.TLS)

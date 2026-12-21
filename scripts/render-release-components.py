@@ -244,6 +244,10 @@ WORKLOAD_PROFILE_OWNER_MATERIAL = (
     "config.json", "tls.crt", "tls.key", "guard-ca.crt", "coordinator-ca.crt",
     "coordinator-client.crt", "coordinator-client.key", "kubernetes-ca.crt", "receipt.seed",
 )
+WORKLOAD_PROFILE_API_MATERIAL = (
+    *(key for key in WORKLOAD_PROFILE_OWNER_MATERIAL if key != "kubernetes-ca.crt"),
+    "material-authority-ca.crt", "material-authority-client.crt", "material-authority-client.key",
+)
 WORKLOAD_EFFECT_OWNER_MOUNT = "/var/run/iori/workload-effect-owner"
 JOB_EFFECT_OWNER_MOUNT = "/var/run/iori/job-effect-owner"
 EFFECT_OWNER_TOKEN = "kubernetes-token"
@@ -512,22 +516,16 @@ def workload_profile_owner(args, revision, digest):
     resources = https_service(args, revision, digest, ports=(("reader", 8443, 8443),))
     deployment = resources["items"][0]
     pod = deployment["spec"]["template"]["spec"]
+    keys = WORKLOAD_PROFILE_API_MATERIAL if args.release_version >= 78 else WORKLOAD_PROFILE_OWNER_MATERIAL
+    sources = [{"secret": {"name": args.secret, "items": [{"key": key, "path": key} for key in keys]}}]
+    if args.release_version < 78:
+        sources.append({"serviceAccountToken": {
+            "audience": args.kubernetes_token_audience, "expirationSeconds": 600, "path": "kubernetes-token",
+        }})
     pod.update({
         "enableServiceLinks": False,
         "serviceAccountName": args.service_account,
-        "volumes": [{"name": "material", "projected": {
-            "defaultMode": 0o440,
-            "sources": [
-                {"secret": {"name": args.secret, "items": [
-                    {"key": key, "path": key} for key in WORKLOAD_PROFILE_OWNER_MATERIAL
-                ]}},
-                {"serviceAccountToken": {
-                    "audience": args.kubernetes_token_audience,
-                    "expirationSeconds": 600,
-                    "path": "kubernetes-token",
-                }},
-            ],
-        }}],
+        "volumes": [{"name": "material", "projected": {"defaultMode": 0o440, "sources": sources}}],
     })
     policy = private_ingress_policy(deployment["metadata"], deployment["spec"]["selector"]["matchLabels"], args.peer)
     resources["items"].insert(0, policy)
@@ -1212,7 +1210,7 @@ def main():
                               default=component, help="reader Service and Deployment name, up to 53 characters")
         workload.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json")
     workload_profiles_parser = subparsers.add_parser(
-        "workload-profile-owner", help="render the private workload Kubernetes identity reader",
+        "workload-profile-owner", help="render the private workload identity reader using observations published through Iori API",
     )
     workload_profiles_parser.add_argument("--name", type=service_name, default=WORKLOAD_PROFILE_OWNER)
     workload_profiles_parser.add_argument(
@@ -1224,12 +1222,11 @@ def main():
     )
     workload_profiles_parser.add_argument(
         "--service-account", type=secret_name, required=True,
-        help="dedicated ServiceAccount with exact Namespace and ServiceAccount read permissions",
+        help="dedicated workload Profile ServiceAccount",
     )
     workload_profiles_parser.add_argument(
-        "--kubernetes-token-audience",
-        type=lambda value: checked_name(value, r"[\x21-\x7e]+", 1024, "a nonempty token audience without whitespace"),
-        required=True, help="audience for the explicitly projected Kubernetes API token",
+        "--kubernetes-token-audience", type=token_audience,
+        help="audience for the historical Profile reader in versions 22 to 77",
     )
     workload_profiles_parser.set_defaults(
         service_type="ClusterIP", mount=WORKLOAD_PROFILE_OWNER_MOUNT, config_file="config.json", minimum_release_version=22,
@@ -1379,6 +1376,11 @@ def main():
             args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
+    if args.operation == "workload-profile-owner":
+        if args.release_version >= 78 and args.kubernetes_token_audience is not None:
+            parser.error("--kubernetes-token-audience is retired for Profile, use the Iori API material authority")
+        if args.release_version < 78 and args.kubernetes_token_audience is None:
+            parser.error("--kubernetes-token-audience is required for historical Profile readers")
     if args.operation in ("workload-delivery-owner", "vault-workload-route"):
         if args.release_version >= 78:
             if args.operation == "workload-delivery-owner":

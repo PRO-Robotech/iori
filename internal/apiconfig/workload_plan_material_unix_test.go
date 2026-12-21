@@ -21,6 +21,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -209,30 +210,56 @@ func TestDirectWorkloadMaterialMatchesSealedScopeAndBindings(t *testing.T) {
 
 func TestLoadDirectMaterialAuthoritiesChecksProtectedPins(t *testing.T) {
 	dir := protectedFixtureDir(t)
-	caFile, _ := writeTLSFiles(t, dir)
-	tokenFile := writeFile(t, dir, "material-reader.token", []byte("fixture-token"), 0600)
+	caFile, caKey := writeTLSFiles(t, dir)
+	leaf := effectTestCertificate(t, dir, caFile, caKey, "plan-material", deliveryPlanCaller, x509.ExtKeyUsageClientAuth, 1751)
+	owner := ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer, TLS: leaf}
+	legacyReader := workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: caFile,
+		ReadTokenFile: writeFile(t, dir, "material-reader.token", []byte("fixture-token"), 0600)}
 	pin := "sha256:" + strings.Repeat("a", 64)
 	const target = "target-a"
 	const workload = "account-a/iap-00000000000000001"
 	base := workloadPlanMaterialAuthority{
-		ClusterID:   "cluster-a",
-		Kubernetes:  workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: caFile, ReadTokenFile: tokenFile},
+		ClusterID: "cluster-a", MaterialAuthority: &owner,
 		IoriKVMount: "iori", KanameOrigin: "https://kaname.test", VaultOrigin: "https://vault.test", VaultNamespace: "tenant-a",
 		Issuer: "https://kaname.test", KeyID: "issuer-key", KanameCADigest: pin, VaultCADigest: pin, SigningKeyDigest: pin,
+		Subjects: map[string]string{workload: "service_account:worker"},
 	}
 	for _, tc := range []struct {
-		name, subject, keyPin string
-		fence, valid          bool
+		name         string
+		edit         func(*workloadPlanMaterialAuthority)
+		fence, valid bool
 	}{
-		{name: "trusted profile", subject: "service_account:worker", keyPin: pin, fence: true, valid: true},
-		{name: "invalid subject", subject: "user:worker", keyPin: pin, fence: true},
-		{name: "unconfigured fence", subject: "service_account:worker", keyPin: pin},
-		{name: "missing key pin", subject: "service_account:worker", fence: true},
+		{name: "central API profile", fence: true, valid: true},
+		{name: "invalid subject", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			a.Subjects = map[string]string{workload: "user:worker"}
+		}},
+		{name: "unconfigured fence"},
+		{name: "missing key pin", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			a.SigningKeyDigest = ""
+		}},
+		{name: "missing central API authority", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			a.MaterialAuthority = nil
+		}},
+		{name: "legacy Kubernetes authority", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			a.MaterialAuthority, a.Kubernetes = nil, legacyReader
+		}},
+		{name: "central API and Kubernetes authority", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			a.Kubernetes = legacyReader
+		}},
+		{name: "central API and Kubernetes reader token", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			a.Kubernetes.ReadTokenFile = legacyReader.ReadTokenFile
+		}},
+		{name: "untrusted authority peer", fence: true, edit: func(a *workloadPlanMaterialAuthority) {
+			untrusted := owner
+			untrusted.PeerURI = "spiffe://foreign.test/owner"
+			a.MaterialAuthority = &untrusted
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := base
-			entry.SigningKeyDigest = tc.keyPin
-			entry.Subjects = map[string]string{workload: tc.subject}
+			if tc.edit != nil {
+				tc.edit(&entry)
+			}
 			config := map[string]any{
 				"installationId":  "installation-a",
 				"directMaterials": map[string]workloadPlanMaterialAuthority{target: entry},
@@ -248,9 +275,72 @@ func TestLoadDirectMaterialAuthoritiesChecksProtectedPins(t *testing.T) {
 			if err := decodeStrictJSON(raw, &decoded, "workload plan owner configuration"); err != nil {
 				t.Fatal(err)
 			}
-			readers, err := decoded.loadDirectMaterials(time.Second)
-			if (err == nil && readers[target] != nil) != tc.valid {
-				t.Fatalf("load direct material readers: %v", err)
+			verifiers, err := decoded.loadDirectMaterials(time.Second)
+			if (err == nil && verifiers[target] != nil) != tc.valid {
+				t.Fatalf("load direct material verifiers: %v", err)
+			}
+			if tc.valid {
+				for _, plan := range []*effectreadback.WorkloadPlan{
+					nil,
+					{ClusterID: "other-cluster", DirectDelivery: &effectreadback.DirectDeliveryPlan{}, Target: store.FenceTarget{TargetID: target}},
+					{ClusterID: base.ClusterID, DirectDelivery: &effectreadback.DirectDeliveryPlan{}, Target: store.FenceTarget{TargetID: "other-target"}},
+				} {
+					if matched, err := verifiers[target](t.Context(), plan); err != nil || matched {
+						t.Fatalf("material verifier accepted foreign selection or used the transport: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestManagedDeploymentACLRejectsLegacySourcesAndSharedRegistryCredentials(t *testing.T) {
+	const account, application = "account-a", "iap-00000000000000001"
+	owner := ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer,
+		TLS: MTLS{KeyFile: "/protected/material-identity.key"}}
+	material := workloadPlanMaterialAuthority{
+		ClusterID: "cluster-a", MaterialAuthority: &owner,
+		IoriKVMount: "iori", KanameOrigin: "https://kaname.test", VaultOrigin: "https://vault.test",
+		Issuer: "https://kaname.test", KeyID: "workload-client", ProtectedOwnerOrigin: "https://delivery.test",
+		ProtectedOwnerCADigest: "sha256:" + strings.Repeat("a", 64),
+		Subjects:               map[string]string{account + "/" + application: "service_account:worker"},
+	}
+	cfg := vaultProjectionOwnerConfig{InstallationID: "installation-a", Vault: projectionOwnerVault{
+		Origin: material.VaultOrigin, KVMount: material.IoriKVMount,
+	}}
+	for _, test := range []struct {
+		name, reason string
+		edit         func(*projectionWorkloadSlot)
+	}{
+		{name: "direct Kubernetes reader", reason: "requires the central API", edit: func(w *projectionWorkloadSlot) {
+			w.Material.MaterialAuthority = nil
+			w.Material.Kubernetes = workloadKubernetesReader{Origin: "https://kubernetes.test", ReadTokenFile: "/protected/kube.token"}
+		}},
+		{name: "both configured sources", reason: "requires the central API", edit: func(w *projectionWorkloadSlot) {
+			w.Material.Kubernetes.ReadTokenFile = "/protected/kube.token"
+		}},
+		{name: "missing delivery trust pin", reason: "delivery trust pins", edit: func(w *projectionWorkloadSlot) {
+			w.Material.ProtectedOwnerCADigest = ""
+		}},
+		{name: "registry shares material authority origin", reason: "separate OCI registry", edit: func(w *projectionWorkloadSlot) {
+			w.Deployment.ManagedACL.Registry.Origin = owner.Origin
+		}},
+		{name: "registry password path is the material authority key", reason: "separate OCI registry", edit: func(w *projectionWorkloadSlot) {
+			w.Deployment.ManagedACL.Registry.PasswordFile = owner.TLS.KeyFile
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			slot := projectionWorkloadSlot{AccountID: account, ApplicationID: application, ClusterID: material.ClusterID,
+				TargetID: "target-a", Material: material, Deployment: &projectionWorkloadDeployment{
+					ManagedACL: &projectionManagedDeploymentACL{Registry: registryOwnerUpstream{Origin: "https://registry.test"}},
+				}}
+			test.edit(&slot)
+			pin := slot.slotPin()
+			target := store.FenceTarget{Kind: "workloads", TargetID: slot.TargetID}
+			opened, _, err := cfg.openManagedDeploymentACL(slot, cfg.projectionConfig(), pin, target,
+				ownerhttp.Config{}, ownerhttp.Config{}, nil, nil)
+			if opened != nil || err == nil || !strings.Contains(err.Error(), test.reason) {
+				t.Fatalf("managed Deployment ACL accepted an invalid material profile or returned the wrong error: %v", err)
 			}
 		})
 	}

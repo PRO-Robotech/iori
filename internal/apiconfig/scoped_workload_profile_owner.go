@@ -15,7 +15,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedprofile"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -43,7 +42,7 @@ type scopedWorkloadProfileOwnerConfiguration struct {
 	Opening                 scopedObservationOpeningConfig `json:"opening"`
 	Layout                  scopedProfileOwnerLayout       `json:"layout,omitempty"`
 	Receipt                 scopedPlanReceiptConfig        `json:"receipt"`
-	Kubernetes              workloadKubernetesReader       `json:"kubernetes"`
+	MaterialAuthority       *ReadOwner                     `json:"materialAuthority"`
 	Proof                   scopedGuardProofConfig         `json:"proof"`
 	VaultOrigin             string                         `json:"vaultOrigin"`
 	VaultNamespace          string                         `json:"vaultNamespace,omitempty"`
@@ -64,7 +63,7 @@ func (layout scopedProfileOwnerLayout) signed() (workloadobservation.ProfileOpen
 	return workloadobservation.ProfileOpeningLayout{After: uint16(layout.After), Profile: uint16(layout.Profile)}, true
 }
 
-// OpenWorkloadProfileOwner configures the scoped Kubernetes identity reader.
+// OpenWorkloadProfileOwner configures signed scoped profile readback.
 // Proof profile settings are public verification inputs for the signed read.
 func OpenWorkloadProfileOwner(path string) (*http.Server, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
@@ -83,18 +82,17 @@ func (cfg scopedWorkloadProfileOwnerConfiguration) open() (*http.Server, error) 
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || budget <= 0 || budget > vaultkv.MaxOperationTime ||
 		!jwsv1.ValidID(cfg.Slot) || !jwsv1.ValidID(cfg.EffectOwnerID) ||
-		!exactHTTPSOrigin(cfg.Kubernetes.Origin) || !exactHTTPSOrigin(cfg.VaultOrigin) ||
-		!validMaterialPath(cfg.Kubernetes.ReadTokenFile) || cfg.Kubernetes.ReadTokenFile == "/var/run/secrets/kubernetes.io/serviceaccount/token" {
+		!exactHTTPSOrigin(cfg.VaultOrigin) || cfg.MaterialAuthority == nil || !exactHTTPSOrigin(cfg.MaterialAuthority.Origin) {
 		return nil, errors.New("invalid version, role, layout or endpoint in workload profile owner configuration")
 	}
 	peers, err := scopedOwnerReaderPeers(cfg.GuardPeerURI, cfg.GuardPeerKeySHA256, cfg.ProjectionPeerURI, cfg.ProjectionPeerKeySHA256)
 	if err != nil {
 		return nil, err
 	}
-	privatePaths := []string{cfg.Reader.KeyFile, cfg.Coordinator.TLS.KeyFile, cfg.Receipt.SeedFile, cfg.Kubernetes.ReadTokenFile}
+	privatePaths := []string{cfg.Reader.KeyFile, cfg.Coordinator.TLS.KeyFile, cfg.Receipt.SeedFile, cfg.MaterialAuthority.TLS.KeyFile}
 	for i, path := range privatePaths {
 		if slices.Contains(privatePaths[:i], path) {
-			return nil, errors.New("workload profile owner requires separate key, seed and Kubernetes credential files")
+			return nil, errors.New("workload profile owner requires separate TLS keys and a receipt seed")
 		}
 	}
 	scope := cfg.Target.pin()
@@ -144,14 +142,7 @@ func (cfg scopedWorkloadProfileOwnerConfiguration) open() (*http.Server, error) 
 	if err != nil {
 		return nil, err
 	}
-	kubeRoots, err := LoadRoots(cfg.Kubernetes.CAFile)
-	if err != nil {
-		return nil, errors.New("cannot load workload profile owner Kubernetes CA")
-	}
-	identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
-		ClusterID: scope.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Timeout: budget,
-		Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
-	})
+	identity, err := openDeliveryIdentityVerification(*cfg.MaterialAuthority, budget, cfg.InstallationID, scope.ClusterID, scope.WorkloadTargetID, deliveryScopedProfileCaller)
 	if err != nil {
 		return nil, err
 	}
@@ -238,18 +229,25 @@ func (cfg scopedWorkloadProfileOwnerConfiguration) loadTLS(reader *tls.Config, b
 	if err != nil {
 		return ownerhttp.Config{}, err
 	}
+	materialTLS, err := cfg.MaterialAuthority.TLS.Load()
+	if err != nil {
+		return ownerhttp.Config{}, errors.New("cannot load workload profile identity authority TLS")
+	}
+	material := &materialTLS.Certificates[0]
 	if err := separateVaultRouteIdentities(peers, []vaultRouteIdentity{
 		{certificate: &reader.Certificates[0], usage: x509.ExtKeyUsageServerAuth},
 		{certificate: &coordinator.ClientCertificate, usage: x509.ExtKeyUsageClientAuth},
+		{certificate: material, usage: x509.ExtKeyUsageClientAuth},
 	}); err != nil {
 		return ownerhttp.Config{}, errors.New("workload profile owner requires separate valid TLS identities")
 	}
 	claimKey := sha256.Sum256(coordinator.ClientCertificate.Leaf.RawSubjectPublicKeyInfo)
 	readerKey := sha256.Sum256(reader.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	if claimKey != claimPin || scopedOwnerPeerKey(readers, readerKey) {
+	materialKey := sha256.Sum256(material.Leaf.RawSubjectPublicKeyInfo)
+	if claimKey != claimPin || scopedOwnerPeerKey(readers, readerKey) || scopedOwnerPeerKey(readers, materialKey) {
 		return ownerhttp.Config{}, errors.New("workload profile owner TLS keys do not match their enrolled roles")
 	}
-	localAndPeer := append(slices.Clone(readers), scopedOwnerPeer{key: claimKey}, scopedOwnerPeer{key: readerKey})
+	localAndPeer := append(slices.Clone(readers), scopedOwnerPeer{key: claimKey}, scopedOwnerPeer{key: readerKey}, scopedOwnerPeer{key: materialKey})
 	if err := separateScopedOwnerSigningPins(localAndPeer, cfg.Opening, cfg.Proof.Key.PublicKey); err != nil {
 		return ownerhttp.Config{}, err
 	}

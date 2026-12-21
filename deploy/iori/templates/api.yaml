@@ -14,6 +14,10 @@
 {{- include "iori.validateApiBaoInputs" . }}
 {{- end }}
 {{- include "iori.validateApiPublicFiles" . }}
+{{- $observationReaders := include "iori.workloadObservationReaders" . | mustFromJson }}
+{{- if and $observationReaders.grants (not (or $api.enabled (.Values.kindApplication | default dict).enabled)) }}
+  {{- fail "api.workloadObservationReaders requires the installed API workload observation and projection mTLS listener" }}
+{{- end }}
 {{- if $api.enabled }}
 {{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
 {{- $databaseMigration := include "iori.apiDatabaseMigrationEnabled" . }}
@@ -91,6 +95,7 @@
     {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" (dict "matchLabels" .podLabels)) }}
   {{- end }}
   {{- if and (eq .name "projection") $.Values.vaultProjection.enabled }}
+    {{- $sources = concat $sources $observationReaders.peers }}
     {{- range list "proof" "reconcile" }}
       {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" .) | fromJson }}
       {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}

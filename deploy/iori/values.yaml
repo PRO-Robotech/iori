@@ -92,6 +92,8 @@ api:
   generateRuntimeKeys: false
   kanamePublicationImage: ""
   materialFiles: {}
+  # Exact external delivery-observation grants, with a podInstance for ingress.
+  workloadObservationReaders: []
   database:
     kindGenesis: false
   peers:

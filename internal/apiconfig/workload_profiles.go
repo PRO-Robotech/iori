@@ -4,10 +4,8 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"slices"
 	"strconv"
 	"time"
 
@@ -16,8 +14,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
-	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
@@ -26,26 +24,15 @@ type workloadProfileAuthority struct {
 	ClusterID          string                    `json:"clusterId"`
 	PlanOwner          ReadOwner                 `json:"planOwner"`
 	OrderedProfileRead bool                      `json:"orderedProfileRead,omitempty"`
-	Kubernetes         workloadKubernetesReader  `json:"kubernetes"`
-	Vault              *workloadVaultReader      `json:"vault,omitempty"`
-	DirectProjection   *workloadProjectionReader `json:"directProjection,omitempty"`
+	Kubernetes         workloadKubernetesReader  `json:"kubernetes,omitzero"`
+	MaterialAuthority  *ReadOwner                `json:"materialAuthority,omitempty"`
+	DirectProjection   *workloadProjectionReader `json:"directProjection"`
 }
 
 type workloadKubernetesReader struct {
 	Origin        string `json:"origin"`
 	CAFile        string `json:"caFile"`
 	ReadTokenFile string `json:"readTokenFile"`
-}
-
-type workloadVaultReader struct {
-	Origin          string   `json:"origin"`
-	Namespace       string   `json:"namespace"`
-	KubernetesMount string   `json:"kubernetesMount"`
-	KVMounts        []string `json:"kvMounts"`
-	IoriKVMount     string   `json:"ioriKvMount"`
-	CAFile          string   `json:"caFile"`
-	ReadTokenFile   string   `json:"readTokenFile"`
-	MaxTokenTTL     Duration `json:"maxTokenTtl"`
 }
 
 type workloadProjectionReader struct {
@@ -57,57 +44,66 @@ type workloadProjectionReader struct {
 
 func (cfg workloadReadbackConfiguration) loadProfileAuthorities(budget time.Duration) (map[string]effectreadback.WorkloadProfileReader, func(), error) {
 	readers := make(map[string]effectreadback.WorkloadProfileReader, len(cfg.ProfileAuthorities))
-	var closes []func()
-	closeReaders := func() {
-		for _, closeReader := range closes {
-			closeReader()
-		}
-	}
 	for _, entry := range cfg.ProfileAuthorities {
 		if readers[entry.TargetID] != nil {
-			closeReaders()
 			return nil, nil, errors.New("duplicate workload profile target")
 		}
-		reader, closeReader, err := entry.load(cfg.InstallationID, cfg.Reader.CallerURI, cfg.Publisher.CallerURI, budget)
+		reader, err := entry.load(cfg.InstallationID, cfg.Reader.CallerURI, cfg.Publisher.CallerURI, budget)
 		if err != nil {
-			closeReaders()
 			return nil, nil, err
 		}
 		readers[entry.TargetID] = reader
-		closes = append(closes, closeReader)
 	}
-	return readers, closeReaders, nil
+	return readers, func() {}, nil
 }
 
-func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPeer string, budget time.Duration) (effectreadback.WorkloadProfileReader, func(), error) {
-	planRead, err := loadWorkloadOwnerTransport(entry.PlanOwner, budget, statusPeer, publisherPeer)
+func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPeer string, budget time.Duration) (effectreadback.WorkloadProfileReader, error) {
+	if entry.Kubernetes != (workloadKubernetesReader{}) || entry.MaterialAuthority == nil {
+		return nil, errors.New("workload profile identity verification requires the central API and forbids Kubernetes reader configuration")
+	}
+	if entry.DirectProjection == nil {
+		return nil, errors.New("workload profile requires direct Iori workload projection")
+	}
+	if statusPeer == deliveryProfileCaller || publisherPeer == deliveryProfileCaller || entry.PlanOwner.PeerURI == deliveryProfileCaller {
+		return nil, errors.New("workload profile identity verification requires a separate client identity")
+	}
+	planRead, err := loadWorkloadOwnerTransport(entry.PlanOwner, budget, statusPeer, publisherPeer, deliveryProfileCaller)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var projectionRead ownerhttp.Config
-	if entry.DirectProjection != nil {
-		owner := entry.DirectProjection.Owner
-		planClient := planRead.ClientCertificate.Leaf.URIs[0].String()
-		if owner.PeerURI == planRead.PeerURI || owner.PeerURI == planClient || planRead.PeerURI == planClient ||
-			owner.PeerURI == statusPeer || owner.PeerURI == publisherPeer {
-			return nil, nil, errors.New("workload projection requires a separate owner identity")
-		}
-		projectionRead, err = loadWorkloadOwnerTransport(owner, budget, statusPeer, publisherPeer,
-			planRead.PeerURI, owner.PeerURI, planClient)
-		if err != nil {
-			return nil, nil, err
-		}
+	owner := entry.DirectProjection.Owner
+	planClient := planRead.ClientCertificate.Leaf.URIs[0].String()
+	if owner.PeerURI == planRead.PeerURI || owner.PeerURI == planClient || planRead.PeerURI == planClient ||
+		owner.PeerURI == statusPeer || owner.PeerURI == publisherPeer || owner.PeerURI == deliveryProfileCaller {
+		return nil, errors.New("workload projection requires a separate owner identity")
 	}
-	return entry.loadWithTransport(installation, budget, planRead, projectionRead)
+	projectionRead, err := loadWorkloadOwnerTransport(owner, budget, statusPeer, publisherPeer,
+		planRead.PeerURI, owner.PeerURI, planClient, deliveryProfileCaller)
+	if err != nil {
+		return nil, err
+	}
+	identity, err := openDeliveryIdentityVerification(*entry.MaterialAuthority, budget, installation, entry.ClusterID, entry.TargetID, deliveryProfileCaller)
+	if err != nil {
+		return nil, err
+	}
+	return entry.loadWithIdentity(installation, planRead, projectionRead, identity)
 }
 
-func (entry workloadProfileAuthority) loadWithTransport(installation string, budget time.Duration, planRead, projectionRead ownerhttp.Config) (effectreadback.WorkloadProfileReader, func(), error) {
-	if (entry.Vault == nil) == (entry.DirectProjection == nil) {
-		return nil, nil, errors.New("workload profile requires one Vault verification mode")
+// loadWithTransport is used by the native sampler for its own Kubernetes cluster.
+func (entry workloadProfileAuthority) loadWithTransport(installation string, budget time.Duration, planRead, projectionRead ownerhttp.Config) (effectreadback.WorkloadProfileReader, error) {
+	if entry.MaterialAuthority != nil {
+		return nil, errors.New("native workload profile verification requires direct Kubernetes access")
 	}
 	identity, err := entry.Kubernetes.load(entry.ClusterID, budget)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	return entry.loadWithIdentity(installation, planRead, projectionRead, identity)
+}
+
+func (entry workloadProfileAuthority) loadWithIdentity(installation string, planRead, projectionRead ownerhttp.Config, identity vaultprojection.WorkloadIdentityReader) (effectreadback.WorkloadProfileReader, error) {
+	if entry.DirectProjection == nil {
+		return nil, errors.New("workload profile requires direct Iori workload projection")
 	}
 	planCfg := effectreadback.WorkloadPlanConfig{
 		InstallationID:     installation,
@@ -115,19 +111,12 @@ func (entry workloadProfileAuthority) loadWithTransport(installation string, bud
 		Owner:              planRead,
 		OrderedProfileRead: entry.OrderedProfileRead,
 	}
-	var verify effectreadback.WorkloadProfileVerifier
-	var closeVerifier func()
-	if entry.DirectProjection != nil {
-		verify, err = entry.loadDirectProjection(planCfg, projectionRead)
-		closeVerifier = func() {}
-	} else {
-		verify, closeVerifier, err = entry.Vault.load()
-	}
+	verify, err := entry.loadDirectProjection(planCfg, projectionRead)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	reader, err := effectreadback.NewWorkloadProfileReader(planCfg, func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
-		if plan.ClusterID != entry.ClusterID || (plan.DirectDelivery != nil) != (entry.DirectProjection != nil) {
+	return effectreadback.NewWorkloadProfileReader(planCfg, func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
+		if plan.ClusterID != entry.ClusterID || plan.DirectDelivery == nil {
 			return false, nil
 		}
 		address := plan.Scope.Address
@@ -150,11 +139,6 @@ func (entry workloadProfileAuthority) loadWithTransport(installation string, bud
 		}
 		return checkIdentity()
 	})
-	if err != nil {
-		closeVerifier()
-		return nil, nil, err
-	}
-	return reader, closeVerifier, nil
 }
 
 func (cfg workloadKubernetesReader) load(cluster string, budget time.Duration) (*kubeobserve.ProfileIdentityReader, error) {
@@ -192,47 +176,6 @@ func (entry workloadProfileAuthority) loadDirectProjection(plan effectreadback.W
 		}
 		return reader.Verify(ctx, plan)
 	}, nil
-}
-
-func (cfg workloadVaultReader) load() (effectreadback.WorkloadProfileVerifier, func(), error) {
-	if cfg.IoriKVMount == "" || !slices.Contains(cfg.KVMounts, cfg.IoriKVMount) {
-		return nil, nil, errors.New("workload profile requires an explicit Iori KV mount in kvMounts")
-	}
-	vaultRoots, err := LoadRoots(cfg.CAFile)
-	if err != nil {
-		return nil, nil, errors.New("cannot load workload profile Vault CA")
-	}
-	vaultToken, err := readMaterial(cfg.ReadTokenFile, 4096, true)
-	defer clear(vaultToken)
-	if err != nil {
-		return nil, nil, errors.New("cannot load workload profile Vault reader credential")
-	}
-	vault, err := vaultgrant.NewVaultWorkloadBackend(vaultgrant.VaultWorkloadBackendConfig{
-		Origin: cfg.Origin, Namespace: cfg.Namespace, KubernetesMount: cfg.KubernetesMount,
-		KVMounts: cfg.KVMounts, Token: string(bytes.TrimSpace(vaultToken)), Roots: vaultRoots,
-		MaxTokenTTL: cfg.MaxTokenTTL.Value(),
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
-		if plan.VaultAuthMount != "auth/"+cfg.KubernetesMount {
-			return false, nil
-		}
-		paths, valid := workloadPlanPaths(plan, cfg.IoriKVMount)
-		if !valid {
-			return false, nil
-		}
-		address := plan.Scope.Address
-		matches, err := vault.VerifyWorkloadRole(ctx, vaultgrant.VaultWorkloadScope{
-			AccountID: address.AccountID, ApplicationID: address.ApplicationID, Role: plan.VaultRole,
-			Audience: plan.VaultAudience, DataPaths: paths,
-		})
-		if errors.Is(err, vaultgrant.ErrVaultRoleDrift) {
-			return false, nil
-		}
-		return matches, err
-	}, vault.Close, nil
 }
 
 // workloadPlanPaths validates the full render set and projects only paths in

@@ -233,6 +233,105 @@ class BaoInstallTests(CNPGMutualTLS):
     def render_application(self, values, expected=None):
         return self.namespace_chart.render("iori", values=values, error=expected)
 
+    def test_delivery_observation_readers_change_only_projection_ingress_and_grants(self):
+        values = self.prepare_kind_application()
+        baseline = self.render_application(values)
+        caller_prefix = "spiffe://iori-kind.local/ns/prt-iori/sa/"
+        readback = {
+            "callerUri": caller_prefix + "iori-workload-readback",
+            "spkiSha256": "a" * 64,
+            "targetId": "initial-workload",
+            "accountId": "acc00000000000000001",
+            "applicationId": "iap-00000000000000001",
+            "namespaceUid": "10a16d87-9333-4c0d-9109-e0ea4c68cb2e",
+            "serviceAccountUid": "32e59ca6-301c-4fc1-9bf6-faa195bf1031",
+            "podInstance": "external-workload-readback",
+        }
+        plan = readback | {
+            "callerUri": caller_prefix + "iori-workload-plan-owner", "spkiSha256": "b" * 64,
+            "podInstance": "external-workload-plan-owner", "configMaps": ["installed-delivery"],
+        }
+        other_application = plan | {"applicationId": "iap-00000000000000002",
+                                    "serviceAccountUid": "632fadf4-d70a-4ec8-ad7e-060e2ea4075f"}
+        scoped_profile = readback | {"callerUri": caller_prefix + "iori-workload-profile-owner",
+                                     "spkiSha256": "c" * 64, "podInstance": "external-workload-profile-owner"}
+        entries = [readback, plan, other_application, scoped_profile]
+        values["api"] = {"workloadObservationReaders": entries}
+        docs = self.render_application(values)
+
+        config_key = ("ConfigMap", "iori-api-config")
+        network_key = ("NetworkPolicy", "iori-api")
+        self.assertEqual({key for key in baseline.keys() | docs.keys() if baseline.get(key) != docs.get(key)},
+                         {config_key, network_key})
+        base_config = json.loads(baseline[config_key]["data"]["config.json"])
+        api_config = json.loads(docs[config_key]["data"]["config.json"])
+        self.assertNotIn("materialReaders", base_config["workloadObservations"])
+        self.assertEqual(api_config["workloadObservations"].pop("materialReaders"), [
+            {key: value for key, value in entry.items() if key != "podInstance"} for entry in entries
+        ])
+        self.assertEqual(api_config, base_config)
+        listener = api_config["vaultProjectionAuthority"]["listen"]
+        self.assertEqual(listener["clientCAFile"], "/var/run/iori/api/candidate-client-ca.crt")
+        self.assertEqual(listener["address"], ":11443")
+        self.assertEqual(docs["Service", "iori-api-projection"]["spec"]["ports"], [
+            {"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"},
+        ])
+        server = docs["Certificate", "tls-iori-api-server"]["spec"]
+        self.assertIn("iori-api-projection.prt-iori.svc.cluster.local", server["dnsNames"])
+        self.assertEqual(server["uris"], ["spiffe://iori-kind.local/owners/iori-api"])
+
+        base_ingress = baseline[network_key]["spec"]["ingress"]
+        ingress = docs[network_key]["spec"]["ingress"]
+        projection_port = [{"port": 11443, "protocol": "TCP"}]
+        base_projection, = [rule for rule in base_ingress if rule["ports"] == projection_port]
+        projection, = [rule for rule in ingress if rule["ports"] == projection_port]
+        self.assertEqual([rule for rule in ingress if rule != projection],
+                         [rule for rule in base_ingress if rule != base_projection])
+        peers = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
+                  "podSelector": {"matchLabels": {
+                      "app.kubernetes.io/name": entry["callerUri"].removeprefix(caller_prefix),
+                      "app.kubernetes.io/instance": entry["podInstance"],
+                  }}} for entry in (readback, plan, scoped_profile)]
+        self.assertCountEqual(projection["from"], base_projection["from"] + peers)
+
+        api_pod = pod(docs, "Deployment", "iori-api")
+        volumes = {volume["name"]: volume for volume in api_pod["volumes"]}
+        for volume in ("material", "infrastructure-control-input"):
+            source, = [item["configMap"] for item in volumes[volume]["projected"]["sources"]
+                       if item.get("configMap", {}).get("name") == config_key[1]]
+            self.assertIn({"key": "config.json", "path": "config.json"}, source["items"])
+
+    def test_delivery_observation_readers_reject_invalid_grants(self):
+        values = self.prepare_kind_application()
+        caller_prefix = "spiffe://iori-kind.local/ns/prt-iori/sa/"
+        readback = {
+            "callerUri": caller_prefix + "iori-workload-readback",
+            "spkiSha256": "a" * 64,
+            "targetId": "initial-workload",
+            "accountId": "acc00000000000000001",
+            "applicationId": "iap-00000000000000001",
+            "namespaceUid": "10a16d87-9333-4c0d-9109-e0ea4c68cb2e",
+            "serviceAccountUid": "32e59ca6-301c-4fc1-9bf6-faa195bf1031",
+            "podInstance": "external-workload-readback",
+        }
+        cases = (
+            ("foreign caller", [readback | {"callerUri": caller_prefix + "another-reader"}], "exact delivery service SPIFFE URI"),
+            ("empty key pin", [readback | {"spkiSha256": "0" * 64}], "exact delivery service SPIFFE URI"),
+            ("wildcard source", [readback | {"podInstance": "*"}], "exact delivery service SPIFFE URI"),
+            ("inline credentials", [readback | {"keyFile": "/external/private.key"}], "accepts only grant fields and podInstance"),
+            ("duplicate grant", [readback, readback], "requires unique grants"),
+            ("shared key", [readback, readback | {"callerUri": caller_prefix + "iori-workload-plan-owner"}], "separate SPKI"),
+            ("material grant for identity reader", [readback | {"configMaps": ["delivery"]}], "configMaps must be a list for a material reader"),
+            ("material grant for scoped profile reader", [readback | {"callerUri": caller_prefix + "iori-workload-profile-owner",
+                                                                    "configMaps": ["delivery"]}], "configMaps must be a list for a material reader"),
+            ("wrong target", [readback | {"targetId": "foreign"}], "requires the installed target"),
+            ("job target without native Jobs", [readback | {"callerUri": caller_prefix + "iori-vault-projection-owner",
+                                                          "targetId": "native-jobs"}], "requires the installed target"),
+        )
+        for name, entries, error in cases:
+            with self.subTest(name=name):
+                self.render_application(values | {"api": {"workloadObservationReaders": entries}}, expected=error)
+
     def test_unified_kind_vault_proof_projects_openbao_keys_only_into_the_infrastructure_controller(self):
         docs = self.render_application(self.prepare_kind_application())
         proof = "vault-projection-proof"
