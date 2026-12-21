@@ -203,7 +203,7 @@ func kindObservationBody(raw []byte, packet wireRequest, started time.Time) ([]b
 
 	reply, err := decodeResponse(raw, packet.Phase, ProfileKindSingleNode)
 	if err != nil || !decodeObservationPrimary(&reply.Approval.Primary) || reply.Approval.generation(ProfileKindSingleNode) == 0 ||
-		reply.Version != packet.Version || reply.RequestID != packet.RequestID || reply.InstallationID != packet.InstallationID || reply.Phase != packet.Phase {
+		reply.Version != packet.Version || reply.RequestID != packet.RequestID || reply.InstallationID != packet.InstallationID || reply.Phase != packet.Phase || !reply.matchesCLILogin(packet, now) {
 		return nil, errInvalidResponse
 	}
 	observed, err := time.Parse(time.RFC3339Nano, reply.ObservedAt)
@@ -217,7 +217,7 @@ func kindObservationBody(raw []byte, packet wireRequest, started time.Time) ([]b
 		}
 		serving.ServerAddress = *reply.ServingAddress
 	}
-	if serving != packet.Primary || packet.Phase == confirmPhase &&
+	if serving != packet.Primary || confirmsWAL(packet.Phase) &&
 		(reply.Approval.Generation != packet.Generation || reply.Approval.Standby.Channel != packet.StandbyChannel ||
 			!reply.Flush.proves(reply.Approval, parseLSN(packet.InsertLSN))) {
 		return nil, errInvalidResponse

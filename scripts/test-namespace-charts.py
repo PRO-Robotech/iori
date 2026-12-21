@@ -2482,7 +2482,7 @@ class NamespaceChartTests(unittest.TestCase):
         def start():
             run("pg_ctl", "-D", data, "-l", directory / "postgres.log", "-w", "-t", "20", "start",
                 "-o", f"-c listen_addresses={listen} -c port={port} -c unix_socket_permissions=0700 "
-                      f"-k {quote(str(directory))}")
+                      f"-c cluster_name=iori-dl01 -k {quote(str(directory))}")
 
         self.addCleanup(stop)
         start()
@@ -2653,6 +2653,16 @@ class NamespaceChartTests(unittest.TestCase):
                 start()
 
             assert_order_role_tls(self, query, psql, port, tls, env, switch_to_qualification)
+
+            # Exercise the actual controller queries with each restricted login.
+            # The server, CA and loopback endpoint belong only to this test.
+            check = subprocess.run(
+                ["go", "test", "-mod=readonly", "-count=1", "-v", "-run", "^TestInstalledControllerGrantsPostgres$",
+                 "./internal/dborderowner"], cwd=SOURCE, text=True, capture_output=True, timeout=180,
+                env={**os.environ, "GOWORK": "off", "IORI_CHART_GRANTS_TLS": str(tls),
+                     "IORI_CHART_GRANTS_PORT": str(port)})
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertIn("--- PASS: TestInstalledControllerGrantsPostgres ", check.stdout)
 
     def test_iori_rejects_unified_carrier_input_drift(self):
         values = self.iori_inputs()

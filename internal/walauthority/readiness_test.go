@@ -153,6 +153,14 @@ func TestWALReadinessCallerIsPrimaryOrPinnedProxy(t *testing.T) {
 	config.AllowedCallers = []OwnerCaller{{URI: proxyURI, SPKISHA256: proxyPin, Role: "proxy"},
 		{URI: readerURI, SPKISHA256: readerPin, Role: "databaseReader"}}
 	handler := mustTestOwner(t, config, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream))
+	login := testOwnerPacket(openPhase)
+	login.Phase, login.DatabaseOID = cliOpenPhase, "16401"
+	for _, peer := range []*tls.ConnectionState{proxy, reader} {
+		result := callKindPublication(t, t.Context(), handler, peer, login)
+		if result.Code != http.StatusForbidden {
+			t.Fatal("only the API may request CLI admission", result.Code)
+		}
+	}
 	packet := testReadinessPacket(testAdmission(), "B/10", 0)
 	for _, tt := range []struct {
 		name  string

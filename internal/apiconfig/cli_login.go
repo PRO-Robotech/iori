@@ -212,8 +212,12 @@ func (c Config) openDurableCLILogin(ctx context.Context, runtime apiruntime.Conf
 	if c.CLILogin == nil || c.CLILogin.Postgres == nil || wal == nil {
 		return nil, nil, errors.New("durable CLI login requires its PostgreSQL profile and WAL authority")
 	}
-	if err := store.CheckCLILoginRuntime(ctx, pool); err != nil {
-		return nil, nil, err
+	if pool == nil || ctx == nil || ctx.Err() != nil {
+		return nil, nil, errors.New("durable CLI login requires the API database pool")
+	}
+	conn := pool.Config().ConnConfig
+	if conn.User != "iori_api" || conn.Database != "iori" {
+		return nil, nil, errors.New("durable CLI login requires the installed API database identity")
 	}
 	ring := c.CLILogin.Postgres.Keys
 	keys, err := ring.Load()

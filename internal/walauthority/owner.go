@@ -209,6 +209,11 @@ func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stop := context.AfterFunc(a.lifetime, cancel)
 		defer stop()
 	}
+	// Only the primary API caller may request authorization for CLI sessions.
+	if cliPhase(packet.Phase) && caller != 0 {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	if packet.Phase == readinessPhase && caller > 0 && a.config.AllowedCallers[caller-1].Role != "proxy" {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -312,13 +317,16 @@ func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	}
 	keys := []string{"version", "requestId", "installationId", "phase", "primary"}
 	switch envelope.Phase {
-	case openPhase:
-	case confirmPhase:
+	case openPhase, cliOpenPhase:
+	case confirmPhase, cliConfirmPhase:
 		keys = append(keys, "generation", "standbyChannel", "insertLsn")
 	case readinessPhase:
 		keys = append(keys, "insertLsn", "waitMillis")
 	default:
 		return packet, false
+	}
+	if cliPhase(envelope.Phase) {
+		keys = append(keys, "databaseOid")
 	}
 	if decodeObject(raw, &packet, keys...) != nil || packet.Version != wireVersion || !wireID.MatchString(packet.InstallationID) {
 		return wireRequest{}, false
@@ -327,8 +335,13 @@ func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	if err != nil || id.String() != packet.RequestID || id.Variant() != uuid.RFC4122 {
 		return wireRequest{}, false
 	}
-	if packet.Phase != openPhase && parseLSN(packet.InsertLSN) == 0 ||
-		packet.Phase == confirmPhase && (decimalID(packet.Generation) == 0 || !validWALChannel(packet.StandbyChannel)) ||
+	if cliPhase(packet.Phase) {
+		if oid := decimalID(packet.DatabaseOID); oid == 0 || oid > 1<<32-1 {
+			return wireRequest{}, false
+		}
+	}
+	if packet.Phase != openPhase && packet.Phase != cliOpenPhase && parseLSN(packet.InsertLSN) == 0 ||
+		confirmsWAL(packet.Phase) && (decimalID(packet.Generation) == 0 || !validWALChannel(packet.StandbyChannel)) ||
 		packet.Phase == readinessPhase && (packet.WaitMillis == nil || *packet.WaitMillis < 0 ||
 			*packet.WaitMillis > int(readinessMaxWait.Milliseconds())) {
 		return wireRequest{}, false
@@ -352,7 +365,7 @@ func (o *walVerification) verify(ctx context.Context, packet wireRequest) (wireR
 		return reject("admission_open")
 	}
 	approval := admission.approval()
-	if packet.Phase == confirmPhase && (approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel) {
+	if confirmsWAL(packet.Phase) && (approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel) {
 		return reject("generation_or_channel")
 	}
 	// Keep the quorum record intact. The observer checks the effective address
@@ -373,7 +386,7 @@ func (o *walVerification) verify(ctx context.Context, packet wireRequest) (wireR
 	if !ok {
 		return reject("stream_observation")
 	}
-	if packet.Phase == confirmPhase {
+	if confirmsWAL(packet.Phase) {
 		observed, ok = o.awaitFlush(ctx, admission, observationAdmission, observed, parseLSN(packet.InsertLSN))
 		if !ok {
 			return reject("standby_catchup")
@@ -384,7 +397,7 @@ func (o *walVerification) verify(ctx context.Context, packet wireRequest) (wireR
 		Phase: packet.Phase, Approval: approval, ObservedAt: observed.ObservedAt.UTC().Format(time.RFC3339Nano),
 		ServingAddress: servingAddress,
 	}
-	if packet.Phase == confirmPhase {
+	if confirmsWAL(packet.Phase) {
 		reply.Flush = &wireFlush{
 			Channel: observed.Channel, SystemIdentifier: observed.SystemIdentifier,
 			Timeline: observed.Timeline, FlushLSN: observed.FlushLSN, Authenticated: true,
@@ -396,6 +409,14 @@ func (o *walVerification) verify(ctx context.Context, packet wireRequest) (wireR
 	current, ok := o.readAdmission(ctx)
 	if !ok || current != admission {
 		return reject("admission_close")
+	}
+	if cliPhase(packet.Phase) {
+		observedAt, ok := o.cliLoginPublication(admission, packet)
+		if !ok {
+			return reject("cli_login_grants")
+		}
+		reply.DatabaseOID = packet.DatabaseOID
+		reply.CLILoginObservedAt = observedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return reply, true
 }

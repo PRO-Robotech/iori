@@ -40,10 +40,12 @@ type ownerReadiness struct {
 }
 
 type readinessPublication struct {
-	admission  Admission
-	primary    wirePrimary
-	flush      uint64
-	observedAt time.Time
+	cliLoginDatabaseOID uint32
+	cliLoginObservedAt  time.Time
+	admission           Admission
+	primary             wirePrimary
+	flush               uint64
+	observedAt          time.Time
 }
 
 func (o *walVerification) startReadiness(ctx context.Context, closeBackend func() error) func() error {
@@ -110,6 +112,7 @@ func (o *walVerification) publishReadiness(ctx context.Context) bool {
 		return false
 	}
 	o.readiness.publication = readinessPublication{
+		cliLoginDatabaseOID: sample.CLILoginDatabaseOID, cliLoginObservedAt: sample.CLILoginObservedAt,
 		admission: admission, primary: wirePrimary(sample.Primary), flush: parseLSN(sample.FlushLSN), observedAt: sample.ObservedAt,
 	}
 	o.readiness.notifyLocked()
@@ -144,7 +147,8 @@ func (r *ownerReadiness) notifyLocked() {
 	r.changed = make(chan struct{})
 }
 
-// The optional Kind observer discovers the authenticated serving address from enrolled placement.
+// The background observer also samples grants on the primary. Only Kind
+// may discover a different serving address through enrolled placement.
 type readinessStreamObserver interface {
 	observeReadinessStreams(context.Context, Admission) ([]StreamObservation, error)
 }
@@ -153,9 +157,9 @@ func (o *walVerification) observeReadinessStream(ctx context.Context, a Admissio
 	started := time.Now()
 	var observations []StreamObservation
 	var err error
-	if observer, ok := o.observer.(readinessStreamObserver); ok && o.profile == ProfileKindSingleNode {
+	if observer, ok := o.observer.(readinessStreamObserver); ok {
 		observations, err = observer.observeReadinessStreams(ctx, a)
-		if len(observations) == 1 && validKindAddressChange(a.Primary.ServerAddress, observations[0].Primary.ServerAddress) {
+		if o.profile == ProfileKindSingleNode && len(observations) == 1 && validKindAddressChange(a.Primary.ServerAddress, observations[0].Primary.ServerAddress) {
 			a.Primary.ServerAddress = observations[0].Primary.ServerAddress
 		}
 	} else {
@@ -165,6 +169,34 @@ func (o *walVerification) observeReadinessStream(ctx context.Context, a Admissio
 		return StreamObservation{}, false
 	}
 	return observations[0], true
+}
+
+// cliLoginPublication consumes the controller's last completed reconciliation.
+// A CLI request cannot start a catalog query or refresh an expired publication.
+func (o *walVerification) cliLoginPublication(admission Admission, packet wireRequest) (time.Time, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.readiness == nil || o.readiness.ctx.Err() != nil || !o.usable || o.latest != admission {
+		return time.Time{}, false
+	}
+	fact := o.readiness.publication
+	if fact.cliLoginDatabaseOID == 0 || uint64(fact.cliLoginDatabaseOID) != decimalID(packet.DatabaseOID) ||
+		fact.admission != admission || fact.primary != packet.Primary ||
+		fact.cliLoginObservedAt.After(fact.observedAt) ||
+		!time.Now().Before(fact.cliLoginObservedAt.Add(readinessMaxAge)) {
+		return time.Time{}, false
+	}
+	return fact.cliLoginObservedAt, true
+}
+
+func (reply wireResponse) matchesCLILogin(packet wireRequest, now time.Time) bool {
+	if !cliPhase(packet.Phase) {
+		return reply.DatabaseOID == "" && reply.CLILoginObservedAt == ""
+	}
+	stamp, err := time.Parse(time.RFC3339Nano, reply.CLILoginObservedAt)
+	return err == nil && utcInstant.MatchString(reply.CLILoginObservedAt) &&
+		packet.DatabaseOID != "" && reply.DatabaseOID == packet.DatabaseOID &&
+		!stamp.After(now.Add(clockSkew)) && now.Before(stamp.Add(readinessMaxAge))
 }
 
 func (o *walVerification) readReadiness(ctx context.Context, packet wireRequest) wireReadinessResponse {

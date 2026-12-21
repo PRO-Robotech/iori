@@ -33,7 +33,7 @@ func TestRotatingKindObserverReusesTLSAndPreservesObservationModes(t *testing.T)
 			if got != admission {
 				t.Fatalf("unexpected readiness admission: %+v", got)
 			}
-			return []StreamObservation{{Generation: 3}}, nil
+			return []StreamObservation{{Generation: 3, CLILoginDatabaseOID: 16390}}, nil
 		},
 	}
 	observer, release := mustMakeRotatingObserver(t, func() ([32]byte, error) {
@@ -48,20 +48,20 @@ func TestRotatingKindObserverReusesTLSAndPreservesObservationModes(t *testing.T)
 	}
 	ctx := t.Context()
 	for _, operation := range []struct {
-		want uint64
+		want StreamObservation
 		call func() ([]StreamObservation, error)
 	}{
-		{1, func() ([]StreamObservation, error) { return observer.ObserveStreams(ctx, admission) }},
-		{2, func() ([]StreamObservation, error) {
+		{StreamObservation{Generation: 1}, func() ([]StreamObservation, error) { return observer.ObserveStreams(ctx, admission) }},
+		{StreamObservation{Generation: 2}, func() ([]StreamObservation, error) {
 			return observer.(kindAddressObserver).observeKindAddress(ctx, admission, published)
 		}},
-		{3, func() ([]StreamObservation, error) {
+		{StreamObservation{Generation: 3, CLILoginDatabaseOID: 16390}, func() ([]StreamObservation, error) {
 			return observer.(readinessStreamObserver).observeReadinessStreams(ctx, admission)
 		}},
 	} {
 		result, err := operation.call()
-		if err != nil || len(result) != 1 || result[0].Generation != operation.want {
-			t.Fatalf("observation mode %d returned %+v, %v", operation.want, result, err)
+		if err != nil || len(result) != 1 || result[0] != operation.want {
+			t.Fatalf("observation mode %d returned %+v, %v", operation.want.Generation, result, err)
 		}
 	}
 	release()

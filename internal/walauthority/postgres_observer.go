@@ -52,9 +52,12 @@ type PostgresObserver struct {
 }
 
 var (
-	_                   StreamObserver = (*PostgresObserver)(nil)
-	errPostgresUnproven                = errors.New("authenticated PostgreSQL stream unavailable")
+	_                   StreamObserver          = (*PostgresObserver)(nil)
+	_                   readinessStreamObserver = (*PostgresObserver)(nil)
+	errPostgresUnproven                         = errors.New("authenticated PostgreSQL stream unavailable")
 )
+
+const cliLoginObservationTimeout = 50 * time.Millisecond
 
 // NewPostgresObserver takes ownership of the pools it opens. The connections
 // use installation-selected direct destinations and never follow SQL fallbacks.
@@ -196,17 +199,25 @@ func (o *PostgresObserver) Close() {
 }
 
 type streamSample struct {
-	primary       store.Primary
-	pid           int32
-	backendStart  time.Time
-	application   string
-	client        ReplicationClient
-	flush         string
-	replyTime     time.Time
-	clientAddress string
+	primary             store.Primary
+	pid                 int32
+	backendStart        time.Time
+	application         string
+	client              ReplicationClient
+	flush               string
+	replyTime           time.Time
+	clientAddress       string
+	cliLoginDatabaseOID uint32
+	cliLoginObservedAt  time.Time
 }
 
-func (p postgresPeer) readSender(ctx context.Context, channel string, cnpg bool) (streamSample, error) {
+func (s streamSample) sameSender(other streamSample) bool {
+	return s.pid == other.pid && s.backendStart.Equal(other.backendStart) &&
+		s.primary == other.primary && s.client == other.client && s.application == other.application &&
+		s.clientAddress == other.clientAddress
+}
+
+func (p postgresPeer) readSender(ctx context.Context, channel string, cnpg bool, readinessSender *streamSample) (streamSample, error) {
 	const columns = `SELECT node_name, system_id, timeline, server_address, recovery, synchronous_standby_names,
 			fsync, full_page_writes, pid, backend_start, application_name, replication_role, client_dn,
 			issuer_dn, client_serial, flush_lsn, reply_time`
@@ -220,7 +231,22 @@ func (p postgresPeer) readSender(ctx context.Context, channel string, cnpg bool)
 		query = columns + `, client_address FROM iori_wal_observation.cnpg_primary_stream($1)`
 		fields = append(fields, &sample.clientAddress)
 	}
-	err := p.readProjection(ctx, query, channel, fields...)
+	var readCatalog func(*pgx.Conn, *tls.Conn)
+	if readinessSender != nil {
+		readCatalog = func(conn *pgx.Conn, tlsConn *tls.Conn) {
+			if !readinessSender.sameSender(sample) || conn.Config().Database != "iori" {
+				return
+			}
+			// Use the TLS session that just proved the admitted primary. A
+			// catalog error only removes the optional CLI evidence.
+			started := time.Now()
+			oid := observeCLILoginDatabaseOID(ctx, conn)
+			if oid != 0 && p.validSession(tlsConn.ConnectionState(), time.Now()) {
+				sample.cliLoginDatabaseOID, sample.cliLoginObservedAt = oid, started
+			}
+		}
+	}
+	err := p.readProjection(ctx, query, channel, readCatalog, fields...)
 	return sample, err
 }
 
@@ -239,7 +265,7 @@ func (p postgresPeer) readReceiver(ctx context.Context, channel string, cnpg boo
 		query = columns + `, server_address FROM iori_wal_observation.cnpg_standby_stream($1)`
 		fields = append(fields, &sample.serverAddress)
 	}
-	err := p.readProjection(ctx, query, channel, fields...)
+	err := p.readProjection(ctx, query, channel, nil, fields...)
 	return sample, err
 }
 
@@ -251,13 +277,13 @@ func (o *PostgresObserver) observeReadinessStreams(ctx context.Context, a Admiss
 	return o.observeStreams(ctx, a, true)
 }
 
-func (o *PostgresObserver) observeStreams(ctx context.Context, a Admission, discoverAddress bool) ([]StreamObservation, error) {
+func (o *PostgresObserver) observeStreams(ctx context.Context, a Admission, readiness bool) ([]StreamObservation, error) {
 	if !a.validGrantFor(o.profile) || o.peers[a.PrimaryPeerIdentity].pool == nil ||
 		o.peers[a.Standby.PeerIdentity].walClient == (ReplicationClient{}) {
 		return nil, errPostgresUnproven
 	}
 	if o.cnpg == nil {
-		return o.sampleStreams(ctx, a, nil)
+		return o.sampleStreams(ctx, a, readiness, nil)
 	}
 	// In the common case retain the exact enrolled endpoints and the two
 	// existing object snapshots. Only the Kind runtime can re-prove a moved
@@ -265,7 +291,7 @@ func (o *PostgresObserver) observeStreams(ctx context.Context, a Admission, disc
 	if o.cnpg.topology.matchesGrant(a) {
 		before, err := o.cnpg.observe(ctx)
 		if err == nil {
-			return o.sampleStreams(ctx, a, func() bool {
+			return o.sampleStreams(ctx, a, readiness, func() bool {
 				after, err := o.cnpg.observe(ctx)
 				return err == nil && before == after
 			})
@@ -279,13 +305,13 @@ func (o *PostgresObserver) observeStreams(ctx context.Context, a Admission, disc
 	if !o.allowsKindAddressRefresh() || ctx.Err() != nil {
 		return nil, errPostgresUnproven
 	}
-	return o.refresh.observe(ctx, a, o.cnpg.topology, a.Primary.ServerAddress, discoverAddress)
+	return o.refresh.observe(ctx, a, o.cnpg.topology, a.Primary.ServerAddress, readiness)
 }
 
-func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, recheck func() bool) ([]StreamObservation, error) {
+func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, readiness bool, recheck func() bool) ([]StreamObservation, error) {
 	primary, standby := o.peers[a.PrimaryPeerIdentity], o.peers[a.Standby.PeerIdentity]
 	isCNPG := o.cnpg != nil
-	before, err := primary.readSender(ctx, a.Standby.Channel, isCNPG)
+	before, err := primary.readSender(ctx, a.Standby.Channel, isCNPG, nil)
 	if err != nil || before.primary != a.Primary || before.client != standby.walClient || before.application != a.Standby.ApplicationName {
 		return nil, errPostgresUnproven
 	}
@@ -302,10 +328,12 @@ func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, reche
 		(isCNPG && receiver.serverAddress != o.cnpg.topology.Standby.PodIP.String()) {
 		return nil, errPostgresUnproven
 	}
-	after, err := primary.readSender(ctx, a.Standby.Channel, isCNPG)
-	if err != nil || before.pid != after.pid || !before.backendStart.Equal(after.backendStart) ||
-		after.primary != before.primary || after.client != before.client || after.application != before.application ||
-		after.clientAddress != before.clientAddress {
+	var readinessSender *streamSample
+	if readiness {
+		readinessSender = &before
+	}
+	after, err := primary.readSender(ctx, a.Standby.Channel, isCNPG, readinessSender)
+	if err != nil || !before.sameSender(after) {
 		return nil, errPostgresUnproven
 	}
 	if isCNPG && (recheck == nil || !recheck()) {
@@ -329,6 +357,7 @@ func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, reche
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: after.application, Channel: a.Standby.Channel,
 		SystemIdentifier: receiver.systemID, Timeline: receiver.timeline, FlushLSN: flush,
 		SenderPID: after.pid, SenderStartedAt: after.backendStart,
+		CLILoginDatabaseOID: after.cliLoginDatabaseOID, CLILoginObservedAt: after.cliLoginObservedAt,
 	}}, nil
 }
 
@@ -336,7 +365,7 @@ func (o *PostgresObserver) fresh(now, sampled time.Time) bool {
 	return !sampled.After(now.Add(clockSkew)) && !sampled.Before(now.Add(-o.maxReplyAge))
 }
 
-func (p postgresPeer) readProjection(ctx context.Context, query, channel string, destinations ...any) error {
+func (p postgresPeer) readProjection(ctx context.Context, query, channel string, after func(*pgx.Conn, *tls.Conn), destinations ...any) error {
 	conn, err := p.pool.Acquire(ctx)
 	if err != nil {
 		return err
@@ -353,10 +382,33 @@ func (p postgresPeer) readProjection(ctx context.Context, query, channel string,
 	_, err = pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (struct{}, error) {
 		return struct{}{}, row.Scan(destinations...)
 	})
-	if err == nil && !p.validSession(tlsConn.ConnectionState(), time.Now()) {
+	if err != nil {
+		return err
+	}
+	if !p.validSession(tlsConn.ConnectionState(), time.Now()) {
 		return errPostgresUnproven
 	}
-	return err
+	if after != nil {
+		after(conn.Conn(), tlsConn)
+	}
+	return nil
+}
+
+func observeCLILoginDatabaseOID(ctx context.Context, conn store.QueryRower) uint32 {
+	// Reserve time for the topology and admission rechecks before publication.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*cliLoginObservationTimeout {
+		return 0
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, cliLoginObservationTimeout)
+	defer cancel()
+	if queryCtx.Err() != nil {
+		return 0
+	}
+	oid, err := store.ObserveCLILoginGrants(queryCtx, conn)
+	if err != nil || queryCtx.Err() != nil {
+		return 0
+	}
+	return oid
 }
 
 func (p postgresPeer) validSession(state tls.ConnectionState, now time.Time) bool {

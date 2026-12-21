@@ -83,7 +83,7 @@ def prepare_order_role_tls(openssl, data, postgresql):
           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
           "-keyout", "ca.key", "-out", "ca.crt")
     clients = ("iori_api", "iori_controller", "iori_proxy", "iori_database_qualification", "iori_database_qualification_directory",
-               "openbao_platform_controller")
+               "openbao_platform_controller", "iori_wal_observer")
     for name, purpose in (("localhost", "serverAuth"), *((client, "clientAuth") for client in clients)):
         extensions = ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature",
                       f"extendedKeyUsage={purpose}"]

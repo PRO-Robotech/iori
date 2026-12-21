@@ -16,10 +16,12 @@ import (
 )
 
 const (
-	wireVersion    = 1
-	openPhase      = "open"
-	confirmPhase   = "confirm"
-	readinessPhase = "readiness"
+	wireVersion     = 1
+	openPhase       = "open"
+	confirmPhase    = "confirm"
+	readinessPhase  = "readiness"
+	cliOpenPhase    = "cli-login-open"
+	cliConfirmPhase = "cli-login-confirm"
 
 	maxStandbySettingBytes = 1024
 )
@@ -70,7 +72,11 @@ type wireFlush struct {
 	Authenticated    bool   `json:"authenticated"`
 }
 
+func cliPhase(phase string) bool    { return phase == cliOpenPhase || phase == cliConfirmPhase }
+func confirmsWAL(phase string) bool { return phase == confirmPhase || phase == cliConfirmPhase }
+
 type wireRequest struct {
+	DatabaseOID    string      `json:"databaseOid,omitempty"`
 	Version        int         `json:"version"`
 	RequestID      string      `json:"requestId"`
 	InstallationID string      `json:"installationId"`
@@ -83,14 +89,16 @@ type wireRequest struct {
 }
 
 type wireResponse struct {
-	Version        int          `json:"version"`
-	RequestID      string       `json:"requestId"`
-	InstallationID string       `json:"installationId"`
-	Phase          string       `json:"phase"`
-	ObservedAt     string       `json:"observedAt"`
-	Approval       wireApproval `json:"approval"`
-	ServingAddress *string      `json:"servingAddress,omitempty"`
-	Flush          *wireFlush   `json:"flush,omitempty"`
+	DatabaseOID        string       `json:"databaseOid,omitempty"`
+	CLILoginObservedAt string       `json:"cliLoginObservedAt,omitempty"`
+	Version            int          `json:"version"`
+	RequestID          string       `json:"requestId"`
+	InstallationID     string       `json:"installationId"`
+	Phase              string       `json:"phase"`
+	ObservedAt         string       `json:"observedAt"`
+	Approval           wireApproval `json:"approval"`
+	ServingAddress     *string      `json:"servingAddress,omitempty"`
+	Flush              *wireFlush   `json:"flush,omitempty"`
 }
 
 type wireReadinessResponse struct {
@@ -116,7 +124,10 @@ func decodeReadinessResponse(raw []byte, packet wireRequest, profile Profile) (w
 func decodeResponse(raw []byte, phase string, profile Profile) (wireResponse, error) {
 	var response wireResponse
 	keys := []string{"version", "requestId", "installationId", "phase", "observedAt", "approval"}
-	if phase == confirmPhase {
+	if cliPhase(phase) {
+		keys = append(keys, "databaseOid", "cliLoginObservedAt")
+	}
+	if confirmsWAL(phase) {
 		keys = append(keys, "flush")
 	}
 	optionalKey := ""

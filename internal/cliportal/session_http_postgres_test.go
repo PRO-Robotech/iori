@@ -92,12 +92,19 @@ func TestPostgresCLILoginHTTPAcrossReplicas(t *testing.T) {
 		path, callback string
 		cookie         *http.Cookie
 	}
+	sessionRequest := func() string {
+		command := testSessionRequest()
+		return fmt.Sprintf(`{"apiOrigin":%q,"callback":%q,"state":%q,"codeChallenge":%q,"acr":"2"}`,
+			kanameFixtureAudience, command.Callback, command.State, command.CodeChallenge)
+	}
+	wal.denied.Store(true)
+	for _, handler := range []*Handler{first, second, vault} {
+		assertStatus(reply(handler, http.MethodPost, sessionsPath, jsonType, sessionRequest(), nil), http.StatusServiceUnavailable)
+	}
+	wal.denied.Store(false)
 	begin := func() browserAttempt {
 		t.Helper()
-		command := testSessionRequest()
-		body := fmt.Sprintf(`{"apiOrigin":%q,"callback":%q,"state":%q,"codeChallenge":%q,"acr":"2"}`,
-			kanameFixtureAudience, command.Callback, command.State, command.CodeChallenge)
-		created := reply(first, http.MethodPost, sessionsPath, jsonType, body, nil)
+		created := reply(first, http.MethodPost, sessionsPath, jsonType, sessionRequest(), nil)
 		assertStatus(created, http.StatusCreated)
 		var output struct{ VerificationURL string }
 		if json.Unmarshal(created.Body.Bytes(), &output) != nil || !strings.HasPrefix(output.VerificationURL, first.origin+sessionsPath+"/") {
@@ -144,6 +151,12 @@ func TestPostgresCLILoginHTTPAcrossReplicas(t *testing.T) {
 
 	fixture.reply.Store(&kanameOAuthReply{status: http.StatusOK, body: kanameTokenJSON(t, bearer)})
 	browser := begin()
+	wal.denied.Store(true)
+	assertStatus(reply(first, http.MethodGet, browser.callback, "", "", browser.cookie), http.StatusServiceUnavailable)
+	if fixture.exchanges.Load() != 0 {
+		t.Fatal("unavailable CLI grant allowed a Kaname code exchange")
+	}
+	wal.denied.Store(false)
 	assertStatus(reply(first, http.MethodGet, browser.callback, "", "", browser.cookie), http.StatusSeeOther)
 	assertStatus(reply(second, http.MethodGet, browser.callback, "", "", browser.cookie), http.StatusNotFound)
 	if fixture.exchanges.Load() != 1 || fixture.introspections.Load() != 1 || fixture.revocations.Load() != 1 {

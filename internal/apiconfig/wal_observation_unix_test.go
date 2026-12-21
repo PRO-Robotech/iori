@@ -46,8 +46,10 @@ func (f *walInstallationFixture) CurrentAdmission(ctx context.Context, id string
 }
 
 func (f *walInstallationFixture) ObserveStreams(ctx context.Context, a walauthority.Admission) ([]walauthority.StreamObservation, error) {
+	stamp := time.Now()
 	return []walauthority.StreamObservation{{
-		ObservedAt: time.Now(), Generation: a.Generation, Primary: a.Primary, PrimaryPeerIdentity: a.PrimaryPeerIdentity,
+		CLILoginDatabaseOID: 16401, CLILoginObservedAt: stamp,
+		ObservedAt: stamp, Generation: a.Generation, Primary: a.Primary, PrimaryPeerIdentity: a.PrimaryPeerIdentity,
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: a.Standby.ApplicationName, Channel: a.Standby.Channel,
 		SystemIdentifier: a.Primary.SystemIdentifier, Timeline: a.Primary.Timeline, FlushLSN: "B/10",
 	}}, ctx.Err()
@@ -133,6 +135,20 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	boundary := store.WALBoundary{Primary: fixture.primary, InsertLSN: "A/FFFFFFF0"}
 	if err := client.Confirm(ctx, approval, boundary); err != nil {
 		t.Fatalf("confirm: %v", err)
+	}
+	sessions := client.ForCLILogin(16401)
+	sessionApproval, err := sessions.Open(ctx, fixture.primary)
+	if err != nil || sessionApproval.Generation != approval.Generation {
+		t.Fatalf("CLI admission through the enrolled controller: %v", err)
+	}
+	if err := sessions.Confirm(ctx, sessionApproval, store.WALBoundary{Primary: fixture.primary, InsertLSN: "B/10"}); err != nil {
+		t.Fatalf("confirm CLI admission: %v", err)
+	}
+	if _, err := client.ForCLILogin(16402).Open(ctx, fixture.primary); err == nil {
+		t.Fatal("accepted CLI admission for another database")
+	}
+	if err := client.Confirm(ctx, approval, boundary); err != nil {
+		t.Fatalf("ordinary WAL affected by CLI denial: %v", err)
 	}
 	fixture.active.Store(false)
 	if err := client.Confirm(ctx, approval, boundary); err == nil {

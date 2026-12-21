@@ -23,8 +23,10 @@ import (
 )
 
 type cliSessionFixtureWAL struct {
-	confirms atomic.Int64
-	failAt   atomic.Int64
+	denied      atomic.Bool
+	databaseOID atomic.Uint32
+	confirms    atomic.Int64
+	failAt      atomic.Int64
 }
 
 func (*cliSessionFixtureWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -38,10 +40,22 @@ func (w *cliSessionFixtureWAL) Confirm(_ context.Context, approval store.WALAppr
 	return nil
 }
 
+func (w *cliSessionFixtureWAL) ForCLILogin(databaseOID uint32) store.WALAuthority {
+	if databaseOID == 0 || w.denied.Load() || (w.databaseOID.Load() != 0 && databaseOID != w.databaseOID.Load()) {
+		return nil
+	}
+	return w
+}
+
 func TestPostgresCLISessionStorageFencesAndQuota(t *testing.T) {
 	ctx := t.Context()
 	admin, writer, secondPool := sessionPostgresFixture(t)
 	wal := &cliSessionFixtureWAL{}
+	var oid uint32
+	if err := admin.QueryRow(ctx, "SELECT oid FROM pg_database WHERE datname = current_database()").Scan(&oid); err != nil {
+		t.Fatal(err)
+	}
+	wal.databaseOID.Store(oid)
 	keys := storageTestKeys(t, "prior")
 	scope := storageTestScope()
 	first, err := newPostgresSessionStorage(writer, wal, scope, keys)
@@ -64,6 +78,11 @@ func TestPostgresCLISessionStorageFencesAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup := sessionLookup{sessionByID, created.entry.id}
+	wal.databaseOID.Store(oid + 1)
+	if _, err := second.read(ctx, lookup); !errors.Is(err, ErrSessionUnavailable) {
+		t.Fatal("read accepted admission for another database", err)
+	}
+	wal.databaseOID.Store(oid)
 	var unscoped int
 	if err := writer.QueryRow(ctx, `SELECT count(*) FROM iori.cli_login_sessions`).Scan(&unscoped); err != nil || unscoped != 0 {
 		t.Fatal("the API writer could read a login row outside its transaction scope")
@@ -159,6 +178,11 @@ func TestPostgresCLISessionStorageFencesAndQuota(t *testing.T) {
 	if _, err := admin.Exec(ctx, `UPDATE iori.cli_login_sessions SET expires_at = pg_catalog.now() - interval '1 second'`); err != nil {
 		t.Fatal("could not stage expired fixture rows")
 	}
+	wal.denied.Store(true)
+	if pruned, err := second.pruneExpired(ctx); !errors.Is(err, ErrSessionUnavailable) || pruned != 0 {
+		t.Fatal("expired sessions pruned without a current grant", err)
+	}
+	wal.denied.Store(false)
 	if pruned, err := second.pruneExpired(ctx); err != nil || pruned != maxCreatePerPeer {
 		t.Fatalf("could not prune expired sessions: count %d, error %v", pruned, err)
 	}
@@ -195,38 +219,117 @@ func verifyCLISessionScope(t *testing.T, writer *pgxpool.Pool, primary, other *p
 	}
 }
 
+func TestObserveCLILoginGrantsPostgres(t *testing.T) {
+	ctx := t.Context()
+	cluster, open := sessionPostgresCluster(t)
+	exec := func(t *testing.T, db *pgxpool.Pool, query string) {
+		t.Helper()
+		if _, err := db.Exec(t.Context(), query); err != nil {
+			t.Fatalf("could not execute fixture statement %q: %v", query, err)
+		}
+	}
+	exec(t, cluster, "CREATE ROLE iori_api LOGIN INHERIT")
+	t.Cleanup(func() {
+		if _, err := cluster.Exec(context.Background(), "DROP ROLE iori_api"); err != nil {
+			t.Error(err)
+		}
+	})
+	exec(t, cluster, "CREATE ROLE iori_wal_observer LOGIN NOINHERIT")
+	t.Cleanup(func() {
+		if _, err := cluster.Exec(context.Background(), "DROP ROLE iori_wal_observer"); err != nil {
+			t.Error(err)
+		}
+	})
+	exec(t, cluster, "CREATE DATABASE iori")
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, "DROP DATABASE iori"); err != nil {
+			t.Error(err)
+		}
+	})
+	admin := open("iori", "iori_dl01_admin")
+	if err := store.Migrate(ctx, admin); err != nil {
+		t.Fatalf("could not apply the Iori migrations: %v", err)
+	}
+	exec(t, admin, "REVOKE CONNECT, TEMPORARY ON DATABASE iori FROM PUBLIC")
+	exec(t, admin, "REVOKE ALL ON SCHEMA public FROM PUBLIC")
+	exec(t, admin, "GRANT CONNECT ON DATABASE iori TO iori_runtime, iori_wal_observer")
+	exec(t, admin, "GRANT iori_runtime TO iori_api")
+
+	var wantOID uint32
+	if err := admin.QueryRow(ctx, `SELECT oid FROM pg_catalog.pg_database WHERE datname = 'iori'`).Scan(&wantOID); err != nil || wantOID == 0 {
+		t.Fatalf("could not read the Iori database OID: %v", err)
+	}
+	observer := open("iori", "iori_wal_observer")
+	var restricted bool
+	const observerPrivileges = `SELECT current_user = 'iori_wal_observer' AND session_user = current_user
+		AND NOT pg_catalog.has_schema_privilege(current_user, ns.oid, 'USAGE, CREATE')
+		AND NOT pg_catalog.has_function_privilege(current_user, prune.oid, 'EXECUTE')
+		AND 2 = (SELECT count(*) FROM pg_catalog.pg_class AS c
+			WHERE c.relnamespace = ns.oid AND c.relname IN ('cli_login_sessions', 'cli_login_windows')
+				AND NOT pg_catalog.has_any_column_privilege(current_user, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+				AND NOT pg_catalog.has_table_privilege(current_user, c.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN'))
+		FROM pg_catalog.pg_namespace AS ns
+		JOIN pg_catalog.pg_proc AS prune ON prune.pronamespace = ns.oid
+			AND prune.proname = 'prune_cli_login' AND prune.pronargs = 0
+		WHERE ns.nspname = 'iori'`
+	if err := observer.QueryRow(ctx, observerPrivileges).Scan(&restricted); err != nil || !restricted {
+		t.Fatalf("the WAL observer has CLI session access or could not read its ACLs: %v", err)
+	}
+	for _, query := range []string{
+		"SELECT * FROM iori.cli_login_sessions",
+		"SELECT * FROM iori.cli_login_windows",
+		"SELECT iori.prune_cli_login()",
+	} {
+		var denial *pgconn.PgError
+		if _, err := observer.Exec(ctx, query); !errors.As(err, &denial) || denial.Code != "42501" {
+			t.Fatalf("WAL observer operation %q returned %v, want insufficient privilege", query, err)
+		}
+	}
+
+	assertReady := func(t *testing.T) {
+		t.Helper()
+		if got, err := store.ObserveCLILoginGrants(t.Context(), observer); err != nil || got != wantOID {
+			t.Fatalf("observed CLI grants for database OID %d, want %d with no error: %v", got, wantOID, err)
+		}
+	}
+	assertReady(t)
+	for _, change := range []struct {
+		name, apply, restore string
+	}{
+		{"table select", "REVOKE SELECT ON iori.cli_login_sessions FROM iori_runtime",
+			"GRANT SELECT ON iori.cli_login_sessions TO iori_runtime"},
+		{"schema usage", "REVOKE USAGE ON SCHEMA iori FROM iori_runtime",
+			"GRANT USAGE ON SCHEMA iori TO iori_runtime"},
+		{"prune execute", "REVOKE EXECUTE ON FUNCTION iori.prune_cli_login() FROM iori_runtime",
+			"GRANT EXECUTE ON FUNCTION iori.prune_cli_login() TO iori_runtime"},
+		{"force row security", "ALTER TABLE iori.cli_login_windows NO FORCE ROW LEVEL SECURITY",
+			"ALTER TABLE iori.cli_login_windows FORCE ROW LEVEL SECURITY"},
+		{"runtime membership", "REVOKE iori_runtime FROM iori_api",
+			"GRANT iori_runtime TO iori_api"},
+		{"prune search path", "ALTER FUNCTION iori.prune_cli_login() RESET search_path",
+			"ALTER FUNCTION iori.prune_cli_login() SET search_path = pg_catalog, pg_temp"},
+		{"public execute", "GRANT EXECUTE ON FUNCTION iori.prune_cli_login() TO PUBLIC",
+			"REVOKE EXECUTE ON FUNCTION iori.prune_cli_login() FROM PUBLIC"},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			exec(t, admin, change.apply)
+			oid, err := store.ObserveCLILoginGrants(t.Context(), observer)
+			exec(t, admin, change.restore)
+			if oid != 0 || err == nil {
+				t.Fatalf("observed altered CLI grants for database OID %d: %v", oid, err)
+			}
+			assertReady(t)
+		})
+	}
+}
+
 func sessionPostgresFixture(t *testing.T) (admin, first, second *pgxpool.Pool) {
 	t.Helper()
-	socket := os.Getenv("IORI_DL01_SOCKET")
-	if socket == "" {
-		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
-	}
-	if !filepath.IsAbs(socket) {
-		t.Fatal("requires the isolated PostgreSQL Unix socket")
-	}
+	cluster, open := sessionPostgresCluster(t)
 	const database = "iori_cli_login_storage_test"
 	const writer = "iori_cli_login_fixture_writer"
-	open := func(name, role string) *pgxpool.Pool {
-		t.Helper()
-		cfg, err := pgxpool.ParseConfig("host=/tmp port=5432 user=" + role + " dbname=" + name + " sslmode=disable")
-		if err != nil {
-			t.Fatal("could not configure the isolated PostgreSQL fixture")
-		}
-		cfg.ConnConfig.Host = socket
-		pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-		if err != nil {
-			t.Fatal("could not open the isolated PostgreSQL fixture")
-		}
-		t.Cleanup(pool.Close)
-		return pool
-	}
-	cluster := open("postgres", "iori_dl01_admin")
-	var isolated bool
-	if err := cluster.QueryRow(t.Context(), `SELECT current_setting('cluster_name') = 'iori-dl01'
-		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
-		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
-		t.Fatal("requires the isolated PostgreSQL 18 fixture")
-	}
 	if _, err := cluster.Exec(t.Context(), "CREATE DATABASE "+database); err != nil {
 		t.Fatal("could not create the isolated CLI session fixture database")
 	}
@@ -252,11 +355,38 @@ func sessionPostgresFixture(t *testing.T) (admin, first, second *pgxpool.Pool) {
 		}
 	})
 	first, second = open(database, writer), open(database, writer)
-	if err := store.CheckCLILoginRuntime(t.Context(), first); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CheckCLILoginRuntime(t.Context(), admin); err == nil {
-		t.Fatal("unrestricted PostgreSQL administrator passed CLI runtime admission")
-	}
 	return admin, first, second
+}
+
+func sessionPostgresCluster(t *testing.T) (*pgxpool.Pool, func(name, role string) *pgxpool.Pool) {
+	t.Helper()
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
+	}
+	if !filepath.IsAbs(socket) {
+		t.Fatal("requires the isolated PostgreSQL Unix socket")
+	}
+	open := func(name, role string) *pgxpool.Pool {
+		t.Helper()
+		cfg, err := pgxpool.ParseConfig("host=/tmp user=" + role + " dbname=" + name + " sslmode=disable")
+		if err != nil {
+			t.Fatal("could not configure the isolated PostgreSQL fixture")
+		}
+		cfg.ConnConfig.Host = socket
+		pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal("could not open the isolated PostgreSQL fixture")
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	cluster := open("postgres", "iori_dl01_admin")
+	var isolated bool
+	if err := cluster.QueryRow(t.Context(), `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatal("requires the isolated PostgreSQL 18 fixture")
+	}
+	return cluster, open
 }

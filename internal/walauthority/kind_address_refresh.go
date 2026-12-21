@@ -76,9 +76,9 @@ type kindBoundPools struct {
 }
 
 func (k *kindAddressRefresh) observe(ctx context.Context, a Admission, enrolled CNPGTopology, published string,
-	discoverAddress bool,
+	readiness bool,
 ) ([]StreamObservation, error) {
-	live, recheck, err := k.resolve(ctx, &a, enrolled, published, discoverAddress)
+	live, recheck, err := k.resolve(ctx, &a, enrolled, published, readiness)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +89,7 @@ func (k *kindAddressRefresh) observe(ctx context.Context, a Admission, enrolled 
 		return nil, errPostgresUnproven
 	}
 	defer k.release(bound)
-	return bound.observer.sampleStreams(ctx, a, recheck)
+	return bound.observer.sampleStreams(ctx, a, readiness, recheck)
 }
 
 func (k *kindAddressRefresh) resolve(ctx context.Context, a *Admission, enrolled CNPGTopology, published string,

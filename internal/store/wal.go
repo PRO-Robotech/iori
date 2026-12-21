@@ -46,7 +46,15 @@ var (
 	ErrWALSampleIneligible = fmt.Errorf("%w: serving primary or WAL boundary is outside the durability requirements", ErrWALUnavailable)
 )
 
+// CLILoginWALAuthority restricts the ordinary session WAL checks to a
+// controller-approved database. There is no fallback to unscoped admission.
+type CLILoginWALAuthority interface {
+	WALAuthority
+	ForCLILogin(databaseOID uint32) WALAuthority
+}
+
 type databaseSession struct {
+	databaseOID uint32
 	WALBoundary
 	backendPID       int32
 	localFlushBehind bool
@@ -75,6 +83,10 @@ type QueryRower interface {
 }
 
 func sampleSession(ctx context.Context, db QueryRower, checkLocalFlush bool) (databaseSession, error) {
+	return sampleBoundSession(ctx, db, checkLocalFlush, false)
+}
+
+func sampleBoundSession(ctx context.Context, db QueryRower, checkLocalFlush, identifyDatabase bool) (databaseSession, error) {
 	const projection = `WITH sample AS MATERIALIZED (
 		SELECT CASE WHEN NOT pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_current_wal_insert_lsn() END AS lsn
 	)
@@ -90,12 +102,18 @@ func sampleSession(ctx context.Context, db QueryRower, checkLocalFlush bool) (da
 	p := &session.Primary
 	columns := []any{&p.NodeName, &p.SystemIdentifier, &p.Timeline, &p.ServerAddress, &p.Recovery,
 		&p.SynchronousStandbyNames, &p.FSYNC, &p.FullPageWrites, &session.InsertLSN, &session.backendPID}
-	query := projection + source
+	query := projection
+	if identifyDatabase {
+		// Identify the actual connection in the same SQL statement as the
+		// primary and backend. Policy and schema are observed by the controller.
+		query += `, (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())`
+		columns = append(columns, &session.databaseOID)
+	}
 	if checkLocalFlush {
-		query = projection + localFlush + source
+		query += localFlush
 		columns = append(columns, &session.localFlushBehind)
 	}
-	err := db.QueryRow(ctx, query).Scan(columns...)
+	err := db.QueryRow(ctx, query+source).Scan(columns...)
 	if err != nil {
 		if checkLocalFlush && localFlushUnavailable(err) {
 			return sampleSession(ctx, db, false)
@@ -207,6 +225,17 @@ func WithWALLocalFlush(ctx context.Context, pool *pgxpool.Pool, authority WALAut
 	}, walConfirmation{flushLocal: true})
 }
 
+// WithCLILoginWAL binds both WAL calls to the login database before
+// running any session SQL, including expiration cleanup.
+func WithCLILoginWAL(ctx context.Context, pool *pgxpool.Pool, authority CLILoginWALAuthority, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
+	if authority == nil {
+		return ErrWALAuthorityUnavailable
+	}
+	return withWALApproval(ctx, pool, authority, pgx.ReadCommitted, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
+		return apply(tx)
+	}, walConfirmation{flushLocal: true, bindDatabase: authority.ForCLILogin})
+}
+
 // WithWALApproval also exposes the approval used by the transaction. An
 // observation spanning separate transactions can require the same approval.
 func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {
@@ -214,7 +243,8 @@ func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 }
 
 type walConfirmation struct {
-	flushLocal bool
+	bindDatabase func(uint32) WALAuthority
+	flushLocal   bool
 	// A successful read must confirm its captured WAL boundary when the
 	// transaction was opened after approving a separate preliminary sample.
 	openBeforeAcquire bool
@@ -257,9 +287,18 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		_ = tx.Rollback(cleanup)
 	}()
 
-	initial, err := sampleSession(ctx, tx, false)
+	initial, err := sampleBoundSession(ctx, tx, false, confirmation.bindDatabase != nil)
 	if err != nil {
 		return err
+	}
+	if confirmation.bindDatabase != nil {
+		if initial.databaseOID == 0 || confirmation.openBeforeAcquire {
+			return ErrWALSampleIneligible
+		}
+		authority = confirmation.bindDatabase(initial.databaseOID)
+		if authority == nil {
+			return ErrWALAuthorityUnavailable
+		}
 	}
 	if confirmation.openBeforeAcquire {
 		if initial.Primary != approval.Primary {

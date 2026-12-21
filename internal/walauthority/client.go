@@ -96,17 +96,43 @@ func New(config Config) (*Client, error) {
 	}, nil
 }
 
+// ForCLILogin uses the existing authenticated WAL transport, with a distinct
+// purpose on both messages. An ordinary WAL response cannot approve a login.
+func (c *Client) ForCLILogin(databaseOID uint32) store.WALAuthority {
+	if c == nil || databaseOID == 0 {
+		return nil
+	}
+	return cliLoginAuthority{c, strconv.FormatUint(uint64(databaseOID), 10)}
+}
+
+type cliLoginAuthority struct {
+	client *Client
+	oid    string
+}
+
+func (a cliLoginAuthority) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	return a.client.verify(ctx, wireRequest{Phase: cliOpenPhase, DatabaseOID: a.oid, Primary: wirePrimary(primary)}, 0)
+}
+
+func (a cliLoginAuthority) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	return a.client.confirm(ctx, approval, boundary, cliConfirmPhase, a.oid)
+}
+
 func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
 	return c.verify(ctx, wireRequest{Phase: openPhase, Primary: wirePrimary(primary)}, 0)
 }
 
 func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	return c.confirm(ctx, approval, boundary, confirmPhase, "")
+}
+
+func (c *Client) confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary, phase, oid string) error {
 	insert := parseLSN(boundary.InsertLSN)
 	if approval.Generation == 0 || !validWALChannel(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
 		return store.ErrWALSampleIneligible
 	}
 	_, err := c.verify(ctx, wireRequest{
-		Phase: confirmPhase, Primary: wirePrimary(boundary.Primary),
+		Phase: phase, DatabaseOID: oid, Primary: wirePrimary(boundary.Primary),
 		Generation: strconv.FormatUint(approval.Generation, 10), StandbyChannel: approval.Standby, InsertLSN: boundary.InsertLSN,
 	}, insert)
 	return err
@@ -213,7 +239,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	observed, err := time.Parse(time.RFC3339Nano, response.ObservedAt)
 	if err != nil || !utcInstant.MatchString(response.ObservedAt) || observed.Before(started.Add(-clockSkew)) ||
 		observed.After(time.Now().Add(clockSkew)) || response.Version != packet.Version || response.RequestID != packet.RequestID ||
-		response.InstallationID != packet.InstallationID || response.Phase != packet.Phase {
+		response.InstallationID != packet.InstallationID || response.Phase != packet.Phase || !response.matchesCLILogin(packet, time.Now()) {
 		return store.WALApproval{}, errInvalidResponse
 	}
 
@@ -238,7 +264,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	if primary != packet.Primary {
 		return store.WALApproval{}, errApprovalChanged
 	}
-	if packet.Phase == confirmPhase {
+	if confirmsWAL(packet.Phase) {
 		if approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel {
 			return store.WALApproval{}, errApprovalChanged
 		}

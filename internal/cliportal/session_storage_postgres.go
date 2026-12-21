@@ -24,7 +24,7 @@ const sessionStorageTimeout = 2 * time.Second
 // storage performs no schema changes and creates no additional pool.
 type postgresSessionStorage struct {
 	pool  *pgxpool.Pool
-	wal   store.WALAuthority
+	wal   store.CLILoginWALAuthority
 	scope [sha256.Size]byte
 	keys  *sessionKeys
 }
@@ -69,14 +69,15 @@ func (s *SessionStore) PruneExpired(ctx context.Context) (int64, error) {
 }
 
 func newPostgresSessionStorage(pool *pgxpool.Pool, wal store.WALAuthority, scope sessionScope, keys *sessionKeys) (*postgresSessionStorage, error) {
-	if pool == nil || wal == nil || keys == nil || keys.ciphers[keys.active] == nil {
+	login, ok := wal.(store.CLILoginWALAuthority)
+	if pool == nil || !ok || login == nil || keys == nil || keys.ciphers[keys.active] == nil {
 		return nil, errors.New("durable CLI sessions require the installed database pool, WAL authority and key ring")
 	}
 	digest, err := scope.digest()
 	if err != nil {
 		return nil, err
 	}
-	return &postgresSessionStorage{pool: pool, wal: wal, scope: digest, keys: keys}, nil
+	return &postgresSessionStorage{pool: pool, wal: login, scope: digest, keys: keys}, nil
 }
 
 func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, build func(time.Time) (*session, error)) (storedSession, error) {
@@ -105,8 +106,8 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 
 func (p *postgresSessionStorage) scopedTransaction(ctx context.Context, mode pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
 	// The OAuth ceremony is installation-scoped before a user is authenticated.
-	// Use the same WAL admission as the API, without attaching a tenant address.
-	return store.WithWALLocalFlush(ctx, p.pool, p.wal, pgx.ReadCommitted, mode, func(tx pgx.Tx) (bool, error) {
+	// A session requires both WAL admission and the current CLI grant.
+	return store.WithCLILoginWAL(ctx, p.pool, p.wal, mode, func(tx pgx.Tx) (bool, error) {
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('iori.cli_login_scope', $1, true)`, hex.EncodeToString(p.scope[:])); err != nil {
 			return false, ErrSessionUnavailable
 		}

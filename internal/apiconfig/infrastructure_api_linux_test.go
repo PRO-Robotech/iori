@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -24,8 +25,15 @@ import (
 
 func startInfrastructureAPI(t *testing.T, handler controlpull.Handler) *controlpull.Queue {
 	t.Helper()
+	// The test name plus a private TMPDIR can exceed Linux's 107-byte
+	// Unix socket path limit. Keep the private fixture name short.
+	dir, err := os.MkdirTemp("", "iori-api-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctx, cancel := context.WithCancel(t.Context())
-	socket := filepath.Join(t.TempDir(), "control", "out")
+	socket := filepath.Join(dir, "control", "out")
 	queue, err := controlpull.Listen(ctx, socket)
 	if err != nil {
 		cancel()
