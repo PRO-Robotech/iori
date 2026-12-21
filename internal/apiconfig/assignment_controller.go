@@ -270,6 +270,9 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 			Owners:  project.Owners,
 		})
 	}
+	if err := cfg.validateEffectOwnerControls(); err != nil {
+		return nil, err
+	}
 	verifier, err := cfg.Proofs.load()
 	if err != nil {
 		return nil, err
@@ -440,6 +443,27 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		Poll: poll, Run: run, Interval: cfg.PollInterval.Value(), Admission: admission,
 		DatabaseDirectory: directory, Close: closeAll,
 	}, nil
+}
+
+// Validate the complete enrollment inventory before opening any runtime dependencies.
+func (cfg assignmentControllerConfig) validateEffectOwnerControls() error {
+	for _, env := range cfg.Environments {
+		for _, owner := range env.Owners {
+			switch owner.Kind {
+			case "workloads":
+				if owner.EmbeddedWorkload == nil || owner.Control != (ReadOwner{}) {
+					return errors.New("Deployment effect owners require embeddedWorkload with no control endpoint")
+				}
+			case "jobs":
+				return errors.New("Job effect owners require accountTemplate.installationWorkload.job.native")
+			}
+		}
+	}
+	if template := cfg.AccountTemplate; template != nil && template.InstallationWorkload != nil {
+		profile := template.InstallationWorkload
+		return profile.Job.validate(profile.ClusterID, cfg.Proofs)
+	}
+	return nil
 }
 
 func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (*AssignmentControllerRuntime, error) {

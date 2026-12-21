@@ -1,0 +1,393 @@
+diff --git a/deploy/iori/templates/_assignment-bao-materials.tpl b/deploy/iori/templates/_assignment-bao-materials.tpl
+index d7a0d11a..69f4916b 100644
+--- a/deploy/iori/templates/_assignment-bao-materials.tpl
++++ b/deploy/iori/templates/_assignment-bao-materials.tpl
+@@ -76,5 +76,15 @@
+   {{- if and (kindIs "map" $scope) (kindIs "slice" (get $scope "owners")) (not (get $scope "installationWorkload")) -}}
+     {{- range $owner := $scope.owners -}}
+-      {{- if and (kindIs "map" $owner) (get $owner "control") -}}
++      {{- if not (kindIs "map" $owner) -}}
++        {{- fail "assignmentController requires an object for each owner" -}}
++      {{- end -}}
++      {{- if eq (get $owner "kind") "jobs" -}}
++        {{- fail "assignmentController Job execution requires nativeJobs on the installed controller" -}}
++      {{- end -}}
++      {{- if eq (get $owner "kind") "workloads" -}}
++        {{- if or (not (kindIs "map" (get $owner "embeddedWorkload"))) (get $owner "control") -}}
++          {{- fail "assignmentController Deployment execution requires embeddedWorkload without external control" -}}
++        {{- end -}}
++      {{- else if get $owner "control" -}}
+         {{- include "iori.assignmentExternalPeer" (dict "peer" $owner.control "purpose" "ownerControl" "prefix" $prefix) -}}
+         {{- $externalControl = true -}}
+diff --git a/deploy/iori/tests/controller_cold_start.py b/deploy/iori/tests/controller_cold_start.py
+index 03687f27..53150d96 100644
+--- a/deploy/iori/tests/controller_cold_start.py
++++ b/deploy/iori/tests/controller_cold_start.py
+@@ -166,8 +166,22 @@ class ControllerColdStartTests(unittest.TestCase):
+                 self.assertEqual(json.loads(rendered["ConfigMap"]["data"]["config.json"])[field], enrollments)
+
+-    def test_account_profile_discovers_without_exact_target_enrollments(self):
++    def test_no_http_executor_in_any_assignment_scope(self):
++        for field in ("accountTemplate", "projectTemplates", "environments"):
++            for kind, reason in (("jobs", "Job execution requires nativeJobs"),
++                                 ("workloads", "Deployment execution requires embeddedWorkload")):
++                for control in (None, {"origin": "https://owner.fixture.test"}):
++                    with self.subTest(field=field, kind=kind, control=control):
++                        owner = {"kind": kind, "targetId": "slot"}
++                        if control:
++                            owner.update(control=control, embeddedWorkload={})
++                        scope = {"owners": [owner]}
++                        self.render({**CONFIG, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal",
++                                     field: scope if field == "accountTemplate" else [scope]}, error=reason)
++
++    def test_rejects_unbound_workload_and_mixed_account_enrollments(self):
+         account = {"owners": [{"kind": "workloads", "targetId": "workloads-a", "workloadComponentId": "api"}]}
+         config = {**CONFIG, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal", "accountTemplate": account}
+-        self.assert_targets_ready(self.render(config))
++        self.render(config, error="Deployment execution requires embeddedWorkload")
++        account["owners"][0]["embeddedWorkload"] = {}
+
+         for changed in (
+diff --git a/deploy/iori/tests/controller_installation_workload.py b/deploy/iori/tests/controller_installation_workload.py
+index f1e4da69..bd66655c 100644
+--- a/deploy/iori/tests/controller_installation_workload.py
++++ b/deploy/iori/tests/controller_installation_workload.py
+@@ -720,5 +720,5 @@ class InstallationWorkloadTests(unittest.TestCase):
+         self.render(config, workload_journal=True, **preparation_inputs, error="requires exactly one of localPlan or planOwner")
+
+-    def test_ordinary_federated_profile_uses_its_own_issued_owner_control_credential(self):
++    def test_ordinary_federated_profile_rejects_an_issued_remote_execution_credential(self):
+         config = deepcopy(CONFIG)
+         del config["accountTemplate"]["installationWorkload"]
+@@ -728,10 +728,5 @@ class InstallationWorkloadTests(unittest.TestCase):
+                                    "controller-owner-control", "owner-control-ca.crt"),
+         }
+-        rendered = self.render(config)
+-        pod = rendered["Deployment"]["spec"]["template"]["spec"]
+-        self.assertEqual(self.material(rendered)["data"]["owner-control-ca.crt"], issued.EXTERNAL_CA)
+-        self.assertEqual(self.kubernetes_volume(pod)["projected"]["sources"][1:], [
+-            {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
+-        ])
++        self.render(config, error="Deployment execution requires embeddedWorkload without external control")
+
+     def test_profile_rejects_mixed_paths_and_authority(self):
+diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
+index 3208b3f8..e4417877 100644
+--- a/docs/deployment/cli.md
++++ b/docs/deployment/cli.md
+@@ -1031,5 +1031,5 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
+ ### Notes с PostgreSQL из консоли `admin`
+
+-Начните с [регистрации и входа](#регистрация-и-вход). Войдите в Iori и в Kaname для регистрации под одним пользователем с ACR 2. Для первого прохода используйте свой Account. Понадобятся предложение `postgres-small` и настроенный в комплекте пример Notes. Все команды ниже выполняйте в одной консоли `iori>`. Подставляйте полученные ID без угловых скобок. `ENV_ID` всегда обозначает исходное окружение с базой, `JOB_ENV_ID` — второе окружение с миграцией.
++Начните с [регистрации и входа](#регистрация-и-вход). Войдите в Iori и в Kaname для регистрации под одним пользователем с ACR 2. Для первого прохода используйте свой Account. Понадобится предложение `postgres-small`. Все команды ниже выполняйте в одной консоли `iori>`. Подставляйте полученные ID без угловых скобок. `ENV_ID` всегда обозначает исходное окружение с базой, `JOB_ENV_ID` — второе окружение с миграцией.
+
+ 1. Выберите проект из `get projects -o name`. Если своего проекта ещё нет, [создайте его](#создание-проекта-в-kaname). Выполните план создания приложения.
+@@ -1040,19 +1040,19 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
+    ```
+
+-   Сверьте аккаунт, проект и получателей прав. Выполните строку `app create … --confirm-grant …` из вывода. Сохраните `APP_ID` и `ENV_ID`. Выберите приложение, проверьте активное назначение поколения 1 и сохраните `CONTROLLER ID`. При `pending_barrier` повторите чтение. Для продолжения с уже созданным App нужны действующая федерация и подтверждённое пустое окружение `staging`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
++   Сверьте аккаунт, проект и получателей прав. Выполните строку `app create … --confirm-grant …` из вывода. Сохраните `APP_ID` и `ENV_ID`. Выберите приложение, проверьте активное назначение поколения 1 и сохраните `CONTROLLER ID` как `CONTROLLER_SUBJECT_ID`. При `pending_barrier` повторите чтение. Для продолжения с уже созданным App нужны действующая федерация и подтверждённое пустое окружение `staging`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
+
+    ```console
+    context use --app app/APP_ID
+    get assignment --env env/ENV_ID -o wide
++   context current -o name
+    ```
+
++   Выберите образ до сохранения заказа. Для Notes из комплекта выполните следующий блок. Для своего OCI выполните импорт и `spec render` для этапа `order` по отдельной инструкции, затем вернитесь к `apply env/ENV_ID -f order.yaml --if-empty`. Для шагов 5 и 6 используйте команды `spec render` из той же инструкции. [Свой образ из Git или OCI](#свой-образ-notes-из-git-или-oci)
++
+    ```console
+-   context current -o name
+    image import --example notes
+    spec render notes env/staging --stage order -o yaml --out-file order.yaml
+    ```
+
+-   Для собственной сборки пройдите [вариант с импортом](#свой-образ-notes-из-git-или-oci) с самого начала. Выберите образ до создания заказа.
+-
+    Генератор готовит одну заявку `notes-db` и приостановленный компонент. Выполните напечатанную команду `apply env/ENV_ID -f order.yaml --if-empty`. Получите точный `SOURCE ID` заказа и дождитесь подтверждения базы у её владельца.
+
+@@ -1107,5 +1107,5 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
+    ```console
+    database migration preview --env env/JOB_ENV_ID
+-   database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST
++   database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST -o json
+    status env/JOB_ENV_ID --revision JOB_REVISION -o wide
+    logs env/JOB_ENV_ID --source app --since 15m
+@@ -1179,7 +1179,9 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
+ ### Свой образ Notes из Git или OCI
+
+-Выберите пустое приложение и окружение [как на первом шаге](#notes-с-postgresql-из-консоли-admin). Подойдёт совместимая сборка [примера Notes](../../examples/config-secret-postgres/README.md). Контейнер должен принимать аргумент `migrate`, работать с теми же привязками и обслуживать `/readyz` на порту 8080. Сборку из Git выполняет [проектный CI](project-file.md#собрать-приложение-из-git). Для импорта нужен одиночный OCI-манифест Linux/amd64 в разрешённом реестре стенда. Путь `iori/imports/notes` занят встроенным примером. Для своего образа используйте, например, `iori/imports/notes-ci`.
++Выполните регистрацию, создайте приложение и выберите его в контексте. Дождитесь активного назначения в исходном пустом окружении `staging`. [Начало маршрута Notes](#notes-с-postgresql-из-консоли-admin)
++
++Контейнер должен принимать аргумент `migrate`, работать с привязками Notes и обслуживать `/readyz` на порту 8080. Для Git проектный CI собирает и публикует одиночный OCI-манифест Linux/amd64 в разрешённом реестре установки. Путь `iori/imports/notes` закреплён за встроенным образом. Для своего используйте, например, `iori/imports/notes-ci`. [Исходники Notes](../../examples/config-secret-postgres/README.md) · [Сборка и публикация в CI](project-file.md#собрать-приложение-из-git)
+
+-Вместо команды `image import --example notes` импортируйте закреплённый результат сборки. Для уже готового OCI начните с той же команды.
++Для образа из CI или готового OCI выполните один и тот же импорт под выбранным приложением. Подставьте `REGISTRY:PORT` из `IORI_BOOTSTRAP_REGISTRY` установки и точный digest опубликованного манифеста.
+
+ ```console
+@@ -1188,5 +1190,5 @@ image import --source REGISTRY:PORT/iori/imports/notes-ci@sha256:DIGEST -o json
+ ```
+
+-Сохраните значение `image` из ответа как `PUBLISHED_IMAGE`. Проверьте имя `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID` и тот же `sha256:DIGEST`. В шагах 1, 5 и 6 общей инструкции используйте соответственно эти команды. Между ними выполните указанные там создание заказа, регистрацию прав и запуск миграции.
++Сохраните значение `image` из ответа как `PUBLISHED_IMAGE`. Проверьте имя `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID` и тот же `sha256:DIGEST`. Выполните `order` в шаге 1 общей инструкции, примените заказ и дождитесь PostgreSQL. После выдачи прав и подготовки второго окружения выполните `migration` в шаге 5. После успешного завершения Job выполните `application` в шаге 6. Остальные команды берите из общей инструкции.
+
+ ```console
+diff --git a/docs/deployment/job-effect-owner.md b/docs/deployment/job-effect-owner.md
+index 350218c9..a6bd7427 100644
+--- a/docs/deployment/job-effect-owner.md
++++ b/docs/deployment/job-effect-owner.md
+@@ -1,5 +1,5 @@
+ # Установка владельца Job
+
+-Закреплённый чарт Kind описывает нативный профиль Job с хранилищем и admission в составе Iori. Отдельный `iori-job-effect-owner` и его SQL-контракты из архивного пакета v27 описывают внешнюю интеграцию с собственным чартом или постоянным контроллером. В ней один владелец обслуживает точную цель одного Environment, а общий admission закреплён за namespace аккаунта. Iori читает подтверждённый исход для `ReportStatus`. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
++В v79 Job запускает постоянный `iori-controller` через встроенный обработчик. Профиль `nativeJobs.enabled=true` входит в штатную установку с базами. Контроллер использует назначение из Iori API и собственные полномочия Kubernetes. Отдельного образа `iori-job-effect-owner` и управляющего Service в этом комплекте нет. Примеры внешнего протокола далее относятся к архивам v12–v78. [Установка Kind](openbao-kind.md) · [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
+
+ ## Хранение Job в едином релизе Iori
+diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
+index 8f52b4c9..3f5e6c78 100644
+--- a/docs/deployment/openbao-kind.md
++++ b/docs/deployment/openbao-kind.md
+@@ -1,7 +1,9 @@
+ # Iori и OpenBao на чистом Kind
+
+-## Профиль v78 и граница проверки
++<a id="профиль-v78-и-граница-проверки"></a>
+
+-Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. Профиль v78 с контроллерами ещё требует чистой приёмки. Не смешивайте результаты разных установок.
++## Профиль v79 и граница проверки
++
++Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. Профиль v79 с исполнением Deployment и Job внутри `iori-controller` ещё требует чистой приёмки. Не смешивайте результаты разных установок.
+
+ ## История ревизии `044eca45`
+@@ -225,5 +227,5 @@ Vector берёт сообщения из CRI и сопоставляет пут
+ Для PostgreSQL Vector принимает только диагностические сообщения разрешённых типов от экземпляра CNPG, связанного с заказом. Во входной записи проверяются контейнер, UID Pod, пользователь базы и SQLSTATE. Вместо исходного SQL, параметров и текста СУБД сохраняются код и безопасное описание ошибки. При чтении дополнительно проверяются идентификатор базы и интервал владения.
+
+-После проверки прав пользователя Iori API сам строит селекторы для VictoriaLogs и VictoriaMetrics. Для каждой выборки журналов API читает по имени единственную ConfigMap `iori-observation-registry`, сверяет её UID и проект, затем передаёт пару числовых идентификаторов хранилищу. При ошибке чтения запрос завершается без обращения к общему разделу. Право обновлять реестр остаётся у контроллера. Клиенту доступны [команды консоли](cli.md#частота-запросов-и-ошибок-http). Произвольные запросы LogsQL и MetricsQL через Iori не принимаются.
++После проверки прав пользователя Iori API сам строит селекторы для VictoriaLogs и VictoriaMetrics. Сопоставление проекта и приложения с разделом хранилища подтверждает `iori-infrastructure-controller`. Только этому контейнеру в Pod API доступен токен для чтения `iori-observation-registry`. Контроллер сверяет закреплённый UID и область запроса. Если результат недоступен, API прекращает выборку без обращения к общему разделу. Обновляет реестр `iori-controller`. Клиенту доступны [команды консоли](cli.md#частота-запросов-и-ошибок-http). Произвольные запросы LogsQL и MetricsQL через Iori не принимаются.
+
+ cert-manager выпускает `tls-victoria-logs-server` и `tls-victoria-metrics-server` для DNS-имён соответствующих Service. Vector, vmagent и Iori API используют доверие `trust-backend-servers` и проверяют имя узла. Сетевые политики ограничивают доступ к портам 9428 и 8428. Сценарий `web` проверяет ответ HTTPS, точное совпадение с записью ingress и обе серии HTTP. Для диагностики служат строки `TIMING web_observation`. Проверка kubelet и фактического поступления рядов в VMSingle входит в `verify-kind-pki.py`.
+@@ -392,5 +394,5 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+ В профиле Kind v78 включены `databaseOrder.nativeRuntime`, `databaseOrder.managedQualification` и `databaseOrder.kindWriterFence`. Восьмой сценарий `database` проверяет заказ и доступ worker к PostgreSQL. Девятый `notes` создаёт отдельное приложение и базу, сохраняет Job миграции во втором окружении до его назначения, согласует точную ревизию и проверяет завершение Job. Затем через HTTPS создаёт одну заметку, меняет версию конфигурации и откатывает приложение. Проверка требует ту же запись и тот же отпечаток содержимого, смену маркера `notes-v1 → notes-v2 → notes-v1` и прежний UID базы. После `all` обе базы остаются на стенде. Для отдельной проверки на чистом стенде используйте `--scenario database` или `--scenario notes`. [Самостоятельное развёртывание Notes](cli.md)
+
+-Новый пользователь создаёт заказ `notes-db`, читает его через `get databases` и `describe database/SOURCE_ID`, дожидается свежего ответа владельца и проверяет привязку Kaname по ID. Следующая ревизия получает две ссылки одной версии. Приёмка проверяет итоги запуска единственного init-контейнера, неизменность ServiceAccount, сетевое правило для primary, точное DNS-имя сертификата базы, готовность worker и свежие измерения CPU и памяти через `top`. Worker проверяет формат URL и CA и удаляет их из окружения перед запуском пробы. Запись и чтение прикладных данных требуют отдельной проверки с SQL-клиентом. [Повторить заказ в консоли](project-file.md#порядок-действий-в-консоли-admin)
++Новый пользователь создаёт заказ `notes-db`, читает его через `get databases` и `describe database/SOURCE_ID`, дожидается свежего ответа владельца и проверяет привязку Kaname по ID. Следующая ревизия получает две ссылки одной версии. Приёмка проверяет итоги запуска единственного init-контейнера, неизменность ServiceAccount, сетевое правило для primary, точное DNS-имя сертификата базы, готовность worker и свежие измерения CPU и памяти через `top`. Worker проверяет формат URL и CA и удаляет их из окружения перед запуском пробы. Запись и чтение прикладных данных требуют отдельной проверки с SQL-клиентом. [Повторить заказ в консоли](project-file.md#проверка-заказа-postgresql-с-alpine)
+
+ По контракту первый запрос PostgreSQL может входить в первую декларацию. [Проверка перед назначением](../product/production/readiness.md#первый-заказ-в-пустом-окружении-в-v67) должна подтвердить регистрацию окружения и его родителей в Kaname, состояние основной БД, WAL и готовность провайдера. У приложения в этот момент может ещё не быть Pod и собственной роли PostgreSQL.
+diff --git a/docs/deployment/platform.md b/docs/deployment/platform.md
+index 0fcc56fa..64287115 100644
+--- a/docs/deployment/platform.md
++++ b/docs/deployment/platform.md
+@@ -467,4 +467,6 @@ Iori резервирует шаг Plan только после того, как
+ ### Внешний исполнитель Deployment D6
+
++**Архивные форматы v11–v78.** Ниже до раздела об установке контроллера описан прежний протокол. В v79 отсутствуют отдельные процессы `iori-workload-effect-owner` и `iori-job-effect-owner`. В штатной установке `iori-controller` читает назначения из Iori API, ведёт журнал на PVC и исполняет Deployment и Job в своём цикле сверки. Сертификаты внешнего управляющего сервиса для этого не нужны. Состав работающей установки показан в [профиле контроллера](../../deploy/iori/files/kind/assignment-controller.yaml).
++
+ Внешний исполнитель описывает контракт площадки. Для него нужна поставка с непрерывной сверкой Deployment и отдельная база PostgreSQL с авторитетным primary, синхронной копией и владельцем WAL. `contracts/workload-fence.sql` задаёт схему, а логин `iori_workload_fence_runtime` получает `EXECUTE` на `pg_catalog.pg_control_system()`. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.
+
+@@ -504,5 +506,5 @@ Iori резервирует шаг Plan только после того, как
+ ### Установить контроллер базового назначения
+
+-`iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. После открытия ограждений контроллер может применять обычные Deployment, запускать Job и первично публиковать HTTPS-пул через явно назначенных владельцев. Последующие переключения HTTPS-пула, trusted-build и подтверждение готовности приложения используют отдельные протоколы площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
++`iori-controller` получает назначение и точную ревизию по приватному gRPC Iori. До работы с Kubernetes он проверяет границы назначения и состояние ограждений. Создание, обновление и повторный запуск Deployment и Job выполняются в цикле сверки. Для них нет сетевого `POST /v2/control`. Встроенный обработчик сверяет UID namespace, ServiceAccount и объекта Kubernetes при выполнении операции. Запуск API, SQL-мигратора и пользовательского контейнера не требует такого доступа. [Конфигурация](../../internal/apiconfig/assignment_controller.go) · [Deployment](../../internal/apiconfig/assignment_embedded_workload.go) · [Job](../../internal/apiconfig/assignment_native_job.go)
+
+ В штатном Kind Deployment контроллера, проекции материалов, сетевой доступ и хранилище журнала создаёт закреплённый чарт. Контроллер читает профиль под `/var/run/iori/controller`. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон контроллера](../../deploy/iori/templates/assignment-controller.yaml)
+@@ -513,7 +515,7 @@ Iori резервирует шаг Plan только после того, как
+ | `iori` | Точные `controllerId`, `accountId`, `privateAudience`, абсолютный `bearerFile` и `connection` с `origin`, `peerUri` и `tls` с полями `caFile`, `certificateFile` и `keyFile`. |
+ | `proofs` | `audience` и `keys` с открытыми ключами Ed25519 в формате `runtime.assignmentProof`. Установите точные области `kind/targetId/fenced_at_owner` по составу ограждений. |
+-| `environments` | Для каждого окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId` и всех `owners` с `kind`, `targetId` и `control` в формате `iori.connection`. Выделите каждому владельцу отдельные origin и серверное и клиентское SPIFFE-удостоверения. |
++| `environments` | Для фиксированного окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId`. Для Deployment нужен `embeddedWorkload` с начальным слотом. Для автоматического обнаружения новых аккаунтов, приложений и Job используйте поставляемый профиль `accountTemplate.installationWorkload`. |
+
+-Для обычного Deployment укажите у соответствующего владельца `kind: workloads` и `workloadComponentId` из утверждённой спецификации. Владелец сверяет этот компонент с установленным профилем до рендера и применения. Укажите его ровно у одного владельца в Environment. Контроллер перечитывает открытые ограждения и точную ревизию при каждом проходе. Он сохраняет параметры команды до отправки и при повторе использует ту же команду. Для workload, которым управляет HTTPS-роллаут, оставьте это поле пустым.
++Владелец `kind: workloads` указывает `workloadComponentId` из утверждённой спецификации. Удалённый `control` отклоняется даже при наличии выданного клиентского сертификата. Контроллер сохраняет команду до вызова Kubernetes и при восстановлении сверяет её с текущим назначением. Старые шаблоны с отдельным исполнителем необходимо заменить штатным профилем. Для Job штатный чарт подставляет `installationWorkload.job.native` при `nativeJobs.enabled=true`. Прямое перечисление `kind: jobs` или внешнего `job.control` не поддерживается.
+
+ Если подтверждение Deployment потерялось и незавершённая команда удерживает проверку ограждения, контроллер снова подтверждает ту же ревизию в Iori и передаёт владельцу сохранённую команду через `recover`. Владелец завершает только существующую запись журнала по наблюдаемому состоянию Kubernetes. Неопределённый результат удерживает проверку закрытой. Перед продолжением контроллер перечитывает всю группу владельцев. Обновляйте контроллер и владельца workloads совместно для этого протокола.
+@@ -903,5 +905,5 @@ API ограничивает чтение кандидатов сетевыми
+ ### Подготовить внешний журнал Job
+
+-Начиная с v12 пакет включает `iori-job-effect-owner`, `contracts/job-ledger.sql` и `contracts/job-outcomes.sql`. В v26 добавлен `contracts/job-fence-dispatch.sql`, в v27 добавлен `contracts/job-pod-attempts.sql`. [Порядок применения контрактов, настройка mTLS и регистрация webhook](job-effect-owner.md)
++Пакеты v12–v78 содержали отдельный `iori-job-effect-owner`. Начиная с v79 исполнитель встроен в `iori-controller`. Контракты `job-ledger.sql`, `job-outcomes.sql`, `job-fence-dispatch.sql` и `job-pod-attempts.sql` остались в поставке. Чарт подготавливает их для CNPG. [Профиль Job](job-effect-owner.md)
+
+ Для изолированной проверки журнала создайте отдельную PostgreSQL-базу UTF-8 с тем же типом подтверждения WAL, который применяет владелец эффектов. Администратор создаёт `iori_job_ledger_runtime` как ограниченную `NOLOGIN`-роль, выдаёт её отдельному login и разрешает вызов `pg_catalog.pg_control_system()` для снятия границы WAL. От имени владельца схемы примените SQL-файлы из проверенного пакета в порядке, указанном в инструкции владельца Job. Исполнитель подключается к primary под runtime-ролью с проверкой TLS. Резерв и закрытие имени между контроллерами должны использовать один этот журнал, включая предыдущие поколения. [Порядок применения SQL](job-effect-owner.md#подготовить-хранение-и-удостоверения)
+diff --git a/docs/deployment/project-file.md b/docs/deployment/project-file.md
+index 539be9a0..53aa5c8d 100644
+--- a/docs/deployment/project-file.md
++++ b/docs/deployment/project-file.md
+@@ -3,4 +3,6 @@
+ [`iori.yaml`](../../examples/config-secret-postgres/iori.yaml) лежит рядом с исходниками примера. Он описывает желаемое состояние одного Environment. CLI передаёт декларацию в `ValidateSpec` и `ReplaceSpec` по существующему JSON API. Образ закрепляется digest. В Git хранятся имена переменных, ссылки на точные версии и параметры запуска. Config, Secret и строка подключения доставляются из OpenBao в процесс под допуском его Kubernetes ServiceAccount. Исходники приложения определяют, как использовать эти значения.
+
++Для первого запуска Notes на установленном Kind возьмите CLI из того же комплекта. Инструкция ведёт от регистрации нового пользователя через заказ PostgreSQL и миграцию до записи и чтения заметки по HTTPS. Файл `iori.yaml` показывает структуру рабочей ревизии после миграции. [Маршрут Notes в консоли `admin`](cli.md#notes-с-postgresql-из-консоли-admin)
++
+ ## Как устроено у других платформ
+
+@@ -27,5 +29,9 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
+ ```
+
+-Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. В профиле с прямым доступом к реестру передайте выданный `IMAGE_REF` в декларацию. В Kind опубликуйте в `IMAGE_REPOSITORY=REGISTRY:PORT/iori/imports/notes-ci` разрешённого реестра сборки. В консоли `admin` передайте `IMAGE_REF` в `image import --source IMAGE_REF -o json`, затем используйте поле `image` из ответа для [всех трёх этапов Notes](cli.md#свой-образ-notes-из-git-или-oci). Для профиля `trusted-build` дополнительно требуется аттестация происхождения. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
++Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. Для профиля `trusted-build` дополнительно требуется аттестация происхождения. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
++
++Для Kind укажите `IMAGE_REPOSITORY="$IORI_BOOTSTRAP_REGISTRY/iori/imports/notes-ci"`, взяв адрес разрешённого реестра из входов установки. Проектный CI публикует в нём одиночный OCI-манифест Linux/amd64. После выбора приложения в `admin` подставьте `IMAGE_REF` из CI в `image import --source IMAGE_REF -o json`. Если OCI уже опубликован, начните с импорта его ссылки по digest. Передайте поле `image` из ответа как `--image` на всех трёх этапах Notes, начиная с `order` в пустом окружении. [Входы установки Kind](openbao-kind.md#входы-установки) · [Свой образ Notes в консоли `admin`](cli.md#свой-образ-notes-из-git-или-oci)
++
++Профиль с прямым доступом к реестру принимает `IMAGE_REF` из CI в декларации. Токен приложения, пароль PostgreSQL и CA предоставляются при запуске.
+
+ По умолчанию сборщик подписывает digest ключом издателя и проверяет подпись тем же закреплённым открытым ключом, который получает Kyverno. Для площадки с собственным контуром Sigstore задайте оба пути `IORI_IMAGE_SIGNING_CONFIG` и `IORI_IMAGE_TRUSTED_ROOT`. Эта пара добавляет проверки площадки при подписи и проверке опубликованного артефакта. [Настройка собственного контура Sigstore](https://docs.sigstore.dev/cosign/system_config/custom_components/)
+@@ -70,13 +76,13 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
+ Для PostgreSQL выбран CloudNativePG `v1.31.0`. Он поддерживает декларативные `Cluster`, `Database` и `DatabaseRole`, стабильный endpoint записи, failover, TLS, PgBouncer и восстановление через резервные копии и WAL. Альтернатива Percona также поддерживает failover и PITR с pgBackRest. Для этого сценария решающими стали декларативные роли и БД в CNPG и понятные отдельные профили подключения. [Релиз CNPG](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0) · [Документация CNPG](https://cloudnative-pg.io/docs/1.31/) · [Percona PostgreSQL Operator](https://docs.percona.com/percona-operator-for-postgresql/latest/features.html)
+
+-### Порядок действий в консоли admin
++### Проверка заказа PostgreSQL с Alpine
+
+-Выполните [вход и регистрацию окружения](cli.md#работа-через-iori-admin-0). Выберите пустое назначенное окружение. Подставьте его ID, ID приложения и полученную через `image import` ссылку `PUBLISHED_IMAGE` с digest. Для первой проверки используется Alpine с `/bin/sleep`. Завершите ввод файла отдельной точкой.
++Для диагностики заказа PostgreSQL используйте отдельное пустое назначенное окружение, например `db-check`. Войдите в `admin` и импортируйте Alpine в выбранное приложение. Подставьте ID окружения, ID приложения и ссылку `PUBLISHED_IMAGE` из ответа `image import`. Завершите ввод файла отдельной точкой. [Вход через `admin`](cli.md#работа-через-iori-admin-0) · [Образ Alpine для worker](cli.md#первый-запуск-worker-в-kind)
+
+ ```text
+-put order.yaml
++put postgres-check.yaml
+ schemaVersion: "2"
+ databaseRequests:
+-  - id: notes-db
++  - id: db-check
+     class: postgres-small
+ components:
+@@ -88,10 +94,10 @@ components:
+     args: {values: ["3600"]}
+ .
+-spec validate --env ENV_ID --spec order.yaml
+-apply env/ENV_ID -f order.yaml --if-empty --intent-file order.intent.json
++spec validate --env ENV_ID --spec postgres-check.yaml
++apply env/ENV_ID -f postgres-check.yaml --if-empty --intent-file postgres-check.intent.json
+ get databases --env env/ENV_ID
+ ```
+
+-Продолжайте только при `valid: true` и успешной записи. Сохраните номер ревизии как `ORDER_REVISION`. В результате `get` найдите строку с `REQUEST ID` равным `notes-db` и классом `postgres-small`. Скопируйте `SOURCE ID` целиком, включая префикс `db-`. Для добавления заявки Kaname проверяет право `requestdatabase` именно на это окружение. Сохраняйте все принятые заявки при каждой замене декларации.
++Продолжайте только при `valid: true` и успешной записи. Сохраните номер ревизии как `ORDER_REVISION`. В результате `get` найдите строку с `REQUEST ID` равным `db-check` и классом `postgres-small`. Скопируйте `SOURCE ID` целиком, включая префикс `db-`. Для добавления заявки Kaname проверяет право `requestdatabase` именно на это окружение. Сохраняйте все принятые заявки при каждой замене декларации.
+
+ ```text
+@@ -136,22 +142,7 @@ top env/ENV_ID --resources
+ Для клиентского соединения с PostgreSQL используется общий корень OpenBao. Контроллер заказывает в `prt-cnpg` сертификат через namespaced Issuer `bao-iori-cnpg-tenant-server`. cert-manager выпускает серверный сертификат для одного имени `CLUSTER-rw.prt-cnpg.svc`. CNPG использует публичную цепочку из `iori-cnpg-server-ca` и свой Secret `CLUSTER-server-tls`. Пароль приложения и закрытые ключи отсутствуют в декларации. Клиент проверяет цепочку и имя сервиса с `sslmode=verify-full`.
+
+-## Подать значения и выполнить деплой
++## Рабочая декларация Notes
+
+-Подготовьте `CONFIG_VALUES` и `SECRET_VALUES` как защищённые JSON-файлы вне репозитория. Config содержит строковый ключ `marker`. Secret содержит случайный токен в `write_token`. Возьмите точные ID и версии из квитанций и дождитесь подтверждения регистрации.
+-
+-```bash
+-iori config create --env "$ENV_ID" --name notes-config --values-file "$CONFIG_VALUES"
+-iori secret create --env "$ENV_ID" --name notes-writer --values-file "$SECRET_VALUES"
+-```
+-
+-Пример [«Заметки»](../../examples/config-secret-postgres/README.md#миграция-из-образа-приложения) содержит отдельную команду `notes migrate` в образе приложения. Она подготавливает таблицу и индекс от имени краткосрочного миграционного логина. В рабочем процессе роль `iori_example_app` имеет только `SELECT` и `INSERT` на таблицу заметок. Перед запуском HTTP-компонента требуется успешное завершение миграции. Самостоятельный запуск через Kind пока требует подтверждения выдачи и отзыва миграционного доступа. Для отдельной базы разработки используйте локальный вариант из инструкции примера.
+-
+-В копии `iori.yaml` укажите `IMAGE_REF` и точные ссылки. Для управляемого HTTPS в Kind сохраните один активный компонент `app` с типом `web` и без поля `route`. Параметры входящего HTTPS контроллер сверяет [через API](openbao-bootstrap-calls.md#когда-контроллер-https-меняет-openbao). `APP_MARKER` берёт `marker` из Config, `APP_WRITE_TOKEN` берёт `write_token` из Secret. Обе привязки базы используют одну опубликованную версию с ключами `dsn` и `ca`. Значения передаются процессу через штатный launcher.
+-
+-```bash
+-iori spec validate --env "$ENV_ID" --spec iori.yaml
+-iori deploy --env "$ENV_ID" --spec iori.yaml --intent-file "$DEPLOY_INTENT" \
+-  --wait --timeout 10m
+-```
++Для Notes сохраните заказ, созданный на этапе `order` инструкции CLI. После успешного завершения Job миграции перейдите к этапу `application` в исходном окружении. Генератор сохраняет заявку PostgreSQL и закрепляет версии Config, Secret и обеих привязок базы. Компонент `app` типа `web` получает управляемый HTTPS в Kind при отсутствии поля `route`. [Деплой Notes и проверка по HTTPS](cli.md#notes-с-postgresql-из-консоли-admin)
+
+-По адресу приложения вызовите `/readyz`. Анонимная запись в `/notes` должна быть отклонена. Вызовите `POST /notes` с токеном и прочитайте выданный ID через `GET /notes/{id}`. Проверьте метку Config в ответе. После перезапуска Pod повторите чтение того же ID. Сохранённая заметка подтверждает запись в PostgreSQL и её независимость от Pod. Подробные команды приведены в [README примера](../../examples/config-secret-postgres/README.md).
++Для изменения готовой ревизии начните со `spec export env/ENV_ID`. Сохраните заявку и четыре привязки, поменяйте нужное поле и примените декларацию с `--if-revision` экспортированной ревизии. После выкладки проверьте ту же заметку по сохранённому `noteRef`. [Проверка заметки из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
+diff --git a/docs/product/production/implementation.md b/docs/product/production/implementation.md
+index ea200a58..015a0510 100644
+--- a/docs/product/production/implementation.md
++++ b/docs/product/production/implementation.md
+@@ -222,4 +222,6 @@ M06 хранит последний зарезервированный номе
+ ## 7. Целевая поставка Iori
+
++**Исполнение Deployment и Job.** В формате v79 обработчики работают в `iori-controller`. Они получают назначение из центрального API. Контроллер хранит журнал и повторно находит незавершённую работу после запуска. Архивные сетевые исполнители из v78 исключены. Контракты SQL, проверка назначения, UID и подтверждение WAL сохранены.
++
+ **Граница ответственности.** Установочное состояние задаёт Helm. После установки только контроллеры сверяют инфраструктуру с декларацией, устраняют расхождения и публикуют результат через центральные API. Контроллеры не вызывают друг друга. Обычные процессы, включая API, прокси, миграторы и init-контейнеры приложений, пользуются подготовленными подключениями и опубликованными результатами. Они не опрашивают Kubernetes для подтверждения сетевых политик, готовности сервисов, размещения или состава реплик. Они не проверяют конфигурацию OpenBao, установку ролей и выдачу прав в PostgreSQL. Они не меняют политики и не исправляют установку при запуске. Аутентификация соединения, авторизация запроса и подтверждение WAL для конкретной операции сохраняются. При недоступности подготовленного ресурса процесс возвращает ошибку операции.
+
+diff --git a/docs/product/production/quality.md b/docs/product/production/quality.md
+index 997d53a1..bb16e10a 100644
+--- a/docs/product/production/quality.md
++++ b/docs/product/production/quality.md
+@@ -7,4 +7,6 @@
+ ### Проверка границы между приложением и контроллером
+
++В формате v79 проверить отсутствие внешних исполнителей Deployment и Job в описи, SBOM и на диске. Повторное добавление образа с пересчитанными суммами должно отклоняться. Проверить отказ при удалённом `control` в Environment, шаблоне проекта и аккаунта до открытия сетевого подключения. Убедиться, что штатное обнаружение аккаунта, сверка UID, отказ при потере назначения и повторная обработка незавершённой команды работают внутри контроллера. Для старых форматов отдельно проверить неизменность их состава.
++
+ 1. Проверьте штатный и частичный профили с [тестами полномочий](../../../scripts/test-kind-state-ownership.py). API, SQL-мигратор, сервер Kaname и мигратор модели не получают токен для чтения объектов Kubernetes. В общем Pod проверяйте каждый контейнер отдельно. У прокси с проверкой личности допускается только требуемый для неё доступ TokenReview.
+ 2. Проверьте исходники и образ Kaname по [закреплённым патчам](../../../scripts/test-kind-kaname-oci.py). Подтвердите по аудиту OpenBao, что при запуске сервера не было запросов чтения ключа почтовых кодов от Kaname. Затем пройдите регистрацию, доставку и подтверждение кода. При недоступном ключе код не должен быть выдан. Не сохраняйте значения ключей и токенов в протоколе.
+diff --git a/docs/product/production/readiness.md b/docs/product/production/readiness.md
+index eef7aa58..9b0518d9 100644
+--- a/docs/product/production/readiness.md
++++ b/docs/product/production/readiness.md
+@@ -3,4 +3,6 @@
+ **Выпуск закрыт.** На 21 декабря 2026 года последний чистый Kind с `9303d6ff` прошёл первые семь из одиннадцати установок. Готовы 18 Pod без перезапусков, 29 Certificate и 29 Bundle. Установка остановлена до релиза Kyverno. До Kaname, Iori и нового пользовательского сеанса на этом стенде ещё не дошли. Эти результаты относятся только к `9303d6ff`.
+
++Промежуточный `0d056ef2` прошёл 392 проверки архивов. Две сборки с пустыми кешами совпали с исходным комплектом из 578 файлов. Бинарный файл Notes, собранный из отдельного дерева Git, совпал с файлом из OCI комплекта. Внешние HTTP-исполнители Job и Deployment в этом архиве не отвечали требованиям к управлению кластером. Для v79 предстоит повторная приёмка на одном коммите.
++
+ Для `f5f727e4` две повторные сборки с пустым кешем компилятора побайтово совпали с исходным архивом из 577 файлов по описи. Пройдены 392 теста упаковки. [Независимая проверка](reviews.md#проверка-запуска-kaname-и-отдельных-профилей-postgresql) выявила дополнительные проверки инфраструктуры при старте. После их удаления нужны новая сборка, чистая установка всех релизов и приёмка из Pod `admin` на том же коммите. Критерии проверки приведены в [плане](quality.md#проверка-границы-между-приложением-и-контроллером).
+
+diff --git a/docs/product/production/reviews.md b/docs/product/production/reviews.md
+index 62fe2db9..defcb40a 100644
+--- a/docs/product/production/reviews.md
++++ b/docs/product/production/reviews.md
+@@ -1,4 +1,8 @@
+ # Iori production v1 — журнал независимой проверки
+
++## Граница сетевого исполнения Deployment и Job
++
++В `0d056ef2` независимая проверка проследила от `POST /v2/control` до изменения Deployment и создания Job. Отдельные процессы обслуживали RPC без самостоятельной сверки после перезапуска. Штатный чарт уже использовал локальные обработчики. Для v79 закрыты обе точки входа, удалены образы, запрещена привязка внешнего управляющего адреса. Подтверждение конкретного назначения и UID внутри `iori-controller` остаётся обязательным. Маршрутные журналы и снимки хранятся в PostgreSQL и не выполняют этих записей в Kubernetes. Проверка исходников не подтверждает готовность стенда.
++
+ ## Проверка запуска Kaname и отдельных профилей PostgreSQL
+
+diff --git a/examples/config-secret-postgres/README.md b/examples/config-secret-postgres/README.md
+index 4efb544d..5b37780c 100644
+--- a/examples/config-secret-postgres/README.md
++++ b/examples/config-secret-postgres/README.md
+@@ -3,4 +3,6 @@
+ Минимальное Go-приложение хранит заметки в PostgreSQL. Значение Config видно в `/readyz` и ответах чтения. Для создания заметки требуется отдельный Secret. После перезапуска ранее выданный ID указывает на ту же запись в базе.
+
++Для первого запуска на установленном Kind возьмите CLI из того же комплекта. Пройдите регистрацию, заказ базы, миграцию и выкладку по одной инструкции. [Маршрут Notes в консоли `admin`](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin)
++
+ ## Настройки приложения
+
+@@ -27,5 +29,7 @@ URI имеет вид `postgresql://iori_example_app:<password>@<postgres-host>:
+ Транзакция блокирует одновременное изменение версии, применяет встроенный SQL и сохраняет SHA-256 в `iori_example.notes_migrations`. При повторе команда сверяет SHA-256, проверяет свои таблицы, индекс и прямые права, выданные миграционной ролью на эти таблицы. Изменение уже применённого SQL останавливает миграцию. Откат транзакции при ошибке сохраняет прежние данные. Состояние PostgreSQL и полномочия ролей на уровне базы и схемы проверяет контроллер платформы. После успешного завершения процесс возвращает код 0. [SQL миграции](migrations/001_notes.sql)
+
+-Автоматическую выдачу и отзыв временного логина в Kind ещё нужно подтвердить сквозным прогоном. Для проверки в изолированном PostgreSQL укажите в `IORI_NOTES_POSTGRES_BIN` каталог серверных программ PostgreSQL 18 и выполните `go test -race -count=1 -v .` из каталога примера. Для полного прогона требуется PostgreSQL. Короткий прогон `go test -short .` выполняет проверки без сервера. `TestMigrationAndHTTPPostgres` создаёт временный сервер с TLS и проверяет параллельные попытки, повтор после записи, откат при нарушении прав миграции, эффективные права рабочего логина и восстановление готовности после возврата доступа к таблице.
++В Kind CLI согласует точную ревизию Job для заказанной базы, а платформа предоставляет временный миграционный логин. [Подтверждение миграции в консоли](../../docs/deployment/cli.md#подтверждение-миграции-postgresql)
++
++Для проверки в изолированном PostgreSQL укажите в `IORI_NOTES_POSTGRES_BIN` каталог серверных программ PostgreSQL 18 и выполните `go test -race -count=1 -v .` из каталога примера. Для полного прогона требуется PostgreSQL. Короткий прогон `go test -short .` выполняет проверки без сервера. `TestMigrationAndHTTPPostgres` создаёт временный сервер с TLS и проверяет параллельные попытки, повтор после записи, откат при нарушении прав миграции, эффективные права рабочего логина и восстановление готовности после возврата доступа к таблице.
+
+ ### Отдельная локальная база для разработки
+@@ -46,5 +50,5 @@ GRANT USAGE ON SCHEMA iori_example TO iori_example_app;
+ Используйте этот каталог как корень Git-проекта. [Dockerfile](Dockerfile) закрепляет сборщик Go 1.26.12 для Linux/amd64. После загрузки зависимостей компиляция проходит без сети. Итоговый образ содержит один исполняемый файл `/iori-notes` под UID и GID 65532. Важно сохранить `ENTRYPOINT` при изменении рецепта. Iori передаёт Job только аргумент `migrate`.
+
+-Опубликуйте одиночный манифест в разрешённом реестре `REGISTRY:PORT/iori/imports/notes-ci`. Сохраните адрес с `@sha256:…`. Выполните `image import --source SOURCE_IMAGE -o json` под выбранным приложением. Для стадий `order`, `migration` и `application` передайте в `spec render notes` один и тот же `--image` из поля `image` ответа. Путь `iori/imports/notes` зарезервирован встроенным примером.
++Проектный CI публикует одиночный манифест Linux/amd64 в разрешённом реестре, например по пути `REGISTRY:PORT/iori/imports/notes-ci`. Сохраните ссылку с `@sha256:…`. После публикации или при наличии готового OCI выберите приложение в консоли `admin` и начните с импорта. Поле `image` из ответа служит входом `--image` для всех стадий, начиная с заказа базы. [Сборка и публикация в CI](../../docs/deployment/project-file.md#собрать-приложение-из-git) · [Импорт и развёртывание своего образа](../../docs/deployment/cli.md#свой-образ-notes-из-git-или-oci)
+
+ ## Запуск
+@@ -70,11 +74,9 @@ curl -fsS "$origin/notes/$id"
+ ## Декларация проекта Iori
+
+-[Файл `iori.yaml`](iori.yaml) задаёт образ, веб-компонент с автоматическим HTTPS, проверку готовности, заявку на PostgreSQL и точные ссылки на Config, Secret и подключение к базе. Для заказа, установки CloudNativePG, публикации ссылки и проверки сохранения заметки пройдите [инструкцию по развёртыванию](../../docs/deployment/project-file.md).
++Файл показывает структуру рабочей ревизии после заказа PostgreSQL и успешной миграции. В нём заданы образ, веб-компонент с автоматическим HTTPS, проверка готовности, заявка на PostgreSQL и привязки Config, Secret и базы. Консоль формирует декларацию с фактическими ссылками на этапе `application`. [Пример `iori.yaml`](iori.yaml)
+
+ ## Проверка из консоли Iori
+
+-В [консоли admin](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin) сначала закажите PostgreSQL через `spec render notes env/staging --stage order`. После подтверждения доступа создайте в том же приложении отдельное пустое окружение `migration`. До его первого назначения выполните `spec render notes env/migration --stage migration --database-env env/staging --out-file migration.yaml`. Сохраните Job через `apply` с `--if-empty` без ожидания. Выполните показанные команды `env assign`, `get assignment` и `database migration preview`. Сверьте цель, подтвердите её через `database migration approve` и дождитесь завершения Job. Вернитесь к `staging` и подготовьте рабочую декларацию командой `spec render notes env/staging --stage application` с идентификаторами Config и Secret. Файл `iori.yaml` показывает структуру рабочей декларации. Для первого заказа нужен этап `order`.
+-
+-После успешной миграции выполните `logs env/JOB_ENV_ID --source app --since 15m` в консоли admin. Подставьте ID окружения миграции. Строка `iori-notes migration committed` появляется после фиксации транзакции. При ошибке проверьте `status env/JOB_ENV_ID -o wide` и `get events --for env/JOB_ENV_ID -o wide`.
++Завершите управляемую миграцию и примените рабочую декларацию в исходном окружении. Для проверки ниже возьмите ID этого окружения из квитанции `apply`. [Порядок запуска Notes в CLI](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin)
+
+ В штатном профиле Kind компонент `app` с типом `web` получает внутренний HTTPS-адрес автоматически. В YAML поле `route` должно отсутствовать. TLS выпускает cert-manager через OpenBao. Дождитесь готовности ревизии и проверьте адрес командой `describe env/ENVIRONMENT_ID`.
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index 0b07d443..3b334960 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -144,4 +144,5 @@ RENDERABLE_IMAGES = {
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
++    79: (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}) | {"iori-admin", "iori-notes"},
+ }
+ V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+@@ -206,4 +207,5 @@ NATIVE_COMPONENTS = {
+     77: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     78: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    79: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532

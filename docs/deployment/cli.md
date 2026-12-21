@@ -1030,7 +1030,7 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
 
 ### Notes с PostgreSQL из консоли `admin`
 
-Начните с [регистрации и входа](#регистрация-и-вход). Войдите в Iori и в Kaname для регистрации под одним пользователем с ACR 2. Для первого прохода используйте свой Account. Понадобятся предложение `postgres-small` и настроенный в комплекте пример Notes. Все команды ниже выполняйте в одной консоли `iori>`. Подставляйте полученные ID без угловых скобок. `ENV_ID` всегда обозначает исходное окружение с базой, `JOB_ENV_ID` — второе окружение с миграцией.
+Начните с [регистрации и входа](#регистрация-и-вход). Войдите в Iori и в Kaname для регистрации под одним пользователем с ACR 2. Для первого прохода используйте свой Account. Понадобится предложение `postgres-small`. Все команды ниже выполняйте в одной консоли `iori>`. Подставляйте полученные ID без угловых скобок. `ENV_ID` всегда обозначает исходное окружение с базой, `JOB_ENV_ID` — второе окружение с миграцией.
 
 1. Выберите проект из `get projects -o name`. Если своего проекта ещё нет, [создайте его](#создание-проекта-в-kaname). Выполните план создания приложения.
 
@@ -1039,20 +1039,20 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    app create --name notes --env-name staging --plan
    ```
 
-   Сверьте аккаунт, проект и получателей прав. Выполните строку `app create … --confirm-grant …` из вывода. Сохраните `APP_ID` и `ENV_ID`. Выберите приложение, проверьте активное назначение поколения 1 и сохраните `CONTROLLER ID`. При `pending_barrier` повторите чтение. Для продолжения с уже созданным App нужны действующая федерация и подтверждённое пустое окружение `staging`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
+   Сверьте аккаунт, проект и получателей прав. Выполните строку `app create … --confirm-grant …` из вывода. Сохраните `APP_ID` и `ENV_ID`. Выберите приложение, проверьте активное назначение поколения 1 и сохраните `CONTROLLER ID` как `CONTROLLER_SUBJECT_ID`. При `pending_barrier` повторите чтение. Для продолжения с уже созданным App нужны действующая федерация и подтверждённое пустое окружение `staging`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
 
    ```console
    context use --app app/APP_ID
    get assignment --env env/ENV_ID -o wide
+   context current -o name
    ```
 
+   Выберите образ до сохранения заказа. Для Notes из комплекта выполните следующий блок. Для своего OCI выполните импорт и `spec render` для этапа `order` по отдельной инструкции, затем вернитесь к `apply env/ENV_ID -f order.yaml --if-empty`. Для шагов 5 и 6 используйте команды `spec render` из той же инструкции. [Свой образ из Git или OCI](#свой-образ-notes-из-git-или-oci)
+
    ```console
-   context current -o name
    image import --example notes
    spec render notes env/staging --stage order -o yaml --out-file order.yaml
    ```
-
-   Для собственной сборки пройдите [вариант с импортом](#свой-образ-notes-из-git-или-oci) с самого начала. Выберите образ до создания заказа.
 
    Генератор готовит одну заявку `notes-db` и приостановленный компонент. Выполните напечатанную команду `apply env/ENV_ID -f order.yaml --if-empty`. Получите точный `SOURCE ID` заказа и дождитесь подтверждения базы у её владельца.
 
@@ -1106,7 +1106,7 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
 
    ```console
    database migration preview --env env/JOB_ENV_ID
-   database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST
+   database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST -o json
    status env/JOB_ENV_ID --revision JOB_REVISION -o wide
    logs env/JOB_ENV_ID --source app --since 15m
    ```
@@ -1178,16 +1178,18 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
 
 ### Свой образ Notes из Git или OCI
 
-Выберите пустое приложение и окружение [как на первом шаге](#notes-с-postgresql-из-консоли-admin). Подойдёт совместимая сборка [примера Notes](../../examples/config-secret-postgres/README.md). Контейнер должен принимать аргумент `migrate`, работать с теми же привязками и обслуживать `/readyz` на порту 8080. Сборку из Git выполняет [проектный CI](project-file.md#собрать-приложение-из-git). Для импорта нужен одиночный OCI-манифест Linux/amd64 в разрешённом реестре стенда. Путь `iori/imports/notes` занят встроенным примером. Для своего образа используйте, например, `iori/imports/notes-ci`.
+Выполните регистрацию, создайте приложение и выберите его в контексте. Дождитесь активного назначения в исходном пустом окружении `staging`. [Начало маршрута Notes](#notes-с-postgresql-из-консоли-admin)
 
-Вместо команды `image import --example notes` импортируйте закреплённый результат сборки. Для уже готового OCI начните с той же команды.
+Контейнер должен принимать аргумент `migrate`, работать с привязками Notes и обслуживать `/readyz` на порту 8080. Для Git проектный CI собирает и публикует одиночный OCI-манифест Linux/amd64 в разрешённом реестре установки. Путь `iori/imports/notes` закреплён за встроенным образом. Для своего используйте, например, `iori/imports/notes-ci`. [Исходники Notes](../../examples/config-secret-postgres/README.md) · [Сборка и публикация в CI](project-file.md#собрать-приложение-из-git)
+
+Для образа из CI или готового OCI выполните один и тот же импорт под выбранным приложением. Подставьте `REGISTRY:PORT` из `IORI_BOOTSTRAP_REGISTRY` установки и точный digest опубликованного манифеста.
 
 ```console
 context current -o name
 image import --source REGISTRY:PORT/iori/imports/notes-ci@sha256:DIGEST -o json
 ```
 
-Сохраните значение `image` из ответа как `PUBLISHED_IMAGE`. Проверьте имя `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID` и тот же `sha256:DIGEST`. В шагах 1, 5 и 6 общей инструкции используйте соответственно эти команды. Между ними выполните указанные там создание заказа, регистрацию прав и запуск миграции.
+Сохраните значение `image` из ответа как `PUBLISHED_IMAGE`. Проверьте имя `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID` и тот же `sha256:DIGEST`. Выполните `order` в шаге 1 общей инструкции, примените заказ и дождитесь PostgreSQL. После выдачи прав и подготовки второго окружения выполните `migration` в шаге 5. После успешного завершения Job выполните `application` в шаге 6. Остальные команды берите из общей инструкции.
 
 ```console
 spec render notes env/staging --stage order --image PUBLISHED_IMAGE -o yaml --out-file order.yaml

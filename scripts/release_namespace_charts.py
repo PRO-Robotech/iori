@@ -20,7 +20,7 @@ DOMAINS = (
     "observability", "kyverno", "kaname", "oci-publish", "iori",
 )
 CHART_VERSION = "0.2.0"
-CURRENT_RELEASE_VERSION = 78
+CURRENT_RELEASE_VERSION = 79
 OPENBAO_ARCHIVE = "openbao-0.30.8.tgz"
 OPENBAO_ARCHIVE_SHA256 = "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b"
 ZOT_ARCHIVE = "zot-0.1.124.tgz"
@@ -315,13 +315,13 @@ def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL, release
     if item.domain == "kaname":
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             add("files/authority/" + name, source / "deploy/kaname" / name)
-    direct_openbao = item.domain == "openbao" and release_version == 78
+    direct_openbao = item.domain == "openbao" and release_version >= 78
     if direct_openbao and item.dependencies.keys() != {OPENBAO_ARCHIVE}:
         raise ValueError(f"OpenBao v78 requires the pinned {OPENBAO_ARCHIVE} dependency")
-    zot_v78 = item.domain == "zot" and release_version == 78
+    zot_v78 = item.domain == "zot" and release_version >= 78
     if zot_v78 and item.dependencies.keys() != {ZOT_ARCHIVE}:
         raise ValueError(f"Zot v78 requires the pinned {ZOT_ARCHIVE} dependency")
-    envoy_v78 = item.domain == "envoy" and release_version == 78
+    envoy_v78 = item.domain == "envoy" and release_version >= 78
     if envoy_v78 and ENVOY_ARCHIVE not in item.dependencies:
         raise ValueError(f"Envoy v78 requires the pinned {ENVOY_ARCHIVE} dependency")
     for name, expected in item.dependencies.items():

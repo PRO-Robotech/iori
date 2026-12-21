@@ -10,16 +10,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,14 +27,16 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+	"github.com/PRO-Robotech/iori/pkg/controllerclient"
 )
 
 func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, apiTLS *tls.Config, clientPeer, apiPeer, bearer string, installationProjects bool) {
 	t.Helper()
-	const ownerPeer = "spiffe://iori.example/owners/initial-workload"
 	const targetID = "initial-workload"
 	config := maps.Clone(base)
 	delete(config, "coldStart")
@@ -81,23 +81,6 @@ func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, a
 	connection.Origin, connection.PeerURI = "https://"+listener.Addr().String(), apiPeer
 	iori["connection"] = connection
 
-	directory := protectedFixtureDir(t)
-	ca, key := writeTLSFiles(t, directory)
-	serverIdentity, err := effectTestCertificate(t, directory, ca, key, "owner-server", ownerPeer, x509.ExtKeyUsageServerAuth, 1).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ownerClient := effectTestCertificate(t, directory, ca, key, "owner-client", "spiffe://iori.example/controller/owner",
-		x509.ExtKeyUsageClientAuth, 2)
-	var ownerCalls atomic.Int32
-	owner := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		ownerCalls.Add(1)
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	owner.TLS = &tls.Config{Certificates: serverIdentity.Certificates, ClientCAs: serverIdentity.RootCAs,
-		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
-	owner.StartTLS()
-	t.Cleanup(owner.Close)
 	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -106,70 +89,116 @@ func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, a
 		Issuer: "workload-owner", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(publicKey),
 		Scopes: []FenceScope{{Kind: "workloads", TargetID: targetID, Mechanism: "fenced_at_owner"}},
 	}}}
-	config["accountTemplate"] = assignmentControllerAccountTemplate{InstallationProjects: installationProjects, Owners: []assignmentControllerOwner{{
-		Kind: "workloads", TargetID: targetID, WorkloadComponentID: "web",
-		Control: ReadOwner{Origin: owner.URL, PeerURI: ownerPeer, TLS: ownerClient},
-	}}}
 	raw, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime, err := OpenAssignmentController(t.Context(), writeFile(t, directory, "account-controller.json", raw, 0400), false)
+	var cfg assignmentControllerConfig
+	if err := decodeStrictJSON(raw, &cfg, "assignment controller configuration"); err != nil {
+		t.Fatal(err)
+	}
+	trust, pin, err := loadControllerEndpoint(cfg.Iori.Connection, cfg.Timeout.Value())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(runtime.Close)
-	if runtime.Interval != time.Second {
-		t.Fatalf("enrolled Account runtime interval = %v", runtime.Interval)
+	credential, closeCredential, err := cfg.Iori.openCredential(cfg.InstallationID, pin.ClientURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeCredential)
+	transport := controllerclient.Config{Origin: trust.Origin, PeerURI: trust.PeerURI,
+		RootCAs: trust.RootCAs, ClientCertificate: trust.ClientCertificate, Timeout: cfg.Timeout.Value(),
+		Credential: credential, ControllerID: cfg.Iori.ControllerID, AccountID: cfg.Iori.AccountID, PrivateAudience: cfg.Iori.PrivateAudience}
+	reader, err := controllerclient.OpenAccountReader(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	reporter, err := controllerclient.OpenReporter(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reporter.Close() })
+	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
+	verifier, err := cfg.Proofs.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := new(accountDiscoveryLocalOwner)
+	scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
+		Address: fenceproof.Address{AccountID: cfg.Iori.AccountID}, Target: store.FenceTarget{Kind: "workloads", TargetID: targetID}}
+	template := assignmentcontroller.Enrollment{
+		Address: scope.Address, Binding: "sha256:" + strings.Repeat("a", 64),
+		Owners: []assignmentcontroller.Owner{{Scope: scope, Transport: owner, OrdinaryWorkloadComponentID: "web"}},
+	}
+	var controller *assignmentcontroller.Controller
+	if installationProjects {
+		controller, err = assignmentcontroller.NewForInstallation(reader, reporter, journal, verifier, template)
+	} else {
+		controller, err = assignmentcontroller.NewForAccount(reader, reporter, journal, verifier, template)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	pollOnce := func(wantEvents int, wantDiscovery codes.Code) []assignmentcontroller.Event {
 		t.Helper()
 		var events []assignmentcontroller.Event
 		var observations int
-		err := runtime.Poll(t.Context(), func(event assignmentcontroller.Event) { events = append(events, event) }, func(err error) {
+		controller.PollWithDiscovery(t.Context(), func(event assignmentcontroller.Event) { events = append(events, event) }, func(err error) {
 			observations++
 			if status.Code(err) != wantDiscovery {
 				t.Errorf("discovery = %v, want %s", err, wantDiscovery)
 			}
 		})
-		if err != nil || observations != 1 || len(events) != wantEvents {
-			t.Fatalf("poll discovery observations=%d, events=%+v, error=%v", observations, events, err)
+		if observations != 1 || len(events) != wantEvents {
+			t.Fatalf("poll discovery observations=%d, events=%+v", observations, events)
 		}
 		return events
 	}
 	pollOnce(0, codes.OK)
-	if api.projectLists.Load() != 1 || api.targetLists.Load() != 0 || api.exactReads.Load() != 0 || ownerCalls.Load() != 0 {
+	if api.projectLists.Load() != 1 || api.targetLists.Load() != 0 || api.exactReads.Load() != 0 || owner.calls != 0 {
 		t.Fatal("the initial empty Account did not remain an idle, successful discovery")
 	}
 
 	api.projectVisible.Store(true)
 	api.targetVisible.Store(true)
-	var expectedOwnerCalls int32 = 1
+	expectedOwnerCalls := 1
 	withdrawnDiscovery := codes.OK
 	if installationProjects {
 		expectedOwnerCalls, withdrawnDiscovery = 0, codes.NotFound
 		pollOnce(0, codes.OK)
-		if api.exactReads.Load() != 1 || ownerCalls.Load() != 0 {
+		if api.exactReads.Load() != 1 || owner.calls != 0 {
 			t.Fatal("the empty foreign assignment did not stop after its exact API read")
 		}
 	} else {
 		event := pollOnce(1, codes.OK)[0]
 		if event.Address.EnvironmentID != address.GetEnvironmentId() || event.Generation != 1 || event.Revision != 0 ||
-			event.Err == nil || ownerCalls.Load() != 1 {
-			t.Fatalf("first pending target did not reach its pinned owner: %+v, owner calls=%d", event, ownerCalls.Load())
+			event.Err == nil || owner.calls != 1 {
+			t.Fatalf("first pending target did not reach its enrolled owner: %+v, owner calls=%d", event, owner.calls)
 		}
 	}
 	api.targetVisible.Store(false)
 	event := pollOnce(1, withdrawnDiscovery)[0]
-	if status.Code(event.Err) != codes.NotFound || ownerCalls.Load() != expectedOwnerCalls || api.targetLists.Load() != 2 {
+	if status.Code(event.Err) != codes.NotFound || owner.calls != expectedOwnerCalls || api.targetLists.Load() != 2 {
 		t.Fatalf("exact target access withdrawal did not stop owner calls: %+v", event)
 	}
 	api.projectVisible.Store(false)
 	pollOnce(0, codes.OK)
-	if api.projectLists.Load() != 4 || api.targetLists.Load() != 2 || ownerCalls.Load() != expectedOwnerCalls {
+	if api.projectLists.Load() != 4 || api.targetLists.Load() != 2 || owner.calls != expectedOwnerCalls {
 		t.Fatal("a revoked Project remained in the next discovery walk")
 	}
+}
+
+type accountDiscoveryLocalOwner struct{ calls int }
+
+func (o *accountDiscoveryLocalOwner) PostStatus(context.Context, []byte) ([]byte, int, error) {
+	o.calls++
+	return nil, http.StatusServiceUnavailable, nil
 }
 
 type accountDiscoveryFixture struct {

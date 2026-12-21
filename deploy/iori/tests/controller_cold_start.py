@@ -165,10 +165,24 @@ class ControllerColdStartTests(unittest.TestCase):
                 self.assert_targets_ready(rendered)
                 self.assertEqual(json.loads(rendered["ConfigMap"]["data"]["config.json"])[field], enrollments)
 
-    def test_account_profile_discovers_without_exact_target_enrollments(self):
+    def test_no_http_executor_in_any_assignment_scope(self):
+        for field in ("accountTemplate", "projectTemplates", "environments"):
+            for kind, reason in (("jobs", "Job execution requires nativeJobs"),
+                                 ("workloads", "Deployment execution requires embeddedWorkload")):
+                for control in (None, {"origin": "https://owner.fixture.test"}):
+                    with self.subTest(field=field, kind=kind, control=control):
+                        owner = {"kind": kind, "targetId": "slot"}
+                        if control:
+                            owner.update(control=control, embeddedWorkload={})
+                        scope = {"owners": [owner]}
+                        self.render({**CONFIG, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal",
+                                     field: scope if field == "accountTemplate" else [scope]}, error=reason)
+
+    def test_rejects_unbound_workload_and_mixed_account_enrollments(self):
         account = {"owners": [{"kind": "workloads", "targetId": "workloads-a", "workloadComponentId": "api"}]}
         config = {**CONFIG, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal", "accountTemplate": account}
-        self.assert_targets_ready(self.render(config))
+        self.render(config, error="Deployment execution requires embeddedWorkload")
+        account["owners"][0]["embeddedWorkload"] = {}
 
         for changed in (
             {"accountTemplate": {"owners": []}},

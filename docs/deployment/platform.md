@@ -466,6 +466,8 @@ Iori резервирует шаг Plan только после того, как
 
 ### Внешний исполнитель Deployment D6
 
+**Архивные форматы v11–v78.** Ниже до раздела об установке контроллера описан прежний протокол. В v79 отсутствуют отдельные процессы `iori-workload-effect-owner` и `iori-job-effect-owner`. В штатной установке `iori-controller` читает назначения из Iori API, ведёт журнал на PVC и исполняет Deployment и Job в своём цикле сверки. Сертификаты внешнего управляющего сервиса для этого не нужны. Состав работающей установки показан в [профиле контроллера](../../deploy/iori/files/kind/assignment-controller.yaml).
+
 Внешний исполнитель описывает контракт площадки. Для него нужна поставка с непрерывной сверкой Deployment и отдельная база PostgreSQL с авторитетным primary, синхронной копией и владельцем WAL. `contracts/workload-fence.sql` задаёт схему, а логин `iori_workload_fence_runtime` получает `EXECUTE` на `pg_catalog.pg_control_system()`. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.
 
 Поставка площадки резервирует Deployment с нулём реплик в namespace с именем `accountId` и закрепляет UID Namespace, Deployment и ServiceAccount `applicationId`. Метки селектора присутствуют у Deployment и в Pod template. Начальный слот имеет `iori.pro-robotech.io/workload-gate=bootstrap` и `iori.pro-robotech.io/workload-command=none`. Учётная запись владельца получает точечные `get` для Namespace и ServiceAccount и `get`/`patch` для закреплённого Deployment. Токен принадлежит контроллеру этого эффекта.
@@ -503,7 +505,7 @@ Iori резервирует шаг Plan только после того, как
 
 ### Установить контроллер базового назначения
 
-`iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. После открытия ограждений контроллер может применять обычные Deployment, запускать Job и первично публиковать HTTPS-пул через явно назначенных владельцев. Последующие переключения HTTPS-пула, trusted-build и подтверждение готовности приложения используют отдельные протоколы площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
+`iori-controller` получает назначение и точную ревизию по приватному gRPC Iori. До работы с Kubernetes он проверяет границы назначения и состояние ограждений. Создание, обновление и повторный запуск Deployment и Job выполняются в цикле сверки. Для них нет сетевого `POST /v2/control`. Встроенный обработчик сверяет UID namespace, ServiceAccount и объекта Kubernetes при выполнении операции. Запуск API, SQL-мигратора и пользовательского контейнера не требует такого доступа. [Конфигурация](../../internal/apiconfig/assignment_controller.go) · [Deployment](../../internal/apiconfig/assignment_embedded_workload.go) · [Job](../../internal/apiconfig/assignment_native_job.go)
 
 В штатном Kind Deployment контроллера, проекции материалов, сетевой доступ и хранилище журнала создаёт закреплённый чарт. Контроллер читает профиль под `/var/run/iori/controller`. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон контроллера](../../deploy/iori/templates/assignment-controller.yaml)
 
@@ -512,9 +514,9 @@ Iori резервирует шаг Plan только после того, как
 | `version`, `installationId`, `pollInterval`, `timeout`, `stateDirectory` | Версия `1`, ID установки, интервал от `1s` до `1m`, положительный таймаут до `30s` и путь `/var/lib/iori-controller`. |
 | `iori` | Точные `controllerId`, `accountId`, `privateAudience`, абсолютный `bearerFile` и `connection` с `origin`, `peerUri` и `tls` с полями `caFile`, `certificateFile` и `keyFile`. |
 | `proofs` | `audience` и `keys` с открытыми ключами Ed25519 в формате `runtime.assignmentProof`. Установите точные области `kind/targetId/fenced_at_owner` по составу ограждений. |
-| `environments` | Для каждого окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId` и всех `owners` с `kind`, `targetId` и `control` в формате `iori.connection`. Выделите каждому владельцу отдельные origin и серверное и клиентское SPIFFE-удостоверения. |
+| `environments` | Для фиксированного окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId`. Для Deployment нужен `embeddedWorkload` с начальным слотом. Для автоматического обнаружения новых аккаунтов, приложений и Job используйте поставляемый профиль `accountTemplate.installationWorkload`. |
 
-Для обычного Deployment укажите у соответствующего владельца `kind: workloads` и `workloadComponentId` из утверждённой спецификации. Владелец сверяет этот компонент с установленным профилем до рендера и применения. Укажите его ровно у одного владельца в Environment. Контроллер перечитывает открытые ограждения и точную ревизию при каждом проходе. Он сохраняет параметры команды до отправки и при повторе использует ту же команду. Для workload, которым управляет HTTPS-роллаут, оставьте это поле пустым.
+Владелец `kind: workloads` указывает `workloadComponentId` из утверждённой спецификации. Удалённый `control` отклоняется даже при наличии выданного клиентского сертификата. Контроллер сохраняет команду до вызова Kubernetes и при восстановлении сверяет её с текущим назначением. Старые шаблоны с отдельным исполнителем необходимо заменить штатным профилем. Для Job штатный чарт подставляет `installationWorkload.job.native` при `nativeJobs.enabled=true`. Прямое перечисление `kind: jobs` или внешнего `job.control` не поддерживается.
 
 Если подтверждение Deployment потерялось и незавершённая команда удерживает проверку ограждения, контроллер снова подтверждает ту же ревизию в Iori и передаёт владельцу сохранённую команду через `recover`. Владелец завершает только существующую запись журнала по наблюдаемому состоянию Kubernetes. Неопределённый результат удерживает проверку закрытой. Перед продолжением контроллер перечитывает всю группу владельцев. Обновляйте контроллер и владельца workloads совместно для этого протокола.
 
@@ -902,7 +904,7 @@ API ограничивает чтение кандидатов сетевыми 
 
 ### Подготовить внешний журнал Job
 
-Начиная с v12 пакет включает `iori-job-effect-owner`, `contracts/job-ledger.sql` и `contracts/job-outcomes.sql`. В v26 добавлен `contracts/job-fence-dispatch.sql`, в v27 добавлен `contracts/job-pod-attempts.sql`. [Порядок применения контрактов, настройка mTLS и регистрация webhook](job-effect-owner.md)
+Пакеты v12–v78 содержали отдельный `iori-job-effect-owner`. Начиная с v79 исполнитель встроен в `iori-controller`. Контракты `job-ledger.sql`, `job-outcomes.sql`, `job-fence-dispatch.sql` и `job-pod-attempts.sql` остались в поставке. Чарт подготавливает их для CNPG. [Профиль Job](job-effect-owner.md)
 
 Для изолированной проверки журнала создайте отдельную PostgreSQL-базу UTF-8 с тем же типом подтверждения WAL, который применяет владелец эффектов. Администратор создаёт `iori_job_ledger_runtime` как ограниченную `NOLOGIN`-роль, выдаёт её отдельному login и разрешает вызов `pg_catalog.pg_control_system()` для снятия границы WAL. От имени владельца схемы примените SQL-файлы из проверенного пакета в порядке, указанном в инструкции владельца Job. Исполнитель подключается к primary под runtime-ролью с проверкой TLS. Резерв и закрытие имени между контроллерами должны использовать один этот журнал, включая предыдущие поколения. [Порядок применения SQL](job-effect-owner.md#подготовить-хранение-и-удостоверения)
 

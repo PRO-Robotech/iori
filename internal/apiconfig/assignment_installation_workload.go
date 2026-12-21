@@ -80,7 +80,6 @@ type loadedAssignmentInstallationWorkload struct {
 	federationCredential    kubeobserve.CredentialProvider
 	statusObserver          ownerhttp.Config
 	statusReadback          *effectreadback.WorkloadSnapshotClient
-	job                     *assignmentcontroller.InstallationJobOwner
 	nativeJobRuntime        *installedNativeJobRuntime
 	closeNativeJobs         func()
 }
@@ -181,11 +180,6 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 		embedded.close()
 		return nil, fmt.Errorf("load installed database order provider: %w", err)
 	}
-	job, err := profile.Job.open(profile.ClusterID, cfg.Proofs, cfg.Timeout.Value(), claims)
-	if err != nil {
-		embedded.close()
-		return nil, err
-	}
 	// Keep the native creation binding stable across observer enrollment and
 	// rotation. The status endpoints are validated separately.
 	creationProfile := profile
@@ -218,7 +212,6 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 		federationCredential: tokens[kube.TokenFile], deploymentCredential: tokens[profile.DeploymentTokenFile],
 		effectCredential: tokens[owner.EmbeddedWorkload.KubernetesTokenFile],
 		statusObserver:   statusObserver, statusReadback: statusReadback,
-		job: job,
 	}, nil
 }
 
@@ -307,8 +300,8 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			openDatabase = w.openDatabaseOrderScope(cfg, registry, enroll)
 		}
 	}
-	job := w.job
-	if w.config.Job != nil && w.config.Job.Native != nil {
+	var job *assignmentcontroller.InstallationJobOwner
+	if w.config.Job != nil {
 		job, err = w.openInstallationNativeJobs(ctx, cfg, transport, targets, provisioner)
 		if err != nil {
 			return assignmentcontroller.InstallationWorkloadFactory{}, err

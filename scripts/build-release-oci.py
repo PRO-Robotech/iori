@@ -16,7 +16,7 @@ import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
 PLATFORM_CHARTS = runpy.run_path(str(Path(__file__).resolve().with_name("release_namespace_charts.py")))
-RELEASE_VERSION = 78
+RELEASE_VERSION = 79
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -42,7 +42,7 @@ CONTROLLER = "iori-controller"
 ADMIN = "iori-admin"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-wal-owner", "iori-workload-readback",
-    "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner", NOTES,
+    "iori-workload-plan-owner", NOTES,
 )
 # Keep the site asset paths and executable modes in sync with verify-release-components.py.
 SITE_ASSETS = (

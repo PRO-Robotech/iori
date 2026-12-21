@@ -75,7 +75,17 @@
 {{- range $scope := $scopes -}}
   {{- if and (kindIs "map" $scope) (kindIs "slice" (get $scope "owners")) (not (get $scope "installationWorkload")) -}}
     {{- range $owner := $scope.owners -}}
-      {{- if and (kindIs "map" $owner) (get $owner "control") -}}
+      {{- if not (kindIs "map" $owner) -}}
+        {{- fail "assignmentController requires an object for each owner" -}}
+      {{- end -}}
+      {{- if eq (get $owner "kind") "jobs" -}}
+        {{- fail "assignmentController Job execution requires nativeJobs on the installed controller" -}}
+      {{- end -}}
+      {{- if eq (get $owner "kind") "workloads" -}}
+        {{- if or (not (kindIs "map" (get $owner "embeddedWorkload"))) (get $owner "control") -}}
+          {{- fail "assignmentController Deployment execution requires embeddedWorkload without external control" -}}
+        {{- end -}}
+      {{- else if get $owner "control" -}}
         {{- include "iori.assignmentExternalPeer" (dict "peer" $owner.control "purpose" "ownerControl" "prefix" $prefix) -}}
         {{- $externalControl = true -}}
       {{- end -}}

@@ -719,7 +719,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         embedded["planOwner"] = external
         self.render(config, workload_journal=True, **preparation_inputs, error="requires exactly one of localPlan or planOwner")
 
-    def test_ordinary_federated_profile_uses_its_own_issued_owner_control_credential(self):
+    def test_ordinary_federated_profile_rejects_an_issued_remote_execution_credential(self):
         config = deepcopy(CONFIG)
         del config["accountTemplate"]["installationWorkload"]
         config["accountTemplate"]["owners"][0] = {
@@ -727,12 +727,7 @@ class InstallationWorkloadTests(unittest.TestCase):
             "control": issued.peer("https://control.fixture.test", "spiffe://fixture.test/owner/control",
                                    "controller-owner-control", "owner-control-ca.crt"),
         }
-        rendered = self.render(config)
-        pod = rendered["Deployment"]["spec"]["template"]["spec"]
-        self.assertEqual(self.material(rendered)["data"]["owner-control-ca.crt"], issued.EXTERNAL_CA)
-        self.assertEqual(self.kubernetes_volume(pod)["projected"]["sources"][1:], [
-            {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
-        ])
+        self.render(config, error="Deployment execution requires embeddedWorkload without external control")
 
     def test_profile_rejects_mixed_paths_and_authority(self):
         for key, value, message in (

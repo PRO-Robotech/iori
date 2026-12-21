@@ -2,6 +2,8 @@
 
 [`iori.yaml`](../../examples/config-secret-postgres/iori.yaml) лежит рядом с исходниками примера. Он описывает желаемое состояние одного Environment. CLI передаёт декларацию в `ValidateSpec` и `ReplaceSpec` по существующему JSON API. Образ закрепляется digest. В Git хранятся имена переменных, ссылки на точные версии и параметры запуска. Config, Secret и строка подключения доставляются из OpenBao в процесс под допуском его Kubernetes ServiceAccount. Исходники приложения определяют, как использовать эти значения.
 
+Для первого запуска Notes на установленном Kind возьмите CLI из того же комплекта. Инструкция ведёт от регистрации нового пользователя через заказ PostgreSQL и миграцию до записи и чтения заметки по HTTPS. Файл `iori.yaml` показывает структуру рабочей ревизии после миграции. [Маршрут Notes в консоли `admin`](cli.md#notes-с-postgresql-из-консоли-admin)
+
 ## Как устроено у других платформ
 
 | Платформа | Как приложение получает настройки и базу |
@@ -26,7 +28,11 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
   "$IMAGE_REPOSITORY:$example_commit" "$IORI_BUILD_SIGNER" "$IORI_BUILD_PUBLIC_KEY")
 ```
 
-Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. В профиле с прямым доступом к реестру передайте выданный `IMAGE_REF` в декларацию. В Kind опубликуйте в `IMAGE_REPOSITORY=REGISTRY:PORT/iori/imports/notes-ci` разрешённого реестра сборки. В консоли `admin` передайте `IMAGE_REF` в `image import --source IMAGE_REF -o json`, затем используйте поле `image` из ответа для [всех трёх этапов Notes](cli.md#свой-образ-notes-из-git-или-oci). Для профиля `trusted-build` дополнительно требуется аттестация происхождения. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
+Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. Для профиля `trusted-build` дополнительно требуется аттестация происхождения. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
+
+Для Kind укажите `IMAGE_REPOSITORY="$IORI_BOOTSTRAP_REGISTRY/iori/imports/notes-ci"`, взяв адрес разрешённого реестра из входов установки. Проектный CI публикует в нём одиночный OCI-манифест Linux/amd64. После выбора приложения в `admin` подставьте `IMAGE_REF` из CI в `image import --source IMAGE_REF -o json`. Если OCI уже опубликован, начните с импорта его ссылки по digest. Передайте поле `image` из ответа как `--image` на всех трёх этапах Notes, начиная с `order` в пустом окружении. [Входы установки Kind](openbao-kind.md#входы-установки) · [Свой образ Notes в консоли `admin`](cli.md#свой-образ-notes-из-git-или-oci)
+
+Профиль с прямым доступом к реестру принимает `IMAGE_REF` из CI в декларации. Токен приложения, пароль PostgreSQL и CA предоставляются при запуске.
 
 По умолчанию сборщик подписывает digest ключом издателя и проверяет подпись тем же закреплённым открытым ключом, который получает Kyverno. Для площадки с собственным контуром Sigstore задайте оба пути `IORI_IMAGE_SIGNING_CONFIG` и `IORI_IMAGE_TRUSTED_ROOT`. Эта пара добавляет проверки площадки при подписи и проверке опубликованного артефакта. [Настройка собственного контура Sigstore](https://docs.sigstore.dev/cosign/system_config/custom_components/)
 
@@ -69,15 +75,15 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
 
 Для PostgreSQL выбран CloudNativePG `v1.31.0`. Он поддерживает декларативные `Cluster`, `Database` и `DatabaseRole`, стабильный endpoint записи, failover, TLS, PgBouncer и восстановление через резервные копии и WAL. Альтернатива Percona также поддерживает failover и PITR с pgBackRest. Для этого сценария решающими стали декларативные роли и БД в CNPG и понятные отдельные профили подключения. [Релиз CNPG](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0) · [Документация CNPG](https://cloudnative-pg.io/docs/1.31/) · [Percona PostgreSQL Operator](https://docs.percona.com/percona-operator-for-postgresql/latest/features.html)
 
-### Порядок действий в консоли admin
+### Проверка заказа PostgreSQL с Alpine
 
-Выполните [вход и регистрацию окружения](cli.md#работа-через-iori-admin-0). Выберите пустое назначенное окружение. Подставьте его ID, ID приложения и полученную через `image import` ссылку `PUBLISHED_IMAGE` с digest. Для первой проверки используется Alpine с `/bin/sleep`. Завершите ввод файла отдельной точкой.
+Для диагностики заказа PostgreSQL используйте отдельное пустое назначенное окружение, например `db-check`. Войдите в `admin` и импортируйте Alpine в выбранное приложение. Подставьте ID окружения, ID приложения и ссылку `PUBLISHED_IMAGE` из ответа `image import`. Завершите ввод файла отдельной точкой. [Вход через `admin`](cli.md#работа-через-iori-admin-0) · [Образ Alpine для worker](cli.md#первый-запуск-worker-в-kind)
 
 ```text
-put order.yaml
+put postgres-check.yaml
 schemaVersion: "2"
 databaseRequests:
-  - id: notes-db
+  - id: db-check
     class: postgres-small
 components:
   - componentId: app
@@ -87,12 +93,12 @@ components:
     command: {values: ["/bin/sleep"]}
     args: {values: ["3600"]}
 .
-spec validate --env ENV_ID --spec order.yaml
-apply env/ENV_ID -f order.yaml --if-empty --intent-file order.intent.json
+spec validate --env ENV_ID --spec postgres-check.yaml
+apply env/ENV_ID -f postgres-check.yaml --if-empty --intent-file postgres-check.intent.json
 get databases --env env/ENV_ID
 ```
 
-Продолжайте только при `valid: true` и успешной записи. Сохраните номер ревизии как `ORDER_REVISION`. В результате `get` найдите строку с `REQUEST ID` равным `notes-db` и классом `postgres-small`. Скопируйте `SOURCE ID` целиком, включая префикс `db-`. Для добавления заявки Kaname проверяет право `requestdatabase` именно на это окружение. Сохраняйте все принятые заявки при каждой замене декларации.
+Продолжайте только при `valid: true` и успешной записи. Сохраните номер ревизии как `ORDER_REVISION`. В результате `get` найдите строку с `REQUEST ID` равным `db-check` и классом `postgres-small`. Скопируйте `SOURCE ID` целиком, включая префикс `db-`. Для добавления заявки Kaname проверяет право `requestdatabase` именно на это окружение. Сохраняйте все принятые заявки при каждой замене декларации.
 
 ```text
 describe database/SOURCE_ID --env env/ENV_ID
@@ -135,23 +141,8 @@ top env/ENV_ID --resources
 
 Для клиентского соединения с PostgreSQL используется общий корень OpenBao. Контроллер заказывает в `prt-cnpg` сертификат через namespaced Issuer `bao-iori-cnpg-tenant-server`. cert-manager выпускает серверный сертификат для одного имени `CLUSTER-rw.prt-cnpg.svc`. CNPG использует публичную цепочку из `iori-cnpg-server-ca` и свой Secret `CLUSTER-server-tls`. Пароль приложения и закрытые ключи отсутствуют в декларации. Клиент проверяет цепочку и имя сервиса с `sslmode=verify-full`.
 
-## Подать значения и выполнить деплой
+## Рабочая декларация Notes
 
-Подготовьте `CONFIG_VALUES` и `SECRET_VALUES` как защищённые JSON-файлы вне репозитория. Config содержит строковый ключ `marker`. Secret содержит случайный токен в `write_token`. Возьмите точные ID и версии из квитанций и дождитесь подтверждения регистрации.
+Для Notes сохраните заказ, созданный на этапе `order` инструкции CLI. После успешного завершения Job миграции перейдите к этапу `application` в исходном окружении. Генератор сохраняет заявку PostgreSQL и закрепляет версии Config, Secret и обеих привязок базы. Компонент `app` типа `web` получает управляемый HTTPS в Kind при отсутствии поля `route`. [Деплой Notes и проверка по HTTPS](cli.md#notes-с-postgresql-из-консоли-admin)
 
-```bash
-iori config create --env "$ENV_ID" --name notes-config --values-file "$CONFIG_VALUES"
-iori secret create --env "$ENV_ID" --name notes-writer --values-file "$SECRET_VALUES"
-```
-
-Пример [«Заметки»](../../examples/config-secret-postgres/README.md#миграция-из-образа-приложения) содержит отдельную команду `notes migrate` в образе приложения. Она подготавливает таблицу и индекс от имени краткосрочного миграционного логина. В рабочем процессе роль `iori_example_app` имеет только `SELECT` и `INSERT` на таблицу заметок. Перед запуском HTTP-компонента требуется успешное завершение миграции. Самостоятельный запуск через Kind пока требует подтверждения выдачи и отзыва миграционного доступа. Для отдельной базы разработки используйте локальный вариант из инструкции примера.
-
-В копии `iori.yaml` укажите `IMAGE_REF` и точные ссылки. Для управляемого HTTPS в Kind сохраните один активный компонент `app` с типом `web` и без поля `route`. Параметры входящего HTTPS контроллер сверяет [через API](openbao-bootstrap-calls.md#когда-контроллер-https-меняет-openbao). `APP_MARKER` берёт `marker` из Config, `APP_WRITE_TOKEN` берёт `write_token` из Secret. Обе привязки базы используют одну опубликованную версию с ключами `dsn` и `ca`. Значения передаются процессу через штатный launcher.
-
-```bash
-iori spec validate --env "$ENV_ID" --spec iori.yaml
-iori deploy --env "$ENV_ID" --spec iori.yaml --intent-file "$DEPLOY_INTENT" \
-  --wait --timeout 10m
-```
-
-По адресу приложения вызовите `/readyz`. Анонимная запись в `/notes` должна быть отклонена. Вызовите `POST /notes` с токеном и прочитайте выданный ID через `GET /notes/{id}`. Проверьте метку Config в ответе. После перезапуска Pod повторите чтение того же ID. Сохранённая заметка подтверждает запись в PostgreSQL и её независимость от Pod. Подробные команды приведены в [README примера](../../examples/config-secret-postgres/README.md).
+Для изменения готовой ревизии начните со `spec export env/ENV_ID`. Сохраните заявку и четыре привязки, поменяйте нужное поле и примените декларацию с `--if-revision` экспортированной ревизии. После выкладки проверьте ту же заметку по сохранённому `noteRef`. [Проверка заметки из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)

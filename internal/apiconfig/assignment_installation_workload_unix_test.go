@@ -353,6 +353,15 @@ func writeInstallationWorkloadConfig(t *testing.T, cfg assignmentControllerConfi
 
 func writeInstallationWorkloadConfigIn(t *testing.T, directory string, cfg assignmentControllerConfig) string {
 	t.Helper()
+	raw, err := json.Marshal(installationWorkloadConfigWire(t, cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFile(t, directory, "installation-controller.json", raw, 0400)
+}
+
+func installationWorkloadConfigWire(t *testing.T, cfg assignmentControllerConfig) map[string]any {
+	t.Helper()
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -368,11 +377,7 @@ func writeInstallationWorkloadConfigIn(t *testing.T, directory string, cfg assig
 	federation["kubernetes"].(map[string]any)["timeout"] = cfg.Iori.FederatedCredential.Kubernetes.Timeout.Value().String()
 	owner := wire["accountTemplate"].(map[string]any)["owners"].([]any)[0].(map[string]any)
 	owner["embeddedWorkload"].(map[string]any)["wal"].(map[string]any)["timeout"] = cfg.AccountTemplate.Owners[0].EmbeddedWorkload.WAL.Timeout.Value().String()
-	raw, err = json.Marshal(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return writeFile(t, directory, "installation-controller.json", raw, 0400)
+	return wire
 }
 
 func installationAPITokenFixture(t *testing.T, edit func(map[string]any)) string {

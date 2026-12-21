@@ -335,9 +335,15 @@ V78_PLATFORM_ADDITIONS = (
 
 
 @cache
+def v78_inputs():
+    previous = archived_inputs(78, {})
+    return checked_inputs(previous, "8208af60abfddebd4cad372a1533b1a85fe3c52644d78b56628ca86c035d177d")
+
+
+@cache
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
-    previous = archived_inputs(77, {})
+    previous = archived_inputs(77, v78_inputs())
     return checked_inputs(previous, "a2c6bac1020ef20a740d9f27484e34ca73aad740b3168bd22e6c7bedf0bfae29")
 
 
@@ -1024,7 +1030,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
         (self.bundle / KANAME_REGISTRATION_CONTRACT).write_bytes(b"fixture Kaname registration descriptor\n")
         for name in (*V32_COMPONENTS, "iori-notes"):
-            if name in (LAUNCH_INIT, OWNER):
+            if name in (LAUNCH_INIT, OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER):
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
@@ -1040,7 +1046,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def render(self, operation=None, *options):
         version = self.metadata["version"]
         if operation is None:
-            operation = "registry-owner" if version == 78 else "vault-role-owner"
+            operation = "registry-owner" if type(version) is int and version >= 78 else "vault-role-owner"
         adapter_profile = type(version) is int and version >= 30
         repository = f"iori-{operation}"
         if adapter_profile and operation in (
@@ -1234,7 +1240,30 @@ class ReleaseComponentsFixture(unittest.TestCase):
             self.assertEqual(archive.extractfile("iori-kaname/files/migration-version").read(), migration)
             self.assertEqual(archive.extractfile("iori-kaname/files/kaname/PROVENANCE").read(), provenance)
 
+    def downgrade_to_v78(self):
+        self.assertEqual(self.metadata["version"], 79)
+        self.restore_oci_component(WORKLOAD_EFFECT_OWNER)
+        self.restore_oci_component(JOB_EFFECT_OWNER)
+        previous = v78_inputs()
+        for path in previous.keys() & self.metadata["siteAssets"].keys():
+            self.replace_site_asset(path, previous[path])
+        restored = HELM_INVENTORY["kind_runbook"](
+            previous[KIND_RUNBOOK].decode("utf-8"), REVISION, self.metadata["components"], 78,
+        )
+        self.replace_site_asset(KIND_RUNBOOK, restored.encode("utf-8"))
+        members = self.iori_chart_members()
+        for path, data in previous.items():
+            if path.startswith("deploy/iori/templates/"):
+                members[path.removeprefix("deploy/iori/")] = data
+        chart = NAMESPACE_CHARTS["package_members"]("iori", members)
+        self.assertEqual(hashlib.sha256(chart).hexdigest(), HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][78][PLATFORM_IORI_CHART])
+        self.replace_site_asset(PLATFORM_IORI_CHART, chart)
+        self.metadata["version"] = 78
+        self.update_bundle()
+
     def downgrade_to_v77(self):
+        if self.metadata["version"] == 79:
+            self.downgrade_to_v78()
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
         self.restore_oci_component(OWNER)
@@ -1289,7 +1318,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v76(self):
-        if self.metadata["version"] == 78:
+        if self.metadata["version"] in (78, 79):
             self.downgrade_to_v77()
         self.assertEqual(self.metadata["version"], 77)
         self.remove_last_migration(HELM_INVENTORY["WORKLOAD_USAGE_MIGRATION"], "workloadUsageObservationsSQL")
@@ -1313,7 +1342,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v75(self):
-        if self.metadata["version"] in (77, 78):
+        if self.metadata["version"] in (77, 78, 79):
             self.downgrade_to_v76()
         self.assertEqual(self.metadata["version"], 76)
         previous = v75_inputs()
@@ -1336,7 +1365,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v74(self):
-        if self.metadata["version"] in (76, 77, 78):
+        if self.metadata["version"] in (76, 77, 78, 79):
             self.downgrade_to_v75()
         self.assertEqual(self.metadata["version"], 75)
         previous = v74_inputs()
@@ -6727,13 +6756,49 @@ class LauncherReleaseRendererTest(unittest.TestCase):
                 self.assertIn("oldObject", validate["matchConditions"][0]["expression"])
 
 
+class ReleaseComponentsV79Test(ReleaseComponentsFixture):
+    def test_v79_retires_remote_execution_without_dropping_native_journals(self):
+        self.assertEqual(self.metadata["version"], 79)
+        expected = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
+        self.assertEqual(expected[78] - expected[79], {WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
+        self.assertEqual(set(self.metadata["components"]), expected[79])
+        self.assertIn(CONTROLLER, expected[79])
+        self.assertIn("workloadFence", self.metadata["contracts"])
+        self.assertTrue(JOB_CONTRACTS.keys() <= self.metadata["contracts"].keys())
+        for name in (WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER):
+            with self.subTest(component=name):
+                self.assertFalse((self.bundle / "oci" / name).exists())
+                self.assertFalse((self.bundle / "evidence" / f"{name}.go-version-m.txt").exists())
+                self.assertFalse((SCRIPTS.parent / "cmd" / name / "main.go").exists())
+                rendered = self.render(name.removeprefix("iori-"))
+                self.assertNotEqual(rendered.returncode, 0)
+                self.assertIn(f"{name} is absent from component release metadata version 79", rendered.stderr)
+                self.assertEqual(rendered.stdout, "")
+                self.restore_oci_component(name)
+                self.update_bundle()
+                self.assertIn("unexpected release components", self.verify().stderr)
+                self.assertIn("unexpected release components", self.render().stderr)
+                self.remove_component(name)
+                self.update_bundle()
+        checked = self.verify()
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_v78_archive_is_still_verifiable_and_cannot_be_relabelled(self):
+        self.downgrade_to_v78()
+        checked = self.verify()
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.metadata["version"] = 79
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+
+
 class ReleaseComponentsV78Test(ReleaseComponentsFixture):
     def test_release_excludes_standalone_infrastructure_readers_and_projection_job(self):
         self.assertNotIn(OWNER, self.metadata["components"])
         self.assertFalse((self.bundle / "oci" / OWNER).exists())
         self.assertFalse((self.bundle / "evidence" / f"{OWNER}.go-version-m.txt").exists())
         archived = self.render("vault-role-owner")
-        self.assertIn(f"{OWNER} is absent from component release metadata version 78", archived.stderr)
+        self.assertIn(f"{OWNER} is absent from component release metadata version 79", archived.stderr)
         self.assertNotEqual(archived.returncode, 0)
         self.assertEqual(archived.stdout, "")
         for operation, options, reason in (
@@ -6854,7 +6919,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.assertEqual(packaged.read(), source)
 
     def test_pins_withdrawal_and_native_job_storage(self):
-        self.assertEqual(self.metadata["version"], 78)
+        self.assertEqual(self.metadata["version"], 79)
         self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261221140000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
@@ -6868,7 +6933,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         })
         assets = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))["SITE_ASSETS"]
         self.assertEqual(self.metadata["siteAssets"].keys(), set(assets))
-        self.assertEqual(set(self.metadata["components"]), runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"][78])
+        self.assertEqual(set(self.metadata["components"]), runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"][79])
         members = self.iori_chart_members()
         for group, paths in NAMESPACE_CHARTS["IORI_JOB_SQL"].items():
             self.assertEqual(members[f"files/kind/sql/job-{group}.sql"],
