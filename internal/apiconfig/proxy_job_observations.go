@@ -25,7 +25,8 @@ type proxyJobFacts struct {
 }
 
 func WithProxyAPIs(parent context.Context) context.Context {
-	return context.WithValue(WithProxyIngressAPI(parent), proxyJobFactsKey{}, &proxyJobFacts{})
+	ctx := context.WithValue(WithProxyIngressAPI(parent), proxyJobFactsKey{}, &proxyJobFacts{})
+	return context.WithValue(ctx, proxyWorkloadKey{}, &proxyWorkloadSources{})
 }
 
 func bindProxyJobFacts(ctx context.Context, creator string, server [sha256.Size]byte, source *jobInstallationAPI) (*proxyJobFacts, error) {
@@ -59,6 +60,9 @@ func (h *proxyJobFacts) reader() *jobInstallationAPI {
 
 // ValidateProxyAPIs checks the in-process wiring once, before the first bind.
 func ValidateProxyAPIs(ctx context.Context) error {
+	if err := validateProxyWorkloadSources(ctx); err != nil {
+		return err
+	}
 	hub, _ := ctx.Value(proxyJobFactsKey{}).(*proxyJobFacts)
 	if hub == nil {
 		return errors.New("missing private proxy API registry")

@@ -48,6 +48,9 @@ func (b baoClient) readKVConfig(ctx context.Context, token, path string) (map[st
 			return nil, err
 		}
 		object, err := b.readDatabaseEnrollmentRecord(ctx, token, path)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if !errors.Is(err, errKVUpgrade) {
 			return object, err
 		}

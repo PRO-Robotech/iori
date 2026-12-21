@@ -210,7 +210,7 @@ func TestOrdinarySnapshotRequiresAConfirmedLaunch(t *testing.T) {
 	sampler := &SnapshotSampler{
 		Renderer: &deploymentrender.Renderer{},
 		OrdinaryDeployment: &OrdinaryDeploymentObservation{
-			Kubernetes: &kubeobserve.RoutedDeploymentReader{},
+			Kubernetes: LocalDeploymentSource{&kubeobserve.RoutedDeploymentReader{}},
 			Command:    unusedOrdinaryCommandReader{},
 		},
 		Authority: snapshotAuthorityFunc(func(context.Context, workloadfence.Key, string, string) error { return nil }),

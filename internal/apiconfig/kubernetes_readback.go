@@ -283,15 +283,14 @@ func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx conte
 		return nil, nil, nil, errors.New("requires an installed Kubernetes fence")
 	}
 	install := fence.Install
-	var facts *workloadObservationClient
+	facts, err := cfg.bindWorkloadObservations(ctx, true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	var physical func(context.Context, workloadfence.Key, workloadfence.Object) (workloadfence.ObjectState, error)
 	closeBackend := func() {}
-	if cfg.ControllerObservations != nil {
-		client, err := cfg.openWorkloadObservations()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		facts, physical = client, client.physical
+	if facts != nil {
+		physical = facts.physical
 	} else {
 		roots, err := LoadRoots(cfg.Kubernetes.CAFile)
 		if err != nil || (guardRoots != nil && !roots.Equal(guardRoots)) {

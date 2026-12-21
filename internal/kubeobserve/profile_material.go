@@ -25,6 +25,24 @@ type DeliveryMaterial struct {
 	OwnerCA    []byte
 }
 
+// VerifyDeliveryMaterial derives the object name from the complete, framed
+// digest of the two protected delivery files. Neither the files nor a caller-
+// supplied Kubernetes path cross the controller publication boundary.
+func (r *ProfileIdentityReader) VerifyDeliveryMaterial(ctx context.Context, query ProfileIdentityQuery, digest string) (bool, error) {
+	name := workloaddelivery.MaterialConfigMapName(digest)
+	if name == "" {
+		return false, ErrInvalidProfileIdentityQuery
+	}
+	files, err := r.ReadDeliveryMaterial(ctx, query, name)
+	if errors.Is(err, ErrProfileIdentityMismatch) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(files.OwnerCA) != 0 && workloaddelivery.ProtectedMaterialDigest(files.Config, files.OwnerCA) == digest, nil
+}
+
 // ReadDeliveryMaterial observes an immutable ConfigMap between live reads of
 // the exact active Namespace and ServiceAccount. An HTTP 500 on a ServiceAccount
 // GET permits one retry per material read within the same deadline. The reader

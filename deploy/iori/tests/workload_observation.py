@@ -59,6 +59,7 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}}, fence)
         self.assertIn({"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}}, fence)
         self.assertNotIn(("ClusterRole", "iori-workload-fence-observations"), docs)
+        self.assertNotIn(("ClusterRoleBinding", "iori-workload-fence-observations"), docs)
         api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertNotIn("workloadObservations", api)
         for role, service, port, port_name, peers in (
@@ -94,6 +95,8 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
             {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
         ])
         binding = docs["ClusterRoleBinding", "iori-workload-observer"]
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                                              "name": "iori-workload-observer"})
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "iori-proxy", "namespace": fixture.NAMESPACE}])
 
     def test_observer_requires_installed_fence_guard_db_and_exact_peers(self):

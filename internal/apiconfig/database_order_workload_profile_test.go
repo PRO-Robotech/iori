@@ -6,8 +6,12 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -45,6 +49,12 @@ func TestDatabaseMetadataWorkloadResolverPinsInstalledGuard(t *testing.T) {
 	}
 	if resolve, err := guard.databaseMetadataWorkloadResolver("worker", database, read); err != nil || resolve == nil {
 		t.Fatalf("guard profile failed to open: %v", err)
+	}
+	remote := *guard
+	remote.materialReader = nil
+	remote.workloadFacts = &workloadObservationClient{}
+	if resolve, err := remote.databaseMetadataWorkloadResolver("worker", database, read); err != nil || resolve == nil {
+		t.Fatalf("remote guard without Kubernetes failed to open: %v", err)
 	}
 	for _, endpoint := range []vaultkv.Endpoint{
 		primary,
@@ -172,7 +182,7 @@ func TestDatabaseMetadataWorkloadProfileVerifiesSealedPlan(t *testing.T) {
 			f := newDatabaseMetadataProfileFixture(t)
 			selector := f.selector
 			selector.LaunchPlanDigest = selector.ProfileDigest
-			f.plan = f.approvedPlan(t, selector.LaunchPlanDigest)
+			f.approvePlan(t, f.workloadPlan(selector.LaunchPlanDigest))
 			f.materialMatch = true
 			if tc.change != nil {
 				tc.change(f, &selector)
@@ -201,6 +211,144 @@ func TestDatabaseMetadataWorkloadProfileVerifiesSealedPlan(t *testing.T) {
 	}
 }
 
+func TestDatabaseMetadataWorkloadUsesControllerMaterial(t *testing.T) {
+	f := newDatabaseMetadataProfileFixture(t)
+	selector := f.selector
+	selector.LaunchPlanDigest = selector.ProfileDigest
+	plan := f.workloadPlan(selector.LaunchPlanDigest)
+	plan.Render[0].FileName = "binding-database_url.json"
+	bindings, ok := plan.DeliveryBindings()
+	if !ok {
+		t.Fatal("invalid approved plan bindings")
+	}
+	caFile, _ := writeTLSFiles(t, t.TempDir())
+	ca, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ownerOrigin = "https://delivery.example"
+	vault := metadataDispatchVault()
+	vault.KVMount = "iori-kv"
+	live := f.target.GetLiveWorkloadIdentity()
+	config, err := json.Marshal(workloaddelivery.FileConfig{
+		Delivery: workloaddelivery.Config{
+			Version: 1, Scope: selector, KanameOrigin: plan.DirectDelivery.FederationTokenAudience, VaultOrigin: vault.Origin,
+			SubjectTokenAudience: plan.DirectDelivery.SubjectTokenAudience, VaultAudience: plan.VaultAudience,
+			Issuer: plan.DirectDelivery.FederationTokenAudience, SubjectID: "service_account:" + live.GetServiceAccountId(),
+			KeyID: live.GetClientId(), Bindings: bindings,
+		},
+		PodUIDFile:    workloaddelivery.InputMount + "/" + workloaddelivery.PodUIDFileName,
+		AssertionFile: workloaddelivery.InputMount + "/" + workloaddelivery.TokenFileName,
+		Protected:     &workloaddelivery.ProtectedOwner{Origin: ownerOrigin, FederationTokenAudience: plan.DirectDelivery.FederationTokenAudience},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := workloaddelivery.ProtectedMaterialDigest(config, ca)
+	plan.DirectDelivery.ConfigMap = workloaddelivery.MaterialConfigMapName(digest)
+	plan.DirectDelivery.MaterialDigest = digest
+	f.approvePlan(t, plan)
+	f.materialMatch = true
+	state := workloadfence.ObjectState{Object: databaseMetadataDeployment(f.key, f.fence.WorkloadIdentity),
+		ServiceAccountUID: selector.ServiceAccountUID, ResourceVersion: "1", Gate: "open", Command: "none"}
+	var physicalReads, materialReads int
+	materialMatches, unavailable := true, false
+	f.profiles.controller = &nativeWorkloadObservation{
+		config: nativeVaultWorkloadObservation{SubjectTokenAudience: plan.DirectDelivery.SubjectTokenAudience,
+			DatabaseMounts: []string{"database"}, DeliveryOrigin: ownerOrigin},
+		profile:  protectedObservationProfile{ID: plan.ProfileID, Digest: plan.ProfileDigest, VaultAudience: plan.VaultAudience},
+		issuer:   plan.DirectDelivery.FederationTokenAudience,
+		endpoint: vault, deliveryCA: ca,
+		workloadFacts: &workloadObservationClient{scope: workloadFactFixture().Scope, timeout: time.Second,
+			post: func(_ context.Context, raw []byte) ([]byte, int, error) {
+				var q workloadFactRequest
+				if !decodeDatabaseOwnerPacket(raw, &q) {
+					t.Fatal("invalid controller request")
+				}
+				if key, object := q.objects(); key != f.key || object != state.Object {
+					t.Fatalf("controller request used an unrelated Deployment: %+v", q)
+				}
+				publication := workloadFactPublication{RequestSHA256: q.digest()}
+				if q.Collection == nil {
+					physicalReads++
+					publication.State = &state
+				} else {
+					materialReads++
+					if q.Collection.MaterialDigest != digest || q.Collection.ServiceAccountUID != kubeobserve.UID(selector.ServiceAccountUID) {
+						t.Fatal("controller received material outside the approved Deployment and digest")
+					}
+					publication.Collection = &workloadCollectionResult{MaterialMatches: &materialMatches}
+				}
+				if unavailable {
+					return nil, http.StatusServiceUnavailable, nil
+				}
+				reply, err := json.Marshal(publication)
+				return reply, http.StatusOK, err
+			}},
+	}
+	f.profiles.profile.Material, f.profiles.profile.PreparationIdentity = nil, nil
+	preparation, err := f.profiles.resolve(t.Context(), f.selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := kubeobserve.ProfileIdentityQuery{ClusterID: selector.ClusterID, AccountID: selector.AccountID,
+		ApplicationID: selector.ApplicationID, NamespaceUID: kubeobserve.UID(selector.NamespaceUID), ServiceAccountUID: kubeobserve.UID(selector.ServiceAccountUID)}
+	foreign := identity
+	foreign.ServiceAccountUID = foreign.NamespaceUID
+	if err := preparation.PreparationIdentity.Check(t.Context(), foreign); !errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) || physicalReads != 0 {
+		t.Fatalf("foreign identity reached the controller: %v", err)
+	}
+	if err := preparation.PreparationIdentity.Check(t.Context(), identity); err != nil || physicalReads != 1 {
+		t.Fatalf("controller did not confirm the preparation identity: %v", err)
+	}
+	state.ServiceAccountUID = "replacement-service-account"
+	if err := preparation.PreparationIdentity.Check(t.Context(), identity); !errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) || physicalReads != 2 {
+		t.Fatalf("replacement ServiceAccount accepted: %v", err)
+	}
+	state.ServiceAccountUID = selector.ServiceAccountUID
+	profile, err := f.profiles.resolve(t.Context(), selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approved *effectreadback.WorkloadPlan
+	err = profile.Launch.ObserveActiveLaunch(t.Context(), f.key, selector.ComponentID, selector.ProfileID,
+		func(_ context.Context, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) error {
+			approved = plan
+			return nil
+		})
+	if err != nil || approved == nil {
+		t.Fatalf("pending or unavailable launch approval: %v", err)
+	}
+	reads := slices.Clone(f.reads)
+	material, err := profile.Material.ReadApprovedDeliveryMaterial(t.Context(), identity, approved)
+	if err != nil || materialReads != 1 || !bytes.Equal(material.Config, config) || !bytes.Equal(material.OwnerCA, ca) || !slices.Equal(f.reads, reads) {
+		t.Fatalf("expected exact locally reconstructed material from the approved snapshot: %v", err)
+	}
+	other := *approved
+	other.Scope.SpecRevision++
+	if _, err := profile.Material.ReadApprovedDeliveryMaterial(t.Context(), identity, &other); !errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) || materialReads != 1 {
+		t.Fatalf("foreign revision reached the controller: %v", err)
+	}
+	other = *approved
+	newDelivery := *other.DirectDelivery
+	newDelivery.ConfigMap = "another-config-map"
+	other.DirectDelivery = &newDelivery
+	if _, err := profile.Material.ReadApprovedDeliveryMaterial(t.Context(), identity, &other); !errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) || materialReads != 1 {
+		t.Fatalf("caller-selected ConfigMap reached the controller: %v", err)
+	}
+	materialMatches = false
+	if _, err := profile.Material.ReadApprovedDeliveryMaterial(t.Context(), identity, approved); !errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) || materialReads != 2 {
+		t.Fatalf("controller mismatch was not propagated: %v", err)
+	}
+	unavailable = true
+	if _, err := profile.Material.ReadApprovedDeliveryMaterial(t.Context(), identity, approved); !errors.Is(err, dborderowner.ErrUnavailable) || materialReads != 3 {
+		t.Fatalf("controller unavailability was not propagated: %v", err)
+	}
+	if err := preparation.PreparationIdentity.Check(t.Context(), identity); !errors.Is(err, dborderowner.ErrUnavailable) || physicalReads != 3 {
+		t.Fatalf("preparation unavailability was not propagated: %v", err)
+	}
+}
+
 type databaseMetadataProfileFixture struct {
 	profiles          databaseMetadataWorkloadProfiles
 	selector          workloaddelivery.Scope
@@ -219,11 +367,14 @@ type databaseMetadataProfileFixture struct {
 
 func newDatabaseMetadataProfileFixture(t *testing.T) *databaseMetadataProfileFixture {
 	t.Helper()
+	installed := workloadFactFixture().Scope
 	scope := metadataDispatchScope("acc00000000000000001")
+	scope.InstallationID = installed.Installation
 	selector := metadataDispatchWorkload(scope).Query.Scope
+	selector.ClusterID = installed.Cluster
 	selector.LaunchPlanDigest = ""
 	selector.ServiceAccountUID = "00000000-0000-4000-8000-000000000002"
-	key := workloadfence.Key{InstallationID: scope.InstallationID, OwnerID: "installed", TargetID: "installed", Address: scope.Address}
+	key := workloadfence.Key{InstallationID: scope.InstallationID, OwnerID: installed.Target, TargetID: installed.Target, Address: scope.Address}
 	slot := store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
 	_, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{slot})
 	if !ok {
@@ -261,7 +412,7 @@ func newDatabaseMetadataProfileFixture(t *testing.T) *databaseMetadataProfileFix
 		profile: dbordereffect.DatabaseComponentProfile{
 			OwnerID: key.OwnerID, TargetID: key.TargetID, ComponentID: selector.ComponentID, ProfileID: selector.ProfileID,
 			ProfileDigest: selector.ProfileDigest, VaultAudience: f.target.LiveWorkloadIdentity.Audience,
-			FederationAudience: "https://kaname.example", Material: material, PreparationIdentity: material,
+			FederationAudience: "https://kaname.example", Material: databaseMetadataLocalMaterial{material}, PreparationIdentity: material,
 		},
 		readTarget: func(_ context.Context, got dborderowner.Scope) (*ioriv1.ControllerTarget, error) {
 			f.reads = append(f.reads, "target")
@@ -306,10 +457,9 @@ func newDatabaseMetadataProfileFixture(t *testing.T) *databaseMetadataProfileFix
 	return f
 }
 
-func (f *databaseMetadataProfileFixture) approvedPlan(t *testing.T, digest string) *effectreadback.ApprovedWorkloadPlan {
-	t.Helper()
+func (f *databaseMetadataProfileFixture) workloadPlan(digest string) effectreadback.WorkloadPlan {
 	p := f.profiles.profile
-	record, err := effectreadback.NewWorkloadPlanApproval(f.key.InstallationID, effectreadback.WorkloadPlan{
+	return effectreadback.WorkloadPlan{
 		Scope: f.selection.Scope, Target: f.selection.Target, ComponentID: p.ComponentID, ProfileID: p.ProfileID,
 		ProfileDigest: p.ProfileDigest, ClusterID: f.selector.ClusterID, NamespaceUID: f.selector.NamespaceUID,
 		ServiceAccountUID: f.selector.ServiceAccountUID, VaultAudience: p.VaultAudience, ACLDigest: p.ProfileDigest, LaunchPlanDigest: digest,
@@ -318,13 +468,18 @@ func (f *databaseMetadataProfileFixture) approvedPlan(t *testing.T, digest strin
 			VaultKVVersion: 1, Key: "url", FileName: "database-url", DatabaseBindingDigest: p.ProfileDigest}},
 		DirectDelivery: &effectreadback.DirectDeliveryPlan{ConfigMap: "delivery.config", MaterialDigest: p.ProfileDigest,
 			SubjectTokenAudience: "urn:iori:workload", FederationTokenAudience: p.FederationAudience},
-	})
+	}
+}
+
+func (f *databaseMetadataProfileFixture) approvePlan(t *testing.T, plan effectreadback.WorkloadPlan) {
+	t.Helper()
+	record, err := effectreadback.NewWorkloadPlanApproval(f.key.InstallationID, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.ApprovedAt = time.Now().UTC()
 	record.ReadAt = record.ApprovedAt
-	return &record
+	f.plan = &record
 }
 
 type databaseMetadataTestFence func(context.Context, effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error)

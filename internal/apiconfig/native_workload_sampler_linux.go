@@ -215,12 +215,12 @@ func (cfg nativeWorkloadSamplerConfig) open(reserved ...string) (sampler *worklo
 		ProvePodCollectionContinuity: cfg.PodResourceVersions == nativeEtcdMonotonicPodVersions,
 	}
 	if cfg.OrdinaryCommandOwner != nil {
-		ordinary, err := cfg.openOrdinaryDeployment(budget, transports.installed, key)
+		ordinary, closeOrdinary, err := cfg.openOrdinaryDeployment(budget, transports.installed, key)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		sampler.OrdinaryDeployment = ordinary
-		closeSteps = append(closeSteps, ordinary.Kubernetes.CloseIdleConnections)
+		closeSteps = append(closeSteps, closeOrdinary)
 		return sampler, publisher, closeAll, nil
 	}
 	if !cfg.Runtime.validApplicationPins(images.Host()) {
@@ -402,29 +402,29 @@ func (cfg nativeWorkloadSamplerConfig) kubernetesReaders(budget time.Duration) (
 
 func (cfg nativeWorkloadSamplerConfig) openOrdinaryDeployment(budget time.Duration, upstream ownerhttp.Config,
 	key workloadfence.Key,
-) (*workloadobservation.OrdinaryDeploymentObservation, error) {
+) (*workloadobservation.OrdinaryDeploymentObservation, func(), error) {
 	command, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{
 		InstallationID: key.InstallationID, Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}, Owner: upstream,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	provenance, err := cfg.deploymentProvenance(budget)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	slot := cfg.Slot
 	reader, err := kubeobserve.NewRoutedDeploymentReader(kubeobserve.RoutedDeploymentConfig{
 		ClusterID: slot.ClusterID, ContainerName: "app", PodProvenanceConfig: provenance,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return &workloadobservation.OrdinaryDeploymentObservation{
-		Kubernetes: reader, Command: command, ControllerIdentity: cfg.Controller.ID,
+		Kubernetes: workloadobservation.LocalDeploymentSource{RoutedDeploymentReader: reader}, Command: command, ControllerIdentity: cfg.Controller.ID,
 		Object: workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
 			Name: slot.DeploymentName, UID: slot.DeploymentUID},
-	}, nil
+	}, reader.CloseIdleConnections, nil
 }
 
 func (cfg nativeWorkloadSamplerConfig) openRuntime(birth ownerhttp.Config, budget time.Duration) (*kubeobserve.RuntimeManifestReader, error) {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -108,20 +109,44 @@ func TestKVConfigNeverReplaysTheBootstrapWrite(t *testing.T) {
 }
 
 func TestKVConfigHonorsCancellationAndDoesNotInterpretUpgradeAsMissing(t *testing.T) {
-	var attempts atomic.Int32
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
-		w.WriteHeader(400)
-		fmt.Fprint(w, kvUpgradeReply)
-	}))
-	defer s.Close()
-	b := baoClient{s.URL, s.Client()}
-	if record, err := b.readDatabaseEnrollmentRecord(t.Context(), "", "unrelated/config"); record != nil || !errors.Is(err, errKVUpgrade) || attempts.Load() != 1 {
-		t.Fatal("ordinary reads must not retry")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
-	defer cancel()
-	if record, err := b.readKVConfig(ctx, "", "mounted/config"); record != nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("did not stop on cancellation: %v", err)
+	for _, tt := range []struct {
+		name       string
+		blockRetry bool
+	}{
+		{name: "during backoff"},
+		{name: "during retry read", blockRetry: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				transport := kvConfigTransport(func(r *http.Request) (*http.Response, error) {
+					attempts++
+					if tt.blockRetry && attempts == 3 {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Body:       io.NopCloser(strings.NewReader(kvUpgradeReply)),
+					}, nil
+				})
+				b := baoClient{origin: "https://openbao.example", http: &http.Client{Transport: transport}}
+				if record, err := b.readDatabaseEnrollmentRecord(t.Context(), "", "unrelated/config"); record != nil || !errors.Is(err, errKVUpgrade) || attempts != 1 {
+					t.Fatalf("ordinary read returned record=%v error=%v after %d attempts", record, err, attempts)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+				defer cancel()
+				if record, err := b.readKVConfig(ctx, "", "mounted/config"); record != nil || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("read after upgrade returned record=%v error=%v after %d attempts", record, err, attempts)
+				}
+				if attempts < 3 || (tt.blockRetry && attempts != 3) {
+					t.Fatalf("expected an upgrade response followed by a retry, got %d total attempts", attempts)
+				}
+			})
+		})
 	}
 }
+
+type kvConfigTransport func(*http.Request) (*http.Response, error)
+
+func (f kvConfigTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	workloadFactLimit    = 4 << 10
-	workloadFactLifetime = 3 * time.Second
+	workloadFactLimit          = 24 << 10
+	workloadResultLimit        = 160 << 10
+	workloadContinuityLifetime = 8 * time.Second
+	workloadFactLifetime       = 3 * time.Second
 )
 
 type workloadObservationSettings struct {
@@ -64,13 +66,15 @@ func (c Config) workloadObservationScope() (workloadFactScope, error) {
 }
 
 // A physical read can only address the Environment and the two UID lifetimes
-// already selected from the WAL journal. Node queries take no object selector.
+// already selected from the WAL journal. Node identity is derived from the
+// observed Pod on the controller and cannot be requested separately.
 type workloadFactRequest struct {
 	Version    int
 	Scope      workloadFactScope
 	Nonce      string
 	ExpiresAt  time.Time
-	Deployment *workloadFactDeployment `json:",omitempty"`
+	Collection *workloadCollectionRequest `json:",omitempty"`
+	Deployment *workloadFactDeployment    `json:",omitempty"`
 }
 
 type workloadFactDeployment struct {
@@ -79,19 +83,22 @@ type workloadFactDeployment struct {
 }
 
 type workloadFactPublication struct {
+	Collection    *workloadCollectionResult `json:",omitempty"`
 	RequestSHA256 [sha256.Size]byte
-	NodeUID       kubeobserve.UID            `json:",omitempty"`
 	State         *workloadfence.ObjectState `json:",omitempty"`
 }
 
 func (q workloadFactRequest) valid(scope workloadFactScope, now time.Time) bool {
 	if q.Version != 1 || q.Scope != scope || !scope.valid() || !jwsv1.ValidJTI(q.Nonce) ||
-		!now.Before(q.ExpiresAt) || q.ExpiresAt.After(now.Add(workloadFactLifetime)) {
+		!now.Before(q.ExpiresAt) || q.ExpiresAt.After(now.Add(q.lifetime())) {
 		return false
 	}
 	d := q.Deployment
-	return d == nil || (workloadfence.AllowsInstallationAddress(scope.SystemAccount, d.Address) &&
-		jwsv1.ValidID(d.NamespaceUID) && jwsv1.ValidID(d.DeploymentUID) && d.NamespaceUID != d.DeploymentUID)
+	if d == nil || (q.Collection != nil && !q.Collection.valid(*d)) {
+		return false
+	}
+	return workloadfence.AllowsInstallationAddress(scope.SystemAccount, d.Address) &&
+		jwsv1.ValidID(d.NamespaceUID) && jwsv1.ValidID(d.DeploymentUID) && d.NamespaceUID != d.DeploymentUID
 }
 
 func (q workloadFactRequest) objects() (workloadfence.Key, workloadfence.Object) {
@@ -110,14 +117,14 @@ func (q workloadFactRequest) digest() [sha256.Size]byte {
 }
 
 func (p workloadFactPublication) matches(q workloadFactRequest, now time.Time) bool {
-	if !now.Before(q.ExpiresAt) || p.RequestSHA256 == ([sha256.Size]byte{}) || p.RequestSHA256 != q.digest() {
+	if q.Deployment == nil || !now.Before(q.ExpiresAt) || p.RequestSHA256 == ([sha256.Size]byte{}) || p.RequestSHA256 != q.digest() {
 		return false
 	}
-	if q.Deployment == nil {
-		return p.State == nil && jwsv1.ValidID(string(p.NodeUID))
+	if q.Collection != nil || p.Collection != nil {
+		return q.Collection != nil && p.Collection != nil && p.State == nil && p.Collection.matches(q)
 	}
 	_, object := q.objects()
-	if p.State == nil || p.NodeUID != "" {
+	if p.State == nil {
 		return false
 	}
 	_, valid := p.State.InstallationIdentity(object)
@@ -125,6 +132,7 @@ func (p workloadFactPublication) matches(q workloadFactRequest, now time.Time) b
 }
 
 type workloadFactReconciler struct {
+	identity *kubeobserve.ProfileIdentityReader
 	scope    workloadFactScope
 	physical func(context.Context, workloadfence.Key, workloadfence.Object) (workloadfence.ObjectState, error)
 	node     func(context.Context, string) (kubeobserve.UID, error)
@@ -140,9 +148,9 @@ func (c *workloadFactReconciler) observe(ctx context.Context, q workloadFactRequ
 	p := workloadFactPublication{RequestSHA256: q.digest()}
 	var err error
 	switch {
-	case q.Deployment == nil && c.node != nil:
-		p.NodeUID, err = c.node(ctx, c.scope.Node)
-	case q.Deployment != nil && c.physical != nil:
+	case q.Collection != nil:
+		p.Collection, err = c.collect(ctx, q)
+	case c.physical != nil:
 		key, object := q.objects()
 		var state workloadfence.ObjectState
 		state, err = c.physical(ctx, key, object)
@@ -210,7 +218,7 @@ func (a *workloadObservationAPI) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	raw, err := json.Marshal(out.Workload)
-	if err != nil || len(raw) > workloadFactLimit || a.lifetime.Err() != nil || ctx.Err() != nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
+	if err != nil || len(raw) > workloadResultLimit || a.lifetime.Err() != nil || ctx.Err() != nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

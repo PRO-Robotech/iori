@@ -5,6 +5,7 @@ package kubeobserve
 
 import (
 	"context"
+	"crypto/sha256"
 	"maps"
 
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -44,9 +45,22 @@ func (r *WorkloadRetirementBackend) ReadDrain(ctx context.Context, expected work
 func (r *ProfileIdentityReader) VerifyOrdinaryDeploymentDrain(ctx context.Context, key workloadfence.Key,
 	expected workloadfence.ObjectState, template []byte,
 ) error {
-	if r == nil || !validWorkloadFenceTemplate(template) {
+	digest, err := OrdinaryTemplateDigest(template)
+	if err != nil {
 		return ErrInvalidConfig
 	}
+	return r.VerifyOrdinaryDrainDigest(ctx, key, expected, digest)
+}
+
+// VerifyOrdinaryDrainDigest compares the exact normalized zero template
+// before and after inventory inspection, including both owner collections.
+func (r *ProfileIdentityReader) VerifyOrdinaryDrainDigest(ctx context.Context, key workloadfence.Key,
+	expected workloadfence.ObjectState, digest [sha256.Size]byte,
+) error {
+	if r == nil || digest == ([sha256.Size]byte{}) {
+		return ErrInvalidConfig
+	}
+	proof := OrdinaryDeploymentProof{TemplateSHA256: digest}
 	object := expected.Object
 	labels := map[string]string{installationWorkloadEnvironmentLabel: object.Name}
 	selector, ok := equalitySelector(labels)
@@ -61,7 +75,7 @@ func (r *ProfileIdentityReader) VerifyOrdinaryDeploymentDrain(ctx context.Contex
 	_, err := readWorkloadDrain(ctx, inventory, func(ctx context.Context) (workloadfence.ObjectState, error) {
 		return reader.read(ctx, key, object, func(_ context.Context, _ string, deployment ownedDeployment) error {
 			if deployment.state.Gate != expected.Gate || deployment.state.Command != expected.Command ||
-				deployment.replicas != 0 || !deploymentObservedAtZero(deployment.raw) || !matchesOrdinaryTemplate(deployment.template, template) {
+				deployment.replicas != 0 || !deploymentObservedAtZero(deployment.raw) || !proof.matchesTemplate(deployment.template) {
 				return workloadfence.ErrStale
 			}
 			return nil

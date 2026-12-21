@@ -118,7 +118,7 @@ func TestRegisteredDatabaseWorkloadSealedApprovalMatchesBothDeclarations(t *test
 				t.Fatal(err)
 			}
 			got, err := approve(t.Context(), f.request)
-			if err != nil || got.Slots != nil || calls != 0 || f.materialConfigMap != "" {
+			if err != nil || got.Slots != nil || calls != 0 || f.materialPlan != nil {
 				t.Fatalf("invalid opening read reached authentication or material: %v, slots %d, IAM calls %d", err, len(got.Slots), calls)
 			}
 		})
@@ -181,7 +181,7 @@ func TestRegisteredDatabaseWorkloadRechecksKanameAroundMaterial(t *testing.T) {
 				calls++
 				if actor != "service_account:"+f.cfg.ServiceAccountID || object != "iori_database:"+source || relation != "v_usedatabase" ||
 					f.targetReads != 1 || (tc.prepare && identityReads != calls) ||
-					(!tc.prepare && (f.materialConfigMap != "") != (calls == 2)) {
+					(!tc.prepare && (f.materialPlan != nil) != (calls == 2)) {
 					t.Fatal("database grant was checked outside the exact workload and preparation order")
 				}
 				return !(tc.denyAfter && calls == 2), nil
@@ -282,7 +282,7 @@ func TestRegisteredDatabaseWorkloadRequiresBothOrdersInTheBatch(t *testing.T) {
 					t.Fatal("batch used a foreign subject or relation")
 				}
 				objects = append(objects, object)
-				return !dropReports || object != "iori_database:"+reports || f.materialConfigMap == "", nil
+				return !dropReports || object != "iori_database:"+reports || f.materialPlan == nil, nil
 			})
 			if err != nil {
 				t.Fatal(err)

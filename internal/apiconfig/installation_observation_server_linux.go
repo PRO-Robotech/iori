@@ -59,7 +59,8 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	fence := fenceConfig.Fence
 	if fence == nil || guard.NativeObservation == nil || guard.InstallationID != fenceConfig.InstallationID ||
 		guard.NativeObservation.TargetID != fenceConfig.TargetID || guard.Proof.ClusterID != fence.Install.ClusterID ||
-		(fenceConfig.Kubernetes != nil && guard.NativeObservation.Kubernetes.Origin != fenceConfig.Kubernetes.Origin) {
+		(fenceConfig.ControllerObservations != nil && guard.NativeObservation.WorkloadFenceConfigFile != cfg.FenceConfigFile) ||
+		(fenceConfig.Kubernetes != nil && (guard.NativeObservation.WorkloadFenceConfigFile != "" || guard.NativeObservation.Kubernetes.Origin != fenceConfig.Kubernetes.Origin)) {
 		return nil, nil, nil, errors.New("installation observation requires the same installed native workload guard and Kubernetes fence")
 	}
 	budget := fenceConfig.Timeout.Value()
@@ -129,8 +130,10 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	native.workloadFacts = facts
 	closeOwners = append(closeOwners, native.close)
+	if native.workloadFacts != facts {
+		return nil, nil, nil, errors.New("workload guard and installation fence require one observation source")
+	}
 	sample.Handler, err = rolloutbridge.NewInstallationOrdinarySampleHandler(fenceConfig.InstallationID, fenceConfig.TargetID,
 		cfg.Sampler.CallerURIs[0], installationOrdinarySampleServerTimeout, journalReader.AllowsAddress,
 		func(ctx context.Context, pin rolloutbridge.OrdinarySamplePin, scope statusevidence.Scope) (*workloadobservation.SnapshotSampler, error) {
@@ -139,9 +142,13 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	verifyDrain := facts.verifyDrain
+	if facts == nil {
+		verifyDrain = native.materialReader.VerifyOrdinaryDeploymentDrain
+	}
 	readSuspension := func(ctx context.Context, query effectreadback.WorkloadSuspensionQuery) (time.Time, error) {
 		return journalReader.ObserveSuspension(ctx, query.Scope.Address, ordinaryObservationPair(query.Scope), query.ComponentID,
-			native.materialReader.VerifyOrdinaryDeploymentDrain)
+			verifyDrain)
 	}
 	reader.Handler, err = effectreadback.NewInstallationWorkloadOwner(fenceConfig.InstallationID, fenceConfig.TargetID,
 		cfg.Readback.CallerURIs, budget, journalReader.AllowsAddress, snapshots, native.ordinaryProfiles(journalReader), readSuspension)

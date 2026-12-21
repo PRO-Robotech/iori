@@ -385,7 +385,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $guard := dict -}}
 {{- $guardLabels := dict -}}
 {{- if .Values.proxy.workloadGuard.enabled -}}
-  {{- $guard = include "iori.workloadGuardProfile" . | fromJson -}}
+  {{- $guard = include "iori.workloadGuardProfile" (dict "root" . "fence" $fence) | fromJson -}}
   {{- $guardLabels = include "iori.workloadGuardLabels" . | fromJson -}}
   {{- $profiles = append $profiles $guard -}}
 {{- end -}}
@@ -879,7 +879,13 @@ metadata:
   name: {{ $fence.name }}
 rules:
   - apiGroups: [""]
-    resources: {{ ternary "[namespaces, serviceaccounts, pods, configmaps]" "[namespaces, serviceaccounts]" (not (empty $guard)) }}
+    {{- if not $guard }}
+    resources: [namespaces, serviceaccounts]
+    {{- else if $fence.config.controllerObservations }}
+    resources: [namespaces, serviceaccounts, pods]
+    {{- else }}
+    resources: [namespaces, serviceaccounts, pods, configmaps]
+    {{- end }}
     verbs: [get]
   - apiGroups: [apps]
     resources: {{ ternary "[deployments, replicasets]" "[deployments]" (not (empty $guard)) }}
@@ -893,16 +899,14 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fenc
 subjects:
   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 {{- end -}}
-{{- if $observation }}
+{{- if and $observation (not $fence.config.controllerObservations) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: iori-workload-observer
 rules:
-  {{- if not $fence.config.controllerObservations }}
   - {apiGroups: [""], resources: [nodes], verbs: [get]}
-  {{- end }}
   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
   - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
 ---

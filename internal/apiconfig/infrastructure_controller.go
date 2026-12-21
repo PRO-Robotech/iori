@@ -113,15 +113,16 @@ func RunInfrastructureController(ctx context.Context, path string) error {
 		if err != nil {
 			return err
 		}
-		reader, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
+		identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
 			ClusterID: scope.Cluster, Origin: "https://kubernetes.default.svc", RootCAs: roots,
 			Credentials: effectTokenFile(mount+"token", true), Timeout: workloadFactLifetime,
 		})
 		if err != nil {
 			return err
 		}
+		reader := identity.InstallationFenceReader()
 		defer reader.CloseIdleConnections()
-		controller.workloads = &workloadFactReconciler{scope: scope, physical: reader.Read, node: reader.ReadNodeUID}
+		controller.workloads = &workloadFactReconciler{scope: scope, identity: identity, physical: reader.Read, node: reader.ReadNodeUID}
 	}
 	if v := cfg.Runtime.Victoria; v != nil {
 		roots, err := LoadRoots(mount + "kube-ca.crt")

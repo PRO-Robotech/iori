@@ -39,10 +39,10 @@ type DatabaseWorkloadLaunchReader interface {
 		func(context.Context, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) error) error
 }
 
-// DatabaseWorkloadMaterialReader reads the immutable delivery ConfigMap between
-// live Namespace and ServiceAccount UID checks.
+// DatabaseWorkloadMaterialReader returns the protected files for the exact
+// approved launch after independently checking the live material and identity.
 type DatabaseWorkloadMaterialReader interface {
-	ReadDeliveryMaterial(context.Context, kubeobserve.ProfileIdentityQuery, string) (kubeobserve.DeliveryMaterial, error)
+	ReadApprovedDeliveryMaterial(context.Context, kubeobserve.ProfileIdentityQuery, *effectreadback.WorkloadPlan) (kubeobserve.DeliveryMaterial, error)
 }
 
 // DatabaseWorkloadGrant is derived by the owner from native workload evidence.
@@ -83,9 +83,9 @@ type DatabaseWorkloadApprovalConfig struct {
 }
 
 // NewDatabaseWorkloadApprover binds the database registry's approval callback
-// to current Deployment evidence and provider authorization. Material uses the
-// native Kubernetes identity reader. The callback reads the sealed material
-// to verify the Kaname IDs omitted from stock Plan/Profile read-back.
+// to current Deployment evidence and provider authorization. The callback
+// checks the sealed material for the Kaname IDs omitted from stock Plan/Profile
+// read-back.
 func NewDatabaseWorkloadApprover(cfg DatabaseWorkloadApprovalConfig) (dborderowner.ApproveDatabaseWorkload, error) {
 	sealed := cfg.Launch != nil || cfg.Material != nil || cfg.Authorize != nil
 	preparation := cfg.PreparationIdentity != nil || cfg.AuthorizePreparation != nil
@@ -327,10 +327,10 @@ func (cfg DatabaseWorkloadApprovalConfig) checkMaterial(ctx context.Context, pla
 	files map[workloaddelivery.Binding]struct{},
 ) (bool, error) {
 	direct := plan.DirectDelivery
-	material, err := cfg.Material.ReadDeliveryMaterial(ctx, kubeobserve.ProfileIdentityQuery{
+	material, err := cfg.Material.ReadApprovedDeliveryMaterial(ctx, kubeobserve.ProfileIdentityQuery{
 		ClusterID: scope.ClusterID, AccountID: scope.AccountID, ApplicationID: scope.ApplicationID,
 		NamespaceUID: kubeobserve.UID(scope.NamespaceUID), ServiceAccountUID: kubeobserve.UID(scope.ServiceAccountUID),
-	}, direct.ConfigMap)
+	}, plan)
 	if ctx.Err() != nil || (err != nil && !errors.Is(err, kubeobserve.ErrProfileIdentityMismatch)) {
 		return false, dborderowner.ErrUnavailable
 	}

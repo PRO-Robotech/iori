@@ -6,6 +6,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -38,6 +39,7 @@ type databaseMetadataWorkloadProfiles struct {
 	fence                                 effectreadback.WorkloadFenceReader
 	plans                                 effectreadback.ApprovedWorkloadPlanReader
 	verifyMaterial                        func(workloadfence.Key, string, workloadfence.WorkloadIdentity, workloadPreparationSelection) (effectreadback.WorkloadProfileVerifier, error)
+	controller                            *nativeWorkloadObservation
 }
 
 // databaseMetadataWorkloadResolver shares the already opened guard's read-side
@@ -45,7 +47,7 @@ type databaseMetadataWorkloadProfiles struct {
 func (o *nativeWorkloadObservation) databaseMetadataWorkloadResolver(component string, database vaultkv.Endpoint,
 	readTarget databaseMetadataTargetRead,
 ) (DatabaseMetadataWorkloadResolver, error) {
-	if o == nil || readTarget == nil || o.materialReader == nil || o.fence == nil || o.plans == nil ||
+	if o == nil || readTarget == nil || (o.workloadFacts == nil && o.materialReader == nil) || o.fence == nil || o.plans == nil ||
 		!spec.ValidComponentID(component) || !slices.Contains(o.config.DatabaseMounts, database.KVMount) {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -59,9 +61,15 @@ func (o *nativeWorkloadObservation) databaseMetadataWorkloadResolver(component s
 		profile: dbordereffect.DatabaseComponentProfile{
 			OwnerID: o.config.TargetID, TargetID: o.config.TargetID, ComponentID: component,
 			ProfileID: o.profile.ID, ProfileDigest: o.profile.Digest, VaultAudience: o.profile.VaultAudience,
-			FederationAudience: o.issuer, Material: o.materialReader, PreparationIdentity: o.materialReader,
+			FederationAudience: o.issuer,
 		},
 		readTarget: readTarget, fence: o.fence, plans: o.plans, verifyMaterial: o.databasePlanMaterialVerifier,
+	}
+	if o.workloadFacts != nil {
+		profiles.controller = o
+	} else {
+		profiles.profile.Material = databaseMetadataLocalMaterial{o.materialReader}
+		profiles.profile.PreparationIdentity = o.materialReader
 	}
 	return profiles.resolve, nil
 }
@@ -110,6 +118,16 @@ func (p *databaseMetadataWorkloadProfiles) resolve(ctx context.Context, selector
 	reader.identity = fence.WorkloadIdentity
 	if reader.identity.NamespaceUID != selector.NamespaceUID || reader.identity.ServiceAccountUID != selector.ServiceAccountUID {
 		return empty, dborderowner.ErrNotFound
+	}
+	if controller := p.controller; controller != nil {
+		object := databaseMetadataDeployment(key, reader.identity)
+		pins := controller.databaseDeliveryMaterialPins(key, profile.ComponentID, reader.identity, reader.enrollment)
+		source, err := controller.workloadFacts.bind(key, object, pins.Identity.ServiceAccountUID)
+		if err != nil {
+			return empty, dborderowner.ErrUnavailable
+		}
+		material := &databaseMetadataControllerMaterial{read: reader, object: object, pins: pins, source: source}
+		profile.Material, profile.PreparationIdentity = material, material
 	}
 	profile.Targets, profile.Launch = reader, reader
 	return profile, nil
@@ -191,6 +209,90 @@ func (r *databaseMetadataWorkloadRead) ObserveActiveLaunch(ctx context.Context, 
 	return observe(ctx, target, plan)
 }
 
+type databaseMetadataLocalMaterial struct {
+	reader *kubeobserve.ProfileIdentityReader
+}
+
+func (m databaseMetadataLocalMaterial) ReadApprovedDeliveryMaterial(ctx context.Context, identity kubeobserve.ProfileIdentityQuery,
+	plan *effectreadback.WorkloadPlan,
+) (kubeobserve.DeliveryMaterial, error) {
+	return m.reader.ReadDeliveryMaterial(ctx, identity, plan.DirectDelivery.ConfigMap)
+}
+
+type databaseMetadataControllerMaterial struct {
+	read   *databaseMetadataWorkloadRead
+	object workloadfence.Object
+	pins   workloadplanapproval.DeliveryMaterialPins
+	source *installedDeploymentSource
+}
+
+func (m *databaseMetadataControllerMaterial) Check(ctx context.Context, identity kubeobserve.ProfileIdentityQuery) error {
+	if ctx == nil || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	if identity != m.pins.Identity {
+		return kubeobserve.ErrProfileIdentityMismatch
+	}
+	state, err := m.source.client.physical(ctx, m.read.key, m.object)
+	if err != nil || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	if state.ServiceAccountUID != string(identity.ServiceAccountUID) {
+		return kubeobserve.ErrProfileIdentityMismatch
+	}
+	return nil
+}
+
+func (m *databaseMetadataControllerMaterial) ReadApprovedDeliveryMaterial(ctx context.Context, identity kubeobserve.ProfileIdentityQuery,
+	plan *effectreadback.WorkloadPlan,
+) (kubeobserve.DeliveryMaterial, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return kubeobserve.DeliveryMaterial{}, dborderowner.ErrUnavailable
+	}
+	if identity != m.pins.Identity || plan == nil || plan.SnapshotID == "" || plan.Scope != m.read.selection.Scope ||
+		m.read.launchDigest == "" || plan.LaunchPlanDigest != m.read.launchDigest {
+		return kubeobserve.DeliveryMaterial{}, kubeobserve.ErrProfileIdentityMismatch
+	}
+	// The approval supplies the snapshot checked under the open fence. The
+	// controller confirms only its digest and the bound Deployment identity.
+	raw, direct, err := workloadplanapproval.RebuildDeliveryMaterial(m.pins, plan)
+	if errors.Is(err, workloadfence.ErrDenied) {
+		return kubeobserve.DeliveryMaterial{}, kubeobserve.ErrProfileIdentityMismatch
+	}
+	if err != nil {
+		return kubeobserve.DeliveryMaterial{}, dborderowner.ErrUnavailable
+	}
+	match, err := m.source.VerifyDeliveryMaterial(ctx, identity, direct.MaterialDigest)
+	if err != nil || ctx.Err() != nil {
+		return kubeobserve.DeliveryMaterial{}, dborderowner.ErrUnavailable
+	}
+	if !match {
+		return kubeobserve.DeliveryMaterial{}, kubeobserve.ErrProfileIdentityMismatch
+	}
+	return kubeobserve.DeliveryMaterial{Config: raw, OwnerCA: bytes.Clone(m.pins.OwnerCA)}, nil
+}
+
+func databaseMetadataDeployment(key workloadfence.Key, identity workloadfence.WorkloadIdentity) workloadfence.Object {
+	return workloadfence.Object{ClusterID: identity.ClusterID, Namespace: key.Address.AccountID, NamespaceUID: identity.NamespaceUID,
+		Name: key.Address.EnvironmentID, UID: identity.DeploymentUID}
+}
+
+func (o *nativeWorkloadObservation) databaseDeliveryMaterialPins(key workloadfence.Key, component string,
+	identity workloadfence.WorkloadIdentity, enrolled workloadPreparationSelection,
+) workloadplanapproval.DeliveryMaterialPins {
+	return workloadplanapproval.DeliveryMaterialPins{
+		InstallationID: key.InstallationID, Address: key.Address, Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID},
+		ComponentID: component, ProfileID: o.profile.ID, ProfileDigest: o.profile.Digest,
+		Identity: kubeobserve.ProfileIdentityQuery{ClusterID: identity.ClusterID, AccountID: key.Address.AccountID,
+			ApplicationID: key.Address.ApplicationID, NamespaceUID: kubeobserve.UID(identity.NamespaceUID),
+			ServiceAccountUID: kubeobserve.UID(identity.ServiceAccountUID)},
+		SubjectID: "service_account:" + enrolled.serviceAccountID, ClientID: enrolled.clientID, KanameOrigin: o.issuer,
+		SubjectTokenAudience: o.config.SubjectTokenAudience, FederationTokenAudience: o.issuer, VaultAudience: o.profile.VaultAudience,
+		Vault: o.endpoint, DatabaseMounts: o.config.DatabaseMounts, OwnerOrigin: o.config.DeliveryOrigin,
+		OwnerCADigest: fmt.Sprintf("sha256:%x", sha256.Sum256(o.deliveryCA)), OwnerCA: o.deliveryCA,
+	}
+}
+
 func (o *nativeWorkloadObservation) databasePlanMaterialVerifier(key workloadfence.Key, component string,
 	identity workloadfence.WorkloadIdentity, enrolled workloadPreparationSelection,
 ) (effectreadback.WorkloadProfileVerifier, error) {
@@ -200,21 +302,22 @@ func (o *nativeWorkloadObservation) databasePlanMaterialVerifier(key workloadfen
 		Slot: effectSlot{ComponentID: component, ServiceAccountUID: identity.ServiceAccountUID,
 			SelectorLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID}},
 	}
-	object := workloadfence.Object{ClusterID: identity.ClusterID, Namespace: address.AccountID, NamespaceUID: identity.NamespaceUID,
-		Name: address.EnvironmentID, UID: identity.DeploymentUID}
+	object := databaseMetadataDeployment(key, identity)
 	renderer, err := deploymentrender.New(effect.rendererConfig(key, object, o.images, nil))
 	if err != nil {
 		return nil, err
 	}
+	reader, err := o.deliveryMaterialVerifier(key, object, kubeobserve.UID(identity.ServiceAccountUID))
+	if err != nil {
+		return nil, err
+	}
+	pins := o.databaseDeliveryMaterialPins(key, component, identity, enrolled)
 	factory, err := workloadplanapproval.NewMaterialFactory(workloadplanapproval.MaterialConfig{
-		Key: key, ComponentID: component, ProfileID: o.profile.ID, ProfileDigest: o.profile.Digest,
-		Identity: kubeobserve.ProfileIdentityQuery{ClusterID: identity.ClusterID, AccountID: address.AccountID,
-			ApplicationID: address.ApplicationID, NamespaceUID: kubeobserve.UID(identity.NamespaceUID),
-			ServiceAccountUID: kubeobserve.UID(identity.ServiceAccountUID)},
-		SubjectID: "service_account:" + enrolled.serviceAccountID, ClientID: enrolled.clientID, KanameOrigin: o.issuer,
-		SubjectTokenAudience: o.config.SubjectTokenAudience, FederationTokenAudience: o.issuer, VaultAudience: o.profile.VaultAudience,
-		Vault: o.endpoint, DatabaseMounts: o.config.DatabaseMounts, OwnerOrigin: o.config.DeliveryOrigin,
-		OwnerCADigest: fmt.Sprintf("sha256:%x", sha256.Sum256(o.deliveryCA)), OwnerCA: o.deliveryCA, Renderer: renderer, Reader: o.materialReader,
+		Key: key, ComponentID: pins.ComponentID, ProfileID: pins.ProfileID, ProfileDigest: pins.ProfileDigest, Identity: pins.Identity,
+		SubjectID: pins.SubjectID, ClientID: pins.ClientID, KanameOrigin: pins.KanameOrigin,
+		SubjectTokenAudience: pins.SubjectTokenAudience, FederationTokenAudience: pins.FederationTokenAudience, VaultAudience: pins.VaultAudience,
+		Vault: pins.Vault, DatabaseMounts: pins.DatabaseMounts, OwnerOrigin: pins.OwnerOrigin, OwnerCADigest: pins.OwnerCADigest,
+		OwnerCA: pins.OwnerCA, Renderer: renderer, Reader: reader,
 	})
 	if err != nil {
 		return nil, err

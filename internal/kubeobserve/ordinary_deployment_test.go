@@ -4,6 +4,7 @@
 package kubeobserve
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,15 +32,22 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 	).Replace
 
 	for _, tc := range []struct {
-		name         string
-		field, value string
-		podsOnly     bool
-		containerd   bool
-		worker       bool
-		success      bool
-		failedStep   string
+		name          string
+		field, value  string
+		podsOnly      bool
+		containerd    bool
+		worker        bool
+		success       bool
+		failedStep    string
+		templateProof string
+		wantError     error
 	}{
 		{name: "exact active attempt", success: true},
+		{name: "exact normalized template digest", templateProof: "digest", success: true},
+		{name: "modified applied template with digest proof", templateProof: "digest", field: `"port":8080`,
+			value: `"port":8081`, failedStep: "kubernetes_deployment_open", wantError: ErrPodShapeMismatch},
+		{name: "ambiguous raw and digest proof", templateProof: "both", wantError: ErrInvalidRoutedDeploymentQuery},
+		{name: "missing template proof", templateProof: "missing", wantError: ErrInvalidRoutedDeploymentQuery},
 		{name: "containerd verified app and init configs", containerd: true, success: true},
 		{name: "same manifest cached by another application", containerd: true, podsOnly: true, success: true,
 			field: `"imageID":` + strconv.Quote(appImage), value: `"imageID":` + strconv.Quote(cacheImage)},
@@ -138,6 +146,16 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 			query.Ordinary.VerifyImageConfig = func(ref, digest string) bool {
 				return ref == appImage && digest == appConfig || ref == initImage && digest == initConfig
 			}
+			if tc.templateProof == "digest" || tc.templateProof == "both" {
+				var err error
+				query.Ordinary.TemplateSHA256, err = OrdinaryTemplateDigest(query.Ordinary.RenderedTemplate)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.templateProof == "digest" || tc.templateProof == "missing" {
+				query.Ordinary.RenderedTemplate = nil
+			}
 			var finalStep string
 			query.Ordinary.ReportStep = func(step string) { finalStep = step }
 			result, err := reader.Observe(t.Context(), query)
@@ -146,11 +164,101 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 					result.Pods[0].NodeUID != "node-uid" || result.Pods[0].PodShapeDigest == "" {
 					t.Fatalf("observation = %+v, requests = %d, error = %v", result, requests.Load(), err)
 				}
-			} else if !errors.Is(err, ErrUnavailable) {
-				t.Fatalf("invalid attempt remained available: %+v, error = %v", result, err)
+			} else {
+				want := tc.wantError
+				if want == nil {
+					want = ErrUnavailable
+				}
+				if !errors.Is(err, want) || len(result.Cohort) != 0 || len(result.Pods) != 0 {
+					t.Fatalf("invalid attempt returned %+v, error = %v, want %v", result, err, want)
+				}
+				if want == ErrInvalidRoutedDeploymentQuery && requests.Load() != 0 {
+					t.Fatalf("invalid query sent %d requests", requests.Load())
+				}
 			}
 			if tc.failedStep != "" && finalStep != tc.failedStep {
 				t.Fatalf("proof step = %q, want %q", finalStep, tc.failedStep)
+			}
+		})
+	}
+}
+
+func TestOrdinaryTemplateDigestMatchesRawTemplateNormalization(t *testing.T) {
+	const rendered = `{
+		"metadata":{"labels":{"b":"two","a":"one"}},
+		"spec":{"serviceAccountName":"app-a",
+			"containers":[{"name":"app","image":"example.test/app:v1","command":["/run","serve"],"args":["--a","--b"],
+				"readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}],
+			"initContainers":[{"name":"init","image":"example.test/init:v1"}],
+			"volumes":[{"name":"inputs","projected":{"sources":[{"configMap":{"name":"app-inputs"}}]}}]}
+	}`
+	const defaulted = `{
+		"spec":{"terminationGracePeriodSeconds":30,"schedulerName":"default-scheduler","dnsPolicy":"ClusterFirst",
+			"restartPolicy":"Always","serviceAccount":"app-a","serviceAccountName":"app-a",
+			"volumes":[{"projected":{"defaultMode":420,"sources":[{"configMap":{"name":"app-inputs"}}]},"name":"inputs"}],
+			"initContainers":[{"name":"init","image":"example.test/init:v1","resources":{},"imagePullPolicy":"IfNotPresent",
+				"terminationMessagePath":"/dev/termination-log","terminationMessagePolicy":"File"}],
+			"containers":[{"readinessProbe":{"successThreshold":1,"httpGet":{"port":8080,"path":"/ready"}},
+				"args":["--a","--b"],"command":["/run","serve"],"image":"example.test/app:v1","name":"app",
+				"resources":{},"imagePullPolicy":"IfNotPresent","terminationMessagePath":"/dev/termination-log",
+				"terminationMessagePolicy":"File"}]},
+		"metadata":{"creationTimestamp":null,"labels":{"a":"one","b":"two"}}
+	}`
+	const exactNumber = `"terminationGracePeriodSeconds":9007199254740992`
+	exact := strings.Replace(defaulted, `"terminationGracePeriodSeconds":30`, exactNumber, 1)
+	for _, tc := range []struct {
+		name, sealed, observed string
+		want                   bool
+	}{
+		{"recognized API defaults and object key order", rendered, defaulted, true},
+		{"non-default probe threshold", rendered, strings.Replace(defaulted, `"successThreshold":1`, `"successThreshold":2`, 1), false},
+		{"non-default policy", rendered, strings.Replace(defaulted, "ClusterFirst", "Default", 1), false},
+		{"mismatched ServiceAccount alias", rendered, strings.Replace(defaulted, `"serviceAccount":"app-a"`, `"serviceAccount":"foreign"`, 1), false},
+		{"non-default projected mode", rendered, strings.Replace(defaulted, `"defaultMode":420`, `"defaultMode":384`, 1), false},
+		{"mutated app command", rendered, strings.Replace(defaulted, `"/run","serve"`, `"/run","exec"`, 1), false},
+		{"reordered args", rendered, strings.Replace(defaulted, `"--a","--b"`, `"--b","--a"`, 1), false},
+		{"modified init image", rendered, strings.Replace(defaulted, "example.test/init:v1", "example.test/init:v2", 1), false},
+		{"extra metadata", rendered, strings.Replace(defaulted, `"creationTimestamp":null`, `"creationTimestamp":null,"annotations":{"example.test/extra":"true"}`, 1), false},
+		{"lexically different numeric default", rendered, strings.Replace(defaulted, `"defaultMode":420`, `"defaultMode":420.0`, 1), false},
+		{"adjacent integers beyond float64 precision", exact, strings.Replace(exact, "9007199254740992", "9007199254740993", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed, observed := json.RawMessage(tc.sealed), json.RawMessage(tc.observed)
+			digest, err := OrdinaryTemplateDigest(sealed)
+			if err != nil || digest == ([sha256.Size]byte{}) {
+				t.Fatalf("sealed digest = %x, error = %v", digest, err)
+			}
+			live, err := OrdinaryTemplateDigest(observed)
+			if err != nil {
+				t.Fatalf("observed template digest: %v", err)
+			}
+			proof := OrdinaryDeploymentProof{TemplateSHA256: digest}
+			if raw := matchesOrdinaryTemplate(observed, sealed); raw != tc.want || (digest == live) != tc.want ||
+				proof.matchesTemplate(observed) != tc.want {
+				t.Fatalf("raw match = %t, sealed digest = %x, observed digest = %x, want match = %t", raw, digest, live, tc.want)
+			}
+		})
+	}
+}
+
+func TestOrdinaryTemplateDigestRejectsInvalidTemplate(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"empty", ""},
+		{"not an object", `null`},
+		{"missing spec", `{"metadata":{}}`},
+		{"malformed spec", `{"spec":[]}`},
+		{"malformed metadata", `{"metadata":null,"spec":{}}`},
+		{"extra root field", `{"spec":{},"status":{}}`},
+		{"duplicate root field", `{"spec":{},"spec":{}}`},
+		{"duplicate nested field", `{"spec":{"containers":[{"name":"a","name":"b"}]}}`},
+		{"trailing document", `{"spec":{}}{}`},
+		{"invalid UTF-8", "{\"spec\":{\"name\":\"\xff\"}}"},
+		{"oversize", `{"spec":{}}` + strings.Repeat(" ", maxPageBytes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			digest, err := OrdinaryTemplateDigest(json.RawMessage(tc.raw))
+			if digest != ([sha256.Size]byte{}) || !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("invalid template returned digest = %x, error = %v", digest, err)
 			}
 		})
 	}

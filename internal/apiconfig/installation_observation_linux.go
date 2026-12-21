@@ -18,7 +18,7 @@ import (
 
 type ordinaryInstallationBinding struct {
 	launch     *nativeDeploymentRead
-	kubernetes *kubeobserve.RoutedDeploymentReader
+	kubernetes ordinaryObservationSource
 	object     workloadfence.Object
 }
 
@@ -96,29 +96,26 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 	object := workloadfence.Object{ClusterID: identity.ClusterID, Namespace: address.AccountID,
 		NamespaceUID: identity.NamespaceUID, Name: address.EnvironmentID, UID: identity.DeploymentUID}
 	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_deployment")
-	var kubernetes *kubeobserve.RoutedDeploymentReader
+	var kubernetes ordinaryObservationSource
 	if o.workloadFacts != nil {
-		kubernetes, err = o.materialReader.BindObservedDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID), o.workloadFacts.node)
+		kubernetes, err = o.workloadFacts.bind(key, object, kubeobserve.UID(identity.ServiceAccountUID))
 	} else {
-		kubernetes, err = o.materialReader.BindOrdinaryDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID))
+		var local *kubeobserve.RoutedDeploymentReader
+		local, err = o.materialReader.BindOrdinaryDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID))
+		kubernetes = workloadobservation.LocalDeploymentSource{RoutedDeploymentReader: local}
 	}
 	if err != nil {
 		return empty, err
 	}
 	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_candidates")
-	candidates, err := kubernetes.ListCandidatePods(ctx)
+	candidates, err := kubernetes.CandidateUIDs(ctx)
 	if err != nil {
 		return empty, err
 	}
 	selection.ProfileID = o.profile.ID
-	hasReady := false
-	for _, pod := range candidates.Pods {
-		if pod.DeletionTimestamp != nil || pod.Ready != kubeobserve.ReadyTrue || pod.ServiceAccountName != address.ApplicationID {
-			continue
-		}
-		hasReady = true
+	for _, uid := range candidates {
 		workloadobservation.MarkOrdinaryProofStep(ctx, "binding_admission_witness")
-		launch, err := o.resolve(ctx, string(pod.UID))
+		launch, err := o.resolve(ctx, string(uid))
 		if err != nil {
 			return empty, err
 		}
@@ -128,7 +125,7 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 			return ordinaryInstallationBinding{launch: launch, kubernetes: kubernetes, object: object}, nil
 		}
 	}
-	if !hasReady {
+	if len(candidates) == 0 {
 		return empty, rolloutbridge.ErrOrdinaryNoReadyInstance
 	}
 	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_witness_scope")

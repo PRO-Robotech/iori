@@ -215,7 +215,7 @@ func (q RoutedDeploymentQuery) valid() bool {
 		}
 	}
 	if q.Ordinary != nil && (q.ManifestReference == "" || q.Ordinary.VerifyPod == nil ||
-		!validWorkloadFenceTemplate(q.Ordinary.RenderedTemplate)) {
+		!q.Ordinary.validTemplate()) {
 		return false
 	}
 	if q.AllowZeroReady && (q.ManifestReference == "" || q.Ordinary != nil) {
@@ -288,7 +288,7 @@ func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential 
 		!matchesLabels(shape.annotations, query.Annotations) {
 		return routedDeployment{}, ErrPodProvenanceMismatch
 	}
-	if query.Ordinary != nil && !matchesOrdinaryTemplate(template, query.Ordinary.RenderedTemplate) {
+	if query.Ordinary != nil && !query.Ordinary.matchesTemplate(template) {
 		return routedDeployment{}, ErrPodShapeMismatch
 	}
 	return routedDeployment{version: version, template: shape.canonical, main: main, ready: counts.ready}, nil

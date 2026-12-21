@@ -35,22 +35,23 @@ import (
 )
 
 type nativeVaultWorkloadObservation struct {
-	VaultProfileDigest   string                      `json:"vaultProfileDigest"`
-	TargetID             string                      `json:"targetId"`
-	Kubernetes           workloadKubernetesReader    `json:"kubernetes"`
-	PlanDatabase         Database                    `json:"planDatabase"`
-	WAL                  WALConfig                   `json:"wal"`
-	WitnessPublicKey     string                      `json:"witnessPublicKey"`
-	Fence                ReadOwner                   `json:"fence"`
-	Target               ReadOwner                   `json:"target"`
-	Projection           ReadOwner                   `json:"projection"`
-	SubjectTokenAudience string                      `json:"subjectTokenAudience"`
-	DeliveryOrigin       string                      `json:"deliveryOrigin"`
-	DeliveryCAFile       string                      `json:"deliveryCaFile"`
-	Render               effectRendering             `json:"render"`
-	Registry             registryOwnerUpstream       `json:"registry"`
-	DatabaseMounts       []string                    `json:"databaseMounts,omitempty"`
-	Job                  *nativeJobObservationConfig `json:"job,omitempty"`
+	WorkloadFenceConfigFile string                      `json:"workloadFenceConfigFile,omitempty"`
+	VaultProfileDigest      string                      `json:"vaultProfileDigest"`
+	TargetID                string                      `json:"targetId"`
+	Kubernetes              workloadKubernetesReader    `json:"kubernetes"`
+	PlanDatabase            Database                    `json:"planDatabase"`
+	WAL                     WALConfig                   `json:"wal"`
+	WitnessPublicKey        string                      `json:"witnessPublicKey"`
+	Fence                   ReadOwner                   `json:"fence"`
+	Target                  ReadOwner                   `json:"target"`
+	Projection              ReadOwner                   `json:"projection"`
+	SubjectTokenAudience    string                      `json:"subjectTokenAudience"`
+	DeliveryOrigin          string                      `json:"deliveryOrigin"`
+	DeliveryCAFile          string                      `json:"deliveryCaFile"`
+	Render                  effectRendering             `json:"render"`
+	Registry                registryOwnerUpstream       `json:"registry"`
+	DatabaseMounts          []string                    `json:"databaseMounts,omitempty"`
+	Job                     *nativeJobObservationConfig `json:"job,omitempty"`
 }
 
 type nativeWorkloadObservation struct {
@@ -85,6 +86,22 @@ func (cfg nativeVaultWorkloadObservation) registryMaterialFiles() []string {
 		cfg.WAL.Owner.TLS, cfg.Fence.TLS, cfg.Target.TLS, cfg.Projection.TLS)
 }
 
+func (cfg nativeVaultWorkloadObservation) workloadSource(ctx context.Context, installation, cluster string) (*workloadObservationClient, error) {
+	var fence *deploymentReadbackConfiguration
+	if path := cfg.WorkloadFenceConfigFile; path != "" {
+		if path != installedWorkloadFenceFile {
+			return nil, workloadfence.ErrInvalid
+		}
+		installed, err := loadKubernetesReadbackConfiguration(path)
+		if err != nil || installed.ControllerObservations == nil || installed.Fence == nil ||
+			installed.InstallationID != installation || installed.TargetID != cfg.TargetID || installed.Fence.Install.ClusterID != cluster {
+			return nil, workloadfence.ErrDenied
+		}
+		fence = &installed
+	}
+	return fence.bindWorkloadObservations(ctx, false)
+}
+
 func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation, cluster, issuer string,
 	profile protectedObservationProfile, endpoint vaultkv.Endpoint, budget time.Duration,
 	reserved []string, identities []vaultRouteIdentity,
@@ -98,6 +115,10 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 		!exactHTTPSOrigin(cfg.DeliveryOrigin) || cfg.DeliveryOrigin == issuer || cfg.DeliveryOrigin == endpoint.Origin ||
 		cfg.Render.VaultAgentImage != "" {
 		return nil, errors.New("native workload observation requires installed cluster, delivery and Vault profile pins")
+	}
+	facts, err := cfg.workloadSource(ctx, installation, cluster)
+	if err != nil {
+		return nil, err
 	}
 	publicKey, err := decodeProofKey(cfg.WitnessPublicKey)
 	if err != nil {
@@ -117,12 +138,15 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 	if !validMaterialPath(cfg.Kubernetes.ReadTokenFile) {
 		return nil, errors.New("invalid native Kubernetes workload identity token path")
 	}
-	materialReader, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
-		ClusterID: cluster, Origin: cfg.Kubernetes.Origin, RootCAs: kubernetesCA, Timeout: budget,
-		Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
-	})
-	if err != nil {
-		return nil, err
+	var materialReader *kubeobserve.ProfileIdentityReader
+	if facts == nil {
+		materialReader, err = kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
+			ClusterID: cluster, Origin: cfg.Kubernetes.Origin, RootCAs: kubernetesCA, Timeout: budget,
+			Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	peers := slices.Clone(reserved)
 	for _, reader := range []struct {
@@ -189,7 +213,7 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 	}
 	observation := &nativeWorkloadObservation{config: cfg, installation: installation, cluster: cluster, issuer: issuer, vaultProfile: cfg.VaultProfileDigest,
 		profile: profile, endpoint: endpoint, timeout: budget, publicKey: publicKey, deliveryCA: deliveryCA, kubernetesCA: kubernetesCA,
-		materialReader: materialReader, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}
+		workloadFacts: facts, materialReader: materialReader, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}
 	if err := observation.openJobObservation(ctx, projectionTransport); err != nil {
 		observation.close()
 		return nil, err
@@ -251,6 +275,16 @@ func (o *nativeWorkloadObservation) matchesWitness(record *workloadplans.Deploym
 		q.Revision == strconv.FormatInt(scope.SpecRevision, 10)
 }
 
+func (o *nativeWorkloadObservation) deliveryMaterialVerifier(key workloadfence.Key, object workloadfence.Object, sa kubeobserve.UID) (workloadplanapproval.MaterialVerifier, error) {
+	if o.workloadFacts != nil {
+		return o.workloadFacts.bind(key, object, sa)
+	}
+	if o.materialReader == nil {
+		return nil, workloadfence.ErrUnavailable
+	}
+	return o.materialReader, nil
+}
+
 func (o *nativeWorkloadObservation) bind(selection effectreadback.WorkloadProfileQuery, w launchadmission.DeploymentPodWitness) (*nativeDeploymentRead, error) {
 	address := selection.Scope.Address
 	key := workloadfence.Key{InstallationID: o.installation, TargetID: o.config.TargetID, OwnerID: o.config.TargetID, Address: address}
@@ -270,6 +304,10 @@ func (o *nativeWorkloadObservation) bind(selection effectreadback.WorkloadProfil
 	if err != nil {
 		return nil, err
 	}
+	reader, err := o.deliveryMaterialVerifier(key, object, kubeobserve.UID(w.ServiceAccountUID))
+	if err != nil {
+		return nil, err
+	}
 	factory, err := workloadplanapproval.NewMaterialFactory(workloadplanapproval.MaterialConfig{
 		Key: key, ComponentID: identity.ComponentID, ProfileID: identity.ProfileID, ProfileDigest: identity.ProfileDigest,
 		Identity: kubeobserve.ProfileIdentityQuery{ClusterID: o.cluster, AccountID: address.AccountID, ApplicationID: address.ApplicationID,
@@ -277,7 +315,7 @@ func (o *nativeWorkloadObservation) bind(selection effectreadback.WorkloadProfil
 		SubjectID: identity.SubjectID, ClientID: identity.ClientID, KanameOrigin: o.issuer, SubjectTokenAudience: o.config.SubjectTokenAudience,
 		FederationTokenAudience: o.issuer, VaultAudience: o.profile.VaultAudience, Vault: o.endpoint, DatabaseMounts: o.config.DatabaseMounts,
 		OwnerOrigin: o.config.DeliveryOrigin, OwnerCADigest: fmt.Sprintf("sha256:%x", sha256.Sum256(o.deliveryCA)), OwnerCA: o.deliveryCA,
-		Renderer: renderer, Reader: o.materialReader,
+		Renderer: renderer, Reader: reader,
 	})
 	if err != nil {
 		return nil, err

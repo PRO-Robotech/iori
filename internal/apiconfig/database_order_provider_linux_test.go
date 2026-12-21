@@ -334,7 +334,7 @@ func newDatabaseMetadataProviderFixture(t *testing.T) *databaseMetadataProviderF
 	primary := metadataDispatchVault()
 	primary.KVMount = "iori-kv"
 	f := &databaseMetadataProviderFixture{t: t, snapshot: snapshot, target: target, database: db,
-		selection: DatabaseProviderSelection{Scope: scope, TargetID: "installed", ClusterID: target.LiveWorkloadIdentity.ClusterId,
+		selection: DatabaseProviderSelection{Scope: scope, TargetID: target.GetProtectedTargets()[0].GetTargetId(), ClusterID: target.LiveWorkloadIdentity.ClusterId,
 			ComponentID: target.Current.Spec.Components[0].ComponentId, ServiceAccountID: target.LiveWorkloadIdentity.ServiceAccountId,
 			ClientID: target.LiveWorkloadIdentity.ClientId, AssignmentGeneration: 1, SpecRevision: 1,
 			SpecDigest: target.Current.SpecDigest, Vault: physical}}

@@ -59,7 +59,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- end -}}
   {{- $_ := set $peer "origin" $transportOrigin -}}
 {{- end -}}
-{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" "job" -}}
+{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" "job" "workloadFenceConfigFile" -}}
   {{- if hasKey $native $key -}}
     {{- fail (printf "Helm supplies nativeObservation.%s for the Kind workload guard" $key) -}}
   {{- end -}}
@@ -104,6 +104,8 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 
 {{- define "iori.workloadGuardProfile" -}}
+{{- $fence := .fence -}}
+{{- with .root -}}
 {{- $guard := .Values.proxy.workloadGuard -}}
 {{- $walOwner := .Values.walOwner -}}
 {{- $name := "iori-vault-workload-route" -}}
@@ -262,6 +264,9 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- with $materialConfig.nativeObservation.job -}}{{- $_ := unset . "podDatabase" -}}{{- end -}}
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
     "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
+{{- if $fence.config.controllerObservations -}}
+  {{- $_ := set $cfg.nativeObservation "workloadFenceConfigFile" (printf "%s/config.json" $fence.mount) -}}
+{{- end -}}
 {{- if not $bao -}}
 {{- $attempt := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard" "mount" $mount) | fromJsonArray -}}
 {{- $witness := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard-witness" "mount" $mount "sharedCA" true) | fromJsonArray -}}
@@ -291,4 +296,5 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- merge $public (dict "name" $name "mode" "openbao-workload" "image" .Values.proxy.image "revision" $walOwner.sourceRevision
           "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true "egress" $egress) | toJson -}}
+{{- end -}}
 {{- end -}}

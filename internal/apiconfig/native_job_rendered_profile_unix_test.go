@@ -80,6 +80,8 @@ func TestNativeJobRenderedProfilesUseTheProductionTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if guard.NativeObservation == nil || guard.NativeObservation.Job == nil || delivery.NativeObservation == nil ||
+		guard.NativeObservation.WorkloadFenceConfigFile != installedWorkloadFenceFile ||
+		delivery.NativeObservation.WorkloadFenceConfigFile != installedWorkloadFenceFile ||
 		delivery.NativeObservation.Job == nil || delivery.JobIssuance == nil ||
 		*guard.NativeObservation.Job != *delivery.NativeObservation.Job ||
 		guard.Proof.ProfileDigest != delivery.ProfileDigest || plan.ProfileDigest != delivery.ProfileDigest ||
@@ -171,6 +173,22 @@ func checkMigrationProfile(t *testing.T, dir, profile string) {
 				t.Fatal("accepted a migration profile outside the installed Job, SQL or WAL authority")
 			}
 		})
+	}
+}
+
+func TestNativeJobRenderedProfilesWithCNPGWorkloadObservations(t *testing.T) {
+	dir := os.Getenv("IORI_TEST_NATIVE_JOB_CNPG_PROFILE_DIR")
+	if dir == "" {
+		t.Skip("requires the fixture's rendered CNPG workload profile")
+	}
+	api := readNativeJobRenderedProfile[Config](t, dir, "fence-infrastructure-cnpg", nil)
+	scope, err := api.workloadObservationScope()
+	if err != nil || api.CNPGKindWriterFence == nil || scope.Node != api.CNPGKindWriterFence.ControlPlaneNode {
+		t.Fatalf("database and workload controllers do not agree on the installed node: %v", err)
+	}
+	api.WorkloadObservations.NodeName = "different-control-plane"
+	if _, err := api.workloadObservationScope(); err == nil {
+		t.Fatal("accepted inconsistent workload and CNPG placement")
 	}
 }
 

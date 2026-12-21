@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
@@ -32,13 +33,71 @@ func workloadFactFixture() workloadFactRequest {
 			AccountID: "acc0123456789abcdefg", ProjectID: "project-a", ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}}}
 }
 
+func startWorkloadFactFixture(t *testing.T, q workloadFactRequest, kubeHandler http.Handler) *workloadObservationClient {
+	t.Helper()
+	clientFor, _ := serveWorkloadFactFixture(t, q, kubeHandler)
+	return clientFor("proxy", apiruntime.WorkloadObservationCaller, 1726)
+}
+
+func serveWorkloadFactFixture(t *testing.T, q workloadFactRequest, kubeHandler http.Handler) (func(string, string, int64) *workloadObservationClient, context.CancelFunc) {
+	t.Helper()
+	kube := httptest.NewTLSServer(kubeHandler)
+	t.Cleanup(kube.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(kube.Certificate())
+	identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
+		ClusterID: q.Scope.Cluster, Origin: kube.URL, RootCAs: pool, Timeout: 3 * time.Second,
+		Credentials: func(context.Context) (string, error) { return "fixture-token", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := identity.InstallationFenceReader()
+	t.Cleanup(reader.CloseIdleConnections)
+	controller := &infrastructureReconciler{workloads: &workloadFactReconciler{scope: q.Scope, identity: identity, physical: reader.Read, node: reader.ReadNodeUID}}
+	tasks := startInfrastructureAPI(t, controller.reconcile)
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	serverFiles := effectTestCertificate(t, dir, ca, caKey, "projection", cnpgKindWriterFenceServer, x509.ExtKeyUsageServerAuth, 1725, cnpgKindWriterFenceHost)
+	server, err := ownerListener(ControllerListener{Address: cnpgKindWriterFenceAddress, CertificateFile: serverFiles.CertificateFile,
+		KeyFile: serverFiles.KeyFile, ClientCAFile: ca}, "workload observations", 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.TLSConfig.MinVersion = tls.VersionTLS13
+	live, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	server.Handler = &workloadObservationAPI{lifetime: live, scope: q.Scope, tasks: tasks, slots: make(chan struct{}, 8)}
+	socket := effectTestListener(t)
+	effectTestServe(t, server, socket)
+	roots, err := LoadRoots(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientFor := func(name, uri string, serial int64) *workloadObservationClient {
+		t.Helper()
+		client, err := ownerhttp.New(ownerhttp.Config{Origin: "https://" + socket.Addr().String(), PeerURI: cnpgKindWriterFenceServer,
+			Path: apiruntime.WorkloadObservationPath, ClientCertificate: orderAdmissionTestClientPair(t, dir, ca, caKey, name, uri, serial),
+			RootCAs: roots, MinTLSVersion: tls.VersionTLS13, Timeout: workloadContinuityLifetime, RequestLimit: workloadFactLimit,
+			ResponseLimit: workloadResultLimit, CancelDialWithRequest: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &workloadObservationClient{scope: q.Scope, timeout: 2 * time.Second, post: client.PostStatus}
+	}
+	return clientFor, cancel
+}
+
 func TestWorkloadObservationThroughIndependentInfrastructureController(t *testing.T) {
 	q := workloadFactFixture()
 	key, object := q.objects()
 	var reads atomic.Int32
-	var stop atomic.Bool
+	var stop, swapped, swapDuringRead, altered, watchChanged atomic.Bool
+	var watchCalls atomic.Int32
+	materialDigest := workloaddelivery.ProtectedMaterialDigest([]byte("profile-file"), []byte("trust-bundle"))
+	configName := workloaddelivery.MaterialConfigMapName(materialDigest)
 	// Only the controller owns this credential and the Kubernetes origin.
-	kube := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reads.Add(1)
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" || stop.Load() {
 			w.WriteHeader(http.StatusForbidden)
@@ -52,8 +111,33 @@ func TestWorkloadObservationThroughIndependentInfrastructureController(t *testin
 			body = `{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"acc0123456789abcdefg","uid":"ns-a","resourceVersion":"16"},"status":{"phase":"Active"}}`
 		case ns + "/serviceaccounts/iap-0123456789abcdefg":
 			body = `{"kind":"ServiceAccount","apiVersion":"v1","metadata":{"name":"iap-0123456789abcdefg","namespace":"acc0123456789abcdefg","uid":"sa-a","resourceVersion":"24"}}`
-		case "/api/v1/nodes/iori-rollout-control-plane":
-			body = `{"kind":"Node","apiVersion":"v1","metadata":{"name":"iori-rollout-control-plane","uid":"node-a","resourceVersion":"75"}}`
+			if swapped.Load() {
+				body = strings.Replace(body, "sa-a", "sa-new", 1)
+			}
+		case ns + "/configmaps/" + configName:
+			body = `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"namespace":"acc0123456789abcdefg","name":"` + configName +
+				`","uid":"config-a","resourceVersion":"87"},"immutable":true,"data":{"delivery.json":"profile-file","delivery-owner-ca.pem":"trust-bundle"}}`
+			if altered.Load() {
+				body = strings.Replace(body, "trust-bundle", "different-bundle", 1)
+			}
+		case ns + "/pods?allowWatchBookmarks=true&resourceVersion=91&timeoutSeconds=4&watch=true":
+			watchCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json;stream=watch")
+			body = `{"type":"MODIFIED","object":{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1",` +
+				`"metadata":{"resourceVersion":"103","namespace":"acc0123456789abcdefg","name":"another","uid":"other","labels":{"example.org/worker":"test"}}}}` + "\n"
+			if watchChanged.Load() {
+				body = strings.NewReplacer("103", "94", `"uid":"other"`, `"uid":"pod-a"`).Replace(body)
+			}
+		case ns + "/pods?labelSelector=iori.pro-robotech.io%2Fenvironment-id%3Dien-0123456789abcdefg&limit=64",
+			ns + "/pods?labelSelector=iori.pro-robotech.io%2Fenvironment-id%3Dien-0123456789abcdefg&limit=64&resourceVersion=91&resourceVersionMatch=Exact":
+			if swapDuringRead.Load() {
+				swapped.Store(true)
+			}
+			body = `{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"91"},"items":[
+				{"metadata":{"name":"notes-a","namespace":"acc0123456789abcdefg","uid":"pod-a","resourceVersion":"90",
+				"labels":{"iori.pro-robotech.io/environment-id":"ien-0123456789abcdefg"}},
+				"spec":{"serviceAccountName":"iap-0123456789abcdefg","nodeName":"iori-rollout-control-plane"},
+				"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}`
 		case "/apis/apps/v1/namespaces/acc0123456789abcdefg/deployments/ien-0123456789abcdefg":
 			const labels = `{"iori.pro-robotech.io/environment-id":"ien-0123456789abcdefg"}`
 			body = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"namespace":"acc0123456789abcdefg","name":"ien-0123456789abcdefg",
@@ -71,71 +155,70 @@ func TestWorkloadObservationThroughIndependentInfrastructureController(t *testin
 			return
 		}
 		_, _ = w.Write([]byte(body))
-	}))
-	defer kube.Close()
-	pool := x509.NewCertPool()
-	pool.AddCert(kube.Certificate())
-	reader, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
-		ClusterID: q.Scope.Cluster, Origin: kube.URL, RootCAs: pool, Timeout: time.Second,
-		Credentials: func(context.Context) (string, error) { return "fixture-token", nil },
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.CloseIdleConnections()
-	controller := &infrastructureReconciler{workloads: &workloadFactReconciler{scope: q.Scope, physical: reader.Read, node: reader.ReadNodeUID}}
-	tasks := startInfrastructureAPI(t, controller.reconcile)
-	dir := protectedFixtureDir(t)
-	ca, caKey := writeTLSFiles(t, dir)
-	serverFiles := effectTestCertificate(t, dir, ca, caKey, "projection", cnpgKindWriterFenceServer, x509.ExtKeyUsageServerAuth, 1725, cnpgKindWriterFenceHost)
-	server, err := ownerListener(ControllerListener{Address: cnpgKindWriterFenceAddress, CertificateFile: serverFiles.CertificateFile,
-		KeyFile: serverFiles.KeyFile, ClientCAFile: ca}, "workload observations", 3*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.TLSConfig.MinVersion = tls.VersionTLS13
-	live, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	server.Handler = &workloadObservationAPI{lifetime: live, scope: q.Scope, tasks: tasks, slots: make(chan struct{}, 8)}
-	socket := effectTestListener(t)
-	effectTestServe(t, server, socket)
-	roots, err := LoadRoots(ca)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientFor := func(name, uri string, serial int64) *workloadObservationClient {
-		t.Helper()
-		client, err := ownerhttp.New(ownerhttp.Config{Origin: "https://" + socket.Addr().String(), PeerURI: cnpgKindWriterFenceServer,
-			Path: apiruntime.WorkloadObservationPath, ClientCertificate: orderAdmissionTestClientPair(t, dir, ca, caKey, name, uri, serial),
-			RootCAs: roots, MinTLSVersion: tls.VersionTLS13, Timeout: 2 * time.Second, RequestLimit: workloadFactLimit,
-			ResponseLimit: workloadFactLimit, CancelDialWithRequest: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &workloadObservationClient{scope: q.Scope, timeout: 2 * time.Second, post: client.PostStatus}
-	}
+	clientFor, cancel := serveWorkloadFactFixture(t, q, handler)
 	client := clientFor("proxy", apiruntime.WorkloadObservationCaller, 1726)
 	s, err := client.physical(t.Context(), key, object)
 	if err != nil || s.Object != object || s.ServiceAccountUID != "sa-a" || s.ResourceVersion != "31" || s.Command != "none" || reads.Load() != 4 {
 		t.Fatalf("physical observation: %+v, %v (%d reads)", s, err, reads.Load())
 	}
-	if uid, err := client.node(t.Context(), q.Scope.Node); err != nil || uid != "node-a" || reads.Load() != 5 {
-		t.Fatalf("node observation: %q, %v (%d reads)", uid, err, reads.Load())
+	source, err := client.bind(key, object, "sa-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := source.CandidateUIDs(t.Context()); err != nil || len(got) != 1 || got[0] != "pod-a" || reads.Load() != 13 {
+		t.Fatalf("candidate selection: %q, %v (%d reads)", got, err, reads.Load())
 	}
 	writer := clientFor("writer", installationControllerProxyURI, 1727)
-	if uid, err := writer.node(t.Context(), q.Scope.Node); err == nil || uid != "" {
+	if _, err := writer.physical(t.Context(), key, object); err == nil || reads.Load() != 13 {
 		t.Fatal("accepted the Deployment writer")
 	}
-	if uid, err := client.node(t.Context(), "another-control-plane"); err == nil || uid != "" || reads.Load() != 5 {
+	other := *client
+	other.scope.Node = "another-control-plane"
+	if _, err := other.physical(t.Context(), key, object); err == nil || reads.Load() != 13 {
 		t.Fatal("allowed a cross-scope request to arrive at Kubernetes")
 	}
 	stop.Store(true)
-	if uid, err := client.node(t.Context(), q.Scope.Node); err == nil || uid != "" || reads.Load() != 6 {
+	if got, err := source.CandidateUIDs(t.Context()); err == nil || got != nil || reads.Load() != 14 {
 		t.Fatal("reused a previous observation after the controller lost access")
 	}
 	stop.Store(false)
+	id := kubeobserve.ProfileIdentityQuery{ClusterID: q.Scope.Cluster, AccountID: key.Address.AccountID, ApplicationID: key.Address.ApplicationID,
+		NamespaceUID: "ns-a", ServiceAccountUID: "sa-a"}
+	o := nativeWorkloadObservation{workloadFacts: client}
+	verifier, err := o.deliveryMaterialVerifier(key, object, id.ServiceAccountUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := verifier.VerifyDeliveryMaterial(t.Context(), id, materialDigest); err != nil || !ok {
+		t.Fatalf("controller did not verify the delivery material: %v", err)
+	}
+	altered.Store(true)
+	if ok, err := verifier.VerifyDeliveryMaterial(t.Context(), id, materialDigest); err != nil || ok {
+		t.Fatalf("altered ConfigMap must return a mismatch: ok=%v, err=%v", ok, err)
+	}
+	before := reads.Load()
+	id.ServiceAccountUID = "another"
+	if ok, err := verifier.VerifyDeliveryMaterial(t.Context(), id, materialDigest); err == nil || ok || reads.Load() != before {
+		t.Fatal("cross-account delivery material request reached the controller")
+	}
+	if err := source.ProvePodCollectionUnchanged(t.Context(), "91", "102"); err != nil || watchCalls.Load() != 1 {
+		t.Fatalf("controller did not establish WATCH continuity: %v", err)
+	}
+	watchChanged.Store(true)
+	if err := source.ProvePodCollectionUnchanged(t.Context(), "91", "102"); err == nil || watchCalls.Load() != 2 {
+		t.Fatal("accepted a changed Pod collection")
+	}
+	swapDuringRead.Store(true)
+	if got, err := source.CandidateUIDs(t.Context()); err == nil || got != nil {
+		t.Fatal("accepted candidates after ServiceAccount recreation during LIST")
+	}
+	if err := source.ProvePodCollectionUnchanged(t.Context(), "91", "102"); err == nil || watchCalls.Load() != 2 {
+		t.Fatal("opened WATCH across a replaced ServiceAccount")
+	}
+	before = reads.Load()
 	cancel()
-	if state, err := client.physical(t.Context(), key, object); err == nil || state != (workloadfence.ObjectState{}) || reads.Load() != 6 {
+	if state, err := client.physical(t.Context(), key, object); err == nil || state != (workloadfence.ObjectState{}) || reads.Load() != before {
 		t.Fatal("used either a retired API or a direct fallback")
 	}
 }
@@ -156,8 +239,8 @@ func TestWorkloadFactControllerLimitsInput(t *testing.T) {
 		change func(*infrastructureRequest)
 	}{
 		{"service tenant", func(q *infrastructureRequest) { q.Workload.Deployment.Address.AccountID = base.Scope.SystemAccount }},
+		{"no Deployment", func(q *infrastructureRequest) { q.Workload.Deployment = nil }},
 		{"wrong node", func(q *infrastructureRequest) {
-			q.Workload.Deployment = nil
 			q.Workload.Scope.Node = "other-control-plane"
 		}},
 		{"wrong controller", func(q *infrastructureRequest) { q.Workload.Scope.Controller = "sva0123456789abcdefg" }},
@@ -201,7 +284,7 @@ func TestWorkloadFactRejectsSubstitutedAndExpiredPublications(t *testing.T) {
 		{"unbound", func(p *workloadFactPublication) { p.RequestSHA256[0] ^= 1 }},
 		{"other UID", func(p *workloadFactPublication) { p.State.Object.UID = "replaced" }},
 		{"no service account", func(p *workloadFactPublication) { p.State.ServiceAccountUID = "" }},
-		{"mixed facts", func(p *workloadFactPublication) { p.NodeUID = "another" }},
+		{"mixed facts", func(p *workloadFactPublication) { p.Collection = &workloadCollectionResult{Confirmed: true} }},
 		{"missing state", func(p *workloadFactPublication) { p.State = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -268,6 +351,51 @@ func TestWorkloadObservationProfileSeparatesDirectAndPublishedReads(t *testing.T
 	}
 	if client, err := profile().openWorkloadObservations(); err != nil || client.scope != s {
 		t.Fatalf("installed controller profile: %v", err)
+	}
+	for _, fenceFirst := range []bool{true, false} {
+		ctx := WithProxyAPIs(t.Context())
+		first, second := profile(), profile()
+		a, err := first.bindWorkloadObservations(ctx, fenceFirst)
+		if err != nil || a == nil {
+			t.Fatalf("first observer: %v", err)
+		}
+		if !fenceFirst && ValidateProxyAPIs(ctx) == nil {
+			t.Fatal("accepted a guard without the workload fence")
+		}
+		b, err := second.bindWorkloadObservations(ctx, !fenceFirst)
+		if err != nil || a != b || ValidateProxyAPIs(ctx) != nil {
+			t.Fatalf("guard and fence did not share an observation source: %v", err)
+		}
+		other := profile()
+		other.ControllerObservations.NodeName = "other-control-plane"
+		if _, err := other.bindWorkloadObservations(ctx, false); err == nil {
+			t.Fatal("accepted consumer for a different placement")
+		}
+		other = profile()
+		other.ControllerObservations.Owner.TLS = writer
+		if _, err := other.bindWorkloadObservations(ctx, false); err == nil {
+			t.Fatal("accepted a different transport on an already opened source")
+		}
+		if _, err := (*deploymentReadbackConfiguration)(nil).bindWorkloadObservations(ctx, false); err == nil {
+			t.Fatal("accepted a direct guard with a controller-backed fence")
+		}
+		third := profile()
+		c, err := third.bindWorkloadObservations(WithProxyAPIs(t.Context()), true)
+		if err != nil || c == a {
+			t.Fatal("shared observation client between independent proxies")
+		}
+	}
+	standalone := WithProxyAPIs(t.Context())
+	if got, err := (*deploymentReadbackConfiguration)(nil).bindWorkloadObservations(standalone, false); got != nil || err != nil {
+		t.Fatal("standalone guard requires no installed API")
+	}
+	mixed := profile()
+	if _, err := mixed.bindWorkloadObservations(standalone, true); err == nil {
+		t.Fatal("accepted a controller-backed fence after a direct guard")
+	}
+	foreign := nativeVaultWorkloadObservation{WorkloadFenceConfigFile: "/tmp/fence.json"}
+	if _, err := foreign.workloadSource(t.Context(), s.Installation, s.Cluster); err == nil {
+		t.Fatal("accepted an alternative installed fence path")
 	}
 	for _, tc := range []struct {
 		name   string

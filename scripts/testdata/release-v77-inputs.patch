@@ -1,5 +1,5 @@
 diff --git a/deploy/iori/README.md b/deploy/iori/README.md
-index 5562bf9acef70d7f2840ddf03492466f181cd88e..62b410034f7dcc5a98c2b192e10f022e40bd0987 100644
+index 5562bf9acef70d7f2840ddf03492466f181cd88e..ef641277a4d0676e6bdb5651ea2482884dd0b671 100644
 --- a/deploy/iori/README.md
 +++ b/deploy/iori/README.md
 @@ -5,8 +5,8 @@
@@ -74,7 +74,7 @@ index 5562bf9acef70d7f2840ddf03492466f181cd88e..62b410034f7dcc5a98c2b192e10f022e
 
  В `kindApplication` включены `proxy.workloadGuard.enabled` и `proxy.workloadDelivery.enabled`. Сервисы `iori-workload-delivery-owner` и `iori-vault-workload-route` обслуживает один контейнер `iori-proxy`. Для сверки барьера, правил выдачи и WAL этот процесс предъявляет `tls-iori-proxy-internal-client`. Его URI закреплён в `proxy.fence.readers.proxy`, `proxy.workloadGuard.planPolicyCallerUri` и `walOwner.allowedCallers.proxy.uri`. Для чтения назначения из API используется `tls-iori-proxy-to-api-client`. Его URI задан в `proxy.workloadGuard.targetCallerUri`.
 
-+В объединённом Kind `iori-infrastructure-controller` независимо от автора Deployment подтверждает состояние ограждения и UID узла. Чарт берёт имя узла из `kindApplication.nodeName`. Читатель ограждения использует клиентское удостоверение `tls-iori-proxy-to-api-client` и защищённый маршрут `iori-api-projection:11443`. Профиль ограждения работает без токена Kubernetes. [Порядок чтения и проверки полномочий](../../docs/deployment/kubernetes-readback.md#проверка-открытого-fence-при-синхронизации-acl)
++В объединённом Kind `iori-infrastructure-controller` независимо от автора Deployment подтверждает состояние ограждения, UID узла, состав и непрерывность группы реплик, остановку приложения и совпадение материалов доставки. Helm указывает в guard и delivery единый `nativeObservation.workloadFenceConfigFile`. Клиенты получают подтверждения через API. Для выборки Pod и ReplicaSet права `list` и для наблюдения Pod право `watch` получает инфраструктурный контроллер. Чарт берёт имя узла из `kindApplication.nodeName`. Читатель ограждения использует клиентское удостоверение `tls-iori-proxy-to-api-client` и защищённый маршрут `iori-api-projection:11443`. Профиль ограждения работает без токена Kubernetes. [Порядок чтения и проверки полномочий](../../docs/deployment/kubernetes-readback.md#проверка-открытого-fence-при-синхронизации-acl)
 +
  Для нативных Deployment передайте `nativeWorkloadRuntimeClass.name` и `nativeWorkloadRuntimeClass.handler` основному релизу `prt-iori/iori`. Выберите имя, свободное в кластере, и CRI handler, доступный на каждом узле размещения. Этот релиз создаёт `RuntimeClass` и передаёт его имя контроллеру, обоим профилям Vault Projection и профилям Guard и Delivery. В каждом `render` установите `readOnlyRootFilesystem: true`. Опустите `runtimeClassName` в этих блоках или укажите то же имя. Для закреплённого одноузлового Kind подходит штатный `runc`. [Конфигурация containerd в Kind v0.32.0](https://github.com/kubernetes-sigs/kind/blob/v0.32.0/images/base/files/etc/containerd/config.toml#L13-L22)
 
@@ -1689,7 +1689,7 @@ index 376f539b364210aefcc898bcc842daca33f2065a..67a29c3842f3c658f79c265cd672a995
 +{{- dict "config" ($config | mustToJson) "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_private-adapter.tpl b/deploy/iori/templates/_private-adapter.tpl
-index a9d47b55bb97b03b4e35de455416e3ee005efbea..57f7e5707c1f566d330a7da29a1c10e10ce213dd 100644
+index a9d47b55bb97b03b4e35de455416e3ee005efbea..7c814451ee04e20709ef8247cd3f92dfae69a47e 100644
 --- a/deploy/iori/templates/_private-adapter.tpl
 +++ b/deploy/iori/templates/_private-adapter.tpl
 @@ -228,6 +228,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
@@ -1758,6 +1758,15 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..57f7e5707c1f566d330a7da29a1c10e1
 +          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" (empty $observationNode)
            "materialKind" $materialKind "tlsLeaf" (ternary "tls-iori-proxy-server" "" $openBao)
            "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
+ {{- end -}}
+@@ -368,7 +385,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
+ {{- $guard := dict -}}
+ {{- $guardLabels := dict -}}
+ {{- if .Values.proxy.workloadGuard.enabled -}}
+-  {{- $guard = include "iori.workloadGuardProfile" . | fromJson -}}
++  {{- $guard = include "iori.workloadGuardProfile" (dict "root" . "fence" $fence) | fromJson -}}
+   {{- $guardLabels = include "iori.workloadGuardLabels" . | fromJson -}}
+   {{- $profiles = append $profiles $guard -}}
  {{- end -}}
 @@ -409,7 +426,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
    {{- $revision = $wal.revision -}}
@@ -1885,16 +1894,30 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..57f7e5707c1f566d330a7da29a1c10e1
          {{- end }}
          {{- $volumes | toYaml | nindent 8 }}
  {{- if $route }}
-@@ -860,7 +900,9 @@ kind: ClusterRole
- metadata:
-   name: iori-workload-observer
+@@ -839,7 +879,13 @@ metadata:
+   name: {{ $fence.name }}
  rules:
-+  {{- if not $fence.config.controllerObservations }}
-   - {apiGroups: [""], resources: [nodes], verbs: [get]}
-+  {{- end }}
-   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
-   - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
+   - apiGroups: [""]
+-    resources: {{ ternary "[namespaces, serviceaccounts, pods, configmaps]" "[namespaces, serviceaccounts]" (not (empty $guard)) }}
++    {{- if not $guard }}
++    resources: [namespaces, serviceaccounts]
++    {{- else if $fence.config.controllerObservations }}
++    resources: [namespaces, serviceaccounts, pods]
++    {{- else }}
++    resources: [namespaces, serviceaccounts, pods, configmaps]
++    {{- end }}
+     verbs: [get]
+   - apiGroups: [apps]
+     resources: {{ ternary "[deployments, replicasets]" "[deployments]" (not (empty $guard)) }}
+@@ -853,7 +899,7 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fenc
+ subjects:
+   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+ {{- end -}}
+-{{- if $observation }}
++{{- if and $observation (not $fence.config.controllerObservations) }}
  ---
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: ClusterRole
 diff --git a/deploy/iori/templates/_vault-projection.tpl b/deploy/iori/templates/_vault-projection.tpl
 index fd8877518cf065bb4ab9d6657a30155697255d1e..6440bb1cf511f3f140867fad528c2467b1eeb83a 100644
 --- a/deploy/iori/templates/_vault-projection.tpl
@@ -1949,7 +1972,7 @@ index a8b2773ca1e144e5dcfa0030e9a92c8319540ce8..e007559a0a6c741c2acc45f09963b493
                   "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
  {{- $egress := list (dict "to" (list $peer) "ports" (list (dict "protocol" "TCP" "port" 9096))) -}}
 diff --git a/deploy/iori/templates/_workload-guard.tpl b/deploy/iori/templates/_workload-guard.tpl
-index 35b6fddef3912c80336c8619566cefce24d4fdc5..9222f887c30aa37c8ff3b98dc84177eb0a98c9f8 100644
+index 35b6fddef3912c80336c8619566cefce24d4fdc5..ea9cec428def0578e20e0f4419f652f5055b7993 100644
 --- a/deploy/iori/templates/_workload-guard.tpl
 +++ b/deploy/iori/templates/_workload-guard.tpl
 @@ -59,7 +59,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
@@ -1957,7 +1980,7 @@ index 35b6fddef3912c80336c8619566cefce24d4fdc5..9222f887c30aa37c8ff3b98dc84177eb
    {{- $_ := set $peer "origin" $transportOrigin -}}
  {{- end -}}
 -{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" -}}
-+{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" "job" -}}
++{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" "job" "workloadFenceConfigFile" -}}
    {{- if hasKey $native $key -}}
      {{- fail (printf "Helm supplies nativeObservation.%s for the Kind workload guard" $key) -}}
    {{- end -}}
@@ -1972,14 +1995,33 @@ index 35b6fddef3912c80336c8619566cefce24d4fdc5..9222f887c30aa37c8ff3b98dc84177eb
  {{- $native | toJson -}}
  {{- end -}}
 
-@@ -255,6 +259,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
+@@ -100,6 +104,8 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
+ {{- end -}}
+
+ {{- define "iori.workloadGuardProfile" -}}
++{{- $fence := .fence -}}
++{{- with .root -}}
+ {{- $guard := .Values.proxy.workloadGuard -}}
+ {{- $walOwner := .Values.walOwner -}}
+ {{- $name := "iori-vault-workload-route" -}}
+@@ -255,8 +261,12 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
  {{- end -}}
  {{- $materialConfig := deepCopy $cfg -}}
  {{- $_ := unset $materialConfig.nativeObservation.registry "bearerTokenFile" -}}
 +{{- with $materialConfig.nativeObservation.job -}}{{- $_ := unset . "podDatabase" -}}{{- end -}}
  {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
      "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
++{{- if $fence.config.controllerObservations -}}
++  {{- $_ := set $cfg.nativeObservation "workloadFenceConfigFile" (printf "%s/config.json" $fence.mount) -}}
++{{- end -}}
  {{- if not $bao -}}
+ {{- $attempt := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard" "mount" $mount) | fromJsonArray -}}
+ {{- $witness := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard-witness" "mount" $mount "sharedCA" true) | fromJsonArray -}}
+@@ -287,3 +297,4 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
+ {{- merge $public (dict "name" $name "mode" "openbao-workload" "image" .Values.proxy.image "revision" $walOwner.sourceRevision
+           "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true "egress" $egress) | toJson -}}
+ {{- end -}}
++{{- end -}}
 diff --git a/deploy/iori/templates/_workload-observation.tpl b/deploy/iori/templates/_workload-observation.tpl
 index 617fe6180f7e7526492139636121a69d8c267678..43435d76ef491e37b9c350a47d900fa2049c4e67 100644
 --- a/deploy/iori/templates/_workload-observation.tpl
@@ -2137,7 +2179,7 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..c2abd8288d029d2900c4d6b6eb7f9ec4
    {{- if not (and (kindIs "map" $registration) $registration) }}
      {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
 diff --git a/deploy/iori/templates/api.yaml b/deploy/iori/templates/api.yaml
-index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5fdf7b524 100644
+index 5475589b61a721e69c4207d21eaef72dd6d9c906..64bab9e8703321446437e0193468216a2d5ef7de 100644
 --- a/deploy/iori/templates/api.yaml
 +++ b/deploy/iori/templates/api.yaml
 @@ -11,15 +11,13 @@
@@ -2200,7 +2242,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
    {{- end }}
    {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
      {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}
-@@ -108,6 +134,25 @@ metadata:
+@@ -108,6 +134,27 @@ metadata:
    name: {{ $serviceAccount | quote }}
    namespace: {{ .Release.Namespace | quote }}
  automountServiceAccountToken: false
@@ -2212,8 +2254,10 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
 +  name: iori-workload-fence-observations
 +rules:
 +  - {apiGroups: [""], resources: [nodes], resourceNames: [{{ $workloadObservationNode | quote }}], verbs: [get]}
-+  - {apiGroups: [""], resources: [namespaces, serviceaccounts], verbs: [get]}
++  - {apiGroups: [""], resources: [namespaces, serviceaccounts, configmaps], verbs: [get]}
 +  - {apiGroups: [apps], resources: [deployments], verbs: [get]}
++  - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
++  - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
 +---
 +apiVersion: rbac.authorization.k8s.io/v1
 +kind: ClusterRoleBinding
@@ -2226,7 +2270,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
  ---
  apiVersion: networking.k8s.io/v1
  kind: NetworkPolicy
-@@ -165,26 +210,10 @@ spec:
+@@ -165,26 +212,10 @@ spec:
        {{- end }}
        initContainers:
          {{- list $agent.container | toYaml | nindent 8 }}
@@ -2254,7 +2298,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
            securityContext: {{ $security | toYaml | nindent 12 }}
            resources:
              requests:
-@@ -211,6 +240,12 @@ spec:
+@@ -211,6 +242,12 @@ spec:
              - name: material
                mountPath: /var/run/iori/api
                readOnly: true
@@ -2267,7 +2311,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
              {{- list $agent.mount | toYaml | nindent 12 }}
              {{- if $cliLogin }}
              {{- range $mode := $cliLogin.modes }}
-@@ -243,16 +278,65 @@ spec:
+@@ -243,16 +280,65 @@ spec:
              periodSeconds: 5
              timeoutSeconds: 2
              failureThreshold: 2
@@ -2337,7 +2381,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
          {{- if $cliLogin }}
          {{- range $mode := $cliLogin.modes }}
          {{- $profile := get $cliLogin $mode }}
-@@ -282,6 +366,7 @@ spec:
+@@ -282,6 +368,7 @@ spec:
              sources:
                {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
  {{- range $lanes }}
@@ -2345,7 +2389,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..9413eb8d79487174dd3970d1fd3f24b5
  ---
  apiVersion: v1
  kind: Service
-@@ -297,5 +382,9 @@ spec:
+@@ -297,5 +384,9 @@ spec:
        port: {{ .servicePort }}
        targetPort: {{ .name }}
        protocol: TCP
@@ -8485,7 +8529,7 @@ index 8e66283f5e61998447f862001cc14a5626fcb643..4a352258fdc50181c15132bc459398b3
 +                               "UnifiedWALRender.test_unified_wal_proxy_and_migration",
 +                               "UnifiedWALRender.test_unified_wal_uses_existing_assignment_controller"))
 diff --git a/deploy/iori/tests/workload_observation.py b/deploy/iori/tests/workload_observation.py
-index b4e76a4481bc159fe2ea99b0506e7341c6935737..54728793b41b47fe51f76e93a17fb85087e0138c 100644
+index b4e76a4481bc159fe2ea99b0506e7341c6935737..dc923c6d022e1e7f1205c9918fd5404df6f787b9 100644
 --- a/deploy/iori/tests/workload_observation.py
 +++ b/deploy/iori/tests/workload_observation.py
 @@ -32,7 +32,9 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
@@ -8499,7 +8543,7 @@ index b4e76a4481bc159fe2ea99b0506e7341c6935737..54728793b41b47fe51f76e93a17fb850
          volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
          profile, *sources = volume["projected"]["sources"]
          material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
-@@ -46,6 +48,19 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+@@ -46,6 +48,20 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
          self.assertEqual(installed["database"], {"dsnFile": f"{MOUNT}/readback.dsn", "caFile": f"{MOUNT}/postgres-ca.crt"})
          self.assertEqual(installed["fenceConfigFile"], "/var/run/iori/workload-fence-readback/config.json")
          self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
@@ -8514,11 +8558,21 @@ index b4e76a4481bc159fe2ea99b0506e7341c6935737..54728793b41b47fe51f76e93a17fb850
 +        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}}, fence)
 +        self.assertIn({"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}}, fence)
 +        self.assertNotIn(("ClusterRole", "iori-workload-fence-observations"), docs)
++        self.assertNotIn(("ClusterRoleBinding", "iori-workload-fence-observations"), docs)
 +        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
 +        self.assertNotIn("workloadObservations", api)
          for role, service, port, port_name, peers in (
              ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
              ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),
+@@ -79,6 +95,8 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
+             {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
+         ])
+         binding = docs["ClusterRoleBinding", "iori-workload-observer"]
++        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
++                                              "name": "iori-workload-observer"})
+         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "iori-proxy", "namespace": fixture.NAMESPACE}])
+
+     def test_observer_requires_installed_fence_guard_db_and_exact_peers(self):
 diff --git a/deploy/iori/values.yaml b/deploy/iori/values.yaml
 index 99f5cc05316ad25c4194c9a177b0945db24e4873..a0df5b14ca6bf43d8a4c73a5bba3cfedc538793e 100644
 --- a/deploy/iori/values.yaml
@@ -24896,10 +24950,10 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..563c65b3234aeafd02ed913324de055a
 -Для пакета, у которого SHA-256 файла `SHA256SUMS` равен `bf771b4a1815349958156ddb7294e163542a2067f830ffee3792b0594138d9a3`, ранее проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. В том прогоне было 59 сертификатов и 17 слушателей API и proxy.
 +Инвентарь закрепляет роль каждого сертификата, ожидаемый SAN и выходной Secret. Сертификатам двух издателей образов задано назначение `CodeSigning`. Для подписей API, контроллера, proxy и Kaname действуют отдельные проверки подписи и открытого ключа. Для TLS компоненты сверяют CA и ожидаемое имя или URI. [Профили выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml)
 diff --git a/docs/deployment/kubernetes-readback.md b/docs/deployment/kubernetes-readback.md
-index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..71d80710f24e93ea730e6787f7ea750b5d0bc8e0 100644
+index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..a10b329afffb81f0a75beb18accf9ee46a15539f 100644
 --- a/docs/deployment/kubernetes-readback.md
 +++ b/docs/deployment/kubernetes-readback.md
-@@ -1,12 +1,17 @@
+@@ -1,12 +1,21 @@
  # Чтение фактического состояния Deployment
 
 +В штатном профиле Kind чарт Iori связывает читателя ограждения и наблюдение workload с `iori-proxy`. Ниже описаны их проверки и интерфейсы отдельных адаптеров для площадок со своей поставкой. Готовность подтверждается для точной ревизии в конкретной установке. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон наблюдения](../../deploy/iori/templates/_workload-observation.tpl)
@@ -24908,29 +24962,34 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..71d80710f24e93ea730e6787f7ea750b
 
 -Включите `proxy.enabled` и `proxy.fence.enabled` в релизе Iori. Профиль задаёт установку, кластер, ID контроллера и его домашний Account, доверие к kube-apiserver и mTLS-удостоверения читателей. В `proxy.fence.readers.aclController` укажите URI ACL-контроллера. В `walOwner.allowedCallers.workloadFenceReadback` закрепите URI и SHA-256 SPKI отдельного клиентского сертификата для чтения WAL. Используйте образ `iori-adapter` того же SHA и digest, что и остальные адаптеры в `iori-proxy`.
 +В объединённом профиле Kind чарт связывает `proxy.fence` с `workloadObservations` в API. Читатель доступен в `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений.
-
--Читатель доступен внутри `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений. При запросе прокси берёт точный UID Deployment из подтверждённого снимка в `iori-postgres`. Он сверяет Namespace аккаунта, Deployment окружения и ServiceAccount приложения с Kubernetes. Если ограждение закрыто, есть незавершённая запись или снимок изменился во время чтения, прокси возвращает, что состояние подтвердить не удалось.
++
 +1. `iori-proxy` читает подтверждённую запись в `iori-postgres` с ролью `iori_workload_fence_reader`. Запись определяет аккаунт, проект, приложение, окружение и UID конкретных Namespace и Deployment.
 +2. С сертификатом `tls-iori-proxy-to-api-client` прокси вызывает `POST /internal/iori/v1/workload-observations` на `iori-api-projection:11443`. На этом маршруте действует TLS 1.3 с проверкой клиентской цепочки и SPIFFE URI. Клиент, изменяющий Deployment, на маршрут не допущен.
 +3. Через локальный Unix-сокет API передаёт запрос `iori-infrastructure-controller`. Только этот контейнер в Pod API получает токен Kubernetes. Контроллер ограничивает выборку установленным кластером, размещением и пользовательским аккаунтом. Он читает Namespace, Deployment и ServiceAccount, затем повторно проверяет тот же Namespace. При выборке Ready Pod этот же контроллер подтверждает UID узла по имени `kindApplication.nodeName`. В RBAC чтение Node ограничено этим именем.
-+4. Контроллер возвращает только идентификаторы и состояние ограждения либо UID узла. Каждый ответ связан с содержимым запроса, случайным идентификатором и сроком до трёх секунд. Прокси повторно читает журнал. При смене записи, недоступности контроллера или просрочке состояние остаётся неподтверждённым. Предыдущий ответ не переиспользуется. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
++4. Контроллер возвращает идентификаторы и состояние ограждения. Каждый ответ связан с содержимым запроса, случайным идентификатором и сроком до трёх секунд. Прокси повторно читает журнал. При смене записи, недоступности контроллера или просрочке состояние остаётся неподтверждённым. Предыдущий ответ не переиспользуется. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
++
++В объединённом Kind профили guard, delivery и наблюдения используют тот же клиент API. Helm задаёт `nativeObservation.workloadFenceConfigFile` из существующего тома ограждения. Все слушатели одного прокси делят лимит в восемь запросов. Различия в адресе, размещении, TLS или таймауте останавливают запуск. Профиль `iori-workload-fence-readback` не получает токен Kubernetes. Отдельный профиль для автономного читателя задаёт `kubernetes`. Смешивание источников запрещено.
+
+-Читатель доступен внутри `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений. При запросе прокси берёт точный UID Deployment из подтверждённого снимка в `iori-postgres`. Он сверяет Namespace аккаунта, Deployment окружения и ServiceAccount приложения с Kubernetes. Если ограждение закрыто, есть незавершённая запись или снимок изменился во время чтения, прокси возвращает, что состояние подтвердить не удалось.
++Инфраструктурный контроллер сам выводит Kubernetes-селектор из выбранного окружения. Он выбирает готовые Pod для поиска записи допуска, сверяет Deployment и ReplicaSet со всеми репликами, подтверждает UID узла и проверяет остановку при нуле реплик. Для проверки файлов доставки он выводит имя неизменяемого ConfigMap из SHA-256 конфигурации и CA, сверяет их содержимое и возвращает только результат сравнения. При пересоздании Namespace, Deployment или ServiceAccount прежняя привязка становится непригодной.
 
 -Для чтения используются отдельная роль PostgreSQL `iori_workload_fence_reader` и проецируемый токен ServiceAccount прокси с правом `get` на Namespace, Deployment и ServiceAccount. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
-+У профиля `iori-workload-fence-readback` в этой установке нет проекции токена Kubernetes. Профиль `workloadGuard` пока использует свою проекцию для проверки Pod, ReplicaSet и материалов запуска. Отдельные установки с прямым чтением Kubernetes задают `kubernetes` вместо `controllerObservations`. Загрузчик отвергает сочетание двух источников в одном профиле.
++Между замерами контроллер проверяет неизменность выбранных Pod по версиям коллекции. Для разрыва до восьми версий он читает точные снимки, при большем разрыве использует WATCH метаданных. На эту проверку отведено до семи секунд и ещё до секунды на передачу запроса и ответа. В API уходят только сведения о составе и состоянии реплик. Тела Pod и файлы ConfigMap остаются в контроллере. В объединённом профиле у `iori-proxy` нет прав `list` и `watch` для Pod и ReplicaSet. Именованные чтения для привязки конкретного Pod к допуску и проверка токена описываются отдельно.
 
  Для `deployment.managedAcl` контроллер ACL читает декларацию через свой существующий mTLS-клиент `runtime`. Приватный `POST /v1/read-workload-vault-target` проверяет зарегистрированную область workload и `targetId` в `workloadEnrollments`. Iori перепроверяет регистрацию Kaname и текущую ревизию назначения. Доверенный клиент получает каноническую декларацию только своего закреплённого Environment, сверяет её дайджест и выбирает зарегистрированный компонент. Допуск субъекта workload к значениям по-прежнему решается через проверку конкретных привязок в Kaname.
 
-@@ -26,27 +31,13 @@ ACL-контроллер собирает окружения одного при
+@@ -26,27 +35,13 @@ ACL-контроллер собирает окружения одного при
 
  `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
 
 -Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. В `slot` укажите точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приклада равно ID приложения. В качестве Kubernetes-учётных данных адаптера используйте отдельный проецируемый токен с аудиторией kube-apiserver. Выдайте адаптеру `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
--
--## Установка из пакета v32
 +Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. `slot` содержит точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приложения равно ID приложения. Профиль RBAC ограничивает отдельный проецируемый токен правами `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
 
--Опубликуйте OCI-образ `iori-adapter` из проверенного пакета с сохранением digest. В `config.json` задайте адрес listener `0.0.0.0:8443`, путь `/var/run/iori/kubernetes-identity/token` для `kubernetes.tokenFile` и пути к доверенным материалам под `/var/run/iori/kubernetes`. Укажите DNS-имя Service в SAN сертификата адаптера. Включите в сертификат отдельный URI удостоверения. Параметр `--peer` указывает точный namespace и метку Pod Iori API для входящей NetworkPolicy. Подставьте те же имена Namespace, ServiceAccount и Deployment, которые закреплены в конфигурации слота.
+-## Установка из пакета v32
 +## Контракт отдельного адаптера
+
+-Опубликуйте OCI-образ `iori-adapter` из проверенного пакета с сохранением digest. В `config.json` задайте адрес listener `0.0.0.0:8443`, путь `/var/run/iori/kubernetes-identity/token` для `kubernetes.tokenFile` и пути к доверенным материалам под `/var/run/iori/kubernetes`. Укажите DNS-имя Service в SAN сертификата адаптера. Включите в сертификат отдельный URI удостоверения. Параметр `--peer` указывает точный namespace и метку Pod Iori API для входящей NetworkPolicy. Подставьте те же имена Namespace, ServiceAccount и Deployment, которые закреплены в конфигурации слота.
++Отдельный процесс требует собственной поставки площадки через Helm или непрерывную сверку. Её входы включают закреплённый digest `iori-adapter`, отдельный ServiceAccount, Service, NetworkPolicy и привязки RBAC для одного физического слота. `config.json` использует `0.0.0.0:8443`, путь проецируемого токена `/var/run/iori/kubernetes-identity/token` и материалы под `/var/run/iori/kubernetes`. Сертификат содержит DNS SAN Service и отдельный URI. Входящая NetworkPolicy ограничена точным namespace и метками Pod Iori API.
 
 -```bash
 -kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_READBACK_SECRET" \
@@ -24945,14 +25004,13 @@ index 892adc085d9c7b317fb9f73cfbb9b8131a2d48c7..71d80710f24e93ea730e6787f7ea750b
 -kubectl apply -f kubernetes-readback-k8s.json
 -kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --timeout=2m
 -```
-+Отдельный процесс требует собственной поставки площадки через Helm или непрерывную сверку. Её входы включают закреплённый digest `iori-adapter`, отдельный ServiceAccount, Service, NetworkPolicy и привязки RBAC для одного физического слота. `config.json` использует `0.0.0.0:8443`, путь проецируемого токена `/var/run/iori/kubernetes-identity/token` и материалы под `/var/run/iori/kubernetes`. Сертификат содержит DNS SAN Service и отдельный URI. Входящая NetworkPolicy ограничена точным namespace и метками Pod Iori API.
-
+-
 -Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, Deployment и пары RBAC. Используйте операторский namespace, где право создавать Pod принадлежит администрации площадки. Задайте отдельное имя адаптера для каждого физического слота. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт создайте новую установку адаптера. После переключения удалите прежние привязки и ServiceAccount, чтобы отозвать выданные права.
 +В namespace аккаунта адаптер отбирает Pod и ReplicaSet по меткам и владельцу. Приёмка проверяет отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт поставка закрепляет новую идентичность и отзывает прежние привязки после переключения.
 
  Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 
-@@ -64,30 +55,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
+@@ -64,30 +59,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
 
  ## Источник статуса Deployment без маршрута
 

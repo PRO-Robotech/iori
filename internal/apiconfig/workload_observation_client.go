@@ -15,7 +15,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -56,7 +55,7 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 	}
 	owner, timeout := cfg.ControllerObservations.Owner, cfg.Timeout.Value()
 	open := func() (*ownerhttp.Client, error) {
-		transport, err := loadWorkloadOwnerTransport(owner, timeout, owner.PeerURI)
+		transport, err := loadWorkloadOwnerTransport(owner, workloadContinuityLifetime, owner.PeerURI)
 		leaf := transport.ClientCertificate.Leaf
 		if err != nil || !ownerhttp.MatchesPeerURI(leaf, apiruntime.WorkloadObservationCaller) ||
 			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
@@ -65,7 +64,7 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 		}
 		transport.Path = apiruntime.WorkloadObservationPath
 		transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
-		transport.RequestLimit, transport.ResponseLimit = workloadFactLimit, workloadFactLimit
+		transport.RequestLimit, transport.ResponseLimit = workloadFactLimit, workloadResultLimit
 		return ownerhttp.New(transport)
 	}
 	if _, err := open(); err != nil {
@@ -87,26 +86,31 @@ func (cfg deploymentReadbackConfiguration) openWorkloadObservations() (*workload
 	}}, nil
 }
 
-func (c *workloadObservationClient) read(ctx context.Context, deployment *workloadFactDeployment) (workloadFactPublication, error) {
+func (c *workloadObservationClient) read(ctx context.Context, deployment *workloadFactDeployment, collection *workloadCollectionRequest) (workloadFactPublication, error) {
 	var empty workloadFactPublication
 	if c == nil || c.post == nil || ctx.Err() != nil {
 		return empty, workloadfence.ErrUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	q := workloadFactRequest{Version: 1, Scope: c.scope, Deployment: deployment, Collection: collection}
+	budget := c.timeout
+	if collection != nil && collection.Watch != nil {
+		budget = q.lifetime()
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return empty, workloadfence.ErrUnavailable
 	}
 	deadline, _ := ctx.Deadline()
-	q := workloadFactRequest{Version: 1, Scope: c.scope, Nonce: id.String(), ExpiresAt: deadline.UTC(), Deployment: deployment}
+	q.Nonce, q.ExpiresAt = id.String(), deadline.UTC()
 	raw, err := json.Marshal(q)
 	if err != nil || len(raw) > workloadFactLimit || !q.valid(c.scope, time.Now()) {
 		return empty, workloadfence.ErrInvalid
 	}
 	reply, status, err := c.post(ctx, raw)
 	var publication workloadFactPublication
-	if err != nil || status != http.StatusOK || len(reply) > workloadFactLimit || !decodeDatabaseOwnerPacket(reply, &publication) ||
+	if err != nil || status != http.StatusOK || len(reply) > workloadResultLimit || !decodeDatabaseOwnerPacket(reply, &publication) ||
 		ctx.Err() != nil || !publication.matches(q, time.Now()) {
 		return empty, workloadfence.ErrUnavailable
 	}
@@ -119,17 +123,9 @@ func (c *workloadObservationClient) physical(ctx context.Context, key workloadfe
 	if key != wantKey || object != wantObject {
 		return workloadfence.ObjectState{}, workloadfence.ErrDenied
 	}
-	p, err := c.read(ctx, d)
+	p, err := c.read(ctx, d, nil)
 	if err != nil {
 		return workloadfence.ObjectState{}, err
 	}
 	return *p.State, nil
-}
-
-func (c *workloadObservationClient) node(ctx context.Context, node string) (kubeobserve.UID, error) {
-	if node != c.scope.Node {
-		return "", workloadfence.ErrDenied
-	}
-	p, err := c.read(ctx, nil)
-	return p.NodeUID, err
 }

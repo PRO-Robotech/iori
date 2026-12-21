@@ -206,46 +206,96 @@ type launchContainer struct {
 }
 
 func (p launchPod) matches(observed launchPod) bool {
-	want, seen := p.Spec, observed.Spec
-	if want.ServiceAccount != seen.ServiceAccount || want.RuntimeClass != seen.RuntimeClass || seen.HostNetwork ||
-		seen.Automount == nil || *seen.Automount || seen.EnableLinks == nil || *seen.EnableLinks ||
-		!reflect.DeepEqual(want.Security, seen.Security) ||
-		len(want.Containers) != 1 || len(seen.Containers) != 1 || !want.Containers[0].matches(seen.Containers[0]) {
+	if len(p.Spec.Containers) != 1 {
 		return false
+	}
+	seen, ok := observed.admittedShape(p.observationKeys())
+	return ok && reflect.DeepEqual(p.observationShape(p.Metadata.Annotations, p.Spec.NodeSelector), seen)
+}
+
+type launchObservationKeys struct {
+	Annotations  []string `json:"annotations"`
+	NodeSelector []string `json:"nodeSelector"`
+}
+
+func (p launchPod) observationKeys() launchObservationKeys {
+	return launchObservationKeys{
+		Annotations: slices.Sorted(maps.Keys(p.Metadata.Annotations)), NodeSelector: slices.Sorted(maps.Keys(p.Spec.NodeSelector)),
+	}
+}
+
+// Only fields compared by persisted launch verification belong here. The Pod
+// metadata, delivery volumes and installer are checked by CheckFinalPod.
+type launchObservationShape struct {
+	ServiceAccount, RuntimeClass string
+	Security                     map[string]any
+	Annotations, NodeSelector    map[string]string
+	Container                    launchContainerObservationShape
+}
+
+type launchContainerObservationShape struct {
+	Name, Image    string
+	Command, Args  []string
+	Security       map[string]any
+	Ports          []map[string]any
+	ReadinessProbe map[string]any
+}
+
+func (p launchPod) observationShape(annotations, nodeSelector map[string]string) launchObservationShape {
+	app := p.Spec.Containers[0]
+	if len(annotations) == 0 {
+		annotations = nil
+	}
+	if len(nodeSelector) == 0 {
+		nodeSelector = nil
+	}
+	return launchObservationShape{
+		ServiceAccount: p.Spec.ServiceAccount, RuntimeClass: p.Spec.RuntimeClass, Security: p.Spec.Security,
+		Annotations: annotations, NodeSelector: nodeSelector,
+		Container: launchContainerObservationShape{
+			Name: app.Name, Image: app.Image, Command: slices.Concat(app.Command), Args: slices.Concat(app.Args),
+			Security: app.Security, Ports: app.Ports, ReadinessProbe: app.ReadinessProbe,
+		},
+	}
+}
+
+func (p launchPod) admittedShape(keys launchObservationKeys) (launchObservationShape, bool) {
+	spec := p.Spec
+	if spec.HostNetwork || spec.Automount == nil || *spec.Automount || spec.EnableLinks == nil || *spec.EnableLinks ||
+		len(spec.Containers) != 1 || !spec.Containers[0].admittedShape() {
+		return launchObservationShape{}, false
 	}
 	// RuntimeClass admission can add scheduling constraints. The persisted
 	// selector must still contain each approved platform constraint.
-	for label, value := range want.NodeSelector {
-		if seen.NodeSelector[label] != value {
-			return false
-		}
+	nodeSelector := make(map[string]string, len(keys.NodeSelector))
+	for _, label := range keys.NodeSelector {
+		nodeSelector[label] = spec.NodeSelector[label]
 	}
-	for key, value := range p.Metadata.Annotations {
-		if got, exists := observed.Metadata.Annotations[key]; !exists || got != value {
-			return false
+	annotations := make(map[string]string, len(keys.Annotations))
+	for _, key := range keys.Annotations {
+		value, exists := p.Metadata.Annotations[key]
+		if !exists {
+			return launchObservationShape{}, false
 		}
+		annotations[key] = value
 	}
-	for key := range observed.Metadata.Annotations {
+	for key := range p.Metadata.Annotations {
 		if strings.HasPrefix(key, vaultPrefix) {
-			return false
+			return launchObservationShape{}, false
 		}
 	}
-	return true
-}
-
-func (want launchContainer) matches(seen launchContainer) bool {
-	if want.Name != seen.Name || want.Image != seen.Image || !slices.Equal(want.Command, seen.Command) ||
-		!slices.Equal(want.Args, seen.Args) || seen.WorkingDir != "" || seen.RestartPolicy != "" ||
-		len(seen.Environment) != 0 || len(seen.EnvironmentFrom) != 0 || seen.Stdin || seen.StdinOnce || seen.TTY ||
-		len(seen.VolumeMounts) != 2 || len(seen.RestartRules) != 0 ||
-		seen.Lifecycle != nil || seen.LivenessProbe != nil || seen.StartupProbe != nil {
-		return false
-	}
-	probe := maps.Clone(seen.ReadinessProbe)
-	// The API defaults these fields on a rendered HTTP readiness probe.
+	shape := p.observationShape(annotations, nodeSelector)
+	probe := maps.Clone(shape.Container.ReadinessProbe)
+	// The API defaults this field on a rendered HTTP readiness probe.
 	if probe["successThreshold"] == float64(1) {
 		delete(probe, "successThreshold")
 	}
-	return reflect.DeepEqual(want.Security, seen.Security) && reflect.DeepEqual(want.Ports, seen.Ports) &&
-		reflect.DeepEqual(want.ReadinessProbe, probe)
+	shape.Container.ReadinessProbe = probe
+	return shape, true
+}
+
+func (c launchContainer) admittedShape() bool {
+	return c.WorkingDir == "" && c.RestartPolicy == "" && len(c.Environment) == 0 && len(c.EnvironmentFrom) == 0 &&
+		!c.Stdin && !c.StdinOnce && !c.TTY && len(c.VolumeMounts) == 2 && len(c.RestartRules) == 0 &&
+		c.Lifecycle == nil && c.LivenessProbe == nil && c.StartupProbe == nil
 }

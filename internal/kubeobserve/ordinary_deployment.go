@@ -6,6 +6,7 @@ package kubeobserve
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -23,7 +24,10 @@ import (
 // OrdinaryDeploymentProof carries the trusted rendering of a route-free
 // Deployment and the verifier of the corresponding post-admission Pod.
 type OrdinaryDeploymentProof struct {
-	RenderedTemplate    json.RawMessage
+	RenderedTemplate json.RawMessage
+	// TemplateSHA256 permits the independent observer to compare the live
+	// template without receiving the application's command or arguments.
+	TemplateSHA256      [sha256.Size]byte
 	VerifyPod           func(json.RawMessage) error
 	VerifyImageConfig   func(reference, digest string) bool
 	AllowUnprobedWorker bool
@@ -119,6 +123,39 @@ func (r *RoutedDeploymentReader) podCollectionReader() Reader {
 	endpoint.Path = scope.coreNamespacePath() + "/pods"
 	return Reader{endpoint: endpoint, http: scope.http, matchLabels: scope.matchLabels, namespace: scope.namespace,
 		selector: r.selector, credentials: scope.credentials, timeout: scope.timeout}
+}
+
+// OrdinaryTemplateDigest binds the complete Deployment template using the
+// exact same API default normalization as direct observation. Keep JSON
+// numbers lexically distinct as in normalizedOrdinaryTemplate.
+func OrdinaryTemplateDigest(raw json.RawMessage) ([sha256.Size]byte, error) {
+	if !validWorkloadFenceTemplate(raw) {
+		return [sha256.Size]byte{}, ErrInvalidConfig
+	}
+	fields, err := normalizedOrdinaryTemplate(raw)
+	if err != nil {
+		return [sha256.Size]byte{}, ErrInvalidConfig
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return [sha256.Size]byte{}, ErrInvalidConfig
+	}
+	return sha256.Sum256(data), nil
+}
+
+func (proof *OrdinaryDeploymentProof) validTemplate() bool {
+	if proof.TemplateSHA256 != ([sha256.Size]byte{}) {
+		return len(proof.RenderedTemplate) == 0
+	}
+	return validWorkloadFenceTemplate(proof.RenderedTemplate)
+}
+
+func (proof *OrdinaryDeploymentProof) matchesTemplate(observed json.RawMessage) bool {
+	if proof.TemplateSHA256 == ([sha256.Size]byte{}) {
+		return matchesOrdinaryTemplate(observed, proof.RenderedTemplate)
+	}
+	digest, err := OrdinaryTemplateDigest(observed)
+	return err == nil && len(proof.RenderedTemplate) == 0 && digest == proof.TemplateSHA256
 }
 
 func matchesOrdinaryTemplate(observed, rendered json.RawMessage) bool {

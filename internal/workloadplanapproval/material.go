@@ -6,7 +6,6 @@ package workloadplanapproval
 import (
 	"bytes"
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
@@ -20,6 +19,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+// MaterialVerifier confirms the complete protected delivery file set against
+// the expected plan. The verifier never returns ConfigMap data to the caller.
+type MaterialVerifier interface {
+	VerifyDeliveryMaterial(context.Context, kubeobserve.ProfileIdentityQuery, string) (bool, error)
+}
 
 // MaterialConfig pins the enrolled identities, Vault endpoint, delivery
 // audiences and public owner trust for this slot.
@@ -35,7 +40,7 @@ type MaterialConfig struct {
 	OwnerOrigin, OwnerCADigest                    string
 	OwnerCA                                       []byte
 	Renderer                                      *deploymentrender.Renderer
-	Reader                                        *kubeobserve.ProfileIdentityReader
+	Reader                                        MaterialVerifier
 }
 
 type MaterialFactory struct {
@@ -136,26 +141,19 @@ func (f *MaterialFactory) seal(plan effectreadback.WorkloadPlan) (effectreadback
 	return plan, configMap, nil
 }
 
-// Verify independently fetches the immutable ConfigMap and pinned identities
-// through the Kubernetes reader.
+// Verify rebuilds the plan from its pinned inputs. Only its digest and the
+// selected identities are needed by the infrastructure authority.
 func (f *MaterialFactory) Verify(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
 	if f == nil || ctx == nil || ctx.Err() != nil {
 		return false, workloadfence.ErrUnavailable
 	}
-	raw, direct, err := f.material(plan)
+	_, direct, err := f.material(plan)
 	if err != nil || plan.DirectDelivery == nil || *plan.DirectDelivery != direct ||
 		(f.migration == nil && plan.JobMigrationApproval != nil) ||
 		(f.migration != nil && !bytes.Equal(plan.JobMigrationApproval, f.migration.receipt)) {
 		return false, nil
 	}
-	material, err := f.config.Reader.ReadDeliveryMaterial(ctx, f.config.Identity, direct.ConfigMap)
-	if errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(raw, material.Config) && bytes.Equal(f.config.OwnerCA, material.OwnerCA), nil
+	return f.config.Reader.VerifyDeliveryMaterial(ctx, f.config.Identity, direct.MaterialDigest)
 }
 
 func (f *MaterialFactory) material(plan *effectreadback.WorkloadPlan) ([]byte, effectreadback.DirectDeliveryPlan, error) {

@@ -33,7 +33,7 @@ func TestDatabaseWorkloadApprovalDerivesWholeBatch(t *testing.T) {
 			if err != nil || len(result.Slots) != 2 || f.targetReads != 2 || f.checked == nil ||
 				f.launchKey != f.cfg.Key || f.launchComponent != f.cfg.ComponentID || f.launchProfile != f.cfg.ProfileID ||
 				f.materialQuery.ServiceAccountUID != kubeobserve.UID(f.cfg.ServiceAccountUID) ||
-				f.materialConfigMap != f.plan.DirectDelivery.ConfigMap || f.checked.Scope != f.request.Query.Scope ||
+				f.materialPlan != f.plan || f.checked.Scope != f.request.Query.Scope ||
 				f.checked.ServiceAccountID != f.cfg.ServiceAccountID || f.checked.ClientID != f.cfg.ClientID ||
 				f.checked.Vault != f.cfg.DatabaseVault || result.Vault != f.cfg.DatabaseVault ||
 				!slices.Equal(result.Slots, f.checked.Slots) || !result.ExpiresAt.Equal(f.grantExpiry) {
@@ -120,25 +120,25 @@ func TestDatabaseWorkloadApprovalBindsMaterialKanameIdentity(t *testing.T) {
 }
 
 type workloadApprovalFixture struct {
-	cfg               DatabaseWorkloadApprovalConfig
-	request           referencemeta.DatabaseWorkloadCheck
-	target            *ioriv1.ControllerTarget
-	targetReads       int
-	plan              *effectreadback.WorkloadPlan
-	launchKey         workloadfence.Key
-	launchComponent   string
-	launchProfile     string
-	launchErr         error
-	materialQuery     kubeobserve.ProfileIdentityQuery
-	materialConfigMap string
-	config            workloaddelivery.FileConfig
-	material          kubeobserve.DeliveryMaterial
-	materialErr       error
-	checked           *DatabaseWorkloadGrant
-	grantAllowed      bool
-	grantExpiry       time.Time
-	grantErr          error
-	onGrant           func()
+	cfg             DatabaseWorkloadApprovalConfig
+	request         referencemeta.DatabaseWorkloadCheck
+	target          *ioriv1.ControllerTarget
+	targetReads     int
+	plan            *effectreadback.WorkloadPlan
+	launchKey       workloadfence.Key
+	launchComponent string
+	launchProfile   string
+	launchErr       error
+	materialQuery   kubeobserve.ProfileIdentityQuery
+	materialPlan    *effectreadback.WorkloadPlan
+	config          workloaddelivery.FileConfig
+	material        kubeobserve.DeliveryMaterial
+	materialErr     error
+	checked         *DatabaseWorkloadGrant
+	grantAllowed    bool
+	grantExpiry     time.Time
+	grantErr        error
+	onGrant         func()
 }
 
 func newWorkloadApprovalFixture(t *testing.T, role referencemeta.DatabaseOwnerRole) *workloadApprovalFixture {
@@ -266,8 +266,8 @@ func (f *workloadApprovalFixture) ObserveActiveLaunch(ctx context.Context, key w
 	return f.launchErr
 }
 
-func (f *workloadApprovalFixture) ReadDeliveryMaterial(_ context.Context, query kubeobserve.ProfileIdentityQuery, configMap string) (kubeobserve.DeliveryMaterial, error) {
-	f.materialQuery, f.materialConfigMap = query, configMap
+func (f *workloadApprovalFixture) ReadApprovedDeliveryMaterial(_ context.Context, query kubeobserve.ProfileIdentityQuery, plan *effectreadback.WorkloadPlan) (kubeobserve.DeliveryMaterial, error) {
+	f.materialQuery, f.materialPlan = query, plan
 	return f.material, f.materialErr
 }
 
