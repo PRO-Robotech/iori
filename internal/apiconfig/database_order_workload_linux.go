@@ -162,15 +162,17 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	if err != nil {
 		return nil, err
 	}
+	var readProfile readInstalledCNPGProfile
 	if issuer := runtime.qualificationIssuer; issuer != nil {
-		if err := issuer.mount(p.server, o, runtime.ComponentID, runtime.MetadataPeers, read, wal); err != nil {
+		readProfile, err = issuer.mount(p.server, o, runtime.ComponentID, runtime.MetadataPeers, read, wal)
+		if err != nil {
 			p.release()
 			p.release = nil
 			return nil, err
 		}
 	}
 	if c := runtime.orderAdmission; c != nil {
-		admission, err := c.open(o, directory, runtime.qualificationIssuer, runtime.leasePublicKeyFile)
+		admission, err := c.open(o, directory, runtime.qualificationIssuer, runtime.leasePublicKeyFile, readProfile)
 		if err == nil {
 			if network != nil {
 				admission.ingress = proxyIngressAPI(ctx)

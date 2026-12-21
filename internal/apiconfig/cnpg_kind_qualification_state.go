@@ -39,6 +39,7 @@ type cnpgKindQualificationSelector struct {
 }
 
 type cnpgKindQualificationStateRequest struct {
+	Profile  *dbordereffect.NamespaceTarget                `json:"profile,omitempty"`
 	Action   string                                        `json:"action"`
 	Nonce    string                                        `json:"nonce"`
 	Selector *cnpgKindQualificationSelector                `json:"selector,omitempty"`
@@ -49,6 +50,7 @@ type cnpgKindQualificationStateRequest struct {
 }
 
 type cnpgKindQualificationStateResponse struct {
+	Profile  *cnpgProfilePublication                       `json:"profile,omitempty"`
 	Nonce    string                                        `json:"nonce"`
 	Pending  []cnpgKindQualificationSelector               `json:"pending,omitempty"`
 	Capture  *dbordereffect.SignedCNPGQualificationCapture `json:"capture,omitempty"`
@@ -57,7 +59,7 @@ type cnpgKindQualificationStateResponse struct {
 }
 
 func (r cnpgKindQualificationStateResponse) hasProof() bool {
-	return r.Capture != nil || r.Metadata != nil || r.Material != nil
+	return r.Capture != nil || r.Metadata != nil || r.Material != nil || r.Profile != nil
 }
 
 type cnpgKindQualificationCall func(context.Context, cnpgKindQualificationStateRequest) (cnpgKindQualificationStateResponse, error)
@@ -99,6 +101,8 @@ func (a cnpgKindQualificationAuthority) ServeHTTP(w http.ResponseWriter, r *http
 	var deadline time.Time
 	if request.Selector != nil {
 		deadline = request.Selector.ExpiresAt
+	} else if reply.Profile != nil {
+		deadline = reply.Profile.ValidUntil
 	}
 	a.peers.writeStateResponse(w, r.TLS, auth, reply, cnpgKindQualificationStateLimit, deadline)
 }
@@ -107,6 +111,9 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 	var empty cnpgKindQualificationStateResponse
 	if !jwsv1.ValidJTI(request.Nonce) || !request.allowed(witness) {
 		return empty, dborderowner.ErrDenied
+	}
+	if request.Action == "profile" {
+		return a.installedProfile(ctx, peer, callerURI, request)
 	}
 	reply := cnpgKindQualificationStateResponse{Nonce: request.Nonce}
 	epoch, qualifier := a.peers.profile.AuditEpochUID, a.peers.profile.QualifierUID
@@ -198,6 +205,9 @@ func (a cnpgKindQualificationAuthority) exchange(ctx context.Context, peer cnpgG
 
 func (q cnpgKindQualificationStateRequest) allowed(witness bool) bool {
 	noProof := q.Capture == nil && q.Metadata == nil && q.Material == nil
+	if q.Profile != nil || q.Action == "profile" {
+		return q.Profile != nil && q.Action == "profile" && !witness && noProof && q.Claim == "" && q.Selector == nil
+	}
 	switch q.Action {
 	case "request", "read":
 		return !witness && q.Selector != nil && q.Claim == "" && noProof
@@ -299,7 +309,8 @@ func newCNPGKindQualificationClient(endpoint AssignmentDatabaseQualificationEndp
 			return empty, store.ErrCNPGKindQualificationConflict
 		}
 		var reply cnpgKindQualificationStateResponse
-		if err != nil || status != http.StatusOK || !decodeDatabaseOwnerPacket(raw, &reply) || reply.Nonce != request.Nonce {
+		if err != nil || status != http.StatusOK || !decodeDatabaseOwnerPacket(raw, &reply) || reply.Nonce != request.Nonce ||
+			(reply.Profile != nil) != (request.Action == "profile") {
 			return empty, dborderowner.ErrUnavailable
 		}
 		return reply, nil
@@ -312,38 +323,41 @@ func deferredCNPGKindQualificationClient(owner ReadOwner, uri string, getPin fun
 	var mu sync.Mutex
 	var client cnpgKindQualificationCall
 	var admitted string
-	open := func(ctx context.Context) (cnpgKindQualificationCall, string, error) {
+	open := func(pin string) (cnpgKindQualificationCall, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if client == nil {
-			pin, err := getPin(ctx)
-			if err != nil {
-				return nil, "", err
-			}
+		if client == nil || admitted != pin {
 			pinValue, err := ownerFingerprint(pin)
-			if err != nil || slices.Contains(reserved, pinValue) {
-				return nil, "", dborderowner.ErrDenied
+			if err != nil || pinValue == ([sha256.Size]byte{}) || slices.Contains(reserved, pinValue) {
+				return nil, dborderowner.ErrDenied
 			}
 			current, err := newCNPGKindQualificationClient(AssignmentDatabaseQualificationEndpoint{Owner: owner, PeerSPKISHA256: pin}, uri)
 			if err != nil {
-				return nil, "", err
+				return nil, err
 			}
 			admitted, client = pin, current
 		}
-		return client, admitted, nil
+		return client, nil
 	}
 	return func(ctx context.Context, request cnpgKindQualificationStateRequest) (cnpgKindQualificationStateResponse, error) {
 		var empty cnpgKindQualificationStateResponse
-		client, pin, err := open(ctx)
+		if getPin == nil || ctx == nil || ctx.Err() != nil {
+			return empty, dborderowner.ErrUnavailable
+		}
+		pin, err := getPin(ctx)
 		if err != nil {
 			return empty, err
 		}
-		reply, err := client(ctx, request)
-		if err != nil || !reply.hasProof() {
-			return reply, err
+		current, err := open(pin)
+		if err != nil {
+			return empty, err
 		}
-		current, err := getPin(ctx)
-		if err != nil || current != pin || ctx.Err() != nil {
+		reply, err := current(ctx, request)
+		if err != nil {
+			return empty, err
+		}
+		confirmed, err := getPin(ctx)
+		if err != nil || confirmed != pin || ctx.Err() != nil {
 			return empty, dborderowner.ErrDenied
 		}
 		return reply, nil

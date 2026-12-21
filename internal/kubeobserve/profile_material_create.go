@@ -6,9 +6,7 @@ package kubeobserve
 import (
 	"bytes"
 	"context"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"net/http"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -173,23 +171,7 @@ func matchesDeliveryMaterialName(name, digest string) bool {
 }
 
 func publicDeliveryOwnerCA(raw []byte) bool {
-	remaining := bytes.TrimSpace(raw)
-	if len(remaining) == 0 {
-		return false
-	}
-	for len(remaining) != 0 {
-		block, next := pem.Decode(remaining)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
-			!bytes.HasPrefix(remaining, []byte("-----BEGIN CERTIFICATE-----")) ||
-			bytes.Count(remaining[:len(remaining)-len(next)], []byte("-----BEGIN ")) != 1 {
-			return false
-		}
-		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return false
-		}
-		remaining = bytes.TrimSpace(next)
-	}
-	return true
+	return workloaddelivery.ValidPublicCertificateBundle(raw)
 }
 
 // createDeliveryMaterial decides whether to read back the candidate. The GET

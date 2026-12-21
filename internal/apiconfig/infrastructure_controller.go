@@ -25,6 +25,7 @@ import (
 const (
 	infrastructureSocket = "/run/iori/control/api/controller.sock"
 	infrastructureInput  = "/var/run/iori/control-input/"
+	controlProfile       = "cnpg-profile"
 	controlPins          = "qualification-clients"
 	controlGuard         = "guard-peer"
 	controlFence         = "writer-fence"
@@ -34,6 +35,7 @@ const (
 // The controller derives endpoints, Kubernetes objects and credentials from
 // its own mounts. Incoming tasks cannot select another object or address.
 type infrastructureRequest struct {
+	Profile                       *cnpgProfileRequest `json:",omitempty"`
 	Operation                     string
 	ServingPin, PeerPin           [sha256.Size]byte
 	Query                         *dbordereffect.CNPGWriterGuardFenceQuery
@@ -42,6 +44,7 @@ type infrastructureRequest struct {
 }
 
 type infrastructureResult struct {
+	Profile                           *cnpgProfilePublication `json:",omitempty"`
 	Operation                         string
 	Serving, Reader, Verifier, Target [sha256.Size]byte
 	Epoch                             *cnpgKindWriterFenceEpoch
@@ -131,7 +134,7 @@ func confirmDuringReconciliation(ctx context.Context, installation string, finge
 
 func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, confirm controlpull.Confirm) ([]byte, error) {
 	var q infrastructureRequest
-	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (confirm != nil) != (q.Operation == controlFence) {
+	if ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &q) || (q.Profile != nil) != (q.Operation == controlProfile) || (confirm != nil) != (q.Operation == controlFence) {
 		return nil, dborderowner.ErrDenied
 	}
 	result := infrastructureResult{Operation: q.Operation}
@@ -156,6 +159,12 @@ func (c *infrastructureReconciler) reconcile(ctx context.Context, raw []byte, co
 	}
 	result.Serving = a.servingPin
 	switch q.Operation {
+	case controlProfile:
+		profile, err := a.observeProfile(ctx, *q.Profile)
+		if err != nil {
+			return nil, err
+		}
+		result.Profile = profile
 	case controlPins:
 		pins, err := a.qualificationClientPins(ctx)
 		if err != nil {

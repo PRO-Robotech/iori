@@ -17,8 +17,11 @@
 {{- $ownership := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm") "annotations"
           (dict "meta.helm.sh/release-name" "iori" "meta.helm.sh/release-namespace" "prt-iori") -}}
 {{- $readers := list (dict "kind" "ServiceAccount" "name" "iori-controller" "namespace" "prt-iori")
-                     (dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori")
-                     (dict "kind" "ServiceAccount" "name" (ternary $actor "iori-cnpg-qualification-profile-reader" (not (empty (include "iori.kindNativeDatabaseOrders" $)))) "namespace" $ns) }}
+                     (dict "kind" "ServiceAccount" "name" (ternary $actor "iori-cnpg-qualification-profile-reader" (not (empty (include "iori.kindNativeDatabaseOrders" $)))) "namespace" $ns) -}}
+{{- $profileReaders := $readers -}}
+{{- if and (include "iori.kindNativeDatabaseOrders" $) $.Values.databaseOrder.kindWriterFence -}}
+  {{- $profileReaders = append $readers (dict "kind" "ServiceAccount" "name" "iori-api" "namespace" "prt-iori") -}}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -137,6 +140,21 @@ rules:
   {{- if include "iori.kindNativeDatabaseOrders" $ }}
   - {apiGroups: [""], resources: [secrets], resourceNames: [iori-cnpg-server-ca], verbs: [get]}
   - {apiGroups: [cert-manager.io], resources: [issuers], resourceNames: [bao-iori-cnpg-tenant-server], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $reader }}-tls
+  namespace: {{ $ns }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}-tls}
+subjects: {{ $readers | toYaml | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $reader }}-tls
+  namespace: {{ $ns }}
+rules:
   - {apiGroups: [cert-manager.io], resources: [certificates, certificaterequests], verbs: [get]}
   {{- if include "iori.kindCNPGMigrationProfile" $ | mustFromJson }}
   - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-cnpg-migration-bootstrap-v1], verbs: [get]}
@@ -153,7 +171,7 @@ metadata:
   name: {{ $reader }}
   namespace: {{ $ns }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}}
-subjects: {{ $readers | toYaml | nindent 2 }}
+subjects: {{ $profileReaders | toYaml | nindent 2 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -169,7 +187,7 @@ metadata:
   name: {{ $reader }}-writer
   namespace: prt-iori
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}-writer}
-subjects: {{ $readers | toYaml | nindent 2 }}
+subjects: {{ $profileReaders | toYaml | nindent 2 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -187,5 +205,5 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ $reader }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $reader }}}
-subjects: {{ $readers | toYaml | nindent 2 }}
+subjects: {{ $profileReaders | toYaml | nindent 2 }}
 {{- end }}

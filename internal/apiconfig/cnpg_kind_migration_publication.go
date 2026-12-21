@@ -23,16 +23,33 @@ import (
 )
 
 type cnpgKindQualificationEndpoint struct {
-	Owner         ReadOwner `json:"owner"`
-	APIServerUID  string    `json:"apiServerUid"`
-	ClientPinsUID string    `json:"clientPinsUid"`
+	Owner              ReadOwner `json:"owner"`
+	PeerSPKISHA256File string    `json:"peerSpkiSha256File"`
+}
+
+const cnpgKindProjectionPinMount = "/var/run/iori/cnpg-projection-pin"
+const cnpgKindProjectionPinFile = cnpgKindProjectionPinMount + "/" + kindQualificationTargetServerPin
+
+func (p cnpgKindQualificationEndpoint) valid() bool {
+	return p.Owner.Origin == cnpgKindWriterFenceOrigin && p.Owner.PeerURI == cnpgKindWriterFenceServer &&
+		p.PeerSPKISHA256File == cnpgKindProjectionPinFile
 }
 
 func (p cnpgKindQualificationEndpoint) projectionPinReader(cnpg *AssignmentDatabaseCNPG) (func(context.Context) (string, error), error) {
-	kube := cnpg.file.Kubernetes
-	return newCNPGKindProjectionServerPinReader(dbordereffect.CNPGWriterGuardAPIServer{
-		Origin: kube.Origin, UID: p.APIServerUID, SPKISHA256: cnpg.serverPin,
-	}, kube.CAFile, kube.TokenFile, p.ClientPinsUID)
+	if cnpg == nil || !cnpg.file.Kubernetes.ManagedQualification || !p.valid() {
+		return nil, dborderowner.ErrInvalid
+	}
+	return func(ctx context.Context) (string, error) {
+		if ctx == nil || ctx.Err() != nil {
+			return "", dborderowner.ErrUnavailable
+		}
+		values, err := loadProjectedPublicPinValues(cnpgKindProjectionPinMount, []string{kindQualificationTargetServerPin})
+		pin := values[kindQualificationTargetServerPin]
+		if _, ok := canonicalPublicPin(pin, false); err != nil || !ok || ctx.Err() != nil {
+			return "", dborderowner.ErrUnavailable
+		}
+		return pin, nil
+	}, nil
 }
 
 func (a *cnpgKindWriterFenceAuthority) migrationReadPeer(ctx context.Context, state *tls.ConnectionState) (bool, error) {
@@ -63,7 +80,7 @@ func (p cnpgKindQualificationEndpoint) migrationPublicationReader(cnpg *Assignme
 	}
 	return func(ctx context.Context, subject string, order dborderowner.EffectOrder, version string) (dborderbridge.NativeMigrationDatabaseObservation, error) {
 		var empty dborderbridge.NativeMigrationDatabaseObservation
-		client, err := projection.open(ctx, kindidentity.DatabaseMigrationPublicationReadPath, kindidentity.DatabasePublicationReadLimit)
+		client, pin, err := projection.open(ctx, kindidentity.DatabaseMigrationPublicationReadPath, kindidentity.DatabasePublicationReadLimit)
 		if err != nil {
 			return empty, err
 		}
@@ -71,7 +88,7 @@ func (p cnpgKindQualificationEndpoint) migrationPublicationReader(cnpg *Assignme
 		if readErr != nil && !errors.Is(readErr, dborderowner.ErrDenied) {
 			return empty, readErr
 		}
-		if err := projection.confirm(ctx); err != nil {
+		if err := projection.confirm(ctx, pin); err != nil {
 			return empty, err
 		}
 		return fact, readErr
@@ -79,58 +96,56 @@ func (p cnpgKindQualificationEndpoint) migrationPublicationReader(cnpg *Assignme
 }
 
 type cnpgKindMigrationProjection struct {
-	endpoint AssignmentDatabaseQualificationEndpoint
+	owner    ReadOwner
 	caller   string
 	lookup   func(context.Context) (string, error)
 	reserved [][sha256.Size]byte
 	mu       sync.Mutex
+	pin      string
 	clients  map[string]*ownerhttp.Client
 }
 
 func (p cnpgKindQualificationEndpoint) migrationProjection(cnpg *AssignmentDatabaseCNPG, caller string, reserved ...[sha256.Size]byte) (
 	*cnpgKindMigrationProjection, error,
 ) {
-	if cnpg == nil || !cnpg.file.Kubernetes.ManagedQualification ||
-		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer {
-		return nil, dborderowner.ErrInvalid
-	}
 	getPin, err := p.projectionPinReader(cnpg)
 	if err != nil {
 		return nil, err
 	}
-	return &cnpgKindMigrationProjection{endpoint: AssignmentDatabaseQualificationEndpoint{Owner: p.Owner}, caller: caller,
+	return &cnpgKindMigrationProjection{owner: p.Owner, caller: caller,
 		lookup: getPin, reserved: slices.Clone(reserved), clients: make(map[string]*ownerhttp.Client)}, nil
 }
 
-func (p *cnpgKindMigrationProjection) open(ctx context.Context, path string, limit int) (*ownerhttp.Client, error) {
+func (p *cnpgKindMigrationProjection) open(ctx context.Context, path string, limit int) (*ownerhttp.Client, string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if existing := p.clients[path]; existing != nil {
-		return existing, nil
-	}
-	if p.endpoint.PeerSPKISHA256 == "" {
-		pin, err := p.lookup(ctx)
-		if err != nil {
-			return nil, err
-		}
-		digest, err := ownerFingerprint(pin)
-		if err != nil || slices.Contains(p.reserved, digest) {
-			return nil, dborderowner.ErrDenied
-		}
-		p.endpoint.PeerSPKISHA256 = pin
-	}
-	client, err := newCNPGKindProjectionClient(p.endpoint, p.caller, path, limit, limit)
+	pin, err := p.lookup(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	digest, valid := canonicalPublicPin(pin, false)
+	if !valid || slices.Contains(p.reserved, digest) {
+		return nil, "", dborderowner.ErrDenied
+	}
+	if pin != p.pin {
+		// Projection clients disable keep-alives. In-flight calls keep their
+		// original transports and confirm the pin used for their own request.
+		clear(p.clients)
+		p.pin = pin
+	}
+	if existing := p.clients[path]; existing != nil {
+		return existing, pin, nil
+	}
+	endpoint := AssignmentDatabaseQualificationEndpoint{Owner: p.owner, PeerSPKISHA256: pin}
+	client, err := newCNPGKindProjectionClient(endpoint, p.caller, path, limit, limit)
+	if err != nil {
+		return nil, "", err
 	}
 	p.clients[path] = client
-	return client, nil
+	return client, pin, nil
 }
 
-func (p *cnpgKindMigrationProjection) confirm(ctx context.Context) error {
-	p.mu.Lock()
-	pin := p.endpoint.PeerSPKISHA256
-	p.mu.Unlock()
+func (p *cnpgKindMigrationProjection) confirm(ctx context.Context, pin string) error {
 	current, err := p.lookup(ctx)
 	if err != nil || pin == "" || current != pin || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable

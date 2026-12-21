@@ -175,6 +175,17 @@ func TestEnsureDeliveryMaterialRejectsInvalidPreparationBeforeUsingCredential(t 
 	}
 }
 
+func TestPreparedDeliveryMaterialSizeLimit(t *testing.T) {
+	f := newDeliveryMaterialFixture(t)
+	for _, size := range []int{maxDeliveryMaterialBytes, maxDeliveryMaterialBytes + 1} {
+		ca := append(bytes.Clone(f.ca), bytes.Repeat([]byte{' '}, size-len(f.config)-len(f.ca))...)
+		name, digest := deliveryTestName(f.config, ca)
+		if _, valid := preparedDeliveryMaterialScope(f.identity, name, digest, f.config, ca); valid != (size == maxDeliveryMaterialBytes) {
+			t.Fatalf("material with %d total bytes: valid = %t", size, valid)
+		}
+	}
+}
+
 type deliveryMaterialRequest struct {
 	method, path string
 	status       int

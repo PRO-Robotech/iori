@@ -419,11 +419,11 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	}
 	targetLeaf, err := x509.ParseCertificate(targetBlock.Bytes)
 	if err != nil || !maps.Equal(database[cnpgCaptureClientsMap], map[string]string{
-		"reader.spki.sha256":        digest(readerLeaf.RawSubjectPublicKeyInfo),
-		"verifier.spki.sha256":      database[d5CertificatePublicMap]["iori-proxy-to-database-metadata-client.spki.sha256"],
-		"target-server.spki.sha256": digest(targetLeaf.RawSubjectPublicKeyInfo),
-		"wal-server.spki.sha256":    database[d5CertificatePublicMap]["iori-proxy-server.spki.sha256"],
-		databaseOperatorFencePublic: database[ioriPublicMap][databaseOperatorFenceRole+".ed25519"],
+		"reader.spki.sha256":           digest(readerLeaf.RawSubjectPublicKeyInfo),
+		"verifier.spki.sha256":         database[d5CertificatePublicMap]["iori-proxy-to-database-metadata-client.spki.sha256"],
+		DatabaseEnrollmentAPIServerPin: digest(targetLeaf.RawSubjectPublicKeyInfo),
+		"wal-server.spki.sha256":       database[d5CertificatePublicMap]["iori-proxy-server.spki.sha256"],
+		databaseOperatorFencePublic:    database[ioriPublicMap][databaseOperatorFenceRole+".ed25519"],
 	}) || len(full[cnpgCaptureClientsMap]) != 0 {
 		t.Fatal("incorrect CNPG capture public verification profile")
 	}
@@ -437,6 +437,7 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 		}
 		want[key] = fullPins[key]
 	}
+	want[DatabaseEnrollmentAPIServerPin] = digest(targetLeaf.RawSubjectPublicKeyInfo)
 	if !maps.Equal(databasePins, want) {
 		t.Fatal("database published an incorrect set of D5 certificate pins")
 	}
@@ -484,6 +485,11 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	if out, err := verifiedPublications(ns, profile, checksum, now, read); err == nil || len(out) != 0 {
 		t.Fatal("database accepted a substituted certificate from the same issuer")
 	}
+	projected["iori-proxy-to-database-metadata-client.crt"] = public["iori-proxy-to-database-metadata-client.crt"]
+	projected["iori-api-server.crt"] = projected["iori-proxy-server.crt"]
+	if out, err := verifiedPublications(ns, profile, checksum, now, read); err == nil || len(out) != 0 {
+		t.Fatal("database published an API pin from another serving identity")
+	}
 	checkD5PinPublicationProfiles(t, databasePins, fullPins)
 }
 
@@ -498,6 +504,14 @@ func checkD5PinPublicationProfiles(t *testing.T, database, full map[string]strin
 	delete(missing, bindingPin)
 	substituted := maps.Clone(missing)
 	substituted["d5-reference-wal.spki.sha256"] = full["d5-reference-wal.spki.sha256"]
+	missingTarget := maps.Clone(database)
+	delete(missingTarget, DatabaseEnrollmentAPIServerPin)
+	duplicateTarget := maps.Clone(database)
+	duplicateTarget[DatabaseEnrollmentAPIServerPin] = database["iori-proxy-server.spki.sha256"]
+	zeroTarget := maps.Clone(database)
+	zeroTarget[DatabaseEnrollmentAPIServerPin] = strings.Repeat("0", 64)
+	unexpectedTarget := maps.Clone(full)
+	unexpectedTarget[DatabaseEnrollmentAPIServerPin] = database[DatabaseEnrollmentAPIServerPin]
 	for _, tc := range []struct {
 		name, profile string
 		pins          map[string]string
@@ -512,6 +526,10 @@ func checkD5PinPublicationProfiles(t *testing.T, database, full map[string]strin
 		{"duplicate pin", databaseProfile, duplicate, false},
 		{"missing pin", databaseProfile, missing, false},
 		{"unexpected pin replacing required name", databaseProfile, substituted, false},
+		{"missing qualification target", databaseProfile, missingTarget, false},
+		{"same pin for API and proxy", databaseProfile, duplicateTarget, false},
+		{"zero qualification target", databaseProfile, zeroTarget, false},
+		{"qualification target in full profile", "", unexpectedTarget, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const path = "/api/v1/namespaces/prt-iori/configmaps/iori-d5-certificates-public"

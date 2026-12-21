@@ -443,7 +443,7 @@ class NamespaceChartTests(unittest.TestCase):
                 else:
                     self.assertEqual(doc["roleRef"], {"apiGroup": "rbac.authorization.k8s.io",
                                                      "kind": "Role", "name": key[1]})
-                    actors = ["iori-controller", "iori-proxy"] if native and fence else ["iori-controller"]
+                    actors = ["iori-controller"]
                     self.assertEqual(doc["subjects"], [{"kind": "ServiceAccount", "name": name, "namespace": "prt-iori"}
                                                        for name in actors])
             elif fence and meta.get("namespace") == "prt-cnpg" and key in {
@@ -459,7 +459,7 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertEqual(meta.get("namespace"), "prt-cnpg")
             elif managed and meta.get("namespace") == "prt-cnpg":
                 self.assertIn(doc["kind"], {"Role", "RoleBinding"})
-                self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|activation)|cnpg-(?:native-writer|item-request))$")
+                self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|reader-tls|activation)|cnpg-(?:native-writer|item-request))$")
             else:
                 self.assertEqual(meta.get("namespace", item.namespace), expected_namespace, doc["kind"])
             if doc["kind"] == "Secret":

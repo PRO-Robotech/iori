@@ -31,8 +31,9 @@ import (
 // its own scoped Database callback. The qualification reader independently
 // verifies SQL RLS and privileges and confirms transaction snapshots via WAL.
 type AssignmentDatabaseQualificationReadConfig struct {
-	CNPG     *AssignmentDatabaseCNPG
-	Registry dborderbridge.InstallationRegistry
+	published *cnpgIssuerObservations
+	CNPG      *AssignmentDatabaseCNPG
+	Registry  dborderbridge.InstallationRegistry
 	// ReadTarget is the installation's independently authorized, scoped API
 	// reader. A controller using its existing target transport sets Registry.Targets instead.
 	ReadTarget       func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error)
@@ -83,58 +84,100 @@ func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabase
 	return r, nil
 }
 
-func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, order dborderowner.EffectOrder,
-) (*dbordereffect.CNPGOrderPlanRenderer, *dborderbridge.CNPGQualificationStateReader, error) {
+// The proxy receives only published observations. Writer and capture keep
+// their independent local readers, including the temporary metadata grants.
+type cnpgIssuerObservations struct {
+	profile readInstalledCNPGProfile
+	order   cnpgKindOrderObservations
+}
+
+type qualificationObservations struct {
+	read      dborderbridge.ReadCNPGQualificationProfile
+	server    func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+	migration func() (dbordereffect.ReadCNPGMigrationNativeObservation, error)
+}
+
+func (r AssignmentDatabaseQualificationReadConfig) observations(ns dbordereffect.NamespaceTarget) (qualificationObservations, error) {
+	if source := r.published; source != nil {
+		if source.profile == nil || source.order.server == nil || source.order.migration == nil || r.Migration != nil {
+			return qualificationObservations{}, dborderowner.ErrDenied
+		}
+		return qualificationObservations{read: func(ctx context.Context) (dbordereffect.CNPGOrderPlanProfile, error) {
+			profile, until, err := source.profile(ctx, ns)
+			if err != nil {
+				return dbordereffect.CNPGOrderPlanProfile{}, err
+			}
+			if ctx.Err() != nil || !time.Now().Before(until) || profile.Namespace != ns {
+				return dbordereffect.CNPGOrderPlanProfile{}, dborderowner.ErrUnavailable
+			}
+			return profile, nil
+		}, server: source.order.server, migration: func() (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
+			if r.CNPG.file.Migration == nil {
+				return nil, dborderowner.ErrDenied
+			}
+			return source.order.migration, nil
+		}}, nil
+	}
+	profiles, err := r.CNPG.qualificationReader(ns)
+	if err != nil {
+		return qualificationObservations{}, err
+	}
+	return qualificationObservations{read: profiles.Read, server: profiles.ReadServerTLSSecretUID,
+		migration: func() (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
+			if r.Migration != nil {
+				return profiles.MigrationReader(*r.Migration)
+			}
+			return r.CNPG.migrationObservation(profiles)
+		}}, nil
+}
+
+func (r AssignmentDatabaseQualificationReadConfig) scopeRegistry(ctx context.Context, order dborderowner.EffectOrder) (dborderbridge.InstallationRegistry, error) {
 	reg := r.Registry
 	if !validCNPGQualificationOrder(reg.InstallationID, order) || order.Key.Scope.Address.AccountID == reg.HomeAccountID {
-		return nil, nil, dborderowner.ErrDenied
+		return dborderbridge.InstallationRegistry{}, dborderowner.ErrDenied
 	}
 	scope := order.Key.Scope
 	if r.ReadTarget != nil {
 		reg.Targets = databaseScopeTarget(reg, scope, r.ReadTarget)
 	}
 	if _, err := reg.ReadTarget(ctx, scope); err != nil {
-		return nil, nil, err
+		return dborderbridge.InstallationRegistry{}, err
 	}
-	ns := r.CNPG.namespace(scope, reg.ClusterID)
-	profiles, err := r.CNPG.qualificationReader(ns)
-	if err != nil {
-		return nil, nil, err
-	}
-	profile, err := profiles.Read(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	if profile.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" {
-		return nil, nil, dborderowner.ErrDenied
+	return reg, nil
+}
+
+func (r AssignmentDatabaseQualificationReadConfig) renderer(ns dbordereffect.NamespaceTarget, profile dbordereffect.CNPGOrderPlanProfile,
+	observations qualificationObservations) (*dbordereffect.CNPGOrderPlanRenderer, error) {
+	var err error
+	if profile.Namespace != ns || profile.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" {
+		return nil, dborderowner.ErrDenied
 	}
 	plan := dbordereffect.CNPGOrderPlanConfig{Profile: profile, ApprovedDirectory: r.CNPG.file.ApprovedDirectory, ApprovalKey: r.CNPG.approvalKey}
 	if profile.MigrationBootstrap {
-		if r.Migration != nil {
-			plan.ReadMigration, err = profiles.MigrationReader(*r.Migration)
-		} else {
-			plan.ReadMigration, err = r.CNPG.migrationObservation(profiles)
-		}
+		plan.ReadMigration, err = observations.migration()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-	} else if r.Migration != nil {
-		return nil, nil, dborderowner.ErrDenied
+	} else if r.Migration != nil || r.published != nil && r.CNPG.file.Migration != nil {
+		return nil, dborderowner.ErrDenied
 	}
-	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(plan)
-	if err != nil {
-		return nil, nil, err
-	}
+	return dbordereffect.NewCNPGOrderPlanRenderer(plan)
+}
+
+func (r AssignmentDatabaseQualificationReadConfig) openState(ctx context.Context, reg dborderbridge.InstallationRegistry,
+	ns dbordereffect.NamespaceTarget, observations qualificationObservations) (*dborderbridge.CNPGQualificationStateReader, error) {
+	var err error
+	scope := ns.Scope
 	stateConfig := dborderbridge.CNPGQualificationStateConfig{
 		Namespace: ns, ControllerID: reg.ControllerID, ControllerHomeAccountID: reg.HomeAccountID,
-		InstallationWorkload: reg.Workload, Targets: reg.Targets, ReadProfile: profiles.Read,
-		ReadServerTLSSecretUID: profiles.ReadServerTLSSecretUID,
+		InstallationWorkload: reg.Workload, Targets: reg.Targets, ReadProfile: observations.read,
+		ReadServerTLSSecretUID: observations.server,
 	}
 	var database *pgxpool.Config
 	if r.SQL == nil {
 		database, err = r.Database(ctx, scope)
 		if err != nil {
-			return nil, nil, dborderowner.ErrUnavailable
+			return nil, dborderowner.ErrUnavailable
 		}
 	} else {
 		var binding dborderbridge.InstallationScopeBinding
@@ -151,16 +194,76 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 		}
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if database == nil || ctx.Err() != nil {
-		return nil, nil, dborderowner.ErrUnavailable
+		return nil, dborderowner.ErrUnavailable
 	}
-	state, err := dborderbridge.OpenCNPGQualificationState(ctx, database, r.WAL, stateConfig)
+	return dborderbridge.OpenCNPGQualificationState(ctx, database, r.WAL, stateConfig)
+}
+
+func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, order dborderowner.EffectOrder,
+) (*dbordereffect.CNPGOrderPlanRenderer, *dborderbridge.CNPGQualificationStateReader, error) {
+	reg, err := r.scopeRegistry(ctx, order)
+	if err != nil {
+		return nil, nil, err
+	}
+	ns := r.CNPG.namespace(order.Key.Scope, reg.ClusterID)
+	observations, err := r.observations(ns)
+	if err != nil {
+		return nil, nil, err
+	}
+	profile, err := observations.read(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	renderer, err := r.renderer(ns, profile, observations)
+	if err != nil {
+		return nil, nil, err
+	}
+	state, err := r.openState(ctx, reg, ns, observations)
 	if err != nil {
 		return nil, nil, err
 	}
 	return renderer, state, nil
+}
+
+// Material grants never issue a TLS read inside their authorization read.
+// Build and validate the renderer against the very same live profile used
+// for the scoped order, avoiding a second multi-object Kubernetes scan.
+func (r AssignmentDatabaseQualificationReadConfig) materialState(ctx context.Context, order dborderowner.EffectOrder) (
+	*dborderbridge.CNPGQualificationStateReader, *dborderbridge.CNPGQualificationProfileReader, error) {
+	if r.published != nil || r.CNPG == nil || r.Migration != nil {
+		return nil, nil, dborderowner.ErrDenied
+	}
+	reg, err := r.scopeRegistry(ctx, order)
+	if err != nil {
+		return nil, nil, err
+	}
+	ns := r.CNPG.namespace(order.Key.Scope, reg.ClusterID)
+	reader, err := r.CNPG.qualificationReader(ns)
+	if err != nil {
+		return nil, nil, err
+	}
+	observations := qualificationObservations{migration: func() (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
+		return r.CNPG.migrationObservation(reader)
+	}}
+	observations.read = func(ctx context.Context) (dbordereffect.CNPGOrderPlanProfile, error) {
+		profile, err := reader.Read(ctx)
+		if err == nil {
+			_, err = r.renderer(ns, profile, observations)
+		}
+		if err != nil {
+			return dbordereffect.CNPGOrderPlanProfile{}, err
+		}
+		return profile, nil
+	}
+	state, err := r.openState(ctx, reg, ns, observations)
+	if err != nil {
+		reader.CloseIdleConnections()
+		return nil, nil, err
+	}
+	return state, reader, nil
 }
 
 // A read-only installation authority accepts the exact four IDs. Keep that

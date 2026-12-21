@@ -52,17 +52,20 @@ func (d *AssignmentCNPGJobMigrationDelivery) reconcileJobObservation(ctx context
 	worker string,
 ) error {
 	authority := d.jobObservations
-	pull, err := authority.open(ctx, kindidentity.JobMigrationObservationClaimPath, kindidentity.JobMigrationObservationLimit)
+	pull, pin, err := authority.open(ctx, kindidentity.JobMigrationObservationClaimPath, kindidentity.JobMigrationObservationLimit)
 	if err != nil {
 		return err
 	}
 	request, err := kindidentity.ClaimMigrationJobObservation(ctx, pull, worker)
-	if err != nil || request == nil {
+	if err != nil {
 		return err
+	}
+	if request == nil {
+		return authority.confirm(ctx, pin)
 	}
 	ctx, stop := context.WithDeadline(ctx, request.Deadline)
 	defer stop()
-	if err := authority.confirm(ctx); err != nil {
+	if err := authority.confirm(ctx, pin); err != nil {
 		return err
 	}
 	witness, err := d.observeMigrationJob(ctx, native, *request)
@@ -79,14 +82,17 @@ func (d *AssignmentCNPGJobMigrationDelivery) reconcileJobObservation(ctx context
 	default:
 		result.Witness = &witness
 	}
-	finish, err := authority.open(ctx, kindidentity.JobMigrationObservationCompletePath, kindidentity.JobMigrationObservationLimit)
+	finish, current, err := authority.open(ctx, kindidentity.JobMigrationObservationCompletePath, kindidentity.JobMigrationObservationLimit)
 	if err != nil {
 		return err
+	}
+	if current != pin {
+		return dborderowner.ErrUnavailable
 	}
 	if err := kindidentity.CompleteMigrationJobObservation(ctx, finish, *request, result); err != nil {
 		return err
 	}
-	return authority.confirm(ctx)
+	return authority.confirm(ctx, pin)
 }
 
 func (d *AssignmentCNPGJobMigrationDelivery) observeMigrationJob(ctx context.Context, native *nativeWorkloadObservation,

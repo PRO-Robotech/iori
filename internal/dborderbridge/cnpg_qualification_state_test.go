@@ -140,15 +140,15 @@ func TestCNPGQualificationStateBindsCurrentTargetAndJournal(t *testing.T) {
 				}
 				return journal, nil
 			}}
-		state, err := reader.ReadForMaterialGrant(t.Context(), order)
-		if err != nil || state.Namespace != cfg.Namespace || state.Accepted != accepted || !state.Frozen || state.TLSSecretUID != "" {
+		state, selected, err := reader.ReadForMaterialGrant(t.Context(), order)
+		if err != nil || selected != scoped || state.Namespace != cfg.Namespace || state.Accepted != accepted || !state.Frozen || state.TLSSecretUID != "" {
 			t.Fatalf("incorrect material grant basis %+v (%v)", state, err)
 		}
 		if _, err := reader.Read(t.Context(), order); !errors.Is(err, dborderowner.ErrUnavailable) {
 			t.Fatalf("qualification can skip the required TLS Secret UID: %v", err)
 		}
 		journal.Accepted.AssignmentGeneration++
-		if _, err := reader.ReadForMaterialGrant(t.Context(), order); !errors.Is(err, dborderowner.ErrDenied) {
+		if _, stale, err := reader.ReadForMaterialGrant(t.Context(), order); !errors.Is(err, dborderowner.ErrDenied) || stale != (dbordereffect.CNPGOrderPlanProfile{}) {
 			t.Fatalf("stale target reached the material grant: %v", err)
 		}
 	})

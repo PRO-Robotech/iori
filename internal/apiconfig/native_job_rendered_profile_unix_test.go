@@ -89,8 +89,7 @@ func checkMigrationProfile(t *testing.T, dir, profile string) {
 		migration.CentralDatabaseProof.Owner.Origin != cnpgKindWriterFenceOrigin ||
 		migration.CentralDatabaseProof.Owner.PeerURI != cnpgKindWriterFenceServer ||
 		migration.CentralDatabaseProof.Owner.TLS != migration.Stage.Owner.TLS ||
-		migration.CentralDatabaseProof.APIServerUID != "9357e202-59a3-4fbc-be29-c1fa293cbea9" ||
-		migration.CentralDatabaseProof.ClientPinsUID != "c8f18ee7-babd-4dde-ace6-14e128425d56" ||
+		migration.CentralDatabaseProof.PeerSPKISHA256File != cnpgKindProjectionPinFile ||
 		migration.Lease.WAL != cfg.NativeObservation.WAL {
 		t.Fatal("the migration must use the installed central API, pin directory and Job WAL authority")
 	}
@@ -118,9 +117,14 @@ func checkMigrationProfile(t *testing.T, dir, profile string) {
 		{"mixed direct and central database proof", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
 			p.DatabaseProof = p.Stage
 		}},
-		{"other API installation", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+		{"missing API pin projection", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
 			central := *p.CentralDatabaseProof
-			central.APIServerUID = ""
+			central.PeerSPKISHA256File = ""
+			p.CentralDatabaseProof = &central
+		}},
+		{"substituted API pin projection", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			central := *p.CentralDatabaseProof
+			central.PeerSPKISHA256File = p.LeaseWALPeerSPKIFile
 			p.CentralDatabaseProof = &central
 		}},
 		{"misdirected database proof", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {

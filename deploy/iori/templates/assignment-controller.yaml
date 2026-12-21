@@ -488,9 +488,6 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-writer-guard-public}
 subjects:
   - {kind: ServiceAccount, name: iori-controller, namespace: prt-iori}
-  {{- if and (include "iori.kindNativeDatabaseOrders" .) ((.Values.databaseOrder | default dict).kindWriterFence) }}
-  - {kind: ServiceAccount, name: iori-proxy, namespace: prt-iori}
-  {{- end }}
 {{- end }}
 {{- with $journalConnections }}
 ---

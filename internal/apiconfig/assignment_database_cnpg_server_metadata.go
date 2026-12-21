@@ -190,6 +190,7 @@ func (p databaseQualificationCaptureEnrollment) bindLocalServerMetadata(cnpg *As
 		if err != nil {
 			return revision, err
 		}
+		defer profile.CloseIdleConnections()
 		if p.materialGrants == nil {
 			return profile.ReadServerSecretMetadata(ctx, query, credential)
 		}

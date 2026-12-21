@@ -44,7 +44,9 @@ func TestInstalledAdmissionUsesExistingMetadataChannelAndFreshBinding(t *testing
 	pin := dborderproof.VerificationKey{Issuer: "provider", KeyID: "admission", PublicKey: pub}
 	current := newAdmissionDecisionTarget(target)
 	var reads, closes, confirms atomic.Int32
-	var deny, changeNamespace, withdraw atomic.Bool
+	var deny, changeNamespace, withdraw, staleWriter, changeWriter atomic.Bool
+	var observed atomic.Int32
+	var until atomic.Int64
 	primary := settings.Vault
 	primary.Namespace, primary.KVMount = "", "iori-kv"
 	registry := dborderbridge.InstallationRegistry{InstallationID: scope.InstallationID, ControllerID: "controller", HomeAccountID: "installation-home", ClusterID: settings.ClusterID,
@@ -62,8 +64,20 @@ func TestInstalledAdmissionUsesExistingMetadataChannelAndFreshBinding(t *testing
 				t.Error("opened a second provider outside the WAL directory")
 				return DatabaseProviderSession{}, dborderowner.ErrUnavailable
 			}},
-		writer: func(context.Context, dborderowner.Scope) (dborderproof.Principal, error) {
-			return settings.CNPGWriter, nil
+		writer: func(context.Context, dborderowner.Scope) (dborderproof.Principal, time.Time, error) {
+			writer := settings.CNPGWriter
+			read := observed.Add(1)
+			expires := time.Now().UTC().Add(3 * time.Second)
+			if staleWriter.Load() {
+				expires = time.Now().Add(-time.Second)
+			}
+			if changeWriter.Load() && read%2 == 0 {
+				writer.UID = "00000000-0000-4000-8000-000000000009"
+			}
+			if read == 1 {
+				until.Store(expires.UnixNano())
+			}
+			return writer, expires, nil
 		},
 		resolve: func(ctx context.Context, d databaseMetadataDirectory, s dborderowner.Scope) (DatabaseMetadataScope, error) {
 			if _, err := d.read(ctx, s); err != nil {
@@ -140,7 +154,7 @@ func TestInstalledAdmissionUsesExistingMetadataChannelAndFreshBinding(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, err := verifier.VerifyAdmission(t.Context(), fact, proof); err != nil || !time.Now().Before(v.ValidUntil) {
+	if v, err := verifier.VerifyAdmission(t.Context(), fact, proof); err != nil || !time.Now().Before(v.ValidUntil) || v.ValidUntil.After(time.Unix(0, until.Load())) || observed.Load() != 2 {
 		t.Fatalf("fresh decision did not verify: %v", err)
 	}
 	foreign = source
@@ -162,6 +176,17 @@ func TestInstalledAdmissionUsesExistingMetadataChannelAndFreshBinding(t *testing
 	reject(writer, source)
 	if closes.Load() != 4 || confirms.Load() != 3 {
 		t.Fatalf("provider check/release: %d / %d", confirms.Load(), closes.Load())
+	}
+	staleWriter.Store(true)
+	reject(writer, source)
+	staleWriter.Store(false)
+	changeWriter.Store(true)
+	withdraw.Store(false)
+	observed.Store(0)
+	current = newAdmissionDecisionTarget(target)
+	reject(writer, source)
+	if observed.Load() != 2 {
+		t.Fatalf("writer was not re-observed around the provider decision: %d", observed.Load())
 	}
 	bad := a
 	bad.pin.PublicKey, _ = databaseOrderGuardKey(t)

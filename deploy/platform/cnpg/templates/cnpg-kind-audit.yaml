@@ -315,7 +315,11 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
-        {{- range $peer := list "iori-controller" "iori-proxy" }}
+        {{- $readers := list "iori-controller" }}
+        {{- if not $managed.migrationBrokerCustody }}
+          {{- $readers = append $readers "iori-proxy" }}
+        {{- end }}
+        {{- range $peer := $readers }}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:

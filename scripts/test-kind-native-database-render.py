@@ -19,6 +19,9 @@ spec = spec_from_file_location("audit_chart_tests", Path(__file__).with_name("te
 audit = module_from_spec(spec)
 spec.loader.exec_module(audit)
 fixture = audit.fixture
+CENTRAL_PROJECTION_PIN = "target-server.spki.sha256"
+CENTRAL_PROJECTION_PIN_MOUNT = "/var/run/iori/cnpg-projection-pin"
+CENTRAL_PROJECTION_PIN_FILE = f"{CENTRAL_PROJECTION_PIN_MOUNT}/{CENTRAL_PROJECTION_PIN}"
 
 
 def pin(purpose):
@@ -146,6 +149,15 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(deployment["replicas"], 2)
         pod = deployment["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "iori-api")
+        reader = "iori-managed-cnpg-qualification-reader"
+        for kind, name in (("RoleBinding", reader), ("RoleBinding", reader + "-writer"),
+                           ("ClusterRoleBinding", reader), ("RoleBinding", reader + "-tls")):
+            writers = {("prt-iori", "iori-controller"), ("prt-cnpg", "iori-cnpg-qualification-capture")}
+            if not name.endswith("-tls"):
+                writers.add(("prt-iori", "iori-api"))
+            subjects = active[kind, name]["subjects"]
+            self.assertEqual({(s["namespace"], s["name"]) for s in subjects}, writers)
+            self.assertTrue(all(s["kind"] == "ServiceAccount" for s in subjects))
         api, control = pod["containers"]
         self.assertEqual(api["name"], "iori-api")
         self.assertEqual(control["name"], "iori-infrastructure-controller")
@@ -188,7 +200,17 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         })
         body = json.loads(epoch["data"]["authority.json"])
         self.assertNotIn("cnpgKindWriterFence", json.loads(inactive["ConfigMap", "iori-api-config"]["data"]["config.json"]))
-        self.assertEqual(config["cnpgKindWriterFence"], {
+        fence_profile = dict(config["cnpgKindWriterFence"])
+        enrollment = fence_profile.pop("qualification")
+        self.assertEqual(set(enrollment), {"kubernetes"} | ({"migration"} if enrollment.get("migration") else set()))
+        profiles = [json.loads(doc["data"]["cnpg.json"]) for (kind, _), doc in active.items()
+                  if kind == "ConfigMap" and "cnpg.json" in doc.get("data", {})]
+        self.assertTrue(profiles)
+        for settings in profiles:
+            expected = {key: val for key, val in settings["kubernetes"].items() if key not in ("caFile", "readTokenFile")}
+            self.assertEqual(enrollment["kubernetes"], expected)
+            self.assertEqual(enrollment.get("migration"), settings.get("migration"))
+        self.assertEqual(fence_profile, {
             "apiServer": body["apiServer"], "controlPlaneNode": body["node"]["name"],
             "auditEpochUid": epoch["metadata"]["uid"], "qualificationPublicUid": "d4262515-4053-4edb-a07f-94d60d68fba8",
             "qualificationClientsUid": "c8f18ee7-babd-4dde-ace6-14e128425d56",
@@ -206,8 +228,8 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-cnpg-qualification-clients"], "verbs": ["get"]},
         ])
         self.assertEqual(active["RoleBinding", "iori-cnpg-writer-guard-public"]["subjects"], [
-            {"kind": "ServiceAccount", "name": peer, "namespace": "prt-iori"}
-            for peer in ("iori-controller", "iori-proxy")])
+            {"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"},
+        ])
         fence = "iori-cnpg-writer-fence"
         self.assertEqual(active["ClusterRoleBinding", fence]["subjects"],
                          [{"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])
@@ -262,13 +284,14 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         values = self.iori_inputs()
         inactive = self.render_database_qualification(values)
         self.assertNotIn(capture_key, inactive)
-        values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True}
+        values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
         authority, verification, actor_uid, profile_uid, capture_connections = self.install_cnpg()
         public = self.install_openbao()
         epoch_path = "/api/v1/namespaces/prt-cnpg/configmaps/iori-cnpg-native-audit-epoch"
         del self.server.documents[epoch_path]
         self.render_database_qualification(values, error="requires the immutable enrollment ConfigMap prt-cnpg/iori-cnpg-native-audit-epoch")
         self.server.documents[epoch_path] = authority
+        self.assertNotIn("/api/v1/namespaces/prt-iori/configmaps/iori-d5-certificates-public", self.server.documents)
         active = self.render_database_qualification(values)
 
         self.assertEqual({key for key in active if key[0] in ("Deployment", "Job", "Pod")},
@@ -305,10 +328,23 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                              "openbao-platform-controller" in json.dumps(rule) for rule in egress))
         qualification = proxy_config["qualificationIssuer"]
         central = qualification["centralCapture"]
+        self.assertEqual(qualification["auditEpochUid"], authority["metadata"]["uid"])
+        self.assertEqual(set(central), {"owner", "peerSpkiSha256File"})
         self.assertEqual(central["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
-        self.assertEqual(central["owner"]["tls"], qualification["capture"]["owner"]["tls"])
-        self.assertEqual(central["apiServerUid"], json.loads(authority["data"]["authority.json"])["apiServer"]["uid"])
-        self.assertEqual(central["clientPinsUid"], "c8f18ee7-babd-4dde-ace6-14e128425d56")
+        self.assertEqual(central["owner"]["peerUri"], "spiffe://iori-kind.local/owners/iori-api")
+        self.assertNotIn("capture", qualification)
+        self.assertEqual(central["owner"]["tls"], proxy_config["metadataVerifier"]["tls"])
+        self.assertEqual(central["peerSpkiSha256File"], CENTRAL_PROJECTION_PIN_FILE)
+        proxy_pod = active["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        pin_volume = "cnpg-projection-pin"
+        volume, = [item for item in proxy_pod["volumes"] if item["name"] == pin_volume]
+        self.assertEqual(volume["configMap"], {
+            "name": "iori-d5-certificates-public", "items": [{"key": CENTRAL_PROJECTION_PIN, "path": CENTRAL_PROJECTION_PIN}],
+        })
+        main, = [container for container in proxy_pod["containers"] if container["name"] == "iori-proxy"]
+        self.assertIn({"name": pin_volume, "mountPath": CENTRAL_PROJECTION_PIN_MOUNT, "readOnly": True}, main["volumeMounts"])
+        for container in proxy_pod.get("initContainers", []):
+            self.assertFalse(any(item["name"] == pin_volume for item in container.get("volumeMounts", [])))
         controller_material = active["ConfigMap", "iori-controller-qualification-postgres"]["data"]
         capture = active[capture_key]
         self.assertTrue(capture["immutable"])
@@ -321,8 +357,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(native["admission"]["proof"], proxy_config["orderAdmission"]["proof"])
         self.assertEqual(qualification["controllerId"], controller_config["iori"]["controllerId"])
         self.assertEqual(qualification["homeAccountId"], controller_config["iori"]["accountId"])
-        self.assertEqual(qualification["capture"]["peerSpkiSha256"], verification["reader-server.spki.sha256"])
-        self.assertEqual(qualification["capture"]["owner"]["tls"], proxy_config["metadataVerifier"]["tls"])
+        self.assertEqual(controller_config["databaseOrderAudit"]["kindPeerSpkiSha256"], verification["reader-server.spki.sha256"])
         self.assertEqual(controller_material["capture.ed25519"], verification["capture.ed25519"])
         for profile in (controller_cnpg, capture_cnpg, proxy_cnpg):
             self.assertEqual(profile["kubernetes"]["serverCA"], self.server_ca)
@@ -428,7 +463,18 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertIn("iori_q_capture iori_database_qualification_capture /^iori_dbo_q_[0-9a-f]{48}$", postgres["pg_ident"])
         self.assertIn("iori_q_capture_directory iori_database_qualification_capture_directory iori_db_order_scope_directory", postgres["pg_ident"])
         role = active["Role", "iori-managed-cnpg-qualification-reader"]
-        self.assertEqual([r for r in role["rules"] if not r.get("resourceNames")], [
+        self.assertTrue(all(r.get("resourceNames") for r in role["rules"]))
+        reader = role["metadata"]["name"]
+        writers = {("prt-iori", "iori-controller"), ("prt-cnpg", "iori-cnpg-qualification-capture")}
+        for kind, name in (("RoleBinding", reader), ("RoleBinding", reader + "-writer"),
+                           ("ClusterRoleBinding", reader), ("RoleBinding", reader + "-tls")):
+            subjects = active[kind, name]["subjects"]
+            expected = set(writers)
+            if not name.endswith("-tls"):
+                expected.add(("prt-iori", "iori-api"))
+            self.assertEqual({(s["namespace"], s["name"]) for s in subjects}, expected)
+            self.assertTrue(all(s["kind"] == "ServiceAccount" for s in subjects))
+        self.assertEqual([r for r in active["Role", reader + "-tls"]["rules"] if not r.get("resourceNames")], [
             {"apiGroups": ["cert-manager.io"], "resources": ["certificates", "certificaterequests"], "verbs": ["get"]}])
         self.assertTrue(all(rule["verbs"] == ["get"] for rule in role["rules"]))
         self.assertEqual([r for r in role["rules"] if "secrets" in r["resources"]], [

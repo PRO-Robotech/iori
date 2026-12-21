@@ -42,6 +42,29 @@ func DecodeProtectedOwnerRoots(raw []byte) (*x509.CertPool, error) {
 	return decodeDeliveryRoots(raw)
 }
 
+// ValidPublicCertificateBundle checks that raw contains only headerless X.509
+// certificate PEM blocks and optional whitespace. Callers enforce size limits.
+func ValidPublicCertificateBundle(raw []byte) bool {
+	remaining := bytes.TrimSpace(raw)
+	if len(remaining) == 0 {
+		return false
+	}
+	for len(remaining) != 0 {
+		block, next := pem.Decode(remaining)
+		// Decode may skip text and malformed blocks before a valid certificate.
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			!bytes.HasPrefix(remaining, []byte("-----BEGIN CERTIFICATE-----")) ||
+			bytes.Count(remaining[:len(remaining)-len(next)], []byte("-----BEGIN ")) != 1 {
+			return false
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return false
+		}
+		remaining = bytes.TrimSpace(next)
+	}
+	return true
+}
+
 func parseDeliveryKey(raw []byte) (*rsa.PublicKey, error) {
 	raw = bytes.TrimSpace(raw)
 	block, rest := pem.Decode(raw)

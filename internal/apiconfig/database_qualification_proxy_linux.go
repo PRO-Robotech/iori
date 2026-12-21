@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -22,33 +23,33 @@ import (
 // The proxy reuses the scoped, read-only API target authority and its WAL
 // client. The dry-run token and capture seed belong to the separate collector.
 type databaseQualificationIssuerEnrollment struct {
+	AuditEpochUID    string                                     `json:"auditEpochUid"`
 	CNPGFile         string                                     `json:"cnpgFile"`
 	ControllerID     string                                     `json:"controllerId"`
 	HomeAccountID    string                                     `json:"homeAccountId"`
 	Read             AssignmentDatabaseQualificationReadProfile `json:"read"`
 	ApprovalSeedFile string                                     `json:"approvalSeedFile"`
-	Capture          AssignmentDatabaseQualificationEndpoint    `json:"capture"`
-	CentralCapture   *cnpgKindQualificationEndpoint             `json:"centralCapture,omitempty"`
+	CentralCapture   *cnpgKindQualificationEndpoint             `json:"centralCapture"`
 }
 
 func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nativeWorkloadObservation,
 	component string, peers []referencemeta.DatabaseOwnerPeer, readTarget databaseMetadataTargetRead, wal store.WALAuthority,
-) error {
+) (readInstalledCNPGProfile, error) {
 	var caller AssignmentDatabaseQualificationPeer
 	for _, peer := range peers {
 		if peer.Role == referencemeta.DatabaseProvisionerRole && peer.URI == installationControllerProxyURI {
 			if caller.URI != "" {
-				return dborderowner.ErrDenied
+				return nil, dborderowner.ErrDenied
 			}
 			caller = AssignmentDatabaseQualificationPeer{URI: peer.URI, SPKISHA256: peer.SPKISHA256}
 		}
 	}
 	if caller.URI == "" || o == nil || readTarget == nil {
-		return dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	registry := dborderbridge.InstallationRegistry{
 		InstallationID: o.installation, ControllerID: p.ControllerID, HomeAccountID: p.HomeAccountID,
@@ -58,51 +59,41 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 	}
 	read, err := p.Read.load(cnpg, registry, wal)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	read.ReadTarget = readTarget
-	transport, err := p.Capture.load(read.Timeout)
+	if p.CentralCapture == nil || !p.CentralCapture.valid() || !jwsv1.ValidJTI(p.AuditEpochUID) || read.Migration != nil {
+		return nil, dborderowner.ErrDenied
+	}
+	transport, peer, err := loadControllerEndpoint(p.CentralCapture.Owner, read.Timeout)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	leaf := transport.ClientCertificate.Leaf
-	if leaf == nil || ownerhttp.MatchesPeerURI(leaf, caller.URI) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == caller.SPKISHA256 {
-		return dborderowner.ErrDenied
+	if leaf == nil || peer.ClientURI != cnpgKindCaptureCaller || !ownerhttp.MatchesPeerURI(leaf, cnpgKindCaptureCaller) ||
+		ownerhttp.MatchesPeerURI(leaf, caller.URI) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == caller.SPKISHA256 {
+		return nil, dborderowner.ErrDenied
 	}
-	if p.CentralCapture == nil && cnpg.file.Kubernetes.ServerCA != nil {
-		err = cnpg.bindRemoteCertificateMetadata(transport)
-		if err != nil {
-			return err
-		}
-	}
-	var capture *AssignmentDatabaseQualificationCaptureClient
-	if p.CentralCapture != nil {
-		if p.CentralCapture.Owner.TLS != p.Capture.Owner.TLS {
-			return dborderowner.ErrDenied
-		}
-		capture, err = p.CentralCapture.client(o.installation, cnpg, read, caller)
-	} else {
-		if o.installation == "iori-mvp" && cnpg.file.Kubernetes.ManagedQualification {
-			return dborderowner.ErrDenied
-		}
-		capture, err = NewAssignmentDatabaseQualificationCaptureClient(o.installation, read.CapturePublicKey, transport)
-	}
+	capture, err := p.CentralCapture.client(o.installation, cnpg, &read, caller, p.AuditEpochUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	handler, err := OpenAssignmentDatabaseQualificationIssuer(AssignmentDatabaseQualificationIssuerConfig{
 		Read: read, Caller: caller, ApprovalSeedFile: p.ApprovalSeedFile, Capture: capture,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return mountQualificationAuthority(server, AssignmentDatabaseQualificationIssuePath, caller, handler)
+	if err := mountQualificationAuthority(server, AssignmentDatabaseQualificationIssuePath, caller, handler); err != nil {
+		return nil, err
+	}
+	return read.published.profile, nil
 }
 
 func (p cnpgKindQualificationEndpoint) client(installation string, cnpg *AssignmentDatabaseCNPG,
-	read AssignmentDatabaseQualificationReadConfig, caller AssignmentDatabaseQualificationPeer,
+	read *AssignmentDatabaseQualificationReadConfig, caller AssignmentDatabaseQualificationPeer, epochUID string,
 ) (*AssignmentDatabaseQualificationCaptureClient, error) {
-	if installation != "iori-mvp" || !cnpg.file.Kubernetes.ManagedQualification ||
+	if read == nil || cnpg == nil || !jwsv1.ValidJTI(epochUID) || read.CNPG != cnpg || read.published != nil || installation != "iori-mvp" || !cnpg.file.Kubernetes.ManagedQualification ||
 		p.Owner.Origin != cnpgKindWriterFenceOrigin || p.Owner.PeerURI != cnpgKindWriterFenceServer {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -115,13 +106,11 @@ func (p cnpgKindQualificationEndpoint) client(installation string, cnpg *Assignm
 		return nil, err
 	}
 	client := deferredCNPGKindQualificationClient(p.Owner, cnpgKindCaptureCaller, getPin, caller.SPKISHA256, capturePin)
-	readers, err := newCNPGKindTLSMetadataReaders(client, cnpgKindCaptureCaller, read.CapturePublicKey)
+	order, err := newCNPGKindOrderObservations(client, read.CapturePublicKey)
 	if err != nil {
 		return nil, err
 	}
-	if err := cnpg.bindKindTLSMetadata(readers); err != nil {
-		return nil, err
-	}
+	read.published = &cnpgIssuerObservations{profile: publishedCNPGProfile(client, epochUID), order: order}
 	return &AssignmentDatabaseQualificationCaptureClient{
 		installation: installation, key: slices.Clone(read.CapturePublicKey),
 		serverPeer: AssignmentDatabaseQualificationPeer{URI: p.Owner.PeerURI},

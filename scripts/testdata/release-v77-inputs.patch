@@ -790,10 +790,23 @@ index 1dafc88986363eb3c97a82d5c66264b3ce1eca4e..24193b3f3f0d86628df6ae5c53d4543b
            path: profile-reader-token
            expirationSeconds: 600
 diff --git a/deploy/iori/templates/_database-workload.tpl b/deploy/iori/templates/_database-workload.tpl
-index 548ae0826ae984954b10049f09842f2c2557e98c..84932779184807e366c3aaf617d45906b96490cb 100644
+index 548ae0826ae984954b10049f09842f2c2557e98c..81a7795c2f36c3cd791411b36b69d2b27fef6c51 100644
 --- a/deploy/iori/templates/_database-workload.tpl
 +++ b/deploy/iori/templates/_database-workload.tpl
-@@ -35,7 +35,7 @@
+@@ -6,6 +6,12 @@
+   {{- printf "https://iori-vault-workload-route.prt-iori.svc.cluster.local:%s" (include "iori.databaseMetadataPort" .) -}}
+ {{- end -}}
+
++{{- define "iori.cnpgKindProjectionPinMount" -}}/var/run/iori/cnpg-projection-pin{{- end -}}
++{{- define "iori.cnpgKindProjectionPinKey" -}}target-server.spki.sha256{{- end -}}
++{{- define "iori.cnpgKindProjectionPinFile" -}}
++{{- printf "%s/%s" (include "iori.cnpgKindProjectionPinMount" .) (include "iori.cnpgKindProjectionPinKey" .) -}}
++{{- end -}}
++
+ {{- define "iori.databaseWorkloadProfile" -}}
+ {{- $root := .root -}}
+ {{- $values := $root.Values.proxy.databaseWorkload -}}
+@@ -35,7 +41,7 @@
  {{- $api := get $root.Values.api.materialFiles "config.json" | mustFromJson -}}
  {{- $authorities := dig "runtime" "kanameAuthorities" (dict) $api -}}
  {{- $pins := include "iori.kanamePublicationPins" (dict "image" $root.Values.api.kanamePublicationImage
@@ -802,7 +815,7 @@ index 548ae0826ae984954b10049f09842f2c2557e98c..84932779184807e366c3aaf617d45906
        "deployment" (lookup "apps/v1" "Deployment" "prt-kaname" "kaname")) | mustFromJson -}}
  {{- $leaves := dict "metadata" "iori-proxy-server" "verifier" "iori-proxy-to-database-metadata-client"
        "provider" "iori-proxy-internal-client" "registration" "iori-proxy-to-kaname-registration-client"
-@@ -49,6 +49,9 @@
+@@ -49,6 +55,9 @@
        presents its live certificate to the TLS client on every call. */ -}}
  {{- $clientPins := list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" -}}
  {{- $databasePins := list "iori-proxy-to-database-metadata-client" "iori-controller-database-provider-server" "d5-lease-server" -}}
@@ -812,10 +825,16 @@ index 548ae0826ae984954b10049f09842f2c2557e98c..84932779184807e366c3aaf617d45906
  {{- range $name, $roles := dict "iori-certificates-public" $clientPins "iori-d5-certificates-public" $databasePins -}}
    {{- $items := list -}}
    {{- range $role := $roles -}}
-@@ -113,6 +116,11 @@
+@@ -111,8 +120,15 @@
+   {{- $_ := mergeOverwrite $cfg $native.config -}}
+   {{- $files = $native.files -}}
    {{- $sources = concat $sources $native.sources -}}
-   {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
-         "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
+-  {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
+-        "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
++  {{- if and (include "iori.nativeJobsEnabled" $root) $root.Values.databaseOrder.nativeEnrollment.migration (not (include "iori.kindMigrationBrokerCustody" $root)) -}}
++    {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
++          "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
++  {{- end -}}
 +  {{- if include "iori.apiCNPGKindWriterFenceEnabled" $root -}}
 +    {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels"
 +          (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api"))))
@@ -824,15 +843,28 @@ index 548ae0826ae984954b10049f09842f2c2557e98c..84932779184807e366c3aaf617d45906
  {{- end -}}
  {{- dict "name" $name "mode" "openbao-database-workload" "mount" $mount "config" $cfg "port" $metaPort
        "files" $files "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources
-@@ -137,6 +145,11 @@
+@@ -125,18 +141,19 @@
+ {{- $public := include "iori.databaseOpenBaoV2Mount" $root -}}
+ {{- $seeds := "/var/run/iori/database-v2-proof-keys" -}}
+ {{- $controller := get $root.Values.assignmentController.materialFiles "config.json" | mustFromJson -}}
+-{{- $enrollment := $root.Values.databaseOrder.nativeEnrollment -}}
+-{{- $capture := dict "owner" (dict "origin" "https://iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local:18447"
+-      "peerUri" "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" "tls" .captureTLS)
+-      "peerSpkiSha256" (get $enrollment.verification "reader-server.spki.sha256") -}}
+ {{- $ca := printf "%s/postgres-ca.crt" $mount -}}
+ {{- $sql := dict "clientCommonName" "iori_database_qualification_proxy"
+       "directory" (dict "dsnFile" (printf "%s/qualification-directory.dsn" $mount) "caFile" $ca)
+       "connection" (dict "dsnFile" (printf "%s/qualification.dsn" $mount) "caFile" $ca) -}}
++{{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
+ {{- $issuer := dict "controllerId" $controller.iori.controllerId "homeAccountId" $controller.iori.accountId
++      "auditEpochUid" $audit.metadata.uid
        "cnpgFile" (printf "%s/cnpg.json" $mount) "approvalSeedFile" (printf "%s/database-v2-approval.seed" $seeds)
        "read" (dict "timeout" $controller.databaseOrderRuntime.reconcileTimeout "sql" $sql
-                 "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) "capture" $capture -}}
-+{{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
-+{{- $epoch := get $audit.data "authority.json" | mustFromJson -}}
+-                "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) "capture" $capture -}}
++                "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) -}}
 +{{- $_ := set $issuer "centralCapture" (dict "owner" (dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" $root)
 +          "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" .captureTLS)
-+          "apiServerUid" $epoch.apiServer.uid "clientPinsUid" (include "iori.apiCNPGKindGuardClientPinsUID" $root)) -}}
++          "peerSpkiSha256File" (include "iori.cnpgKindProjectionPinFile" $root)) -}}
  {{- $admission := dict "audience" $controller.databaseOrderRuntime.audience
        "proof" $controller.databaseOrderRuntime.admission.proof "seedFile" (printf "%s/database-v2-admission.seed" $seeds) -}}
  {{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" $root "caFile" (printf "%s/kube-ca.crt" $mount)
@@ -1597,7 +1629,7 @@ index 376f539b364210aefcc898bcc842daca33f2065a..67a29c3842f3c658f79c265cd672a995
 +{{- dict "config" ($config | mustToJson) "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_private-adapter.tpl b/deploy/iori/templates/_private-adapter.tpl
-index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea56677815cd071eb 100644
+index a9d47b55bb97b03b4e35de455416e3ee005efbea..6dde82b76a423e01a170464f6f67f3664b2fbeed 100644
 --- a/deploy/iori/templates/_private-adapter.tpl
 +++ b/deploy/iori/templates/_private-adapter.tpl
 @@ -440,6 +440,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
@@ -1614,7 +1646,21 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea5667781
  {{- $listeners := list -}}
  {{- $pullSecrets := list -}}
  {{- $egress := list -}}
-@@ -608,9 +615,15 @@ spec:
+@@ -534,6 +541,13 @@ spec:
+   {{- $sources := include "iori.privateAdapterSources" (dict "profile" $database "material" $material) | fromJsonArray -}}
+   {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
+   {{- $mounts = append $mounts (dict "name" $mode "mountPath" $database.mount "readOnly" true) -}}
++  {{- if include "iori.kindNativeDatabaseOrders" . -}}
++    {{- $pin := include "iori.cnpgKindProjectionPinKey" . -}}
++    {{- $volumes = append $volumes (dict "name" "cnpg-projection-pin" "configMap" (dict
++          "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin)))) -}}
++    {{- $mounts = append $mounts (dict "name" "cnpg-projection-pin"
++          "mountPath" (include "iori.cnpgKindProjectionPinMount" .) "readOnly" true) -}}
++  {{- end -}}
+   {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $database.mount)) -}}
+   {{- $ports = append $ports (dict "name" "db-metadata" "containerPort" ($database.port | int) "protocol" "TCP") -}}
+   {{- $egress = concat $egress $database.egress }}
+@@ -608,9 +622,15 @@ spec:
  {{- if $wal -}}
    {{- $genesis := $wal.genesis | toJson -}}
    {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
@@ -1631,7 +1677,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea5667781
  ---
  apiVersion: v1
  kind: ConfigMap
-@@ -714,6 +727,9 @@ spec:
+@@ -714,6 +734,9 @@ spec:
      {{- end }}
    egress:
      {{- $egress | uniq | toYaml | nindent 4 }}
@@ -1641,7 +1687,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea5667781
      {{- if and (or $ingressPorts $fence) (not $proof) }}
      - to:
          - namespaceSelector:
-@@ -761,7 +777,7 @@ spec:
+@@ -761,7 +784,7 @@ spec:
        {{- with $pullSecrets }}
        imagePullSecrets: {{ . | uniq | toYaml | nindent 8 }}
        {{- end }}
@@ -1650,7 +1696,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea5667781
        initContainers:
          {{- if $openBaoAgent }}
          {{- list $openBaoAgent.container | toYaml | nindent 8 }}
-@@ -769,18 +785,12 @@ spec:
+@@ -769,18 +792,12 @@ spec:
          {{- if $databaseV2Agent }}
          {{- list $databaseV2Agent.container | toYaml | nindent 8 }}
          {{- end }}
@@ -1670,7 +1716,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea5667781
            {{- if (.Values.kindApplication | default dict).enabled }}
            env:
              - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
-@@ -798,7 +808,7 @@ spec:
+@@ -798,7 +815,7 @@ spec:
            startupProbe:
              tcpSocket: {port: {{ $readyPort }}}
              periodSeconds: 2
@@ -1679,7 +1725,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..762558e19d9792ee2b0dcf8ea5667781
            readinessProbe:
              tcpSocket: {port: {{ $readyPort }}}
              periodSeconds: 5
-@@ -823,8 +833,8 @@ spec:
+@@ -823,8 +840,8 @@ spec:
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
          {{- end }}
@@ -2100,7 +2146,7 @@ index 5475589b61a721e69c4207d21eaef72dd6d9c906..65a6e5739209e52ac52835c1b114a357
  {{- end }}
  {{- end }}
 diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
-index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa83907180980e 100644
+index 309311be205fcca91f3805fba5220f61f6db4436..2a1ceb55f0bc2f451ed575fc5121c05dc5a20156 100644
 --- a/deploy/iori/templates/assignment-controller.yaml
 +++ b/deploy/iori/templates/assignment-controller.yaml
 @@ -4,6 +4,7 @@
@@ -2248,7 +2294,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
  ---
  apiVersion: v1
  kind: ConfigMap
-@@ -390,6 +470,28 @@ immutable: true
+@@ -390,6 +470,25 @@ immutable: true
  data: {{ $databaseV2.platformData | toYaml | nindent 2 }}
  {{- include "iori.databaseOpenBaoV2RBAC" . | nindent 0 }}
  {{- end }}
@@ -2270,14 +2316,11 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
 +roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-writer-guard-public}
 +subjects:
 +  - {kind: ServiceAccount, name: iori-controller, namespace: prt-iori}
-+  {{- if and (include "iori.kindNativeDatabaseOrders" .) ((.Values.databaseOrder | default dict).kindWriterFence) }}
-+  - {kind: ServiceAccount, name: iori-proxy, namespace: prt-iori}
-+  {{- end }}
 +{{- end }}
  {{- with $journalConnections }}
  ---
  apiVersion: v1
-@@ -443,15 +545,17 @@ spec:
+@@ -443,15 +542,17 @@ spec:
              matchLabels: {{ include "iori.workloadStatusLabels" . | fromJson | toJson }}
        ports: [{protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}}]
      {{- end }}
@@ -2299,7 +2342,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
      {{- if include "iori.kindNativeDatabaseOrders" . }}
      - to:
          - {{ include "iori.cnpgQualificationCapturePeer" . | mustFromJson | toJson }}
-@@ -465,13 +569,13 @@ spec:
+@@ -465,13 +566,13 @@ spec:
      {{- end }}
      {{- if $databaseV2 }}
      {{- $port := include "iori.databaseOpenBaoV2Port" . }}
@@ -2315,7 +2358,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
      - to:
          - namespaceSelector:
              matchLabels: {kubernetes.io/metadata.name: prt-openbao}
-@@ -483,14 +587,6 @@ spec:
+@@ -483,14 +584,6 @@ spec:
        ports: [{protocol: TCP, port: 8200}]
      {{- end }}
      {{- if $managedHTTPS }}
@@ -2330,7 +2373,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
      - to:
          - namespaceSelector:
              matchLabels: {kubernetes.io/metadata.name: {{ $managedHTTPS.envoyNamespace | quote }}}
-@@ -507,7 +603,7 @@ spec:
+@@ -507,7 +600,7 @@ spec:
      - to:
          - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
        ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
@@ -2339,7 +2382,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
      - to:
          - podSelector:
              matchLabels:
-@@ -650,6 +746,28 @@ webhooks:
+@@ -650,6 +743,28 @@ webhooks:
            request.userInfo.username == {{ $writer | toJson }} ||
            (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
             object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))
@@ -2368,7 +2411,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
      rules:
        # Match each served version. The webhook admits only the pinned version
        # without CRD version conversion.
-@@ -705,6 +823,9 @@ webhooks:
+@@ -705,6 +820,9 @@ webhooks:
      rules:
        - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
        - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}
@@ -2378,7 +2421,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
  ---
  apiVersion: admissionregistration.k8s.io/v1
  kind: MutatingWebhookConfiguration
-@@ -732,6 +853,9 @@ webhooks:
+@@ -732,6 +850,9 @@ webhooks:
          expression: {{ printf $deploymentPod "object" | quote }}
      rules:
        - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
@@ -2388,7 +2431,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
    {{- end }}
  ---
  apiVersion: rbac.authorization.k8s.io/v1
-@@ -748,6 +872,11 @@ rules:
+@@ -748,6 +869,11 @@ rules:
    - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
    - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
    {{- end }}
@@ -2400,7 +2443,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
    {{- if $managedHTTPS }}
    - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
    - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
-@@ -776,6 +905,10 @@ subjects:
+@@ -776,6 +902,10 @@ subjects:
    - kind: ServiceAccount
      name: {{ $name }}
      namespace: {{ .Release.Namespace | quote }}
@@ -2411,7 +2454,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
  {{- end }}
  ---
  apiVersion: apps/v1
-@@ -809,27 +942,15 @@ spec:
+@@ -809,27 +939,15 @@ spec:
        {{- with $profile.imagePullSecrets }}
        imagePullSecrets: {{ toYaml . | nindent 8 }}
        {{- end }}
@@ -2442,7 +2485,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
                   {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
            securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
            {{- if $nativeCreate }}
-@@ -865,6 +986,9 @@ spec:
+@@ -865,6 +983,9 @@ spec:
              - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
              {{- if $workloadJournal }}
              - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
@@ -2452,7 +2495,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
              {{- if $localWorkloadPlan }}
              - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
              {{- end }}
-@@ -872,7 +996,9 @@ spec:
+@@ -872,7 +993,9 @@ spec:
              - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
              {{- if $databaseV2 }}
              - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
@@ -2463,7 +2506,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
              {{- end }}
              {{- if $qualificationSQL }}
              - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
-@@ -884,13 +1010,26 @@ spec:
+@@ -884,13 +1007,26 @@ spec:
              - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
              {{- end }}
              {{- if not $coldStart }}
@@ -2492,7 +2535,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
          {{- end }}
          {{- if include "iori.useProjectedPins" . }}
          {{- include "iori.projectedPinVolume" . | nindent 8 }}
-@@ -914,6 +1053,9 @@ spec:
+@@ -914,6 +1050,9 @@ spec:
                {{- $baoMaterials.sources | toYaml | nindent 14 }}
          {{- if $workloadJournal }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
@@ -2502,7 +2545,7 @@ index 309311be205fcca91f3805fba5220f61f6db4436..5c17b2c32d288e15fc6c0c3e37aa8390
          {{- if $localWorkloadPlan }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
          {{- end }}
-@@ -1408,22 +1550,7 @@ spec:
+@@ -1408,22 +1547,7 @@ spec:
              (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
      {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
    {{- end -}}
@@ -3647,12 +3690,42 @@ index 04e1e0330566404599160b345fedf8b46d0c81b4..033d091c7d9e46f9ce5e24e22d52c7cc
 
  {{- $owner := .Values.databaseReference | default dict -}}
 diff --git a/deploy/iori/templates/managed-cnpg-qualification.yaml b/deploy/iori/templates/managed-cnpg-qualification.yaml
-index 3fd8eebc6bd1ad120abd5f057dd2125ea993575a..a830ea5550b222c86d0a6d6c4f31842729249758 100644
+index 3fd8eebc6bd1ad120abd5f057dd2125ea993575a..b22e1643c327f2e112f117590199ee8068a1ff64 100644
 --- a/deploy/iori/templates/managed-cnpg-qualification.yaml
 +++ b/deploy/iori/templates/managed-cnpg-qualification.yaml
-@@ -138,6 +138,13 @@ rules:
+@@ -17,8 +17,11 @@
+ {{- $ownership := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm") "annotations"
+           (dict "meta.helm.sh/release-name" "iori" "meta.helm.sh/release-namespace" "prt-iori") -}}
+ {{- $readers := list (dict "kind" "ServiceAccount" "name" "iori-controller" "namespace" "prt-iori")
+-                     (dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori")
+-                     (dict "kind" "ServiceAccount" "name" (ternary $actor "iori-cnpg-qualification-profile-reader" (not (empty (include "iori.kindNativeDatabaseOrders" $)))) "namespace" $ns) }}
++                     (dict "kind" "ServiceAccount" "name" (ternary $actor "iori-cnpg-qualification-profile-reader" (not (empty (include "iori.kindNativeDatabaseOrders" $)))) "namespace" $ns) -}}
++{{- $profileReaders := $readers -}}
++{{- if and (include "iori.kindNativeDatabaseOrders" $) $.Values.databaseOrder.kindWriterFence -}}
++  {{- $profileReaders = append $readers (dict "kind" "ServiceAccount" "name" "iori-api" "namespace" "prt-iori") -}}
++{{- end }}
+ apiVersion: admissionregistration.k8s.io/v1
+ kind: ValidatingAdmissionPolicy
+ metadata:
+@@ -137,7 +140,29 @@ rules:
+   {{- if include "iori.kindNativeDatabaseOrders" $ }}
    - {apiGroups: [""], resources: [secrets], resourceNames: [iori-cnpg-server-ca], verbs: [get]}
    - {apiGroups: [cert-manager.io], resources: [issuers], resourceNames: [bao-iori-cnpg-tenant-server], verbs: [get]}
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: {{ $reader }}-tls
++  namespace: {{ $ns }}
++roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}-tls}
++subjects: {{ $readers | toYaml | nindent 2 }}
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: {{ $reader }}-tls
++  namespace: {{ $ns }}
++rules:
    - {apiGroups: [cert-manager.io], resources: [certificates, certificaterequests], verbs: [get]}
 +  {{- if include "iori.kindCNPGMigrationProfile" $ | mustFromJson }}
 +  - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-cnpg-migration-bootstrap-v1], verbs: [get]}
@@ -3664,6 +3737,31 @@ index 3fd8eebc6bd1ad120abd5f057dd2125ea993575a..a830ea5550b222c86d0a6d6c4f318427
    {{- end }}
  ---
  apiVersion: rbac.authorization.k8s.io/v1
+@@ -146,7 +171,7 @@ metadata:
+   name: {{ $reader }}
+   namespace: {{ $ns }}
+ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}}
+-subjects: {{ $readers | toYaml | nindent 2 }}
++subjects: {{ $profileReaders | toYaml | nindent 2 }}
+ ---
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: Role
+@@ -162,7 +187,7 @@ metadata:
+   name: {{ $reader }}-writer
+   namespace: prt-iori
+ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}-writer}
+-subjects: {{ $readers | toYaml | nindent 2 }}
++subjects: {{ $profileReaders | toYaml | nindent 2 }}
+ ---
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: ClusterRole
+@@ -180,5 +205,5 @@ kind: ClusterRoleBinding
+ metadata:
+   name: {{ $reader }}
+ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $reader }}}
+-subjects: {{ $readers | toYaml | nindent 2 }}
++subjects: {{ $profileReaders | toYaml | nindent 2 }}
+ {{- end }}
 diff --git a/deploy/iori/templates/openbao-binding-enrollment.yaml b/deploy/iori/templates/openbao-binding-enrollment.yaml
 deleted file mode 100644
 index 36a4cf2ffcdde85180a80c5e772786aa1d7ff9c8..0000000000000000000000000000000000000000
@@ -17137,7 +17235,7 @@ index 6ec4a35e37729494fc2fdeb1a00ca8c63c22715a..4457133694cab89da7980219265d2882
  apiVersion: rbac.authorization.k8s.io/v1
  kind: RoleBinding
 diff --git a/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml b/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml
-index b937ed3b74c5be258974008f89bed1694141fd72..f78868b4695af6eafc4818bd25821666b07f3763 100644
+index b937ed3b74c5be258974008f89bed1694141fd72..bdcc722b36b1388e425444131ff31223b95d3efa 100644
 --- a/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml
 +++ b/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml
 @@ -192,6 +192,14 @@ spec:
@@ -17206,7 +17304,20 @@ index b937ed3b74c5be258974008f89bed1694141fd72..f78868b4695af6eafc4818bd25821666
  ---
  apiVersion: networking.k8s.io/v1
  kind: NetworkPolicy
-@@ -322,10 +349,4 @@ spec:
+@@ -288,7 +315,11 @@ spec:
+   policyTypes: [Ingress, Egress]
+   ingress:
+     - from:
+-        {{- range $peer := list "iori-controller" "iori-proxy" }}
++        {{- $readers := list "iori-controller" }}
++        {{- if not $managed.migrationBrokerCustody }}
++          {{- $readers = append $readers "iori-proxy" }}
++        {{- end }}
++        {{- range $peer := $readers }}
+         - namespaceSelector:
+             matchLabels: {kubernetes.io/metadata.name: prt-iori}
+           podSelector:
+@@ -322,10 +353,4 @@ spec:
            podSelector:
              matchLabels: {cnpg.io/cluster: iori-postgres}
        ports: [{protocol: TCP, port: 5432}]
@@ -23925,10 +24036,10 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..306c763f1eda9b0c8d8841bf0d79b1e2
 
  Найдите ID окружения с помощью `"$IORI_BUNDLE/bin/iori" get envs --app APP_ID`. Формы `"$IORI_BUNDLE/bin/iori" logs env/ID` и `"$IORI_BUNDLE/bin/iori" logs env ID` читают журнал приложения и по умолчанию выводят текст. Если число полученных строк достигло `--limit` (от 1 до 100), CLI предлагает в stderr сузить временное окно. Достижение лимита само по себе не доказывает, что есть следующая страница. Для вызова `logs SOURCE --env ID` форматом по умолчанию остаётся JSON. Для другого журнала укажите `--source ingress`, `--source build` или `--source db --database NAME`.
 diff --git a/docs/deployment/cnpg-writer-fence.md b/docs/deployment/cnpg-writer-fence.md
-index 813ea2d5856e7d2ce70f7be3f0ea041b02ed4230..df1cc84b85c9bfc1dd49bc128c487bd95206bfad 100644
+index 813ea2d5856e7d2ce70f7be3f0ea041b02ed4230..2209ffe5d9533c071752afbc2f9141b94e3becf8 100644
 --- a/docs/deployment/cnpg-writer-fence.md
 +++ b/docs/deployment/cnpg-writer-fence.md
-@@ -1,14 +1,48 @@
+@@ -1,14 +1,56 @@
  # Защита записи в CNPG в Kind
 
 +Параметры защиты входят в согласованные чарты CNPG и Iori. Порядок первой установки описан в разделе [«Профиль v78»](openbao-kind.md#профиль-v78-и-граница-проверки). [Шаблон защиты](../../deploy/iori/templates/cnpg-kind-writer-fence.yaml)
@@ -23940,6 +24051,12 @@ index 813ea2d5856e7d2ce70f7be3f0ea041b02ed4230..df1cc84b85c9bfc1dd49bc128c487bd9
 +
 +Контроллер сверяет неизменяемые `prt-cnpg/iori-cnpg-native-audit-epoch` и `prt-cnpg/iori-cnpg-qualification-public` напрямую с Kubernetes. Первая запись связывает TLS маршрута, UID установки, начало процесса kube-apiserver и его журнал. Вторая задаёт точный pin клиентского сертификата. Контроллер проверяет VAP с активным binding и отказ на dry-run отдельной canary ConfigMap со свежим nonce. Он сверяет UID writer и qualifier, RBAC writer, Service, CRD, APIService, caBundle и защищённую ревизию webhook. Collector и writer дополнительно проверяют полный список VWC. Проверенные `cnpg-operator-fence.ed25519` и `target-server.spki.sha256` появляются в `prt-cnpg/iori-cnpg-qualification-clients` после установки Iori. Готовность capture к наблюдению журнала подтверждается до появления этих ключей.
 +
++Контроллер публикации PKI помещает тот же отпечаток ключа сервера API в поле `target-server.spki.sha256` объекта `prt-iori/iori-d5-certificates-public`. Прокси получает одно поле через том только для чтения. Он сверяет отпечаток с ключом узла TLS, проверяет URI и использует одну версию ключа на весь обмен. Обычное продление сертификата сохраняет этот ключ. При смене ключа во время вызова результат отбрасывается. Старые запечатанные ConfigMap без этого поля несовместимы с данной схемой. Для чистого стенда нужны согласованные версии всех чартов.
++
++При допуске заказа и подготовке плана `iori-proxy` получает профиль CNPG через тот же вход Iori API. В запрос входят координаты окружения и UID пространства имён. Контроллер инфраструктуры берёт имена объектов и адрес Kubernetes из установленного профиля. Он читает политику допуска и binding, учётные записи, RBAC, webhook-конфигурации, CRD, Deployment оператора, Issuer и именованный Secret с открытым CA. Ему не выдают права читать сертификаты пользовательских заказов или их закрытые ключи. Контейнер API не получает токен Kubernetes этого контроллера.
++
++Профиль действует до трёх секунд с начала наблюдения. API связывает ответ с проверенной эпохой, одноразовым идентификатором и назначением запроса. Прокси получает UID автора записи до подтверждения каталога в SQL/WAL и повторно после него. Изменение UID, истечение срока любого наблюдения или потеря связи отменяет допуск. Срок решения ограничен также правами поставщика и действующим назначением окружения.
++
 +На том же API контроллер читает challenge и публикует три ответа на dry-run от штатного writer. Операции над запросом и ответами подтверждаются WAL. Одно подтверждённое право выполнить три пробы исключает повторный запуск другой репликой. Capture в своём цикле сверяет исходный аудит, проверяет fence до и после проб, подписывает lease и публикует её в API. Контроллер сверяет подпись и живую ревизию VWC. Незавершённый challenge истекает по исходному дедлайну при перезапуске, а проверка живого capture в API действует до восьми секунд.
 +
 +Контроллер готовности в `iori-proxy` сверяет регистрацию, защиту записи CNPG и доступность OpenBao в фоне. Он ограничивает срок результата ближайшим сроком любой из проверок и тремя секундами от начала сверки. При ошибке результат отзывается. Для проверки класса `postgres-small` обработчик получает текущее наблюдение. При каждом заказе остаются обязательными права субъекта и привязка к актуальной версии окружения.
@@ -23950,11 +24067,13 @@ index 813ea2d5856e7d2ce70f7be3f0ea041b02ed4230..df1cc84b85c9bfc1dd49bc128c487bd9
 +
 +Для квалификации proxy публикует через API точные координаты заказа, nonce и digest черновика. Capture единожды получает подтверждённый WAL claim, восстанавливает объект из сверенного SQL/WAL и проверяет digest перед dry-run. В журнале остаются селектор и подписанное свидетельство; сам черновик передавать через API не требуется. На один запрос отведено восемь секунд.
 +
-+UID и resourceVersion TLS Secret для сервера PostgreSQL и клиентов миграции подтверждает capture через тот же журнал квалификации. В API передаётся только подписанная пара метаданных с точным заказом, запросом сертификата и получателем. Закрытые ключи и пароль PostgreSQL в журнал не входят.
-+
-+Перед чтением пароля контроллер получает из журнала подписанное наблюдение готовности базы и точных ревизий источников. Capture сверяет полные CREATE из первичного аудита с замороженным планом из SQL/WAL и заново проверяет происхождение пароля и TLS. Выдача материала требует действующего свидетельства для тех же UID и resourceVersion.
++Контроллер `iori-cnpg-qualification-capture` проверяет Certificate, CertificateRequest, Issuer и неизменяемую конфигурацию миграций. До выдачи временного доступа к конкретному Secret он подтверждает назначение и заказ в SQL/WAL. Само подтверждение не запрашивает доступ к Secret. После отзыва временных прав контроллер повторно сверяет профиль и состояние заказа.
 
 -Authority читает неизменяемые `prt-cnpg/iori-cnpg-native-audit-epoch` и `prt-cnpg/iori-cnpg-qualification-public`. Первая запись связывает TLS маршрута, UID установки, начало процесса kube-apiserver и его журнал. Вторая даёт pin клиентского сертификата. Подписывающий процесс проверяет VAP с активным binding и отказ на dry-run отдельного canary ConfigMap со свежим nonce. Он сверяет UID writer и qualifier, exact RBAC writer, Service, CRD, APIService, caBundle и защищённую ревизию webhook. Collector и writer дополнительно проверяют полный список VWC. В `prt-openbao/openbao-database-v2-endpoints` доступны `cnpg-operator-fence.ed25519` для проверки доказательств и `openbao-platform-database-server.spki.sha256` для TLS.
++Для контроллера записи журнал квалификации содержит подписанные UID и resourceVersion запрошенного TLS Secret. Для прокси контроллер публикует UID серверного Secret либо согласованные идентификаторы и ревизии ресурсов миграции. Подпись связывает результат с заказом, попыткой, решением, отпечатком профиля и одноразовым запросом. Закрытые ключи и пароль PostgreSQL в журнал не входят. Прямой маршрут от прокси к capture на порту 18447 для этой процедуры закрыт. Он остаётся только в профиле миграции Job, в котором сертификат брокера ещё получает прокси.
++
++Перед чтением пароля контроллер получает из журнала подписанное наблюдение готовности базы и точных ревизий источников. Capture сверяет полные CREATE из первичного аудита с замороженным планом из SQL/WAL и заново проверяет происхождение пароля и TLS. Выдача материала требует действующего свидетельства для тех же UID и resourceVersion.
++
 +После CREATE контроллер запрашивает в том же API наблюдение по точным UID admission и попытки записи. Запрос действует восемь секунд. Capture сверяет первичный журнал kube-apiserver и подписывает только фактически найденное событие. API хранит подписанное наблюдение с тем же сроком и проверяет его подпись, а контроллер дополнительно сверяет исходный admission и состояние объекта Kubernetes.
 +
 +RBAC разрешает ServiceAccount `iori-api` отправить PATCH только для `prt-cnpg/iori-cnpg-writer-fence-canary`. Только контейнер контроллера получает проекцию с аудиторией Kubernetes. Мигратор и сервер API не получают токена, OpenBao Agent использует отдельную аудиторию OpenBao. Обязательные VAP с `failurePolicy: Fail` и binding с `Deny` запрещают любые UPDATE и DELETE этой ConfigMap. При исчезновении политики или binding выдача подтверждения прекращается. Контроллер не получает учётные данные PostgreSQL. Он подтверждает интервал через API один раз в рамках текущего задания. За этим следуют повторная сверка инфраструктуры и подпись контроллера. При разрыве соединения, истечении исходного срока или расхождении UID результат не выдаётся.

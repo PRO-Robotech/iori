@@ -67,10 +67,7 @@ func (cfg NativeCNPGJobMigrationConfig) validMigrationReaders() bool {
 	if central == nil {
 		return cfg.DatabaseProof.Owner.Origin == nativeMigrationDatabaseOrigin && cfg.DatabaseProof.Owner.PeerURI == nativeMigrationDatabaseURI
 	}
-	return cfg.DatabaseProof == (NativeCNPGMigrationEndpoint{}) &&
-		central.Owner.Origin == cnpgKindWriterFenceOrigin && central.Owner.PeerURI == cnpgKindWriterFenceServer &&
-		jwsv1.ValidJTI(central.APIServerUID) && jwsv1.ValidJTI(central.ClientPinsUID) &&
-		central.APIServerUID != central.ClientPinsUID && central.Owner.TLS == cfg.Stage.Owner.TLS &&
+	return cfg.DatabaseProof == (NativeCNPGMigrationEndpoint{}) && central.valid() && central.Owner.TLS == cfg.Stage.Owner.TLS &&
 		(cfg.BrokerHolder != nil || cfg.Capture.Owner.TLS == central.Owner.TLS)
 }
 

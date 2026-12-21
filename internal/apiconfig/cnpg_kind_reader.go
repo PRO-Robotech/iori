@@ -293,12 +293,13 @@ func (r *cnpgKindReader) confirmMaterialGrant(ctx context.Context, intent cnpgMa
 		intent.migration != (config.CNPG.file.Migration != nil) || !r.audit.armed(ctx) {
 		return time.Time{}, dborderowner.ErrUnavailable
 	}
-	_, state, err := config.open(ctx, intent.order)
+	state, profiles, err := config.materialState(ctx, intent.order)
 	if err != nil {
 		return time.Time{}, err
 	}
 	defer state.Close()
-	fact, err := state.ReadForMaterialGrant(ctx, intent.order)
+	defer profiles.CloseIdleConnections()
+	fact, _, err := state.ReadForMaterialGrant(ctx, intent.order)
 	if err != nil || fact.Namespace != intent.namespace || ctx.Err() != nil {
 		return time.Time{}, dborderowner.ErrDenied
 	}

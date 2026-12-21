@@ -155,6 +155,20 @@ func TestRebuildDeliveryMaterialRejectsScopeAndPinDrift(t *testing.T) {
 	}
 }
 
+func TestDeliveryMaterialPinsOwnerCASizeLimit(t *testing.T) {
+	factory, _ := offlineMaterialFactoryFixture(t)
+	pins := factory.config.deliveryPins(factory.target)
+	const limit = 1 << 20
+	for _, size := range []int{limit, limit + 1} {
+		candidate := pins
+		candidate.OwnerCA = append(bytes.Clone(pins.OwnerCA), bytes.Repeat([]byte{' '}, size-len(pins.OwnerCA))...)
+		candidate.OwnerCADigest = fmt.Sprintf("sha256:%x", sha256.Sum256(candidate.OwnerCA))
+		if got, want := candidate.valid(), size == limit; got != want {
+			t.Fatalf("pins with %d owner CA bytes: valid = %t, want %t", size, got, want)
+		}
+	}
+}
+
 func offlineMaterialFactoryFixture(t *testing.T) (*MaterialFactory, *ioriv1.ControllerTarget) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)

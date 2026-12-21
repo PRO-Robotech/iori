@@ -25,6 +25,7 @@ func (p databaseQualificationCaptureEnrollment) bindLocalMigrationMetadata(cnpg 
 		if err != nil {
 			return empty, err
 		}
+		defer profiles.CloseIdleConnections()
 		if err := profiles.ConfirmTenantTLSGuards(ctx); err != nil {
 			return empty, err
 		}

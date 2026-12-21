@@ -36,7 +36,8 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	}
 	native := controller.DatabaseOrderRuntime
 	if native == nil || proxy.OrderAdmission.Proof != native.Admission.Proof || proxy.OrderAdmission.Audience != native.Audience ||
-		proxy.QualificationIssuer.Capture.Owner.TLS != proxy.MetadataVerifier.TLS {
+		proxy.QualificationIssuer.CentralCapture == nil || !proxy.QualificationIssuer.CentralCapture.valid() ||
+		proxy.QualificationIssuer.CentralCapture.Owner.TLS != proxy.MetadataVerifier.TLS {
 		t.Fatal("the rendered profiles enroll different admission or capture material")
 	}
 
@@ -89,9 +90,33 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 
 	var api Config
 	readRenderedDatabaseProfile(t, profiles, "api.json", &api)
+	fence := api.CNPGKindWriterFence
+	if fence == nil || fence.Qualification == nil || fence.AuditEpochUID != proxy.QualificationIssuer.AuditEpochUID {
+		t.Fatal("missing controller-owned CNPG profile or inconsistent audit epoch")
+	}
+	scope, _, _ := cnpgKindOrderObservationFixture(t)
+	target := ownedCNPG.namespace(scope.Namespace.Scope, "iori-kind")
+	control := cnpgFenceController{profile: *fence, kubePin: ownedCNPG.serverPin, kubeCAFile: ca, tokenFile: filepath.Join(dir, "unused-controller.token")}
+	request := cnpgProfileRequest{Namespace: target, EpochUID: fence.AuditEpochUID, Nonce: "655bafb6-4baa-4d64-b6b8-f6d58e96ffa5"}
+	publicReader, err := control.profileReader(request)
+	if err != nil {
+		t.Fatalf("open installed public CNPG profile in the infrastructure controller: %v", err)
+	}
+	publicReader.CloseIdleConnections()
+	invalid := *fence.Qualification
+	invalid.Kubernetes.TokenFile = "/input/from-untrusted-process"
+	control.profile.Qualification = &invalid
+	if _, err := control.profileReader(request); err == nil {
+		t.Fatal("controller accepted a token file from the shared profile")
+	}
+	control.profile = *fence
+	request.Namespace.NamespaceUID = request.Nonce
+	if _, err := control.profileReader(request); err == nil {
+		t.Fatal("controller accepted a different namespace lifetime")
+	}
 	var captureProfile databaseQualificationCaptureEnrollment
 	captureRaw := readRenderedDatabaseProfile(t, profiles, "capture.json", &captureProfile)
-	captureProfile, err := captureProfile.resolveKindPublicReferencesWithLoader(captureRaw, controller.InstallationID,
+	captureProfile, err = captureProfile.resolveKindPublicReferencesWithLoader(captureRaw, controller.InstallationID,
 		func() (map[string]string, error) { return syntheticKindQualificationCapturePins(), nil })
 	if err != nil {
 		t.Fatal(err)
@@ -140,22 +165,24 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not load the rendered qualification issuer's read profile: %v", err)
 	}
-	issuer.Capture.Owner.TLS = proxyTLS
-	capture, err := issuer.Capture.load(issuer.Read.Timeout.Value())
-	if err != nil {
-		t.Fatalf("could not load the rendered issuer's capture transport: %v", err)
+	issuer.CentralCapture.Owner.TLS = proxyTLS
+	_, peerPin, err := loadControllerEndpoint(issuer.CentralCapture.Owner, issuer.Read.Timeout.Value())
+	if err != nil || peerPin.ClientURI != cnpgKindCaptureCaller {
+		t.Fatalf("could not load the rendered issuer's central transport: %v", err)
 	}
-	if _, err := NewAssignmentDatabaseQualificationCaptureClient(proxy.InstallationID, read.CapturePublicKey, capture); err != nil {
-		t.Fatalf("could not open the rendered independent capture client: %v", err)
+	qualificationCaller := AssignmentDatabaseQualificationPeer{URI: installationControllerProxyURI, SPKISHA256: sha256.Sum256([]byte("controller"))}
+	capture, err := issuer.CentralCapture.client(proxy.InstallationID, proxyCNPG, &read, qualificationCaller, issuer.AuditEpochUID)
+	if err != nil || read.published == nil || capture == nil || capture.readInstalled == nil || read.published.profile == nil ||
+		read.published.order.server == nil || read.published.order.migration == nil || proxyCNPG.serverCertificate != nil || proxyCNPG.migrationMetadata != nil {
+		t.Fatalf("missing central qualification, profile or certificate delivery: %v", err)
 	}
-
 	audit := controller.DatabaseOrderAudit
-	if audit == nil || audit.KindPeerSPKISHA256 != issuer.Capture.PeerSPKISHA256 ||
-		audit.Owner.Origin != issuer.Capture.Owner.Origin || audit.Owner.PeerURI != issuer.Capture.Owner.PeerURI ||
+	if audit == nil || audit.KindPeerSPKISHA256 == "" || audit.Owner.Origin != cnpgKindReaderOrigin ||
+		audit.Owner.PeerURI != "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" ||
 		audit.Owner.TLS.CertificateFile != "/var/run/iori/database-qualification/audit-reader.crt" ||
 		audit.Owner.TLS.KeyFile != "/var/run/iori/database-qualification/audit-reader.key" ||
 		audit.Owner.TLS.CAFile != "/var/run/iori/controller/backend-servers-ca.crt" || ownedCNPG.file.Kubernetes.ServerCA == nil {
-		t.Fatal("the controller and proxy require separate clients pinned to the same CNPG authority")
+		t.Fatal("only the controller enrolls the direct capture transport")
 	}
 	auditTLS := effectTestCertificate(t, dir, ca, caKey, "reader", cnpgKindReaderURI, x509.ExtKeyUsageClientAuth, 103)
 	native.CNPGFile = filepath.Join(dir, "controller-cnpg.json")

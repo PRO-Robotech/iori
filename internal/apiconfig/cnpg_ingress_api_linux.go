@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
+
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -83,13 +85,17 @@ func (a *cnpgIngressAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return
 	}
+	if httpbody.Cap(w, r, cnpgNetworkObjectLimit) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	end := now.Add(workloaddelivery.MaxPrepareDuration)
 	if expiry := r.TLS.PeerCertificates[0].NotAfter; expiry.Before(end) {
 		end = expiry
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), end)
 	defer cancel()
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, cnpgNetworkObjectLimit))
+	raw, err := io.ReadAll(r.Body)
 	var msg cnpgIngressMessage
 	if err != nil || !decodeDatabaseOwnerPacket(raw, &msg) || msg.Outcome != "" || !jwsv1.ValidJTI(msg.RequestID) ||
 		!jwsv1.ValidJTI(msg.NamespaceUID) || len(r.Trailer) != 0 {

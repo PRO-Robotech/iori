@@ -36,7 +36,7 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
         old = self.render_database_qualification(values)
         runtime_name = ("ConfigMap", "iori-cnpg-qualification-runtime")
         self.assertNotIn("migration", json.loads(old[runtime_name]["data"]["cnpg.json"]))
-        readers = ("Role", "iori-managed-cnpg-qualification-reader")
+        readers = ("Role", "iori-managed-cnpg-qualification-reader-tls")
         self.assertNotIn(("NetworkPolicy", "iori-cnpg-migration-broker"), old)
 
         boot = cnpg["ConfigMap", NAMESPACE, BOOTSTRAP]
@@ -87,6 +87,8 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
         self.assertEqual(active[grant_role]["rules"], expected_rules)
         self.assertEqual({k for k in old if k[0] in {"Deployment", "Job", "Pod"}},
                          {k for k in active if k[0] in {"Deployment", "Job", "Pod"}})
+        common = ("Role", "iori-managed-cnpg-qualification-reader")
+        self.assertEqual(active[common]["rules"], old[common]["rules"])
         self.assertEqual(active[readers]["rules"], old[readers]["rules"] + [
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [BOOTSTRAP], "verbs": ["get"]},
             {"apiGroups": ["cert-manager.io"], "resources": ["issuers"],

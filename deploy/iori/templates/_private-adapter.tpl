@@ -541,6 +541,13 @@ spec:
   {{- $sources := include "iori.privateAdapterSources" (dict "profile" $database "material" $material) | fromJsonArray -}}
   {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
   {{- $mounts = append $mounts (dict "name" $mode "mountPath" $database.mount "readOnly" true) -}}
+  {{- if include "iori.kindNativeDatabaseOrders" . -}}
+    {{- $pin := include "iori.cnpgKindProjectionPinKey" . -}}
+    {{- $volumes = append $volumes (dict "name" "cnpg-projection-pin" "configMap" (dict
+          "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin)))) -}}
+    {{- $mounts = append $mounts (dict "name" "cnpg-projection-pin"
+          "mountPath" (include "iori.cnpgKindProjectionPinMount" .) "readOnly" true) -}}
+  {{- end -}}
   {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $database.mount)) -}}
   {{- $ports = append $ports (dict "name" "db-metadata" "containerPort" ($database.port | int) "protocol" "TCP") -}}
   {{- $egress = concat $egress $database.egress }}

@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,47 @@ import (
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
+
+func TestCNPGIngressRequestBodyLimit(t *testing.T) {
+	msg := cnpgIngressMessage{RequestID: uuid.NewString(), NamespaceUID: uuid.NewString(), Body: json.RawMessage(`{}`)}
+	base, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.Action = strings.Repeat("a", cnpgNetworkObjectLimit-len(base))
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trailing := append(bytes.Clone(payload), 'x', 'y')
+	api := &cnpgIngressAPI{source: &cnpgNetworkSource{network: &cnpgNetworkDirectory{namespaceUID: msg.NamespaceUID}}}
+	peer := &x509.Certificate{NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Minute)}
+	for _, tc := range []struct {
+		name          string
+		payload       []byte
+		contentLength int64
+		wantStatus    int
+		wantRead      int
+	}{
+		{"declared at limit", payload, cnpgNetworkObjectLimit, http.StatusOK, cnpgNetworkObjectLimit},
+		{"stream at limit", payload, -1, http.StatusOK, cnpgNetworkObjectLimit},
+		{"declared above limit", payload, cnpgNetworkObjectLimit + 1, http.StatusBadRequest, 0},
+		{"stream above limit", trailing, -1, http.StatusBadRequest, cnpgNetworkObjectLimit + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := bytes.NewReader(tc.payload)
+			req := httptest.NewRequest(http.MethodPost, cnpgIngressAPIPath, body)
+			req.ContentLength = tc.contentLength
+			req.Header.Set("Content-Type", "application/json")
+			req.TLS = &tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{peer}, VerifiedChains: [][]*x509.Certificate{{peer}}}
+			res := httptest.NewRecorder()
+			api.ServeHTTP(res, req)
+			if read := len(tc.payload) - body.Len(); res.Code != tc.wantStatus || read != tc.wantRead {
+				t.Fatalf("status = %d, bytes read = %d, want %d and %d", res.Code, read, tc.wantStatus, tc.wantRead)
+			}
+		})
+	}
+}
 
 func TestCNPGIngressPostgreSQLJSONB(t *testing.T) {
 	dir := os.Getenv("IORI_DL01_SOCKET")

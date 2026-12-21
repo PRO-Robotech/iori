@@ -35,11 +35,9 @@
       "peerSpkiSha256" (get $enrollment.verification "reader-server.spki.sha256") -}}
 {{- $proof := dict -}}
 {{- if and (include "iori.apiCNPGKindWriterFenceEnabled" $root) (include "iori.apiDatabaseMigrationEnabled" $root) -}}
-  {{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
-  {{- $epoch := get $audit.data "authority.json" | mustFromJson -}}
   {{- $_ := set $proof "centralDatabaseProof" (dict "owner" (dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" $root)
         "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" $verifier)
-        "apiServerUid" $epoch.apiServer.uid "clientPinsUid" (include "iori.apiCNPGKindGuardClientPinsUID" $root)) -}}
+        "peerSpkiSha256File" (include "iori.cnpgKindProjectionPinFile" $root)) -}}
 {{- else -}}
   {{- $provider := dict "certificateFile" (printf "%s/provider.crt" $database) "keyFile" (printf "%s/provider.key" $database) "caFile" $verifier.caFile -}}
   {{- $_ := set $proof "databaseProof" (dict "owner" (dict "origin" (include "iori.databaseProviderOrigin" $root)

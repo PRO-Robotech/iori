@@ -23,7 +23,8 @@
                 (ne $epoch.metadata.uid $public.metadata.uid)) -}}
   {{- fail "Kind CNPG writer fence requires the same audit epoch and Kubernetes API as the qualification profile" -}}
 {{- end -}}
-{{- $profile := dict "apiServer" $api "controlPlaneNode" $node "auditEpochUid" $epoch.metadata.uid
+{{- $qualification := pick .Values.databaseOrder.nativeEnrollment "kubernetes" "migration" -}}
+{{- $profile := dict "qualification" $qualification "apiServer" $api "controlPlaneNode" $node "auditEpochUid" $epoch.metadata.uid
          "qualificationPublicUid" $public.metadata.uid
          "qualificationClientsUid" (include "iori.apiCNPGKindGuardClientPinsUID" .)
          "leasePublicKey" (get $public.data "lease.ed25519") "auditPublicKey" (get $public.data "audit.ed25519")

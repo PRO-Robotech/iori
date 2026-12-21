@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -210,8 +210,7 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 	}
 	var version int64
 	const readSQL = `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`
-	var notGranted *pgconn.PgError
-	if err := neighbor.QueryRow(ctx, readSQL, raw).Scan(&version); !errors.As(err, &notGranted) || notGranted.Code != "42501" {
+	if err := neighbor.QueryRow(ctx, readSQL, raw).Scan(&version); pgfault.Classify(err).SQLState != "42501" {
 		t.Fatal("API reads widened the runtime group's access", err)
 	}
 	if _, err := admin.Exec(ctx, `GRANT USAGE ON SCHEMA iori_job_migration_api TO iori_job_migration_neighbor;
@@ -233,8 +232,7 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 		{api, `SELECT version FROM iori_job_migration.leases WHERE request = $1::jsonb`},
 		{open("iori_job_migration_reader"), `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`},
 	} {
-		var pgErr *pgconn.PgError
-		if err := check.pool.QueryRow(ctx, check.sql, raw).Scan(&version); !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		if err := check.pool.QueryRow(ctx, check.sql, raw).Scan(&version); pgfault.Classify(err).SQLState != "42501" {
 			t.Fatal("API readback changed permissions on an adjacent lane", err)
 		}
 	}
@@ -496,8 +494,7 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 			pool  *pgxpool.Pool
 			query string
 		}{{r.journal.pool, readIntent}, {reopened.pool, readTable}} {
-			var accessDenied *pgconn.PgError
-			if err := failure.pool.QueryRow(ctx, failure.query, q.Key.DecisionID).Scan(new(json.RawMessage)); !errors.As(err, &accessDenied) || accessDenied.Code != "42501" {
+			if err := failure.pool.QueryRow(ctx, failure.query, q.Key.DecisionID).Scan(new(json.RawMessage)); pgfault.Classify(err).SQLState != "42501" {
 				t.Fatalf("expected an insufficient privilege error: %v", err)
 			}
 		}

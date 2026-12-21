@@ -143,7 +143,17 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         })
         iori = self.render_database_qualification(iori_values)
         api = json.loads(iori["ConfigMap", "iori-api-config"]["data"]["config.json"])
-        self.assertEqual(api["cnpgKindWriterFence"], {
+        fence_profile = dict(api["cnpgKindWriterFence"])
+        enrollment = fence_profile.pop("qualification")
+        self.assertEqual(set(enrollment), {"kubernetes"} | ({"migration"} if enrollment.get("migration") else set()))
+        profiles = [json.loads(doc["data"]["cnpg.json"]) for (kind, _), doc in iori.items()
+                  if kind == "ConfigMap" and "cnpg.json" in doc.get("data", {})]
+        self.assertTrue(profiles)
+        for settings in profiles:
+            expected = {key: val for key, val in settings["kubernetes"].items() if key not in ("caFile", "readTokenFile")}
+            self.assertEqual(enrollment["kubernetes"], expected)
+            self.assertEqual(enrollment.get("migration"), settings.get("migration"))
+        self.assertEqual(fence_profile, {
             "apiServer": epoch["apiServer"], "controlPlaneNode": node,
             "auditEpochUid": documents[CNPG_MAPS + epoch_name]["metadata"]["uid"],
             "qualificationPublicUid": documents[CNPG_MAPS + public_name]["metadata"]["uid"],
@@ -291,8 +301,9 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         controller = iori["Deployment", "iori-controller"]
         controller_policy = iori["NetworkPolicy", "iori-controller"]
         capture_service = cnpg_docs["Service", "prt-cnpg", CAPTURE]
-        for sender, policy in ((proxy, proxy_policy), (controller, controller_policy)):
-            self.assert_path("prt-iori", sender, policy, "prt-cnpg", capture, capture_policy, capture_service, 18447)
+        self.assert_path("prt-iori", controller, controller_policy, "prt-cnpg", capture, capture_policy, capture_service, 18447)
+        self.assertFalse(permits_pod(proxy_policy, "egress", "prt-iori", "prt-cnpg", labels(capture), 18447))
+        self.assert_path("prt-iori", proxy, proxy_policy, "prt-iori", api, api_policy, iori["Service", "iori-api-projection"], 11443)
         self.assertFalse(permits_pod(capture_policy, "egress", "prt-cnpg", "prt-openbao", labels(platform), 20447))
         self.assertFalse(permits_pod(platform_policy, "ingress", "prt-openbao", "prt-cnpg", labels(capture), 20447))
         self.assert_path("prt-cnpg", capture, capture_policy, "prt-iori", api, api_policy, iori["Service", "iori-api-projection"], 11443)

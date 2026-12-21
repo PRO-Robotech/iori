@@ -6,6 +6,12 @@
   {{- printf "https://iori-vault-workload-route.prt-iori.svc.cluster.local:%s" (include "iori.databaseMetadataPort" .) -}}
 {{- end -}}
 
+{{- define "iori.cnpgKindProjectionPinMount" -}}/var/run/iori/cnpg-projection-pin{{- end -}}
+{{- define "iori.cnpgKindProjectionPinKey" -}}target-server.spki.sha256{{- end -}}
+{{- define "iori.cnpgKindProjectionPinFile" -}}
+{{- printf "%s/%s" (include "iori.cnpgKindProjectionPinMount" .) (include "iori.cnpgKindProjectionPinKey" .) -}}
+{{- end -}}
+
 {{- define "iori.databaseWorkloadProfile" -}}
 {{- $root := .root -}}
 {{- $values := $root.Values.proxy.databaseWorkload -}}
@@ -114,8 +120,10 @@
   {{- $_ := mergeOverwrite $cfg $native.config -}}
   {{- $files = $native.files -}}
   {{- $sources = concat $sources $native.sources -}}
-  {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
-        "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
+  {{- if and (include "iori.nativeJobsEnabled" $root) $root.Values.databaseOrder.nativeEnrollment.migration (not (include "iori.kindMigrationBrokerCustody" $root)) -}}
+    {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
+          "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
+  {{- end -}}
   {{- if include "iori.apiCNPGKindWriterFenceEnabled" $root -}}
     {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels"
           (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api"))))
@@ -133,23 +141,19 @@
 {{- $public := include "iori.databaseOpenBaoV2Mount" $root -}}
 {{- $seeds := "/var/run/iori/database-v2-proof-keys" -}}
 {{- $controller := get $root.Values.assignmentController.materialFiles "config.json" | mustFromJson -}}
-{{- $enrollment := $root.Values.databaseOrder.nativeEnrollment -}}
-{{- $capture := dict "owner" (dict "origin" "https://iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local:18447"
-      "peerUri" "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" "tls" .captureTLS)
-      "peerSpkiSha256" (get $enrollment.verification "reader-server.spki.sha256") -}}
 {{- $ca := printf "%s/postgres-ca.crt" $mount -}}
 {{- $sql := dict "clientCommonName" "iori_database_qualification_proxy"
       "directory" (dict "dsnFile" (printf "%s/qualification-directory.dsn" $mount) "caFile" $ca)
       "connection" (dict "dsnFile" (printf "%s/qualification.dsn" $mount) "caFile" $ca) -}}
+{{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
 {{- $issuer := dict "controllerId" $controller.iori.controllerId "homeAccountId" $controller.iori.accountId
+      "auditEpochUid" $audit.metadata.uid
       "cnpgFile" (printf "%s/cnpg.json" $mount) "approvalSeedFile" (printf "%s/database-v2-approval.seed" $seeds)
       "read" (dict "timeout" $controller.databaseOrderRuntime.reconcileTimeout "sql" $sql
-                "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) "capture" $capture -}}
-{{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
-{{- $epoch := get $audit.data "authority.json" | mustFromJson -}}
+                "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) -}}
 {{- $_ := set $issuer "centralCapture" (dict "owner" (dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" $root)
           "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" .captureTLS)
-          "apiServerUid" $epoch.apiServer.uid "clientPinsUid" (include "iori.apiCNPGKindGuardClientPinsUID" $root)) -}}
+          "peerSpkiSha256File" (include "iori.cnpgKindProjectionPinFile" $root)) -}}
 {{- $admission := dict "audience" $controller.databaseOrderRuntime.audience
       "proof" $controller.databaseOrderRuntime.admission.proof "seedFile" (printf "%s/database-v2-admission.seed" $seeds) -}}
 {{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" $root "caFile" (printf "%s/kube-ca.crt" $mount)

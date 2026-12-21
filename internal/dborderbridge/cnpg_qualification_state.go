@@ -90,18 +90,20 @@ func (cfg CNPGQualificationStateConfig) bindTarget() (orderTarget, error) {
 // derives its subject and spec coordinates from the private controller target.
 // Its attempt and decision IDs come only from the confirmed registry.
 func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderowner.EffectOrder) (dbordereffect.CNPGQualificationState, error) {
-	return r.read(ctx, order, true)
+	return r.read(ctx, order, nil)
 }
 
 // ReadForMaterialGrant confirms the active assignment, public profile and
 // exact SQL/WAL order before the capture controller may grant a Secret read.
 // The caller must not use the result as a TLS Secret identity or an approval
 // to apply the order. Read supplies that additional native evidence.
-func (r *CNPGQualificationStateReader) ReadForMaterialGrant(ctx context.Context, order dborderowner.EffectOrder) (dbordereffect.CNPGQualificationState, error) {
-	return r.read(ctx, order, false)
+func (r *CNPGQualificationStateReader) ReadForMaterialGrant(ctx context.Context, order dborderowner.EffectOrder) (dbordereffect.CNPGQualificationState, dbordereffect.CNPGOrderPlanProfile, error) {
+	var profile dbordereffect.CNPGOrderPlanProfile
+	state, err := r.read(ctx, order, &profile)
+	return state, profile, err
 }
 
-func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderowner.EffectOrder, readTLS bool) (dbordereffect.CNPGQualificationState, error) {
+func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderowner.EffectOrder, grantProfile *dbordereffect.CNPGOrderPlanProfile) (dbordereffect.CNPGQualificationState, error) {
 	var state dbordereffect.CNPGQualificationState
 	if r == nil || r.readOrder == nil || ctx == nil || ctx.Err() != nil {
 		return state, dborderowner.ErrUnavailable
@@ -154,7 +156,7 @@ func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderow
 		return state, dborderowner.ErrDenied
 	}
 	var tlsSecretUID string
-	if readTLS && !qualification.Closed && profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
+	if grantProfile == nil && !qualification.Closed && profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
 		if cfg.ReadServerTLSSecretUID == nil {
 			return state, dborderowner.ErrUnavailable
 		}
@@ -173,6 +175,11 @@ func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderow
 		if ctx.Err() != nil || cfg.ConfirmAssignment(ctx) != nil || ctx.Err() != nil {
 			return state, dborderowner.ErrUnavailable
 		}
+	}
+	if grantProfile != nil {
+		// Reuse exactly the profile bound to this state. Never publish a
+		// profile from a failed or partially confirmed grant read.
+		*grantProfile = profile
 	}
 	return dbordereffect.CNPGQualificationState{Accepted: accepted, Current: dborderowner.Admission{
 		Key: current.Key, Class: current.Class, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID,

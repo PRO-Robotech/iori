@@ -244,13 +244,15 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(proof["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
         self.assertEqual(proof["owner"]["peerUri"], "spiffe://iori-kind.local/owners/iori-api")
         self.assertEqual(proof["owner"]["tls"], cfg["capture"]["owner"]["tls"])
-        self.assertEqual(proof["apiServerUid"], "9357e202-59a3-4fbc-be29-c1fa293cbea9")
-        self.assertEqual(proof["clientPinsUid"], "c8f18ee7-babd-4dde-ace6-14e128425d56")
+        self.assertEqual(set(proof), {"owner", "peerSpkiSha256File"})
+        self.assertEqual(proof["peerSpkiSha256File"], NATIVE["CENTRAL_PROJECTION_PIN_FILE"])
         self.assertEqual(cfg["stage"]["owner"]["tls"], cfg["capture"]["owner"]["tls"])
         self.assertEqual(cfg["stage"]["owner"]["tls"]["certificateFile"], f"{db_mount}/verifier.crt")
         self.assertEqual(cfg["openBaoServerSpkiSha256"], NATIVE["pin"]("openbao-server"))
         self.assertEqual(cfg["stage"]["peerSpkiSha256"], NATIVE["pin"]("openbao-platform-database-server"))
         self.assertEqual(cfg["capture"]["peerSpkiSha256"], NATIVE["pin"]("capture-server"))
+        proxy = rendered["NetworkPolicy", "iori-proxy"]["spec"]
+        self.assertTrue(any(p["port"] == 18447 for r in proxy["egress"] for p in r.get("ports", [])))
         cnpg, = [json.loads(doc["data"]["cnpg.json"]) for (kind, name), doc in rendered.items()
                  if kind == "ConfigMap" and name.startswith("iori-database-workload-material-")]
         self.assertEqual(cnpg["migration"]["bootstrapUid"], "f4ec31b3-aecc-46f9-820c-e6c822c79ff9")
@@ -329,6 +331,11 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertNotIn(("NetworkPolicy", "iori-cnpg-migration-broker"), rendered)
         delivery = self.delivery_config(rendered)["nativeJobMigration"]
         self.assertNotIn("capture", delivery)
+        proxy = rendered["NetworkPolicy", "iori-proxy"]["spec"]
+        self.assertFalse(any(p["port"] == 18447 for r in proxy["egress"] for p in r.get("ports", [])))
+        capture_ingress = cnpg["NetworkPolicy", "prt-cnpg", capture]["spec"]["ingress"]
+        readers, = [r["from"] for r in capture_ingress if any(p["port"] == 18447 for p in r["ports"])]
+        self.assertEqual([s["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for s in readers], ["iori-controller"])
         self.assertEqual(delivery["brokerHolder"], {"recipientUid": "781e605e-29ae-4e16-bd8d-b3cadbedde83",
                          "publicCaFile": "/var/run/iori/database-workload/openbao-root.crt", "caDerSha256": self.server_ca["rootDerSha256"]})
         api_config = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])

@@ -4,11 +4,8 @@
 package workloadplanapproval
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"strconv"
 
@@ -75,29 +72,8 @@ func (pins DeliveryMaterialPins) valid() bool {
 		workloaddelivery.ValidFederatedAudiences(pins.SubjectTokenAudience, pins.FederationTokenAudience, pins.VaultAudience) &&
 		pins.Vault.AuthMode == vaultkv.AuthProtectedOAuth && pins.Vault.Validate() == nil && workloaddelivery.ValidDatabaseMounts(pins.Vault, pins.DatabaseMounts) &&
 		kanameErr == nil && kaname == pins.KanameOrigin && ownerErr == nil && owner == pins.OwnerOrigin && owner != kaname && owner != pins.Vault.Origin &&
-		publicCertificateBundle(pins.OwnerCA) && fmt.Sprintf("sha256:%x", sha256.Sum256(pins.OwnerCA)) == pins.OwnerCADigest
-}
-
-func publicCertificateBundle(raw []byte) bool {
-	// A ConfigMap carries public trust bytes. Keep their exact encoding for
-	// the separately pinned digest.
-	remaining := bytes.TrimSpace(raw)
-	if len(remaining) == 0 || len(raw) > 1<<20 {
-		return false
-	}
-	for len(remaining) != 0 {
-		block, next := pem.Decode(remaining)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
-			!bytes.HasPrefix(remaining, []byte("-----BEGIN CERTIFICATE-----")) ||
-			bytes.Count(remaining[:len(remaining)-len(next)], []byte("-----BEGIN ")) != 1 {
-			return false
-		}
-		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return false
-		}
-		remaining = bytes.TrimSpace(next)
-	}
-	return true
+		len(pins.OwnerCA) <= 1<<20 && workloaddelivery.ValidPublicCertificateBundle(pins.OwnerCA) &&
+		fmt.Sprintf("sha256:%x", sha256.Sum256(pins.OwnerCA)) == pins.OwnerCADigest
 }
 
 func (pins DeliveryMaterialPins) build(plan *effectreadback.WorkloadPlan, migration workloaddelivery.JobMigrationSelection) ([]byte, effectreadback.DirectDeliveryPlan, error) {

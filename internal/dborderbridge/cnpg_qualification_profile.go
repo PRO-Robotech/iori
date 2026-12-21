@@ -120,6 +120,14 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
+// CloseIdleConnections releases the scoped reader's transport after a
+// controller observation. It does not cancel concurrent requests.
+func (r *CNPGQualificationProfileReader) CloseIdleConnections() {
+	if r != nil && r.client != nil {
+		r.client.CloseIdleConnections()
+	}
+}
+
 func validQualificationNamespace(ns dbordereffect.NamespaceTarget) bool {
 	a := ns.Scope.Address
 	return jwsv1.ValidID(ns.Scope.InstallationID) && jwsv1.ValidID(a.AccountID) && jwsv1.ValidID(a.ProjectID) &&

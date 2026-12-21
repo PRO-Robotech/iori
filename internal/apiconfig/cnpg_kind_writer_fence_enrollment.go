@@ -41,6 +41,7 @@ var cnpgKindWriterFenceNode = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,47}[a-z0
 var cnpgKindWriterFenceBearer = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 type cnpgKindWriterFenceProfile struct {
+	Qualification           *cnpgProfileEnrollment `json:"qualification,omitempty"`
 	APIServer               cnpgAuditAPIServerFile `json:"apiServer"`
 	ControlPlaneNode        string                 `json:"controlPlaneNode"`
 	AuditEpochUID           string                 `json:"auditEpochUid"`

@@ -38,7 +38,7 @@ type installedDatabaseAdmission struct {
 	directory                        databaseMetadataDirectory
 	pin                              dborderproof.VerificationKey
 	seedFile, audience, namespaceUID string
-	writer                           func(context.Context, dborderowner.Scope) (dborderproof.Principal, error)
+	writer                           func(context.Context, dborderowner.Scope) (dborderproof.Principal, time.Time, error)
 	resolve                          func(context.Context, databaseMetadataDirectory, dborderowner.Scope) (DatabaseMetadataScope, error)
 }
 
@@ -105,10 +105,18 @@ func (a installedDatabaseAdmission) Admit(ctx context.Context, source dborderbri
 		return none, nil, err
 	}
 	reg.Targets = databaseScopeTarget(reg, scope, a.directory.read)
-	writer, err := a.writer(ctx, scope)
+	if a.writer == nil {
+		return none, nil, dborderowner.ErrUnavailable
+	}
+	writer, observedUntil, err := a.writer(ctx, scope)
 	if err != nil {
 		return none, nil, err
 	}
+	if !time.Now().Before(observedUntil) {
+		return none, nil, dborderowner.ErrUnavailable
+	}
+	ctx, cancel := context.WithDeadline(ctx, observedUntil)
+	defer cancel()
 	if writer.Name != "system:serviceaccount:prt-iori:iori-controller" || !jwsv1.ValidJTI(writer.UID) {
 		return none, nil, dborderowner.ErrDenied
 	}
@@ -120,7 +128,26 @@ func (a installedDatabaseAdmission) Admit(ctx context.Context, source dborderbri
 	}
 	defer clear(key.PrivateKey)
 	config, err := dborderbridge.NewInstallationProviderAdmissionConfig(reg, settings, key, func(ctx context.Context, b dborderbridge.InstallationScopeBinding) (time.Time, error) {
-		return a.confirm(ctx, reg, b, physical)
+		until, err := a.confirm(ctx, reg, b, physical)
+		if err != nil || until.IsZero() {
+			return time.Time{}, err
+		}
+		// A policy or service account can change while SQL/WAL confirms
+		// the directory. Re-read the controller's observation before signing.
+		current, currentUntil, err := a.writer(ctx, scope)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if current != writer {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+		if currentUntil.Before(until) {
+			until = currentUntil
+		}
+		if observedUntil.Before(until) {
+			until = observedUntil
+		}
+		return until, nil
 	})
 	if err != nil {
 		return none, nil, err
@@ -182,9 +209,9 @@ func (a installedDatabaseAdmission) mount(s *http.Server, peers []referencemeta.
 }
 
 func (p databaseAdmissionProfile) open(o *nativeWorkloadObservation, d databaseMetadataDirectory,
-	q *databaseQualificationIssuerEnrollment, leaseKeyFile string) (installedDatabaseAdmission, error) {
+	q *databaseQualificationIssuerEnrollment, leaseKeyFile string, readProfile readInstalledCNPGProfile) (installedDatabaseAdmission, error) {
 	var none installedDatabaseAdmission
-	if q == nil || o == nil || d.wal == nil || d.read == nil || d.provider == nil || !jwsv1.ValidID(p.Audience) ||
+	if readProfile == nil || q == nil || o == nil || d.wal == nil || d.read == nil || d.provider == nil || !jwsv1.ValidID(p.Audience) ||
 		!distinctAssignmentDatabaseFiles([]string{q.CNPGFile, q.ApprovalSeedFile, q.Read.CapturePublicKeyFile, leaseKeyFile}, p.SeedFile, p.Proof.PublicKeyFile) {
 		return none, dborderowner.ErrInvalid
 	}
@@ -215,20 +242,16 @@ func (p databaseAdmissionProfile) open(o *nativeWorkloadObservation, d databaseM
 		resolve: func(ctx context.Context, d databaseMetadataDirectory, s dborderowner.Scope) (DatabaseMetadataScope, error) {
 			return d.resolve(ctx, s)
 		},
-		writer: func(ctx context.Context, s dborderowner.Scope) (dborderproof.Principal, error) {
+		writer: func(ctx context.Context, s dborderowner.Scope) (dborderproof.Principal, time.Time, error) {
 			ns := cnpg.namespace(s, reg.ClusterID)
-			reader, err := cnpg.qualificationReader(ns)
+			profile, until, err := readProfile(ctx, ns)
 			if err != nil {
-				return dborderproof.Principal{}, err
-			}
-			profile, err := reader.Read(ctx)
-			if err != nil {
-				return dborderproof.Principal{}, err
+				return dborderproof.Principal{}, time.Time{}, err
 			}
 			if profile.Namespace != ns {
-				return dborderproof.Principal{}, dborderowner.ErrDenied
+				return dborderproof.Principal{}, time.Time{}, dborderowner.ErrDenied
 			}
-			return dborderproof.Principal{Name: profile.Writer.Username, UID: profile.Writer.UID}, nil
+			return dborderproof.Principal{Name: profile.Writer.Username, UID: profile.Writer.UID}, until, nil
 		},
 	}
 	key, err := a.key()

@@ -178,7 +178,6 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 	identities := make(map[string]string)
 	d5Pins := make(map[string]string)
 	seen := make(map[string]bool)
-	var qualificationTargetSPKI string
 	for _, role := range roles {
 		// The proxy also serves database admission and qualification when the
 		// database profile is installed. Its existing leaf is the common pin.
@@ -204,7 +203,7 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 		case role.name == "kaname-server":
 			out[kanameServerMap] = map[string]string{kanameServerDigest: hash}
 		case qualificationTarget:
-			qualificationTargetSPKI = hash
+			d5Pins[DatabaseEnrollmentAPIServerPin] = hash
 		case role.name == cnpgAuditReaderClientName:
 			if profile == ioriDatabaseCertificateProfile {
 				out[cnpgCaptureClientsMap] = map[string]string{"reader.spki.sha256": hash}
@@ -242,13 +241,14 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 			if profile == ioriDatabaseCertificateProfile {
 				clients := out[cnpgCaptureClientsMap]
 				caller := d5Pins["iori-proxy-to-database-metadata-client.spki.sha256"]
+				target := d5Pins[DatabaseEnrollmentAPIServerPin]
 				wal := d5Pins["iori-proxy-server.spki.sha256"]
 				if len(clients) != 1 || !validSPKIHash(clients["reader.spki.sha256"]) || !validSPKIHash(caller) ||
-					!validSPKIHash(qualificationTargetSPKI) || !validSPKIHash(wal) || !validCNPGPublicKey(operator) {
+					!validSPKIHash(target) || !validSPKIHash(wal) || !validCNPGPublicKey(operator) {
 					return nil, errors.New("missing verified CNPG capture peers")
 				}
 				clients["verifier.spki.sha256"] = caller
-				clients["target-server.spki.sha256"] = qualificationTargetSPKI
+				clients[DatabaseEnrollmentAPIServerPin] = target
 				clients["wal-server.spki.sha256"] = wal
 				clients[databaseOperatorFencePublic] = operator
 			}
@@ -306,6 +306,13 @@ func validD5CertificatePins(data map[string]string, profile string) bool {
 		return false
 	}
 	seen := make(map[string]bool)
+	if profile == ioriDatabaseCertificateProfile {
+		target := data[DatabaseEnrollmentAPIServerPin]
+		if !validSPKIHash(target) {
+			return false
+		}
+		seen[target] = true
+	}
 	for _, role := range selected.roles() {
 		if role.namespace != "prt-iori" || role.name == databaseAuditClientName || role.name == cnpgAuditReaderClientName || (!role.d5Pin && role.name != "iori-proxy-server") {
 			continue

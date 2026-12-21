@@ -29,7 +29,7 @@ type assignmentCNPGMigrationHolder struct {
 func (h *assignmentCNPGMigrationHolder) execute(ctx context.Context, intent kindidentity.JobMigrationBrokerIntent) (
 	kindidentity.JobMigrationBrokerResult, error,
 ) {
-	client, err := h.projection.open(ctx, kindidentity.JobMigrationBrokerIntentPath, kindidentity.JobMigrationBrokerPacketLimit)
+	client, pin, err := h.projection.open(ctx, kindidentity.JobMigrationBrokerIntentPath, kindidentity.JobMigrationBrokerPacketLimit)
 	if err != nil {
 		return kindidentity.JobMigrationBrokerResult{}, err
 	}
@@ -37,7 +37,7 @@ func (h *assignmentCNPGMigrationHolder) execute(ctx context.Context, intent kind
 	if err != nil && !errors.Is(err, dborderowner.ErrDenied) {
 		return kindidentity.JobMigrationBrokerResult{}, err
 	}
-	if pinErr := h.projection.confirm(ctx); pinErr != nil {
+	if pinErr := h.projection.confirm(ctx, pin); pinErr != nil {
 		return kindidentity.JobMigrationBrokerResult{}, pinErr
 	}
 	return result, err

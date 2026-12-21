@@ -18,26 +18,32 @@ import (
 )
 
 type cnpgKindTLSMetadataQuery struct {
-	Caller    string                        `json:"caller"`
-	Server    *cnpgServerMetadataRequest    `json:"server,omitempty"`
-	Migration *cnpgMigrationMetadataRequest `json:"migration,omitempty"`
+	Caller           string                         `json:"caller"`
+	Server           *cnpgServerMetadataRequest     `json:"server,omitempty"`
+	Migration        *cnpgMigrationMetadataRequest  `json:"migration,omitempty"`
+	OrderObservation *cnpgKindOrderObservationQuery `json:"orderObservation,omitempty"`
 }
 
 type cnpgKindTLSMetadataProof struct {
-	Revision   dbordereffect.CNPGMaterialRevision `json:"revision"`
-	MeasuredAt time.Time                          `json:"measuredAt"`
-	Signature  []byte                             `json:"signature"`
+	Revision             dbordereffect.CNPGMaterialRevision            `json:"revision,omitzero"`
+	MeasuredAt           time.Time                                     `json:"measuredAt"`
+	Signature            []byte                                        `json:"signature"`
+	ServerTLSSecretUID   string                                        `json:"serverTlsSecretUid,omitempty"`
+	MigrationObservation *dbordereffect.CNPGMigrationNativeObservation `json:"migrationObservation,omitempty"`
 }
 
 func (q cnpgKindTLSMetadataQuery) scope() (dborderowner.EffectOrder, dbordereffect.NamespaceTarget, string) {
 	switch {
+	case q.OrderObservation != nil:
+		if q.Server == nil && q.Migration == nil {
+			return q.OrderObservation.Order, q.OrderObservation.Namespace, q.OrderObservation.Challenge
+		}
 	case q.Server != nil && q.Migration == nil:
 		return q.Server.Query.Order, q.Server.Query.Namespace, q.Server.Challenge
 	case q.Server == nil && q.Migration != nil:
 		return q.Migration.Query.Order, q.Migration.Query.Namespace, q.Migration.Challenge
-	default:
-		return dborderowner.EffectOrder{}, dbordereffect.NamespaceTarget{}, ""
 	}
+	return dborderowner.EffectOrder{}, dbordereffect.NamespaceTarget{}, ""
 }
 
 func (q cnpgKindTLSMetadataQuery) valid(scope cnpgAuditNamespaceFile) bool {
@@ -47,6 +53,9 @@ func (q cnpgKindTLSMetadataQuery) valid(scope cnpgAuditNamespaceFile) bool {
 		namespace.ClusterID != scope.ClusterID || namespace.Namespace != scope.Name || namespace.NamespaceUID != scope.UID {
 		return false
 	}
+	if q.OrderObservation != nil {
+		return q.Caller == cnpgKindCaptureCaller && q.OrderObservation.valid()
+	}
 	if q.Server != nil {
 		return q.Server.Version == 1 && jwsv1.ValidJTI(q.Server.Query.CertificateUID) &&
 			q.Server.Query.Revision > 0 && jwsv1.ValidID(q.Server.Query.Secret.Name)
@@ -55,7 +64,15 @@ func (q cnpgKindTLSMetadataQuery) valid(scope cnpgAuditNamespaceFile) bool {
 		q.Migration.Query.Revision > 0 && jwsv1.ValidID(q.Migration.Query.Target.Name)
 }
 
-func (q cnpgKindTLSMetadataQuery) matches(revision dbordereffect.CNPGMaterialRevision) bool {
+func (q cnpgKindTLSMetadataQuery) matches(proof cnpgKindTLSMetadataProof, now time.Time) bool {
+	if q.OrderObservation != nil {
+		return q.Caller == cnpgKindCaptureCaller && q.Server == nil && q.Migration == nil &&
+			q.OrderObservation.valid() && q.OrderObservation.matchesProof(proof, now)
+	}
+	if proof.ServerTLSSecretUID != "" || proof.MigrationObservation != nil || (q.Server == nil) == (q.Migration == nil) {
+		return false
+	}
+	revision := proof.Revision
 	if q.Server != nil {
 		query := q.Server.Query
 		return revision.Item.Name == query.Secret.Name && jwsv1.ValidJTI(revision.Item.UID) &&
@@ -79,8 +96,9 @@ func cnpgKindTLSMetadataMessage(selector cnpgKindQualificationSelector, proof cn
 }
 
 func (q cnpgKindQualificationSelector) acceptsMetadata(proof cnpgKindTLSMetadataProof, key ed25519.PublicKey, now time.Time) bool {
-	if q.Metadata == nil || len(key) != ed25519.PublicKeySize || len(proof.Signature) != ed25519.SignatureSize ||
-		!q.Metadata.matches(proof.Revision) || proof.MeasuredAt.After(now.Add(time.Second)) ||
+	if q.Metadata == nil || q.Material != nil || q.Request != (dbordereffect.CNPGQualificationRequest{}) ||
+		len(key) != ed25519.PublicKeySize || len(proof.Signature) != ed25519.SignatureSize ||
+		!q.Metadata.matches(proof, now) || proof.MeasuredAt.After(now.Add(time.Second)) ||
 		proof.MeasuredAt.Before(q.ExpiresAt.Add(-cnpgKindQualificationLifetime-time.Second)) ||
 		!proof.MeasuredAt.Before(q.ExpiresAt) || !now.Before(q.ExpiresAt) {
 		return false
@@ -92,9 +110,14 @@ func (q cnpgKindQualificationSelector) acceptsMetadata(proof cnpgKindTLSMetadata
 func (r *cnpgKindReader) captureInstalledTLSMetadata(ctx context.Context, selector cnpgKindQualificationSelector) (cnpgKindTLSMetadataProof, error) {
 	var empty cnpgKindTLSMetadataProof
 	query := selector.Metadata
-	if query == nil || !query.valid(cnpgAuditNamespaceFile{InstallationID: r.audit.epoch.Namespace.Scope.InstallationID,
-		ClusterID: r.audit.epoch.Namespace.ClusterID, Name: r.audit.epoch.Namespace.Namespace, UID: r.audit.epoch.Namespace.NamespaceUID}) ||
-		!r.audit.armed(ctx) {
+	ns := r.audit.epoch.Namespace
+	if ctx == nil || query == nil || !selector.valid(cnpgAuditNamespaceFile{InstallationID: ns.Scope.InstallationID,
+		ClusterID: ns.ClusterID, Name: ns.Namespace, UID: ns.NamespaceUID}, "", time.Now()) {
+		return empty, dborderowner.ErrDenied
+	}
+	ctx, cancel := context.WithDeadline(ctx, selector.ExpiresAt)
+	defer cancel()
+	if !r.audit.armed(ctx) {
 		return empty, dborderowner.ErrDenied
 	}
 	pins, err := r.enrolled()
@@ -110,22 +133,50 @@ func (r *cnpgKindReader) captureInstalledTLSMetadata(ctx context.Context, select
 	if cfg == nil || len(signing) != ed25519.PrivateKeySize || ctx.Err() != nil {
 		return empty, dborderowner.ErrUnavailable
 	}
-	var revision dbordereffect.CNPGMaterialRevision
-	if query.Server != nil {
-		revision, err = readCNPGServerCertificateMetadata(ctx, *cfg, query.Server.Query)
-	} else {
-		revision, err = readCNPGMigrationCertificateMetadata(ctx, *cfg, query.Migration.Query)
+	var proof cnpgKindTLSMetadataProof
+	switch {
+	case query.OrderObservation != nil:
+		proof, err = readCNPGKindOrderObservation(ctx, *cfg, *query.OrderObservation)
+	case query.Server != nil:
+		proof.Revision, err = readCNPGServerCertificateMetadata(ctx, *cfg, query.Server.Query)
+	default:
+		proof.Revision, err = readCNPGMigrationCertificateMetadata(ctx, *cfg, query.Migration.Query)
 	}
-	if err != nil || !query.matches(revision) || ctx.Err() != nil || !r.audit.publicationReady() {
+	if err != nil || ctx.Err() != nil || !r.audit.publicationReady() {
 		return empty, dborderowner.ErrDenied
 	}
-	proof := cnpgKindTLSMetadataProof{Revision: revision, MeasuredAt: time.Now().UTC()}
+	proof.MeasuredAt = time.Now().UTC()
 	message, err := cnpgKindTLSMetadataMessage(selector, proof)
 	if err != nil {
 		return empty, err
 	}
 	proof.Signature = ed25519.Sign(signing, message)
+	if !selector.acceptsMetadata(proof, signing.Public().(ed25519.PublicKey), time.Now()) {
+		return empty, dborderowner.ErrDenied
+	}
 	return proof, nil
+}
+
+func readCNPGKindTLSMetadataProof(ctx context.Context, client cnpgKindQualificationCall, query cnpgKindTLSMetadataQuery,
+	key ed25519.PublicKey,
+) (cnpgKindTLSMetadataProof, error) {
+	var empty cnpgKindTLSMetadataProof
+	if ctx == nil {
+		return empty, dborderowner.ErrInvalid
+	}
+	deadline := time.Now().Add(cnpgKindQualificationLifetime).UTC().Truncate(time.Microsecond)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	selector := cnpgKindQualificationSelector{Metadata: &query, ExpiresAt: deadline}
+	result, err := readCNPGKindQualificationResponse(ctx, client, &selector)
+	if err != nil {
+		return empty, err
+	}
+	if result.Metadata == nil || result.Capture != nil || result.Material != nil || result.Profile != nil ||
+		!selector.acceptsMetadata(*result.Metadata, key, time.Now()) || ctx.Err() != nil {
+		return empty, dborderowner.ErrDenied
+	}
+	return *result.Metadata, nil
 }
 
 type cnpgKindTLSMetadataReaders struct {
@@ -138,19 +189,8 @@ func newCNPGKindTLSMetadataReaders(client cnpgKindQualificationCall, uri string,
 		return cnpgKindTLSMetadataReaders{}, dborderowner.ErrInvalid
 	}
 	read := func(ctx context.Context, query cnpgKindTLSMetadataQuery) (dbordereffect.CNPGMaterialRevision, error) {
-		var empty dbordereffect.CNPGMaterialRevision
-		deadline := time.Now().Add(cnpgKindQualificationLifetime).UTC().Truncate(time.Microsecond)
-		ctx, cancel := context.WithDeadline(ctx, deadline)
-		defer cancel()
-		selector := cnpgKindQualificationSelector{Metadata: &query, ExpiresAt: deadline}
-		result, err := readCNPGKindQualificationResponse(ctx, client, &selector)
-		if err != nil {
-			return empty, err
-		}
-		if result.Metadata == nil || result.Capture != nil || result.Material != nil || !selector.acceptsMetadata(*result.Metadata, key, time.Now()) {
-			return empty, dborderowner.ErrDenied
-		}
-		return result.Metadata.Revision, nil
+		proof, err := readCNPGKindTLSMetadataProof(ctx, client, query, key)
+		return proof.Revision, err
 	}
 	return cnpgKindTLSMetadataReaders{
 		server: func(ctx context.Context, q dborderbridge.CNPGServerCertificateQuery) (dbordereffect.CNPGMaterialRevision, error) {
