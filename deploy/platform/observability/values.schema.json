@@ -10,7 +10,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["enabled"],
-      "properties": {"enabled": {"type": "boolean"}}
+      "properties": {"enabled": {"type": "boolean"}, "kindNodeCertificate": {"type": "boolean"}}
     },
     "adapterImage": {"type": "string", "pattern": "^[^@\\s]+@sha256:[a-f0-9]{64}$"},
     "certificateProfile": {"const": "full"},

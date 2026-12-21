@@ -67,10 +67,6 @@ func (h *foundationHealth) audit(ctx context.Context, check func(context.Context
 }
 
 func runBaoController(ctx context.Context, origin string, log io.Writer) error {
-	reconcileKubelet, err := kindidentity.LoadKindKubeletController(origin)
-	if err != nil {
-		return err
-	}
 	reconcileDatabase, err := kindidentity.LoadBaoDatabasePlatformController()
 	if err != nil {
 		return err
@@ -110,9 +106,6 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 		workers.Go(func() {
 			runBaoConsumerController(workCtx, &health, name, interval, timeout, reconcile, updates)
 		})
-	}
-	if reconcileKubelet != nil {
-		start("Kind kubelet serving certificate", baoAuditPeriod, baoAuditTimeout, reconcileKubelet)
 	}
 	if reconcileDatabase != nil {
 		start("OpenBao database controller", 5*time.Second, baoAuditTimeout, reconcileDatabase)

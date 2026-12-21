@@ -12,10 +12,10 @@ data:
     enrichment_tables:
       workload_bindings:
         type: memory
-        inputs: [install_workload_bindings]
-        ttl: 10
+        inputs: [install_workload_bindings, reject_registry]
+        ttl: 300
         scan_interval: 1
-        max_byte_size: 1048576
+        max_byte_size: 4194304
       early_workload_logs:
         type: memory
         inputs: [hold_workload_logs]
@@ -26,14 +26,18 @@ data:
           source_key: replay_workload_logs
           export_expired_items: true
     sources:
-      workload_binding_feed:
-        type: http_client
-        endpoint: http://127.0.0.1:8787/workload-bindings
-        scrape_interval_secs: 2
-        scrape_timeout_secs: 1
-        decoding:
-          codec: json
-        log_namespace: true
+      registry_file:
+        type: file
+        include: ["/etc/iori-observations/registry.json"]
+        read_from: beginning
+        ignore_checkpoints: true
+        glob_minimum_cooldown_ms: 1000
+        rotate_wait_secs: 1
+        fingerprint:
+          strategy: checksum
+          lines: 1
+        max_line_bytes: 921600
+        max_read_bytes: 921600
       envoy_stdout:
         type: kubernetes_logs
         # A new managed gateway has a new log file. Discover it before the first metric interval.
@@ -77,21 +81,85 @@ data:
     transforms:
       install_workload_bindings:
         type: remap
-        inputs: [workload_binding_feed]
+        inputs: [registry_file]
         drop_on_error: true
+        drop_on_abort: true
+        reroute_dropped: true
         source: |
-          # The snapshot marker expires cached bindings removed by a newer response.
+          # Only the read-only ConfigMap can populate this table. No log
+          # fields or caller-supplied tenant numbers reach the index.
+          doc = object!(parse_json!(string!(.message)))
+          if doc.version != 1 || !is_object(doc.tenants) || !is_object(doc.routes) || !is_object(doc.revoked) {
+            abort
+          }
           current = uuid_v4()
           entries = {"current": current}
-          for_each(object!(.snapshot)) -> |uid, binding| {
-            binding = set!(object!(binding), ["snapshot"], current)
-            entries = set!(entries, [uid], binding)
+          records = {}
+          for_each(object(doc.workloads) ?? {}) -> |uid, row| {
+            b = object!(row)
+            if b.pod_uid != uid { abort }
+            b.created_at = int!(b.created_at)
+            b.observed_at = int!(b.observed_at)
+            records = set!(records, [uid], b)
           }
-          for_each(object(.database_snapshot) ?? {}) -> |uid, binding| {
-            binding = set!(object!(binding), ["snapshot"], current)
-            entries = set!(entries, ["database:" + uid], binding)
+          for_each(object(doc.database_logs) ?? {}) -> |uid, row| {
+            b = object!(row)
+            if b.pod_uid != uid { abort }
+            b.created_at = int!(b.since)
+            b.observed_at = int!(b.observed_through)
+            b.database_id = string!(b.request_id)
+            records = set!(records, ["database:" + uid], b)
+          }
+          for_each(object!(doc.routes)) -> |digest, row| {
+            b = object!(row)
+            if !match(digest, r'^[a-f0-9]{64}$') || !is_null(get!(doc.revoked, [digest])) { abort }
+            b.address = {"accountId": b.account_id, "projectId": b.project_id,
+                         "applicationId": b.application_id, "environmentId": b.environment_id}
+            records = set!(records, ["route:" + digest], b)
+          }
+          for_each(records) -> |key, b| {
+            a = object!(b.address)
+            account = string!(a.accountId)
+            app = string!(a.applicationId)
+            tenant = object!(get!(doc.tenants, [account + "/" + app]))
+            if tenant.project_id != a.projectId || b.cluster_id != {{ required "managedObservations requires clusterId" .Values.clusterId | toJson }} ||
+              !match(account, r'^acc[0-9a-hjkmnp-tv-z]{17}$') ||
+              !match(app, r'^iap-[0-9a-hjkmnp-tv-z]{17}$') ||
+              !match(string!(a.environmentId), r'^ien-[0-9a-hjkmnp-tv-z]{17}$') ||
+              !match(string!(a.projectId), r'^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$') ||
+              int!(tenant.account_number) < 1 || int!(tenant.account_number) > 4294967295 ||
+              int!(tenant.project_number) < 1 || int!(tenant.project_number) > 4294967295 { abort }
+            binding = {
+              "snapshot": current, "cluster_id": b.cluster_id, "account_id": account, "project_id": a.projectId,
+              "application_id": app, "environment_id": a.environmentId,
+              "account_number": tenant.account_number, "project_number": tenant.project_number
+            }
+            if starts_with(key, "route:") {
+              if b.gateway_namespace != account || b.route_namespace != account { abort }
+              binding.gateway_name = string!(b.gateway_name)
+              binding.route_name = string!(b.route_name)
+            } else {
+              if int!(b.created_at) <= 0 || int!(b.observed_at) < int!(b.created_at) ||
+                int!(b.observed_at) > to_unix_timestamp(now(), unit: "milliseconds") { abort }
+              binding.pod_name = string!(b.pod_name)
+              binding.created_at = b.created_at
+              binding.expires_at = int!(b.observed_at) + 120000
+              if starts_with(key, "database:") {
+                binding.cnpg_cluster = string!(b.cnpg_cluster)
+                binding.cnpg_cluster_uid = string!(b.cnpg_cluster_uid)
+                binding.cnpg_database_uid = string!(b.cnpg_database_uid)
+                binding.database_id = string!(b.database_id)
+                binding.observed_through = b.observed_at
+              }
+            }
+            entries = set!(entries, [key], binding)
           }
           . = entries
+      reject_registry:
+        type: remap
+        inputs: [install_workload_bindings.dropped]
+        source: |
+          . = {"current": uuid_v4()}
       managed_edge:
         type: remap
         inputs: [envoy_stdout]
@@ -132,12 +200,27 @@ data:
             abort
           }
 
+          # Use the request start time, not the time Envoy flushed stdout.
+          start = from_unix_timestamp!(to_int!(replace(string!(record.request_start), ".", "")), unit: "nanoseconds")
+          status = to_string!(record.status)
+          elapsed = to_string!(record.duration_ms)
+          received = to_string!(record.bytes_received)
+          sent = to_string!(record.bytes_sent)
+          decimal = r'^[0-9]{1,19}$'
+          if start > timestamp!(.timestamp) || pod_uid == "00000000-0000-0000-0000-000000000000" ||
+            !match(string!(record.route_binding), r'^[a-f0-9]{64}$') ||
+            !match(string!(record.route_namespace), name_pattern) || !match(string!(record.route_name), name_pattern) ||
+            !includes(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "OTHER"], record.method) ||
+            !match(status, r'^(0|[1-5][0-9]{2})$') ||
+            !match(elapsed, decimal) || !match(received, decimal) || !match(sent, decimal) { abort }
+          status_class = "none"
+          if status != "0" { status_class = slice!(status, 0, 1) + "xx" }
           . = {
-            "timestamp": timestamp!(.timestamp),
-            "pod_uid": pod_uid,
-            "gateway_namespace": gateway_namespace,
-            "gateway_name": gateway_name,
-            "record": record
+            "timestamp": start, "source": "envoy_access", "message": "envoy gateway request",
+            "instance": pod_uid, "gateway_namespace": gateway_namespace, "gateway_name": gateway_name,
+            "route_namespace": record.route_namespace, "route_name": record.route_name, "route_binding": record.route_binding,
+            "method": record.method, "status": to_int!(status), "status_class": status_class,
+            "duration_ms": to_int!(elapsed), "bytes_received": to_int!(received), "bytes_sent": to_int!(sent)
           }
       managed_workload:
         type: remap
@@ -184,16 +267,15 @@ data:
           }
       distinguish_workload_binding:
         type: route
-        inputs: [managed_workload, managed_database]
+        inputs: [managed_workload, managed_database, managed_edge]
         route:
           present: |
-            key = string!(.pod_uid)
             database = .namespace == "prt-cnpg"
-            if database { key = "database:" + key }
+            key = if .source == "envoy_access" { "route:" + string!(.route_binding) } else if database { "database:" + string!(.pod_uid) } else { string!(.pod_uid) }
             current, missing_snapshot = get_enrichment_table_record("workload_bindings", {"key": "current"})
             found, missing_pod = get_enrichment_table_record("workload_bindings", {"key": key})
             missing_snapshot == null && missing_pod == null && found.value.snapshot == current.value &&
-              int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds") &&
+              (.source == "envoy_access" || int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds")) &&
               (!database || to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds") < int!(found.value.observed_through))
       managed_database:
         type: remap
@@ -256,22 +338,17 @@ data:
         drop_on_abort: true
         drop_on_error: true
         source: |
-          key = string!(.pod_uid)
           database = .namespace == "prt-cnpg"
-          if database { key = "database:" + key }
+          key = if .source == "envoy_access" { "route:" + string!(.route_binding) } else if database { "database:" + string!(.pod_uid) } else { string!(.pod_uid) }
           current = get_enrichment_table_record!("workload_bindings", {"key": "current"})
           found = get_enrichment_table_record!("workload_bindings", {"key": key})
           binding = object!(found.value)
           cluster = {{ required "managedObservations requires clusterId" .Values.clusterId | toJson }}
           time_ms = to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds")
-          expires_at = int!(binding.expires_at)
           account = int!(binding.account_number)
           project = int!(binding.project_number)
           if binding.snapshot != current.value || binding.cluster_id != cluster ||
-            binding.pod_name != .pod_name ||
-            account < 1 || account > 4294967295 || project < 1 || project > 4294967295 ||
-            time_ms < int!(binding.created_at) || time_ms >= expires_at ||
-            to_unix_timestamp(now(), unit: "milliseconds") >= expires_at {
+            account < 1 || account > 4294967295 || project < 1 || project > 4294967295 {
             abort
           }
           event = {
@@ -283,12 +360,31 @@ data:
             "project_id": binding.project_id,
             "application_id": binding.application_id,
             "environment_id": binding.environment_id,
-            "pod_uid": .pod_uid,
-            "pod_name": .pod_name,
-            "container": .container,
-            "stream": .stream,
             "tenant_account": account,
             "tenant_project": project
+          }
+          if .source == "envoy_access" {
+            if binding.gateway_name != .gateway_name || binding.route_name != .route_name ||
+              binding.account_id != .gateway_namespace || binding.account_id != .route_namespace { abort }
+            event.source = "envoy_access"
+            event.instance = .instance
+            event.gateway_name = .gateway_name
+            event.route_name = .route_name
+            event.route_binding = .route_binding
+            event.method = .method
+            event.status = .status
+            event.status_class = .status_class
+            event.duration_ms = .duration_ms
+            event.bytes_received = .bytes_received
+            event.bytes_sent = .bytes_sent
+          } else {
+            expires_at = int!(binding.expires_at)
+            if binding.pod_name != .pod_name || time_ms < int!(binding.created_at) || time_ms >= expires_at ||
+              to_unix_timestamp(now(), unit: "milliseconds") >= expires_at { abort }
+            event.pod_uid = .pod_uid
+            event.pod_name = .pod_name
+            event.container = .container
+            event.stream = .stream
           }
           if database {
             if binding.cnpg_cluster != .cnpg_cluster || time_ms >= int!(binding.observed_through) {
@@ -300,39 +396,11 @@ data:
             event.cnpg_database_uid = binding.cnpg_database_uid
             event.severity = .severity
             event.sqlstate = .sqlstate
-          } else if binding.account_id != .namespace {
+          } else if .source != "envoy_access" && binding.account_id != .namespace {
             abort
           }
           . = event
     sinks:
-      managed_collector:
-        type: http
-        inputs: [managed_edge]
-        uri: http://127.0.0.1:8787/edge
-        method: post
-        compression: none
-        healthcheck:
-          enabled: false
-        proxy:
-          enabled: false
-        request:
-          concurrency: 1
-          timeout_secs: 15
-          retry_attempts: 5
-          headers:
-            Content-Type: application/x-ndjson
-        batch:
-          max_events: 128
-          max_bytes: 131072
-          timeout_secs: 1
-        buffer:
-          type: memory
-          max_events: 512
-          when_full: drop_newest
-        encoding:
-          codec: json
-        framing:
-          method: newline_delimited
       workload_logs:
         type: http
         inputs: [workload_tenant]

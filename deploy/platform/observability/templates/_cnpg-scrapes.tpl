@@ -24,7 +24,15 @@ spec:
       - key: iori.pro-robotech.io/scrape
         operator: In
         values: [cnpg-system, cnpg-tenant]
+  {{- if .node }}
+  nodeSelector:
+    kubernetes.io/hostname: {{ .node.name | quote }}
+  {{- end }}
   podMetadata:
+    {{- if .node }}
+    annotations:
+      iori.pro-robotech.io/kubelet-node-uid: {{ .node.uid | quote }}
+    {{- end }}
     labels:
       app.kubernetes.io/part-of: iori-observability
   image:
@@ -41,6 +49,11 @@ spec:
     requests: {cpu: 10m, memory: 24Mi}
     limits: {memory: 96Mi}
   volumes:
+    {{- if .node }}
+    # This single public PEM contains the leaf and its local issuer.
+    - name: kubelet-serving-public
+      hostPath: {path: /var/lib/kubelet/pki/kubelet.crt, type: File}
+    {{- end }}
     {{- range $app := $systems }}
     - name: {{ $app }}-server-ca
       configMap:
@@ -48,6 +61,11 @@ spec:
         items: [{key: ca.crt, path: ca.crt}]
     {{- end }}
   volumeMounts:
+    {{- if .node }}
+    - name: kubelet-serving-public
+      mountPath: /etc/iori/kubelet.crt
+      readOnly: true
+    {{- end }}
     {{- range $app := $systems }}
     - name: {{ $app }}-server-ca
       readOnly: true

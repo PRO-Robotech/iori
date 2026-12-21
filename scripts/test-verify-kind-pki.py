@@ -755,14 +755,18 @@ class KubeletMetricsTest(unittest.TestCase):
     def test_requires_the_installed_node_and_verified_https(self):
         name, uid, _ = self.target
         meta = {"name": name, "uid": uid}
-        env = [{"name": "IORI_KIND_KUBELET_NODE", "value": name}, {"name": "IORI_KIND_KUBELET_NODE_UID", "value": uid}]
-        pod = {"containers": [{"name": "agent"}], "initContainers": [{"name": "controller", "env": env}]}
-        tls = {"caFile": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}
+        pem = "/etc/iori/kubelet.crt"
+        host = {"path": "/var/lib/kubelet/pki/kubelet.crt", "type": "File"}
+        mount = {"name": "kubelet-serving-public", "mountPath": pem, "readOnly": True}
+        agent = {"nodeSelector": {"kubernetes.io/hostname": name},
+                 "podMetadata": {"annotations": {"iori.pro-robotech.io/kubelet-node-uid": uid}},
+                 "volumes": [{"name": "kubelet-serving-public", "hostPath": host}], "volumeMounts": [mount]}
+        tls = {"caFile": pem, "serverName": name}
         node = {"metadata": meta, "status": {"addresses": [{"type": "InternalIP", "address": "172.18.0.2"},
                 {"type": "Hostname", "address": name}], "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}}}}
         rows = {
             ("nodes",): {"items": [node]},
-            ("deployment", "openbao-platform-controller", "-n", "prt-openbao"): {"spec": {"template": {"spec": pod}}},
+            ("vmagents.operator.victoriametrics.com", "iori-observability", "-n", "prt-observability"): {"spec": agent},
             ("vmnodescrapes.operator.victoriametrics.com", "iori-kubelet-workload-usage", "-n", "prt-observability"): {
                 "spec": {"scheme": "https", "path": "/metrics/cadvisor", "tlsConfig": tls,
                          "bearerTokenFile": "/var/run/secrets/kubernetes.io/serviceaccount/token"}},
@@ -772,8 +776,11 @@ class KubeletMetricsTest(unittest.TestCase):
         self.assertEqual(PKI.kind_kubelet_target(read), self.target)
         with mock.patch.dict(meta, uid="replacement"), self.assertRaises(FAILURE):
             PKI.kind_kubelet_target(read)
-        with mock.patch.dict(tls, insecureSkipVerify=True), self.assertRaises(FAILURE):
-            PKI.kind_kubelet_target(read)
+        for obj, change in [(tls, {"insecureSkipVerify": True}), (tls, {"serverName": "another-node"}),
+                            (host, {"path": "/var/lib/kubelet/pki"}), (host, {"type": "Directory"}),
+                            (mount, {"readOnly": False}), (tls, {"caFile": "wrong.crt"})]:
+            with self.subTest(change=change), mock.patch.dict(obj, change), self.assertRaises(FAILURE):
+                PKI.kind_kubelet_target(read)
 
 
 class CNPGMetricsTest(unittest.TestCase):

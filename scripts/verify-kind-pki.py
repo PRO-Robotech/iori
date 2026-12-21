@@ -704,17 +704,22 @@ def kind_kubelet_target(read):
             {"type": "Hostname", "address": meta["name"]} in status["addresses"] and
             status["daemonEndpoints"]["kubeletEndpoint"]["Port"] == 10250 and not meta.get("deletionTimestamp"),
             "unexpected kubelet address")
-    pod = read("deployment", "openbao-platform-controller", "-n", "prt-openbao")["spec"]["template"]["spec"]
-    controller, = [c for c in pod.get("initContainers", []) + pod["containers"] if c["name"] == "controller"]
-    env = {e["name"]: e.get("value") for e in controller["env"] if e["name"].startswith("IORI_KIND_KUBELET_")}
-    require(env == {"IORI_KIND_KUBELET_NODE": meta["name"], "IORI_KIND_KUBELET_NODE_UID": meta["uid"]},
+    agent = read("vmagents.operator.victoriametrics.com", "iori-observability", "-n", "prt-observability")["spec"]
+    require(agent["podMetadata"]["annotations"]["iori.pro-robotech.io/kubelet-node-uid"] == meta["uid"] and
+            agent["nodeSelector"].get("kubernetes.io/hostname") == meta["name"],
             "kubelet differs from the Node pinned at installation")
+    pem = "/etc/iori/kubelet.crt"
+    require([v["hostPath"] for v in agent["volumes"] if "hostPath" in v] == [
+                {"path": "/var/lib/kubelet/pki/kubelet.crt", "type": "File"}] and
+            [v["name"] for v in agent["volumes"] if "hostPath" in v] == ["kubelet-serving-public"] and
+            [m for m in agent["volumeMounts"] if m["name"] == "kubelet-serving-public"] == [
+                {"name": "kubelet-serving-public", "mountPath": pem, "readOnly": True}],
+            "vmagent must mount only the public kubelet certificate read-only")
     scrape = read("vmnodescrapes.operator.victoriametrics.com", "iori-kubelet-workload-usage",
                   "-n", "prt-observability")["spec"]
     tls = scrape["tlsConfig"]
     require(scrape.get("scheme") == "https" and scrape.get("path") == "/metrics/cadvisor" and
-            tls.get("caFile") == "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt" and
-            not tls.get("insecureSkipVerify") and not tls.get("serverName") and
+            tls.get("caFile") == pem and not tls.get("insecureSkipVerify") and tls.get("serverName") == meta["name"] and
             scrape.get("bearerTokenFile") == "/var/run/secrets/kubernetes.io/serviceaccount/token",
             "vmagent must verify the serving certificate at the kubelet address")
     return meta["name"], meta["uid"], addresses[0] + ":10250"

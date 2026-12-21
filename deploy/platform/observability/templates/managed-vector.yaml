@@ -97,42 +97,9 @@ spec:
             - name: vector-kube-api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
-        - name: observation-collector
-          image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
-          args: [observation-collector]
-          {{- if not .Values.kubeletWorkloadUsage.enabled }}
-          env:
-            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
-              value: {{ required "managedObservations requires clusterId" .Values.clusterId | quote }}
-            - name: IORI_OBSERVATION_COLLECTOR_UID
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.uid
-          {{- end }}
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: 65532
-            runAsGroup: 65532
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 20m
-              memory: 32Mi
-            limits:
-              memory: 128Mi
-          volumeMounts:
             - name: registry
-              mountPath: /etc/iori/observations
+              mountPath: /etc/iori-observations
               readOnly: true
-          {{- if not .Values.kubeletWorkloadUsage.enabled }}
-            - name: cgroups
-              mountPath: /var/run/iori/cgroups
-              readOnly: true
-              recursiveReadOnly: IfPossible
-          {{- end }}
       volumes:
         - name: vector-config
           configMap:
@@ -169,10 +136,4 @@ spec:
             items:
               - key: registry.json
                 path: registry.json
-        {{- if not .Values.kubeletWorkloadUsage.enabled }}
-        - name: cgroups
-          hostPath:
-            path: /sys/fs/cgroup
-            type: Directory
-        {{- end }}
 {{- end }}

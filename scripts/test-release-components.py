@@ -326,7 +326,6 @@ V78_PLATFORM_ADDITIONS = (
     "deploy/platform/oci-publish/templates/import-cleanup.yaml",
     "deploy/platform/openbao/templates/_native-job-signing.tpl",
     "deploy/platform/openbao/templates/certificate-publication-prerequisites.yaml",
-    "deploy/platform/openbao/templates/kind-kubelet.tpl",
     "deploy/platform/openbao/templates/kyverno-admission-pods.yaml",
     "deploy/platform/openbao/templates/platform-key-publication.yaml",
 )

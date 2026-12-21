@@ -3,6 +3,7 @@
 
 """Exercise the installed Vector workload path using local synthetic records."""
 
+from copy import deepcopy
 from gzip import decompress
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,13 +47,65 @@ def event(index, message, *, stream="stdout", event_time=None, pod="application-
 
 def snapshot():
     now = time.time_ns() // 1_000_000
+    doc = {"version": 1, "tenants": {}, "routes": {}, "revoked": {}, "workloads": {}, "database_logs": {}}
+    for i, uid in enumerate(UIDS):
+        account, project, app, env = ACCOUNTS[i], f"project-{i}", f"iap-{i:017d}", f"ien-{i:017d}"
+        a = {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env}
+        doc["tenants"][account + "/" + app] = {
+            "project_id": project, "account_number": NUMBERS[i][0], "project_number": NUMBERS[i][1]}
+        doc["workloads"][uid] = {
+            "cluster_id": "iori-kind", "address": a, "pod_name": "application-worker-0",
+            "pod_uid": uid, "created_at": now - 60_000, "observed_at": now - 1000}
+        doc["routes"][str(i + 1) * 64] = {
+            "cluster_id": "iori-kind", "account_id": account, "project_id": project, "application_id": app,
+            "environment_id": env, "gateway_namespace": account, "gateway_name": "gateway",
+            "route_namespace": account, "route_name": "route"}
+        db_uid = f"00000000-0000-4000-b000-{i+1:012d}"
+        cluster = f"iori-{i+1:024x}-pg"
+        doc["database_logs"][db_uid] = {
+            "cluster_id": "iori-kind", "pod_name": cluster + "-1", "pod_uid": db_uid, "address": a,
+            "since": now - 30_000, "observed_through": now - 1000, "cnpg_cluster": cluster,
+            "request_id": f"req-{i}", "cnpg_cluster_uid": f"00000000-0000-4000-8000-{i+7:012d}",
+            "cnpg_database_uid": f"00000000-0000-4000-8000-{i+11:012d}"}
+    return doc
+
+
+def gateway(i, status, digest=None):
+    raw = deepcopy(FIXTURE["EVENT"])
+    raw["fixture_time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    labels = raw["kubernetes"]["pod_labels"]
+    labels["gateway.envoyproxy.io/owning-gateway-namespace"] = ACCOUNTS[i]
+    raw["message"] = json.dumps({**FIXTURE["RECORD"], "route_binding": digest or str(i + 1) * 64,
+                                 "request_start": f"{int(time.time())-4}.123456789",
+                                 "route_namespace": ACCOUNTS[i], "status": status})
+    return raw
+
+
+def database(i, plan, code, **fields):
+    uid, entry = list(plan["database_logs"].items())[i]
+    pod = entry["pod_name"]
+    payload = {"database_name": "application", "user_name": "iori_example_app", "backend_type": "client backend",
+               "error_severity": "ERROR", "sql_state_code": code, "query": "SQL_MARKER", "message": "SECRET_MARKER",
+               "detail": "postgres://test:synthetic@invalid/db", "audit": {"statement": "AUDIT_MARKER"}, **fields}
     return {
-        uid: {"cluster_id": "iori-kind", "pod_name": "application-worker-0", "account_id": ACCOUNTS[i],
-              "project_id": f"project-{i}", "application_id": f"iap-{i:017d}", "environment_id": f"ien-{i:017d}",
-              "created_at": now - 30_000, "expires_at": now + 60_000,
-              "account_number": NUMBERS[i][0], "project_number": NUMBERS[i][1]}
-        for i, uid in enumerate(UIDS)
+        "fixture_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()-6)),
+        "file": f"/var/log/pods/prt-cnpg_{pod}_{uid}/postgres/0.log", "stream": "stdout",
+        "message": json.dumps({"logger": "postgres", "msg": "record", "logging_pod": pod, "record": payload}),
+        "kubernetes": {"pod_namespace": "prt-cnpg", "container_name": "postgres", "pod_uid": uid, "pod_name": pod,
+                       "pod_labels": {"cnpg.io/podRole": "instance", "cnpg.io/cluster": entry["cnpg_cluster"]}},
     }
+
+
+def project(path, document):
+    # Kubelet switches ..data to a fresh directory, keeping the outer symlink.
+    target = path.parent / str(time.time_ns())
+    target.mkdir()
+    (target / path.name).write_text(json.dumps(document, separators=(",", ":")) + "\n")
+    marker = path.parent / "..next"
+    marker.symlink_to(target.name)
+    marker.replace(path.parent / "..data")
+    if not path.is_symlink():
+        path.symlink_to("..data/" + path.name)
 
 
 def exchange(port, method, path, body=None, headers=None):
@@ -76,7 +129,7 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
         docs = self.render("observability", values={"managedObservations": True})
         daemon, = [doc for (kind, _), doc in docs.items() if kind == "DaemonSet"]
         self.assertEqual(daemon["metadata"]["name"], NAME)
-        self.assertEqual(len(daemon["spec"]["template"]["spec"]["containers"]), 2)
+        self.assertEqual([c["name"] for c in daemon["spec"]["template"]["spec"]["containers"]], ["vector"])
         self.assertEqual(docs["ClusterRole", NAME]["rules"], [
             {"apiGroups": [""], "resources": ["pods", "nodes"], "verbs": ["list", "watch"]},
         ])
@@ -86,7 +139,11 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
         self.assertFalse(source["insert_namespace_fields"])
         self.assertEqual(source["include_paths_glob_patterns"], ["/var/log/pods/acc?????????????????_*/app/*.log*"])
         self.assertEqual(source["pod_annotation_fields"], {"pod_annotations": "", "pod_labels": ""})
-        self.assertEqual(config["sources"]["workload_binding_feed"]["endpoint"], "http://127.0.0.1:8787/workload-bindings")
+        registry = config["sources"]["registry_file"]
+        self.assertEqual(registry["type"], "file")
+        self.assertEqual(registry["include"], ["/etc/iori-observations/registry.json"])
+        self.assertTrue(registry["ignore_checkpoints"])
+        self.assertFalse(any(s["type"] == "http_client" for s in config["sources"].values()))
         self.assertLessEqual(config["enrichment_tables"]["early_workload_logs"]["max_byte_size"], 8 << 20)
         sink = config["sinks"]["workload_logs"]
         endpoint = urlsplit(sink["uri"])
@@ -141,32 +198,27 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
         victoria = self.start_victoria() if VLOGS else None
         config = yaml.safe_load(path.read_text())
         config["data_dir"] = self.work.name
-        del config["sources"]["envoy_stdout"], config["transforms"]["managed_edge"], config["sinks"]["managed_collector"]
-        config["sources"]["workload_stdout"] = {"type": "stdin", "decoding": {"codec": "json"}}
-        config["sources"]["workload_binding_feed"]["scrape_interval_secs"] = 1
-        config["transforms"]["managed_workload"]["source"] = (
-            '.timestamp = parse_timestamp!(string!(.fixture_time), format: "%+")\n' + config["transforms"]["managed_workload"]["source"]
-        )
+        projection = Path(self.work.name) / "registry.json"
+        config["sources"] = {
+            "registry_file": {**config["sources"]["registry_file"], "include": [str(projection)]},
+            "events": {"type": "stdin", "decoding": {"codec": "json"}},
+        }
+        for key in ("managed_workload", "managed_edge", "managed_database"):
+            transform = config["transforms"][key]
+            transform["inputs"] = ["events"]
+            transform["source"] = '.timestamp = parse_timestamp!(string!(.fixture_time), format: "%+")\n' + transform["source"]
         config["enrichment_tables"]["early_workload_logs"]["ttl"] = 4
-        latest, plan = {}, snapshot()
+        plan = snapshot()
+        project(projection, {"version": 1, "tenants": {}, "routes": {}, "revoked": {}})
         polled, held, received = Queue(), Queue(), Queue()
 
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path != "/workload-bindings":
-                    self.send_error(404)
-                    return
-                current = latest
-                data = json.dumps({"snapshot": current}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(data)
-                polled.put(current)
-
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
-                if self.path == "/held":
+                if self.path == "/projected":
+                    polled.put(body)
+                    self.send_response(204)
+                elif self.path == "/held":
                     held.put(body)
                     self.send_response(204)
                 else:
@@ -187,7 +239,9 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
             thread.start()
             try:
                 origin = f"http://127.0.0.1:{server.server_port}"
-                config["sources"]["workload_binding_feed"]["endpoint"] = origin + "/workload-bindings"
+                config["sinks"]["registry_probe"] = {"type": "http", "inputs": ["install_workload_bindings", "reject_registry"],
+                                                    "uri": origin + "/projected", "batch": {"max_events": 1},
+                                                    "encoding": {"codec": "json"}, "healthcheck": {"enabled": False}}
                 endpoint = urlsplit(config["sinks"]["workload_logs"]["uri"])
                 config["sinks"]["workload_logs"]["uri"] = f"{origin}{endpoint.path}?{endpoint.query}"
                 config["sinks"]["held_probe"] = {"type": "http", "inputs": ["hold_workload_logs"], "uri": origin + "/held",
@@ -198,7 +252,7 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                 vector = subprocess.Popen([VECTOR, "--config", str(path)], env=env, text=True,
                                           stdin=subprocess.PIPE, stdout=trace, stderr=trace)
                 try:
-                    self.assertEqual(polled.get(timeout=6), {})
+                    self.assertIn(b'"current"', polled.get(timeout=6))
 
                     def send(*events):
                         vector.stdin.write("".join(json.dumps(item) + "\n" for item in events))
@@ -207,9 +261,8 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                     send(early)
                     self.assertIn(b"early stderr before binding", held.get(timeout=4))
                     self.assertTrue(received.empty())
-                    latest = plan
-                    while not polled.get(timeout=5):
-                        pass
+                    project(projection, plan)
+                    self.assertIn(UIDS[0].encode(), polled.get(timeout=6))
                     invalid = [event(0, "operator secret", namespace="prt-iori"),
                                event(1, "UID belongs to other namespace", uid=UIDS[0]),
                                event(0, "wrong Pod name", pod="reused-name"),
@@ -218,9 +271,14 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                     invalid.append({**event(0, "UID and file disagree"), "file": b["file"]})
                     no_image = event(0, "init image must not pass")
                     del no_image["kubernetes"]["container_image"]
-                    send(a, b, *invalid, no_image)
+                    invalid.extend([gateway(0, 403, "2" * 64), gateway(1, 200, "f" * 64),
+                                    database(0, plan, "23505", user_name="operator"),
+                                    database(1, plan, "23505", database_name="kaname"),
+                                    database(1, plan, "XX000")])
+                    send(a, b, gateway(0, 202), gateway(1, 503), database(0, plan, "22P02"),
+                         database(1, plan, "23505"), *invalid, no_image)
                     deliveries = []
-                    while sum(len(rows) for _, rows in deliveries) < 3:
+                    while sum(len(rows) for _, rows in deliveries) < 7:
                         try:
                             sent_path, headers, body, status = received.get(timeout=10)
                         except Empty:
@@ -232,11 +290,10 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                         self.assertEqual(headers["Content-Encoding"], "gzip")
                         rows = [json.loads(line) for line in decompress(body).splitlines()]
                         deliveries.append(((int(headers["AccountID"]), int(headers["ProjectID"])), rows))
-                    latest = {}
-                    for _ in range(2):
-                        while polled.get(timeout=5):
-                            pass
-                    send(event(0, "removed from current snapshot"))
+                    removed = {**plan, "routes": {}, "workloads": {}, "database_logs": {}, "revoked": plan["routes"]}
+                    project(projection, removed)
+                    self.assertNotIn(UIDS[0].encode(), polled.get(timeout=6))
+                    send(event(0, "removed from current snapshot"), gateway(0, 401), database(1, plan, "23505"))
                     time.sleep(5)
                     self.assertTrue(received.empty(), "a rejected record reached VictoriaLogs")
                 finally:
@@ -257,13 +314,31 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
             for row in rows:
                 i = NUMBERS.index(tenant)
                 self.assertEqual(row["account_id"], ACCOUNTS[i])
-                self.assertEqual(row["pod_uid"], UIDS[i])
-                self.assertEqual(row["source"], "iori_app")
-                self.assertEqual(row["timestamp"], timestamps[row["message"]])
+                self.assertEqual(row["application_id"], f"iap-{i:017d}")
+                self.assertEqual(row["environment_id"], f"ien-{i:017d}")
+                self.assertEqual(row["project_id"], f"project-{i}")
                 self.assertNotIn("tenant_account", row)
                 self.assertNotIn("tenant_project", row)
                 self.assertNotIn("kubernetes", row)
+                if row["source"] == "envoy_access":
+                    self.assertEqual(row["status"], (202, 503)[i])
+                    self.assertEqual(row["status_class"], ("2xx", "5xx")[i])
+                    self.assertEqual(row["route_binding"], str(i+1) * 64)
+                    self.assertTrue(row["timestamp"].endswith(".123456789Z"))
+                    continue
+                if row["source"] == "iori_database":
+                    self.assertEqual(row["sqlstate"], ("22P02", "23505")[i])
+                    self.assertEqual(row["database_id"], f"req-{i}")
+                    self.assertEqual(row["message"], "PostgreSQL diagnostic")
+                    self.assertNotRegex(json.dumps(row), "MARKER|postgres://|test:synthetic")
+                    continue
+                self.assertEqual(row["pod_uid"], UIDS[i])
+                self.assertEqual(row["source"], "iori_app")
+                self.assertEqual(row["timestamp"], timestamps[row["message"]])
                 messages[tenant].append(row["message"])
+        for i, tenant in enumerate(NUMBERS):
+            self.assertCountEqual([r["source"] for target, rows in deliveries if target == tenant for r in rows],
+                                  ["iori_app"] * (2-i) + ["envoy_access", "iori_database"])
         self.assertCountEqual(messages[NUMBERS[0]], [a["message"], early["message"]])
         self.assertEqual(messages[NUMBERS[1]], [truncated])
         if victoria:
@@ -273,6 +348,19 @@ class ManagedWorkloadLogsTests(unittest.TestCase):
                                         {"Content-Type": "application/x-www-form-urlencoded", "AccountID": str(tenant[0]), "ProjectID": str(tenant[1])})
                 self.assertEqual(status, 200, body)
                 self.assertCountEqual([json.loads(line)["_msg"] for line in body.splitlines()], messages.get(tenant, []))
+                params = urlencode({"query": 'source:in("iori_database","envoy_access") | fields account_id, source, sqlstate, status'})
+                status, results = exchange(victoria, "POST", "/select/logsql/query", params, {
+                    "Content-Type": "application/x-www-form-urlencoded", "AccountID": str(tenant[0]), "ProjectID": str(tenant[1])})
+                self.assertEqual(status, 200, results)
+                rows = [json.loads(line) for line in results.splitlines()]
+                if tenant == (0, 0):
+                    self.assertEqual(rows, [])
+                    continue
+                i = NUMBERS.index(tenant)
+                self.assertEqual({r["account_id"] for r in rows}, {ACCOUNTS[i]})
+                self.assertCountEqual([r["source"] for r in rows], ["envoy_access", "iori_database"])
+                self.assertEqual(next(r["sqlstate"] for r in rows if r["source"] == "iori_database"), ("22P02", "23505")[i])
+                self.assertEqual(next(r["status"] for r in rows if r["source"] == "envoy_access"), ("202", "503")[i])
 
 
 del RENDER

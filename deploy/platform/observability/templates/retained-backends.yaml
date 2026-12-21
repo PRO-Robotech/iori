@@ -1,8 +1,39 @@
 {{- $owner := dict "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
+{{- $node := dict -}}
+{{- if .Values.kubeletWorkloadUsage.kindNodeCertificate -}}
+  {{- $list := lookup "v1" "Node" "" "" | default dict -}}
+  {{- if not (and .Values.kubeletWorkloadUsage.enabled (eq $list.kind "NodeList") (eq $list.apiVersion "v1")
+             (eq (len ($list.items | default list)) 1)) -}}
+    {{- fail "kindNodeCertificate requires one installed Kind node and enabled kubelet scrapes" -}}
+  {{- end -}}
+  {{- $item := first $list.items -}}
+  {{- $m := $item.metadata | default dict -}}
+  {{- $labels := $m.labels | default dict -}}
+  {{- $name := $m.name | default "" -}}
+  {{- $status := $item.status | default dict -}}
+  {{- $ips := list -}}
+  {{- range $address := $status.addresses -}}
+    {{- if eq $address.type "InternalIP" -}}
+      {{- $ips = append $ips $address.address -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (and (eq $item.kind "Node") (eq $item.apiVersion "v1") (empty $m.deletionTimestamp)
+        (regexMatch `^[a-z0-9]([a-z0-9-]{0,47}[a-z0-9])?-control-plane$` $name)
+        (regexMatch `^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$` ($m.uid | default ""))
+        (hasKey $labels "node-role.kubernetes.io/control-plane") (eq (get $labels "kubernetes.io/hostname") $name)
+        (eq (int (dig "daemonEndpoints" "kubeletEndpoint" "Port" 0 $status)) 10250)
+        (eq (len $ips) 1) (eq (len $status.addresses) 2)
+        (has (dict "type" "Hostname" "address" $name) $status.addresses)
+        (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}$` (first $ips))) -}}
+    {{- fail "kindNodeCertificate requires the Kind control plane, its DNS name and one internal IPv4 address" -}}
+  {{- end -}}
+  {{- $node = dict "name" $name "uid" $m.uid "ip" (first $ips) -}}
+{{- end -}}
+{{- $scrapes := dict "Release" .Release "Values" .Values "node" $node -}}
 {{- $rendered := include (print .Template.BasePath "/_observability-backends.tpl") . -}}
-{{- $rendered = printf "%s\n---\n%s" (trim $rendered) (trim (include (print .Template.BasePath "/_cnpg-scrapes.tpl") .)) -}}
+{{- $rendered = printf "%s\n---\n%s" (trim $rendered) (trim (include (print .Template.BasePath "/_cnpg-scrapes.tpl") $scrapes)) -}}
 {{- if .Values.kubeletWorkloadUsage.enabled -}}
-  {{- $rendered = printf "%s\n---\n%s" $rendered (trim (include (print .Template.BasePath "/_kubelet-workload-scrape.tpl") .)) -}}
+  {{- $rendered = printf "%s\n---\n%s" $rendered (trim (include (print .Template.BasePath "/_kubelet-workload-scrape.tpl") $scrapes)) -}}
 {{- end -}}
 {{- range $document := splitList "\n---\n" (trim $rendered) -}}
   {{- $desired := fromYaml $document -}}

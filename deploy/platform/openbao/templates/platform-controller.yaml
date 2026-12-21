@@ -53,7 +53,6 @@ template {
 {{- $migrationPort := 21444 -}}
 {{- $migrationMount := "/var/run/iori/cnpg-migration-stage" -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
-{{- $kubelet := include "iori.platform.openbao.kindKubelet" (dict "root" . "backend" $apiBackend) | mustFromJson -}}
 {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
 {{- $namespace := "prt-openbao" -}}
 {{- $image := include "iori.platform.openbao.adapterImage" . -}}
@@ -63,10 +62,6 @@ template {
 {{- $writerRole := "openbao-platform-role-writer" -}}
 {{- $uid := "65532" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
-{{- if $kubelet }}
-{{ include "iori.platform.openbao.kindKubeletRBAC" $kubelet }}
----
-{{- end }}
 {{- if $databaseV2 }}
 apiVersion: v1
 kind: ConfigMap
@@ -215,10 +210,6 @@ spec:
             {{- end }}
             {{- if $migrationStage }}
             - {name: IORI_CNPG_MIGRATION_STAGE_PROFILE, value: {{ printf "%s/profile.json" $migrationMount | quote }}}
-            {{- end }}
-            {{- if $kubelet }}
-            - {name: IORI_KIND_KUBELET_NODE, value: {{ $kubelet.name | quote }}}
-            - {name: IORI_KIND_KUBELET_NODE_UID, value: {{ $kubelet.uid | quote }}}
             {{- end }}
             - name: IORI_CONTROLLER_POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}

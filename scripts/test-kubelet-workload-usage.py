@@ -137,6 +137,93 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
         self.addCleanup(self.charts.doCleanups)
         self.charts.setUp()
 
+    def kind_observability(self, error=None):
+        name = "test-control-plane"
+        node = {"kind": "Node", "apiVersion": "v1", "metadata": {
+            "uid": UID, "name": name, "labels": {"node-role.kubernetes.io/control-plane": "",
+                                                   "kubernetes.io/hostname": name}},
+            "status": {"addresses": [{"type": "InternalIP", "address": "127.0.0.2"},
+                                     {"type": "Hostname", "address": name}],
+                       "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}}}}
+        self.charts.server.documents["/api/v1/nodes"] = {
+            "apiVersion": "v1", "kind": "NodeList", "metadata": {"resourceVersion": "3"},
+            "items": [node, node] if error else [node]}
+        return self.charts.render("observability", values={"kubeletWorkloadUsage": {
+            "enabled": True, "kindNodeCertificate": True}}, error=error)
+
+    def test_kind_reuses_only_the_public_node_file_without_csr_authority(self):
+        docs = self.kind_observability()
+        vm = docs["VMAgent", "iori-observability"]["spec"]
+        self.assertEqual(vm["nodeSelector"], {"kubernetes.io/hostname": "test-control-plane"})
+        self.assertEqual(vm["podMetadata"]["annotations"]["iori.pro-robotech.io/kubelet-node-uid"], UID)
+        self.assertEqual([v for v in vm["volumes"] if "hostPath" in v], [
+            {"name": "kubelet-serving-public", "hostPath": {"path": "/var/lib/kubelet/pki/kubelet.crt", "type": "File"}}])
+        self.assertEqual([v for v in vm["volumeMounts"] if v["name"] == "kubelet-serving-public"], [
+            {"name": "kubelet-serving-public", "mountPath": "/etc/iori/kubelet.crt", "readOnly": True}])
+        scrape = docs["VMNodeScrape", SCRAPE]["spec"]
+        self.assertEqual(scrape["tlsConfig"], {"serverName": "test-control-plane", "caFile": "/etc/iori/kubelet.crt"})
+        self.assertEqual(scrape["relabelConfigs"][:2], [
+            {"action": "keep", "sourceLabels": ["__meta_kubernetes_node_name"], "regex": "test-control-plane"},
+            {"action": "keep", "sourceLabels": ["__meta_kubernetes_node_address_InternalIP"], "regex": r"127\.0\.0\.2"}])
+        self.kind_observability(error="kindNodeCertificate requires one installed Kind node")
+        self.assertNotIn("serverTLSBootstrap", (ROOT / "deploy/kind-mvp/prerequisites/kind-openbao.yaml").read_text())
+        for domain in ("openbao", "observability"):
+            for template in (ROOT / "deploy/platform" / domain / "templates").rglob("*"):
+                if template.is_file():
+                    self.assertNotRegex(template.read_text(), r"certificatesigningrequests|kubernetes\.io/kubelet-serving|nodes/proxy")
+
+    @unittest.skipUnless(AGENT, "set VMAGENT_BIN to the pinned local binary")
+    def test_real_kind_vmagent_checks_dns_and_issuer_before_sending_the_token(self):
+        spec = self.kind_observability()["VMNodeScrape", SCRAPE]["spec"]
+        work = Path(self.charts.work.name)
+        authority = ca("kind-local")
+        hostname = spec["tlsConfig"]["serverName"]
+        hits = []
+        token = work / "kind-token"
+        token.write_text("local-kubelet-fixture")
+
+        class Kubelet(QuietHandler):
+            def do_GET(self):
+                hits.append((self.server.server_address[0], self.path, self.headers.get("Authorization")))
+                self.send_payload(b"test_value 2\n", "text/plain; version=0.0.4")
+
+        with ExitStack() as stack:
+            # Kubelet's public PEM contains its leaf followed by its local CA.
+            public = work / "kubelet.crt"
+            stack.enter_context(tls_server(work, hostname, "127.0.0.2", 10250, authority, Kubelet, ip_san=False))
+            public.write_bytes((work / f"{hostname}.crt").read_bytes() + authority[1].public_bytes(serialization.Encoding.PEM))
+            stack.enter_context(tls_server(work, "wrong-dns", "127.0.0.3", 10250, authority, Kubelet, ip_san=False))
+            stack.enter_context(tls_server(work, hostname, "127.0.0.4", 10250, ca("foreign"), Kubelet, ip_san=False))
+            job = {"job_name": "kind-kubelet", "scheme": spec["scheme"], "metrics_path": spec["path"],
+                   "follow_redirects": spec["follow_redirects"], "scrape_interval": "1s", "scrape_timeout": "900ms",
+                   "bearer_token_file": str(token), "tls_config": {"ca_file": str(public), "server_name": hostname},
+                   "static_configs": [{"targets": [f"127.0.0.{i}:10250" for i in (2, 3, 4)]}]}
+            config = work / "kind-scrape.yaml"
+            config.write_text(yaml.safe_dump({"scrape_configs": [job]}))
+            port = ephemeral_port()
+            trace = work / "kind-vmagent.log"
+            log = stack.enter_context(trace.open("wb"))
+            agent = subprocess.Popen([AGENT, f"-httpListenAddr=127.0.0.1:{port}", f"-promscrape.config={config}",
+                                      f"-remoteWrite.url=http://127.0.0.1:{ephemeral_port()}/api/v1/write",
+                                      "-remoteWrite.tmpDataPath=queue", "-memory.allowedBytes=80MiB"],
+                                     cwd=work, stdout=log, stderr=log, env={**os.environ, "GOMAXPROCS": "2"})
+            stack.callback(stop, agent)
+            states = {}
+            for _ in range(50):
+                try:
+                    status, raw = get(port, "/api/v1/targets", {})
+                    if status == 200:
+                        active = json.loads(raw)["data"]["activeTargets"]
+                        states = {t["labels"]["instance"]: t["health"] for t in active if t.get("lastScrape")}
+                        if states == {"127.0.0.2:10250": "up", "127.0.0.3:10250": "down", "127.0.0.4:10250": "down"}:
+                            break
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            self.assertEqual(states, {"127.0.0.2:10250": "up", "127.0.0.3:10250": "down", "127.0.0.4:10250": "down"},
+                             trace.read_text()[-1400:])
+            self.assertEqual(set(hits), {("127.0.0.2", "/metrics/cadvisor", "Bearer local-kubelet-fixture")})
+
     def test_helm_enables_only_the_kubelet_metrics_boundary(self):
         default = self.charts.render("observability")
         self.assertNotIn(("VMNodeScrape", SCRAPE), default)

@@ -10,6 +10,7 @@ routeBindings: []
 workloadBindings: []
 kubeletWorkloadUsage:
   enabled: false
+  kindNodeCertificate: false
 storage:
   className: standard
   logs: 2Gi

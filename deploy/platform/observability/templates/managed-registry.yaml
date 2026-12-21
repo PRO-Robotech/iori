@@ -36,7 +36,8 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
 data:
-  registry.json: '{"version":1,"tenants":{},"routes":{},"revoked":{}}'
+  registry.json: |
+    {"version":1,"tenants":{},"routes":{},"revoked":{}}
 ---
 {{- end }}
 apiVersion: rbac.authorization.k8s.io/v1

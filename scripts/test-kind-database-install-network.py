@@ -276,44 +276,6 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertTrue(permits_pod(recipient_policy, "ingress", recipient_namespace, sender_namespace, labels(sender_pod), port, target),
                         f"missing ingress from {sender_pod['metadata']['name']} to {service['metadata']['name']} TCP {port}")
 
-    def test_kind_kubelet_serving_is_pinned_to_the_api_node(self):
-        self.rename_control_plane(cnpg.NODE, cnpg.ADDRESS)
-        self.node["status"]["addresses"].append({"type": "Hostname", "address": cnpg.NODE})
-        self.node["status"]["daemonEndpoints"] = {"kubeletEndpoint": {"Port": 10250}}
-        # Kubernetes omits TypeMeta on NodeList items. The dynamic Helm
-        # client should recover the item GVK from the envelope.
-        self.node.pop("kind")
-        self.node.pop("apiVersion")
-        opt = {"kindKubeletServing": True}
-        installed = self.render_openbao("iori-database", **opt)
-        role = "iori-kind-kubelet-serving"
-        policy = role + ".iori.pro-robotech.io"
-        self.assertEqual(installed["ClusterRole", role]["rules"], [
-            {"apiGroups": [""], "resources": ["nodes"], "resourceNames": [cnpg.NODE], "verbs": ["get"]},
-            {"apiGroups": ["certificates.k8s.io"], "resources": ["certificatesigningrequests"], "verbs": ["get", "list"]},
-            {"apiGroups": ["certificates.k8s.io"], "resources": ["certificatesigningrequests/approval"], "verbs": ["patch"]},
-            {"apiGroups": ["certificates.k8s.io"], "resources": ["signers"],
-             "resourceNames": ["kubernetes.io/kubelet-serving"], "verbs": ["approve"]}])
-        self.assertEqual(installed["ClusterRoleBinding", role]["subjects"], [
-            {"kind": "ServiceAccount", "name": PLATFORM, "namespace": "prt-openbao"}])
-        binding = installed["ValidatingAdmissionPolicyBinding", policy]["spec"]
-        self.assertEqual(binding, {"policyName": policy, "validationActions": ["Deny"],
-                                    "paramRef": {"name": cnpg.NODE, "parameterNotFoundAction": "Deny"}})
-        spec = installed["ValidatingAdmissionPolicy", policy]["spec"]
-        self.assertEqual(spec["paramKind"], {"apiVersion": "v1", "kind": "Node"})
-        self.assertEqual(spec["failurePolicy"], "Fail")
-        checks = " ".join(r["expression"] for r in spec["validations"])
-        for pin in (cnpg.NODE_UID, cnpg.ADDRESS, "system:node:" + cnpg.NODE, "kubernetes.io/kubelet-serving"):
-            self.assertIn(pin, checks)
-        controller, = installed["Deployment", PLATFORM]["spec"]["template"]["spec"]["initContainers"]
-        self.assertEqual({v["name"]: v["value"] for v in controller["env"] if v["name"].startswith("IORI_KIND_KUBELET_")},
-                         {"IORI_KIND_KUBELET_NODE": cnpg.NODE, "IORI_KIND_KUBELET_NODE_UID": cnpg.NODE_UID})
-        self.assertNotIn(("ClusterRole", role), self.render_openbao("iori-database"))
-        self.node["status"]["addresses"][0]["address"] = "172.18.0.71"
-        self.render_openbao("iori-database", **opt, error="kindKubeletServing requires the pinned Kind node identity")
-        self.server.documents["/api/v1/nodes"]["items"].append(deepcopy(self.node))
-        self.render_openbao("iori-database", **opt, error="kindKubeletServing requires the single installed")
-
     def test_nondefault_kind_install_order_and_network(self):
         node, address = "audit-lab-control-plane", "172.26.0.5"
         openbao, cnpg_docs, iori = self.render_stages(node, address)
@@ -466,6 +428,5 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
 
 
 if __name__ == "__main__":
-    unittest.main(defaultTest=["KindDatabaseInstallNetworkTests.test_kind_kubelet_serving_is_pinned_to_the_api_node",
-                               "KindDatabaseInstallNetworkTests.test_nondefault_kind_install_order_and_network",
+    unittest.main(defaultTest=["KindDatabaseInstallNetworkTests.test_nondefault_kind_install_order_and_network",
                                "KindDatabaseInstallNetworkTests.test_default_kind_install_uses_live_node_and_endpoint"])

@@ -1,7 +1,7 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Render the distributable chart and exercise the managed Vector HTTP wire locally."""
+"""Render the distributable chart and exercise native Vector parsing locally."""
 
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,16 +72,12 @@ class ManagedObservationCollectorTests(unittest.TestCase):
     def test_cadvisor_collects_without_a_second_resource_reader_or_node_mount(self):
         docs = self.render("observability", values={"managedObservations": True, "kubeletWorkloadUsage": {"enabled": True}})
         pod = docs["DaemonSet", NAME]["spec"]["template"]["spec"]
-        self.assertEqual([c["name"] for c in pod["containers"]], ["vector", "observation-collector"])
+        self.assertEqual([c["name"] for c in pod["containers"]], ["vector"])
         self.assertNotIn("cgroups", {v["name"] for v in pod["volumes"]})
         self.assertFalse(any(v.get("hostPath", {}).get("path", "").startswith("/sys") for v in pod["volumes"]))
-        collector = pod["containers"][1]
-        self.assertFalse(collector.get("env"))
-        self.assertEqual(collector["volumeMounts"], [
-            {"name": "registry", "mountPath": "/etc/iori/observations", "readOnly": True}])
-        query = docs["Deployment", "iori-observability-query"]["spec"]["template"]["spec"]["containers"]
-        self.assertTrue(any(e.get("name") == "IORI_WORKLOAD_USAGE_CLUSTER_ID" and e.get("value") == "iori-kind"
-                            for c in query for e in c.get("env", [])))
+        self.assertIn({"name": "registry", "mountPath": "/etc/iori-observations", "readOnly": True},
+                      pod["containers"][0]["volumeMounts"])
+        self.assertNotIn("initContainers", pod)
 
     def test_release_renders_one_compatible_and_scoped_collector(self):
         docs = self.managed_resources()
@@ -112,13 +108,13 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         ])
         self.assertEqual(docs["ClusterRoleBinding", NAME]["roleRef"]["name"], NAME)
         volumes = {value["name"]: value for value in spec["volumes"]}
-        vector, collector = spec["containers"]
+        vector, = spec["containers"]
         self.assertEqual(vector["name"], "vector")
         self.assertEqual(vector["image"], IMAGE)
         self.assertEqual(vector["args"], ["--config", "/etc/iori/vector.yaml"])
         self.assertEqual(vector["env"][0]["valueFrom"]["fieldRef"]["fieldPath"], "spec.nodeName")
         mounts = {mount["name"]: mount for mount in vector["volumeMounts"]}
-        self.assertEqual(set(mounts), {"vector-config", "pod-logs", "state", "vector-kube-api"})
+        self.assertEqual(set(mounts), {"vector-config", "pod-logs", "state", "vector-kube-api", "registry"})
         self.assertTrue(mounts["pod-logs"]["readOnly"])
         self.assertEqual(mounts["pod-logs"]["mountPath"], "/var/log/pods")
         self.assertEqual(volumes["pod-logs"]["hostPath"], {"path": "/var/log/pods", "type": "Directory"})
@@ -126,39 +122,31 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertTrue(mounts["vector-kube-api"]["readOnly"])
         self.assertEqual(volumes["vector-kube-api"]["projected"]["sources"][0],
                          {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}})
-        self.assertEqual(collector["args"], ["observation-collector"])
-        self.assertNotIn("command", collector)
-        self.assertEqual(collector["image"], FIXTURE["IMAGE"])
-        self.assertTrue(collector["securityContext"]["runAsNonRoot"])
-        self.assertEqual(collector["volumeMounts"], [
-            {"name": "registry", "mountPath": "/etc/iori/observations", "readOnly": True},
-            {"name": "cgroups", "mountPath": "/var/run/iori/cgroups", "readOnly": True,
-             "recursiveReadOnly": "IfPossible"},
-        ])
-        self.assertEqual(volumes["cgroups"]["hostPath"], {"path": "/sys/fs/cgroup", "type": "Directory"})
-        self.assertEqual(collector["env"], [
-            {"name": "IORI_WORKLOAD_USAGE_CLUSTER_ID", "value": "iori-kind"},
-            {"name": "IORI_OBSERVATION_COLLECTOR_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
-        ])
+        self.assertNotIn("cgroups", volumes)
+        self.assertTrue(mounts["registry"]["readOnly"])
         self.assertEqual(volumes["registry"]["configMap"], {
             "name": "iori-observation-registry", "defaultMode": 0o444,
             "items": [{"key": "registry.json", "path": "registry.json"}],
         })
         self.assertNotIn("hostNetwork", spec)
-        self.assertFalse(any("ports" in container for container in (vector, collector)))
+        self.assertNotIn("ports", vector)
 
         config = yaml.safe_load(docs["ConfigMap", NAME]["data"]["vector.yaml"])
         source = config["sources"]["envoy_stdout"]
         self.assertEqual(source["extra_field_selector"], "metadata.namespace=prt-envoy")
         self.assertEqual(source["include_paths_glob_patterns"], ["/var/log/pods/prt-envoy_*/envoy/*.log*"])
         self.assertFalse(source["insert_namespace_fields"])
-        sink = config["sinks"]["managed_collector"]
-        self.assertEqual(sink["uri"], "http://127.0.0.1:8787/edge")
-        self.assertEqual(sink["request"]["headers"], {"Content-Type": "application/x-ndjson"})
-        self.assertEqual(sink["request"]["concurrency"], 1)
-        self.assertEqual(sink["compression"], "none")
+        self.assertEqual(set(config["sinks"]), {"workload_logs"})
+        sink = config["sinks"]["workload_logs"]
+        self.assertTrue(sink["uri"].split("?")[0].endswith(".prt-observability.svc:9428/insert/jsonline"))
+        self.assertEqual(sink["request"]["headers"]["Content-Type"], "application/x-ndjson")
+        self.assertEqual(sink["compression"], "gzip")
         self.assertLessEqual(sink["batch"]["max_events"], 128)
         self.assertLessEqual(sink["batch"]["max_bytes"], 256 * 1024)
+        self.assertNotIn("127.0.0.1", yaml.safe_dump(config))
+        self.assertEqual(set(source["extra_label_selector"].split(",")), {
+            "app.kubernetes.io/name=envoy", "app.kubernetes.io/component=proxy",
+            "app.kubernetes.io/managed-by=envoy-gateway"})
 
     def test_disabled_and_legacy_modes(self):
         docs = self.render("observability", values={"managedObservations": False})
@@ -177,7 +165,7 @@ class ManagedObservationCollectorTests(unittest.TestCase):
                     error="managedObservations requires envoyNamespace prt-envoy")
 
     @unittest.skipUnless(VECTOR, "set VECTOR_BIN to the pinned Vector 0.63.0 executable")
-    def test_vector_emits_bounded_batches_of_strict_go_envelopes(self):
+    def test_vector_normalizes_request_time_and_drops_untrusted_fields(self):
         docs = self.managed_resources()
         work = Path(self.work.name)
         path = work / "managed-vector.yaml"
@@ -211,12 +199,17 @@ class ManagedObservationCollectorTests(unittest.TestCase):
                 config.pop("enrichment_tables")
                 config["sources"] = {"envoy_stdout": {"type": "stdin", "decoding": {"codec": "json"}}}
                 config["transforms"] = {"managed_edge": config["transforms"]["managed_edge"]}
-                config["sinks"] = {"managed_collector": config["sinks"]["managed_collector"]}
+                config["sinks"] = {"edge_probe": {
+                    "type": "http", "inputs": ["managed_edge"], "encoding": {"codec": "json"},
+                    "framing": {"method": "newline_delimited"}, "healthcheck": {"enabled": False},
+                    "batch": config["sinks"]["workload_logs"]["batch"],
+                    "compression": "none", "request": {"headers": {"Content-Type": "application/x-ndjson"}},
+                }}
                 config["transforms"]["managed_edge"]["source"] = (
                     '.timestamp = parse_timestamp!(string!(.fixture_time), format: "%+")\n'
                     + config["transforms"]["managed_edge"]["source"]
                 )
-                config["sinks"]["managed_collector"]["uri"] = f"http://127.0.0.1:{server.server_port}/edge"
+                config["sinks"]["edge_probe"]["uri"] = f"http://127.0.0.1:{server.server_port}/edge"
                 path.write_text(yaml.safe_dump(config))
                 fixtures = [EVENT] * 129
                 for key, wrong in (("pod_namespace", "account"), ("container_name", "sidecar"), ("pod_uid", "bad")):
@@ -230,6 +223,10 @@ class ManagedObservationCollectorTests(unittest.TestCase):
                         fixtures.append(fixture)
                 fixtures.extend((
                     {**EVENT, "stream": "stderr"},
+                    *({**EVENT, "message": json.dumps({**RECORD, key: value})} for key, value in [
+                        ("request_start", "1999999999.000000000"), ("status", 99), ("status", 601),
+                        ("method", "SECRET"), ("route_binding", "g" * 64), ("bytes_received", "9223372036854775808"),
+                        ("duration_ms", "1e4"), ("bytes_sent", -1), ("route_namespace", "NOT-DNS")]),
                     {**EVENT, "message": json.dumps({**RECORD, "request_start": "1797717460.123"})},
                     {**EVENT, "message": json.dumps({**RECORD, "schema": "iori.gateway.access.v1"})},
                     {**EVENT, "message": json.dumps({k: v for k, v in RECORD.items() if k != "request_start"})},
@@ -246,8 +243,11 @@ class ManagedObservationCollectorTests(unittest.TestCase):
                 thread.join()
 
         expected = {
-            "timestamp": EVENT["fixture_time"], "pod_uid": EVENT["kubernetes"]["pod_uid"],
-            "gateway_namespace": "account", "gateway_name": "gateway", "record": RECORD,
+            "timestamp": "2026-12-19T21:57:40.123456789Z", "instance": EVENT["kubernetes"]["pod_uid"],
+            "gateway_namespace": "account", "gateway_name": "gateway", "source": "envoy_access",
+            "route_namespace": "account", "route_name": "route", "route_binding": "c" * 64, "method": "GET",
+            "message": "envoy gateway request", "duration_ms": 5, "bytes_received": 0, "bytes_sent": 128,
+            "status": 200, "status_class": "2xx",
         }
         total = 0
         batches = 0

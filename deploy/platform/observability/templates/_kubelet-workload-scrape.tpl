@@ -37,9 +37,18 @@ spec:
   max_scrape_size: 16MiB
   bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
   tlsConfig:
+    {{- if .node }}
+    caFile: /etc/iori/kubelet.crt
+    serverName: {{ .node.name | quote }}
+    {{- else }}
     caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    {{- end }}
   relabelConfigs:
-    # Use the live Node's InternalIP and validate that IP in the serving certificate.
+    {{- if .node }}
+    - {action: keep, sourceLabels: [__meta_kubernetes_node_name], regex: {{ regexQuoteMeta .node.name | quote }}}
+    - {action: keep, sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: {{ regexQuoteMeta .node.ip | quote }}}
+    {{- end }}
+    # Kubernetes discovery supplies the InternalIP. Kind uses the exact DNS SAN above.
     - {action: keep, sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: '(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F:]*:[0-9a-fA-F:]+'}
     - {sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: '((?:[0-9]{1,3}\.){3}[0-9]{1,3})', targetLabel: __address__, replacement: '${1}:10250'}
     - {sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: '([0-9a-fA-F:]*:[0-9a-fA-F:]+)', targetLabel: __address__, replacement: '[${1}]:10250'}
