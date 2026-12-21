@@ -36,6 +36,9 @@ func TestLocalWorkloadProfilePinsGenesisAndListener(t *testing.T) {
 	if err != nil || scope != p.scope() || !p.valid(g) || scope.valid() {
 		t.Fatalf("unexpected local placement: %v", err)
 	}
+	if got, err := cfg.bindWorkloadObservations(t.Context(), true); got != nil || !errors.Is(err, workloadfence.ErrInvalid) {
+		t.Fatal("standalone fence attempted to own the proxy's local socket")
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*localWorkloadProfile, *genesisConfig)

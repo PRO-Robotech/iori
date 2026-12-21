@@ -365,11 +365,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- if (.Values.registryOwner | default dict).enabled -}}
   {{- $profiles = append $profiles (include "iori.registryOwnerProfile" . | fromJson) -}}
 {{- end -}}
-{{- $route := dict -}}
-{{- if (.Values.routeReference | default dict).enabled -}}
-  {{- $route = include "iori.routeReferenceProfile" . | fromJson -}}
-  {{- $profiles = append $profiles $route -}}
-{{- end -}}
 {{- $vaultRoute := dict -}}
 {{- $vaultRouteLabels := dict -}}
 {{- if include "iori.vaultRouteInProxy" . -}}
@@ -424,9 +419,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $deliveryLabels = include "iori.workloadDeliveryLabels" . | fromJson -}}
   {{- $profiles = append $profiles $delivery -}}
 {{- end -}}
-{{- if and (empty $profiles) (empty $wal) -}}
-  {{- fail "proxy requires at least one enabled registryOwner or routeReference, or its WAL owner profile" -}}
-{{- end -}}
 {{- $image := "" -}}
 {{- $revision := "" -}}
 {{- if $wal -}}
@@ -438,9 +430,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $runtime := deepCopy $wal -}}
   {{- $_ := set $runtime "image" $image -}}
   {{- $profiles = append $profiles $runtime -}}
-{{- else -}}
+{{- else if $profiles -}}
   {{- $image = (first $profiles).image -}}
   {{- $revision = (first $profiles).revision -}}
+{{- end -}}
+{{- $route := .Values.routeReference | default dict -}}
+{{- if and $profiles $route.enabled (or (ne $route.image $image) (ne $route.sourceRevision $revision)) -}}
+  {{- fail "proxy and routeReference must use the same pinned adapter image and source revision" -}}
 {{- end -}}
 {{- $observation := dict -}}
 {{- if (.Values.proxy.workloadObservation | default dict).enabled -}}
@@ -458,7 +454,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
     {{- fail "native proxy and prepackaged proxy provider resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
-{{- $portNumbers := dict "registry" 8443 "route-reference" 9443 "postgres-wal" (include "iori.walOwnerPort" $name | int)
+{{- if $profiles -}}
+{{- $portNumbers := dict "registry" 8443 "postgres-wal" (include "iori.walOwnerPort" $name | int)
                         "vault-projection-proof" (include "iori.vaultProjectionProofPort" . | int) "openbao-user" 13443
                         "kubernetes" (include "iori.workloadFenceReadbackPort" . | int)
                         "openbao-workload" (include "iori.workloadGuardPort" . | int)
@@ -888,10 +885,6 @@ spec:
         {{- include "iori.databaseClientsVolume" . | nindent 8 }}
         {{- end }}
         {{- $volumes | toYaml | nindent 8 }}
-{{- if $route }}
----
-{{ include "iori.routeReferenceRBAC" (dict "profile" $route "serviceAccount" $name) }}
-{{- end -}}
 {{- if $localWorkload }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -921,7 +914,6 @@ kind: ClusterRole
 metadata:
   name: iori-workload-observer
 rules:
-  - {apiGroups: [""], resources: [nodes], verbs: [get]}
   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
   - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
 ---
@@ -951,5 +943,8 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-delivery-token-review}
 subjects:
   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+{{- end -}}
+{{- else if not $route.enabled -}}
+  {{- fail "proxy requires an enabled native provider or routeReference for a route-only release" -}}
 {{- end -}}
 {{- end -}}

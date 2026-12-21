@@ -335,7 +335,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "dde282364b70d107d93b5d0de20c957526abc45996c01552fcb22d65ba07cb1d")
+    return checked_inputs(previous, "4685bd62f6133f6e0ae0ae6989bda110468b14f37f4470836ff85a083e5ec81e")
 
 
 @cache

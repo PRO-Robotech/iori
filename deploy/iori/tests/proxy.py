@@ -206,8 +206,8 @@ def provider_values():
             "routeVersion": "initial", "listenerName": "https", "hostname": "app.fixture.test",
             "controllerName": "gateway.envoyproxy.io/prt-envoy", "tlsSecretName": "route-tls", "servicePort": 8080,
         }],
-        "materialFiles": {key: f"route {key}" for key in
-                          ("tls.crt", "tls.key", "client-ca.crt", "kaname.crt", "kaname.key", "kaname-ca.crt")},
+        "tls": {"server": {"issuer": "bao-route-server", "uri": "spiffe://fixture.test/route"},
+                "kanameClient": {"issuer": "bao-route-kaname", "uri": "spiffe://fixture.test/route-to-kaname"}},
     }
     return {
         "proxy": {"enabled": True}, "registryOwner": registry, "routeReference": route,
@@ -352,69 +352,128 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}}, genesis)
         return observer_ref
 
-    def test_consolidated_listeners_preserve_scope_and_credentials(self):
+    def test_registry_proxy_and_route_controller_isolate_credentials_and_networks(self):
         docs = self.render(provider_values())
-        self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
-        self.assertEqual([name for kind, name in docs if kind == "ServiceAccount"], ["iori-proxy"])
+        for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):
+            self.assertEqual({name for resource, name in docs if resource == kind},
+                             {"iori-proxy", "iori-route-reference"})
         self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod", "RuntimeClass"})
-        pod = docs["Deployment", "iori-proxy"]["spec"]["template"]
-        spec = pod["spec"]
-        self.assertFalse(spec["automountServiceAccountToken"])
-        self.assertNotIn("initContainers", spec)
-        self.assertEqual(spec["imagePullSecrets"], [{"name": "adapter"}])
-        container, = spec["containers"]
-        self.assertEqual(container["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
-        self.assertEqual(container["image"], IMAGE)
-        self.assertEqual(container["readinessProbe"]["tcpSocket"]["port"], "route-reference")
-        volumes = {v["name"]: v for v in spec["volumes"]}
-        config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]
-        self.assertTrue(config["immutable"])
-        self.assertEqual(json.loads(config["data"]["config.json"]), {"version": 1, "listeners": [
-            {"name": "registry", "mode": "registry", "configFile": "/var/run/iori/registry-owner/config.json"},
-            {"name": "route-reference", "mode": "route-reference", "configFile": "/var/run/iori/route-reference/config.json"},
-        ]})
-        for mode, service, port in (
-            ("registry", "iori-registry-owner", 8443), ("route-reference", "iori-route-reference", 9443)
+        registry = "iori-registry-owner"
+        route = "iori-route-reference"
+        registry_mount = "/var/run/iori/registry-owner"
+        route_mount = "/var/run/iori/route-reference"
+        api_caller = {"podSelector": {"matchLabels": {
+            "app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api",
+        }}}
+        for workload, service, port_name, args in (
+            ("iori-proxy", registry, "registry", ["proxy", "--config", "/var/run/iori/proxy/config.json"]),
+            (route, route, "https", ["route-reference-controller", "--config", f"{route_mount}/config.json"]),
         ):
+            deployment = docs["Deployment", workload]["spec"]
+            selector = deployment["selector"]["matchLabels"]
             endpoint = docs["Service", service]["spec"]
             self.assertEqual(endpoint["type"], "ClusterIP")
-            self.assertEqual(endpoint["selector"], docs["Deployment", "iori-proxy"]["spec"]["selector"]["matchLabels"])
-            self.assertEqual(endpoint["ports"], [{"name": "https", "port": 443, "targetPort": mode, "protocol": "TCP"}])
-            self.assertIn({"name": mode, "containerPort": port, "protocol": "TCP"}, container["ports"])
-            sources = volumes[mode]["projected"]["sources"]
-            material = docs["Secret", sources[0]["secret"]["name"]]
-            self.assertTrue(material["immutable"])
-            own = json.loads(b64decode(material["data"]["config.json"]))
-            self.assertEqual(own["listen"]["address"], f":{port}")
-            self.assertEqual(b64decode(material["data"]["tls.key"]).decode(),
-                             f"{'registry' if mode == 'registry' else 'route'} tls.key")
-            if mode == "registry":
-                self.assertEqual(sources[1:], [ZOT_TOKEN])
-                self.assert_zot_reader(own["upstream"], material["data"], sources, "/var/run/iori/registry-owner")
-                self.assertNotIn("kaname.key", material["data"])
-            else:
-                self.assertEqual(sources[1]["serviceAccountToken"]["path"], "kube-token")
-                self.assertEqual(sources[2]["configMap"]["name"], "kube-root-ca.crt")
-                self.assertEqual(own["bindings"][0]["httpRoute"]["uid"], UID)
-                self.assertNotIn("zot-password", material["data"])
+            self.assertEqual(endpoint["selector"], selector)
+            self.assertEqual(endpoint["ports"], [{"name": "https", "port": 443, "targetPort": port_name, "protocol": "TCP"}])
+            pod = deployment["template"]
+            self.assertEqual(pod["metadata"]["labels"]["app.kubernetes.io/version"], REVISION)
+            spec = pod["spec"]
+            self.assertEqual(spec["serviceAccountName"], workload)
+            self.assertFalse(spec["automountServiceAccountToken"])
+            self.assertFalse(docs["ServiceAccount", workload]["automountServiceAccountToken"])
+            self.assertNotIn("initContainers", spec)
+            self.assertEqual(spec["imagePullSecrets"], [{"name": "adapter"}])
+            container, = spec["containers"]
+            self.assertEqual(container["args"], args)
+            self.assertEqual(container["image"], IMAGE)
+            self.assertEqual(container["readinessProbe"]["tcpSocket"]["port"], port_name)
+            self.assertEqual(container["ports"], [{"name": port_name, "containerPort": 8443, "protocol": "TCP"}])
+            network = docs["NetworkPolicy", workload]["spec"]
+            self.assertEqual(network["podSelector"]["matchLabels"], selector)
+            ingress, = network["ingress"]
+            self.assertEqual(ingress["from"], [api_caller])
+            self.assertEqual(ingress["ports"], [{"port": "registry" if workload == "iori-proxy" else 8443, "protocol": "TCP"}])
+
+        proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        proxy_volumes = {volume["name"]: volume for volume in proxy["volumes"]}
+        self.assertEqual(set(proxy_volumes), {"registry", "proxy-config"})
+        config = docs["ConfigMap", proxy_volumes["proxy-config"]["configMap"]["name"]]
+        self.assertTrue(config["immutable"])
+        self.assertEqual(json.loads(config["data"]["config.json"]), {"version": 1, "listeners": [
+            {"name": "registry", "mode": "registry", "configFile": f"{registry_mount}/config.json"},
+        ]})
+        sources = proxy_volumes["registry"]["projected"]["sources"]
+        material = docs["Secret", sources[0]["secret"]["name"]]
+        self.assertTrue(material["immutable"])
+        config = json.loads(b64decode(material["data"]["config.json"]))
+        self.assertEqual(config["listen"]["address"], ":8443")
+        self.assertEqual(b64decode(material["data"]["tls.key"]), b"registry tls.key")
+        self.assertEqual(sources[1:], [ZOT_TOKEN])
+        self.assert_no_kubernetes_credentials(sources)
+        self.assert_zot_reader(config["upstream"], material["data"], sources, registry_mount)
+        self.assertNotIn("kaname.key", material["data"])
         self.assertIn(ZOT_CA_PATH, self.server.requests)
         self.assertFalse([path for path in self.server.requests if path.startswith("/api/v1/namespaces/prt-zot/secrets")])
-        for kind, name in (("RoleBinding", "iori-route-reference"), ("ClusterRoleBinding", "iori-route-reference-prt-iori")):
+
+        controller = docs["Deployment", route]["spec"]["template"]["spec"]
+        volume, = controller["volumes"]
+        self.assertEqual(controller["containers"][0]["volumeMounts"],
+                         [{"name": volume["name"], "mountPath": route_mount, "readOnly": True}])
+        sources = volume["projected"]["sources"]
+        material = docs["ConfigMap", sources[0]["configMap"]["name"]]
+        self.assertTrue(material["immutable"])
+        self.assertEqual(set(material["data"]), {"config.json"})
+        config = json.loads(material["data"]["config.json"])
+        self.assertEqual(config["listen"]["address"], ":8443")
+        self.assertEqual(config["bindings"][0]["httpRoute"]["uid"], UID)
+        self.assertEqual(config["kubernetes"], {"origin": "https://10.96.0.1:443", "caFile": f"{route_mount}/kube-ca.crt",
+                                                "tokenFile": f"{route_mount}/kube-token"})
+        issued = provider_values()["routeReference"]["tls"]
+        server = "tls-iori-route-reference-server"
+        client = "tls-iori-route-reference-to-kaname-client"
+        files = self.projected_files(sources)
+        for name, purpose, stem, usage in ((server, "server", "tls", "server auth"),
+                                           (client, "kanameClient", "kaname", "client auth")):
+            cert = docs["Certificate", name]["spec"]
+            self.assertEqual(cert["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": issued[purpose]["issuer"]})
+            self.assertEqual(cert["uris"], [issued[purpose]["uri"]])
+            self.assertEqual(cert["usages"], ["digital signature", usage])
+            self.assertEqual(cert["secretName"], name)
+            self.assertEqual(cert["privateKey"]["rotationPolicy"], "Always")
+            self.assertEqual(cert.get("dnsNames", []), [f"{route}.{NAMESPACE}.svc.cluster.local"] if name == server else [])
+            self.assertNotIn(("Secret", name), docs)
+            for suffix in ("crt", "key"):
+                self.assertEqual(files[f"{stem}.{suffix}"], ("secret", name, f"tls.{suffix}"))
+        self.assertEqual(files["client-ca.crt"], ("configMap", "trust-proxy-client", "ca.crt"))
+        self.assertEqual(files["kaname-ca.crt"], ("configMap", "trust-kaname-server", "ca.crt"))
+        self.assertEqual(sources[-2:], [
+            {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
+        ])
+
+        cluster_role = f"{route}-{NAMESPACE}"
+        for kind, name in (("RoleBinding", route), ("ClusterRoleBinding", cluster_role)):
             self.assertEqual(docs[kind, name]["subjects"], [
-                {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE},
+                {"kind": "ServiceAccount", "name": route, "namespace": NAMESPACE},
             ])
-        for kind, name in (("Role", "iori-route-reference"), ("ClusterRole", "iori-route-reference-prt-iori")):
-            for rule in docs[kind, name]["rules"]:
-                self.assertEqual(rule["verbs"], ["get"])
-                self.assertEqual(len(rule["resourceNames"]), 1)
-                self.assertNotIn("*", rule["resourceNames"])
-        net = docs["NetworkPolicy", "iori-proxy"]["spec"]
-        source, = net["ingress"]
-        self.assertEqual(source["from"], [{"podSelector": {"matchLabels": {
-            "app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api",
-        }}}])
-        self.assertEqual([port["port"] for port in source["ports"]], ["registry", "route-reference"])
-        self.assertTrue(all(rule["to"] and rule["ports"] for rule in net["egress"]))
+            self.assertEqual(docs[kind, name]["roleRef"]["name"], name)
+        self.assertEqual(docs["Role", route]["metadata"]["namespace"], config["bindings"][0]["address"]["accountId"])
+        gateway_group = "gateway.networking.k8s.io"
+        self.assertEqual(docs["Role", route]["rules"], [
+            {"apiGroups": [gateway_group], "resources": ["httproutes"], "resourceNames": ["route-one"], "verbs": ["get"]},
+            {"apiGroups": [gateway_group], "resources": ["gateways"], "resourceNames": ["gateway-one"], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["services"], "resourceNames": ["backend"], "verbs": ["get"]},
+        ])
+        self.assertEqual(docs["ClusterRole", cluster_role]["rules"], [
+            {"apiGroups": [gateway_group], "resources": ["gatewayclasses"], "resourceNames": ["envoy"], "verbs": ["get"]},
+        ])
+        route_egress = docs["NetworkPolicy", route]["spec"]["egress"]
+        for cidr, port in (("10.96.0.1/32", 443), ("172.19.0.2/32", 6443)):
+            self.assertIn({"to": [{"ipBlock": {"cidr": cidr}}], "ports": [{"protocol": "TCP", "port": port}]}, route_egress)
+        self.assertEqual({p["port"] for rule in route_egress for p in rule["ports"]}, {53, 443, 6443, 9091})
+        proxy_egress = docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"]
+        self.assertEqual({p["port"] for rule in proxy_egress for p in rule["ports"]}, {53, 5000})
+        self.assertFalse(any("ipBlock" in peer for rule in proxy_egress for peer in rule["to"]))
 
     def test_single_provider_and_standalone_render(self):
         values = provider_values()
@@ -426,9 +485,12 @@ class ProxyRenderTests(unittest.TestCase):
         values["registryOwner"]["enabled"] = False
         values["routeReference"]["enabled"] = True
         route_only = self.render(values, server=False)
-        self.assertIn(("Deployment", "iori-proxy"), route_only)
-        self.assertNotIn(("Service", "iori-registry-owner"), route_only)
+        self.assertFalse(any(kind == "Secret" for kind, _ in route_only))
+        self.assertEqual(len([name for kind, name in route_only if kind == "Certificate"]), 2)
+        for kind in ("Deployment", "ServiceAccount", "NetworkPolicy", "Service"):
+            self.assertEqual({name for resource, name in route_only if resource == kind}, {"iori-route-reference"})
         values["proxy"]["enabled"] = False
+        self.assertEqual(self.render(values, server=False), route_only)
         values["registryOwner"]["enabled"] = True
         standalone = self.render(values)
         self.assertIn(("Deployment", "iori-registry-owner"), standalone)
@@ -521,14 +583,44 @@ class ProxyRenderTests(unittest.TestCase):
                 values["registryOwner"][scopes] = [{"repositories": ["iori/apps/foreign"]}]
                 self.render(values, expected="reserves iori/apps/ for application repositories", server=False)
 
-    def test_refuses_mixed_images_empty_proxy_or_missing_zot(self):
+    def test_refuses_mixed_candidates_empty_proxy_or_missing_zot(self):
         values = provider_values()
-        mismatch = deepcopy(values)
-        mismatch["routeReference"]["image"] = "fixture.test/other@sha256:" + "b" * 64
-        self.render(mismatch, expected="same pinned adapter image and source revision")
+        for field, other in (("image", "fixture.test/other@sha256:" + "b" * 64), ("sourceRevision", "e" * 40)):
+            with self.subTest(field=field):
+                mismatch = deepcopy(values)
+                mismatch["routeReference"][field] = other
+                self.render(mismatch, expected="same pinned adapter image and source revision")
+                mismatch["proxy"]["enabled"] = False
+                self.render(mismatch)
         empty = {"proxy": {"enabled": True}}
-        self.render(empty, expected="at least one enabled registryOwner or routeReference", server=False)
+        self.render(empty, expected="proxy requires an enabled native provider", server=False)
         self.render(values, expected="install the immutable Helm-managed Zot CA", server=False)
+
+    def test_route_only_rejects_inline_or_shared_credentials(self):
+        values = provider_values()
+        values["registryOwner"]["enabled"] = False
+        for key in ("materialFiles", "materialBinaryFiles"):
+            bad = deepcopy(values)
+            bad["routeReference"][key] = {"tls.key": "must-never-be-embedded"}
+            self.render(bad, server=False, expected="routeReference rejects inline credentials")
+        for field in ("issuer", "uri"):
+            bad = deepcopy(values)
+            tls = bad["routeReference"]["tls"]
+            tls["kanameClient"][field] = tls["server"][field]
+            self.render(bad, server=False, expected="routeReference requires separate server and Kaname client")
+        del values["routeReference"]["tls"]["server"]
+        self.render(values, server=False, expected="routeReference.tls.server requires a namespaced Issuer")
+
+    def test_route_only_requires_image_digest_and_full_source_revision(self):
+        for field, invalid, expected in (
+            ("image", "fixture.test/iori-adapter:latest", "routeReference.image must be pinned"),
+            ("sourceRevision", "abc123", "routeReference.sourceRevision must be the full Git revision"),
+        ):
+            with self.subTest(field=field):
+                values = provider_values()
+                values["registryOwner"]["enabled"] = False
+                values["routeReference"][field] = invalid
+                self.render(values, expected=expected, server=False)
 
     def test_registry_readers_require_the_exact_immutable_zot_ca(self):
         valid = deepcopy(self.server.documents[ZOT_CA_PATH])
@@ -554,6 +646,17 @@ class ProxyRenderTests(unittest.TestCase):
         duplicate["components"] = [{"apiVersion": "apps/v1", "kind": "Deployment",
                                     "metadata": {"name": "iori-registry-owner", "namespace": NAMESPACE}}]
         self.render(duplicate, expected="prepackaged proxy provider resources")
+        tenant = values["routeReference"]["accountId"]
+        for api_version, kind, metadata in (
+            ("apps/v1", "Deployment", {"name": "iori-route-reference", "namespace": NAMESPACE}),
+            ("rbac.authorization.k8s.io/v1", "RoleBinding", {"name": "iori-route-reference", "namespace": tenant}),
+            ("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", {"name": f"iori-route-reference-{NAMESPACE}"}),
+        ):
+            for proxy in (True, False):
+                with self.subTest(kind=kind, proxy=proxy):
+                    duplicate["proxy"]["enabled"] = proxy
+                    duplicate["components"] = [{"apiVersion": api_version, "kind": kind, "metadata": metadata}]
+                    self.render(duplicate, expected="prepackaged route reference resources")
         values["routeReference"]["bindings"][0]["service"]["namespace"] = "foreign"
         self.render(values, expected="Service must be an exact name in the expected scope")
 
@@ -1254,13 +1357,19 @@ class ProxyRenderTests(unittest.TestCase):
                 self.render(foreign_api, expected="proxy.fence Kubernetes API origin must match the local WAL controller genesis origin")
         with_route = deepcopy(values)
         with_route["routeReference"]["enabled"] = True
+        with_route["registryOwner"]["enabled"] = False
         combined = self.render(with_route)
+        self.assertIn(("Deployment", "iori-route-reference"), combined)
         combined_pod = combined["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         combined_sources = {v["name"]: v["projected"]["sources"] for v in combined_pod["volumes"] if "projected" in v}
         self.assert_no_kubernetes_credentials(combined_sources["kubernetes"])
-        self.assertIn({"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
-                      combined_sources["route-reference"])
+        self.assertNotIn("route-reference", combined_sources)
+        egress = combined["NetworkPolicy", "iori-proxy"]["spec"]["egress"]
+        self.assertFalse(any(peer.get("ipBlock", {}).get("cidr") == "172.19.0.2/32"
+                             for rule in egress for peer in rule["to"]))
         self.assert_local_workload_profile(combined, with_route)
+        with_route["routeReference"]["sourceRevision"] = "e" * 40
+        self.render(with_route, expected="same pinned adapter image and source revision")
         net = docs["NetworkPolicy", "iori-proxy"]["spec"]
         sources = [rule["from"] for rule in net["ingress"] if rule["ports"] == [{"port": "workload-fence", "protocol": "TCP"}]]
         self.assertEqual(sources, [[
@@ -2188,6 +2297,14 @@ data:
         volumes["postgres-wal"]["projected"]["sources"].append({"secret": {
             "name": "tls-iori-wal-genesis-to-postgres-client", "items": [{"key": "tls.key", "path": "arbitrary.key"}],
         }})
+        self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
+        template["spec"] = deepcopy(original)
+        template["spec"]["volumes"].append({"name": "route-reference", "projected": {"sources": [
+            {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}},
+        ]}})
+        template["spec"]["containers"][0]["volumeMounts"].append({
+            "name": "route-reference", "mountPath": "/var/run/iori/route-reference", "readOnly": True,
+        })
         self.render(values, expected="materials belong only to iori-wal-controller", **kwargs)
         template["spec"] = deepcopy(original)
         template["spec"]["containers"][1]["args"].append("--wal-clients")

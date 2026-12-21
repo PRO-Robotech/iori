@@ -287,11 +287,11 @@ V78_BUILD_REGISTRY_SHA256 = {
     "examples/config-secret-postgres/go.sum": "10f85f016b4bb4919ddc6453cc8c09962bc186a29d39ed064332a23ed5a58115",
     "examples/config-secret-postgres/main.go": "433c43e73640325fec5a9435d3a25abda23aa09e7dda2c09323fd05485ea8b33",
     "examples/config-secret-postgres/config.go": "899643fffaf6ca51cbff0f348184368d004a7573d537414579cb751e4931d6c0",
-    "examples/config-secret-postgres/notes.go": "fb94ff3198e37b81cdb276e40c19ef7b37513ae5cab132ab67a553a984b19507",
-    "examples/config-secret-postgres/migrate.go": "1110962e2a9c6287ed4d0c8aab85498fbd1eabba67f7371c9e02c0f4f0b164c9",
-    "examples/config-secret-postgres/migrate_test.go": "d34494850397a8dd77114fb95a03138b13fc104a98ef588a1972b0c210bbc61d",
+    "examples/config-secret-postgres/notes.go": "80d83c8f1eb251a1d69f258b927e482514f5b01ee5da489902c8461f6fbb5d40",
+    "examples/config-secret-postgres/migrate.go": "42c0cdb96ea9c50d9120a4d96bc0be18031ae33aeabab04f1b4f3bca21826943",
+    "examples/config-secret-postgres/migrate_test.go": "00eb7266c9a718111e00c61ba75e060769b0a3c679915186f8ba032cf9fa1721",
     "examples/config-secret-postgres/migrations/001_notes.sql": "e301b43bb4f64f902a35a68c67dfba997bd2569a65a18c3b715aeec75e160a7f",
-    "examples/config-secret-postgres/README.md": "bfeed079b595aad699a07bd17c8fac20fb203921dc668f198bd91858a43a82fb",
+    "examples/config-secret-postgres/README.md": "73706e5f62f9fad6dd7322fb60dc9b7724c872c1851e9539687ca019469ee6c7",
     "examples/config-secret-postgres/iori.yaml": "3683798c6cfad612113f7845ea3b1d1935b4b2d653d205685c9c83bbb858b2ed",
 }
 KIND_BUILD_REGISTRY_SHA256 = {
@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "7dda36fdfd1be146826edb896340af38c61b903fdc07858fdaacb0e9f66eda74",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "5932c623057d2aec131e9f977316a263bd4ac927f15a1f315fe1b6caf383644c",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "9936de26e156f011f64216761bbe267f704b0098a6d69362351ce3cbec0d049d",
-    "deploy/platform/helm/iori-0.2.0.tgz": "7132ebaf730abece68e825d84d5f0104f0cae2335e3cc4cc39d5f6a889b191b8",
+    "deploy/platform/helm/iori-0.2.0.tgz": "476def21b8d5fdfd6ea9ed5393bbedd9fb79b0e9192aa248759a6bbaa6847e9f",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,

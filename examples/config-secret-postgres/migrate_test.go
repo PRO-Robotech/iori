@@ -54,9 +54,12 @@ func TestMigrationRequiresSeparateCredentials(t *testing.T) {
 // Always create our own disposable instance, never connect to a site DSN.
 func notesPostgres(t *testing.T) (*pgx.Conn, string, string) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("PostgreSQL integration test")
+	}
 	bin := os.Getenv("IORI_NOTES_POSTGRES_BIN")
 	if bin == "" {
-		t.Skip("set IORI_NOTES_POSTGRES_BIN for the PostgreSQL 18 integration test")
+		t.Fatal("set IORI_NOTES_POSTGRES_BIN to the PostgreSQL 18 server bin directory")
 	}
 	dir := t.TempDir()
 	run := func(program string, args ...string) {
@@ -143,26 +146,6 @@ func TestMigrationAndHTTPPostgres(t *testing.T) {
 	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.RequireAuth != "scram-sha-256" {
 		t.Fatal("migration requires verified TLS and SCRAM")
 	}
-	// A failed permission check must roll back both DDL and receipt.
-	sql("GRANT CREATE ON SCHEMA iori_example TO iori_example_app")
-	if err := runMigration(ctx); err == nil {
-		t.Fatal("unexpected runtime CREATE permitted")
-	}
-	var clean bool
-	err = admin.QueryRow(ctx, "SELECT to_regclass('iori_example.notes') IS NULL AND to_regclass('iori_example.notes_migrations') IS NULL").Scan(&clean)
-	if err != nil || !clean {
-		t.Fatal("partial schema survived the failed migration")
-	}
-	sql("REVOKE CREATE ON SCHEMA iori_example FROM iori_example_app")
-	results := make(chan error, 2)
-	for range 2 {
-		go func() { results <- runMigration(ctx) }()
-	}
-	for range 2 {
-		if err := <-results; err != nil {
-			t.Fatal(err)
-		}
-	}
 	runtimeURL := fmt.Sprintf("postgresql://iori_example_app:%s@%s/application?sslmode=verify-full", runtimePassword, host)
 	pem, err := os.ReadFile(ca)
 	if err != nil {
@@ -182,6 +165,7 @@ func TestMigrationAndHTTPPostgres(t *testing.T) {
 	}
 	app, pool := newService("first")
 	defer pool.Close()
+	routes := app.routes()
 	call := func(method, path, text, authorization string, want int) []byte {
 		t.Helper()
 		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(text))
@@ -190,12 +174,91 @@ func TestMigrationAndHTTPPostgres(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+authorization)
 		}
 		rec := httptest.NewRecorder()
-		app.routes().ServeHTTP(rec, req)
+		routes.ServeHTTP(rec, req)
 		if rec.Code != want {
 			t.Fatalf("%s %s returned %d, want %d", method, path, rec.Code, want)
 		}
 		return rec.Body.Bytes()
 	}
+	call(http.MethodGet, "/healthz", "", "", 200)
+	call(http.MethodGet, "/readyz", "", "", 503)
+
+	// An unexpected direct grant on a migration-owned object must roll back
+	// both DDL and receipt when postconditions fail after applying the SQL.
+	sql("ALTER DEFAULT PRIVILEGES FOR ROLE iori_schema_migrator IN SCHEMA iori_example GRANT UPDATE ON TABLES TO iori_example_app")
+	if err := runMigration(ctx); err == nil || !strings.Contains(err.Error(), "objects or grants") {
+		t.Fatal("migration accepted unexpected direct grants")
+	}
+	var clean bool
+	err = admin.QueryRow(ctx, `SELECT to_regclass('iori_example.notes') IS NULL
+		AND to_regclass('iori_example.notes_by_creation') IS NULL
+		AND to_regclass('iori_example.notes_migrations') IS NULL`).Scan(&clean)
+	if err != nil || !clean {
+		t.Fatal("partial schema survived the failed migration")
+	}
+	sql("ALTER DEFAULT PRIVILEGES FOR ROLE iori_schema_migrator IN SCHEMA iori_example REVOKE UPDATE ON TABLES FROM iori_example_app")
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- runMigration(ctx) }()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// These effective privileges form the platform fixture contract.
+	checkRuntimePrivileges := func(want bool) {
+		t.Helper()
+		var valid bool
+		err := admin.QueryRow(ctx, `
+			SELECT has_schema_privilege('iori_example_app','iori_example','USAGE')
+			   AND NOT has_schema_privilege('iori_example_app','iori_example','CREATE')
+			   AND has_table_privilege('iori_example_app','iori_example.notes','SELECT')
+			   AND has_table_privilege('iori_example_app','iori_example.notes','INSERT')
+			   AND NOT has_table_privilege('iori_example_app','iori_example.notes','UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+			   AND NOT has_table_privilege('iori_example_app','iori_example.notes_migrations','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+		`).Scan(&valid)
+		if err != nil || valid != want {
+			t.Fatalf("runtime privilege contract returned %t, want %t: %v", valid, want, err)
+		}
+	}
+	checkRuntimePrivileges(true)
+	sql("GRANT CREATE ON SCHEMA iori_example TO iori_example_app")
+	checkRuntimePrivileges(false)
+	if err := runMigration(ctx); err != nil {
+		t.Fatalf("migration inspected platform-managed schema grants: %v", err)
+	}
+	sql("REVOKE CREATE ON SCHEMA iori_example FROM iori_example_app")
+	checkRuntimePrivileges(true)
+
+	// The first successful readiness probe sees an empty table. Removing its
+	// SELECT grant changes readiness immediately on the same service and pool.
+	var empty bool
+	if err := admin.QueryRow(ctx, "SELECT NOT EXISTS (SELECT FROM iori_example.notes)").Scan(&empty); err != nil || !empty {
+		t.Fatal("notes must start empty")
+	}
+	if body := string(call(http.MethodGet, "/readyz", "", "", 200)); body != "{\"marker\":\"first\",\"status\":\"ready\"}\n" {
+		t.Fatalf("unexpected ready response %q", body)
+	}
+	sql("REVOKE SELECT ON iori_example.notes FROM iori_example_app")
+	checkRuntimePrivileges(false)
+	if body := string(call(http.MethodGet, "/readyz", "", "", 503)); body != "{\"status\":\"not ready\"}\n" {
+		t.Fatalf("unexpected unavailable response %q", body)
+	}
+	if err := runMigration(ctx); err == nil || !strings.Contains(err.Error(), "objects or grants") {
+		t.Fatal("migration accepted a missing direct grant on its table")
+	}
+	sql("GRANT SELECT (id, created_at) ON iori_example.notes TO iori_example_app")
+	call(http.MethodGet, "/readyz", "", "", 503)
+	sql(`REVOKE SELECT (id, created_at) ON iori_example.notes FROM iori_example_app;
+		GRANT SELECT ON iori_example.notes TO iori_example_app;`)
+	call(http.MethodGet, "/readyz", "", "", 200)
+	sql("REVOKE INSERT ON iori_example.notes FROM iori_example_app")
+	call(http.MethodGet, "/readyz", "", "", 200)
+	call(http.MethodPost, "/notes", `{"text":"no INSERT grant"}`, token, 503)
+	sql("GRANT INSERT ON iori_example.notes TO iori_example_app")
+	checkRuntimePrivileges(true)
+
 	call(http.MethodGet, "/readyz", "", "", 200)
 	call(http.MethodPost, "/notes", `{"text":"denied"}`, "", 401)
 	var created note
@@ -215,6 +278,7 @@ func TestMigrationAndHTTPPostgres(t *testing.T) {
 	}
 	app, pool = newService("second")
 	defer pool.Close()
+	routes = app.routes()
 	read := func() {
 		var got struct {
 			Marker string
@@ -230,4 +294,11 @@ func TestMigrationAndHTTPPostgres(t *testing.T) {
 		t.Fatal("migration digest drift was accepted")
 	}
 	read()
+	sql("REVOKE CONNECT ON DATABASE application FROM iori_example_app")
+	sql(`SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+		WHERE datname='application' AND usename='iori_example_app';`)
+	call(http.MethodGet, "/readyz", "", "", 503)
+	call(http.MethodGet, "/healthz", "", "", 200)
+	sql("GRANT CONNECT ON DATABASE application TO iori_example_app")
+	call(http.MethodGet, "/readyz", "", "", 200)
 }

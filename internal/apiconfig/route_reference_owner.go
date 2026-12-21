@@ -39,9 +39,12 @@ type routeReferenceKey struct {
 	componentID, routeID, routeVersion string
 }
 
-// OpenRouteReferenceOwner serves the private declaration check using a
-// published binding, exact Kubernetes observations and a fresh Kaname Check.
-func OpenRouteReferenceOwner(_ context.Context, path string) (*http.Server, func(), error) {
+// OpenRouteReferenceController runs the D5 read-only controller. Only this
+// standalone role owns a ServiceAccount with access to the published routes.
+func OpenRouteReferenceController(ctx context.Context, path string) (*http.Server, func(), error) {
+	if ctx == nil || ctx.Err() != nil || proxyWorkloadRegistry(ctx) != nil {
+		return nil, nil, errors.New("route references require a standalone controller")
+	}
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return nil, nil, errors.New("could not read trusted route reference configuration")
@@ -87,14 +90,16 @@ func OpenRouteReferenceOwner(_ context.Context, path string) (*http.Server, func
 		_ = reader.Close()
 		return nil, nil, err
 	}
+	probe, stop := startRouteReferenceController(ctx, cfg.InstallationID, routeReferenceProbe(bindings, reader.Check))
 	closeOwner := func() {
+		stop()
 		_ = reader.Close()
 		_ = iam.Close()
 	}
 	server.Handler, err = referencemeta.NewRouteOwnerHandler(referencemeta.RouteOwnerConfig{
 		InstallationID: cfg.InstallationID, Peers: []referencemeta.RouteOwnerPeer{caller},
 		Timeout: timeout, AuthorizeSubject: iam.CheckSubject,
-		Probe: routeReferenceProbe(bindings, reader.Check),
+		Probe: probe,
 	})
 	if err != nil {
 		closeOwner()

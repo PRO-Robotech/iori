@@ -99,25 +99,38 @@ func migrateNotes(ctx context.Context, conn *pgx.Conn) error {
 		return errors.New("notes migration 001 differs from the recorded version")
 	}
 
+	// Check the objects and direct grants made by this migration. The platform
+	// verifies the effective privileges of the runtime login.
 	var valid bool
 	err = tx.QueryRow(ctx, `
 		SELECT current_database()='application'
 		   AND current_user='iori_schema_migrator'
 		   AND session_user=$1
-		   AND NOT pg_is_in_recovery()
-		   AND has_schema_privilege('iori_example_app','iori_example','USAGE')
-		   AND NOT has_schema_privilege('iori_example_app','iori_example','CREATE')
-		   AND has_table_privilege('iori_example_app','iori_example.notes','SELECT')
-		   AND has_table_privilege('iori_example_app','iori_example.notes','INSERT')
-		   AND NOT has_table_privilege('iori_example_app','iori_example.notes','UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-		   AND NOT has_table_privilege('iori_example_app','iori_example.notes_migrations','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-		   AND EXISTS (SELECT FROM pg_class WHERE oid='iori_example.notes'::regclass
-		       AND relkind='r' AND relowner=current_user::regrole)
-		   AND EXISTS (SELECT FROM pg_index WHERE indexrelid='iori_example.notes_by_creation'::regclass
-		       AND indrelid='iori_example.notes'::regclass AND indisvalid)
+		   AND EXISTS (
+		       SELECT FROM pg_class AS notes
+		       JOIN pg_index AS idx ON idx.indrelid=notes.oid
+		       WHERE notes.oid='iori_example.notes'::regclass
+		         AND notes.relkind='r' AND notes.relowner=current_user::regrole
+		         AND idx.indexrelid='iori_example.notes_by_creation'::regclass AND idx.indisvalid
+		         AND (
+		             SELECT array_agg(acl.privilege_type ORDER BY acl.privilege_type)=ARRAY['INSERT','SELECT']
+		                AND NOT bool_or(acl.is_grantable OR acl.grantee=0::oid)
+		             FROM aclexplode(notes.relacl) AS acl
+		             WHERE acl.grantor=notes.relowner AND acl.grantee IN (0::oid,'iori_example_app'::regrole::oid)
+		         )
+		   )
+		   AND EXISTS (
+		       SELECT FROM pg_class AS history
+		       WHERE history.oid='iori_example.notes_migrations'::regclass
+		         AND history.relkind='r' AND history.relowner=current_user::regrole
+		         AND NOT EXISTS (
+		             SELECT FROM aclexplode(history.relacl) AS acl
+		             WHERE acl.grantor=history.relowner AND acl.grantee IN (0::oid,'iori_example_app'::regrole::oid)
+		         )
+		   )
 	`, conn.Config().User).Scan(&valid)
 	if err != nil || !valid || !migrationLogin.MatchString(conn.Config().User) {
-		return errors.New("notes schema or application permissions do not match migration 001")
+		return errors.New("notes objects or grants do not match migration 001")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return errors.New("notes migration commit was not confirmed, retry the same version")

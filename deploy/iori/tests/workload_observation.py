@@ -86,7 +86,6 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
                                       "workload-status": {"iori-controller", "iori-api"}})
         role = docs["ClusterRole", "iori-workload-observer"]
         self.assertEqual(role["rules"], [
-            {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]},
             {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
         ])
@@ -94,6 +93,11 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
                                               "name": "iori-workload-observer"})
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "iori-proxy", "namespace": fixture.NAMESPACE}])
+        wal_role = docs["ClusterRole", "iori-wal-owner"]
+        self.assertEqual([rule for rule in wal_role["rules"] if "nodes" in rule["resources"]], [
+            {"apiGroups": [""], "resources": ["nodes"], "resourceNames": [fixture.WAL_NODE], "verbs": ["get"]},
+        ])
+        self.assertEqual(docs["ClusterRoleBinding", "iori-wal-owner"]["subjects"], binding["subjects"])
 
     def test_observer_requires_installed_fence_guard_db_and_exact_peers(self):
         values = self.observation_values()

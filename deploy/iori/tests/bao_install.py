@@ -318,6 +318,7 @@ class BaoInstallTests(CNPGMutualTLS):
         docs = self.render_application(values)
 
         self.assertEqual({name for kind, name in docs if kind == "Secret"}, {"iori-cnpg-owner"})
+        self.assertFalse(any(name.startswith("iori-route-reference") for _, name in docs))
         owner = docs["Secret", "iori-cnpg-owner"]
         self.assertTrue(owner["immutable"])
         self.assertEqual(owner["data"], {"username": b64encode(b"iori_migrate").decode(), "password": ""})
@@ -934,6 +935,11 @@ class BaoInstallTests(CNPGMutualTLS):
                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],
             "ports": [{"protocol": "TCP", "port": 5000}],
         }, network["egress"])
+
+    def test_kind_application_rejects_static_route_reference_material(self):
+        values = self.prepare_kind_application()
+        values["routeReference"] = fixture.provider_values()["routeReference"]
+        self.render_application(values, expected="static routeReference requires a separate release")
 
     def test_kind_managed_https_requires_the_installed_mutable_observation_registry(self):
         values = self.prepare_kind_application()

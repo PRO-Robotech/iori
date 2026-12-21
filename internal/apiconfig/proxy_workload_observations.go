@@ -42,8 +42,9 @@ func (cfg *deploymentReadbackConfiguration) bindWorkloadObservations(ctx context
 	}
 	shared := proxyWorkloadRegistry(ctx)
 	if shared == nil {
-		// A standalone fence listener can open its own controller client.
-		if !fenceListener {
+		// Only a proxy owns the lifetime of the local controller socket.
+		// A standalone fence may use the API's mTLS publication.
+		if !fenceListener || scope.Local {
 			return nil, workloadfence.ErrInvalid
 		}
 		return cfg.openWorkloadObservations(ctx)

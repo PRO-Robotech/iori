@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from bao_materials import BaoMaterialTests, TRUST
 from bao_oauth import BaoOAuthTests
-from proxy import PROXY_POSTGRES_CERTIFICATE, PROXY_SERVER_URI
+from proxy import PROXY_POSTGRES_CERTIFICATE, PROXY_SERVER_URI, provider_values
 
 
 FENCE_MOUNT = "/var/run/iori/workload-fence-readback"
@@ -114,6 +114,11 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         self.render(bad_registry, release="iori", expected="OpenBao registry listener requires")
         self.server.documents[TRUST]["data"]["proxy-client.ca.crt"] = "invalid public certificate"
         self.render(values, release="iori", expected="requires public issuer certificates in bao-certificates-trust/proxy-client.ca.crt")
+
+    def test_openbao_release_rejects_static_route_reference_material(self):
+        values = self.proxy_values()
+        values["routeReference"] = provider_values()["routeReference"]
+        self.render(values, release="iori", expected="static routeReference requires a separate release")
 
     def test_wal_rejects_foreign_or_obsolete_proxy_identities(self):
         values = self.install_vault_fixture()

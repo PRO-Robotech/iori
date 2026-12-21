@@ -168,7 +168,11 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 передаёт имя репозитория без тега и digest, поэтому точный digest образа
 проверяется при допуске Pod. [Протокол Kubernetes v1.36](https://v1-36.docs.kubernetes.io/docs/reference/config-api/kubelet-credentialprovider.v1/)
 
-Для `platform.references.routes.owner` укажите `https://iori-route-reference.prt-iori.svc.cluster.local:443` с отдельным mTLS-профилем. Включите `routeReference.enabled` и задайте `image`, `sourceRevision`, `accountId`, `caller.{uri,spkiSha256}`, параметры Kubernetes API по образцу WAL и `kaname.{address,peerUri}`. `materialFiles` содержит `tls.crt`, `tls.key`, `client-ca.crt`, `kaname.crt`, `kaname.key` и `kaname-ca.crt`. Входящий сертификат API, сервер адаптера и исходящий клиент Kaname используют разные URI и ключи. Клиенту Kaname требуется право проверки исходного субъекта на `v_writespec` в указанных Environment.
+Для статических внешних маршрутов D5 включите `routeReference.enabled`. Этот профиль предназначен для отдельной площадки с подготовленными Issuer. В стандартном Kind за выпуск HTTPS для опубликованного web-приложения отвечает контроллер назначений. Одновременное включение статического D5 с `kindApplication` или `api.baoCertificates` отклоняется.
+
+В `platform.references.routes.owner` укажите `https://iori-route-reference.prt-iori.svc.cluster.local:443` и настройте mTLS. Передайте `routeReference.image` с digest, полный Git SHA в `sourceRevision`, `accountId`, `caller.{uri,spkiSha256}`, параметры Kubernetes API по образцу WAL и `kaname.{address,peerUri}`. Для `routeReference.tls.server` и `routeReference.tls.kanameClient` задайте разные `issuer` и `uri`. Укажите имена двух Issuer OpenBao в `prt-iori` и разрешённые им SPIFFE URI сервера D5 и клиента Kaname. Клиенту Kaname требуется право проверки исходного субъекта на `v_writespec` в указанных Environment.
+
+Helm объявляет Certificate `tls-iori-route-reference-server` и `tls-iori-route-reference-to-kaname-client`. cert-manager записывает ключи в одноимённые Secret. Корни доверия приходят из ConfigMap `trust-proxy-client` и `trust-kaname-server` от trust-manager. `materialFiles` и `materialBinaryFiles` для D5 запрещены. Контроллер получает токен ServiceAccount на десять минут через проектируемый том Kubernetes.
 
 Передайте `routeReference.bindings` из разрешённых оператором маршрутов. Каждый элемент содержит `address.{accountId,projectId,applicationId,environmentId}`, `componentId`, `routeId`, `routeVersion`, `httpRoute`, `gateway`, `gatewayClass`, `service`, `controllerName`, `listenerName`, `hostname`, `tlsSecretName`, `backendProtocol` и `servicePort`. Ссылки на объекты содержат `name`, `namespace` и `uid`. У GatewayClass namespace пуст. Если UID опущен, Helm считывает точный объект во время установки и закрепляет UID в неизменяемой конфигурации. Профиль проверяет HTTPS listener и локальный HTTP Service. Он разрешает только именованные чтения и проверяет текущие статусы, UID и неизменившуюся версию Kubernetes до положительного ответа. Логическая `routeVersion` задаётся оператором. Мутации маршрутов и проверка реального трафика принадлежат отдельным этапам.
 
@@ -188,14 +192,14 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 
 ### Прокси провайдеров
 
-Пример отдельного релиза `iori-proxy` объединяет проверку образов Zot и чтение метаданных маршрута Kubernetes. Передайте существующий профиль `registryOwner` и, при необходимости, точные привязки `routeReference`. При двух включённых профилях их `image` и `sourceRevision` совпадают. Внутренние Services `iori-registry-owner:443` и `iori-route-reference:443` используют разные mTLS-слушатели и собственные материалы доверия.
+В одном релизе можно включить `registryOwner` для проверки образов Zot и `routeReference` для внешних маршрутов. При совместном запуске с прокси их `image` и `sourceRevision` должны совпадать. `iori-proxy` обслуживает `iori-registry-owner:443`. У контроллера `iori-route-reference` собственные Deployment, ServiceAccount, NetworkPolicy и Service. Если включён только `routeReference`, Helm создаёт один Deployment независимо от `proxy.enabled`.
 
 ```bash
 helm install iori-proxy deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f "$IORI_PROXY_VALUES" --set proxy.enabled=true,postgresql.enabled=false,walAdmission.enabled=false
 ```
 
-После установки сверяйте оба Service с `Deployment/iori-proxy`. Для чтения маршрута рабочий ServiceAccount получает `get` на закреплённые имена ресурсов. Прокси отдельно проверяет UID из настроек профиля. Остальные режимы прокси подключаются по мере установки их материалов и политик. [Проверка шаблона](tests/proxy.py)
+После установки убедитесь, что `iori-route-reference:443` ведёт только на Pod контроллера. Его ServiceAccount получает `get` на закреплённые HTTPRoute, Gateway, GatewayClass и Service. Прокси не получает этот токен или права на ресурсы маршрута. Контроллер обрабатывает адреса объектов в пределах срока запроса. Он заново сверяет UID и версии объектов для каждого решения. Отмена запроса прерывает чтение. [Проверка шаблона](tests/proxy.py)
 
 ## Админский Pod
 

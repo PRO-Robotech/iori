@@ -54,15 +54,8 @@ func (app notesApp) routes() http.Handler {
 func (app notesApp) ready(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), databaseIO)
 	defer cancel()
-	var ready bool
-	err := app.db.QueryRow(ctx, `
-		SELECT NOT pg_catalog.pg_is_in_recovery()
-		   AND pg_catalog.current_setting('transaction_read_only') = 'off'
-		   AND pg_catalog.has_schema_privilege('iori_example', 'USAGE')
-		   AND pg_catalog.has_table_privilege(pg_catalog.to_regclass('iori_example.notes'), 'SELECT')
-		   AND pg_catalog.has_table_privilege(pg_catalog.to_regclass('iori_example.notes'), 'INSERT')
-	`).Scan(&ready)
-	if err != nil || !ready {
+	// PostgreSQL resolves the columns and checks read access without returning any notes.
+	if _, err := app.db.Exec(ctx, "SELECT id, body, created_at FROM iori_example.notes LIMIT 0"); err != nil {
 		respond(w, http.StatusServiceUnavailable, map[string]string{"status": "not ready"})
 		return
 	}
