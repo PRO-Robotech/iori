@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 )
@@ -22,8 +23,9 @@ import (
 var ErrUnavailable = errors.New("workload usage source unavailable")
 
 type Client struct {
-	transport *observabilityhttp.Client
-	source    Source
+	transport     *observabilityhttp.Client
+	source        Source
+	directCluster string
 }
 
 func New(queryURL string, loadTLS func() (*tls.Config, error)) (*Client, error) {
@@ -31,16 +33,32 @@ func New(queryURL string, loadTLS func() (*tls.Config, error)) (*Client, error) 
 }
 
 func NewWithSource(queryURL string, loadTLS func() (*tls.Config, error), source Source) (*Client, error) {
+	return newClient(queryURL, loadTLS, source, "")
+}
+
+// NewDirect reads only the installed VictoriaMetrics export for the pinned cluster.
+func NewDirect(queryURL string, loadTLS func() (*tls.Config, error), source Source, clusterID string) (*Client, error) {
+	if queryURL != observabilityhttp.VictoriaExportURL || !jwsv1.ValidID(clusterID) {
+		return nil, errors.New("direct workload usage requires the installed VictoriaMetrics export and cluster identity")
+	}
+	return newClient(queryURL, loadTLS, source, clusterID)
+}
+
+func newClient(queryURL string, loadTLS func() (*tls.Config, error), source Source, directCluster string) (*Client, error) {
 	if !source.valid() {
 		return nil, errors.New("invalid workload usage source")
 	}
+	path := QueryPath
+	if directCluster != "" {
+		path = PromExport
+	}
 	transport, err := observabilityhttp.New(observabilityhttp.Config{
-		URL: queryURL, PathSuffix: QueryPath, LoadTLS: loadTLS, ReplyType: StreamType, MaxReplyBytes: MaxReplyBytes,
+		URL: queryURL, PathSuffix: path, LoadTLS: loadTLS, ReplyType: StreamType, MaxReplyBytes: MaxReplyBytes,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Client{transport: transport, source: source}, nil
+	return &Client{transport: transport, source: source, directCluster: directCluster}, nil
 }
 
 // PodMeasurement covers the interval between two real counter samples and
@@ -63,7 +81,7 @@ type BlockIORates struct{ Read, Write float64 }
 
 func (c *Client) Read(ctx context.Context, q Selection) (map[string]PodMeasurement, error) {
 	q.source = c.source
-	if !q.Valid(time.Now()) {
+	if !q.Valid(time.Now()) || c.directCluster != "" && q.ClusterID != c.directCluster {
 		return nil, ErrUnavailable
 	}
 	requestIO := q.IncludeIO
@@ -82,11 +100,11 @@ func (c *Client) Read(ctx context.Context, q Selection) (map[string]PodMeasureme
 		ioQuery.IncludeIO = true
 		ioExport = make(chan export, 1)
 		go func() {
-			body, err := c.transport.PostForm(ioContext, ioQuery.form(), nil)
+			body, err := c.export(ioContext, ioQuery)
 			ioExport <- export{body, err}
 		}()
 	}
-	raw, err := c.transport.PostForm(ctx, q.form(), nil)
+	raw, err := c.export(ctx, q)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -115,6 +133,18 @@ func (c *Client) Read(ctx context.Context, q Selection) (map[string]PodMeasureme
 		points[uid] = point
 	}
 	return points, nil
+}
+
+func (c *Client) export(ctx context.Context, q Selection) ([]byte, error) {
+	form := q.form()
+	if c.directCluster != "" {
+		var ok bool
+		form, ok = VictoriaForm(form, c.directCluster, time.Now())
+		if !ok {
+			return nil, ErrUnavailable
+		}
+	}
+	return c.transport.PostForm(ctx, form, nil)
 }
 
 type exportSeries struct {

@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -22,17 +23,34 @@ import (
 )
 
 type Client struct {
-	transport *observabilityhttp.Client
+	transport     *observabilityhttp.Client
+	directCluster string
 }
 
 func NewReloading(queryURL string, loadTLS func() (*tls.Config, error)) (*Client, error) {
+	return newClient(queryURL, loadTLS, "")
+}
+
+// NewDirect reads only the installed VictoriaMetrics export for the pinned cluster.
+func NewDirect(queryURL string, loadTLS func() (*tls.Config, error), clusterID string) (*Client, error) {
+	if queryURL != observabilityhttp.VictoriaExportURL || !jwsv1.ValidID(clusterID) {
+		return nil, errors.New("direct CNPG metrics require the installed VictoriaMetrics export and cluster identity")
+	}
+	return newClient(queryURL, loadTLS, clusterID)
+}
+
+func newClient(queryURL string, loadTLS func() (*tls.Config, error), directCluster string) (*Client, error) {
+	path := QueryPath
+	if directCluster != "" {
+		path = ExportPath
+	}
 	transport, err := observabilityhttp.New(observabilityhttp.Config{
-		URL: queryURL, PathSuffix: QueryPath, LoadTLS: loadTLS, ReplyType: StreamType, MaxReplyBytes: MaxReplyBytes,
+		URL: queryURL, PathSuffix: path, LoadTLS: loadTLS, ReplyType: StreamType, MaxReplyBytes: MaxReplyBytes,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Client{transport: transport}, nil
+	return &Client{transport: transport, directCluster: directCluster}, nil
 }
 
 // Read makes one private export request for all seven metrics. The caller
@@ -46,7 +64,7 @@ func (c *Client) Read(ctx context.Context, q Query, observe func(context.Context
 		return Result{}, err
 	}
 	now := time.Now()
-	if ctx.Err() != nil || !first.Valid(now) {
+	if ctx.Err() != nil || !first.Valid(now) || c.directCluster != "" && first.ClusterID != c.directCluster {
 		return Result{}, ErrOwnership
 	}
 	s := selection{Query: q, ClusterID: first.ClusterID, ClusterName: first.ClusterName, ClusterUID: first.ClusterUID,
@@ -62,7 +80,15 @@ func (c *Client) Read(ctx context.Context, q Query, observe func(context.Context
 		if !s.valid(now) {
 			return Result{}, ErrOwnership
 		}
-		raw, err := c.transport.PostForm(bounded, s.form(), nil)
+		form := s.form()
+		if c.directCluster != "" {
+			var ok bool
+			form, ok = VictoriaForm(form, c.directCluster, now)
+			if !ok {
+				return Result{}, ErrOwnership
+			}
+		}
+		raw, err := c.transport.PostForm(bounded, form, nil)
 		if err != nil {
 			return Result{}, ErrUnavailable
 		}
