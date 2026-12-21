@@ -12,6 +12,14 @@ fail() {
     exit "$code"
 }
 
+check_oras_registry_tls() {
+    local help
+    if ! help=$(oras "$@" --help 2>/dev/null) ||
+        [[ $help != *--ca-file* || $help != *--cert-file* || $help != *--key-file* ]]; then
+        fail 2 "ORAS $* must support --ca-file, --cert-file, and --key-file for trusted-build with registry mTLS"
+    fi
+}
+
 if [[ $# -ne 5 || ! ${2:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || -z ${4:-} || -z ${5:-} ]]; then
     fail 2 "Usage: $0 BUILD_DIRECTORY EXACT_COMMIT_SHA IMAGE_TAG SIGNING_KEY_REF PUBLIC_KEY_FILE"
 fi
@@ -28,6 +36,32 @@ fi
 for tool in python3 skopeo cosign sha256sum; do
     command -v "$tool" >/dev/null || fail 2 "$tool is required to publish a signed image"
 done
+
+registry_tls_authority=${IORI_BUILD_REGISTRY_AUTHORITY:-}
+skopeo_registry_options=()
+cosign_registry_options=()
+oras_registry_options=()
+if [[ -v IORI_BUILD_REGISTRY_TLS_DIR || -v IORI_BUILD_REGISTRY_AUTHORITY ]]; then
+    registry_tls_dir=${IORI_BUILD_REGISTRY_TLS_DIR:-}
+    if [[ -z $registry_tls_dir || -z $registry_tls_authority ]]; then
+        fail 2 "Set both IORI_BUILD_REGISTRY_TLS_DIR and IORI_BUILD_REGISTRY_AUTHORITY for registry mTLS"
+    fi
+    if [[ ! -d $registry_tls_dir || ! -r $registry_tls_dir || ! -x $registry_tls_dir ]] ||
+        ! registry_tls_dir=$(cd -- "$registry_tls_dir" 2>/dev/null && pwd -P); then
+        fail 2 "IORI_BUILD_REGISTRY_TLS_DIR must be a readable, searchable directory"
+    fi
+    ca_file="$registry_tls_dir/ca.crt"
+    cert_file="$registry_tls_dir/client.cert"
+    key_file="$registry_tls_dir/client.key"
+    for file in "$ca_file" "$cert_file" "$key_file"; do
+        if [[ ! -f $file || ! -r $file || ! -s $file ]]; then
+            fail 2 "IORI_BUILD_REGISTRY_TLS_DIR requires readable, nonempty ca.crt, client.cert, and client.key files"
+        fi
+    done
+    skopeo_registry_options=(--dest-tls-verify=true --dest-cert-dir "$registry_tls_dir")
+    cosign_registry_options=(--registry-cacert "$ca_file" --registry-client-cert "$cert_file" --registry-client-key "$key_file")
+    oras_registry_options=(--ca-file "$ca_file" --cert-file "$cert_file" --key-file "$key_file")
+fi
 
 profile=${IORI_IMAGE_ADMISSION_PROFILE-base}
 statement=${IORI_IMAGE_BUILD_STATEMENT:-}
@@ -52,7 +86,7 @@ if [[ -n $signing_config || -n $trusted_root ]] &&
     fail 2 "Set both IORI_IMAGE_SIGNING_CONFIG and IORI_IMAGE_TRUSTED_ROOT to readable files"
 fi
 
-if ! digest=$(python3 - "$build/receipt.json" "$revision" "$image" \
+if ! digest=$(python3 - "$build/receipt.json" "$revision" "$image" "$registry_tls_authority" \
     "$profile" "$statement" "$build_policy" "$work" <<'PY'
 import json
 from pathlib import Path
@@ -60,7 +94,7 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-receipt_path, revision, image, profile, statement_path, policy_path, work = sys.argv[1:]
+receipt_path, revision, image, tls_authority, profile, statement_path, policy_path, work = sys.argv[1:]
 repository, separator, tag = image.rpartition(":")
 registry, slash, repository_path = repository.partition("/")
 host = urlsplit("//" + registry)
@@ -70,6 +104,18 @@ if (not separator or not slash or not host.hostname or host.username is not None
         or not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", repository_path)
         or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag)):
     sys.exit("Use an explicitly tagged OCI image with a registry hostname")
+if tls_authority:
+    if tls_authority != registry:
+        sys.exit("IORI_BUILD_REGISTRY_AUTHORITY must exactly match the destination registry host and port")
+    # The OCI clients rewrite these aliases to different registry hosts.
+    if (registry in ("docker.io", "index.docker.io")
+            or not re.fullmatch(r"(?:[a-zA-Z0-9][a-zA-Z0-9.-]*|\[[a-fA-F0-9:.]+\])(?::[0-9]{1,5})?", registry)):
+        sys.exit("Registry mTLS requires a direct destination registry authority")
+    try:
+        if host.port == 0:
+            raise ValueError("zero port")
+    except ValueError:
+        sys.exit("Registry mTLS requires a valid destination registry port")
 
 def unique_object(pairs):
     result = {}
@@ -147,6 +193,16 @@ PY
     fail 2 "Image publication refused before copying"
 fi
 
+# Admission resolves signature referrers in the subject's own repository.
+unset COSIGN_REPOSITORY
+
+if [[ $profile == trusted-build && -n $registry_tls_authority ]]; then
+    check_oras_registry_tls attach
+    check_oras_registry_tls discover
+    check_oras_registry_tls manifest fetch
+    check_oras_registry_tls blob fetch
+fi
+
 archive="oci-archive:$build/image.oci.tar"
 skopeo_platform=(skopeo --override-os linux --override-arch amd64)
 if ! "${skopeo_platform[@]}" inspect --raw "$archive" > "$work/image-manifest.json"; then
@@ -157,8 +213,6 @@ if [[ $digest != "sha256:${archive_hash%% *}" ]]; then
     fail 3 "OCI archive digest differs from the build receipt"
 fi
 
-# Admission resolves signature referrers in the subject's own repository.
-unset COSIGN_REPOSITORY
 verify_options=()
 if [[ -z $signing_config ]]; then
     signing_config="$work/signing-config.json"
@@ -186,7 +240,8 @@ sign_options=(--signing-config "$signing_config" --trusted-root "$trusted_root")
 verify_options=(--trusted-root "$trusted_root" "${verify_options[@]}")
 
 copied_digest="$work/copied-digest"
-if ! "${skopeo_platform[@]}" copy --preserve-digests --digestfile "$copied_digest" "$archive" "docker://$image" >&2; then
+if ! "${skopeo_platform[@]}" copy --preserve-digests --digestfile "$copied_digest" \
+    "${skopeo_registry_options[@]}" "$archive" "docker://$image" >&2; then
     fail 4 "Could not publish the OCI image"
 fi
 if [[ $(cat -- "$copied_digest") != "$digest" ]]; then
@@ -194,10 +249,10 @@ if [[ $(cat -- "$copied_digest") != "$digest" ]]; then
 fi
 
 subject="${image%:*}@$digest"
-if ! cosign sign --yes --key "$signing_key" "${sign_options[@]}" "$subject" >&2; then
+if ! cosign sign --yes --key "$signing_key" "${sign_options[@]}" "${cosign_registry_options[@]}" "$subject" >&2; then
     fail 5 "Could not sign the published OCI image"
 fi
-if ! cosign verify --key "$public_key" "${verify_options[@]}" "$subject" >/dev/null; then
+if ! cosign verify --key "$public_key" "${verify_options[@]}" "${cosign_registry_options[@]}" "$subject" >/dev/null; then
     fail 6 "Could not verify the published OCI image signature"
 fi
 
@@ -218,6 +273,7 @@ if [[ $profile == trusted-build ]]; then
     if ! (
         cd -- "$work"
         oras attach --distribution-spec v1.1-referrers-api --artifact-type "$bundle_media_type" \
+            "${oras_registry_options[@]}" \
             --annotation dev.sigstore.bundle.content=dsse-envelope \
             --annotation "dev.sigstore.bundle.predicateType=$provenance_type" \
             --export-manifest referrer.json "$subject" "provenance.bundle.json:$bundle_media_type"
@@ -231,8 +287,9 @@ if [[ $profile == trusted-build ]]; then
     bundle_digest="sha256:${bundle_hash%% *}"
     repository=${subject%@*}
     if ! oras discover --distribution-spec v1.1-referrers-api --artifact-type "$bundle_media_type" \
-            --format json --depth 1 "$subject" > "$work/referrers.json" ||
-        ! oras manifest fetch --output "$work/remote-referrer.json" "$repository@$referrer_digest" >&2 ||
+            "${oras_registry_options[@]}" --format json --depth 1 "$subject" > "$work/referrers.json" ||
+        ! oras manifest fetch "${oras_registry_options[@]}" \
+            --output "$work/remote-referrer.json" "$repository@$referrer_digest" >&2 ||
         ! cmp -s -- "$work/referrer.json" "$work/remote-referrer.json"; then
         fail 6 "Could not read back the published provenance referrer"
     fi
@@ -258,7 +315,8 @@ PY
     then
         fail 6 "Could not verify the published provenance link"
     fi
-    if ! oras blob fetch --output "$work/remote-provenance.bundle.json" "$repository@$bundle_digest" >&2 ||
+    if ! oras blob fetch "${oras_registry_options[@]}" \
+            --output "$work/remote-provenance.bundle.json" "$repository@$bundle_digest" >&2 ||
         ! cmp -s -- "$bundle" "$work/remote-provenance.bundle.json" ||
         ! "${verify_statement[@]}" --bundle "$work/remote-provenance.bundle.json" "$work/image-manifest.json" >/dev/null; then
         fail 6 "Could not verify the published provenance bundle"

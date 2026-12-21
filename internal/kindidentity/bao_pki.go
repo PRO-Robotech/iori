@@ -16,10 +16,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
 const (
@@ -616,7 +619,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 	if err != nil {
 		return err
 	}
-	if err := b.writeKindPKI(ctx, token, "sys/policies/acl/"+name, map[string]any{"policy": policy}, nil); err != nil {
+	if err := b.ensureKindIssuerPolicy(ctx, token, name, policy); err != nil {
 		return err
 	}
 	return b.writeKindPKI(ctx, token, "auth/k8s-kind/role/"+name, map[string]any{
@@ -624,6 +627,52 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"audience": "vault://" + role.namespace + "/" + name, "token_policies": []string{name},
 		"token_type": "batch", "token_ttl": "1m", "token_max_ttl": "1m", "token_no_default_policy": true,
 	}, nil)
+}
+
+var errIssuerPolicyExists = errors.New("OpenBao issuer policy already exists")
+
+func issuerPolicyExists(body io.Reader) bool {
+	const limit = 2048
+	payload, err := io.ReadAll(io.LimitReader(body, limit+1))
+	defer clear(payload)
+	if err != nil || len(payload) > limit {
+		return false
+	}
+	data, err := nativecreate.DecodeObject(payload)
+	return err == nil && len(data) == 1 && baoAuditSingleton(data["errors"], "check-and-set parameter set to -1 on existing entry")
+}
+
+// A cert-manager role may be bound only after we have verified its exact
+// create-only policy. A lost answer permits another CAS create only after
+// a successful read shows the policy is absent.
+func (b baoClient) ensureKindIssuerPolicy(ctx context.Context, token, name, policy string) error {
+	path := "sys/policies/acl/" + name
+	current, err := b.readDatabaseEnrollmentRecord(ctx, token, path)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; current == nil && attempt < 2; attempt++ {
+		writeErr := b.writeKindPKI(ctx, token, path, map[string]any{
+			"policy": policy, "cas": "-1", "cas_required": true,
+		}, nil)
+		// A late commit of the first request can race the second CAS.
+		// Only this exact rejection allows us to verify it by reading.
+		lateCommit := attempt == 1 && errors.Is(writeErr, errIssuerPolicyExists)
+		if writeErr != nil && !errors.Is(writeErr, errBaoReplyLost) && !lateCommit {
+			return writeErr
+		}
+		current, err = b.readDatabaseEnrollmentRecord(ctx, token, path)
+		if err != nil {
+			return errors.Join(writeErr, err)
+		}
+		if writeErr == nil {
+			break
+		}
+	}
+	if databaseDataPolicyVersion(current, name, policy) != 1 {
+		return fmt.Errorf("OpenBao issuer policy %s does not match its initial version", name)
+	}
+	return ctx.Err()
 }
 
 func kindCommonNameClient(role kindPKIRole) bool {

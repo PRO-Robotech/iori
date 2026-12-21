@@ -84,3 +84,103 @@ func TestCopyRebindsDependenciesAndJobWithoutSourceReferences(t *testing.T) {
 		t.Fatalf("destination copy did not preserve portable fields with the new dependencies: %v", err)
 	}
 }
+
+func TestCopyDatabaseMigrationRequiresAnIndependentDestination(t *testing.T) {
+	const (
+		sourceDBEnv = "ien-aaaaaaaaaaaaaaaaa"
+		targetDBEnv = "ien-bbbbbbbbbbbbbbbbb"
+		newJobEnv   = "ien-ccccccccccccccccc"
+	)
+	options := CopyOptions{ReuseImage: true, EnvironmentID: newJobEnv}
+	original := &ioriv1.ComponentSpec{
+		ComponentId: "migrate", Kind: "job", Image: "registry.example/copy@sha256:" + strings.Repeat("a", 64),
+		RunKey: proto.String("source-run"),
+		DatabaseMigration: &ioriv1.JobDatabaseMigration{
+			EnvironmentId: sourceDBEnv, RequestId: "source-db", RegisteredVersion: "initial-1796389931234567",
+		},
+	}
+	destination := &ioriv1.ComponentSpec{
+		ComponentId: "migrate", RunKey: proto.String("destination-run"),
+		DatabaseMigration: &ioriv1.JobDatabaseMigration{
+			EnvironmentId: targetDBEnv, RequestId: "destination-db", RegisteredVersion: "initial-1796389931234568",
+		},
+	}
+	source, connections := declaration(original), declaration(destination)
+	want := proto.CloneOf(source)
+	want.Components[0].RunKey = proto.String(destination.GetRunKey())
+	want.Components[0].DatabaseMigration = proto.CloneOf(destination.GetDatabaseMigration())
+	got, err := Copy(source, connections, options)
+	if err != nil || !proto.Equal(got, want) {
+		t.Fatalf("the copy did not retain the explicit migration target in schema 1: %v", err)
+	}
+	repeated, err := Copy(source, connections, options)
+	if err != nil || !proto.Equal(repeated, got) {
+		t.Fatalf("the same inputs produced a different declaration: %v", err)
+	}
+	got.Components[0].DatabaseMigration.RequestId = "changed-in-copy"
+	if destination.GetDatabaseMigration().GetRequestId() != "destination-db" || original.GetDatabaseMigration().GetRequestId() != "source-db" {
+		t.Fatal("the copied declaration shares migration data with its inputs")
+	}
+	otherOrder := proto.CloneOf(connections)
+	otherOrder.Components[0].DatabaseMigration.EnvironmentId = sourceDBEnv
+	if _, err := Copy(source, otherOrder, options); err != nil {
+		t.Fatalf("a different order in the same database environment was rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, diagnostic string
+		change           func(*ioriv1.ApplicationSpec, *ioriv1.ApplicationSpec, *CopyOptions)
+	}{
+		{"missing-target", "explicit destination databaseMigration", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].DatabaseMigration = nil
+		}},
+		{"ordinary-job", "only when copying a migration Job", func(s, _ *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			s.Components[0].DatabaseMigration = nil
+		}},
+		{"same-order-new-version", "different database order", func(s, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			from, to := s.Components[0].DatabaseMigration, c.Components[0].DatabaseMigration
+			to.EnvironmentId, to.RequestId = from.EnvironmentId, from.RequestId
+		}},
+		{"job-own-environment", "separate database environment", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].DatabaseMigration.EnvironmentId = newJobEnv
+		}},
+		{"job-environment-unavailable", "new Job environment ID", func(_, _ *ioriv1.ApplicationSpec, o *CopyOptions) {
+			o.EnvironmentID = ""
+		}},
+		{"missing-run-key", "new runKey", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].RunKey = nil
+		}},
+		{"repeated-run-key", "new runKey", func(s, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].RunKey = s.Components[0].RunKey
+		}},
+		{"invalid-run-key", "/runKey", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].RunKey = proto.String("private invalid run key")
+		}},
+		{"invalid-environment", "/databaseMigration/environmentId", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].DatabaseMigration.EnvironmentId = "private invalid environment"
+		}},
+		{"invalid-order", "/databaseMigration/requestId", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].DatabaseMigration.RequestId = "private invalid request"
+		}},
+		{"invalid-registration", "/databaseMigration/registeredVersion", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.Components[0].DatabaseMigration.RegisteredVersion = "private invalid registration"
+		}},
+		{"schema-2", "requires schema version 1", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.SchemaVersion = "2"
+		}},
+		{"database-orders", "separate schema 1 environment", func(_, c *ioriv1.ApplicationSpec, _ *CopyOptions) {
+			c.DatabaseRequests = []*ioriv1.DatabaseRequest{{Id: "extra-db", Class: "postgres-small"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			from, to, settings := proto.CloneOf(source), proto.CloneOf(connections), options
+			tc.change(from, to, &settings)
+			if got, err := Copy(from, to, settings); got != nil || err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatalf("expected %q for an invalid copy, received %v", tc.diagnostic, err)
+			} else if strings.Contains(err.Error(), "private invalid") || strings.Contains(err.Error(), sourceDBEnv) ||
+				strings.Contains(err.Error(), "source-db") || strings.Contains(err.Error(), "source-run") {
+				t.Fatal("migration inputs escaped to the copy diagnostic")
+			}
+		})
+	}
+}

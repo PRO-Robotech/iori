@@ -164,6 +164,7 @@ type copyReport struct {
 	Phase                   string           `json:"phase"`
 	ReservationOperationID  string           `json:"reservationOperationId,omitempty"`
 	DatabaseRequests        int              `json:"databaseRequests,omitempty"`
+	DatabaseMigration       bool             `json:"databaseMigration,omitempty"`
 	Components              []copyComponent  `json:"components,omitempty"`
 }
 
@@ -226,6 +227,7 @@ func executeCopy(ctx context.Context, session profileSession, cmd command, stder
 	}
 	report.Source = copyTarget(env)
 	report.SourceRevision, report.SourceSpecDigest = cmd.sourceRevision, source.Digest
+	report.DatabaseMigration = copyHasDatabaseMigration(source.Spec)
 	if cmd.copy.targetEnv != "" {
 		meta, err = prepareCopy(ctx, session.client, cmd, source.Spec, &report)
 		return report, meta, err
@@ -330,7 +332,7 @@ func prepareCopy(ctx context.Context, client *ioriclient.Client, cmd command, so
 		}
 	}
 	declaration, err := clispec.Copy(source, connections, clispec.CopyOptions{
-		AccountID: env.GetAccountId(), ApplicationID: env.GetApplicationId(),
+		AccountID: env.GetAccountId(), ApplicationID: env.GetApplicationId(), EnvironmentID: env.GetId(),
 		ReuseImage: cmd.copy.reuseImage, CopyCommand: cmd.copy.copyCommand,
 	})
 	if err != nil {
@@ -349,6 +351,15 @@ func prepareCopy(ctx context.Context, client *ioriclient.Client, cmd command, so
 	report.Destination, report.Phase = copyTarget(env), "prepared"
 	report.DestinationBaseRevision = cmd.baseRevision
 	return meta, nil
+}
+
+func copyHasDatabaseMigration(declaration *ioriv1.ApplicationSpec) bool {
+	for _, component := range declaration.GetComponents() {
+		if component.GetDatabaseMigration() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func copyTarget(env *ioriv1.Environment) cliintent.Target {
@@ -391,16 +402,28 @@ func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
 	case "reserved":
 		fmt.Fprintf(&result, "Grant access for this destination reservation, then run resume --operation %s in the installed console.\n", report.ReservationOperationID)
 	case "registered":
-		fmt.Fprintln(&result, "Assign the destination controller, then prepare its declaration.")
-		fmt.Fprintf(&result, "  copy env/%s --revision %d --into env/%s --out-file PATH\n", report.Source.EnvironmentID,
-			report.SourceRevision, report.Destination.EnvironmentID)
+		var connections string
+		if report.DatabaseMigration {
+			fmt.Fprintln(&result, "Prepare and save the migration Job before its first controller assignment.")
+			connections = " --connections FILE"
+		} else {
+			fmt.Fprintln(&result, "Assign the destination controller, then prepare its declaration.")
+		}
+		fmt.Fprintf(&result, "  copy env/%s --revision %d --into env/%s --out-file PATH%s\n", report.Source.EnvironmentID,
+			report.SourceRevision, report.Destination.EnvironmentID, connections)
 		fmt.Fprintln(&result, "See help copy for image, command and dependency choices.")
 	case "prepared":
 		base := "--if-empty"
 		if report.DestinationBaseRevision > 0 {
 			base = fmt.Sprintf("--if-revision %d", report.DestinationBaseRevision)
 		}
-		fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s --wait\n", report.Destination.EnvironmentID, base)
+		if report.DatabaseMigration {
+			fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s\n", report.Destination.EnvironmentID, base)
+			fmt.Fprintln(&result, "Save the migration Job before its first controller assignment. After assignment is active, ask the database owner to review and approve the new migration target.")
+			fmt.Fprintf(&result, "  database migration preview --env env/%s\n", report.Destination.EnvironmentID)
+		} else {
+			fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s --wait\n", report.Destination.EnvironmentID, base)
+		}
 	}
 	for _, component := range report.Components {
 		fmt.Fprintf(&result, "Component %s needs a destination image choice", component.ComponentID)
@@ -420,6 +443,9 @@ func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
 	}
 	if report.DatabaseRequests != 0 {
 		fmt.Fprintf(&result, "Prepare %d new database orders in the destination.\n", report.DatabaseRequests)
+	}
+	if report.DatabaseMigration && report.Phase != "prepared" {
+		fmt.Fprintln(&result, "Supply an explicit databaseMigration for a different database in --connections.")
 	}
 	_, err := io.WriteString(out, result.String())
 	return err

@@ -17,6 +17,7 @@ import (
 type CopyOptions struct {
 	AccountID     string
 	ApplicationID string
+	EnvironmentID string
 	ReuseImage    bool
 	CopyCommand   bool
 }
@@ -63,6 +64,12 @@ func Copy(source, connections *ioriv1.ApplicationSpec, options CopyOptions) (*io
 		if err := reconnectComponent(component, original, connection, source); err != nil {
 			issues = append(issues, err)
 		}
+		if err := reconnectDatabaseMigration(component, original, connection, options.EnvironmentID); err != nil {
+			issues = append(issues, err)
+		}
+		if component.GetDatabaseMigration() != nil && connections.GetSchemaVersion() == "2" {
+			issues = append(issues, errors.New("databaseMigration in --connections requires schema version 1"))
+		}
 		result.Components = append(result.Components, component)
 	}
 	if err := errors.Join(issues...); err != nil {
@@ -97,7 +104,7 @@ func copyConnections(source, connections *ioriv1.ApplicationSpec) (map[string]*i
 		}
 		if component.GetKind() != "" || component.Replicas != nil || component.ContainerPort != nil ||
 			component.ReadinessProbe != nil || component.GetSuspended() {
-			return nil, fmt.Errorf("component %s in --connections may specify only image, command, args, bindings, route and runKey", id)
+			return nil, fmt.Errorf("component %s in --connections may specify only image, command, args, bindings, route, runKey and databaseMigration", id)
 		}
 		result[id] = component
 	}
@@ -180,6 +187,27 @@ func reconnectComponent(component, original, connection *ioriv1.ComponentSpec, s
 		issues = append(issues, fmt.Errorf("component %s needs a new runKey in --connections", id))
 	}
 	return errors.Join(issues...)
+}
+
+func reconnectDatabaseMigration(component, original, connection *ioriv1.ComponentSpec, environmentID string) error {
+	source, destination := original.GetDatabaseMigration(), connection.GetDatabaseMigration()
+	id := component.GetComponentId()
+	switch {
+	case source == nil && destination == nil:
+		return nil
+	case source == nil:
+		return fmt.Errorf("component %s may specify databaseMigration in --connections only when copying a migration Job", id)
+	case destination == nil:
+		return fmt.Errorf("component %s needs an explicit destination databaseMigration in --connections", id)
+	case environmentID == "":
+		return fmt.Errorf("component %s needs the new Job environment ID to check the destination databaseMigration", id)
+	case destination.GetEnvironmentId() == environmentID:
+		return fmt.Errorf("component %s destination databaseMigration must use a separate database environment from the new Job", id)
+	case destination.GetEnvironmentId() == source.GetEnvironmentId() && destination.GetRequestId() == source.GetRequestId():
+		return fmt.Errorf("component %s destination databaseMigration must use a different database order from the source Job", id)
+	}
+	component.DatabaseMigration = proto.CloneOf(destination)
+	return nil
 }
 
 func usesSourceBinding(source *ioriv1.ApplicationSpec, binding *ioriv1.EnvBinding) bool {

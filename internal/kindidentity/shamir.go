@@ -13,11 +13,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -191,6 +193,17 @@ func verifyShamirCluster(s baoStatus, expected string) error {
 	return nil
 }
 
+var errBaoReplyLost = errors.New("local OpenBao listener unavailable")
+
+// Only a possible lost reply may be resolved through an operation-specific
+// readback. A rejected certificate or a definitive HTTP error is never one.
+func possibleLostReply(err error) bool {
+	var failure net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		(errors.As(err, &failure) && failure.Timeout())
+}
+
 // Never return the HTTP payload or transport diagnostics. The init and
 // unseal exchanges may contain root authority or individual Shamir shares.
 func (b baoClient) call(ctx context.Context, method, path, token string, body []byte, out any) error {
@@ -204,16 +217,26 @@ func (b baoClient) call(ctx context.Context, method, path, token string, body []
 	request.Header.Set("Content-Type", "application/json")
 	res, err := b.http.Do(request)
 	if err != nil {
+		if ctx.Err() == nil && possibleLostReply(err) {
+			return fmt.Errorf("%w for %s", errBaoReplyLost, path)
+		}
 		return fmt.Errorf("local OpenBao listener unavailable for %s", path)
 	}
 	defer res.Body.Close()
 	if method == http.MethodGet && path == FoundationKVConfigPath && res.StatusCode == http.StatusBadRequest {
 		return errFoundationNotReady
 	}
+	if res.StatusCode == http.StatusBadRequest && method == http.MethodPost &&
+		strings.HasPrefix(path, "sys/policies/acl/bao-") && issuerPolicyExists(res.Body) {
+		return errIssuerPolicyExists
+	}
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("OpenBao %s returned HTTP %d", path, res.StatusCode)
 	}
 	if out == nil {
+		// Small success responses (e.g. unseal status) can reuse the
+		// connection. A drain error cannot undo an accepted write.
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 8<<10))
 		return nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxJSON+1))

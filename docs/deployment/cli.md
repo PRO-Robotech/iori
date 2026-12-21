@@ -1285,7 +1285,7 @@ copy env/staging --revision 5 --to app/api --name staging-copy --reuse-image --c
 
 При потере ответа повторите подтверждённую команду в этом сеансе. При изменении исходной ревизии, приложения назначения или параметров копии получите новый план. При конфликте имени выберите другое имя. После закрытия консоли перечитайте сохранённую квитанцию через `operation get --id OPERATION_ID`. Для незавершённой регистрации используйте печатаемую подсказку `project grant --plan` и `resume --operation` после проверки выдач.
 
-Для Secret, Config, заявок PostgreSQL и явных маршрутов используйте поэтапное копирование ниже. Оно даёт ID нового Env до создания его зависимостей. Для запуска из приостановленной ревизии сначала подготовьте копию через `copy --into` и затем используйте штатный `start`.
+Для Secret, Config, заявок PostgreSQL и явных маршрутов используйте поэтапное копирование ниже. Оно даёт ID нового Env до создания его зависимостей. Для запуска из приостановленной ревизии сначала подготовьте копию через `copy --into` и затем используйте штатный `start`. Миграционный Job требует [поэтапного копирования и нового согласования](#копирование-миграционного-job). Команды `copy --plan` и `copy --confirm-grant` направят к этому сценарию.
 
 #### Подготовка окружения или приложения по этапам
 
@@ -1306,7 +1306,7 @@ project grant --project PROJECT_ID --confirm PROJECT_ID
 copy app/SOURCE_APP --from-env env/SOURCE_ENV --revision SOURCE_REVISION --to project/PROJECT_ID --name app-copy --env-name staging --reserve-only --intent-file copy-app.intent.json -o json
 ```
 
-Для резервации Env укажите `--app APP_ID` в команде выдачи. Для резервации App опустите этот флаг. Затем завершите регистрацию и назначьте новый Env. `NEW_ENV` берётся из квитанции этой резервации.
+Для резервации Env укажите `--app APP_ID` в команде выдачи. Для резервации App опустите этот флаг. Затем завершите регистрацию. `NEW_ENV` берётся из квитанции этой резервации. В примере с обычным web контроллер назначается до выкладки. Для миграционного Job запросите первое назначение после сохранения декларации.
 
 ```text
 project grant --project PROJECT_ID --confirm PROJECT_ID --reservation RESERVATION_OPERATION_ID --app APP_ID
@@ -1323,7 +1323,7 @@ iori deploy --env env/NEW_ENV --spec copied.json --if-empty --intent-file copy-d
 iori describe env/NEW_ENV
 ```
 
-Для нового App импортируйте закреплённый образ из разрешённого реестра поставки в репозиторий назначения через `image import --app NEW_APP --source SOURCE_IMAGE`. Передайте новую ссылку на образ в `--connections FILE`. Этот файл использует поля декларации Iori для компонентов источника. В нём задаются `image`, `command`, `args`, `bindings`, `route` и `runKey`, а `databaseRequests` задаются на верхнем уровне. Достаточно указать поля назначения. Например, для компонента `web` с одной привязкой секрета введите `put connections.yaml` в консоли и сохраните следующие данные в файл. Завершите ввод отдельной строкой с точкой.
+Для нового App импортируйте закреплённый образ из разрешённого реестра поставки в репозиторий назначения через `image import --app NEW_APP --source SOURCE_IMAGE`. Передайте новую ссылку на образ в `--connections FILE`. Этот файл использует поля декларации Iori для компонентов источника. В нём задаются `image`, `command`, `args`, `bindings`, `route` и `runKey`. Для миграционного Job в нём задаётся также `databaseMigration`. Заявки `databaseRequests` задаются на верхнем уровне. Достаточно указать поля назначения. Например, для компонента `web` с одной привязкой секрета введите `put connections.yaml` в консоли и сохраните следующие данные в файл. Завершите ввод отдельной строкой с точкой.
 
 ```yaml
 components:
@@ -1341,6 +1341,32 @@ components:
 Если собственный PostgreSQL нужно заказать до подключения, сохраните заявки в начальной декларации нового Env через `deploy --if-empty`. Для подготовки БД можно использовать декларацию одного обычного worker с `suspended: true`. Дождитесь готовности новых заявок через `get databases` и `wait --for=condition=Ready`. Затем получите привязки и точные версии БД для назначения. Включите его уже принятые `databaseRequests` и новые привязки в `--connections`. Укажите номер подготовительной ревизии через `--if-revision N` и при `copy --into`, и при итоговом `deploy`. [Права и версии PostgreSQL](#доступ-приложения-к-postgresql)
 
 При конфликте имени выберите другое имя и новый файл намерения. Если ответ на запись потерян, используйте `resume --intent-file PATH` с исходным журналом. После закрытия установленной консоли войдите тем же пользователем и продолжите регистрацию через `resume --operation RESERVATION_OPERATION_ID`. Декларацию можно подготовить повторно из той же исходной ревизии. Если файл назначения уже существует и совпадает, команда оставит его на месте. При конфликте содержимого укажите новый файл. При конфликте `--if-empty` или `--if-revision` прочитайте текущую ревизию перед следующим решением. [Восстановление квитанции](#намерение-и-восстановление-квитанции)
+
+#### Копирование миграционного Job
+
+Зарегистрируйте отдельное окружение для Job и оставьте его без назначения до сохранения первой ревизии. Выберите другой зарегистрированный заказ PostgreSQL в отдельном окружении приложения назначения. В `--connections` укажите новый `runKey` и полный `databaseMigration`. Для `environmentId`, `requestId` и `registeredVersion` используйте данные выбранного заказа. Смена только версии регистрации оставляет прежний заказ. В отчёте о резервации JSON-поле `databaseMigration: true` указывает, что для копии нужно явно выбрать цель миграции.
+
+```yaml
+schemaVersion: "1"
+components:
+  - componentId: migrate
+    runKey: NEW_RUN_KEY
+    databaseMigration:
+      environmentId: DESTINATION_DATABASE_ENV_ID
+      requestId: DESTINATION_DATABASE_REQUEST_ID
+      registeredVersion: DESTINATION_DATABASE_REGISTERED_VERSION
+```
+
+Подставьте `componentId` из исходной ревизии. Выберите образ и аргументы штатными флагами или задайте их в файле. Итоговая декларация проходит `ValidateSpec` как схема 1 с одним миграционным Job.
+
+```console
+copy env/SOURCE_JOB_ENV --revision SOURCE_REVISION --into env/NEW_JOB_ENV --reuse-image --copy-command --connections migration-connections.yaml --out-file migration-copy.json
+deploy --env env/NEW_JOB_ENV --spec migration-copy.json --if-empty --intent-file migration-copy.intent.json
+env assign --env env/NEW_JOB_ENV --controller CONTROLLER_SUBJECT_ID --expected-generation 0
+get assignment --env env/NEW_JOB_ENV
+```
+
+Сохраните декларацию без `--wait`. Когда назначение станет `active`, владелец должен просмотреть новую цель через `database migration preview --env env/NEW_JOB_ENV` и согласовать её через `database migration approve` со свежим `targetDigest`. Согласование и права исходной БД остаются у источника. Статус запуска проверяйте по ревизии из просмотра. [Подтверждение миграции PostgreSQL](#подтверждение-миграции-postgresql)
 
 ### Проверка HTTPS внутри Kind
 

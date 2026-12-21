@@ -360,3 +360,141 @@ func TestCopyCLIRecoveryGuidanceUsesTheDestinationAndOriginalRevision(t *testing
 		}
 	}
 }
+
+const (
+	copySourceDatabaseEnv  = "ien-bbbbbbbbbbbbbbbbb"
+	copyTargetDatabaseEnv  = "ien-ccccccccccccccccc"
+	copySourceDatabase     = "original-postgres"
+	copyTargetDatabase     = "independent-postgres"
+	copySourceRegistration = "initial-1796389931234567"
+	copyTargetRegistration = "initial-1796389931234568"
+)
+
+func copyMigrationFixture(t *testing.T) spec.Normalized {
+	t.Helper()
+	history, err := spec.NormalizeV1(&ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{{
+		ComponentId: "migrate", Kind: "job", Image: "registry.example/copy@sha256:" + strings.Repeat("a", 64),
+		RunKey: proto.String("original-run"), Args: &ioriv1.StringValues{Values: []string{copyPrivateArg}},
+		DatabaseMigration: &ioriv1.JobDatabaseMigration{
+			EnvironmentId: copySourceDatabaseEnv, RequestId: copySourceDatabase, RegisteredVersion: copySourceRegistration,
+		},
+	}}}, spec.Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return history
+}
+
+func copyMigrationConnections(t *testing.T, path, environment, request, version, runKey string) {
+	t.Helper()
+	writeFixture(t, path, fmt.Appendf(nil, `{"components":[{"componentId":"migrate","runKey":%q,"databaseMigration":{"environmentId":%q,"requestId":%q,"registeredVersion":%q}}]}`,
+		runKey, environment, request, version))
+}
+
+func TestCopyCLIMigrationValidatesOnlyTheExplicitDestination(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	source := copyMigrationFixture(t)
+	target := proto.CloneOf(source.Spec)
+	target.Components[0].RunKey = proto.String("independent-run")
+	target.Components[0].DatabaseMigration = &ioriv1.JobDatabaseMigration{
+		EnvironmentId: copyTargetDatabaseEnv, RequestId: copyTargetDatabase, RegisteredVersion: copyTargetRegistration,
+	}
+	normalized, err := spec.NormalizeV1(target, spec.Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var validations int
+	configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET " + copySourcePath:
+			fmt.Fprint(w, copyFixtureSourceMetadata(reservationApp))
+		case "GET " + copySourcePath + "/specRevisions/5":
+			fmt.Fprint(w, copyFixtureSnapshot(5, source))
+		case "POST /iori/v1/environments":
+			fmt.Fprint(w, reservationOperation("env", ids.NewID("ior"), reservationProject, reservationApp, "fixture-user"))
+		case "GET " + copyTargetPath:
+			fmt.Fprintf(w, `{"environment":{"accountId":"account","projectId":%q,"applicationId":%q,"id":%q,"registration":"confirmed"},"specState":"absent","writePrecondition":"copy-frozen-empty-token"}`,
+				reservationProject, reservationApp, reservationEnv)
+		case "POST " + copyTargetPath + ":validateSpec":
+			validations++
+			body, err := io.ReadAll(r.Body)
+			actual := new(ioriv1.ApplicationSpec)
+			if err != nil || protojson.Unmarshal(body, actual) != nil || !proto.Equal(actual, normalized.Spec) || r.Header.Get("Idempotency-Key") != "" {
+				t.Error("copy did not validate only the explicit normalized migration declaration")
+			}
+			fmt.Fprintf(w, `{"valid":true,"normalizationVersion":"3","spec":%s}`, normalized.JSON)
+		default:
+			t.Errorf("unexpected migration copy request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	checkPrivateOutput := func(out, diag string) {
+		t.Helper()
+		for _, value := range []string{copySourceDatabaseEnv, copyTargetDatabaseEnv, copySourceDatabase, copyTargetDatabase,
+			copySourceRegistration, copyTargetRegistration, "original-run", "independent-run"} {
+			if strings.Contains(out, value) || strings.Contains(diag, value) {
+				t.Fatal("the report or diagnostic exposed migration inputs")
+			}
+		}
+	}
+	reserve := []string{"copy", "env/" + copySourceEnv, "--revision", "5", "--to", "app/" + reservationApp,
+		"--name", "independent", "--reserve-only"}
+	out, diag := executeCopyTestCommand(t, 0, append(reserve, "--intent-file", filepath.Join(dir, "reservation.json"))...)
+	checkPrivateOutput(out, diag)
+	if !strings.Contains(out, "explicit databaseMigration") || !strings.Contains(out, "--connections") || !strings.Contains(out, "new Job run key") {
+		t.Fatal("migration copy reservation did not report the required independent choices")
+	}
+	out, diag = executeCopyTestCommand(t, 0, append(reserve, "--intent-file", filepath.Join(dir, "reservation-json.json"), "-o", "json")...)
+	checkPrivateOutput(out, diag)
+	if !strings.Contains(out, `"databaseMigration":true`) {
+		t.Fatal("migration copy reservation omitted the machine-readable requirement")
+	}
+
+	outPath, connections := filepath.Join(dir, "copied.json"), filepath.Join(dir, "connections.json")
+	args := []string{"copy", "env/" + copySourceEnv, "--revision", "5", "--into", "env/" + reservationEnv,
+		"--reuse-image", "--copy-command", "--out-file", outPath}
+	out, diag = executeCopyTestCommand(t, 2, args...)
+	checkPrivateOutput(out, diag)
+	if !strings.Contains(diag, "explicit destination databaseMigration") {
+		t.Fatal("migration copy accepted an omitted destination")
+	}
+	args = append(args, "--connections", connections)
+	for _, tc := range []struct{ env, request, diagnostic string }{
+		{copySourceDatabaseEnv, copySourceDatabase, "different database order"},
+		{reservationEnv, copyTargetDatabase, "separate database environment"},
+	} {
+		copyMigrationConnections(t, connections, tc.env, tc.request, copyTargetRegistration, "independent-run")
+		out, diag = executeCopyTestCommand(t, 2, args...)
+		checkPrivateOutput(out, diag)
+		if !strings.Contains(diag, tc.diagnostic) {
+			t.Errorf("missing diagnostic %q", tc.diagnostic)
+		}
+	}
+	if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+		t.Fatal("an invalid migration copy produced a declaration file")
+	}
+	copyMigrationConnections(t, connections, copyTargetDatabaseEnv, copyTargetDatabase, copyTargetRegistration, "independent-run")
+	out, diag = executeCopyTestCommand(t, 0, args...)
+	checkPrivateOutput(out, diag)
+	if !strings.Contains(out, "database owner") || !strings.Contains(out, "database migration preview --env env/"+reservationEnv) ||
+		strings.Contains(out, "--wait") {
+		t.Fatal("the prepared copy did not guide the operator to save, assign and approve the Job")
+	}
+	out, diag = executeCopyTestCommand(t, 0, append(args, "-o", "json")...)
+	checkPrivateOutput(out, diag)
+	if !strings.Contains(out, `"databaseMigration":true`) || !strings.Contains(out, `"phase":"prepared"`) {
+		t.Fatal("the prepared migration copy did not report its phase")
+	}
+	got, err := readSpec(outPath)
+	if err != nil || !proto.Equal(got, normalized.Spec) {
+		t.Fatal("the private file did not match the normalized migration specification")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if validations != 2 {
+		t.Fatalf("validated %d declarations, want two identical valid preparations", validations)
+	}
+}

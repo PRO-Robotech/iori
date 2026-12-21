@@ -24,6 +24,7 @@ import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
+ReleaseBuilderInputsTest = runpy.run_path(str(SCRIPTS / "test-release-builder-inputs.py"))["ReleaseBuilderInputsTest"]
 HELM_INVENTORY = runpy.run_path(str(SCRIPTS / "release_helm_assets.py"))
 NAMESPACE_CHARTS = runpy.run_path(str(SCRIPTS / "release_namespace_charts.py"))
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](37)
@@ -337,7 +338,7 @@ V78_PLATFORM_ADDITIONS = (
 @cache
 def v78_inputs():
     previous = archived_inputs(78, {})
-    return checked_inputs(previous, "8208af60abfddebd4cad372a1533b1a85fe3c52644d78b56628ca86c035d177d")
+    return checked_inputs(previous, "d1d937585b6658807fb0dd675d784f8af1fac7246147793f6aff4fa061e1a66b")
 
 
 @cache

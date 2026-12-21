@@ -1,0 +1,92 @@
+{
+  "archive": "aaacc5995cdca062c6a9f7e9b15c40d3324a6ea23c4e50fdf50713799a9d29e7",
+  "ci": 50868904292,
+  "completedScenarios": [],
+  "errors": [
+    "2026-12-21T18:50:59.793619500Z OpenBao initialization pending: local OpenBao listener unavailable for sys/policies/acl/bao-iori-controller-database-provider-server",
+    "2026-12-21T18:51:04.816471042Z OpenBao initialization pending: initialized OpenBao requires its original completed Shamir Secret"
+  ],
+  "kindUID": "b6932062-c35b-430e-9056-5c9f09a2a19d",
+  "pods": {
+    "cert-manager-86b4cf957-slthr": {
+      "namespace": "prt-cert-manager",
+      "phase": "Running",
+      "ready": true,
+      "restarts": 0
+    },
+    "cert-manager-cainjector-8595fd4986-2jg72": {
+      "namespace": "prt-cert-manager",
+      "phase": "Running",
+      "ready": true,
+      "restarts": 0
+    },
+    "cert-manager-webhook-5657c6cff4-fhg6g": {
+      "namespace": "prt-cert-manager",
+      "phase": "Running",
+      "ready": true,
+      "restarts": 0
+    },
+    "iori-managed-https-issuer-owner-5f6954b984-tqfcj": {
+      "namespace": "prt-openbao",
+      "phase": "Pending",
+      "ready": false,
+      "restarts": 0
+    },
+    "openbao-0": {
+      "namespace": "prt-openbao",
+      "phase": "Running",
+      "ready": true,
+      "restarts": 0
+    },
+    "openbao-platform-controller-696b587759-n4dwr": {
+      "namespace": "prt-openbao",
+      "phase": "Pending",
+      "ready": false,
+      "restarts": 1
+    },
+    "trust-manager-6767769f4f-tx8tt": {
+      "namespace": "prt-trust-manager",
+      "phase": "Running",
+      "ready": true,
+      "restarts": 0
+    }
+  },
+  "releases": [
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "finish": "2026-12-21T21:25:57+03:00",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": 1,
+      "start": "2026-12-21T21:25:38+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "finish": "2026-12-21T21:26:12+03:00",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": 1,
+      "start": "2026-12-21T21:26:02+03:00",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "finish": "2026-12-21T21:59:58+03:00",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": 1,
+      "start": "2026-12-21T21:49:57+03:00",
+      "status": "failed"
+    }
+  ],
+  "result": "failed",
+  "source": "cbf0f05f2913d6943d65a38c33b952b97365061c",
+  "timestamp": "2026-12-21T22:01:08+03:00",
+  "tree": "b39c6b18bb5bfd95a97f9663f4a71feb16d4eb94",
+  "volumes": {
+    "audit-openbao-0": "pvc-a9d3c6e9-f377-4fc9-be28-395cde75fb64",
+    "data-openbao-0": "pvc-55f13b80-cb21-4a8f-b9eb-d4b4fb7f49a8",
+    "iori-managed-https-issuer-owner-state": "pvc-0ffe32ba-012d-4ed7-a331-a539a4498313"
+  }
+}

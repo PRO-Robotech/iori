@@ -161,6 +161,11 @@ func startDatabaseEnrollmentBao(t *testing.T) (baoClient, string) {
 
 func startDatabaseEnrollmentBaoWithCA(t *testing.T, options ...string) (baoClient, string, []byte) {
 	t.Helper()
+	return startNativeTLSBao(t, "", options...)
+}
+
+func startNativeTLSBao(t *testing.T, httpsProxy string, options ...string) (baoClient, string, []byte) {
+	t.Helper()
 	binary := os.Getenv("IORI_TEST_OPENBAO_2_7_3")
 	if binary == "" {
 		t.Skip("set IORI_TEST_OPENBAO_2_7_3 to a local OpenBao 2.7.3 binary")
@@ -175,7 +180,7 @@ func startDatabaseEnrollmentBaoWithCA(t *testing.T, options ...string) (baoClien
 	token := uuid.NewString()
 	args := []string{"server", "-dev", "-dev-tls", "-dev-no-store-token", "-dev-tls-cert-dir=" + directory, "-dev-listen-address=" + address}
 	command := exec.CommandContext(t.Context(), binary, append(args, options...)...)
-	command.Env = []string{"HOME=" + directory, "BAO_DEV_ROOT_TOKEN_ID=" + token, "GOMAXPROCS=2"}
+	command.Env = []string{"HOME=" + directory, "BAO_DEV_ROOT_TOKEN_ID=" + token, "GOMAXPROCS=2", "HTTPS_PROXY=" + httpsProxy}
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}

@@ -4822,6 +4822,69 @@ class TeamAccessTest(unittest.TestCase):
         self.assertEqual(self.commands(console), [self.get_project])
 
 
+class DraftRecreationTest(unittest.TestCase):
+    def setUp(self):
+        self.runner, self.console = acceptance.Acceptance(), Mock()
+        self.runner.ensure_sign_in = Mock()
+        self.source = "ien-" + "0" * 17
+        self.draft = dict(accountId="account", projectId="project", applicationId="app", environmentId="ien-" + "1" * 17)
+        self.new = dict(self.draft, environmentId="ien-" + "2" * 17)
+        def receipt(i, target, **details):
+            return {"operation": {"id": "ior" + str(i) * 17, "done": True,
+                                  "response": {"environment": target, **details}}}
+        first, second = receipt(1, self.draft), receipt(3, self.new)
+        deleted = receipt(2, self.draft, **{"@type": "type.googleapis.com/kacho.cloud.iori.v1.EnvironmentDeletionReceipt",
+                                           "result": "discarded"})
+        self.answers = deepcopy([first, first, deleted, second, second, deleted, deleted,
+                                 {"applications": [{"registration": "confirmed", "id": "app"}]},
+                                 {"environments": [{"registration": "confirmed", "id": key, "applicationId": "app"}
+                                                   for key in (self.source, self.new["environmentId"])]}])
+        self.runner.register_reservation = Mock()
+        self.runner.assign_initial_environment = Mock()
+        self.console.project_grant_reply.return_value = {"grants": [
+            {"roleId": role, "bindingId": "binding", "projectId": "project",
+             "targets": [{"type": "iori.environment", "id": self.new["environmentId"]}]}
+            for role in ("role02c272c55c094e54", "rol862867c9af78ae1ff")
+        ]}
+
+    def recreate(self):
+        self.console.reply.side_effect = self.answers
+        with redirect_stdout(io.StringIO()):
+            return self.runner.create_destination(self.console, "account", "project", "app", self.source)
+
+    def test_reserves_same_name_with_a_new_intent_and_replays_only_the_old_id(self):
+        self.assertEqual(self.recreate(), self.new["environmentId"])
+        commands = [request.args for request in self.console.command.call_args_list]
+        creates = [args for args in commands if args[:2] == ("env", "create")]
+        self.assertEqual([args[-1] for args in creates], ["draft.intent.json", "second.intent.json"])
+        self.assertEqual(creates[0][:-1], creates[1][:-1])
+        resource = "env/" + self.draft["environmentId"]
+        self.assertEqual([args for args in commands if args[0] == "delete"], [
+            ("delete", resource, "--app", "app/app", "--if-revision", "0", "--confirm", resource)] * 2)
+        self.runner.register_reservation.assert_called_once_with(self.console, self.new, "second.intent.json")
+        self.runner.assign_initial_environment.assert_called_once()
+
+    def test_wrong_deleted_target_never_leads_to_registration(self):
+        self.answers[2]["operation"]["response"]["environment"] = self.new
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            self.recreate()
+        self.runner.register_reservation.assert_not_called()
+
+    def test_cannot_reuse_discarded_id_or_change_receipt(self):
+        self.answers[3:5] = self.answers[:2]
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            self.recreate()
+        self.console.project_grant_reply.assert_not_called()
+        self.runner.register_reservation.assert_not_called()
+
+    def test_delayed_retry_cannot_be_a_new_deletion(self):
+        self.answers[5] = deepcopy(self.answers[5])
+        self.answers[5]["operation"]["id"] = "ior" + "8" * 17
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            self.recreate()
+        self.runner.assign_initial_environment.assert_not_called()
+
+
 class AssignmentTest(unittest.TestCase):
     address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
 
@@ -6142,6 +6205,50 @@ class AcceptanceInputTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure):
                     acceptance.verify_platform_keys(read)
 
+    def test_kyverno_signature_policy_and_live_registration_are_both_required(self):
+        ca = trust.pem("kyverno")
+        conditions = [{"name": "iori-account-namespace",
+                       "expression": "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"}]
+        rules = [
+            {"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"], "operations": ["CREATE", "UPDATE"]},
+            {"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods/ephemeralcontainers"], "operations": ["UPDATE"]},
+        ]
+        policy = {
+            "kind": "ImageValidatingPolicy", "metadata": {"name": "iori-base-signed-images", "generation": 3},
+            "spec": {"failurePolicy": "Fail", "validationActions": ["Deny"],
+                     "evaluation": {"admission": {"enabled": True}}, "matchConstraints": {"resourceRules": rules},
+                     "matchConditions": conditions, "credentials": {"allowInsecureRegistry": False},
+                     "validationConfigurations": {"mutateDigest": False, "verifyDigest": True, "required": True}},
+            "status": {"conditionStatus": {"ready": True,
+                       "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 3}]}},
+        }
+        client = {"service": {"namespace": "prt-kyverno", "name": "iori-kyverno-svc",
+                              "path": "/ivpol/validate/iori-base-signed-images", "port": 443},
+                  "caBundle": base64.b64encode(ca.encode()).decode()}
+        hook = {"clientConfig": client, "failurePolicy": "Fail", "admissionReviewVersions": ["v1"],
+                "rules": list(reversed(rules)), "matchConditions": conditions}
+        config = {"webhooks": [{"name": "unrelated"}, hook]}
+        acceptance.verify_kyverno_image_admission(policy, [config], ca)
+        for target, replacement in [
+                (policy["metadata"], {"deletionTimestamp": "now"}),
+                (policy["status"]["conditionStatus"], {"ready": False}),
+                (policy["status"]["conditionStatus"]["conditions"][0], {"observedGeneration": 2}),
+                (policy["spec"], {"validationActions": ["Audit"]}),
+                (policy["spec"]["evaluation"]["admission"], {"enabled": False}),
+                (policy["spec"]["validationConfigurations"], {"verifyDigest": False}),
+                (policy["spec"]["credentials"], {"allowInsecureRegistry": True}),
+                (policy["spec"], {"matchConditions": []}),
+                (policy["spec"]["matchConstraints"], {"resourceRules": rules[:1]}),
+                (config, {"webhooks": []}), (config, {"webhooks": [hook, hook]}),
+                (hook, {"failurePolicy": "Ignore"}), (hook, {"rules": rules[1:]}),
+                (hook, {"matchConditions": [{"name": "iori-account-namespace", "expression": "false"}]}),
+                (client, {"caBundle": "invalid!"}), (client, {"caBundle": base64.b64encode(b"other").decode()}),
+                (client["service"], {"namespace": "other"}), (client["service"], {"port": 8443}),
+        ]:
+            with self.subTest(change=replacement), patch.dict(target, replacement):
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_kyverno_image_admission(policy, [config], ca)
+
     def test_kyverno_admission_accepts_only_local_init_without_legacy_cleanup(self):
         init = {"name": "install-iori-registry-helper", "command": ["/iori", "install-kyverno-registry-helper"],
                 "volumeMounts": [{"name": "iori-registry-helper-no-api-token", "readOnly": True,
@@ -6327,18 +6434,26 @@ class AcceptanceInputTest(unittest.TestCase):
                 acceptance.admission_readiness(runner, baseline)
 
     def test_all_runs_nine_scenarios_and_rechecks_confirmed_routes_and_databases(self):
+        self.check_all_trials(None)
+
+    def test_all_keeps_the_packaged_trial_and_checks_a_separate_ci_image_and_database(self):
+        self.check_all_trials("192.0.2.1:5050/iori/imports/notes-ci@sha256:" + "c" * 64)
+
+    def check_all_trials(self, extra_source):
         def address(number):
             suffix = str(number) * 17
             return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
 
-        prior, web, left, right, update, notes = (address(number) for number in range(1, 7))
+        prior, web, left, right, update, notes, notes_ci = (address(number) for number in range(1, 8))
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
                 "--registry", "192.0.2.1:5050", "--scenario", "all", "--managed-https-route", prior,
                 "--managed-https-route", web]
+        if extra_source:
+            argv.extend(("--notes-source", extra_source))
         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
               patch.object(sys, "argv", argv)):
             parsed = acceptance.arguments()
-        self.assertEqual(parsed[3:], ("all", (prior, web), None))
+        self.assertEqual(parsed[3:], ("all", (prior, web), extra_source))
         runner = acceptance.Acceptance()
         runner.verify_controller_state = Mock()
         runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
@@ -6347,6 +6462,12 @@ class AcceptanceInputTest(unittest.TestCase):
             ("inventory", targets, dict(runner.confirmed_databases))))
 
         def trial(*_):
+            if runner.notes_source is not None:
+                self.assertEqual((runner.scenario, runner.notes_source), ("notes", extra_source))
+                events.append(("scenario", "notes-ci"))
+                runner.confirmed_managed_https_routes[notes_ci] = "verified independent hostname"
+                runner.confirmed_databases["ci-postgres"] = "ci-uid"
+                return
             events.append(("scenario", runner.scenario))
             routes = {"web": (web,), "account-replay": (left, right), "web-update": (update,), "notes": (notes,)}
             for scope in routes.get(runner.scenario, ()):
@@ -6369,11 +6490,17 @@ class AcceptanceInputTest(unittest.TestCase):
               patch.object(acceptance, "admission_readiness") as readiness,
               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser"),
               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
-            runner.run(*parsed[:4], (prior,))
+            runner.run(*parsed[:4], (prior,), parsed[5])
         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
-        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 10)
+        checks = 11 if extra_source else 10
+        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * checks)
         existing_routes = (prior, web, left, right, update)
         first_database = {"database-postgres": "database-uid"}
+        extra_events = [
+            ("scenario", "notes-ci"),
+            ("inventory", (*existing_routes, notes, notes_ci),
+             {**first_database, "notes-postgres": "notes-uid", "ci-postgres": "ci-uid"}),
+        ] if extra_source else []
         self.assertEqual(events, [
             ("inventory", (prior,), {}), ("scenario", "worker"), ("inventory", (prior,), {}),
             ("scenario", "web"), ("inventory", (prior, web), {}),
@@ -6384,6 +6511,7 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "revocation"), ("inventory", existing_routes, {}),
             ("scenario", "database"), ("inventory", existing_routes, first_database),
             ("scenario", "notes"), ("inventory", (*existing_routes, notes), {**first_database, "notes-postgres": "notes-uid"}),
+            *extra_events,
         ])
         runner.admin_auth_context.assert_not_called()
         runner.env_grant.assert_not_called()
@@ -6397,7 +6525,8 @@ class AcceptanceInputTest(unittest.TestCase):
             with patch.object(sys, "argv", [*argv, "--scenario", "notes", "--notes-source", image]):
                 self.assertEqual(acceptance.arguments()[3:], ("notes", (), image))
             for scenario, source in [
-                ("all", image), ("database", image), ("notes", image.replace("notes-ci", "notes")),
+                ("all", image.replace("notes-ci", "notes")), ("all", image.replace("@" + digest, ":latest")),
+                ("database", image), ("notes", image.replace("notes-ci", "notes")),
                 ("notes", image.replace("192.0.2.1", "192.0.2.2")), ("notes", image + "?tag=1"),
                 ("notes", image.replace("@" + digest, ":latest")), ("notes", ""),
             ]:

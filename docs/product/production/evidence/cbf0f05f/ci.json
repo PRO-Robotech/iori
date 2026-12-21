@@ -1,0 +1,46 @@
+{
+  "registryPrefixSource": ".github/scripts/publish-dockerhub.py",
+  "publisherSHA256": "22b3405c86fc6bf164c49ca7ff071de45b80f5216d5f0744989f125ae670ef6b",
+  "namespaceMaskedByCI": true,
+  "images": [
+    "docker.io/prorobotech/iori-adapter@sha256:79e7dfe369ee9233ecba8f49912e2a884304ad45cfcf893e6bc432eabb19eb4e",
+    "docker.io/prorobotech/iori-admin@sha256:d29cd364d5b3e7467b2c7dd48736a3856220b3aa25181eaad7a353c4e3cce7a7",
+    "docker.io/prorobotech/iori-controller@sha256:5c18333752ce20fc73fae36602f049437779454a38adc3e88d53d1ac5edff96e",
+    "docker.io/prorobotech/iori-api@sha256:40ae8a447ec1f11fe75a73f2476051e02fc9fd0f355412afd3d016fd7366454a",
+    "docker.io/prorobotech/iori-launch-init@sha256:9156b59ca82a7592b06c8744a22b6298f9763245f2679850f9be7028380bf320",
+    "docker.io/prorobotech/iori-vault-projection-owner@sha256:cee5aec2dc9db17ce34fcac99e77908fc78daa63d5c465c6ea4749f92423d41d",
+    "docker.io/prorobotech/iori-wal-owner@sha256:0cf14a2063f533901f044c1b26c7f0be3e7494afb4712adfa1b1884dce67b653",
+    "docker.io/prorobotech/iori-notes@sha256:563652db064a18ffbab8523bba8a371d4a82a156b6971a288d6dcd9b9a787647"
+  ],
+  "runID": 50868904292,
+  "verificationJob": 157010259878,
+  "job_id": 157024274630,
+  "steps": [
+    [
+      "Match the clean rebuild to both CI and the independent candidate archive",
+      "success"
+    ],
+    [
+      "Test the publisher offline and check all eight pinned layouts",
+      "success"
+    ],
+    [
+      "Verify regctl v0.12.0",
+      "success"
+    ],
+    [
+      "Copy the pinned manifests and verify Docker Hub by tag and digest",
+      "success"
+    ],
+    [
+      "Pull every image anonymously by digest and validate the complete OCI content",
+      "success"
+    ]
+  ],
+  "source": "cbf0f05f2913d6943d65a38c33b952b97365061c",
+  "release": "f37cbe1e44963bbd64f6e3b41dcb3378d1f0ba4a",
+  "conclusion": "success",
+  "verification": "success",
+  "tree": "b39c6b18bb5bfd95a97f9663f4a71feb16d4eb94",
+  "archive": "aaacc5995cdca062c6a9f7e9b15c40d3324a6ea23c4e50fdf50713799a9d29e7"
+}

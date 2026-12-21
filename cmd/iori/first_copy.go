@@ -38,6 +38,9 @@ func prepareFirstCopy(ctx context.Context, client *ioriclient.Client, cmd comman
 
 func firstCopyDeclaration(original *ioriv1.ApplicationSpec, source cliintent.Source, account, app string,
 ) (*ioriv1.ApplicationSpec, error) {
+	if copyHasDatabaseMigration(original) {
+		return nil, fmt.Errorf("%w. Use copy --to --reserve-only, then copy --into --out-file with a new runKey and explicit databaseMigration in --connections. Save the Job before its first controller assignment and obtain a new database migration approval", errCopyInput)
+	}
 	if err := firstCopyDependencies(original); err != nil {
 		return nil, err
 	}

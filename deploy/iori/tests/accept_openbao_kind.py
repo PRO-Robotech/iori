@@ -113,6 +113,8 @@ TEAM_OBSERVER_ROLE = "rol3fefd7d72cd8f3a8b"
 TEAM_OPERATOR_ROLE = "role02c272c55c094e54"
 TEAM_APP_INTENT = "team-observer-app.intent.json"
 APP_REGISTRATION_INTENTS = ("first.intent.json", TEAM_APP_INTENT)
+DRAFT_INTENT = "draft.intent.json"
+ENV_RESERVATION_INTENTS = ("second.intent.json", DRAFT_INTENT)
 TEAM_READ_BUDGET = 45
 TEAM_OPERATION_ID = r"iop[0-9a-hjkmnp-tv-z]{17}"
 TEAM_ACCOUNT_HIDDEN = b"Account not found in your catalog. Use iori get accounts."
@@ -707,7 +709,7 @@ def console_json_object(raw):
 def reservation_reply(body, intent):
     # The private console merges stderr and stdout. Only the requested
     # reservation may announce its recovery ID, exactly once before its JSON.
-    require(intent in (*APP_REGISTRATION_INTENTS, "second.intent.json") and
+    require(intent in (*APP_REGISTRATION_INTENTS, *ENV_RESERVATION_INTENTS) and
             body.endswith(b"\n") and b"\r" not in body, "invalid reservation response")
     lines = body[:-1].split(b"\n")
     require(len(lines) == 3 and lines[0].startswith(REVISION_INTENT_PREFIX),
@@ -3147,6 +3149,62 @@ def admission_readiness(runner, baseline=None):
     return current
 
 
+KYVERNO_IMAGE_POLICY = "iori-base-signed-images"
+KYVERNO_IMAGE_PATH = "/ivpol/validate/" + KYVERNO_IMAGE_POLICY
+KYVERNO_ACCOUNT_CONDITION = {
+    "name": "iori-account-namespace",
+    "expression": "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')",
+}
+
+
+def verify_kyverno_image_admission(policy, registrations, ca):
+    meta = policy.get("metadata", {})
+    spec = policy.get("spec", {})
+    status = policy.get("status", {}).get("conditionStatus", {})
+    require(policy.get("kind") == "ImageValidatingPolicy" and meta.get("name") == KYVERNO_IMAGE_POLICY
+            and not meta.get("deletionTimestamp") and status.get("ready") is True
+            and spec.get("failurePolicy") == "Fail" and spec.get("validationActions") == ["Deny"]
+            and spec.get("evaluation", {}).get("admission", {}).get("enabled") is True,
+            "Kyverno image signature policy is not enforcing admission")
+    for condition in status.get("conditions", []):
+        if condition.get("type") == "Ready":
+            require(condition.get("status") == "True"
+                    and condition.get("observedGeneration", meta.get("generation")) == meta.get("generation"),
+                    "Kyverno image signature policy readiness is stale")
+    settings = spec.get("validationConfigurations", {})
+    require(settings.get("required") is True and settings.get("verifyDigest") is True
+            and settings.get("mutateDigest") is False
+            and spec.get("credentials", {}).get("allowInsecureRegistry", False) is False,
+            "Kyverno image digest or registry transport enforcement is missing")
+    matches = [hook for item in registrations if not item.get("metadata", {}).get("deletionTimestamp")
+               for hook in item.get("webhooks", [])
+               if hook.get("clientConfig", {}).get("service", {}).get("path") == KYVERNO_IMAGE_PATH]
+    require(len(matches) == 1, "missing or ambiguous Kyverno image validation webhook")
+    hook = matches[0]
+    client = hook["clientConfig"]
+    require(hook.get("failurePolicy") == "Fail" and "v1" in hook.get("admissionReviewVersions", [])
+            and "url" not in client and client["service"] == {
+                "name": "iori-kyverno-svc", "namespace": "prt-kyverno", "port": 443, "path": KYVERNO_IMAGE_PATH,
+            }, "unexpected Kyverno image validation endpoint or failure policy")
+    try:
+        injected = base64.b64decode(client.get("caBundle", ""), validate=True)
+    except (ValueError, TypeError) as error:
+        raise AcceptanceFailure("invalid Kyverno admission CA bundle") from error
+    require(injected and injected.strip() == ca.encode("ascii").strip(),
+            "Kyverno image webhook CA differs from the trust-manager admission issuer")
+    for origin, configuration, rules in (
+            ("policy", spec, spec.get("matchConstraints", {}).get("resourceRules", [])),
+            ("webhook", hook, hook.get("rules", []))):
+        require(configuration.get("matchConditions") == [KYVERNO_ACCOUNT_CONDITION],
+                f"unexpected Kyverno account condition on the {origin}")
+        operations = {(resource, op) for rule in rules
+                      if rule.get("apiGroups") == [""] and rule.get("apiVersions") == ["v1"]
+                      and rule.get("scope", "*") in ("*", "Namespaced")
+                      for resource in rule.get("resources", []) for op in rule.get("operations", [])}
+        require(operations == {("pods", "CREATE"), ("pods", "UPDATE"), ("pods/ephemeralcontainers", "UPDATE")},
+                f"missing or unexpected Kyverno Pod operations on the {origin}")
+
+
 def verify_admission_transport(runner):
     read = runner.read_kube
     verify_admission_control_plane(
@@ -3159,6 +3217,12 @@ def verify_admission_transport(runner):
                for kind in ADMISSION_PATHS]
     verify_admission_bundles(configs, root, native_cnpg_ingress=installed_cnpg_ingress_policy(lambda *args: read("get", *args)))
     verify_cnpg_admission(lambda *args: read("get", *args), root)
+    kyverno_ca = read_bundle_ca(lambda *args: read("get", *args), "prt-openbao",
+                                "trust-kyverno-admission", "kyverno-admission.ca.crt")
+    verify_kyverno_image_admission(
+        read("get", "imagevalidatingpolicies.policies.kyverno.io", KYVERNO_IMAGE_POLICY),
+        read("get", "validatingwebhookconfigurations.admissionregistration.k8s.io")["items"], kyverno_ca,
+    )
     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -3225,7 +3289,7 @@ class Acceptance:
         reservation = args[:2] in (("app", "create"), ("env", "create")) and "--reserve-only" in args
         if reservation:
             require(args[-2] == "--intent-file" and
-                    (args[-1] in APP_REGISTRATION_INTENTS if args[0] == "app" else args[-1] == "second.intent.json"),
+                    (args[-1] in APP_REGISTRATION_INTENTS if args[0] == "app" else args[-1] in ENV_RESERVATION_INTENTS),
                     "reservation must specify its expected journal")
         receipt = console.reply(timeout=timeout, notices=notices, assignment_intent=assignment_intent,
                                 reservation_intent=args[-1] if reservation else None,
@@ -3405,7 +3469,7 @@ class Acceptance:
 
     def run(self, context, client, registry, scenario="worker", managed_https_routes=(), notes_source=None):
         self.scenario = scenario
-        self.notes_source = notes_source
+        self.notes_source = None
         self.confirmed_managed_https_routes.clear()
         self.confirmed_databases.clear()
         self.kubectl = ("kubectl", "--context", context)
@@ -3451,11 +3515,17 @@ class Acceptance:
                                 "trust-public-gateway", "public-gateway.ca.crt")
             browser_settings = (ca, iori_port, kaname_port)
             attach = (str(client), "admin", "attach", "--port", str(admin_port))
-            scenarios = ACCEPTANCE_SCENARIOS if scenario == "all" else (scenario,)
-            for current in scenarios:
+            trials = [(scenario, notes_source)]
+            if scenario == "all":
+                trials = [(name, None) for name in ACCEPTANCE_SCENARIOS]
+                if notes_source:
+                    trials.append((NOTES_SCENARIO, notes_source))
+            for current, source in trials:
                 self.scenario = current
+                self.notes_source = source
+                label = "notes from project CI" if source else current
                 if scenario == "all":
-                    self.phase("run acceptance scenario " + current)
+                    self.phase("run acceptance scenario " + label)
                 if current == "account-replay":
                     self.account_replay(attach, browser_settings)
                 elif current == ADMIN_AUTH_CONTEXT_SCENARIO:
@@ -3467,10 +3537,10 @@ class Acceptance:
                 if scenario in ("all", "revocation", DATABASE_SCENARIO, NOTES_SCENARIO) or self.confirmed_managed_https_routes:
                     self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
                 if scenario == "all":
-                    self.phase("verify continuous admission controller readiness after " + current)
+                    self.phase("verify continuous admission controller readiness after " + label)
                     admission_readiness(self, controller)
         if scenario == "all":
-            self.phase("verify admission TLS and controller readiness after all nine scenarios")
+            self.phase(f"verify admission TLS and controller readiness after all {len(trials)} scenarios")
             verify_admission_transport(self)
             admission_readiness(self, controller)
         print("PASS OpenBao Kind acceptance", flush=True)
@@ -5068,9 +5138,9 @@ class Acceptance:
         require(observed is not None, "the bounded ingress log queries did not contain the HTTPS observation probe")
         raise AcceptanceFailure("no fresh top sample paired positive requests with a measured zero HTTP 5xx rate")
 
-    def register_second_environment(self, console, account, project, app, source, *, name):
+    def reserve_second_environment(self, console, account, project, app, source, *, name, intent):
         op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", name,
-                          "--reserve-only", "--intent-file", "second.intent.json")["operation"]
+                          "--reserve-only", "--intent-file", intent)["operation"]
         address = op["response"]["environment"]
         env = address["environmentId"]
         require(re.fullmatch(r"ien-[0-9a-hjkmnp-tv-z]{17}", env) and env != source and op["done"] is True
@@ -5078,6 +5148,14 @@ class Acceptance:
                 "unexpected destination reservation")
         read = self.command(console, "read back the destination reservation", "operation", "get", "--id", op["id"])
         require(read["operation"] == op, "destination reservation receipt changed")
+        return op
+
+    def register_second_environment(self, console, account, project, app, source, *, name, discarded=None):
+        op = self.reserve_second_environment(console, account, project, app, source, name=name, intent="second.intent.json")
+        address = op["response"]["environment"]
+        env = address["environmentId"]
+        if discarded is not None:
+            require(env != discarded["environmentId"], "recreated environment reused a discarded ID")
         grants = self.command(console, "grant the exact destination scope", "project", "grant", "--project", project,
                               "--confirm", project, "--reservation", op["id"], "--app", app)["grants"]
         require(len(grants) == 2 and {g["roleId"] for g in grants} == {"role02c272c55c094e54", "rol862867c9af78ae1ff"}
@@ -5087,8 +5165,29 @@ class Acceptance:
         self.register_reservation(console, address, "second.intent.json")
         return address
 
+    def discard_draft(self, console, address):
+        resource = "env/" + address["environmentId"]
+        operation = self.command(console, "delete the exact unused reservation", "delete", resource,
+                                 "--app", "app/" + address["applicationId"], "--if-revision", "0",
+                                 "--confirm", resource)["operation"]
+        response = operation.get("response", {})
+        require(operation.get("done") is True and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", operation.get("id", ""))
+                and response.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1.EnvironmentDeletionReceipt"
+                and response.get("environment") == address and response.get("result") == "discarded",
+                "unexpected draft deletion receipt")
+        return operation
+
     def create_destination(self, console, account, project, app, source):
-        address = self.register_second_environment(console, account, project, app, source, name="production")
+        # The name is reused deliberately. A replay by old ID must not discard
+        # the new reservation, even before it receives a deployment.
+        first = self.reserve_second_environment(console, account, project, app, source, name="production", intent=DRAFT_INTENT)
+        draft = first["response"]["environment"]
+        deleted = self.discard_draft(console, draft)
+        require(first["id"] != deleted["id"], "delete reused the reservation operation")
+        address = self.register_second_environment(console, account, project, app, source, name="production", discarded=draft)
+        require(self.discard_draft(console, draft) == deleted, "draft deletion replay returned a different receipt")
+        read = self.command(console, "verify the original deletion by its ID", "operation", "get", "--id", deleted["id"])
+        require(read["operation"] == deleted, "draft deletion operation changed after name reuse")
         env = address["environmentId"]
         self.assign_initial_environment(console, account, project, app, env, intent=SECOND_ASSIGNMENT_INTENT)
         apps = self.command(console, "verify the application catalog", "app", "list", "--project", project)["applications"]
@@ -6357,9 +6456,9 @@ def arguments():
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
     parser.add_argument("--notes-source", metavar="IMAGE",
-                        help="exercise an independently built, pinned Notes image with --scenario notes only")
+                        help="test a pinned Notes image with notes, or append it after the packaged Notes trial in all")
     parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
-                        default="worker", help="one trial, or all nine standard trials in installation order")
+                        default="worker", help="one trial, or all nine standard trials in order plus an optional project build")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")
@@ -6382,7 +6481,7 @@ def arguments():
     for route in args.managed_https_route:
         managed_https_address(route)
     if args.notes_source is not None:
-        require(args.scenario == NOTES_SCENARIO, "--notes-source requires --scenario notes")
+        require(args.scenario in (NOTES_SCENARIO, "all"), "--notes-source requires --scenario notes or all")
         match = re.fullmatch(re.escape(args.registry) + r"/iori/imports/([a-z0-9]+(?:[._-][a-z0-9]+)*)@sha256:[0-9a-f]{64}",
                              args.notes_source) if len(args.notes_source) <= 512 else None
         require(match and match[1] != "notes", "--notes-source requires a separate digest-pinned import in --registry")

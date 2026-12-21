@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,9 +179,17 @@ func TestKindPKICAVerifiesPathLengthAndLifetime(t *testing.T) {
 	}
 }
 
+func kindPolicyFixture(name, document string) map[string]any {
+	return map[string]any{
+		"name": name, "version": 1, "policy": document, "cas_required": true,
+		"allow_wildcards_in_identity_templates": false, "allow_slashes_in_identity_templates": false,
+	}
+}
+
 func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *atomic.Int32) {
 	t.Helper()
 	var calls atomic.Int32
+	var policies sync.Map
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		index := int(calls.Add(1)) - 1
 		if index >= len(steps) {
@@ -204,6 +213,9 @@ func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *ato
 			}
 			if strings.HasPrefix(step.path, "sys/policies/acl/") {
 				verifyKindPKITestPolicy(t, step.fields, got)
+				if _, existed := policies.LoadOrStore(step.path, got["policy"]); existed {
+					t.Error("unexpected repeated write to issuer policy")
+				}
 			} else {
 				gotJSON, _ := json.Marshal(got)
 				wantJSON, _ := json.Marshal(step.fields)
@@ -213,6 +225,14 @@ func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *ato
 			}
 		} else if r.ContentLength != 0 {
 			t.Errorf("read request for %s had an unexpected payload", step.path)
+		}
+		if step.method == http.MethodGet && strings.HasPrefix(step.path, "sys/policies/acl/") {
+			doc, found := policies.Load(step.path)
+			if !found {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			step.reply = kindPolicyFixture(strings.TrimPrefix(step.path, "sys/policies/acl/"), doc.(string))
 		}
 		if step.reply == nil {
 			w.WriteHeader(http.StatusNoContent)
@@ -502,9 +522,11 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 				"code_signing_flag": profile.authority == "image-signing", "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
 				"not_before_bound": "forbid", "not_after_bound": "forbid",
 			}, nil),
+			kindPKITestStep{method: http.MethodGet, path: "sys/policies/acl/" + issuerName},
 			post("sys/policies/acl/"+issuerName, map[string]any{
 				"sign": path + "/sign/" + profile.name, "dns": profile.dns, "uris": profile.uris, "cn": profile.cn,
 			}, nil),
+			kindPKITestStep{method: http.MethodGet, path: "sys/policies/acl/" + issuerName},
 			post("auth/k8s-kind/role/"+issuerName, map[string]any{
 				"bound_service_account_names": []string{issuerName}, "bound_service_account_namespaces": []string{profile.namespace},
 				"audience": "vault://" + profile.namespace + "/" + issuerName, "token_policies": []string{issuerName},
@@ -533,7 +555,7 @@ func verifyKindPKITestPolicy(t *testing.T, fixture, request map[string]any) {
 	policy, ok := request["policy"].(string)
 	dec := json.NewDecoder(strings.NewReader(policy))
 	dec.DisallowUnknownFields()
-	if !ok || len(request) != 1 || dec.Decode(&acl) != nil || len(acl.Paths) != 2 {
+	if !ok || len(request) != 3 || request["cas"] != "-1" || request["cas_required"] != true || dec.Decode(&acl) != nil || len(acl.Paths) != 2 {
 		t.Error("invalid minimal Issuer ACL")
 		return
 	}

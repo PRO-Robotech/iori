@@ -18,19 +18,46 @@ Iori использует такие же явные связи через им�
 
 Пример — отдельный Go-модуль в монорепозитории. Сборщику нужен корень этого модуля с [Dockerfile](../../examples/config-secret-postgres/Dockerfile). Образ запускает `/iori-notes` под UID и GID 65532. Обычный запуск обслуживает HTTP. Job передаёт тому же файлу аргумент `migrate`. Из корня репозитория Iori можно получить его Git-дерево командой `git subtree split`. Укажите SHA коммита, где уже есть пример, и свой адрес `IMAGE_REPOSITORY`.
 
+Для Kind возьмите адрес сборочного Zot из [входов установки](openbao-kind.md#входы-установки). Укажите его в настройках доверенного CI. Исполнителю CI нужен прямой доступ по HTTPS к этому адресу. В штатном профиле это шлюз Docker-сети стенда.
+
+```bash
+IMAGE_REPOSITORY="$IORI_BOOTSTRAP_REGISTRY/iori/imports/notes-ci"
+```
+
+Соберите образ в шаге без прав публикации. Передайте каталог `image` с `image.oci.tar` и `receipt.json` в доверенный шаг публикации вместе с SHA поддерева.
+
 ```bash
 set -euo pipefail
 build_dir=$(mktemp -d)
 example_commit=$(git subtree split --prefix examples/config-secret-postgres "$IORI_SOURCE_SHA")
 scripts/build-project-image.sh "$PWD" "$example_commit" \
   "$IMAGE_REPOSITORY:$example_commit" "$build_dir/image"
+```
+
+Для записи в [сборочный Zot](../../deploy/kind-mvp/prerequisites/README.md) cert-manager выпускает клиентский сертификат `tls-iori-build-to-zot-client` с CN `iori-build`. Передайте только в доверенный шаг публикации том для чтения с тремя файлами. Пример использует точку монтирования `/run/iori/registry-tls`.
+
+| Файл | Что проецирует CI |
+| --- | --- |
+| `ca.crt` | Открытый CA сервера Zot `iori-staging-ca` из входов установки |
+| `client.cert` | `tls.crt` из `iori-build-client` в `prt-iori-release` |
+| `client.key` | `tls.key` из того же источника |
+
+Для проверки сервера нужен его собственный корень доверия. Клиентский сертификат выпускает отдельный CA. Не передавайте сборочному шагу доступ к этому тому, ключу подписи и токену Kubernetes. Для внешнего реестра с обычным TLS оставьте обе переменные `IORI_BUILD_REGISTRY_*` незаданными.
+
+Правила сети для шага публикации должны разрешать обращение к реестру только на указанный адрес и порт. Используйте прямой HTTPS-вход Zot с выделенным CA. Отключите зеркала, перенаправления и внешнюю службу входа в профиле клиента. Указывайте адрес реестра без схемы и пути. Клиентский сертификат даёт право записи в Zot. Подпись образа создаёт отдельный ключ `IORI_BUILD_SIGNER`.
+
+```bash
+set -euo pipefail
+export IORI_BUILD_REGISTRY_AUTHORITY="$IORI_BOOTSTRAP_REGISTRY"
+export IORI_BUILD_REGISTRY_TLS_DIR=/run/iori/registry-tls
 IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit" \
   "$IMAGE_REPOSITORY:$example_commit" "$IORI_BUILD_SIGNER" "$IORI_BUILD_PUBLIC_KEY")
+printf '%s\n' "$IMAGE_REF"
 ```
 
 Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. Для профиля `trusted-build` дополнительно требуется аттестация происхождения. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
 
-Для Kind укажите `IMAGE_REPOSITORY="$IORI_BOOTSTRAP_REGISTRY/iori/imports/notes-ci"`, взяв адрес разрешённого реестра из входов установки. Проектный CI публикует в нём одиночный OCI-манифест Linux/amd64. После выбора приложения в `admin` подставьте `IMAGE_REF` из CI в `image import --source IMAGE_REF -o json`. Если OCI уже опубликован, начните с импорта его ссылки по digest. Передайте поле `image` из ответа как `--image` на всех трёх этапах Notes, начиная с `order` в пустом окружении. [Входы установки Kind](openbao-kind.md#входы-установки) · [Свой образ Notes в консоли `admin`](cli.md#свой-образ-notes-из-git-или-oci)
+Ожидайте ссылку вида `172.18.0.1:30555/iori/imports/notes-ci@sha256:…`. Сверьте digest с полем `digest` в `receipt.json` и сохраните оба SHA Git. При несовпадении `IORI_BUILD_REGISTRY_AUTHORITY` с адресом и портом из `IMAGE_REPOSITORY` проверьте входы шага публикации. Для Kind нужен одиночный OCI-манифест Linux/amd64. После выбора приложения в `admin` подставьте `IMAGE_REF` из CI в `image import --source IMAGE_REF -o json`. Если OCI уже опубликован, начните с импорта его ссылки по digest. Передайте поле `image` из ответа как `--image` на всех трёх этапах Notes, начиная с `order` в пустом окружении. [Входы установки Kind](openbao-kind.md#входы-установки) · [Свой образ Notes в консоли `admin`](cli.md#свой-образ-notes-из-git-или-oci)
 
 Профиль с прямым доступом к реестру принимает `IMAGE_REF` из CI в декларации. Токен приложения, пароль PostgreSQL и CA предоставляются при запуске.
 

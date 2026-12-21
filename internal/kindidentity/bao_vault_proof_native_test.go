@@ -24,7 +24,8 @@ import (
 )
 
 func TestNativeOpenBaoVaultProof(t *testing.T) {
-	bao, root, ca := startDatabaseEnrollmentBaoWithCA(t)
+	offline, probes := offlineJWKSProxy(t)
+	bao, root, ca := startNativeTLSBao(t, offline)
 	ctx := t.Context()
 	kanameCA := platformLoginTestCA(t)
 	write := func(t *testing.T, path string, value any) {
@@ -50,6 +51,9 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	write(t, "sys/auth/"+FoundationAuthMount, map[string]string{"type": "kubernetes"})
 	if err := bao.configure(ctx, plan, root); err != nil {
 		t.Fatal(err)
+	}
+	if got := probes.Load(); got < 2 {
+		t.Fatalf("expected both unavailable JWKS probes on loopback, got %d", got)
 	}
 	humanRole, err := platformHumanRole(readbackClient)
 	if err != nil {

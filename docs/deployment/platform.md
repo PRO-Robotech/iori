@@ -160,6 +160,15 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
+После завершения сборки доверенный исполнитель сохраняет в `IORI_BUILD_METADATA` фактические `buildDefinition` и `runDetails` в формате SLSA Provenance v1. Укажите источник и точную Git-ревизию в `buildDefinition.resolvedDependencies`, фактические `buildType` и `externalParameters` и идентификатор исполнителя в `runDetails.builder.id`. Получите политику по независимому каналу. Заполнять сведения о запуске из политики запрещено.
+
+```bash
+python3 -IB scripts/release-evidence.py prepare-builder-inputs "$IORI_BUNDLE" "$IORI_BUILDER_INPUTS" \
+  --revision "$IORI_REVISION" --build-metadata "$IORI_BUILD_METADATA" --policy "$IORI_RELEASE_POLICY"
+```
+
+На Linux укажите новый каталог `IORI_BUILDER_INPUTS` вне проверяемого комплекта с существующим родительским каталогом. Исполнитель проверяет комплект и соответствие параметров политике, затем публикует каталог целиком без замены существующих файлов. В `builder-inputs.json` для каждого ключа `components` записаны `path` относительно комплекта, `sha256` и `statement` относительно каталога входов. На этом шаге формируются неподписанные заявления о сборке. До окончания подписи обеспечьте неизменность проверенных входов, сверьте каждый файл с его SHA-256 и передайте сборщику точные пути из описи. Метаданные и каждое заявление должны укладываться в 1 МиБ.
+
 Повторите команду для каждого имени компонента в `IORI_COMPONENT`. `IORI_SUBJECT_FILE` указывает на исполняемый файл в `bin/` или файл OCI manifest из `oci/<компонент>/blobs/sha256/` по digest из паспорта. В `IORI_STATEMENT` передайте готовый Statement для этого файла. `IORI_BUILD_SIGNER` и `IORI_RELEASE_SIGNER` — ссылки на разные ключи в доверенном контуре.
 
 ```bash

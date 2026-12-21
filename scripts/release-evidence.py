@@ -2,24 +2,28 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare or verify the signed evidence for an Iori component bundle."""
+"""Prepare builder inputs or verify signed evidence for an Iori component bundle."""
 
 import argparse
 import base64
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
 COSIGN_SHA256 = "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
 HEX_SHA = r"[a-f0-9]{40}"
+HEX_SHA256 = r"[a-f0-9]{64}"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 PROVENANCE_TYPE = "https://slsa.dev/provenance/v1"
 DSSE_TYPE = "application/vnd.in-toto+json"
@@ -158,7 +162,7 @@ def checked_output(arguments, reason, *, input_data=None):
     return result.stdout
 
 
-def load_policy(path, stage):
+def read_policy(path):
     policy = decode(read_regular(path, 64 << 10))
     require(isinstance(policy, dict) and (set(policy) - {"trustedRootFile"}) == POLICY_FIELDS,
             "invalid release policy fields")
@@ -168,11 +172,24 @@ def load_policy(path, stage):
         value = policy[field]
         require(isinstance(value, str) and value.strip() == value and value and len(value) <= 4096,
                 "invalid release policy value")
+    match policy["signatureLog"]:
+        case "required":
+            require(isinstance(policy.get("trustedRootFile"), str), "signature log requires pinned Sigstore roots")
+        case "private":
+            require("trustedRootFile" not in policy, "private key-only policy does not accept log roots")
+        case _:
+            raise ValueError("unknown signature log policy")
+    for field in ("buildKeyFile", "releaseKeyFile", "trustedRootFile"):
+        if field in policy:
+            require(Path(policy[field]).is_absolute(), "trust material paths must be absolute")
+    return policy
+
+
+def load_policy(path, stage):
+    policy = read_policy(path)
 
     def material(field, limit):
-        path = Path(policy[field])
-        require(path.is_absolute(), "trust material paths must be absolute")
-        return read_regular(path, limit)
+        return read_regular(Path(policy[field]), limit)
 
     keys = {}
     for key in ("build", "release"):
@@ -186,17 +203,12 @@ def load_policy(path, stage):
         keys[key][0].write_bytes(pem)
     require(keys["build"][1] != keys["release"][1], "build and release trust keys must be distinct")
 
-    match policy["signatureLog"]:
-        case "required":
-            require(isinstance(policy.get("trustedRootFile"), str), "signature log requires pinned Sigstore roots")
-            root = stage / "trusted-root.json"
-            root.write_bytes(material("trustedRootFile", 2 << 20))
-            flags = ["--trusted-root", str(root)]
-        case "private":
-            require("trustedRootFile" not in policy, "private key-only policy does not accept log roots")
-            flags = ["--insecure-ignore-tlog=true"]
-        case _:
-            raise ValueError("unknown signature log policy")
+    if policy["signatureLog"] == "required":
+        root = stage / "trusted-root.json"
+        root.write_bytes(material("trustedRootFile", 2 << 20))
+        flags = ["--trusted-root", str(root)]
+    else:
+        flags = ["--insecure-ignore-tlog=true"]
     return policy, keys["build"][0], keys["release"][0], flags
 
 
@@ -235,14 +247,91 @@ def verify_statement(envelope, name, digest, revision, policy):
     require(statement["_type"] == STATEMENT_TYPE and statement["predicateType"] == PROVENANCE_TYPE
             and statement["subject"] == [{"name": name, "digest": {"sha256": digest}}],
             f"provenance subject mismatch: {name}")
-    definition = statement["predicate"]["buildDefinition"]
-    builder = statement["predicate"]["runDetails"]["builder"]["id"]
+    verify_build_claims(statement["predicate"], revision, policy, name)
+
+
+def verify_build_claims(predicate, revision, policy, name):
+    definition = predicate["buildDefinition"]
+    builder = predicate["runDetails"]["builder"]["id"]
     require(builder == policy["builderId"] and definition["buildType"] == policy["buildType"]
             and encode(definition["externalParameters"]) == encode(policy["externalParameters"]),
             f"provenance builder or parameters mismatch: {name}")
     source = [dependency for dependency in definition["resolvedDependencies"] if dependency["uri"] == policy["sourceUri"]]
     require(len(source) == 1 and source[0]["digest"].get("gitCommit") == revision,
             f"provenance source revision mismatch: {name}")
+
+
+def component_digest(component):
+    return component["digest"].removeprefix("sha256:") if "digest" in component else component["sha256"]
+
+
+def publish_directory(staging, destination):
+    # POSIX rename can replace an empty directory. Use Linux's no-replace
+    # variant so a concurrent publisher cannot overwrite the destination.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    require(rename is not None, "atomic builder output requires renameat2")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    at_fdcwd, rename_noreplace = -100, 1
+    if rename(at_fdcwd, os.fsencode(staging), at_fdcwd, os.fsencode(destination), rename_noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def prepare_builder_inputs(args):
+    destination = args.evidence.parent.resolve(strict=True) / args.evidence.name
+    require(not destination.is_relative_to(args.bundle.resolve()), "builder output must be outside the component bundle")
+    require(not os.path.lexists(destination), "builder output already exists")
+    policy = read_policy(args.policy)
+    predicate = decode(read_regular(args.build_metadata, 1 << 20))
+    require(isinstance(predicate, dict) and set(predicate) == {"buildDefinition", "runDetails"}
+            and all(isinstance(value, dict) for value in predicate.values()), "invalid builder run metadata fields")
+    definition = predicate["buildDefinition"]
+    details = predicate["runDetails"]
+    dependencies = definition.get("resolvedDependencies")
+    builder = details.get("builder")
+    require(isinstance(dependencies, list) and isinstance(builder, dict)
+            and all(isinstance(dependency, dict) and isinstance(dependency.get("uri"), str)
+                    for dependency in dependencies), "invalid builder run metadata structure")
+    for document, field, expected_type in (
+        (definition, "internalParameters", dict), (details, "metadata", dict), (details, "byproducts", list),
+        (builder, "version", dict), (builder, "builderDependencies", list),
+    ):
+        require(field not in document or isinstance(document[field], expected_type),
+                f"invalid builder run metadata field: {field}")
+    verify_build_claims(predicate, args.revision, policy, "builder run metadata")
+
+    # Use the inventory returned by the verifier, without reopening release.json.
+    verifier = runpy.run_path(str(Path(__file__).resolve().with_name("verify-release-components.py")))
+    components = verifier["verify"](args.bundle, args.revision)
+    require(set(components) in COMPONENTS.values(), "unsupported signed component inventory")
+    index = {"version": 1, "sourceRevision": args.revision, "components": {}}
+    with tempfile.TemporaryDirectory(prefix=".iori-builder-", dir=destination.parent) as temporary:
+        staging = Path(temporary) / "output"
+        staging.mkdir(mode=0o700)
+        for name, component in sorted(components.items()):
+            digest = component_digest(component)
+            path = component["path"]
+            if "digest" in component:
+                require(component["digest"] == "sha256:" + digest and path == f"oci/{name}",
+                        f"invalid OCI component subject: {name}")
+                path += f"/blobs/sha256/{digest}"
+            else:
+                require(path == f"bin/{name}", f"invalid native component subject: {name}")
+            require(re.fullmatch(HEX_SHA256, digest), f"invalid component SHA-256: {name}")
+            statement = {
+                "_type": STATEMENT_TYPE, "predicateType": PROVENANCE_TYPE,
+                "subject": [{"name": name, "digest": {"sha256": digest}}], "predicate": predicate,
+            }
+            filename = name + ".json"
+            raw = encode(statement)
+            require(len(raw) <= 1 << 20, "builder Statement exceeds size limit")
+            (staging / filename).write_bytes(raw)
+            index["components"][name] = {"path": path, "sha256": digest, "statement": filename}
+        (staging / "builder-inputs.json").write_bytes(encode(index))
+        publish_directory(staging, destination)
+    print(destination / "builder-inputs.json")
 
 
 def prepare_index(args, policy, build_key, cosign_flags, stage):
@@ -265,7 +354,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
         "checksumsSha256": hashlib.sha256(checksums).hexdigest(), "components": {},
     }
     for name, component in sorted(components.items()):
-        subject = component["digest"].removeprefix("sha256:") if "digest" in component else component["sha256"]
+        subject = component_digest(component)
         raw_sbom = read_regular(args.evidence / "sbom" / (name + ".spdx.json"), 8 << 20)
         raw_bundle = read_regular(args.evidence / "provenance" / (name + ".sigstore.json"), 2 << 20)
         envelope = bundle_content(raw_bundle, name, "dsseEnvelope")
@@ -287,6 +376,9 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
 
 def run(args):
     require(re.fullmatch(HEX_SHA, args.revision), "expected a full Git commit SHA")
+    if args.operation == "prepare-builder-inputs":
+        prepare_builder_inputs(args)
+        return
     args.cosign = args.cosign.resolve(strict=True)
     require(args.cosign.is_file(), "Cosign must be a regular file")
     require(not args.evidence.resolve().is_relative_to(args.bundle.resolve()), "evidence must be outside the component bundle")
@@ -328,16 +420,22 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "verify"))
+    parser.add_argument("operation", choices=("prepare", "verify", "prepare-builder-inputs"))
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("evidence", type=Path)
+    parser.add_argument("evidence", type=Path, help="signed evidence directory or new builder output directory")
     parser.add_argument("--revision", required=True)
-    parser.add_argument("--cosign", type=Path, required=True)
+    parser.add_argument("--cosign", type=Path, help="pinned Cosign executable for prepare and verify")
+    parser.add_argument("--build-metadata", type=Path, help="actual SLSA predicate JSON for prepare-builder-inputs")
     parser.add_argument("--policy", type=Path, required=True)
     args = parser.parse_args()
+    if args.operation == "prepare-builder-inputs":
+        if args.build_metadata is None or args.cosign is not None:
+            parser.error("prepare-builder-inputs requires --build-metadata and does not use --cosign")
+    elif args.cosign is None or args.build_metadata is not None:
+        parser.error("prepare and verify require --cosign and do not use --build-metadata")
     try:
         run(args)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, tarfile.TarError, EOFError) as error:
         parser.exit(1, f"release evidence rejected: {error}\n")
 
 

@@ -11,9 +11,10 @@ from tempfile import TemporaryDirectory
 import unittest
 
 
-SCRIPT = Path(__file__).with_name("publish-project-image.sh")
+SCRIPT = Path(__file__).resolve().with_name("publish-project-image.sh")
 REVISION = "a" * 40
-IMAGE = "registry.example.org:5443/demo/application:build-123"
+AUTHORITY = "registry.example.org:5443"
+IMAGE = AUTHORITY + "/demo/application:build-123"
 MANIFEST = b'{"schemaVersion":2}'
 DIGEST = "sha256:" + hashlib.sha256(MANIFEST).hexdigest()
 REPOSITORY = IMAGE.rsplit(":", 1)[0]
@@ -22,6 +23,7 @@ SOURCE_URI = "git+https://git.example.org/team/application.git"
 BUILDER_ID = "https://ci.example.org/builders/application"
 BUILD_TYPE = "https://ci.example.org/build-types/oci/v1"
 BUNDLE_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+REGISTRY_TLS_FILES = ("ca.crt", "client.cert", "client.key")
 FAKE_TOOL = """#!/usr/bin/env python3
 import hashlib
 import json
@@ -68,6 +70,13 @@ elif tool == "cosign" and args[0] == "verify-blob-attestation":
                or outcome == "remote-bundle-rejected" and bundle.name == "remote-provenance.bundle.json")
     sys.exit(int(invalid))
 elif tool == "oras":
+    if args[-1:] == ["--help"]:
+        flags = "--ca-file --cert-file"
+        if outcome != "unsupported-oras-" + " ".join(args[:-1]):
+            flags += " --key-file"
+        print(flags)
+        sys.exit(0)
+
     def digest(value):
         return "sha256:" + hashlib.sha256(value).hexdigest()
 
@@ -135,7 +144,8 @@ class PublishImageTest(unittest.TestCase):
         self.trace = self.root / "args.jsonl"
 
     def call(self, outcome="success", revision=REVISION, image=IMAGE, *,
-             signing_config="", trusted_root="", profile=None, statement="", build_policy=""):
+             signing_config="", trusted_root="", profile=None, statement="", build_policy="",
+             registry_tls_dir=None, registry_authority=None):
         env = {**os.environ, "PATH": f"{self.tools}:{os.environ['PATH']}",
                "PUBLISH_TEST_TRACE": str(self.trace), "PUBLISH_TEST_DIGEST": DIGEST,
                "PUBLISH_TEST_OUTCOME": outcome, "COSIGN_REPOSITORY": "foreign.example.org/signatures",
@@ -144,9 +154,14 @@ class PublishImageTest(unittest.TestCase):
         env.pop("IORI_IMAGE_ADMISSION_PROFILE", None)
         if profile is not None:
             env["IORI_IMAGE_ADMISSION_PROFILE"] = profile
+        for name, value in (("IORI_BUILD_REGISTRY_TLS_DIR", registry_tls_dir),
+                            ("IORI_BUILD_REGISTRY_AUTHORITY", registry_authority)):
+            env.pop(name, None)
+            if value is not None:
+                env[name] = value
         return subprocess.run(
             ["bash", str(SCRIPT), str(self.build), revision, image, "kms://build-key", str(self.key)],
-            env=env,
+            cwd=self.root, env=env,
             capture_output=True, text=True, timeout=10,
         )
 
@@ -164,11 +179,91 @@ class PublishImageTest(unittest.TestCase):
         self.assertEqual(create_config[:4], ["cosign", "signing-config", "create", "--out"])
         self.assertEqual(create_root[:4], ["cosign", "trusted-root", "create", "--out"])
         self.assertIn("--preserve-digests", copy)
+        self.assertNotIn("--dest-cert-dir", copy)
+        self.assertNotIn("--dest-tls-verify=true", copy)
         self.assertEqual(copy[-2:], [f"oci-archive:{self.archive}", f"docker://{IMAGE}"])
         self.assertEqual(sign, ["cosign", "sign", "--yes", "--key", "kms://build-key",
                                 "--signing-config", create_config[-1], "--trusted-root", create_root[-1], SUBJECT])
         self.assertEqual(verify, ["cosign", "verify", "--key", str(self.key), "--trusted-root", create_root[-1],
                                   "--insecure-ignore-tlog=true", "--insecure-ignore-sct=true", SUBJECT])
+
+    def registry_tls_directory(self):
+        directory = self.root / "registry TLS files"
+        directory.mkdir(exist_ok=True)
+        for name in REGISTRY_TLS_FILES:
+            (directory / name).write_text("registry TLS fixture")
+        return directory
+
+    def test_registry_mtls_is_scoped_to_the_configured_kind_ip_and_registry_commands(self):
+        authority = "172.18.0.1:30555"
+        image = IMAGE.replace(AUTHORITY, authority)
+        subject = SUBJECT.replace(AUTHORITY, authority)
+        self.receipt.write_text(self.receipt.read_text().replace(IMAGE, image))
+        directory = self.registry_tls_directory()
+        result = self.call(image=image, registry_tls_dir=str(directory), registry_authority=authority)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, subject + "\n")
+        self.assertNotIn("registry TLS fixture", result.stdout + result.stderr)
+        inspect, create_config, create_root, copy, sign, verify = self.calls()
+        for call in (inspect, create_config, create_root):
+            self.assertFalse(any(str(directory) in argument for argument in call))
+        self.assertEqual(copy[-5:], ["--dest-tls-verify=true", "--dest-cert-dir", str(directory),
+                                    f"oci-archive:{self.archive}", f"docker://{image}"])
+        for call in (sign, verify):
+            self.assertEqual(call[-7:], ["--registry-cacert", str(directory / "ca.crt"),
+                                        "--registry-client-cert", str(directory / "client.cert"),
+                                        "--registry-client-key", str(directory / "client.key"), subject])
+
+    def test_invalid_registry_mtls_configuration_stops_before_any_tool(self):
+        directory = self.registry_tls_directory()
+        for tls_dir, authority in ((None, AUTHORITY), (str(directory), None), ("", ""),
+                                   (str(directory), ""), ("", AUTHORITY),
+                                   (str(directory / "absent"), AUTHORITY),
+                                   (str(directory), "other.example.org:5443"),
+                                   (str(directory), "registry.example.org:5444"),
+                                   (str(directory), "registry.example.org"),
+                                   (str(directory), "https://" + AUTHORITY)):
+            with self.subTest(tls_dir=tls_dir, authority=authority):
+                result = self.call(registry_tls_dir=tls_dir, registry_authority=authority)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.calls(), [])
+
+    def test_registry_mtls_requires_all_three_regular_nonempty_files(self):
+        for name in REGISTRY_TLS_FILES:
+            with self.subTest(name=name):
+                directory = self.registry_tls_directory()
+                path = directory / name
+                path.unlink()
+                for contents in (None, ""):
+                    if contents is not None:
+                        path.write_text(contents)
+                    result = self.call(registry_tls_dir=str(directory), registry_authority=AUTHORITY)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("ca.crt, client.cert, and client.key", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(self.calls(), [])
+
+    def test_registry_mtls_refuses_destination_aliases_and_invalid_ports(self):
+        directory = self.registry_tls_directory()
+        for authority in ("docker.io", "index.docker.io", "registry.example.org:65536"):
+            with self.subTest(authority=authority):
+                result = self.call(image=IMAGE.replace(AUTHORITY, authority), registry_tls_dir=str(directory),
+                                   registry_authority=authority)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Registry mTLS requires", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.calls(), [])
+
+    def test_registry_mtls_failure_does_not_retry_without_credentials(self):
+        directory = self.registry_tls_directory()
+        for outcome, status, calls in (("copy-failed", 4, 4), ("sign-failed", 5, 5), ("verify-failed", 6, 6)):
+            with self.subTest(outcome=outcome):
+                self.trace.unlink(missing_ok=True)
+                result = self.call(outcome, registry_tls_dir=str(directory), registry_authority=AUTHORITY)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(len(self.calls()), calls)
 
     def test_mismatched_commit_or_repository_refuses_any_registry_call(self):
         for arguments in ({"revision": "b" * 40}, {"image": "registry.example.org/demo/other:build-123"}):
@@ -268,6 +363,31 @@ class PublishImageTest(unittest.TestCase):
             self.assertIn("--insecure-ignore-sct=true", call)
         self.assertEqual(self.trace.with_name("staged-statement.json").read_bytes(),
                          Path(inputs["statement"]).read_bytes())
+
+    def test_trusted_profile_scopes_registry_mtls_to_remote_operations(self):
+        directory = self.registry_tls_directory()
+        result = self.call(**self.trusted_inputs(), registry_tls_dir=directory.name, registry_authority=AUTHORITY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, SUBJECT + "\n")
+        inspect, copy, sign, verify, attest, local_proof, attach, discover, manifest, blob, remote_proof = self.calls()[4:]
+        for call in (attach, discover, manifest, blob):
+            for flag, name in zip(("--ca-file", "--cert-file", "--key-file"), REGISTRY_TLS_FILES):
+                self.assertEqual(call[call.index(flag) + 1], str(directory / name))
+        for call in (inspect, attest, local_proof, remote_proof):
+            self.assertFalse(any(str(directory) in argument for argument in call))
+
+    def test_trusted_profile_requires_registry_mtls_in_all_oras_commands_before_copying(self):
+        directory = self.registry_tls_directory()
+        operations = (["attach"], ["discover"], ["manifest", "fetch"], ["blob", "fetch"])
+        for index, operation in enumerate(operations):
+            with self.subTest(operation=operation):
+                self.trace.unlink(missing_ok=True)
+                result = self.call("unsupported-oras-" + " ".join(operation), **self.trusted_inputs(),
+                                   registry_tls_dir=str(directory), registry_authority=AUTHORITY)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"ORAS {' '.join(operation)} must support", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.calls(), [["oras", *command, "--help"] for command in operations[:index + 1]])
 
     def test_trusted_profile_rejects_input_conflicts_before_using_the_registry(self):
         for field, value in (("profile", ""), ("profile", "unknown"), ("statement", ""),

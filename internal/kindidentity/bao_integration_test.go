@@ -51,22 +51,8 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	t.Run("full", func(t *testing.T) { checkNativeFoundation(t, binary, fullKindPKIProfile) })
 }
 
-func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) {
+func offlineJWKSProxy(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	dir := t.TempDir()
-	config := filepath.Join(dir, "server.hcl")
-	raw := fmt.Sprintf("disable_mlock = true\napi_addr = \"http://%s\"\nstorage \"pebbledb\" {\n path = %q\n}\nlistener \"tcp\" {\n address = \"%s\"\n tls_disable = true\n}\n", addr, filepath.Join(dir, "data"), addr)
-	if err := os.WriteFile(config, []byte(raw), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
 	// OpenBao 2.7.3 still probes JWKS when skip_jwks_validation is set.
 	// Kaname does not exist at this stage. Reject the two probes locally
 	// so the native test cannot depend on the host resolver or a live cluster.
@@ -83,10 +69,30 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
-	defer offline.Close()
+	t.Cleanup(offline.Close)
+	return offline.URL, &probes
+}
+
+func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	dir := t.TempDir()
+	config := filepath.Join(dir, "server.hcl")
+	raw := fmt.Sprintf("disable_mlock = true\napi_addr = \"http://%s\"\nstorage \"pebbledb\" {\n path = %q\n}\nlistener \"tcp\" {\n address = \"%s\"\n tls_disable = true\n}\n", addr, filepath.Join(dir, "data"), addr)
+	if err := os.WriteFile(config, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	offline, probes := offlineJWKSProxy(t)
 	server := exec.CommandContext(ctx, binary, "server", "-config="+config)
 	server.Dir = dir
-	server.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "GOMAXPROCS=2", "HTTPS_PROXY=" + offline.URL}
+	server.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "GOMAXPROCS=2", "HTTPS_PROXY=" + offline}
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}

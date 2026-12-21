@@ -5,7 +5,10 @@ package kindidentity
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net"
+	"net/http"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
@@ -70,6 +73,13 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 		return err
 	}
 	defer bao.http.CloseIdleConnections()
+	// Only the first platform bootstrap gets a bounded second connection
+	// attempt. Keep the listener name, root pool and end-to-end deadline.
+	if !source.Immutable {
+		transport := bao.http.Transport.(*http.Transport)
+		tlsDialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: apiTimeout}, Config: transport.TLSClientConfig}
+		transport.DialTLSContext = bootstrapTLSDial(tlsDialer.DialContext)
+	}
 
 	err = bao.start(ctx, api, func() (initialSetup, error) {
 		if source.Immutable {
@@ -109,6 +119,20 @@ func openBootstrapListener(origin, caFile, installedRoot string) (baoClient, err
 	client := newAPIClient(roots, OpenBaoServerName)
 	client.Timeout = 20 * time.Second
 	return baoClient{origin, client}, nil
+}
+
+// Establish a fresh TLS connection at most twice. The HTTP transport receives
+// a connection only after both dialing and server authentication succeeded.
+// No HTTP request (especially init, unseal or key generation) is replayed here.
+func bootstrapTLSDial(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		var failure net.Error
+		if err == nil || ctx.Err() != nil || !errors.As(err, &failure) || !failure.Timeout() {
+			return conn, err
+		}
+		return dial(ctx, network, address)
+	}
 }
 
 func platformInitialSetup(bao baoClient, api *kubernetesAPI, profile kindPKIProfile, nativeJobs bool) (initialSetup, error) {

@@ -19,6 +19,209 @@ index d7a0d11a..69f4916b 100644
 +      {{- else if get $owner "control" -}}
          {{- include "iori.assignmentExternalPeer" (dict "peer" $owner.control "purpose" "ownerControl" "prefix" $prefix) -}}
          {{- $externalControl = true -}}
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index 933b07db..f801be12 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -114,4 +114,6 @@ TEAM_OPERATOR_ROLE = "role02c272c55c094e54"
+ TEAM_APP_INTENT = "team-observer-app.intent.json"
+ APP_REGISTRATION_INTENTS = ("first.intent.json", TEAM_APP_INTENT)
++DRAFT_INTENT = "draft.intent.json"
++ENV_RESERVATION_INTENTS = ("second.intent.json", DRAFT_INTENT)
+ TEAM_READ_BUDGET = 45
+ TEAM_OPERATION_ID = r"iop[0-9a-hjkmnp-tv-z]{17}"
+@@ -708,5 +710,5 @@ def reservation_reply(body, intent):
+     # The private console merges stderr and stdout. Only the requested
+     # reservation may announce its recovery ID, exactly once before its JSON.
+-    require(intent in (*APP_REGISTRATION_INTENTS, "second.intent.json") and
++    require(intent in (*APP_REGISTRATION_INTENTS, *ENV_RESERVATION_INTENTS) and
+             body.endswith(b"\n") and b"\r" not in body, "invalid reservation response")
+     lines = body[:-1].split(b"\n")
+@@ -3148,4 +3150,60 @@ def admission_readiness(runner, baseline=None):
+
+
++KYVERNO_IMAGE_POLICY = "iori-base-signed-images"
++KYVERNO_IMAGE_PATH = "/ivpol/validate/" + KYVERNO_IMAGE_POLICY
++KYVERNO_ACCOUNT_CONDITION = {
++    "name": "iori-account-namespace",
++    "expression": "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')",
++}
++
++
++def verify_kyverno_image_admission(policy, registrations, ca):
++    meta = policy.get("metadata", {})
++    spec = policy.get("spec", {})
++    status = policy.get("status", {}).get("conditionStatus", {})
++    require(policy.get("kind") == "ImageValidatingPolicy" and meta.get("name") == KYVERNO_IMAGE_POLICY
++            and not meta.get("deletionTimestamp") and status.get("ready") is True
++            and spec.get("failurePolicy") == "Fail" and spec.get("validationActions") == ["Deny"]
++            and spec.get("evaluation", {}).get("admission", {}).get("enabled") is True,
++            "Kyverno image signature policy is not enforcing admission")
++    for condition in status.get("conditions", []):
++        if condition.get("type") == "Ready":
++            require(condition.get("status") == "True"
++                    and condition.get("observedGeneration", meta.get("generation")) == meta.get("generation"),
++                    "Kyverno image signature policy readiness is stale")
++    settings = spec.get("validationConfigurations", {})
++    require(settings.get("required") is True and settings.get("verifyDigest") is True
++            and settings.get("mutateDigest") is False
++            and spec.get("credentials", {}).get("allowInsecureRegistry", False) is False,
++            "Kyverno image digest or registry transport enforcement is missing")
++    matches = [hook for item in registrations if not item.get("metadata", {}).get("deletionTimestamp")
++               for hook in item.get("webhooks", [])
++               if hook.get("clientConfig", {}).get("service", {}).get("path") == KYVERNO_IMAGE_PATH]
++    require(len(matches) == 1, "missing or ambiguous Kyverno image validation webhook")
++    hook = matches[0]
++    client = hook["clientConfig"]
++    require(hook.get("failurePolicy") == "Fail" and "v1" in hook.get("admissionReviewVersions", [])
++            and "url" not in client and client["service"] == {
++                "name": "iori-kyverno-svc", "namespace": "prt-kyverno", "port": 443, "path": KYVERNO_IMAGE_PATH,
++            }, "unexpected Kyverno image validation endpoint or failure policy")
++    try:
++        injected = base64.b64decode(client.get("caBundle", ""), validate=True)
++    except (ValueError, TypeError) as error:
++        raise AcceptanceFailure("invalid Kyverno admission CA bundle") from error
++    require(injected and injected.strip() == ca.encode("ascii").strip(),
++            "Kyverno image webhook CA differs from the trust-manager admission issuer")
++    for origin, configuration, rules in (
++            ("policy", spec, spec.get("matchConstraints", {}).get("resourceRules", [])),
++            ("webhook", hook, hook.get("rules", []))):
++        require(configuration.get("matchConditions") == [KYVERNO_ACCOUNT_CONDITION],
++                f"unexpected Kyverno account condition on the {origin}")
++        operations = {(resource, op) for rule in rules
++                      if rule.get("apiGroups") == [""] and rule.get("apiVersions") == ["v1"]
++                      and rule.get("scope", "*") in ("*", "Namespaced")
++                      for resource in rule.get("resources", []) for op in rule.get("operations", [])}
++        require(operations == {("pods", "CREATE"), ("pods", "UPDATE"), ("pods/ephemeralcontainers", "UPDATE")},
++                f"missing or unexpected Kyverno Pod operations on the {origin}")
++
++
+ def verify_admission_transport(runner):
+     read = runner.read_kube
+@@ -3160,4 +3218,10 @@ def verify_admission_transport(runner):
+     verify_admission_bundles(configs, root, native_cnpg_ingress=installed_cnpg_ingress_policy(lambda *args: read("get", *args)))
+     verify_cnpg_admission(lambda *args: read("get", *args), root)
++    kyverno_ca = read_bundle_ca(lambda *args: read("get", *args), "prt-openbao",
++                                "trust-kyverno-admission", "kyverno-admission.ca.crt")
++    verify_kyverno_image_admission(
++        read("get", "imagevalidatingpolicies.policies.kyverno.io", KYVERNO_IMAGE_POLICY),
++        read("get", "validatingwebhookconfigurations.admissionregistration.k8s.io")["items"], kyverno_ca,
++    )
+     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
+     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+@@ -3226,5 +3290,5 @@ class Acceptance:
+         if reservation:
+             require(args[-2] == "--intent-file" and
+-                    (args[-1] in APP_REGISTRATION_INTENTS if args[0] == "app" else args[-1] == "second.intent.json"),
++                    (args[-1] in APP_REGISTRATION_INTENTS if args[0] == "app" else args[-1] in ENV_RESERVATION_INTENTS),
+                     "reservation must specify its expected journal")
+         receipt = console.reply(timeout=timeout, notices=notices, assignment_intent=assignment_intent,
+@@ -3406,5 +3470,5 @@ class Acceptance:
+     def run(self, context, client, registry, scenario="worker", managed_https_routes=(), notes_source=None):
+         self.scenario = scenario
+-        self.notes_source = notes_source
++        self.notes_source = None
+         self.confirmed_managed_https_routes.clear()
+         self.confirmed_databases.clear()
+@@ -3452,9 +3516,15 @@ class Acceptance:
+             browser_settings = (ca, iori_port, kaname_port)
+             attach = (str(client), "admin", "attach", "--port", str(admin_port))
+-            scenarios = ACCEPTANCE_SCENARIOS if scenario == "all" else (scenario,)
+-            for current in scenarios:
++            trials = [(scenario, notes_source)]
++            if scenario == "all":
++                trials = [(name, None) for name in ACCEPTANCE_SCENARIOS]
++                if notes_source:
++                    trials.append((NOTES_SCENARIO, notes_source))
++            for current, source in trials:
+                 self.scenario = current
++                self.notes_source = source
++                label = "notes from project CI" if source else current
+                 if scenario == "all":
+-                    self.phase("run acceptance scenario " + current)
++                    self.phase("run acceptance scenario " + label)
+                 if current == "account-replay":
+                     self.account_replay(attach, browser_settings)
+@@ -3468,8 +3538,8 @@ class Acceptance:
+                     self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
+                 if scenario == "all":
+-                    self.phase("verify continuous admission controller readiness after " + current)
++                    self.phase("verify continuous admission controller readiness after " + label)
+                     admission_readiness(self, controller)
+         if scenario == "all":
+-            self.phase("verify admission TLS and controller readiness after all nine scenarios")
++            self.phase(f"verify admission TLS and controller readiness after all {len(trials)} scenarios")
+             verify_admission_transport(self)
+             admission_readiness(self, controller)
+@@ -5069,7 +5139,7 @@ class Acceptance:
+         raise AcceptanceFailure("no fresh top sample paired positive requests with a measured zero HTTP 5xx rate")
+
+-    def register_second_environment(self, console, account, project, app, source, *, name):
++    def reserve_second_environment(self, console, account, project, app, source, *, name, intent):
+         op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", name,
+-                          "--reserve-only", "--intent-file", "second.intent.json")["operation"]
++                          "--reserve-only", "--intent-file", intent)["operation"]
+         address = op["response"]["environment"]
+         env = address["environmentId"]
+@@ -5079,4 +5149,12 @@ class Acceptance:
+         read = self.command(console, "read back the destination reservation", "operation", "get", "--id", op["id"])
+         require(read["operation"] == op, "destination reservation receipt changed")
++        return op
++
++    def register_second_environment(self, console, account, project, app, source, *, name, discarded=None):
++        op = self.reserve_second_environment(console, account, project, app, source, name=name, intent="second.intent.json")
++        address = op["response"]["environment"]
++        env = address["environmentId"]
++        if discarded is not None:
++            require(env != discarded["environmentId"], "recreated environment reused a discarded ID")
+         grants = self.command(console, "grant the exact destination scope", "project", "grant", "--project", project,
+                               "--confirm", project, "--reservation", op["id"], "--app", app)["grants"]
+@@ -5088,6 +5166,27 @@ class Acceptance:
+         return address
+
++    def discard_draft(self, console, address):
++        resource = "env/" + address["environmentId"]
++        operation = self.command(console, "delete the exact unused reservation", "delete", resource,
++                                 "--app", "app/" + address["applicationId"], "--if-revision", "0",
++                                 "--confirm", resource)["operation"]
++        response = operation.get("response", {})
++        require(operation.get("done") is True and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", operation.get("id", ""))
++                and response.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1.EnvironmentDeletionReceipt"
++                and response.get("environment") == address and response.get("result") == "discarded",
++                "unexpected draft deletion receipt")
++        return operation
++
+     def create_destination(self, console, account, project, app, source):
+-        address = self.register_second_environment(console, account, project, app, source, name="production")
++        # The name is reused deliberately. A replay by old ID must not discard
++        # the new reservation, even before it receives a deployment.
++        first = self.reserve_second_environment(console, account, project, app, source, name="production", intent=DRAFT_INTENT)
++        draft = first["response"]["environment"]
++        deleted = self.discard_draft(console, draft)
++        require(first["id"] != deleted["id"], "delete reused the reservation operation")
++        address = self.register_second_environment(console, account, project, app, source, name="production", discarded=draft)
++        require(self.discard_draft(console, draft) == deleted, "draft deletion replay returned a different receipt")
++        read = self.command(console, "verify the original deletion by its ID", "operation", "get", "--id", deleted["id"])
++        require(read["operation"] == deleted, "draft deletion operation changed after name reuse")
+         env = address["environmentId"]
+         self.assign_initial_environment(console, account, project, app, env, intent=SECOND_ASSIGNMENT_INTENT)
+@@ -6358,7 +6457,7 @@ def arguments():
+     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
+     parser.add_argument("--notes-source", metavar="IMAGE",
+-                        help="exercise an independently built, pinned Notes image with --scenario notes only")
++                        help="test a pinned Notes image with notes, or append it after the packaged Notes trial in all")
+     parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
+-                        default="worker", help="one trial, or all nine standard trials in installation order")
++                        default="worker", help="one trial, or all nine standard trials in order plus an optional project build")
+     parser.add_argument("--managed-https-route", action="append", default=[],
+                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
+@@ -6383,5 +6482,5 @@ def arguments():
+         managed_https_address(route)
+     if args.notes_source is not None:
+-        require(args.scenario == NOTES_SCENARIO, "--notes-source requires --scenario notes")
++        require(args.scenario in (NOTES_SCENARIO, "all"), "--notes-source requires --scenario notes or all")
+         match = re.fullmatch(re.escape(args.registry) + r"/iori/imports/([a-z0-9]+(?:[._-][a-z0-9]+)*)@sha256:[0-9a-f]{64}",
+                              args.notes_source) if len(args.notes_source) <= 512 else None
 diff --git a/deploy/iori/tests/controller_cold_start.py b/deploy/iori/tests/controller_cold_start.py
 index 03687f27..53150d96 100644
 --- a/deploy/iori/tests/controller_cold_start.py
@@ -71,8 +274,199 @@ index f1e4da69..bd66655c 100644
 +        self.render(config, error="Deployment execution requires embeddedWorkload without external control")
 
      def test_profile_rejects_mixed_paths_and_authority(self):
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index ce8cb3bf..dd066160 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -4823,4 +4823,67 @@ class TeamAccessTest(unittest.TestCase):
+
+
++class DraftRecreationTest(unittest.TestCase):
++    def setUp(self):
++        self.runner, self.console = acceptance.Acceptance(), Mock()
++        self.runner.ensure_sign_in = Mock()
++        self.source = "ien-" + "0" * 17
++        self.draft = dict(accountId="account", projectId="project", applicationId="app", environmentId="ien-" + "1" * 17)
++        self.new = dict(self.draft, environmentId="ien-" + "2" * 17)
++        def receipt(i, target, **details):
++            return {"operation": {"id": "ior" + str(i) * 17, "done": True,
++                                  "response": {"environment": target, **details}}}
++        first, second = receipt(1, self.draft), receipt(3, self.new)
++        deleted = receipt(2, self.draft, **{"@type": "type.googleapis.com/kacho.cloud.iori.v1.EnvironmentDeletionReceipt",
++                                           "result": "discarded"})
++        self.answers = deepcopy([first, first, deleted, second, second, deleted, deleted,
++                                 {"applications": [{"registration": "confirmed", "id": "app"}]},
++                                 {"environments": [{"registration": "confirmed", "id": key, "applicationId": "app"}
++                                                   for key in (self.source, self.new["environmentId"])]}])
++        self.runner.register_reservation = Mock()
++        self.runner.assign_initial_environment = Mock()
++        self.console.project_grant_reply.return_value = {"grants": [
++            {"roleId": role, "bindingId": "binding", "projectId": "project",
++             "targets": [{"type": "iori.environment", "id": self.new["environmentId"]}]}
++            for role in ("role02c272c55c094e54", "rol862867c9af78ae1ff")
++        ]}
++
++    def recreate(self):
++        self.console.reply.side_effect = self.answers
++        with redirect_stdout(io.StringIO()):
++            return self.runner.create_destination(self.console, "account", "project", "app", self.source)
++
++    def test_reserves_same_name_with_a_new_intent_and_replays_only_the_old_id(self):
++        self.assertEqual(self.recreate(), self.new["environmentId"])
++        commands = [request.args for request in self.console.command.call_args_list]
++        creates = [args for args in commands if args[:2] == ("env", "create")]
++        self.assertEqual([args[-1] for args in creates], ["draft.intent.json", "second.intent.json"])
++        self.assertEqual(creates[0][:-1], creates[1][:-1])
++        resource = "env/" + self.draft["environmentId"]
++        self.assertEqual([args for args in commands if args[0] == "delete"], [
++            ("delete", resource, "--app", "app/app", "--if-revision", "0", "--confirm", resource)] * 2)
++        self.runner.register_reservation.assert_called_once_with(self.console, self.new, "second.intent.json")
++        self.runner.assign_initial_environment.assert_called_once()
++
++    def test_wrong_deleted_target_never_leads_to_registration(self):
++        self.answers[2]["operation"]["response"]["environment"] = self.new
++        with self.assertRaises(acceptance.AcceptanceFailure):
++            self.recreate()
++        self.runner.register_reservation.assert_not_called()
++
++    def test_cannot_reuse_discarded_id_or_change_receipt(self):
++        self.answers[3:5] = self.answers[:2]
++        with self.assertRaises(acceptance.AcceptanceFailure):
++            self.recreate()
++        self.console.project_grant_reply.assert_not_called()
++        self.runner.register_reservation.assert_not_called()
++
++    def test_delayed_retry_cannot_be_a_new_deletion(self):
++        self.answers[5] = deepcopy(self.answers[5])
++        self.answers[5]["operation"]["id"] = "ior" + "8" * 17
++        with self.assertRaises(acceptance.AcceptanceFailure):
++            self.recreate()
++        self.runner.assign_initial_environment.assert_not_called()
++
++
+ class AssignmentTest(unittest.TestCase):
+     address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
+@@ -6143,4 +6206,48 @@ class AcceptanceInputTest(unittest.TestCase):
+                     acceptance.verify_platform_keys(read)
+
++    def test_kyverno_signature_policy_and_live_registration_are_both_required(self):
++        ca = trust.pem("kyverno")
++        conditions = [{"name": "iori-account-namespace",
++                       "expression": "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"}]
++        rules = [
++            {"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"], "operations": ["CREATE", "UPDATE"]},
++            {"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods/ephemeralcontainers"], "operations": ["UPDATE"]},
++        ]
++        policy = {
++            "kind": "ImageValidatingPolicy", "metadata": {"name": "iori-base-signed-images", "generation": 3},
++            "spec": {"failurePolicy": "Fail", "validationActions": ["Deny"],
++                     "evaluation": {"admission": {"enabled": True}}, "matchConstraints": {"resourceRules": rules},
++                     "matchConditions": conditions, "credentials": {"allowInsecureRegistry": False},
++                     "validationConfigurations": {"mutateDigest": False, "verifyDigest": True, "required": True}},
++            "status": {"conditionStatus": {"ready": True,
++                       "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 3}]}},
++        }
++        client = {"service": {"namespace": "prt-kyverno", "name": "iori-kyverno-svc",
++                              "path": "/ivpol/validate/iori-base-signed-images", "port": 443},
++                  "caBundle": base64.b64encode(ca.encode()).decode()}
++        hook = {"clientConfig": client, "failurePolicy": "Fail", "admissionReviewVersions": ["v1"],
++                "rules": list(reversed(rules)), "matchConditions": conditions}
++        config = {"webhooks": [{"name": "unrelated"}, hook]}
++        acceptance.verify_kyverno_image_admission(policy, [config], ca)
++        for target, replacement in [
++                (policy["metadata"], {"deletionTimestamp": "now"}),
++                (policy["status"]["conditionStatus"], {"ready": False}),
++                (policy["status"]["conditionStatus"]["conditions"][0], {"observedGeneration": 2}),
++                (policy["spec"], {"validationActions": ["Audit"]}),
++                (policy["spec"]["evaluation"]["admission"], {"enabled": False}),
++                (policy["spec"]["validationConfigurations"], {"verifyDigest": False}),
++                (policy["spec"]["credentials"], {"allowInsecureRegistry": True}),
++                (policy["spec"], {"matchConditions": []}),
++                (policy["spec"]["matchConstraints"], {"resourceRules": rules[:1]}),
++                (config, {"webhooks": []}), (config, {"webhooks": [hook, hook]}),
++                (hook, {"failurePolicy": "Ignore"}), (hook, {"rules": rules[1:]}),
++                (hook, {"matchConditions": [{"name": "iori-account-namespace", "expression": "false"}]}),
++                (client, {"caBundle": "invalid!"}), (client, {"caBundle": base64.b64encode(b"other").decode()}),
++                (client["service"], {"namespace": "other"}), (client["service"], {"port": 8443}),
++        ]:
++            with self.subTest(change=replacement), patch.dict(target, replacement):
++                with self.assertRaises(acceptance.AcceptanceFailure):
++                    acceptance.verify_kyverno_image_admission(policy, [config], ca)
++
+     def test_kyverno_admission_accepts_only_local_init_without_legacy_cleanup(self):
+         init = {"name": "install-iori-registry-helper", "command": ["/iori", "install-kyverno-registry-helper"],
+@@ -6328,16 +6435,24 @@ class AcceptanceInputTest(unittest.TestCase):
+
+     def test_all_runs_nine_scenarios_and_rechecks_confirmed_routes_and_databases(self):
++        self.check_all_trials(None)
++
++    def test_all_keeps_the_packaged_trial_and_checks_a_separate_ci_image_and_database(self):
++        self.check_all_trials("192.0.2.1:5050/iori/imports/notes-ci@sha256:" + "c" * 64)
++
++    def check_all_trials(self, extra_source):
+         def address(number):
+             suffix = str(number) * 17
+             return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
+
+-        prior, web, left, right, update, notes = (address(number) for number in range(1, 7))
++        prior, web, left, right, update, notes, notes_ci = (address(number) for number in range(1, 8))
+         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                 "--registry", "192.0.2.1:5050", "--scenario", "all", "--managed-https-route", prior,
+                 "--managed-https-route", web]
++        if extra_source:
++            argv.extend(("--notes-source", extra_source))
+         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+               patch.object(sys, "argv", argv)):
+             parsed = acceptance.arguments()
+-        self.assertEqual(parsed[3:], ("all", (prior, web), None))
++        self.assertEqual(parsed[3:], ("all", (prior, web), extra_source))
+         runner = acceptance.Acceptance()
+         runner.verify_controller_state = Mock()
+@@ -6348,4 +6463,10 @@ class AcceptanceInputTest(unittest.TestCase):
+
+         def trial(*_):
++            if runner.notes_source is not None:
++                self.assertEqual((runner.scenario, runner.notes_source), ("notes", extra_source))
++                events.append(("scenario", "notes-ci"))
++                runner.confirmed_managed_https_routes[notes_ci] = "verified independent hostname"
++                runner.confirmed_databases["ci-postgres"] = "ci-uid"
++                return
+             events.append(("scenario", runner.scenario))
+             routes = {"web": (web,), "account-replay": (left, right), "web-update": (update,), "notes": (notes,)}
+@@ -6370,9 +6491,15 @@ class AcceptanceInputTest(unittest.TestCase):
+               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser"),
+               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
+-            runner.run(*parsed[:4], (prior,))
++            runner.run(*parsed[:4], (prior,), parsed[5])
+         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
+-        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 10)
++        checks = 11 if extra_source else 10
++        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * checks)
+         existing_routes = (prior, web, left, right, update)
+         first_database = {"database-postgres": "database-uid"}
++        extra_events = [
++            ("scenario", "notes-ci"),
++            ("inventory", (*existing_routes, notes, notes_ci),
++             {**first_database, "notes-postgres": "notes-uid", "ci-postgres": "ci-uid"}),
++        ] if extra_source else []
+         self.assertEqual(events, [
+             ("inventory", (prior,), {}), ("scenario", "worker"), ("inventory", (prior,), {}),
+@@ -6385,4 +6512,5 @@ class AcceptanceInputTest(unittest.TestCase):
+             ("scenario", "database"), ("inventory", existing_routes, first_database),
+             ("scenario", "notes"), ("inventory", (*existing_routes, notes), {**first_database, "notes-postgres": "notes-uid"}),
++            *extra_events,
+         ])
+         runner.admin_auth_context.assert_not_called()
+@@ -6398,5 +6526,6 @@ class AcceptanceInputTest(unittest.TestCase):
+                 self.assertEqual(acceptance.arguments()[3:], ("notes", (), image))
+             for scenario, source in [
+-                ("all", image), ("database", image), ("notes", image.replace("notes-ci", "notes")),
++                ("all", image.replace("notes-ci", "notes")), ("all", image.replace("@" + digest, ":latest")),
++                ("database", image), ("notes", image.replace("notes-ci", "notes")),
+                 ("notes", image.replace("192.0.2.1", "192.0.2.2")), ("notes", image + "?tag=1"),
+                 ("notes", image.replace("@" + digest, ":latest")), ("notes", ""),
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index 3208b3f8..e4417877 100644
+index 3208b3f8..d1bd43a0 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
 @@ -1031,5 +1031,5 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
@@ -118,10 +512,10 @@ index 3208b3f8..e4417877 100644
 
 -Выберите пустое приложение и окружение [как на первом шаге](#notes-с-postgresql-из-консоли-admin). Подойдёт совместимая сборка [примера Notes](../../examples/config-secret-postgres/README.md). Контейнер должен принимать аргумент `migrate`, работать с теми же привязками и обслуживать `/readyz` на порту 8080. Сборку из Git выполняет [проектный CI](project-file.md#собрать-приложение-из-git). Для импорта нужен одиночный OCI-манифест Linux/amd64 в разрешённом реестре стенда. Путь `iori/imports/notes` занят встроенным примером. Для своего образа используйте, например, `iori/imports/notes-ci`.
 +Выполните регистрацию, создайте приложение и выберите его в контексте. Дождитесь активного назначения в исходном пустом окружении `staging`. [Начало маршрута Notes](#notes-с-postgresql-из-консоли-admin)
-+
-+Контейнер должен принимать аргумент `migrate`, работать с привязками Notes и обслуживать `/readyz` на порту 8080. Для Git проектный CI собирает и публикует одиночный OCI-манифест Linux/amd64 в разрешённом реестре установки. Путь `iori/imports/notes` закреплён за встроенным образом. Для своего используйте, например, `iori/imports/notes-ci`. [Исходники Notes](../../examples/config-secret-postgres/README.md) · [Сборка и публикация в CI](project-file.md#собрать-приложение-из-git)
 
 -Вместо команды `image import --example notes` импортируйте закреплённый результат сборки. Для уже готового OCI начните с той же команды.
++Контейнер должен принимать аргумент `migrate`, работать с привязками Notes и обслуживать `/readyz` на порту 8080. Для Git проектный CI собирает и публикует одиночный OCI-манифест Linux/amd64 в разрешённом реестре установки. Путь `iori/imports/notes` закреплён за встроенным образом. Для своего используйте, например, `iori/imports/notes-ci`. [Исходники Notes](../../examples/config-secret-postgres/README.md) · [Сборка и публикация в CI](project-file.md#собрать-приложение-из-git)
++
 +Для образа из CI или готового OCI выполните один и тот же импорт под выбранным приложением. Подставьте `REGISTRY:PORT` из `IORI_BOOTSTRAP_REGISTRY` установки и точный digest опубликованного манифеста.
 
  ```console
@@ -132,6 +526,58 @@ index 3208b3f8..e4417877 100644
 +Сохраните значение `image` из ответа как `PUBLISHED_IMAGE`. Проверьте имя `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID` и тот же `sha256:DIGEST`. Выполните `order` в шаге 1 общей инструкции, примените заказ и дождитесь PostgreSQL. После выдачи прав и подготовки второго окружения выполните `migration` в шаге 5. После успешного завершения Job выполните `application` в шаге 6. Остальные команды берите из общей инструкции.
 
  ```console
+@@ -1284,5 +1286,5 @@ copy env/staging --revision 5 --to app/api --name staging-copy --reuse-image --c
+ При потере ответа повторите подтверждённую команду в этом сеансе. При изменении исходной ревизии, приложения назначения или параметров копии получите новый план. При конфликте имени выберите другое имя. После закрытия консоли перечитайте сохранённую квитанцию через `operation get --id OPERATION_ID`. Для незавершённой регистрации используйте печатаемую подсказку `project grant --plan` и `resume --operation` после проверки выдач.
+
+-Для Secret, Config, заявок PostgreSQL и явных маршрутов используйте поэтапное копирование ниже. Оно даёт ID нового Env до создания его зависимостей. Для запуска из приостановленной ревизии сначала подготовьте копию через `copy --into` и затем используйте штатный `start`.
++Для Secret, Config, заявок PostgreSQL и явных маршрутов используйте поэтапное копирование ниже. Оно даёт ID нового Env до создания его зависимостей. Для запуска из приостановленной ревизии сначала подготовьте копию через `copy --into` и затем используйте штатный `start`. Миграционный Job требует [поэтапного копирования и нового согласования](#копирование-миграционного-job). Команды `copy --plan` и `copy --confirm-grant` направят к этому сценарию.
+
+ #### Подготовка окружения или приложения по этапам
+@@ -1305,5 +1307,5 @@ copy app/SOURCE_APP --from-env env/SOURCE_ENV --revision SOURCE_REVISION --to pr
+ ```
+
+-Для резервации Env укажите `--app APP_ID` в команде выдачи. Для резервации App опустите этот флаг. Затем завершите регистрацию и назначьте новый Env. `NEW_ENV` берётся из квитанции этой резервации.
++Для резервации Env укажите `--app APP_ID` в команде выдачи. Для резервации App опустите этот флаг. Затем завершите регистрацию. `NEW_ENV` берётся из квитанции этой резервации. В примере с обычным web контроллер назначается до выкладки. Для миграционного Job запросите первое назначение после сохранения декларации.
+
+ ```text
+@@ -1322,5 +1324,5 @@ iori describe env/NEW_ENV
+ ```
+
+-Для нового App импортируйте закреплённый образ из разрешённого реестра поставки в репозиторий назначения через `image import --app NEW_APP --source SOURCE_IMAGE`. Передайте новую ссылку на образ в `--connections FILE`. Этот файл использует поля декларации Iori для компонентов источника. В нём задаются `image`, `command`, `args`, `bindings`, `route` и `runKey`, а `databaseRequests` задаются на верхнем уровне. Достаточно указать поля назначения. Например, для компонента `web` с одной привязкой секрета введите `put connections.yaml` в консоли и сохраните следующие данные в файл. Завершите ввод отдельной строкой с точкой.
++Для нового App импортируйте закреплённый образ из разрешённого реестра поставки в репозиторий назначения через `image import --app NEW_APP --source SOURCE_IMAGE`. Передайте новую ссылку на образ в `--connections FILE`. Этот файл использует поля декларации Iori для компонентов источника. В нём задаются `image`, `command`, `args`, `bindings`, `route` и `runKey`. Для миграционного Job в нём задаётся также `databaseMigration`. Заявки `databaseRequests` задаются на верхнем уровне. Достаточно указать поля назначения. Например, для компонента `web` с одной привязкой секрета введите `put connections.yaml` в консоли и сохраните следующие данные в файл. Завершите ввод отдельной строкой с точкой.
+
+ ```yaml
+@@ -1341,4 +1343,30 @@ components:
+ При конфликте имени выберите другое имя и новый файл намерения. Если ответ на запись потерян, используйте `resume --intent-file PATH` с исходным журналом. После закрытия установленной консоли войдите тем же пользователем и продолжите регистрацию через `resume --operation RESERVATION_OPERATION_ID`. Декларацию можно подготовить повторно из той же исходной ревизии. Если файл назначения уже существует и совпадает, команда оставит его на месте. При конфликте содержимого укажите новый файл. При конфликте `--if-empty` или `--if-revision` прочитайте текущую ревизию перед следующим решением. [Восстановление квитанции](#намерение-и-восстановление-квитанции)
+
++#### Копирование миграционного Job
++
++Зарегистрируйте отдельное окружение для Job и оставьте его без назначения до сохранения первой ревизии. Выберите другой зарегистрированный заказ PostgreSQL в отдельном окружении приложения назначения. В `--connections` укажите новый `runKey` и полный `databaseMigration`. Для `environmentId`, `requestId` и `registeredVersion` используйте данные выбранного заказа. Смена только версии регистрации оставляет прежний заказ. В отчёте о резервации JSON-поле `databaseMigration: true` указывает, что для копии нужно явно выбрать цель миграции.
++
++```yaml
++schemaVersion: "1"
++components:
++  - componentId: migrate
++    runKey: NEW_RUN_KEY
++    databaseMigration:
++      environmentId: DESTINATION_DATABASE_ENV_ID
++      requestId: DESTINATION_DATABASE_REQUEST_ID
++      registeredVersion: DESTINATION_DATABASE_REGISTERED_VERSION
++```
++
++Подставьте `componentId` из исходной ревизии. Выберите образ и аргументы штатными флагами или задайте их в файле. Итоговая декларация проходит `ValidateSpec` как схема 1 с одним миграционным Job.
++
++```console
++copy env/SOURCE_JOB_ENV --revision SOURCE_REVISION --into env/NEW_JOB_ENV --reuse-image --copy-command --connections migration-connections.yaml --out-file migration-copy.json
++deploy --env env/NEW_JOB_ENV --spec migration-copy.json --if-empty --intent-file migration-copy.intent.json
++env assign --env env/NEW_JOB_ENV --controller CONTROLLER_SUBJECT_ID --expected-generation 0
++get assignment --env env/NEW_JOB_ENV
++```
++
++Сохраните декларацию без `--wait`. Когда назначение станет `active`, владелец должен просмотреть новую цель через `database migration preview --env env/NEW_JOB_ENV` и согласовать её через `database migration approve` со свежим `targetDigest`. Согласование и права исходной БД остаются у источника. Статус запуска проверяйте по ревизии из просмотра. [Подтверждение миграции PostgreSQL](#подтверждение-миграции-postgresql)
++
+ ### Проверка HTTPS внутри Kind
+
 diff --git a/docs/deployment/job-effect-owner.md b/docs/deployment/job-effect-owner.md
 index 350218c9..a6bd7427 100644
 --- a/docs/deployment/job-effect-owner.md
@@ -143,8 +589,21 @@ index 350218c9..a6bd7427 100644
 +В v79 Job запускает постоянный `iori-controller` через встроенный обработчик. Профиль `nativeJobs.enabled=true` входит в штатную установку с базами. Контроллер использует назначение из Iori API и собственные полномочия Kubernetes. Отдельного образа `iori-job-effect-owner` и управляющего Service в этом комплекте нет. Примеры внешнего протокола далее относятся к архивам v12–v78. [Установка Kind](openbao-kind.md) · [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
 
  ## Хранение Job в едином релизе Iori
+diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
+index 07c91e42..f86ae64f 100644
+--- a/docs/deployment/openbao-bootstrap-calls.md
++++ b/docs/deployment/openbao-bootstrap-calls.md
+@@ -50,4 +50,8 @@ Helm резервирует две ConfigMap для начального сос
+ [Контроллер платформы](../../internal/kindidentity/bao_platform_bootstrap.go) до первого вызова `sys/init` проверяет сертификат cert-manager, загрузочный CA, статус OpenBao и исходную ConfigMap каталога доверия. Он обращается к `openbao.prt-openbao.svc.cluster.local:8200`. Для работающего хранилища требуется исходная завершённая запись Shamir. Подмена хранилища под уже опубликованным CA останавливает инициализацию.
+
++До публикации корня при тайм-ауте соединения контроллер один раз заново устанавливает проверенное TLS-соединение. Общий предел HTTP-запроса остаётся 20 секунд. Если сертификат недействителен, контроллер прекращает попытку. Отправленный `sys/init` не повторяется. Корневой токен существует только в памяти контроллера и отзывается после настройки, в том числе при ошибке.
++
++Для каждого Issuer контроллер читает `sys/policies/acl/bao-<имя>`. Он создаёт отсутствующую политику с `cas: "-1"` и `cas_required: true` и сверяет сохранённый документ, имя и версию 1 до привязки роли Kubernetes Auth. При потере ответа контроллер сначала перечитывает политику. Подтверждённое отсутствие разрешает одну дополнительную попытку создания. Если первая запись завершилась позже и вторая получила ответ о существующей политике, результат определяет заключительное чтение. Другая версия, расширенные права, отказ в доступе или неудавшееся чтение останавливают настройку.
++
+ | Владелец | Вызов | Проверяемый результат |
+ |---|---|---|
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index 8f52b4c9..3f5e6c78 100644
+index 8f52b4c9..5560da84 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,7 +1,9 @@
@@ -166,7 +625,35 @@ index 8f52b4c9..3f5e6c78 100644
 +После проверки прав пользователя Iori API сам строит селекторы для VictoriaLogs и VictoriaMetrics. Сопоставление проекта и приложения с разделом хранилища подтверждает `iori-infrastructure-controller`. Только этому контейнеру в Pod API доступен токен для чтения `iori-observation-registry`. Контроллер сверяет закреплённый UID и область запроса. Если результат недоступен, API прекращает выборку без обращения к общему разделу. Обновляет реестр `iori-controller`. Клиенту доступны [команды консоли](cli.md#частота-запросов-и-ошибок-http). Произвольные запросы LogsQL и MetricsQL через Iori не принимаются.
 
  cert-manager выпускает `tls-victoria-logs-server` и `tls-victoria-metrics-server` для DNS-имён соответствующих Service. Vector, vmagent и Iori API используют доверие `trust-backend-servers` и проверяют имя узла. Сетевые политики ограничивают доступ к портам 9428 и 8428. Сценарий `web` проверяет ответ HTTPS, точное совпадение с записью ingress и обе серии HTTP. Для диагностики служат строки `TIMING web_observation`. Проверка kubelet и фактического поступления рядов в VMSingle входит в `verify-kind-pki.py`.
-@@ -392,5 +394,5 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -311,5 +313,7 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
+ При повторном подключении в сценарии `worker` приёмка останавливает две реплики командой `stop env/ENV_ID --revision N`. Она сверяет состояние `suspended`, сохранённый масштаб и отсутствие даже завершающихся Pod. Попытка `start` с прежним номером ревизии должна завершиться конфликтом. Запуск с актуальным номером возвращает два новых Pod с прежними идентификаторами Deployment и ServiceAccount, тем же образом и прежними версиями секрета и конфигурации. Для каждой команды повторный `resume` должен вернуть ту же операцию. Сверки Kubernetes выполняет только наблюдатель приёмки. Пользователь управляет приложением через Iori.
+
+-После установки сохраните текущий контекст этого Kind. До регистрации приёмка сверяет digest служебного образа из `release.json`, параметры издателя и квитанцию `prt-zot/iori-launch-publisher`. У worker при первом запуске, подключении значений, масштабировании и откате проверяются единственный init-контейнер `iori-launch-init`, адрес образа, фактический `imageID`, аргументы, монтирования и код завершения. Две проекции одного ServiceAccount с различными аудиториями доступны только этому init-контейнеру. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, установочных Job, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
++После установки сохраните текущий контекст этого Kind. На старте и в конце `--scenario all` приёмка читает `ImageValidatingPolicy/iori-base-signed-images` и список `ValidatingWebhookConfiguration`. Для неё нужны права `get` на политику и `list` на регистрации. Она сверяет готовность, режимы `Deny` и `Fail`, область аккаунтов, операции Pod и путь `/ivpol/validate/iori-base-signed-images`. Поле `caBundle` зарегистрированного вебхука должно совпадать с CA из `prt-openbao/trust-kyverno-admission`. При расхождении проверьте `status.conditionStatus` политики и регистрацию сервиса `prt-kyverno/iori-kyverno-svc`. Отказ по неподписанному образу проверяется отдельно по [матрице допуска](../../deploy/kyverno-admission/README.md#матрица-приёмки).
++
++До регистрации приёмка сверяет digest служебного образа из `release.json`, параметры издателя и квитанцию `prt-zot/iori-launch-publisher`. У worker при первом запуске, подключении значений, масштабировании и откате проверяются единственный init-контейнер `iori-launch-init`, адрес образа, фактический `imageID`, аргументы, монтирования и код завершения. Две проекции одного ServiceAccount с различными аудиториями доступны только этому init-контейнеру. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, установочных Job, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
+
+ ```sh
+@@ -317,7 +321,9 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+ ```
+
+-Для отдельной проверки своей [сборки Notes](cli.md#свой-образ-notes-из-git-или-oci) заранее выберите доступный в разрешённом реестре одиночный манифест Linux/amd64. Передайте его полную ссылку `REGISTRY:PORT/iori/imports/notes-ci@sha256:DIGEST` параметром `--notes-source` вместе с `--scenario notes`. Скрипт сверяет ответ импорта с приложением и дайджестом источника и передаёт опубликованный образ в `spec render notes --image` на всех трёх этапах. Выполните эту проверку отдельно от основной приёмки. В `all` всегда используется образ комплекта.
++Чтобы проверить и [свою сборку Notes](cli.md#свой-образ-notes-из-git-или-oci), добавьте `--notes-source "$IMAGE_REF"` к команде `--scenario all` при первом запуске. Возьмите полную ссылку `REGISTRY:PORT/iori/imports/notes-ci@sha256:DIGEST` из проектного CI. В разрешённом реестре должен быть доступен одиночный манифест Linux/amd64. После комплектного Notes программа зарегистрирует ещё одного пользователя, импортирует его образ и пройдёт тот же путь с новой базой и HTTPS-адресом. Проверка сохраняет список ранее подтверждённых маршрутов, баз и их UID до конца приёмки.
++
++Для отдельного прогона на чистом стенде укажите `--scenario notes --notes-source "$IMAGE_REF"`. В обоих случаях программа сверяет ответ импорта с приложением и digest источника и передаёт опубликованный образ в `spec render notes --image` на всех трёх этапах.
+
+-В поставке v78 режим `all` выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update`, `revocation`, `database` и `notes`. Для каждого сценария используется новый пользователь. Между проверками программа хранит адреса подтверждённых web-приложений и идентификаторы уже проверенных кластеров PostgreSQL для сверки всех сертификатов. Для отдельной проверки укажите нужный сценарий вместо `all`. На чистом стенде не нужны дополнительные параметры. Для каждой ранее созданной пары HTTPS передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT`. Программа не принимает неизвестные базы и сертификаты за свои.
++В поставке v79 режим `all` без дополнительных параметров выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update`, `revocation`, `database` и `notes`. Для каждого сценария используется новый пользователь. Между проверками программа хранит адреса подтверждённых web-приложений и идентификаторы уже проверенных кластеров PostgreSQL для сверки всех сертификатов. Для отдельной проверки укажите нужный сценарий вместо `all`. На чистом стенде не нужны дополнительные параметры. Для каждой ранее созданной пары HTTPS передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT`. Программа не принимает неизвестные базы и сертификаты за свои.
+
+ В сценарии `worker` из текущего дерева новый пользователь сверяет три входа, находит личный аккаунт и создаёт отдельный проект `iori-worker-smoke`. Проверяются чтение `project status`, повтор с исходным журналом и отсутствие второго проекта. Затем приёмка по ID сверяет выдачи читателю регистрации и контроллеру, запускает приложение в новом проекте и проверяет `get apps`, `get envs` и `describe env` на той же готовой ревизии. Порядок для самостоятельной проверки приведён в [руководстве консоли](cli.md#работа-через-iori-admin-0). Исполняйте приёмку из проверяемого комплекта. Ранее собранные архивы сохраняют свои сценарии.
+@@ -359,5 +365,5 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+ Для каждой web-ревизии приёмка также ждёт выдачи сертификата. Она сверяет Issuer, Certificate, одобренный CertificateRequest и сертификат, который возвращает Envoy. До подключения проверяются актуальные поколения Gateway и HTTPRoute, порт Service и готовый EndpointSlice для того же Pod, который ответил на приватную пробу. При ожидании выводятся этап и оставшееся время. Перед контрольной парой запросов проверяется, что Envoy уже отдаёт ожидаемый ответ текущей ревизии по HTTPS с выданным сертификатом. Оба последующих независимых соединения к Service на 443 должны вернуть HTTP 200 и точное тело ревизии. Затем пользователь внутри `admin` выполняет `web check --env ENVIRONMENT_ID` с собственными правами. Проверяются точный URL пробы, ревизия и код ответа. Это адрес внутри Kind. Внешний DNS и доступ извне здесь не проверяются.
+
+-Третий (`--scenario promote`) регистрирует второе окружение, проверяет каталоги, `spec history`, `spec show` и `status --watch`. После `promote` проверяются готовность обеих выкладок и совпадение дайджестов спецификаций. Заказ БД и задания требуют отдельных проверок.
++Третий (`--scenario promote`) резервирует `production` и удаляет этот черновик по ID с `--if-revision 0`. Затем резервирует то же имя с новым журналом, проверяет смену ID и регистрирует новое окружение. Повтор удаления по прежнему ID и чтение операции должны вернуть исходную квитанцию. После назначения контроллера проверяются оба действующих окружения в каталоге, `spec history`, `spec show` и `status --watch`. После `promote` проверяются готовность обеих выкладок и совпадение дайджестов спецификаций. Заказ БД и задания требуют отдельных проверок.
+
+ Четвёртый сценарий (`catalog`) проверяет Secret и Config в новом окружении до первой выкладки. Для каждого объекта он проверяет регистрацию в Kaname, выдачу прав сервисной учётной записи, обновление, список и чтение, отзыв прав и удаление. После обновления проверяются явная версия 1 Secret и текущая версия 2 Config. После защищённой записи файла CLI возвращает метаданные, по которым сценарий сверяет идентификатор объекта, версию и имена ключей. Аудит должен содержать идентификаторы операций создания, обновления и удаления. Значения читаются в отдельные файлы сеанса без вывода в журнал.
+@@ -392,5 +398,5 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
  В профиле Kind v78 включены `databaseOrder.nativeRuntime`, `databaseOrder.managedQualification` и `databaseOrder.kindWriterFence`. Восьмой сценарий `database` проверяет заказ и доступ worker к PostgreSQL. Девятый `notes` создаёт отдельное приложение и базу, сохраняет Job миграции во втором окружении до его назначения, согласует точную ревизию и проверяет завершение Job. Затем через HTTPS создаёт одну заметку, меняет версию конфигурации и откатывает приложение. Проверка требует ту же запись и тот же отпечаток содержимого, смену маркера `notes-v1 → notes-v2 → notes-v1` и прежний UID базы. После `all` обе базы остаются на стенде. Для отдельной проверки на чистом стенде используйте `--scenario database` или `--scenario notes`. [Самостоятельное развёртывание Notes](cli.md)
 
 -Новый пользователь создаёт заказ `notes-db`, читает его через `get databases` и `describe database/SOURCE_ID`, дожидается свежего ответа владельца и проверяет привязку Kaname по ID. Следующая ревизия получает две ссылки одной версии. Приёмка проверяет итоги запуска единственного init-контейнера, неизменность ServiceAccount, сетевое правило для primary, точное DNS-имя сертификата базы, готовность worker и свежие измерения CPU и памяти через `top`. Worker проверяет формат URL и CA и удаляет их из окружения перед запуском пробы. Запись и чтение прикладных данных требуют отдельной проверки с SQL-клиентом. [Повторить заказ в консоли](project-file.md#порядок-действий-в-консоли-admin)
@@ -174,24 +661,38 @@ index 8f52b4c9..3f5e6c78 100644
 
  По контракту первый запрос PostgreSQL может входить в первую декларацию. [Проверка перед назначением](../product/production/readiness.md#первый-заказ-в-пустом-окружении-в-v67) должна подтвердить регистрацию окружения и его родителей в Kaname, состояние основной БД, WAL и готовность провайдера. У приложения в этот момент может ещё не быть Pod и собственной роли PostgreSQL.
 diff --git a/docs/deployment/platform.md b/docs/deployment/platform.md
-index 0fcc56fa..64287115 100644
+index 0fcc56fa..cae9a7d8 100644
 --- a/docs/deployment/platform.md
 +++ b/docs/deployment/platform.md
-@@ -467,4 +467,6 @@ Iori резервирует шаг Plan только после того, как
+@@ -161,4 +161,13 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
+ Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
+
++После завершения сборки доверенный исполнитель сохраняет в `IORI_BUILD_METADATA` фактические `buildDefinition` и `runDetails` в формате SLSA Provenance v1. Укажите источник и точную Git-ревизию в `buildDefinition.resolvedDependencies`, фактические `buildType` и `externalParameters` и идентификатор исполнителя в `runDetails.builder.id`. Получите политику по независимому каналу. Заполнять сведения о запуске из политики запрещено.
++
++```bash
++python3 -IB scripts/release-evidence.py prepare-builder-inputs "$IORI_BUNDLE" "$IORI_BUILDER_INPUTS" \
++  --revision "$IORI_REVISION" --build-metadata "$IORI_BUILD_METADATA" --policy "$IORI_RELEASE_POLICY"
++```
++
++На Linux укажите новый каталог `IORI_BUILDER_INPUTS` вне проверяемого комплекта с существующим родительским каталогом. Исполнитель проверяет комплект и соответствие параметров политике, затем публикует каталог целиком без замены существующих файлов. В `builder-inputs.json` для каждого ключа `components` записаны `path` относительно комплекта, `sha256` и `statement` относительно каталога входов. На этом шаге формируются неподписанные заявления о сборке. До окончания подписи обеспечьте неизменность проверенных входов, сверьте каждый файл с его SHA-256 и передайте сборщику точные пути из описи. Метаданные и каждое заявление должны укладываться в 1 МиБ.
++
+ Повторите команду для каждого имени компонента в `IORI_COMPONENT`. `IORI_SUBJECT_FILE` указывает на исполняемый файл в `bin/` или файл OCI manifest из `oci/<компонент>/blobs/sha256/` по digest из паспорта. В `IORI_STATEMENT` передайте готовый Statement для этого файла. `IORI_BUILD_SIGNER` и `IORI_RELEASE_SIGNER` — ссылки на разные ключи в доверенном контуре.
+
+@@ -467,4 +476,6 @@ Iori резервирует шаг Plan только после того, как
  ### Внешний исполнитель Deployment D6
 
 +**Архивные форматы v11–v78.** Ниже до раздела об установке контроллера описан прежний протокол. В v79 отсутствуют отдельные процессы `iori-workload-effect-owner` и `iori-job-effect-owner`. В штатной установке `iori-controller` читает назначения из Iori API, ведёт журнал на PVC и исполняет Deployment и Job в своём цикле сверки. Сертификаты внешнего управляющего сервиса для этого не нужны. Состав работающей установки показан в [профиле контроллера](../../deploy/iori/files/kind/assignment-controller.yaml).
 +
  Внешний исполнитель описывает контракт площадки. Для него нужна поставка с непрерывной сверкой Deployment и отдельная база PostgreSQL с авторитетным primary, синхронной копией и владельцем WAL. `contracts/workload-fence.sql` задаёт схему, а логин `iori_workload_fence_runtime` получает `EXECUTE` на `pg_catalog.pg_control_system()`. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.
 
-@@ -504,5 +506,5 @@ Iori резервирует шаг Plan только после того, как
+@@ -504,5 +515,5 @@ Iori резервирует шаг Plan только после того, как
  ### Установить контроллер базового назначения
 
 -`iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. После открытия ограждений контроллер может применять обычные Deployment, запускать Job и первично публиковать HTTPS-пул через явно назначенных владельцев. Последующие переключения HTTPS-пула, trusted-build и подтверждение готовности приложения используют отдельные протоколы площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
 +`iori-controller` получает назначение и точную ревизию по приватному gRPC Iori. До работы с Kubernetes он проверяет границы назначения и состояние ограждений. Создание, обновление и повторный запуск Deployment и Job выполняются в цикле сверки. Для них нет сетевого `POST /v2/control`. Встроенный обработчик сверяет UID namespace, ServiceAccount и объекта Kubernetes при выполнении операции. Запуск API, SQL-мигратора и пользовательского контейнера не требует такого доступа. [Конфигурация](../../internal/apiconfig/assignment_controller.go) · [Deployment](../../internal/apiconfig/assignment_embedded_workload.go) · [Job](../../internal/apiconfig/assignment_native_job.go)
 
  В штатном Kind Deployment контроллера, проекции материалов, сетевой доступ и хранилище журнала создаёт закреплённый чарт. Контроллер читает профиль под `/var/run/iori/controller`. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон контроллера](../../deploy/iori/templates/assignment-controller.yaml)
-@@ -513,7 +515,7 @@ Iori резервирует шаг Plan только после того, как
+@@ -513,7 +524,7 @@ Iori резервирует шаг Plan только после того, как
  | `iori` | Точные `controllerId`, `accountId`, `privateAudience`, абсолютный `bearerFile` и `connection` с `origin`, `peerUri` и `tls` с полями `caFile`, `certificateFile` и `keyFile`. |
  | `proofs` | `audience` и `keys` с открытыми ключами Ed25519 в формате `runtime.assignmentProof`. Установите точные области `kind/targetId/fenced_at_owner` по составу ограждений. |
 -| `environments` | Для каждого окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId` и всех `owners` с `kind`, `targetId` и `control` в формате `iori.connection`. Выделите каждому владельцу отдельные origin и серверное и клиентское SPIFFE-удостоверения. |
@@ -201,7 +702,7 @@ index 0fcc56fa..64287115 100644
 +Владелец `kind: workloads` указывает `workloadComponentId` из утверждённой спецификации. Удалённый `control` отклоняется даже при наличии выданного клиентского сертификата. Контроллер сохраняет команду до вызова Kubernetes и при восстановлении сверяет её с текущим назначением. Старые шаблоны с отдельным исполнителем необходимо заменить штатным профилем. Для Job штатный чарт подставляет `installationWorkload.job.native` при `nativeJobs.enabled=true`. Прямое перечисление `kind: jobs` или внешнего `job.control` не поддерживается.
 
  Если подтверждение Deployment потерялось и незавершённая команда удерживает проверку ограждения, контроллер снова подтверждает ту же ревизию в Iori и передаёт владельцу сохранённую команду через `recover`. Владелец завершает только существующую запись журнала по наблюдаемому состоянию Kubernetes. Неопределённый результат удерживает проверку закрытой. Перед продолжением контроллер перечитывает всю группу владельцев. Обновляйте контроллер и владельца workloads совместно для этого протокола.
-@@ -903,5 +905,5 @@ API ограничивает чтение кандидатов сетевыми
+@@ -903,5 +914,5 @@ API ограничивает чтение кандидатов сетевыми
  ### Подготовить внешний журнал Job
 
 -Начиная с v12 пакет включает `iori-job-effect-owner`, `contracts/job-ledger.sql` и `contracts/job-outcomes.sql`. В v26 добавлен `contracts/job-fence-dispatch.sql`, в v27 добавлен `contracts/job-pod-attempts.sql`. [Порядок применения контрактов, настройка mTLS и регистрация webhook](job-effect-owner.md)
@@ -209,7 +710,7 @@ index 0fcc56fa..64287115 100644
 
  Для изолированной проверки журнала создайте отдельную PostgreSQL-базу UTF-8 с тем же типом подтверждения WAL, который применяет владелец эффектов. Администратор создаёт `iori_job_ledger_runtime` как ограниченную `NOLOGIN`-роль, выдаёт её отдельному login и разрешает вызов `pg_catalog.pg_control_system()` для снятия границы WAL. От имени владельца схемы примените SQL-файлы из проверенного пакета в порядке, указанном в инструкции владельца Job. Исполнитель подключается к primary под runtime-ролью с проверкой TLS. Резерв и закрытие имени между контроллерами должны использовать один этот журнал, включая предыдущие поколения. [Порядок применения SQL](job-effect-owner.md#подготовить-хранение-и-удостоверения)
 diff --git a/docs/deployment/project-file.md b/docs/deployment/project-file.md
-index 539be9a0..53aa5c8d 100644
+index 539be9a0..bc8451e2 100644
 --- a/docs/deployment/project-file.md
 +++ b/docs/deployment/project-file.md
 @@ -3,4 +3,6 @@
@@ -219,18 +720,54 @@ index 539be9a0..53aa5c8d 100644
 +
  ## Как устроено у других платформ
 
-@@ -27,5 +29,9 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
+@@ -17,4 +19,12 @@ Iori использует такие же явные связи через им
+ Пример — отдельный Go-модуль в монорепозитории. Сборщику нужен корень этого модуля с [Dockerfile](../../examples/config-secret-postgres/Dockerfile). Образ запускает `/iori-notes` под UID и GID 65532. Обычный запуск обслуживает HTTP. Job передаёт тому же файлу аргумент `migrate`. Из корня репозитория Iori можно получить его Git-дерево командой `git subtree split`. Укажите SHA коммита, где уже есть пример, и свой адрес `IMAGE_REPOSITORY`.
+
++Для Kind возьмите адрес сборочного Zot из [входов установки](openbao-kind.md#входы-установки). Укажите его в настройках доверенного CI. Исполнителю CI нужен прямой доступ по HTTPS к этому адресу. В штатном профиле это шлюз Docker-сети стенда.
++
++```bash
++IMAGE_REPOSITORY="$IORI_BOOTSTRAP_REGISTRY/iori/imports/notes-ci"
++```
++
++Соберите образ в шаге без прав публикации. Передайте каталог `image` с `image.oci.tar` и `receipt.json` в доверенный шаг публикации вместе с SHA поддерева.
++
+ ```bash
+ set -euo pipefail
+@@ -23,9 +33,32 @@ example_commit=$(git subtree split --prefix examples/config-secret-postgres "$IO
+ scripts/build-project-image.sh "$PWD" "$example_commit" \
+   "$IMAGE_REPOSITORY:$example_commit" "$build_dir/image"
++```
++
++Для записи в [сборочный Zot](../../deploy/kind-mvp/prerequisites/README.md) cert-manager выпускает клиентский сертификат `tls-iori-build-to-zot-client` с CN `iori-build`. Передайте только в доверенный шаг публикации том для чтения с тремя файлами. Пример использует точку монтирования `/run/iori/registry-tls`.
++
++| Файл | Что проецирует CI |
++| --- | --- |
++| `ca.crt` | Открытый CA сервера Zot `iori-staging-ca` из входов установки |
++| `client.cert` | `tls.crt` из `iori-build-client` в `prt-iori-release` |
++| `client.key` | `tls.key` из того же источника |
++
++Для проверки сервера нужен его собственный корень доверия. Клиентский сертификат выпускает отдельный CA. Не передавайте сборочному шагу доступ к этому тому, ключу подписи и токену Kubernetes. Для внешнего реестра с обычным TLS оставьте обе переменные `IORI_BUILD_REGISTRY_*` незаданными.
++
++Правила сети для шага публикации должны разрешать обращение к реестру только на указанный адрес и порт. Используйте прямой HTTPS-вход Zot с выделенным CA. Отключите зеркала, перенаправления и внешнюю службу входа в профиле клиента. Указывайте адрес реестра без схемы и пути. Клиентский сертификат даёт право записи в Zot. Подпись образа создаёт отдельный ключ `IORI_BUILD_SIGNER`.
++
++```bash
++set -euo pipefail
++export IORI_BUILD_REGISTRY_AUTHORITY="$IORI_BOOTSTRAP_REGISTRY"
++export IORI_BUILD_REGISTRY_TLS_DIR=/run/iori/registry-tls
+ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit" \
+   "$IMAGE_REPOSITORY:$example_commit" "$IORI_BUILD_SIGNER" "$IORI_BUILD_PUBLIC_KEY")
++printf '%s\n' "$IMAGE_REF"
  ```
 
 -Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. В профиле с прямым доступом к реестру передайте выданный `IMAGE_REF` в декларацию. В Kind опубликуйте в `IMAGE_REPOSITORY=REGISTRY:PORT/iori/imports/notes-ci` разрешённого реестра сборки. В консоли `admin` передайте `IMAGE_REF` в `image import --source IMAGE_REF -o json`, затем используйте поле `image` из ответа для [всех трёх этапов Notes](cli.md#свой-образ-notes-из-git-или-oci). Для профиля `trusted-build` дополнительно требуется аттестация происхождения. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
 +Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. Для профиля `trusted-build` дополнительно требуется аттестация происхождения. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
 +
-+Для Kind укажите `IMAGE_REPOSITORY="$IORI_BOOTSTRAP_REGISTRY/iori/imports/notes-ci"`, взяв адрес разрешённого реестра из входов установки. Проектный CI публикует в нём одиночный OCI-манифест Linux/amd64. После выбора приложения в `admin` подставьте `IMAGE_REF` из CI в `image import --source IMAGE_REF -o json`. Если OCI уже опубликован, начните с импорта его ссылки по digest. Передайте поле `image` из ответа как `--image` на всех трёх этапах Notes, начиная с `order` в пустом окружении. [Входы установки Kind](openbao-kind.md#входы-установки) · [Свой образ Notes в консоли `admin`](cli.md#свой-образ-notes-из-git-или-oci)
++Ожидайте ссылку вида `172.18.0.1:30555/iori/imports/notes-ci@sha256:…`. Сверьте digest с полем `digest` в `receipt.json` и сохраните оба SHA Git. При несовпадении `IORI_BUILD_REGISTRY_AUTHORITY` с адресом и портом из `IMAGE_REPOSITORY` проверьте входы шага публикации. Для Kind нужен одиночный OCI-манифест Linux/amd64. После выбора приложения в `admin` подставьте `IMAGE_REF` из CI в `image import --source IMAGE_REF -o json`. Если OCI уже опубликован, начните с импорта его ссылки по digest. Передайте поле `image` из ответа как `--image` на всех трёх этапах Notes, начиная с `order` в пустом окружении. [Входы установки Kind](openbao-kind.md#входы-установки) · [Свой образ Notes в консоли `admin`](cli.md#свой-образ-notes-из-git-или-oci)
 +
 +Профиль с прямым доступом к реестру принимает `IMAGE_REF` из CI в декларации. Токен приложения, пароль PostgreSQL и CA предоставляются при запуске.
 
  По умолчанию сборщик подписывает digest ключом издателя и проверяет подпись тем же закреплённым открытым ключом, который получает Kyverno. Для площадки с собственным контуром Sigstore задайте оба пути `IORI_IMAGE_SIGNING_CONFIG` и `IORI_IMAGE_TRUSTED_ROOT`. Эта пара добавляет проверки площадки при подписи и проверке опубликованного артефакта. [Настройка собственного контура Sigstore](https://docs.sigstore.dev/cosign/system_config/custom_components/)
-@@ -70,13 +76,13 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
+@@ -70,13 +103,13 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
  Для PostgreSQL выбран CloudNativePG `v1.31.0`. Он поддерживает декларативные `Cluster`, `Database` и `DatabaseRole`, стабильный endpoint записи, failover, TLS, PgBouncer и восстановление через резервные копии и WAL. Альтернатива Percona также поддерживает failover и PITR с pgBackRest. Для этого сценария решающими стали декларативные роли и БД в CNPG и понятные отдельные профили подключения. [Релиз CNPG](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0) · [Документация CNPG](https://cloudnative-pg.io/docs/1.31/) · [Percona PostgreSQL Operator](https://docs.percona.com/percona-operator-for-postgresql/latest/features.html)
 
 -### Порядок действий в консоли admin
@@ -248,7 +785,7 @@ index 539be9a0..53aa5c8d 100644
 +  - id: db-check
      class: postgres-small
  components:
-@@ -88,10 +94,10 @@ components:
+@@ -88,10 +121,10 @@ components:
      args: {values: ["3600"]}
  .
 -spec validate --env ENV_ID --spec order.yaml
@@ -262,12 +799,11 @@ index 539be9a0..53aa5c8d 100644
 +Продолжайте только при `valid: true` и успешной записи. Сохраните номер ревизии как `ORDER_REVISION`. В результате `get` найдите строку с `REQUEST ID` равным `db-check` и классом `postgres-small`. Скопируйте `SOURCE ID` целиком, включая префикс `db-`. Для добавления заявки Kaname проверяет право `requestdatabase` именно на это окружение. Сохраняйте все принятые заявки при каждой замене декларации.
 
  ```text
-@@ -136,22 +142,7 @@ top env/ENV_ID --resources
+@@ -136,22 +169,7 @@ top env/ENV_ID --resources
  Для клиентского соединения с PostgreSQL используется общий корень OpenBao. Контроллер заказывает в `prt-cnpg` сертификат через namespaced Issuer `bao-iori-cnpg-tenant-server`. cert-manager выпускает серверный сертификат для одного имени `CLUSTER-rw.prt-cnpg.svc`. CNPG использует публичную цепочку из `iori-cnpg-server-ca` и свой Secret `CLUSTER-server-tls`. Пароль приложения и закрытые ключи отсутствуют в декларации. Клиент проверяет цепочку и имя сервиса с `sslmode=verify-full`.
 
 -## Подать значения и выполнить деплой
-+## Рабочая декларация Notes
-
+-
 -Подготовьте `CONFIG_VALUES` и `SECRET_VALUES` как защищённые JSON-файлы вне репозитория. Config содержит строковый ключ `marker`. Secret содержит случайный токен в `write_token`. Возьмите точные ID и версии из квитанций и дождитесь подтверждения регистрации.
 -
 -```bash
@@ -276,7 +812,8 @@ index 539be9a0..53aa5c8d 100644
 -```
 -
 -Пример [«Заметки»](../../examples/config-secret-postgres/README.md#миграция-из-образа-приложения) содержит отдельную команду `notes migrate` в образе приложения. Она подготавливает таблицу и индекс от имени краткосрочного миграционного логина. В рабочем процессе роль `iori_example_app` имеет только `SELECT` и `INSERT` на таблицу заметок. Перед запуском HTTP-компонента требуется успешное завершение миграции. Самостоятельный запуск через Kind пока требует подтверждения выдачи и отзыва миграционного доступа. Для отдельной базы разработки используйте локальный вариант из инструкции примера.
--
++## Рабочая декларация Notes
+
 -В копии `iori.yaml` укажите `IMAGE_REF` и точные ссылки. Для управляемого HTTPS в Kind сохраните один активный компонент `app` с типом `web` и без поля `route`. Параметры входящего HTTPS контроллер сверяет [через API](openbao-bootstrap-calls.md#когда-контроллер-https-меняет-openbao). `APP_MARKER` берёт `marker` из Config, `APP_WRITE_TOKEN` берёт `write_token` из Secret. Обе привязки базы используют одну опубликованную версию с ключами `dsn` и `ca`. Значения передаются процессу через штатный launcher.
 -
 -```bash
@@ -311,16 +848,22 @@ index 997d53a1..bb16e10a 100644
  1. Проверьте штатный и частичный профили с [тестами полномочий](../../../scripts/test-kind-state-ownership.py). API, SQL-мигратор, сервер Kaname и мигратор модели не получают токен для чтения объектов Kubernetes. В общем Pod проверяйте каждый контейнер отдельно. У прокси с проверкой личности допускается только требуемый для неё доступ TokenReview.
  2. Проверьте исходники и образ Kaname по [закреплённым патчам](../../../scripts/test-kind-kaname-oci.py). Подтвердите по аудиту OpenBao, что при запуске сервера не было запросов чтения ключа почтовых кодов от Kaname. Затем пройдите регистрацию, доставку и подтверждение кода. При недоступном ключе код не должен быть выдан. Не сохраняйте значения ключей и токенов в протоколе.
 diff --git a/docs/product/production/readiness.md b/docs/product/production/readiness.md
-index eef7aa58..9b0518d9 100644
+index eef7aa58..b6d84d11 100644
 --- a/docs/product/production/readiness.md
 +++ b/docs/product/production/readiness.md
-@@ -3,4 +3,6 @@
- **Выпуск закрыт.** На 21 декабря 2026 года последний чистый Kind с `9303d6ff` прошёл первые семь из одиннадцати установок. Готовы 18 Pod без перезапусков, 29 Certificate и 29 Bundle. Установка остановлена до релиза Kyverno. До Kaname, Iori и нового пользовательского сеанса на этом стенде ещё не дошли. Эти результаты относятся только к `9303d6ff`.
+@@ -1,5 +1,11 @@
+ # Готовность Iori к разработке и выпуску
 
-+Промежуточный `0d056ef2` прошёл 392 проверки архивов. Две сборки с пустыми кешами совпали с исходным комплектом из 578 файлов. Бинарный файл Notes, собранный из отдельного дерева Git, совпал с файлом из OCI комплекта. Внешние HTTP-исполнители Job и Deployment в этом архиве не отвечали требованиям к управлению кластером. Для v79 предстоит повторная приёмка на одном коммите.
+-**Выпуск закрыт.** На 21 декабря 2026 года последний чистый Kind с `9303d6ff` прошёл первые семь из одиннадцати установок. Готовы 18 Pod без перезапусков, 29 Certificate и 29 Bundle. Установка остановлена до релиза Kyverno. До Kaname, Iori и нового пользовательского сеанса на этом стенде ещё не дошли. Эти результаты относятся только к `9303d6ff`.
++**Выпуск закрыт.** На 21 декабря 2026 года [чистый Kind с `cbf0f05f`](evidence/cbf0f05f/installation.json) прошёл 2 из 11 установок. Готовы cert-manager и trust-manager. При создании политики `bao-iori-controller-database-provider-server` контроллер потерял связь с OpenBao. Публикация каталога CA не завершилась, повторная сверка отклонила незавершённое состояние Shamir. Через 10 минут Helm завершил третью установку с ошибкой. Kyverno, Kaname, Iori и пользовательские сценарии на этом стенде ещё не проверялись.
 +
- Для `f5f727e4` две повторные сборки с пустым кешем компилятора побайтово совпали с исходным архивом из 577 файлов по описи. Пройдены 392 теста упаковки. [Независимая проверка](reviews.md#проверка-запуска-kaname-и-отдельных-профилей-postgresql) выявила дополнительные проверки инфраструктуры при старте. После их удаления нужны новая сборка, чистая установка всех релизов и приёмка из Pod `admin` на том же коммите. Критерии проверки приведены в [плане](quality.md#проверка-границы-между-приложением-и-контроллером).
++[CI](https://github.com/PRO-Robotech/iori/actions/runs/50868904292) подтвердил воспроизводимость архива `cbf0f05f` и [восемь образов в Docker Hub](evidence/cbf0f05f/ci.json), включая launcher и Notes. Локально пройдены 395 тестов комплекта. Подписи для 18 компонентов и индекса проверены с двумя тестовыми ключами. Подтверждение владельца выпуска отсутствует. В расширенном прогоне Go с нативным OpenBao упал `TestNativeOpenBaoVaultProof` при обращении к JWT-конфигурации. Для следующего кандидата нужны повтор всех проверок и новая установка на пустом Kind.
++
++Чистый Kind с `9303d6ff` прошёл первые семь из одиннадцати установок. Готовы 18 Pod без перезапусков, 29 Certificate и 29 Bundle. Установка остановлена до релиза Kyverno. До Kaname, Iori и нового пользовательского сеанса на этом стенде ещё не дошли. Эти результаты относятся только к `9303d6ff`.
++
++Промежуточный `0d056ef2` прошёл 392 проверки архивов. Две сборки с пустыми кешами совпали с исходным комплектом из 578 файлов. Бинарный файл Notes, собранный из отдельного дерева Git, совпал с файлом из OCI комплекта. Внешние HTTP-исполнители Job и Deployment в этом архиве не отвечали требованиям к управлению кластером. Для v79 предстоит повторная приёмка на одном коммите.
 
+ Для `f5f727e4` две повторные сборки с пустым кешем компилятора побайтово совпали с исходным архивом из 577 файлов по описи. Пройдены 392 теста упаковки. [Независимая проверка](reviews.md#проверка-запуска-kaname-и-отдельных-профилей-postgresql) выявила дополнительные проверки инфраструктуры при старте. После их удаления нужны новая сборка, чистая установка всех релизов и приёмка из Pod `admin` на том же коммите. Критерии проверки приведены в [плане](quality.md#проверка-границы-между-приложением-и-контроллером).
 diff --git a/docs/product/production/reviews.md b/docs/product/production/reviews.md
 index 62fe2db9..defcb40a 100644
 --- a/docs/product/production/reviews.md
@@ -375,6 +918,150 @@ index 4efb544d..5b37780c 100644
 +Завершите управляемую миграцию и примените рабочую декларацию в исходном окружении. Для проверки ниже возьмите ID этого окружения из квитанции `apply`. [Порядок запуска Notes в CLI](../../docs/deployment/cli.md#notes-с-postgresql-из-консоли-admin)
 
  В штатном профиле Kind компонент `app` с типом `web` получает внутренний HTTPS-адрес автоматически. В YAML поле `route` должно отсутствовать. TLS выпускает cert-manager через OpenBao. Дождитесь готовности ревизии и проверьте адрес командой `describe env/ENVIRONMENT_ID`.
+diff --git a/scripts/publish-project-image.sh b/scripts/publish-project-image.sh
+index 11b0676a..96aced24 100755
+--- a/scripts/publish-project-image.sh
++++ b/scripts/publish-project-image.sh
+@@ -13,4 +13,12 @@ fail() {
+ }
+
++check_oras_registry_tls() {
++    local help
++    if ! help=$(oras "$@" --help 2>/dev/null) ||
++        [[ $help != *--ca-file* || $help != *--cert-file* || $help != *--key-file* ]]; then
++        fail 2 "ORAS $* must support --ca-file, --cert-file, and --key-file for trusted-build with registry mTLS"
++    fi
++}
++
+ if [[ $# -ne 5 || ! ${2:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || -z ${4:-} || -z ${5:-} ]]; then
+     fail 2 "Usage: $0 BUILD_DIRECTORY EXACT_COMMIT_SHA IMAGE_TAG SIGNING_KEY_REF PUBLIC_KEY_FILE"
+@@ -30,4 +38,30 @@ for tool in python3 skopeo cosign sha256sum; do
+ done
+
++registry_tls_authority=${IORI_BUILD_REGISTRY_AUTHORITY:-}
++skopeo_registry_options=()
++cosign_registry_options=()
++oras_registry_options=()
++if [[ -v IORI_BUILD_REGISTRY_TLS_DIR || -v IORI_BUILD_REGISTRY_AUTHORITY ]]; then
++    registry_tls_dir=${IORI_BUILD_REGISTRY_TLS_DIR:-}
++    if [[ -z $registry_tls_dir || -z $registry_tls_authority ]]; then
++        fail 2 "Set both IORI_BUILD_REGISTRY_TLS_DIR and IORI_BUILD_REGISTRY_AUTHORITY for registry mTLS"
++    fi
++    if [[ ! -d $registry_tls_dir || ! -r $registry_tls_dir || ! -x $registry_tls_dir ]] ||
++        ! registry_tls_dir=$(cd -- "$registry_tls_dir" 2>/dev/null && pwd -P); then
++        fail 2 "IORI_BUILD_REGISTRY_TLS_DIR must be a readable, searchable directory"
++    fi
++    ca_file="$registry_tls_dir/ca.crt"
++    cert_file="$registry_tls_dir/client.cert"
++    key_file="$registry_tls_dir/client.key"
++    for file in "$ca_file" "$cert_file" "$key_file"; do
++        if [[ ! -f $file || ! -r $file || ! -s $file ]]; then
++            fail 2 "IORI_BUILD_REGISTRY_TLS_DIR requires readable, nonempty ca.crt, client.cert, and client.key files"
++        fi
++    done
++    skopeo_registry_options=(--dest-tls-verify=true --dest-cert-dir "$registry_tls_dir")
++    cosign_registry_options=(--registry-cacert "$ca_file" --registry-client-cert "$cert_file" --registry-client-key "$key_file")
++    oras_registry_options=(--ca-file "$ca_file" --cert-file "$cert_file" --key-file "$key_file")
++fi
++
+ profile=${IORI_IMAGE_ADMISSION_PROFILE-base}
+ statement=${IORI_IMAGE_BUILD_STATEMENT:-}
+@@ -53,5 +87,5 @@ if [[ -n $signing_config || -n $trusted_root ]] &&
+ fi
+
+-if ! digest=$(python3 - "$build/receipt.json" "$revision" "$image" \
++if ! digest=$(python3 - "$build/receipt.json" "$revision" "$image" "$registry_tls_authority" \
+     "$profile" "$statement" "$build_policy" "$work" <<'PY'
+ import json
+@@ -61,5 +95,5 @@ import sys
+ from urllib.parse import urlsplit
+
+-receipt_path, revision, image, profile, statement_path, policy_path, work = sys.argv[1:]
++receipt_path, revision, image, tls_authority, profile, statement_path, policy_path, work = sys.argv[1:]
+ repository, separator, tag = image.rpartition(":")
+ registry, slash, repository_path = repository.partition("/")
+@@ -71,4 +105,16 @@ if (not separator or not slash or not host.hostname or host.username is not None
+         or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag)):
+     sys.exit("Use an explicitly tagged OCI image with a registry hostname")
++if tls_authority:
++    if tls_authority != registry:
++        sys.exit("IORI_BUILD_REGISTRY_AUTHORITY must exactly match the destination registry host and port")
++    # The OCI clients rewrite these aliases to different registry hosts.
++    if (registry in ("docker.io", "index.docker.io")
++            or not re.fullmatch(r"(?:[a-zA-Z0-9][a-zA-Z0-9.-]*|\[[a-fA-F0-9:.]+\])(?::[0-9]{1,5})?", registry)):
++        sys.exit("Registry mTLS requires a direct destination registry authority")
++    try:
++        if host.port == 0:
++            raise ValueError("zero port")
++    except ValueError:
++        sys.exit("Registry mTLS requires a valid destination registry port")
+
+ def unique_object(pairs):
+@@ -148,4 +194,14 @@ PY
+ fi
+
++# Admission resolves signature referrers in the subject's own repository.
++unset COSIGN_REPOSITORY
++
++if [[ $profile == trusted-build && -n $registry_tls_authority ]]; then
++    check_oras_registry_tls attach
++    check_oras_registry_tls discover
++    check_oras_registry_tls manifest fetch
++    check_oras_registry_tls blob fetch
++fi
++
+ archive="oci-archive:$build/image.oci.tar"
+ skopeo_platform=(skopeo --override-os linux --override-arch amd64)
+@@ -158,6 +214,4 @@ if [[ $digest != "sha256:${archive_hash%% *}" ]]; then
+ fi
+
+-# Admission resolves signature referrers in the subject's own repository.
+-unset COSIGN_REPOSITORY
+ verify_options=()
+ if [[ -z $signing_config ]]; then
+@@ -187,5 +241,6 @@ verify_options=(--trusted-root "$trusted_root" "${verify_options[@]}")
+
+ copied_digest="$work/copied-digest"
+-if ! "${skopeo_platform[@]}" copy --preserve-digests --digestfile "$copied_digest" "$archive" "docker://$image" >&2; then
++if ! "${skopeo_platform[@]}" copy --preserve-digests --digestfile "$copied_digest" \
++    "${skopeo_registry_options[@]}" "$archive" "docker://$image" >&2; then
+     fail 4 "Could not publish the OCI image"
+ fi
+@@ -195,8 +250,8 @@ fi
+
+ subject="${image%:*}@$digest"
+-if ! cosign sign --yes --key "$signing_key" "${sign_options[@]}" "$subject" >&2; then
++if ! cosign sign --yes --key "$signing_key" "${sign_options[@]}" "${cosign_registry_options[@]}" "$subject" >&2; then
+     fail 5 "Could not sign the published OCI image"
+ fi
+-if ! cosign verify --key "$public_key" "${verify_options[@]}" "$subject" >/dev/null; then
++if ! cosign verify --key "$public_key" "${verify_options[@]}" "${cosign_registry_options[@]}" "$subject" >/dev/null; then
+     fail 6 "Could not verify the published OCI image signature"
+ fi
+@@ -219,4 +274,5 @@ if [[ $profile == trusted-build ]]; then
+         cd -- "$work"
+         oras attach --distribution-spec v1.1-referrers-api --artifact-type "$bundle_media_type" \
++            "${oras_registry_options[@]}" \
+             --annotation dev.sigstore.bundle.content=dsse-envelope \
+             --annotation "dev.sigstore.bundle.predicateType=$provenance_type" \
+@@ -232,6 +288,7 @@ if [[ $profile == trusted-build ]]; then
+     repository=${subject%@*}
+     if ! oras discover --distribution-spec v1.1-referrers-api --artifact-type "$bundle_media_type" \
+-            --format json --depth 1 "$subject" > "$work/referrers.json" ||
+-        ! oras manifest fetch --output "$work/remote-referrer.json" "$repository@$referrer_digest" >&2 ||
++            "${oras_registry_options[@]}" --format json --depth 1 "$subject" > "$work/referrers.json" ||
++        ! oras manifest fetch "${oras_registry_options[@]}" \
++            --output "$work/remote-referrer.json" "$repository@$referrer_digest" >&2 ||
+         ! cmp -s -- "$work/referrer.json" "$work/remote-referrer.json"; then
+         fail 6 "Could not read back the published provenance referrer"
+@@ -259,5 +316,6 @@ PY
+         fail 6 "Could not verify the published provenance link"
+     fi
+-    if ! oras blob fetch --output "$work/remote-provenance.bundle.json" "$repository@$bundle_digest" >&2 ||
++    if ! oras blob fetch "${oras_registry_options[@]}" \
++            --output "$work/remote-provenance.bundle.json" "$repository@$bundle_digest" >&2 ||
+         ! cmp -s -- "$bundle" "$work/remote-provenance.bundle.json" ||
+         ! "${verify_statement[@]}" --bundle "$work/remote-provenance.bundle.json" "$work/image-manifest.json" >/dev/null; then
 diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
 index 0b07d443..3b334960 100644
 --- a/scripts/render-release-components.py

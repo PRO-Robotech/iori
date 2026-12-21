@@ -110,6 +110,7 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	migration := copyMigrationFixture(t)
 	var sourceMode string
 	profile, signIn := configureFirstDeploymentAdmin(t, f, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodGet && r.URL.Path == "/iori/v1/applications" {
@@ -170,6 +171,8 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 				fmt.Fprint(w, `{"code":7,"message":"private-server-error","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"FORBIDDEN_ACTION"}]}`)
 			case "changed":
 				fmt.Fprint(w, copyFixtureSnapshot(5, changedHistory))
+			case "migration":
+				fmt.Fprint(w, copyFixtureSnapshot(5, migration))
 			default:
 				fmt.Fprint(w, copyFixtureSnapshot(5, history))
 			}
@@ -190,6 +193,7 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 		return f.count[stage]
 	}
 	root := protectedFixtureDir(t)
+	copyMigrationConnections(t, filepath.Join(root, "migration.json"), copyTargetDatabaseEnv, copyTargetDatabase, copyTargetRegistration, "independent-run")
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
 	var out, diag bytes.Buffer
 	assertOutput := func(stdout, stderr string) {
@@ -197,7 +201,8 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 		if (stdout == "" && out.Len() != 0) || !strings.Contains(out.String(), stdout) || !strings.Contains(diag.String(), stderr) {
 			t.Fatalf("wanted %q / %q and received %q / %q", stdout, stderr, &out, &diag)
 		}
-		for _, private := range []string{firstApplyTestArg, firstApplyTestCAS, "private-server-error", f.primary, f.registration} {
+		for _, private := range []string{firstApplyTestArg, firstApplyTestCAS, "private-server-error", f.primary, f.registration,
+			copySourceDatabaseEnv, copyTargetDatabaseEnv, copySourceDatabase, copyTargetDatabase, copySourceRegistration, copyTargetRegistration, copyPrivateArg} {
 			if private != "" && (strings.Contains(out.String(), private) || strings.Contains(diag.String(), private)) {
 				t.Fatal("the copy exposed private input")
 			}
@@ -237,6 +242,19 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 			if count("otherAppLookup") != 1 || count("sourceRevision") != 0 {
 				t.Fatal("copy app searched the current application instead of the specified parent")
 			}
+			setSource("migration")
+			return firstCopyTestCommand + choices + " --connections migration.json --plan\n"
+		},
+		func() string {
+			assertOutput("", "explicit databaseMigration in --connections")
+			return firstCopyTestCommand + choices + " --connections migration.json --confirm-grant " + strings.Repeat("a", 64) + "\n"
+		},
+		func() string {
+			assertOutput("", "obtain a new database migration approval")
+			if count("reserve") != 0 || count("grant") != 0 || count("assign") != 0 || count("replace") != 0 {
+				t.Fatal("first copy attempted a mutation for a migration Job")
+			}
+			setSource("")
 			return namedCopy + " --plan\n"
 		},
 		func() string {
@@ -315,7 +333,7 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 	if code := adminSession(ctx, root, profile, &script, &out, &diag); code != 0 {
 		t.Fatalf("admin copy ended with exit %d", code)
 	}
-	for stage, want := range map[string]int{"sourceLookup": 3, "sourceRevision": 10, "reserve": 2, "grant": 2, "register": 1, "assign": 2, "replace": 2, "status": 2} {
+	for stage, want := range map[string]int{"sourceLookup": 3, "sourceRevision": 12, "reserve": 2, "grant": 2, "register": 1, "assign": 2, "replace": 2, "status": 2} {
 		if got := count(stage); got != want {
 			t.Errorf("%s made %d requests, want %d", stage, got, want)
 		}
