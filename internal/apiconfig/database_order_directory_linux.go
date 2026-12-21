@@ -148,7 +148,7 @@ func (s *databaseDirectorySnapshot) reader(base *pgxpool.Config, pair dborderown
 			}
 		}
 		// Detect a role that was dropped and recreated under the same name.
-		// OpenMetadataReader separately verifies privileges and scope_matches.
+		// The transaction authorizes the current enrollment for this scope.
 		const query = "SELECT session_user = $1::name AND current_user = session_user " +
 			"AND NOT pg_catalog.pg_is_in_recovery() AND EXISTS (SELECT FROM pg_catalog.pg_roles " +
 			"WHERE rolname = session_user AND oid = $2::oid AND rolcanlogin)"

@@ -30,6 +30,9 @@ type CNPGQualificationStateConfig struct {
 	Targets                 TargetReader
 	ReadProfile             ReadCNPGQualificationProfile
 	ReadServerTLSSecretUID  func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+	// The issuer receives a signed observation bound to its current SQL
+	// result. Only the controller can read native metadata or frozen plans.
+	PublishedServerTLS func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder, dborderowner.QualificationOrder) (string, error)
 	// The SQL directory's confirmed assignment bounds the qualification
 	// reader and is rechecked after each independent state snapshot.
 	ConfirmAssignment func(context.Context) error
@@ -41,6 +44,7 @@ type CNPGQualificationStateReader struct {
 	target    orderTarget
 	readOrder func(context.Context, dborderowner.EffectOrder) (dborderowner.QualificationOrder, error)
 	registry  *dborderowner.QualificationReader
+	published *dborderowner.PublishedQualificationReader
 }
 
 // OpenCNPGQualificationState binds the live controller and native profile to a
@@ -52,6 +56,16 @@ func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, w
 	if err != nil {
 		return nil, err
 	}
+	if cfg.PublishedServerTLS != nil {
+		if cfg.ReadServerTLSSecretUID != nil || cfg.ConfirmAssignment == nil {
+			return nil, dborderowner.ErrDenied
+		}
+		issuer, err := dborderowner.OpenPublishedQualificationReader(ctx, database, cfg.Namespace.Scope, wal)
+		if err != nil {
+			return nil, err
+		}
+		return &CNPGQualificationStateReader{config: cfg, target: target, published: issuer}, nil
+	}
 	registry, err := dborderowner.OpenQualificationReader(ctx, database, cfg.Namespace.Scope, wal)
 	if err != nil {
 		return nil, err
@@ -59,7 +73,13 @@ func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, w
 	return &CNPGQualificationStateReader{config: cfg, target: target, readOrder: registry.Read, registry: registry}, nil
 }
 
-func (r *CNPGQualificationStateReader) Close() { r.registry.Close() }
+func (r *CNPGQualificationStateReader) Close() {
+	if r.published != nil {
+		r.published.Close()
+		return
+	}
+	r.registry.Close()
+}
 
 // ReadFrozenPlan uses the same exact-scope read-only session and independent
 // WAL confirmation as qualification state.
@@ -105,7 +125,7 @@ func (r *CNPGQualificationStateReader) ReadForMaterialGrant(ctx context.Context,
 
 func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderowner.EffectOrder, grantProfile *dbordereffect.CNPGOrderPlanProfile) (dbordereffect.CNPGQualificationState, error) {
 	var state dbordereffect.CNPGQualificationState
-	if r == nil || r.readOrder == nil || ctx == nil || ctx.Err() != nil {
+	if r == nil || (r.readOrder == nil) == (r.published == nil) || ctx == nil || ctx.Err() != nil {
 		return state, dborderowner.ErrUnavailable
 	}
 	cfg := r.config
@@ -144,7 +164,23 @@ func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderow
 	if !slices.Contains(latest, current) {
 		return state, dborderowner.ErrDenied
 	}
-	qualification, err := r.readOrder(ctx, order)
+	var qualification dborderowner.QualificationOrder
+	var tlsSecretUID string
+	if r.published != nil {
+		if grantProfile != nil || profile.AccountCA == (dbordereffect.CNPGAccountCAEnrollment{}) || cfg.PublishedServerTLS == nil {
+			return state, dborderowner.ErrDenied
+		}
+		qualification, err = r.published.ReadOpen(ctx, order, func(read context.Context, candidate dborderowner.QualificationOrder) error {
+			if sourceOrder(candidate.Accepted.Admission) != current {
+				return dborderowner.ErrDenied
+			}
+			var proofErr error
+			tlsSecretUID, proofErr = cfg.PublishedServerTLS(read, profile, order, candidate)
+			return proofErr
+		})
+	} else {
+		qualification, err = r.readOrder(ctx, order)
+	}
 	if err != nil {
 		return state, err
 	}
@@ -155,17 +191,18 @@ func (r *CNPGQualificationStateReader) read(ctx context.Context, order dborderow
 	if sourceOrder(accepted.Admission) != current || accepted.AttemptID != order.AttemptID || accepted.DecisionID != order.DecisionID {
 		return state, dborderowner.ErrDenied
 	}
-	var tlsSecretUID string
 	if grantProfile == nil && !qualification.Closed && profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
-		if cfg.ReadServerTLSSecretUID == nil {
-			return state, dborderowner.ErrUnavailable
-		}
-		tlsSecretUID, err = cfg.ReadServerTLSSecretUID(ctx, profile, order)
-		if ctx.Err() != nil {
-			return state, dborderowner.ErrUnavailable
-		}
-		if err != nil {
-			return state, safeError(err)
+		if r.published == nil {
+			if cfg.ReadServerTLSSecretUID == nil {
+				return state, dborderowner.ErrUnavailable
+			}
+			tlsSecretUID, err = cfg.ReadServerTLSSecretUID(ctx, profile, order)
+			if ctx.Err() != nil {
+				return state, dborderowner.ErrUnavailable
+			}
+			if err != nil {
+				return state, safeError(err)
+			}
 		}
 		if !jwsv1.ValidJTI(tlsSecretUID) || tlsSecretUID == profile.AccountCA.CASecret.UID || tlsSecretUID == cfg.Namespace.NamespaceUID {
 			return state, dborderowner.ErrDenied

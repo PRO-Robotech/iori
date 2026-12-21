@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -122,5 +123,46 @@ func TestDatabaseOrderMetadataRoutesRequireEnrollment(t *testing.T) {
 	config.Workload = authority
 	if _, err := databaseOrderMetadataRoutes(config); err == nil {
 		t.Fatal("metadata handler opened a workload route without an enrolled workload peer")
+	}
+}
+
+func TestFixedDatabaseMetadataOwnerOpensWithoutInfrastructure(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	server := effectTestCertificate(t, dir, ca, caKey, "metadata", "spiffe://database.example/metadata", x509.ExtKeyUsageServerAuth, 2)
+	caller := effectTestCertificate(t, dir, ca, caKey, "caller", "spiffe://database.example/declaration", x509.ExtKeyUsageClientAuth, 3)
+	callerLeaf := scopedOwnerTestLeaf(t, caller)
+	dsn := writeFile(t, dir, "metadata.dsn", []byte("host=127.0.0.1 port=1 user=metadata sslmode=verify-full connect_timeout=1 pool_min_conns=1"), 0600)
+	cfg := DatabaseOrderMetadataRuntime{
+		Database: Database{DSNFile: dsn, CAFile: ca},
+		Registry: dborderowner.Config{
+			Scope: dborderowner.Scope{InstallationID: "installation", Address: store.Address{
+				AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
+			}},
+			ClusterID: "database", NamespaceUID: "00000000-0000-4000-8000-000000000001",
+			Vault:           vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth},
+			VaultPathPrefix: "database/data/account/staging",
+		},
+		Listen: ControllerListener{
+			Address: "127.0.0.1:8443", ClientCAFile: ca, CertificateFile: server.CertificateFile, KeyFile: server.KeyFile,
+		},
+		Peers: []referencemeta.DatabaseOwnerPeer{{
+			URI: callerLeaf.URIs[0].String(), Role: referencemeta.DatabaseDeclarationRole,
+			SPKISHA256: sha256.Sum256(callerLeaf.RawSubjectPublicKeyInfo),
+		}},
+		OpenBaoCAFile: ca,
+		Issue: func(context.Context, dborderowner.OpenBaoBindingRead) (dborderowner.OpenBaoBindingCredential, error) {
+			return dborderowner.OpenBaoBindingCredential{}, dborderowner.ErrUnavailable
+		},
+		Declaration: unavailableDatabaseMetadata{},
+		WAL:         &enrollmentWALFixture{err: dborderowner.ErrUnavailable},
+	}
+	owner, release, err := openDatabaseOrderMetadataOwner(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if owner.Handler == nil {
+		t.Fatal("fixed metadata owner did not install its routes")
 	}
 }

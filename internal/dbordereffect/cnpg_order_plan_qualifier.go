@@ -303,6 +303,17 @@ func (v cnpgQualificationVerifier) currentState(ctx context.Context, draft CNPGO
 	return state, nil
 }
 
+// CNPGQualificationOrderDigest binds the accepted admission and both effect
+// fences without publishing the order row or its evidence in the TLS journal.
+func CNPGQualificationOrderDigest(order dborderowner.QualificationOrder) string {
+	order.Accepted.AcceptedAt = order.Accepted.AcceptedAt.UTC()
+	raw, err := json.Marshal(order)
+	if err != nil {
+		return ""
+	}
+	return domainDigest("iori/database/cnpg/qualification-order/v1", raw)
+}
+
 func (v cnpgQualificationVerifier) dryRunRequest(draft CNPGOrderPlanDraft, state CNPGQualificationState, index int,
 	nonce string,
 ) CNPGQualificationRequest {

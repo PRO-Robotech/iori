@@ -28,6 +28,7 @@ type cnpgKindTLSMetadataProof struct {
 	Revision             dbordereffect.CNPGMaterialRevision            `json:"revision,omitzero"`
 	MeasuredAt           time.Time                                     `json:"measuredAt"`
 	Signature            []byte                                        `json:"signature"`
+	OrderDigest          string                                        `json:"orderDigest,omitempty"`
 	ServerTLSSecretUID   string                                        `json:"serverTlsSecretUid,omitempty"`
 	MigrationObservation *dbordereffect.CNPGMigrationNativeObservation `json:"migrationObservation,omitempty"`
 }
@@ -69,7 +70,7 @@ func (q cnpgKindTLSMetadataQuery) matches(proof cnpgKindTLSMetadataProof, now ti
 		return q.Caller == cnpgKindCaptureCaller && q.Server == nil && q.Migration == nil &&
 			q.OrderObservation.valid() && q.OrderObservation.matchesProof(proof, now)
 	}
-	if proof.ServerTLSSecretUID != "" || proof.MigrationObservation != nil || (q.Server == nil) == (q.Migration == nil) {
+	if proof.OrderDigest != "" || proof.ServerTLSSecretUID != "" || proof.MigrationObservation != nil || (q.Server == nil) == (q.Migration == nil) {
 		return false
 	}
 	revision := proof.Revision

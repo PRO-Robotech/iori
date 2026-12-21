@@ -547,7 +547,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "7dda36fdfd1be146826edb896340af38c61b903fdc07858fdaacb0e9f66eda74",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "5932c623057d2aec131e9f977316a263bd4ac927f15a1f315fe1b6caf383644c",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "9936de26e156f011f64216761bbe267f704b0098a6d69362351ce3cbec0d049d",
-    "deploy/platform/helm/iori-0.2.0.tgz": "fd8f6715f40b3bc3dd8f2eabf6edcf699e813dc988a83b561cf04a0fa9096e5d",
+    "deploy/platform/helm/iori-0.2.0.tgz": "849890556e22df8f78982a5b2a8b2063b487f6a678a0dcfaa4a063e105da3fc6",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -625,7 +625,7 @@ V77_DATABASE_ORDER_WAL_SQL_SHA256 = {
 }
 V78_DATABASE_ORDER_WAL_SQL_SHA256 = {
     **V77_DATABASE_ORDER_WAL_SQL_SHA256,
-    "schema.sql": "da46386928d92525db7659f0fbe624adc4b82db3584cad572eb4b39cf7047c55",
+    "schema.sql": "92f03f06897c173e638a39e00a3a3e9fdf7ae33f9fa25153862fe380c607f268",
     "effects.sql": "c1b36d1d028abd6838c512636ae922dae98c14d76e97582c63b5fe75c595fec8",
     "qualification.sql": "bda7ed16c370756c725c1f590e3c1fd2578fba39cec5f5c2b22e0b74b322e1c5",
 }

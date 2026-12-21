@@ -442,4 +442,50 @@ GRANT INSERT (installation_id, account_id, project_id, application_id, environme
     openbao_generation, openbao_namespace_id, openbao_mount_accessor)
     ON iori_db_order.publications TO iori_db_order_runtime;
 
+-- A reader can ask about its own active enrollment for one exact scope.
+CREATE FUNCTION iori_db_order.metadata_scope_login(text, text, text, text, text) RETURNS boolean
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $metadata_login$
+    SELECT session_user::text COLLATE "C" !~ '^iori_dbo_q_'
+        AND EXISTS (
+            SELECT FROM iori_db_order.runtime_scopes AS enrolled
+            WHERE enrolled.login_name = session_user
+                AND (enrolled.login_kind = 'reader' OR (enrolled.login_kind IS NULL AND
+                    iori_db_order.scope_login_matches(enrolled.login_oid, enrolled.login_name, 'reader')))
+                -- A dedicated reader has no direct grants or owned objects.
+                -- Look up this identity by OID, including column ACLs, without
+                -- enumerating the relations or logins in the installation.
+                AND NOT EXISTS (SELECT FROM pg_catalog.pg_shdepend AS dep
+                    WHERE dep.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass
+                        AND dep.refobjid = enrolled.login_oid
+                        AND dep.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+                        AND dep.classid IN ('pg_catalog.pg_class'::pg_catalog.regclass,
+                            'pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_namespace'::pg_catalog.regclass,
+                            'pg_catalog.pg_policy'::pg_catalog.regclass)))
+        AND iori_db_order.runtime_scope_matches($1,$2,$3,$4,$5);
+$metadata_login$;
+REVOKE ALL ON FUNCTION iori_db_order.metadata_scope_login(text, text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iori_db_order.metadata_scope_login(text, text, text, text, text) TO iori_db_order_metadata;
+
+-- Evaluate the login and the three fixed relations with the invoker's rights
+-- in the same read-only transaction that reads the scoped records.
+CREATE FUNCTION iori_db_order.authorize_metadata_read(text, text, text, text, text) RETURNS boolean
+LANGUAGE sql STABLE STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp
+AS $metadata_read$
+    SELECT current_user = session_user
+        AND pg_catalog.pg_has_role(session_user, 'iori_db_order_metadata', 'USAGE')
+        AND iori_db_order.metadata_scope_login($1,$2,$3,$4,$5)
+        AND (SELECT count(*) = 3 AND bool_and(rel.relforcerowsecurity AND pg_catalog.row_security_active(rel.oid)
+            AND pg_catalog.has_table_privilege(session_user, rel.oid, 'SELECT')
+            AND NOT pg_catalog.pg_has_role(session_user, rel.relowner, 'MEMBER')
+            AND NOT pg_catalog.has_table_privilege(session_user, rel.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+            AND NOT pg_catalog.has_any_column_privilege(session_user, rel.oid, 'INSERT, UPDATE, REFERENCES'))
+            FROM pg_catalog.pg_class AS rel WHERE rel.oid IN (
+                'iori_db_order.orders'::pg_catalog.regclass,
+                'iori_db_order.resources'::pg_catalog.regclass,
+                'iori_db_order.publications'::pg_catalog.regclass));
+$metadata_read$;
+REVOKE ALL ON FUNCTION iori_db_order.authorize_metadata_read(text, text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iori_db_order.authorize_metadata_read(text, text, text, text, text) TO iori_db_order_metadata;
+
 COMMIT;

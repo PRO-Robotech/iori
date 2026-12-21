@@ -100,6 +100,37 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		}
 	}
 	assertState(false, false)
+	published, err := OpenPublishedQualificationReader(ctx, readerConfig, scope, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(published.Close)
+	if published.registry.pool.Stat().TotalConns() != 0 {
+		t.Fatal("issuer read PostgreSQL before a request")
+	}
+	confirm := func(request EffectOrder) func(context.Context, QualificationOrder) error {
+		return func(ctx context.Context, candidate QualificationOrder) error {
+			confirmed, err := reader.Read(ctx, request)
+			if err != nil || candidate != confirmed || confirmed.Frozen || confirmed.Closed {
+				return ErrUnavailable
+			}
+			return nil
+		}
+	}
+	if got, err := published.ReadOpen(ctx, order, confirm(order)); err != nil || got != (QualificationOrder{Accepted: accepted.Accepted}) {
+		t.Fatalf("issuer could not use the controller observation: %+v %v", got, err)
+	}
+	if got, err := published.ReadOpen(ctx, order, nil); !errors.Is(err, ErrInvalid) || got != (QualificationOrder{}) {
+		t.Fatal("issued a result without a controller")
+	}
+	wal.unavailable.Store(true)
+	if state, err := published.ReadOpen(ctx, order, func(context.Context, QualificationOrder) error {
+		t.Fatal("released unconfirmed WAL to the observation callback")
+		return nil
+	}); state != (QualificationOrder{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("issuer released an unconfirmed order: %+v %v", state, err)
+	}
+	wal.unavailable.Store(false)
 	if _, err := reader.ReadFrozenPlan(ctx, order); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unfrozen order: %v", err)
 	}
@@ -108,6 +139,9 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertState(true, false)
+	if got, err := published.ReadOpen(ctx, order, confirm(order)); !errors.Is(err, ErrDenied) || got != (QualificationOrder{}) {
+		t.Fatal("issuer treated a frozen order as open")
+	}
 	if _, err := gate.Close(ctx, order, fixtureProof("close", order)); err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +191,19 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		t.Fatalf("unconfirmed WAL released the frozen plan: %v", err)
 	}
 	wal.unavailable.Store(false)
+	if got, err := published.ReadOpen(ctx, closedBeforeFreeze, confirm(closedBeforeFreeze)); !errors.Is(err, ErrDenied) || got != (QualificationOrder{}) {
+		t.Fatal("issuer treated an unfrozen but closed order as open")
+	}
 	execute(`DROP POLICY scoped_qualification ON iori_db_order.effect_closures`)
+	// A missing policy now hides the only fence from the issuer's ordinary
+	// SELECT. No result may escape without a fresh, independent observation.
+	asked := false
+	if got, err := published.ReadOpen(ctx, closedBeforeFreeze, func(ctx context.Context, candidate QualificationOrder) error {
+		asked = true
+		return confirm(closedBeforeFreeze)(ctx, candidate)
+	}); !asked || !errors.Is(err, ErrUnavailable) || got != (QualificationOrder{}) {
+		t.Fatalf("missing closure policy produced an open order: %+v observed=%v error=%v", got, asked, err)
+	}
 	if state, err := reader.Read(ctx, order); state != (QualificationOrder{}) || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("missing RLS could look like an open fence: %+v (%v)", state, err)
 	}

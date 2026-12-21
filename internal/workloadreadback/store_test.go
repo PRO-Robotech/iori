@@ -395,15 +395,7 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 	})
 
 	t.Run("existing_sessions_require_observed_contract", func(t *testing.T) {
-		backendPID := func(t *testing.T, db *pgxpool.Pool) int32 {
-			t.Helper()
-			var pid int32
-			if err := db.QueryRow(t.Context(), `SELECT pg_catalog.pg_backend_pid()`).Scan(&pid); err != nil {
-				t.Fatal(err)
-			}
-			return pid
-		}
-		readerPID, writerPID := backendPID(t, reader.pool), backendPID(t, writer.pool)
+		readerPID, writerPID := workloadStoreBackendPID(t, reader.pool), workloadStoreBackendPID(t, writer.pool)
 		for _, scenario := range []struct{ name, drift, restore string }{
 			{"missing_snapshot_insert", `REVOKE INSERT ON iori_workload_readback.snapshots FROM iori_workload_readback_runtime`,
 				`GRANT INSERT ON iori_workload_readback.snapshots TO iori_workload_readback_runtime`},
@@ -411,6 +403,12 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 				`REVOKE UPDATE (data) ON iori_workload_readback.snapshots FROM iori_workload_readback`},
 			{"retention_column_insert", `GRANT INSERT (minimum_ns) ON iori_workload_readback.retention TO iori_workload_readback`,
 				`REVOKE INSERT (minimum_ns) ON iori_workload_readback.retention FROM iori_workload_readback`},
+			{"weakened_retention_constraint", `ALTER TABLE iori_workload_readback.retention
+				DROP CONSTRAINT retention_minimum_ns_check,
+				ADD CONSTRAINT retention_minimum_ns_check CHECK (minimum_ns >= 0)`,
+				`ALTER TABLE iori_workload_readback.retention
+				DROP CONSTRAINT retention_minimum_ns_check,
+				ADD CONSTRAINT retention_minimum_ns_check CHECK (minimum_ns >= 128000000000)`},
 			{"prune_execute", `GRANT EXECUTE ON FUNCTION iori_workload_readback.prune_expired_snapshots(integer) TO iori_workload_readback`,
 				`REVOKE EXECUTE ON FUNCTION iori_workload_readback.prune_expired_snapshots(integer) FROM iori_workload_readback`},
 			{"settable_privileged_role", `GRANT pg_read_all_data TO iori_workload_readback WITH INHERIT FALSE, SET TRUE`,
@@ -445,7 +443,7 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 				t.Fatalf("observer did not republish restored snapshot grants: %d, %d, %v", db, login, err)
 			}
 			find(t, query, "closed")
-			if backendPID(t, reader.pool) != readerPID || backendPID(t, writer.pool) != writerPID {
+			if workloadStoreBackendPID(t, reader.pool) != readerPID || workloadStoreBackendPID(t, writer.pool) != writerPID {
 				t.Fatal("serving pools replaced PostgreSQL sessions during contract drift")
 			}
 		}
@@ -456,8 +454,81 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 		}
 		put(t, probeSnapshot)
 		find(t, probe, probeSnapshot.SnapshotID)
-		if backendPID(t, writer.pool) != writerPID {
+		if workloadStoreBackendPID(t, writer.pool) != writerPID {
 			t.Fatal("writer recovered on a different PostgreSQL session")
+		}
+	})
+
+	t.Run("retention_is_required_by_operations", func(t *testing.T) {
+		const table = "iori_workload_readback.retention"
+		readerPID, writerPID := workloadStoreBackendPID(t, reader.pool), workloadStoreBackendPID(t, writer.pool)
+		var minimum int64
+		var prunedBefore string
+		if err := admin.QueryRow(t.Context(), "SELECT minimum_ns, pruned_before_ns::text FROM "+table+" WHERE version = 1").
+			Scan(&minimum, &prunedBefore); err != nil {
+			t.Fatal(err)
+		}
+		const restorePolicy = `INSERT INTO ` + table + ` (version, minimum_ns, pruned_before_ns)
+			VALUES (1, $1, $2::text::numeric)
+			ON CONFLICT (version) DO UPDATE SET minimum_ns = excluded.minimum_ns, pruned_before_ns = excluded.pruned_before_ns`
+		const restoreCheck = `ALTER TABLE ` + table + ` ADD CONSTRAINT retention_minimum_ns_check CHECK (minimum_ns >= 128000000000)`
+		opsProbe := query
+		opsProbe.ComponentID = "retention-unavailable"
+		newSnapshot := workloadSnapshotFixture(opsProbe.WorkloadSelection, "retention-unavailable", point, point, true)
+		old := query
+		old.ObservedAt = point.Add(-2 * time.Hour)
+		queries := []effectreadback.WorkloadSnapshotQuery{query, old}
+		assertOperationsUnavailable := func(t *testing.T) {
+			t.Helper()
+			// Keep the previously issued allowance to exercise the operation's
+			// own policy check before any controller observation catches up.
+			opened, err := OpenPostgresStore(t.Context(), config, authority)
+			if err != nil {
+				t.Fatalf("retention policy blocked connection authentication: %v", err)
+			}
+			opened.Close()
+			before := authority.confirms.Load()
+			if results, err := reader.FindWorkloadSnapshots(t.Context(), queries, 4<<20); results != nil || !errors.Is(err, errSnapshotStore) {
+				t.Fatalf("unavailable policy produced a result or expiry: %+v, %v", results, err)
+			}
+			for _, snapshot := range []effectreadback.WorkloadSnapshot{newSnapshot, probeSnapshot} {
+				if err := writer.PutWorkloadSnapshot(t.Context(), snapshot); !errors.Is(err, errSnapshotStore) {
+					t.Fatalf("unavailable policy accepted or expired snapshot %q: %v", snapshot.SnapshotID, err)
+				}
+			}
+			if authority.confirms.Load() != before {
+				t.Fatal("an operation without the retention policy reached WAL confirmation")
+			}
+		}
+		t.Run("missing_policy_row", func(t *testing.T) {
+			t.Cleanup(func() {
+				if _, err := admin.Exec(ctx, restorePolicy, minimum, prunedBefore); err != nil {
+					t.Error(err)
+				}
+			})
+			execWorkloadStoreSQL(t, admin, "DELETE FROM "+table+" WHERE version = 1")
+			assertOperationsUnavailable(t)
+		})
+		t.Run("insufficient_retention", func(t *testing.T) {
+			execWorkloadStoreSQL(t, admin, `ALTER TABLE `+table+` DROP CONSTRAINT retention_minimum_ns_check`)
+			t.Cleanup(func() {
+				if _, err := admin.Exec(ctx, restorePolicy, minimum, prunedBefore); err != nil {
+					t.Error(err)
+				}
+				if _, err := admin.Exec(ctx, restoreCheck); err != nil {
+					t.Error(err)
+				}
+			})
+			execWorkloadStoreSQL(t, admin, "UPDATE "+table+" SET minimum_ns = 1 WHERE version = 1")
+			assertOperationsUnavailable(t)
+		})
+		find(t, query, "closed")
+		find(t, opsProbe, "")
+		put(t, probeSnapshot)
+		put(t, newSnapshot)
+		find(t, opsProbe, newSnapshot.SnapshotID)
+		if workloadStoreBackendPID(t, reader.pool) != readerPID || workloadStoreBackendPID(t, writer.pool) != writerPID {
+			t.Fatal("serving pools replaced PostgreSQL sessions during retention recovery")
 		}
 	})
 
@@ -490,6 +561,15 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			t.Fatalf("both points must expire after one WAL confirmation: %+v, %v", results, err)
 		}
 	})
+}
+
+func workloadStoreBackendPID(t *testing.T, db *pgxpool.Pool) int32 {
+	t.Helper()
+	var pid int32
+	if err := db.QueryRow(t.Context(), `SELECT pg_catalog.pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	return pid
 }
 
 type workloadFixtureAuthority struct {

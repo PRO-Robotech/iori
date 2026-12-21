@@ -195,7 +195,7 @@ func (m *cnpgNetworkDirectory) target(ctx context.Context, scope workloaddeliver
 	if err != nil {
 		return none, err
 	}
-	reader, err := dborderowner.OpenMetadataReader(ctx, pool, scoped.Registry, m.directory.wal)
+	reader, err := dborderowner.NewMetadataReader(ctx, pool, scoped.Registry, m.directory.wal)
 	if err != nil {
 		return none, err
 	}

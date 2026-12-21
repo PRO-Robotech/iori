@@ -69,9 +69,10 @@ func (c Config) expectedBinding(key Key) Binding {
 }
 
 type Store struct {
-	config Config
-	pool   *pgxpool.Pool
-	wal    store.WALAuthority
+	config        Config
+	pool          *pgxpool.Pool
+	wal           store.WALAuthority
+	authorizeRead func(context.Context, pgx.Tx) error
 }
 
 // Open connects to the external owner's schema installed from schema.sql.
@@ -145,14 +146,16 @@ func newRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config,
 		}
 		return nil
 	}
-	after := poolConfig.AfterConnect
-	poolConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if after != nil {
-			if err := after(ctx, conn); err != nil {
-				return err
+	if checkRole != nil {
+		after := poolConfig.AfterConnect
+		poolConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			if after != nil {
+				if err := after(ctx, conn); err != nil {
+					return err
+				}
 			}
+			return checkRole(ctx, conn)
 		}
-		return checkRole(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
@@ -568,6 +571,11 @@ func transact[T any](ctx context.Context, s *Store, mode pgx.TxAccessMode, apply
 	var result T
 	var outcome error
 	err := store.WithWAL(ctx, s.pool, s.wal, isolation, mode, func(tx pgx.Tx) (bool, error) {
+		if mode == pgx.ReadOnly && s.authorizeRead != nil {
+			if err := s.authorizeRead(ctx, tx); err != nil {
+				return false, err
+			}
+		}
 		result, outcome = apply(tx)
 		if confirmRegistryOutcome(outcome) {
 			return true, nil

@@ -115,6 +115,7 @@ SELECT EXISTS (
 		AND pg_catalog.has_schema_privilege(reader.oid, registry.oid, 'USAGE')
 		AND pg_catalog.has_function_privilege(writer.oid, authority.oid, 'EXECUTE')
 		AND pg_catalog.has_function_privilege(reader.oid, authority.oid, 'EXECUTE')
+		AND (` + metadataGrantsSQL + `)
 		AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(registry.nspacl) AS acl WHERE acl.grantee = 0)
 		AND NOT EXISTS (
 			SELECT FROM pg_catalog.aclexplode(coalesce(authority.proacl, pg_catalog.acldefault('f', authority.proowner))) AS acl
@@ -144,3 +145,39 @@ SELECT EXISTS (
 				WHERE membership.roleid = g.oid AND membership.member = provider.oid
 					AND membership.admin_option AND NOT membership.inherit_option AND NOT membership.set_option))
 )`
+
+// Observe the static registry contract before advertising the service, even
+// when no Environment, application login or order has been created yet. The
+// registrar needs only the catalog. It never assumes the reader role.
+const metadataGrantsSQL = `
+	(SELECT count(*) = 2 AND bool_and(fn.prokind = 'f' AND fn.proowner = registry.nspowner
+		AND fn.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'sql')
+		AND fn.proisstrict AND fn.provolatile = 's' AND NOT fn.proretset AND NOT fn.proleakproof
+		AND fn.prorettype = 'pg_catalog.bool'::pg_catalog.regtype
+		AND fn.pronargdefaults = 0 AND fn.provariadic = 0
+		AND fn.prosecdef = (fn.proname = 'metadata_scope_login')
+		AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+		AND pg_catalog.has_function_privilege(reader.oid, fn.oid, 'EXECUTE')
+		AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(coalesce(fn.proacl, pg_catalog.acldefault('f', fn.proowner))) AS acl
+			WHERE acl.grantee <> fn.proowner AND (acl.grantee <> reader.oid OR acl.privilege_type <> 'EXECUTE' OR acl.is_grantable)))
+	 FROM pg_catalog.pg_proc AS fn
+	 WHERE fn.oid IN (pg_catalog.to_regprocedure('iori_db_order.metadata_scope_login(text,text,text,text,text)'),
+		 pg_catalog.to_regprocedure('iori_db_order.authorize_metadata_read(text,text,text,text,text)')))
+	AND (SELECT count(*) = 3 AND bool_and(rel.relkind = 'r' AND rel.relpersistence = 'p'
+		AND rel.relowner = registry.nspowner AND rel.relrowsecurity AND rel.relforcerowsecurity
+		AND pg_catalog.has_table_privilege(reader.oid, rel.oid, 'SELECT')
+		AND (SELECT count(*) = 1 AND bool_and(p.polname = 'scoped_metadata' AND p.polpermissive AND p.polcmd = 'r'
+			AND p.polroles = ARRAY[reader.oid] AND p.polwithcheck IS NULL
+			AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
+				'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)')
+			FROM pg_catalog.pg_policy AS p WHERE p.polrelid = rel.oid
+			AND (reader.oid = ANY(p.polroles) OR 0::oid = ANY(p.polroles))))
+	 FROM pg_catalog.pg_class AS rel WHERE rel.relnamespace = registry.oid
+		AND rel.relname IN ('orders','resources','publications'))
+	AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel WHERE rel.relnamespace = registry.oid
+		AND rel.relkind IN ('r','p','v','m','f')
+		AND (rel.relowner = reader.oid OR pg_catalog.has_table_privilege(reader.oid, rel.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+			OR pg_catalog.has_any_column_privilege(reader.oid, rel.oid, 'INSERT, UPDATE, REFERENCES')
+			OR (rel.relname NOT IN ('orders','resources','publications')
+				AND pg_catalog.has_any_column_privilege(reader.oid, rel.oid, 'SELECT'))))
+`

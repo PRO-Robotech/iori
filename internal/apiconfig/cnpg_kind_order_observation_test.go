@@ -27,6 +27,8 @@ func TestCNPGKindOrderObservationsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile, order, observed := cnpgKindOrderObservationFixture(t)
+	candidate := observedQualificationOrder(order)
+	orderDigest := dbordereffect.CNPGQualificationOrderDigest(candidate)
 	digest, err := dbordereffect.CNPGOrderPlanProfileDigest(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +49,7 @@ func TestCNPGKindOrderObservationsRoundTrip(t *testing.T) {
 		switch query.Operation {
 		case cnpgKindObserveServerTLS:
 			proof.ServerTLSSecretUID = observed.ServerTLSSecret.UID
+			proof.OrderDigest = orderDigest
 		case cnpgKindObserveMigration:
 			proof.MigrationObservation = &observed
 		default:
@@ -69,9 +72,14 @@ func TestCNPGKindOrderObservationsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uid, err := readers.server(t.Context(), profile, order)
+	uid, err := readers.server(t.Context(), profile, order, candidate)
 	if err != nil || uid != observed.ServerTLSSecret.UID {
 		t.Fatalf("server observation %q, %v", uid, err)
+	}
+	other := candidate
+	other.Accepted.SpecRevision++
+	if uid, err := readers.server(t.Context(), profile, order, other); uid != "" || !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("accepted the controller proof for another admission snapshot")
 	}
 	serverNonce := ledger.fact.Nonce
 	if !bytes.Contains(ledger.fact.Capture, []byte(`"serverTlsSecretUid"`)) || bytes.Contains(ledger.fact.Capture, []byte(`"revision"`)) ||
@@ -111,6 +119,8 @@ func TestCNPGKindOrderObservationRejectsReplayAndMixedProofs(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile, order, observed := cnpgKindOrderObservationFixture(t)
+	candidate := observedQualificationOrder(order)
+	orderDigest := dbordereffect.CNPGQualificationOrderDigest(candidate)
 	digest, err := dbordereffect.CNPGOrderPlanProfileDigest(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +131,7 @@ func TestCNPGKindOrderObservationRejectsReplayAndMixedProofs(t *testing.T) {
 	selector := cnpgKindQualificationSelector{Metadata: &cnpgKindTLSMetadataQuery{Caller: cnpgKindCaptureCaller, OrderObservation: &query},
 		ExpiresAt: now.Add(cnpgKindQualificationLifetime)}
 	proof := signCNPGKindOrderObservationForTest(t, selector,
-		cnpgKindTLSMetadataProof{MeasuredAt: now, ServerTLSSecretUID: observed.ServerTLSSecret.UID}, private)
+		cnpgKindTLSMetadataProof{MeasuredAt: now, OrderDigest: orderDigest, ServerTLSSecretUID: observed.ServerTLSSecret.UID}, private)
 	if !selector.acceptsMetadata(proof, public, now) {
 		t.Fatal("valid observation was denied")
 	}
@@ -150,6 +160,24 @@ func TestCNPGKindOrderObservationRejectsReplayAndMixedProofs(t *testing.T) {
 				t.Fatal("changed request kept original proof")
 			}
 		})
+	}
+	missingDigest := proof
+	missingDigest.OrderDigest = ""
+	if selector.acceptsMetadata(signCNPGKindOrderObservationForTest(t, selector, missingDigest, private), public, now) {
+		t.Fatal("a signed TLS identity alone authorized an order")
+	}
+	changed := candidate
+	changed.Closed = true
+	closed := dbordereffect.CNPGQualificationOrderDigest(changed)
+	changed.Closed, changed.Frozen = false, true
+	frozen := dbordereffect.CNPGQualificationOrderDigest(changed)
+	if orderDigest == closed || orderDigest == frozen || closed == frozen {
+		t.Fatal("the observation does not distinguish both independent order fences")
+	}
+	changed.Frozen = false
+	changed.Accepted.AcceptedAt = changed.Accepted.AcceptedAt.In(time.FixedZone("fixture", 3*3600))
+	if orderDigest != dbordereffect.CNPGQualificationOrderDigest(changed) {
+		t.Fatal("equivalent PostgreSQL timestamps used different encodings")
 	}
 	mixedMetadata := *selector.Metadata
 	mixedMetadata.Migration = &cnpgMigrationMetadataRequest{}
@@ -192,7 +220,7 @@ func TestCNPGKindOrderObservationRejectsReplayAndMixedProofs(t *testing.T) {
 					return cnpgKindQualificationStateResponse{}, nil
 				}
 				proof := signCNPGKindOrderObservationForTest(t, *request.Selector,
-					cnpgKindTLSMetadataProof{MeasuredAt: time.Now().UTC(), ServerTLSSecretUID: tc.uid}, tc.key)
+					cnpgKindTLSMetadataProof{MeasuredAt: time.Now().UTC(), OrderDigest: orderDigest, ServerTLSSecretUID: tc.uid}, tc.key)
 				reply := cnpgKindQualificationStateResponse{Metadata: &proof}
 				if tc.mix {
 					reply.Material = &cnpgKindMaterialEvidence{}
@@ -202,11 +230,18 @@ func TestCNPGKindOrderObservationRejectsReplayAndMixedProofs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if uid, err := readers.server(t.Context(), profile, order); uid != "" || !errors.Is(err, dborderowner.ErrDenied) {
+			if uid, err := readers.server(t.Context(), profile, order, candidate); uid != "" || !errors.Is(err, dborderowner.ErrDenied) {
 				t.Fatalf("client accepted unexpected proof %q, %v", uid, err)
 			}
 		})
 	}
+}
+
+func observedQualificationOrder(order dborderowner.EffectOrder) dborderowner.QualificationOrder {
+	return dborderowner.QualificationOrder{Accepted: dborderowner.AcceptedOrder{
+		Admission:  dborderowner.Admission{Key: order.Key, AttemptID: order.AttemptID, DecisionID: order.DecisionID, SpecRevision: 1},
+		AcceptedAt: time.Unix(1700000000, 0).UTC(),
+	}}
 }
 
 func signCNPGKindOrderObservationForTest(t *testing.T, selector cnpgKindQualificationSelector, proof cnpgKindTLSMetadataProof,

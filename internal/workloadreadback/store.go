@@ -65,7 +65,10 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 				return err
 			}
 		}
-		return checkStoreAdmission(ctx, conn)
+		if err := store.AuthenticateJournalSession(ctx, conn, store.ContractWorkloadSnapshot); err != nil {
+			return errSnapshotStore
+		}
+		return nil
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -79,18 +82,6 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 }
 
 func (s *PostgresStore) Close() { s.pool.Close() }
-
-func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
-	if store.AuthenticateJournalSession(ctx, conn, store.ContractWorkloadSnapshot) != nil {
-		return errSnapshotStore
-	}
-	const query = `SELECT minimum_ns >= $1 FROM iori_workload_readback.retention WHERE version = 1`
-	var allowed bool
-	if err := conn.QueryRow(ctx, query, effectreadback.MinWorkloadSnapshotRetention.Nanoseconds()).Scan(&allowed); err != nil || !allowed {
-		return errSnapshotStore
-	}
-	return nil
-}
 
 const scopePredicate = `installation_id = $1 AND account_id = $2 AND project_id = $3 AND application_id = $4
 	AND environment_id = $5 AND assignment_generation = $6 AND spec_revision = $7 AND protected_targets_digest = $8`

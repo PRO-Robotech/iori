@@ -10,12 +10,17 @@ import (
 )
 
 // ConfirmReadiness verifies the read-only registry session and its independent
-// WAL boundary before the metadata listener starts accepting requests.
+// WAL boundary for a probe that does not read an existing order.
 func (r *MetadataReader) ConfirmReadiness(ctx context.Context) error {
-	if r == nil || r.store == nil || ctx.Err() != nil {
+	if r == nil || r.store == nil || ctx == nil || ctx.Err() != nil {
 		return ErrUnavailable
 	}
 	_, err := transact(ctx, r.store, pgx.ReadOnly, func(tx pgx.Tx) (struct{}, error) {
+		if r.store.authorizeRead != nil {
+			// The same per-transaction authorization already checked the
+			// effective read rights on all three metadata relations.
+			return struct{}{}, nil
+		}
 		const query = `SELECT iori_db_order.scope_matches($1,$2,$3,$4,$5)
 			AND pg_catalog.row_security_active('iori_db_order.orders'::pg_catalog.regclass)
 			AND pg_catalog.row_security_active('iori_db_order.resources'::pg_catalog.regclass)

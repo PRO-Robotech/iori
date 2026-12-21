@@ -55,6 +55,12 @@ func ObserveWorkloadSnapshotGrants(ctx context.Context, q QueryRower) (uint32, u
 		AND pg_catalog.has_schema_privilege(login.oid, schema.oid, 'USAGE')
 		AND snapshots.relkind = 'r' AND snapshots.relpersistence = 'p' AND NOT snapshots.relrowsecurity
 		AND retention.relkind = 'r' AND retention.relpersistence = 'p' AND NOT retention.relrowsecurity
+		AND EXISTS (
+			SELECT FROM pg_catalog.pg_constraint AS floor
+			WHERE floor.conrelid = retention.oid AND floor.conname = 'retention_minimum_ns_check'
+				AND floor.contype = 'c' AND floor.convalidated AND floor.conenforced
+				AND pg_catalog.pg_get_expr(floor.conbin, floor.conrelid) = '(minimum_ns >= ''128000000000''::bigint)'
+		)
 		AND pg_catalog.has_table_privilege(login.oid, snapshots.oid, 'SELECT')
 		AND pg_catalog.has_table_privilege(login.oid, snapshots.oid, 'INSERT')
 		AND pg_catalog.has_table_privilege(login.oid, retention.oid, 'SELECT')

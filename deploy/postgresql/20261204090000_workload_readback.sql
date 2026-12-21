@@ -38,7 +38,7 @@ LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
 AS $cutoff$
     SELECT GREATEST(pruned_before_ns, EXTRACT(epoch FROM statement_timestamp()) * 1000000000 - minimum_ns)
-    FROM iori_workload_readback.retention WHERE version = 1;
+    FROM iori_workload_readback.retention WHERE version = 1 AND minimum_ns >= 128000000000;
 $cutoff$;
 
 CREATE OR REPLACE FUNCTION iori_workload_readback.valid_instance_set(ids text[], key bytea)
@@ -96,7 +96,11 @@ BEGIN
        OR pg_catalog.current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN
         RAISE EXCEPTION 'workload snapshots require a durable PostgreSQL primary';
     END IF;
-    IF retained_since IS NULL OR NEW.valid_through_ns < retained_since THEN
+    -- An unavailable retention frontier cannot establish expiry.
+    IF retained_since IS NULL THEN
+        RAISE EXCEPTION 'workload snapshot retention unavailable' USING ERRCODE = '55000';
+    END IF;
+    IF NEW.valid_through_ns < retained_since THEN
         RAISE EXCEPTION 'workload snapshot expired'
             USING ERRCODE = '23514', CONSTRAINT = 'workload_snapshot_retained';
     END IF;
@@ -129,7 +133,7 @@ BEGIN
     END IF;
     UPDATE iori_workload_readback.retention
     SET pruned_before_ns = GREATEST(pruned_before_ns, trunc(EXTRACT(epoch FROM statement_timestamp()) * 1000000000) - minimum_ns)
-    WHERE version = 1
+    WHERE version = 1 AND minimum_ns >= 128000000000
     RETURNING pruned_before_ns INTO STRICT cutoff;
     DELETE FROM iori_workload_readback.snapshots AS snapshot
     USING (

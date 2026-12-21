@@ -215,7 +215,10 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	if err != nil || read != published {
 		t.Fatalf("logical lookup returned a different publication: %+v (%v)", read, err)
 	}
-	verifyPublishedMetadata(t, metadata, published, wal)
+	productReader, err := NewMetadataReader(ctx, metadataPoolConfig, cfg, wal)
+	checkError(err, nil)
+	t.Cleanup(productReader.Close)
+	verifyPublishedMetadata(t, productReader, published, wal)
 	_, err = registry.FindBinding(ctx, foreign.Key.Scope, binding.SourceID, binding.LogicalVersion)
 	checkError(err, ErrDenied)
 	_, err = registry.FindBinding(ctx, scope, binding.SourceID, "other-version")

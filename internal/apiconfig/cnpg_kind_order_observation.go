@@ -46,11 +46,11 @@ func (q cnpgKindOrderObservationQuery) matchesProof(proof cnpgKindTLSMetadataPro
 	}
 	switch q.Operation {
 	case cnpgKindObserveServerTLS:
-		return proof.MigrationObservation == nil && jwsv1.ValidJTI(proof.ServerTLSSecretUID) &&
+		return workloaddelivery.ValidMaterialDigest(proof.OrderDigest) && proof.MigrationObservation == nil && jwsv1.ValidJTI(proof.ServerTLSSecretUID) &&
 			proof.ServerTLSSecretUID != q.Namespace.NamespaceUID
 	case cnpgKindObserveMigration:
 		seen := proof.MigrationObservation
-		return proof.ServerTLSSecretUID == "" && seen != nil && seen.BootstrapIsImmutable &&
+		return proof.OrderDigest == "" && proof.ServerTLSSecretUID == "" && seen != nil && seen.BootstrapIsImmutable &&
 			seen.BootstrapConfigMap.Name == dbordereffect.CNPGMigrationBootstrapConfigMap &&
 			seen.BootstrapSQLSHA256 == dbordereffect.CNPGMigrationBootstrapSHA256() &&
 			now.Before(seen.Replication.NotAfter) && now.Before(seen.Broker.NotAfter) &&
@@ -112,6 +112,12 @@ func readCNPGKindOrderObservation(ctx context.Context, cfg AssignmentDatabaseQua
 	var proof cnpgKindTLSMetadataProof
 	switch query.Operation {
 	case cnpgKindObserveServerTLS:
+		if fact.Frozen {
+			return empty, dborderowner.ErrDenied
+		}
+		proof.OrderDigest = dbordereffect.CNPGQualificationOrderDigest(dborderowner.QualificationOrder{
+			Accepted: fact.Accepted, Frozen: fact.Frozen, Closed: fact.Closed,
+		})
 		proof.ServerTLSSecretUID, err = reader.ReadServerTLSSecretUID(ctx, profile, query.Order)
 	case cnpgKindObserveMigration:
 		if !profile.MigrationBootstrap {
@@ -140,7 +146,7 @@ func readCNPGKindOrderObservation(ctx context.Context, cfg AssignmentDatabaseQua
 }
 
 type cnpgKindOrderObservations struct {
-	server    func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+	server    func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder, dborderowner.QualificationOrder) (string, error)
 	migration dbordereffect.ReadCNPGMigrationNativeObservation
 }
 
@@ -181,9 +187,19 @@ func newCNPGKindOrderObservations(client cnpgKindQualificationCall, key ed25519.
 		return proof, nil
 	}
 	return cnpgKindOrderObservations{
-		server: func(ctx context.Context, profile dbordereffect.CNPGOrderPlanProfile, order dborderowner.EffectOrder) (string, error) {
+		server: func(ctx context.Context, profile dbordereffect.CNPGOrderPlanProfile, order dborderowner.EffectOrder, candidate dborderowner.QualificationOrder) (string, error) {
+			if candidate.Closed || candidate.Frozen || candidate.Accepted.Key != order.Key ||
+				candidate.Accepted.AttemptID != order.AttemptID || candidate.Accepted.DecisionID != order.DecisionID {
+				return "", dborderowner.ErrDenied
+			}
 			proof, err := read(ctx, cnpgKindObserveServerTLS, profile, order)
-			return proof.ServerTLSSecretUID, err
+			if err != nil {
+				return "", err
+			}
+			if proof.OrderDigest != dbordereffect.CNPGQualificationOrderDigest(candidate) {
+				return "", dborderowner.ErrDenied
+			}
+			return proof.ServerTLSSecretUID, nil
 		},
 		migration: func(ctx context.Context, profile dbordereffect.CNPGOrderPlanProfile, order dborderowner.EffectOrder) (dbordereffect.CNPGMigrationNativeObservation, error) {
 			proof, err := read(ctx, cnpgKindObserveMigration, profile, order)

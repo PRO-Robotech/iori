@@ -36,10 +36,10 @@ func (r databaseMetadataReaders) openDynamic(ctx context.Context, scoped Databas
 		return databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
 	}
 	scoped.Database = pool
-	return r.open(ctx, scoped, false)
+	return r.open(ctx, scoped)
 }
 
-func (r databaseMetadataReaders) open(ctx context.Context, scoped DatabaseMetadataScope, startup bool) (_ databaseMetadataAuthorities, err error) {
+func (r databaseMetadataReaders) open(ctx context.Context, scoped DatabaseMetadataScope) (_ databaseMetadataAuthorities, err error) {
 	registry := scoped.Registry
 	if !readOnlyDatabaseMetadataRegistry(registry) {
 		return databaseMetadataAuthorities{}, dborderowner.ErrInvalid
@@ -51,7 +51,7 @@ func (r databaseMetadataReaders) open(ctx context.Context, scoped DatabaseMetada
 	if err != nil {
 		return databaseMetadataAuthorities{}, err
 	}
-	reader, err := dborderowner.OpenMetadataReader(ctx, scoped.Database, registry, r.wal)
+	reader, err := dborderowner.NewMetadataReader(ctx, scoped.Database, registry, r.wal)
 	if err != nil {
 		return databaseMetadataAuthorities{}, err
 	}
@@ -78,13 +78,6 @@ func (r databaseMetadataReaders) open(ctx context.Context, scoped DatabaseMetada
 		}
 		if r.workload != nil {
 			a.workload = authority
-		}
-	}
-	// Offers independently check readiness before probing the provider.
-	// Declarations and workload reads check the scoped WAL on FindBinding.
-	if startup {
-		if err := reader.ConfirmReadiness(ctx); err != nil {
-			return databaseMetadataAuthorities{}, err
 		}
 	}
 	return a, nil

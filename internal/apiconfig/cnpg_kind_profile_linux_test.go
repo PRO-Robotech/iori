@@ -55,7 +55,7 @@ func TestCNPGKindPublishedProfileUsesOnlyItsControllerExchange(t *testing.T) {
 	cfg := AssignmentDatabaseQualificationReadConfig{CNPG: &AssignmentDatabaseCNPG{}, published: &cnpgIssuerObservations{
 		profile: publishedCNPGProfile(client, epoch),
 		order: cnpgKindOrderObservations{
-			server: func(_ context.Context, p dbordereffect.CNPGOrderPlanProfile, o dborderowner.EffectOrder) (string, error) {
+			server: func(_ context.Context, p dbordereffect.CNPGOrderPlanProfile, o dborderowner.EffectOrder, _ dborderowner.QualificationOrder) (string, error) {
 				if p != profile || o != order {
 					return "", dborderowner.ErrDenied
 				}
@@ -74,7 +74,7 @@ func TestCNPGKindPublishedProfileUsesOnlyItsControllerExchange(t *testing.T) {
 	if err != nil || got != profile {
 		t.Fatalf("profile (HBA=%t metrics=%t) differs after projection: %v", got.RestrictRuntimeHBA, got.ExporterTLS, err)
 	}
-	if id, err := observations.server(t.Context(), got, order); err != nil || id != material.ServerTLSSecret.UID {
+	if id, err := observations.publishedServer(t.Context(), got, order, observedQualificationOrder(order)); err != nil || id != material.ServerTLSSecret.UID {
 		t.Fatal("unexpected TLS identity", err)
 	}
 	if _, err := observations.migration(); err == nil {

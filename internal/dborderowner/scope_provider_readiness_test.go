@@ -117,6 +117,36 @@ func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 		name, change, restore string
 	}{
 		{
+			name:    "reader authorization cannot become a definer",
+			change:  "ALTER FUNCTION iori_db_order.authorize_metadata_read(text,text,text,text,text) SECURITY DEFINER",
+			restore: "ALTER FUNCTION iori_db_order.authorize_metadata_read(text,text,text,text,text) SECURITY INVOKER",
+		},
+		{
+			name:    "registration lookup cannot be public",
+			change:  "GRANT EXECUTE ON FUNCTION iori_db_order.metadata_scope_login(text,text,text,text,text) TO PUBLIC",
+			restore: "REVOKE EXECUTE ON FUNCTION iori_db_order.metadata_scope_login(text,text,text,text,text) FROM PUBLIC",
+		},
+		{
+			name:    "reader must not modify orders",
+			change:  "GRANT UPDATE (class) ON iori_db_order.orders TO iori_db_order_metadata",
+			restore: "REVOKE UPDATE (class) ON iori_db_order.orders FROM iori_db_order_metadata",
+		},
+		{
+			name:    "reader must not see enrollment data",
+			change:  "GRANT SELECT (login_name) ON iori_db_order.runtime_scopes TO iori_db_order_metadata",
+			restore: "REVOKE SELECT (login_name) ON iori_db_order.runtime_scopes FROM iori_db_order_metadata",
+		},
+		{
+			name:    "reader requires forced row security",
+			change:  "ALTER TABLE iori_db_order.orders NO FORCE ROW LEVEL SECURITY",
+			restore: "ALTER TABLE iori_db_order.orders FORCE ROW LEVEL SECURITY",
+		},
+		{
+			name:    "reader rejects a permissive public policy",
+			change:  "CREATE POLICY extra ON iori_db_order.publications FOR SELECT TO PUBLIC USING (true)",
+			restore: "DROP POLICY extra ON iori_db_order.publications",
+		},
+		{
 			name:    "provider cannot create roles",
 			change:  "ALTER ROLE iori_db_order_scope_provider NOCREATEROLE",
 			restore: "ALTER ROLE iori_db_order_scope_provider CREATEROLE",

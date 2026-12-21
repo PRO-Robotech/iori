@@ -43,9 +43,8 @@ type DatabaseOrderMetadataRuntime struct {
 	StartupTimeout time.Duration
 }
 
-// RunDatabaseOrderMetadataOwner starts one protected listener. An installed
-// single-scope reader must pass readiness before the listener binds; a dynamic
-// reader validates its enrollment and live WAL on the selected scope.
+// RunDatabaseOrderMetadataOwner starts one protected listener. Each reader
+// verifies its scoped session and WAL boundary when serving a request.
 func RunDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMetadataRuntime) error {
 	deadline := time.Now().Add(config.startupBudget())
 	server, release, err := openDatabaseOrderMetadataOwner(ctx, config)
@@ -117,8 +116,6 @@ func openDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMet
 		}
 	}
 
-	startup, cancel := context.WithTimeout(ctx, config.startupBudget())
-	defer cancel()
 	routes := referencemeta.DatabaseOwnerConfig{
 		InstallationID: registry.Scope.InstallationID, Peers: peers, Timeout: timeout, EnvironmentScoped: registry.EnvironmentScoped,
 	}
@@ -141,9 +138,9 @@ func openDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMet
 		if err != nil {
 			return nil, nil, err
 		}
-		a, err := readers.open(startup, DatabaseMetadataScope{
+		a, err := readers.open(ctx, DatabaseMetadataScope{
 			Registry: registry, Database: database, Probe: readers.registered.Probe, Issue: config.Issue,
-		}, true)
+		})
 		if err != nil {
 			return nil, nil, err
 		}

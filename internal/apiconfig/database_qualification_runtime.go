@@ -28,8 +28,8 @@ import (
 // AssignmentDatabaseQualificationReadConfig supplies each role with its
 // independently enrolled live read authorities. SQL selects the certificate
 // login through the native scope directory. An external provider can supply
-// its own scoped Database callback. The qualification reader independently
-// verifies SQL RLS and privileges and confirms transaction snapshots via WAL.
+// its own scoped Database callback. The capture controller observes SQL
+// grants and RLS. Both readers confirm their own snapshots through WAL.
 type AssignmentDatabaseQualificationReadConfig struct {
 	published *cnpgIssuerObservations
 	CNPG      *AssignmentDatabaseCNPG
@@ -92,9 +92,10 @@ type cnpgIssuerObservations struct {
 }
 
 type qualificationObservations struct {
-	read      dborderbridge.ReadCNPGQualificationProfile
-	server    func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
-	migration func() (dbordereffect.ReadCNPGMigrationNativeObservation, error)
+	read            dborderbridge.ReadCNPGQualificationProfile
+	server          func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+	publishedServer func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder, dborderowner.QualificationOrder) (string, error)
+	migration       func() (dbordereffect.ReadCNPGMigrationNativeObservation, error)
 }
 
 func (r AssignmentDatabaseQualificationReadConfig) observations(ns dbordereffect.NamespaceTarget) (qualificationObservations, error) {
@@ -111,7 +112,7 @@ func (r AssignmentDatabaseQualificationReadConfig) observations(ns dbordereffect
 				return dbordereffect.CNPGOrderPlanProfile{}, dborderowner.ErrUnavailable
 			}
 			return profile, nil
-		}, server: source.order.server, migration: func() (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
+		}, publishedServer: source.order.server, migration: func() (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
 			if r.CNPG.file.Migration == nil {
 				return nil, dborderowner.ErrDenied
 			}
@@ -171,7 +172,7 @@ func (r AssignmentDatabaseQualificationReadConfig) openState(ctx context.Context
 	stateConfig := dborderbridge.CNPGQualificationStateConfig{
 		Namespace: ns, ControllerID: reg.ControllerID, ControllerHomeAccountID: reg.HomeAccountID,
 		InstallationWorkload: reg.Workload, Targets: reg.Targets, ReadProfile: observations.read,
-		ReadServerTLSSecretUID: observations.server,
+		ReadServerTLSSecretUID: observations.server, PublishedServerTLS: observations.publishedServer,
 	}
 	var database *pgxpool.Config
 	if r.SQL == nil {

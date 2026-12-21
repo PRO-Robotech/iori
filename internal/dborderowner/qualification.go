@@ -32,6 +32,9 @@ func OpenQualificationReader(ctx context.Context, database *pgxpool.Config, scop
 	if err != nil {
 		return nil, err
 	}
+	registry.authorizeRead = func(ctx context.Context, tx pgx.Tx) error {
+		return checkQualificationRole(ctx, tx, scope)
+	}
 	return &QualificationReader{registry: registry}, nil
 }
 
@@ -43,14 +46,67 @@ func (r *QualificationReader) Read(ctx context.Context, order EffectOrder) (Qual
 	if r == nil || r.registry == nil || ctx == nil || !order.valid() {
 		return QualificationOrder{}, ErrInvalid
 	}
-	s := r.registry
+	return readQualificationOrder(ctx, r.registry, order)
+}
+
+// PublishedQualificationReader only returns an order when the capture
+// controller attests that exact WAL-confirmed snapshot. It cannot read a
+// frozen descriptor or authorize a metadata grant.
+type PublishedQualificationReader struct{ registry *Store }
+
+func OpenPublishedQualificationReader(ctx context.Context, database *pgxpool.Config, scope Scope, wal store.WALAuthority) (*PublishedQualificationReader, error) {
+	if ctx == nil || !scope.valid() {
+		return nil, ErrInvalid
+	}
+	// The configured connection already authenticates the directory's login
+	// and OID. Only authorize the session for its actual enrolled scope here.
+	registry, err := newRegistry(ctx, database, Config{Scope: scope}, wal, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	registry.authorizeRead = func(ctx context.Context, tx pgx.Tx) error {
+		const query = `SELECT current_user = session_user AND pg_catalog.pg_has_role(session_user, 'iori_db_order_qualification', 'USAGE')
+			AND iori_db_order.scope_matches($1,$2,$3,$4,$5)`
+		var allowed bool
+		if err := tx.QueryRow(ctx, query, scopeArgs(scope)...).Scan(&allowed); err != nil || !allowed {
+			return ErrUnavailable
+		}
+		return nil
+	}
+	return &PublishedQualificationReader{registry: registry}, nil
+}
+
+func (r *PublishedQualificationReader) Close() { r.registry.Close() }
+
+// ReadOpen requires a fresh proof even if RLS returns no visible fences.
+// Ask for the signed observation after releasing the SQL connection and confirming WAL.
+func (r *PublishedQualificationReader) ReadOpen(ctx context.Context, order EffectOrder,
+	confirm func(context.Context, QualificationOrder) error,
+) (QualificationOrder, error) {
+	if r == nil || r.registry == nil || ctx == nil || !order.valid() || confirm == nil {
+		return QualificationOrder{}, ErrInvalid
+	}
+	candidate, err := readQualificationOrder(ctx, r.registry, order)
+	if err != nil {
+		return QualificationOrder{}, err
+	}
+	if candidate.Frozen || candidate.Closed {
+		return QualificationOrder{}, ErrDenied
+	}
+	if ctx.Err() != nil || confirm(ctx, candidate) != nil || ctx.Err() != nil {
+		return QualificationOrder{}, ErrUnavailable
+	}
+	return candidate, nil
+}
+
+func readQualificationOrder(ctx context.Context, s *Store, order EffectOrder) (QualificationOrder, error) {
+	if s.authorizeRead == nil {
+		return QualificationOrder{}, ErrUnavailable
+	}
 	if err := s.authorize(order.Key); err != nil {
 		return QualificationOrder{}, err
 	}
 	return transact(ctx, s, pgx.ReadOnly, func(tx pgx.Tx) (QualificationOrder, error) {
-		if err := checkQualificationRole(ctx, tx, s.config.Scope); err != nil {
-			return QualificationOrder{}, err
-		}
 		accepted, err := findEffectOrder(ctx, tx, order)
 		if err != nil {
 			return QualificationOrder{}, err
@@ -68,7 +124,7 @@ func (r *QualificationReader) Read(ctx context.Context, order EffectOrder) (Qual
 // ReadFrozenPlan returns the canonical descriptor snapshot for the exact
 // order. The qualification login has no permission to change a plan.
 func (r *QualificationReader) ReadFrozenPlan(ctx context.Context, order EffectOrder) (FrozenEffectPlan, error) {
-	if r == nil || r.registry == nil || ctx == nil || !order.valid() {
+	if r == nil || r.registry == nil || r.registry.authorizeRead == nil || ctx == nil || !order.valid() {
 		return FrozenEffectPlan{}, ErrInvalid
 	}
 	s := r.registry
@@ -76,9 +132,6 @@ func (r *QualificationReader) ReadFrozenPlan(ctx context.Context, order EffectOr
 		return FrozenEffectPlan{}, err
 	}
 	return transact(ctx, s, pgx.ReadOnly, func(tx pgx.Tx) (FrozenEffectPlan, error) {
-		if err := checkQualificationRole(ctx, tx, s.config.Scope); err != nil {
-			return FrozenEffectPlan{}, err
-		}
 		accepted, err := findEffectOrder(ctx, tx, order)
 		if err != nil {
 			return FrozenEffectPlan{}, err

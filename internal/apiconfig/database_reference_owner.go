@@ -233,9 +233,7 @@ func (cfg databaseReferenceConfiguration) open(ctx context.Context, plan databas
 		_ = iam.Close()
 		return nil, nil, err
 	}
-	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	reader, err := dborderowner.OpenMetadataReader(startup, database, plan.registry, wal)
+	reader, err := dborderowner.NewMetadataReader(ctx, database, plan.registry, wal)
 	if err != nil {
 		_ = iam.Close()
 		return nil, nil, err
@@ -253,10 +251,6 @@ func (cfg databaseReferenceConfiguration) open(ctx context.Context, plan databas
 		InstallationID: cfg.InstallationID, Peers: []referencemeta.DatabaseOwnerPeer{peer}, Timeout: timeout, Declaration: metadata,
 	})
 	if err != nil {
-		release()
-		return nil, nil, err
-	}
-	if err := reader.ConfirmReadiness(startup); err != nil {
 		release()
 		return nil, nil, err
 	}
