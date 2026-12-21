@@ -40,12 +40,11 @@ type ownerReadiness struct {
 }
 
 type readinessPublication struct {
-	cliLoginDatabaseOID uint32
-	cliLoginObservedAt  time.Time
-	admission           Admission
-	primary             wirePrimary
-	flush               uint64
-	observedAt          time.Time
+	grants     DatabaseGrants
+	admission  Admission
+	primary    wirePrimary
+	flush      uint64
+	observedAt time.Time
 }
 
 func (o *walVerification) startReadiness(ctx context.Context, closeBackend func() error) func() error {
@@ -112,7 +111,7 @@ func (o *walVerification) publishReadiness(ctx context.Context) bool {
 		return false
 	}
 	o.readiness.publication = readinessPublication{
-		cliLoginDatabaseOID: sample.CLILoginDatabaseOID, cliLoginObservedAt: sample.CLILoginObservedAt,
+		grants:    sample.Grants,
 		admission: admission, primary: wirePrimary(sample.Primary), flush: parseLSN(sample.FlushLSN), observedAt: sample.ObservedAt,
 	}
 	o.readiness.notifyLocked()
@@ -171,31 +170,37 @@ func (o *walVerification) observeReadinessStream(ctx context.Context, a Admissio
 	return observations[0], true
 }
 
-// cliLoginPublication consumes the controller's last completed reconciliation.
-// A CLI request cannot start a catalog query or refresh an expired publication.
-func (o *walVerification) cliLoginPublication(admission Admission, packet wireRequest) (time.Time, bool) {
+// A request consumes the controller's last completed reconciliation. A new
+// stream sample alone cannot refresh a failed or expired catalog observation.
+func (o *walVerification) contractPublication(admission Admission, packet wireRequest) (time.Time, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.readiness == nil || o.readiness.ctx.Err() != nil || !o.usable || o.latest != admission {
+	if o.readiness == nil || o.readiness.ctx.Err() != nil || !o.usable || o.latest != admission || !packet.wireContract.valid() {
 		return time.Time{}, false
 	}
 	fact := o.readiness.publication
-	if fact.cliLoginDatabaseOID == 0 || uint64(fact.cliLoginDatabaseOID) != decimalID(packet.DatabaseOID) ||
-		fact.admission != admission || fact.primary != packet.Primary ||
-		fact.cliLoginObservedAt.After(fact.observedAt) ||
-		!time.Now().Before(fact.cliLoginObservedAt.Add(readinessMaxAge)) {
+	if fact.admission != admission || fact.primary != packet.Primary {
 		return time.Time{}, false
 	}
-	return fact.cliLoginObservedAt, true
+	now := time.Now()
+	for _, grant := range fact.grants {
+		if grant.Contract == packet.Contract &&
+			uint64(grant.DatabaseOID) == decimalID(packet.DatabaseOID) &&
+			uint64(grant.LoginOID) == decimalID(packet.LoginOID) &&
+			!grant.ObservedAt.After(fact.observedAt) && now.Before(grant.ObservedAt.Add(readinessMaxAge)) {
+			return grant.ObservedAt, true
+		}
+	}
+	return time.Time{}, false
 }
 
-func (reply wireResponse) matchesCLILogin(packet wireRequest, now time.Time) bool {
-	if !cliPhase(packet.Phase) {
-		return reply.DatabaseOID == "" && reply.CLILoginObservedAt == ""
+func (reply wireResponse) matchesContract(packet wireRequest, now time.Time) bool {
+	if !contractPhase(packet.Phase) {
+		return reply.wireContract == (wireContract{}) && reply.ContractObservedAt == ""
 	}
-	stamp, err := time.Parse(time.RFC3339Nano, reply.CLILoginObservedAt)
-	return err == nil && utcInstant.MatchString(reply.CLILoginObservedAt) &&
-		packet.DatabaseOID != "" && reply.DatabaseOID == packet.DatabaseOID &&
+	stamp, err := time.Parse(time.RFC3339Nano, reply.ContractObservedAt)
+	return err == nil && utcInstant.MatchString(reply.ContractObservedAt) &&
+		packet.wireContract.valid() && reply.wireContract == packet.wireContract &&
 		!stamp.After(now.Add(clockSkew)) && now.Before(stamp.Add(readinessMaxAge))
 }
 

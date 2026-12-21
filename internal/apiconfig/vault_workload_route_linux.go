@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -236,7 +237,7 @@ func openLoadedVaultWorkloadRoute(ctx context.Context, cfg vaultWorkloadRouteCon
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ledger, err := vaultgrant.OpenAttemptStore(startup, database, wal, cfg.InstallationID)
+	ledger, err := vaultgrant.OpenAttemptStore(startup, database, wal, cfg.InstallationID, store.ContractVaultWorkloadGuard)
 	if err != nil {
 		closeAuthority()
 		closeObservation()

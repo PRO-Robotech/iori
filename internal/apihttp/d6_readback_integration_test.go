@@ -494,9 +494,22 @@ func d6ProfilePlan(t *testing.T, target *ioriv1.ControllerTarget, owner store.Fe
 	return plan, agentDigest
 }
 
+type d6SnapshotAuthority struct {
+	*testAuthorities
+	database, login uint32
+}
+
+func (a *d6SnapshotAuthority) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	if contract != store.ContractWorkloadSnapshot || databaseOID != a.database || loginOID != a.login {
+		return nil
+	}
+	return a.testAuthorities
+}
+
 func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresStore {
 	t.Helper()
 	cluster := testPool(t, socket, "iori_dl01_admin")
+	testpostgres.LockLogin(t, cluster.Config().ConnConfig, "iori_workload_readback")
 	const provisionGroup = `DO $group$ BEGIN
 		PERFORM pg_advisory_xact_lock(20261204090000);
 		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_workload_readback_runtime') THEN
@@ -505,8 +518,8 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 	END $group$`
 	mustExec(t, cluster, provisionGroup)
 	mustExec(t, cluster, `CREATE DATABASE iori_d6_observer_store_test`)
-	testpostgres.CleanupD6(t, cluster, "iori_d6_observer_store_test", "iori_d6_snapshot_fixture_runtime")
-	mustExec(t, cluster, `CREATE ROLE iori_d6_snapshot_fixture_runtime LOGIN IN ROLE iori_workload_readback_runtime`)
+	mustExec(t, cluster, `CREATE ROLE iori_workload_readback LOGIN IN ROLE iori_workload_readback_runtime`)
+	testpostgres.CleanupRoles(t, cluster, "iori_d6_observer_store_test", []string{"iori_workload_readback"})
 	admin := testPoolInDB(t, socket, "iori_dl01_admin", "iori_d6_observer_store_test")
 	schema, err := os.ReadFile("../../deploy/postgresql/20261204090000_workload_readback.sql")
 	if err != nil {
@@ -516,8 +529,12 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 		t.Fatal(err)
 	}
 	mustExec(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_readback_runtime")
-	config := testPoolInDB(t, socket, "iori_d6_snapshot_fixture_runtime", "iori_d6_observer_store_test").Config()
-	store, err := workloadreadback.OpenPostgresStore(t.Context(), config, &testAuthorities{})
+	config := testPoolInDB(t, socket, "iori_workload_readback", "iori_d6_observer_store_test").Config()
+	database, login, err := store.ObserveWorkloadSnapshotGrants(t.Context(), admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := workloadreadback.OpenPostgresStore(t.Context(), config, &d6SnapshotAuthority{new(testAuthorities), database, login})
 	if err != nil {
 		t.Fatal(err)
 	}

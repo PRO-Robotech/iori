@@ -10,47 +10,69 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-func TestObserveCLILoginDatabaseOID(t *testing.T) {
+func TestObserveDatabaseGrants(t *testing.T) {
 	const databaseOID uint32 = 16390
 	for _, tc := range []struct {
-		name string
-		oid  uint32
-		err  error
-		want uint32
+		name       string
+		err        error
+		oid, login uint32
 	}{
-		{name: "valid grants", oid: databaseOID, want: databaseOID},
-		{name: "missing schema", err: pgx.ErrNoRows},
-		{name: "query failure after scanning OID", oid: databaseOID, err: errors.New("catalog query failed")},
+		{"valid", nil, databaseOID, 16502},
+		{"missing schema", pgx.ErrNoRows, 0, 0},
+		{"query failure after scanning", errors.New("catalog query failed"), databaseOID, 16502},
+		{"missing login", nil, databaseOID, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			query := catalogQueryFunc(func(ctx context.Context, _ string, _ ...any) pgx.Row {
 				calls++
-				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > cliLoginObservationTimeout {
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > catalogObservationTimeout {
 					t.Fatal("catalog query must have a bounded deadline")
 				}
 				return catalogScanFunc(func(dest ...any) error {
-					*dest[0].(*uint32) = tc.oid
-					return tc.err
+					if calls == 1 {
+						*dest[0].(*uint32), *dest[1].(*uint32) = tc.oid, tc.login
+						return tc.err
+					}
+					*dest[0].(*uint32), *dest[1].(*uint32) = databaseOID, uint32(16501+calls)
+					return nil
 				})
 			})
-			if got := observeCLILoginDatabaseOID(t.Context(), query); got != tc.want || calls != 1 {
-				t.Fatalf("catalog returned %d, want %d, after %d queries", got, tc.want, calls)
+			started := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), catalogObservationTimeout)
+			defer cancel()
+			recoveries := 0
+			got := readGrantSet(ctx, query, databaseGrantChecks, func() error { recoveries++; return nil })
+			if (recoveries == 1) != (tc.err != nil || tc.login == 0) {
+				t.Fatalf("unexpected recoveries %d", recoveries)
+			}
+			if calls != len(got) {
+				t.Fatalf("catalog returned %d grants after %d queries", len(got), calls)
+			}
+			seen := map[store.DatabaseContract]bool{}
+			for i, grant := range got {
+				if i == 0 && (tc.err != nil || tc.login == 0) {
+					if grant != (DatabaseGrant{}) {
+						t.Fatal("failed catalog query published a grant")
+					}
+					continue
+				}
+				if !grant.Contract.Valid() || seen[grant.Contract] || grant.DatabaseOID != databaseOID || grant.LoginOID != uint32(16502+i) || grant.ObservedAt.Before(started) {
+					t.Fatalf("invalid grant %d: %#v", i, grant)
+				}
+				seen[grant.Contract] = true
 			}
 		})
 	}
-
 	t.Run("too little time before publication deadline", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), cliLoginObservationTimeout)
+		ctx, cancel := context.WithTimeout(t.Context(), catalogObservationTimeout)
 		defer cancel()
-		query := catalogQueryFunc(func(context.Context, string, ...any) pgx.Row {
-			t.Fatal("catalog query consumed the remaining readiness budget")
-			return nil
-		})
-		if got := observeCLILoginDatabaseOID(ctx, query); got != 0 {
-			t.Fatalf("catalog returned %d without a query", got)
+		if got := observeDatabaseGrants(ctx, nil); got != (DatabaseGrants{}) {
+			t.Fatal("catalog grants without a query")
 		}
 	})
 }

@@ -33,7 +33,7 @@ func TestRotatingKindObserverReusesTLSAndPreservesObservationModes(t *testing.T)
 			if got != admission {
 				t.Fatalf("unexpected readiness admission: %+v", got)
 			}
-			return []StreamObservation{{Generation: 3, CLILoginDatabaseOID: 16390}}, nil
+			return []StreamObservation{{Generation: 3, Grants: DatabaseGrants{{Contract: "cli-login", DatabaseOID: 16390, LoginOID: 16502}}}}, nil
 		},
 	}
 	observer, release := mustMakeRotatingObserver(t, func() ([32]byte, error) {
@@ -55,7 +55,7 @@ func TestRotatingKindObserverReusesTLSAndPreservesObservationModes(t *testing.T)
 		{StreamObservation{Generation: 2}, func() ([]StreamObservation, error) {
 			return observer.(kindAddressObserver).observeKindAddress(ctx, admission, published)
 		}},
-		{StreamObservation{Generation: 3, CLILoginDatabaseOID: 16390}, func() ([]StreamObservation, error) {
+		{StreamObservation{Generation: 3, Grants: DatabaseGrants{{Contract: "cli-login", DatabaseOID: 16390, LoginOID: 16502}}}, func() ([]StreamObservation, error) {
 			return observer.(readinessStreamObserver).observeReadinessStreams(ctx, admission)
 		}},
 	} {

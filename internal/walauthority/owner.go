@@ -22,6 +22,7 @@ import (
 
 	"github.com/PRO-Robotech/corelib/httpbody"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
@@ -58,7 +59,7 @@ type OwnerCaller struct {
 func ValidPinnedCallerRole(name string) bool {
 	switch name {
 	case "proxy", "assignmentController", "databaseReader", "leaseSigner", "vaultRoute",
-		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback", QualificationCaptureRole, MigrationStageIssuerRole:
+		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback", "workloadReadback", QualificationCaptureRole, MigrationStageIssuerRole:
 		return true
 	default:
 		return false
@@ -209,8 +210,8 @@ func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stop := context.AfterFunc(a.lifetime, cancel)
 		defer stop()
 	}
-	// Only the primary API caller may request authorization for CLI sessions.
-	if cliPhase(packet.Phase) && caller != 0 {
+	// A TLS client may only consume contracts for its own component.
+	if contractPhase(packet.Phase) && !a.allowsContract(caller, packet.wireContract) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -247,6 +248,36 @@ func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if _, err := w.Write(body); err != nil {
 		logWALOwnerFailure(ctx, packet, "response_write", started)
+	}
+}
+
+func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
+	if !scope.valid() {
+		return false
+	}
+	if scope.Contract == store.ContractCLILogin {
+		return caller == 0
+	}
+	if caller <= 0 || caller > len(a.config.AllowedCallers) {
+		return false
+	}
+	// The combined proxy uses one pinned identity. A separately enrolled
+	// reader can request only the contract of its own listener.
+	switch a.config.AllowedCallers[caller-1].Role {
+	case "proxy":
+		return true
+	case "vaultRoute":
+		return scope.Contract == store.ContractVaultRoute
+	case "vaultWorkloadGuard":
+		return scope.Contract == store.ContractVaultWorkloadGuard
+	case "projectionProof":
+		return scope.Contract == store.ContractProjectionReader
+	case "workloadFenceReadback":
+		return scope.Contract == store.ContractFenceReader || scope.Contract == store.ContractDeploymentAdmission
+	case "workloadReadback":
+		return scope.Contract == store.ContractWorkloadSnapshot
+	default:
+		return false
 	}
 }
 
@@ -317,16 +348,16 @@ func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	}
 	keys := []string{"version", "requestId", "installationId", "phase", "primary"}
 	switch envelope.Phase {
-	case openPhase, cliOpenPhase:
-	case confirmPhase, cliConfirmPhase:
+	case openPhase, contractOpenPhase:
+	case confirmPhase, contractConfirmPhase:
 		keys = append(keys, "generation", "standbyChannel", "insertLsn")
 	case readinessPhase:
 		keys = append(keys, "insertLsn", "waitMillis")
 	default:
 		return packet, false
 	}
-	if cliPhase(envelope.Phase) {
-		keys = append(keys, "databaseOid")
+	if contractPhase(envelope.Phase) {
+		keys = append(keys, "contract", "databaseOid", "loginOid")
 	}
 	if decodeObject(raw, &packet, keys...) != nil || packet.Version != wireVersion || !wireID.MatchString(packet.InstallationID) {
 		return wireRequest{}, false
@@ -335,12 +366,10 @@ func decodeWALRequestFields(raw []byte) (wireRequest, bool) {
 	if err != nil || id.String() != packet.RequestID || id.Variant() != uuid.RFC4122 {
 		return wireRequest{}, false
 	}
-	if cliPhase(packet.Phase) {
-		if oid := decimalID(packet.DatabaseOID); oid == 0 || oid > 1<<32-1 {
-			return wireRequest{}, false
-		}
+	if contractPhase(packet.Phase) && !packet.wireContract.valid() {
+		return wireRequest{}, false
 	}
-	if packet.Phase != openPhase && packet.Phase != cliOpenPhase && parseLSN(packet.InsertLSN) == 0 ||
+	if packet.Phase != openPhase && packet.Phase != contractOpenPhase && parseLSN(packet.InsertLSN) == 0 ||
 		confirmsWAL(packet.Phase) && (decimalID(packet.Generation) == 0 || !validWALChannel(packet.StandbyChannel)) ||
 		packet.Phase == readinessPhase && (packet.WaitMillis == nil || *packet.WaitMillis < 0 ||
 			*packet.WaitMillis > int(readinessMaxWait.Milliseconds())) {
@@ -410,13 +439,13 @@ func (o *walVerification) verify(ctx context.Context, packet wireRequest) (wireR
 	if !ok || current != admission {
 		return reject("admission_close")
 	}
-	if cliPhase(packet.Phase) {
-		observedAt, ok := o.cliLoginPublication(admission, packet)
+	if contractPhase(packet.Phase) {
+		observedAt, ok := o.contractPublication(admission, packet)
 		if !ok {
-			return reject("cli_login_grants")
+			return reject("database_contract_" + string(packet.Contract))
 		}
-		reply.DatabaseOID = packet.DatabaseOID
-		reply.CLILoginObservedAt = observedAt.UTC().Format(time.RFC3339Nano)
+		reply.wireContract = packet.wireContract
+		reply.ContractObservedAt = observedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return reply, true
 }

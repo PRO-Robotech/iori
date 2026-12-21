@@ -98,11 +98,14 @@ func openNativeDeploymentProjection(t *testing.T, options testopenbao.Config) na
 		return client
 	}
 
-	database, writerDB, readerDB := projectionJournalFixture(t)
+	database, observer, writerDB, readerDB := projectionJournalFixture(t)
 	// This test observes the physical journal and local WAL boundaries. The
 	// confirmation authority is the controlled test fixture.
 	wal := &journalTestWAL{}
 	wal.generation.Store(1)
+	if _, _, err := wal.publishReaderGrants(t.Context(), observer); err != nil {
+		t.Fatal(err)
+	}
 	writerJournal, err := OpenPostgresJournal(t.Context(), writerDB, wal)
 	if err != nil {
 		t.Fatal("cannot open the PostgreSQL projection writer", err)

@@ -36,7 +36,11 @@ type PostgresStore struct {
 // OpenPostgresStore admits connections to the independent workload owner's
 // primary from a restricted login. The deployment installs its schema first.
 func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*PostgresStore, error) {
-	if config == nil || authority == nil {
+	if config == nil || config.ConnConfig == nil || config.ConnConfig.User != store.ContractWorkloadSnapshot.Login() {
+		return nil, errSnapshotStore
+	}
+	scoped, err := store.RequireDatabaseContract(authority, store.ContractWorkloadSnapshot)
+	if err != nil {
 		return nil, errSnapshotStore
 	}
 	config = config.Copy()
@@ -71,41 +75,16 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 		pool.Close()
 		return nil, errSnapshotStore
 	}
-	return &PostgresStore{pool: pool, authority: authority}, nil
+	return &PostgresStore{pool: pool, authority: scoped}, nil
 }
 
 func (s *PostgresStore) Close() { s.pool.Close() }
 
 func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
-	const query = `SELECT current_user = session_user AND login.rolcanlogin
-		AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
-		AND pg_catalog.pg_has_role(session_user, 'iori_workload_readback_runtime', 'USAGE')
-		AND NOT EXISTS (
-			SELECT 1 FROM pg_catalog.pg_roles AS extra
-			WHERE (extra.rolsuper OR extra.rolbypassrls OR extra.rolcreaterole OR extra.rolcreatedb OR extra.rolreplication
-				OR extra.rolname IN ('pg_database_owner', 'pg_read_all_data', 'pg_write_all_data',
-					'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program'))
-				AND pg_catalog.pg_has_role(session_user, extra.oid, 'MEMBER')
-		)
-		AND pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.snapshots', 'SELECT')
-		AND pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.snapshots', 'INSERT')
-		AND NOT pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.snapshots', 'UPDATE, DELETE, TRUNCATE, TRIGGER')
-		AND NOT pg_catalog.has_any_column_privilege(session_user, 'iori_workload_readback.snapshots', 'UPDATE')
-		AND NOT pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.retention', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
-		AND NOT pg_catalog.has_any_column_privilege(session_user, 'iori_workload_readback.retention', 'INSERT, UPDATE')
-		AND NOT pg_catalog.has_schema_privilege(session_user, 'iori_workload_readback', 'CREATE')
-		AND NOT EXISTS (
-			SELECT 1 FROM pg_catalog.pg_namespace AS schema
-			WHERE schema.nspname = 'iori_workload_readback' AND pg_catalog.pg_has_role(session_user, schema.nspowner, 'MEMBER')
-		)
-		AND NOT pg_catalog.has_function_privilege(session_user, 'iori_workload_readback.prune_expired_snapshots(integer)', 'EXECUTE')
-		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-		AND pg_catalog.current_setting('fsync') = 'on'
-		AND pg_catalog.current_setting('full_page_writes') = 'on'
-		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
-		AND policy.minimum_ns >= $1
-	FROM pg_catalog.pg_roles AS login CROSS JOIN iori_workload_readback.retention AS policy
-	WHERE login.rolname = session_user AND policy.version = 1`
+	if store.AuthenticateJournalSession(ctx, conn, store.ContractWorkloadSnapshot) != nil {
+		return errSnapshotStore
+	}
+	const query = `SELECT minimum_ns >= $1 FROM iori_workload_readback.retention WHERE version = 1`
 	var allowed bool
 	if err := conn.QueryRow(ctx, query, effectreadback.MinWorkloadSnapshotRetention.Nanoseconds()).Scan(&allowed); err != nil || !allowed {
 		return errSnapshotStore

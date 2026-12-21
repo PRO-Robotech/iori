@@ -10,15 +10,15 @@ import (
 
 var errCLILoginGrants = errors.New("durable CLI session schema or PostgreSQL permissions are unavailable")
 
-// ObserveCLILoginGrants returns the Iori database OID when the CLI session
+// ObserveCLILoginGrants returns database and API login OIDs when the CLI session
 // objects and iori_api's access match the migration. The controller runs this
 // query on its verified WAL observer connection. Catalog OIDs let it resolve
 // the objects without USAGE on the Iori schema.
-func ObserveCLILoginGrants(ctx context.Context, db QueryRower) (uint32, error) {
+func ObserveCLILoginGrants(ctx context.Context, db QueryRower) (uint32, uint32, error) {
 	if ctx == nil || db == nil {
-		return 0, errCLILoginGrants
+		return 0, 0, errCLILoginGrants
 	}
-	const query = `SELECT db.oid
+	const query = `SELECT db.oid, login.oid
 	FROM pg_catalog.pg_database AS db
 	JOIN pg_catalog.pg_roles AS login ON login.rolname = 'iori_api'
 	JOIN pg_catalog.pg_roles AS runtime ON runtime.rolname = 'iori_runtime'
@@ -83,9 +83,9 @@ func ObserveCLILoginGrants(ctx context.Context, db QueryRower) (uint32, error) {
 				)
 		)`
 	const scopePolicy = "(encode(scope, 'hex'::text) = current_setting('iori.cli_login_scope'::text, true))"
-	var oid uint32
-	if err := db.QueryRow(ctx, query, scopePolicy).Scan(&oid); err != nil || oid == 0 {
-		return 0, errCLILoginGrants
+	var oid, login uint32
+	if err := db.QueryRow(ctx, query, scopePolicy).Scan(&oid, &login); err != nil || oid == 0 || login == 0 {
+		return 0, 0, errCLILoginGrants
 	}
-	return oid, nil
+	return oid, login, nil
 }

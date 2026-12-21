@@ -13,15 +13,17 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
-	wireVersion     = 1
-	openPhase       = "open"
-	confirmPhase    = "confirm"
-	readinessPhase  = "readiness"
-	cliOpenPhase    = "cli-login-open"
-	cliConfirmPhase = "cli-login-confirm"
+	wireVersion          = 1
+	openPhase            = "open"
+	confirmPhase         = "confirm"
+	readinessPhase       = "readiness"
+	contractOpenPhase    = "contract-open"
+	contractConfirmPhase = "contract-confirm"
 
 	maxStandbySettingBytes = 1024
 )
@@ -72,11 +74,28 @@ type wireFlush struct {
 	Authenticated    bool   `json:"authenticated"`
 }
 
-func cliPhase(phase string) bool    { return phase == cliOpenPhase || phase == cliConfirmPhase }
-func confirmsWAL(phase string) bool { return phase == confirmPhase || phase == cliConfirmPhase }
+func contractPhase(phase string) bool {
+	return phase == contractOpenPhase || phase == contractConfirmPhase
+}
+func confirmsWAL(phase string) bool { return phase == confirmPhase || phase == contractConfirmPhase }
+
+type wireContract struct {
+	Contract    store.DatabaseContract `json:"contract,omitempty"`
+	DatabaseOID string                 `json:"databaseOid,omitempty"`
+	LoginOID    string                 `json:"loginOid,omitempty"`
+}
+
+func (b wireContract) walScope() store.WALScope {
+	return store.WALScope{Contract: b.Contract, DatabaseOID: uint32(decimalID(b.DatabaseOID)), LoginOID: uint32(decimalID(b.LoginOID))}
+}
+
+func (b wireContract) valid() bool {
+	database, login := decimalID(b.DatabaseOID), decimalID(b.LoginOID)
+	return b.Contract.Valid() && database > 0 && database <= 1<<32-1 && login > 0 && login <= 1<<32-1
+}
 
 type wireRequest struct {
-	DatabaseOID    string      `json:"databaseOid,omitempty"`
+	wireContract
 	Version        int         `json:"version"`
 	RequestID      string      `json:"requestId"`
 	InstallationID string      `json:"installationId"`
@@ -89,8 +108,8 @@ type wireRequest struct {
 }
 
 type wireResponse struct {
-	DatabaseOID        string       `json:"databaseOid,omitempty"`
-	CLILoginObservedAt string       `json:"cliLoginObservedAt,omitempty"`
+	wireContract
+	ContractObservedAt string       `json:"contractObservedAt,omitempty"`
 	Version            int          `json:"version"`
 	RequestID          string       `json:"requestId"`
 	InstallationID     string       `json:"installationId"`
@@ -124,8 +143,8 @@ func decodeReadinessResponse(raw []byte, packet wireRequest, profile Profile) (w
 func decodeResponse(raw []byte, phase string, profile Profile) (wireResponse, error) {
 	var response wireResponse
 	keys := []string{"version", "requestId", "installationId", "phase", "observedAt", "approval"}
-	if cliPhase(phase) {
-		keys = append(keys, "databaseOid", "cliLoginObservedAt")
+	if contractPhase(phase) {
+		keys = append(keys, "contract", "databaseOid", "loginOid", "contractObservedAt")
 	}
 	if confirmsWAL(phase) {
 		keys = append(keys, "flush")

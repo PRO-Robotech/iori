@@ -40,8 +40,8 @@ func (w *cliSessionFixtureWAL) Confirm(_ context.Context, approval store.WALAppr
 	return nil
 }
 
-func (w *cliSessionFixtureWAL) ForCLILogin(databaseOID uint32) store.WALAuthority {
-	if databaseOID == 0 || w.denied.Load() || (w.databaseOID.Load() != 0 && databaseOID != w.databaseOID.Load()) {
+func (w *cliSessionFixtureWAL) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	if contract != store.ContractCLILogin || loginOID == 0 || databaseOID == 0 || w.denied.Load() || (w.databaseOID.Load() != 0 && databaseOID != w.databaseOID.Load()) {
 		return nil
 	}
 	return w
@@ -290,7 +290,7 @@ func TestObserveCLILoginGrantsPostgres(t *testing.T) {
 
 	assertReady := func(t *testing.T) {
 		t.Helper()
-		if got, err := store.ObserveCLILoginGrants(t.Context(), observer); err != nil || got != wantOID {
+		if got, login, err := store.ObserveCLILoginGrants(t.Context(), observer); err != nil || got != wantOID || login == 0 {
 			t.Fatalf("observed CLI grants for database OID %d, want %d with no error: %v", got, wantOID, err)
 		}
 	}
@@ -315,9 +315,9 @@ func TestObserveCLILoginGrantsPostgres(t *testing.T) {
 	} {
 		t.Run(change.name, func(t *testing.T) {
 			exec(t, admin, change.apply)
-			oid, err := store.ObserveCLILoginGrants(t.Context(), observer)
+			oid, login, err := store.ObserveCLILoginGrants(t.Context(), observer)
 			exec(t, admin, change.restore)
-			if oid != 0 || err == nil {
+			if oid != 0 || login != 0 || err == nil {
 				t.Fatalf("observed altered CLI grants for database OID %d: %v", oid, err)
 			}
 			assertReady(t)

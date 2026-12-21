@@ -66,11 +66,8 @@ type StreamObservation struct {
 	FlushLSN            string
 	SenderPID           int32
 	SenderStartedAt     time.Time
-	// CLILoginDatabaseOID is zero when the readiness sample did not prove CLI login grants.
-	CLILoginDatabaseOID uint32
-	// CLILoginObservedAt predates the catalog statement and any subsequent
-	// placement recheck. A later WAL sample cannot extend the grant.
-	CLILoginObservedAt time.Time
+	// Grants is populated only during the controller's background observation.
+	Grants DatabaseGrants
 }
 
 // StreamObserver reads current evidence through an owner-controlled, read-only

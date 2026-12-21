@@ -48,7 +48,15 @@ func (f *walInstallationFixture) CurrentAdmission(ctx context.Context, id string
 func (f *walInstallationFixture) ObserveStreams(ctx context.Context, a walauthority.Admission) ([]walauthority.StreamObservation, error) {
 	stamp := time.Now()
 	return []walauthority.StreamObservation{{
-		CLILoginDatabaseOID: 16401, CLILoginObservedAt: stamp,
+		Grants: walauthority.DatabaseGrants{
+			{Contract: store.ContractCLILogin, DatabaseOID: 16401, LoginOID: 16502, ObservedAt: stamp},
+			{Contract: store.ContractFenceReader, DatabaseOID: 16401, LoginOID: 16503, ObservedAt: stamp},
+			{Contract: store.ContractVaultRoute, DatabaseOID: 16401, LoginOID: 16504, ObservedAt: stamp},
+			{Contract: store.ContractVaultWorkloadGuard, DatabaseOID: 16401, LoginOID: 16505, ObservedAt: stamp},
+			{Contract: store.ContractProjectionReader, DatabaseOID: 16401, LoginOID: 16506, ObservedAt: stamp},
+			{Contract: store.ContractWorkloadSnapshot, DatabaseOID: 16401, LoginOID: 16507, ObservedAt: stamp},
+			{Contract: store.ContractDeploymentAdmission, DatabaseOID: 16401, LoginOID: 16503, ObservedAt: stamp},
+		},
 		ObservedAt: stamp, Generation: a.Generation, Primary: a.Primary, PrimaryPeerIdentity: a.PrimaryPeerIdentity,
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: a.Standby.ApplicationName, Channel: a.Standby.Channel,
 		SystemIdentifier: a.Primary.SystemIdentifier, Timeline: a.Primary.Timeline, FlushLSN: "B/10",
@@ -67,11 +75,17 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 		t.Fatalf("invalid controller transport: %v", err)
 	}
 	clientPin := sha256.Sum256(peer.ClientCertificate.Leaf.RawSubjectPublicKeyInfo)
+	proxyPair := orderAdmissionTestClientPair(t, dir, ca, caKey, "internal", installationProxyInternalURI, 808)
+	proxyLeaf, err := x509.ParseCertificate(proxyPair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyPin := sha256.Sum256(proxyLeaf.RawSubjectPublicKeyInfo)
 	raw := fmt.Sprintf(`{"version":1,"installationId":"iori-mvp","profile":"kind-single-node","timeout":"3s",
 		"controllerObservations":true,"callerUri":%q,
 		"listen":{"address":":10443","certificateFile":%q,"keyFile":%q,"clientCAFile":%q},
-		"allowedCallers":{"assignmentController":{"uri":%q,"spkiSha256":"%x"}}}`,
-		installationAPIProxyURI, proxy.CertificateFile, proxy.KeyFile, ca, installationControllerProxyURI, clientPin)
+		"allowedCallers":{"assignmentController":{"uri":%q,"spkiSha256":"%x"},"proxy":{"uri":%q,"spkiSha256":"%x"}}}`,
+		installationAPIProxyURI, proxy.CertificateFile, proxy.KeyFile, ca, installationControllerProxyURI, clientPin, installationProxyInternalURI, proxyPin)
 	ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
 	defer stop()
 	path := writeFile(t, dir, "api.json", []byte(raw), 0600)
@@ -91,10 +105,16 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	effectTestServe(t, server, socket)
 	peer.Origin = "https://" + socket.Addr().String()
 	api := orderAdmissionTestClientPair(t, dir, ca, caKey, "api", installationAPIProxyURI, 807)
-	client, err := walauthority.New(walauthority.Config{
+	clientConfig := walauthority.Config{
 		InstallationID: "iori-mvp", Profile: walauthority.ProfileKindSingleNode, Origin: peer.Origin,
 		PeerURI: peer.PeerURI, PeerSPKISHA256: peer.PeerSPKISHA256, RootCAs: peer.RootCAs, ClientCertificate: api, Timeout: 2 * time.Second,
-	})
+	}
+	client, err := walauthority.New(clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConfig.ClientCertificate = proxyPair
+	journals, err := walauthority.New(clientConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +156,7 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	if err := client.Confirm(ctx, approval, boundary); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
-	sessions := client.ForCLILogin(16401)
+	sessions := client.ForDatabaseContract(store.ContractCLILogin, 16401, 16502)
 	sessionApproval, err := sessions.Open(ctx, fixture.primary)
 	if err != nil || sessionApproval.Generation != approval.Generation {
 		t.Fatalf("CLI admission through the enrolled controller: %v", err)
@@ -144,11 +164,49 @@ func TestWALPublicationThroughEnrolledController(t *testing.T) {
 	if err := sessions.Confirm(ctx, sessionApproval, store.WALBoundary{Primary: fixture.primary, InsertLSN: "B/10"}); err != nil {
 		t.Fatalf("confirm CLI admission: %v", err)
 	}
-	if _, err := client.ForCLILogin(16402).Open(ctx, fixture.primary); err == nil {
+	if _, err := client.ForDatabaseContract(store.ContractCLILogin, 16402, 16502).Open(ctx, fixture.primary); err == nil {
 		t.Fatal("accepted CLI admission for another database")
 	}
 	if err := client.Confirm(ctx, approval, boundary); err != nil {
 		t.Fatalf("ordinary WAL affected by CLI denial: %v", err)
+	}
+	if _, err := journals.ForDatabaseContract(store.ContractCLILogin, 16401, 16502).Open(ctx, fixture.primary); err == nil {
+		t.Fatal("proxy used the API login contract")
+	}
+	for i, contract := range []store.DatabaseContract{store.ContractFenceReader, store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractProjectionReader, store.ContractWorkloadSnapshot, store.ContractDeploymentAdmission} {
+		login := uint32(16503 + i)
+		if contract == store.ContractDeploymentAdmission {
+			login = 16503
+		}
+		journal := journals.ForDatabaseContract(contract, 16401, login)
+		authorized, err := journal.Open(ctx, fixture.primary)
+		if err != nil {
+			t.Fatalf("proxy %s open: %v", contract, err)
+		}
+		if err := journal.Confirm(ctx, authorized, boundary); err != nil {
+			t.Fatalf("proxy %s confirm: %v", contract, err)
+		}
+		if !errors.Is(journal.Confirm(ctx, approval, boundary), store.ErrWALSampleIneligible) ||
+			!errors.Is(client.Confirm(ctx, authorized, boundary), store.ErrWALSampleIneligible) ||
+			!errors.Is(sessions.Confirm(ctx, authorized, boundary), store.ErrWALSampleIneligible) {
+			t.Fatalf("reused %s approval across contracts", contract)
+		}
+		if contract == store.ContractDeploymentAdmission {
+			fence := journals.ForDatabaseContract(store.ContractFenceReader, 16401, login)
+			if !errors.Is(fence.Confirm(ctx, authorized, boundary), store.ErrWALSampleIneligible) {
+				t.Fatal("reused approval with same PostgreSQL login for a different journal")
+			}
+		}
+		different := journals.ForDatabaseContract(contract, 16401, login-1)
+		if _, err := different.Open(ctx, fixture.primary); err == nil {
+			t.Fatalf("%s used another login", contract)
+		}
+		if err := different.Confirm(ctx, authorized, boundary); err == nil {
+			t.Fatalf("%s confirmed another login", contract)
+		}
+		if _, err := client.ForDatabaseContract(contract, 16401, login).Open(ctx, fixture.primary); err == nil {
+			t.Fatalf("primary API used proxy contract %s", contract)
+		}
 	}
 	fixture.active.Store(false)
 	if err := client.Confirm(ctx, approval, boundary); err == nil {

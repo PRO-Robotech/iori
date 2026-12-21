@@ -9,16 +9,27 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
+
+type planReaderAuthority struct {
+	*planFixtureAuthority
+	database, login uint32
+}
+
+func (a *planReaderAuthority) ForDatabaseContract(contract store.DatabaseContract, database, login uint32) store.WALAuthority {
+	if contract != store.ContractDeploymentAdmission || a.database != database || a.login != login {
+		return nil
+	}
+	return a.planFixtureAuthority
+}
 
 func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 	ctx := t.Context()
@@ -30,9 +41,8 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 	}
 	t.Cleanup(writer.Close)
 
-	const readerLogin = "iori_workload_plan_fixture_reader"
-	// The fence tests use the production login name in the same cluster.
-	// Give this fixture its own login while applying the identical grants.
+	const readerLogin = deploymentPodAdmissionReaderLogin
+	testpostgres.LockLogin(t, admin.Config().ConnConfig, readerLogin)
 	execFixtureSQL(t, admin, "CREATE ROLE "+readerLogin+" LOGIN NOINHERIT")
 	t.Cleanup(func() {
 		if _, err := admin.Exec(context.Background(), "DROP OWNED BY "+readerLogin+"; DROP ROLE "+readerLogin, pgx.QueryExecModeSimpleProtocol); err != nil {
@@ -43,20 +53,26 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	execFixtureSQL(t, admin, strings.ReplaceAll(string(contract), deploymentPodAdmissionReaderLogin, readerLogin), pgx.QueryExecModeSimpleProtocol)
+	execFixtureSQL(t, admin, string(contract), pgx.QueryExecModeSimpleProtocol)
 	execFixtureSQL(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO "+readerLogin)
 	readerConfig := writerConfig.Copy()
 	readerConfig.ConnConfig.User = readerLogin
-	openReaderPool := func() (*pgxpool.Pool, error) {
-		return openPlanPool(ctx, readerConfig, func(ctx context.Context, conn *pgx.Conn) error {
-			return checkDeploymentPodAdmissionReader(ctx, conn, readerLogin)
-		})
+	readerConfig.MaxConns = 1
+	grants := &planReaderAuthority{planFixtureAuthority: authority}
+	refresh := func(t *testing.T, allowed bool) {
+		t.Helper()
+		database, login, err := store.ObserveDeploymentAdmissionGrants(t.Context(), admin)
+		if allowed != (err == nil && database != 0 && login != 0) || (!allowed && (database != 0 || login != 0 || err == nil)) {
+			t.Fatalf("invalid plan reader observation db=%d login=%d err=%v, want enabled=%t", database, login, err, allowed)
+		}
+		grants.database, grants.login = database, login
 	}
-	pool, err := openReaderPool()
+	refresh(t, true)
+	reader, err := OpenPostgresDeploymentPodAdmissionReader(ctx, readerConfig, grants)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := &PostgresDeploymentPodAdmissionReader{pool: pool, authority: authority}
+	pool := reader.pool
 	t.Cleanup(reader.Close)
 	if got, err := OpenPostgresDeploymentPodAdmissionReader(ctx, writerConfig, authority); got != nil || !errors.Is(err, errPlanStore) {
 		if got != nil {
@@ -193,13 +209,15 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 				}
 			}
 			execFixtureSQL(t, admin, "GRANT INSERT (data), UPDATE (data) ON "+relation+" TO "+readerLogin)
-			if got, err := openReaderPool(); got != nil || !errors.Is(err, errPlanStore) {
-				if got != nil {
-					got.Close()
-				}
+			refresh(t, false)
+			if got, err := reader.FindDeploymentPodAdmission(t.Context(), record.Selection.InstallationID, record.ClusterID, record.PodUID); got != nil || !errors.Is(err, errPlanStore) {
 				t.Fatalf("reader admitted write privileges on %s: %v", table, err)
 			}
 			execFixtureSQL(t, admin, "REVOKE INSERT (data), UPDATE (data) ON "+relation+" FROM "+readerLogin)
+			refresh(t, true)
+			if _, err := reader.FindDeploymentPodAdmission(t.Context(), record.Selection.InstallationID, record.ClusterID, record.PodUID); err != nil {
+				t.Fatalf("recovered reader unavailable for %s: %v", table, err)
+			}
 		}
 		const receipt = "iori_workload_plan.deployment_pod_admissions"
 		if _, err := writer.pool.Exec(t.Context(), "UPDATE "+receipt+" SET data = data"); err == nil {

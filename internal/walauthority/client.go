@@ -96,26 +96,33 @@ func New(config Config) (*Client, error) {
 	}, nil
 }
 
-// ForCLILogin uses the existing authenticated WAL transport, with a distinct
-// purpose on both messages. An ordinary WAL response cannot approve a login.
-func (c *Client) ForCLILogin(databaseOID uint32) store.WALAuthority {
-	if c == nil || databaseOID == 0 {
+// ForDatabaseContract binds both calls to the same observed database,
+// login and purpose. The owner also checks the mTLS caller's component.
+func (c *Client) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	if c == nil || !contract.Valid() || databaseOID == 0 || loginOID == 0 {
 		return nil
 	}
-	return cliLoginAuthority{c, strconv.FormatUint(uint64(databaseOID), 10)}
+	return contractAuthority{c, wireContract{Contract: contract,
+		DatabaseOID: strconv.FormatUint(uint64(databaseOID), 10),
+		LoginOID:    strconv.FormatUint(uint64(loginOID), 10)}}
 }
 
-type cliLoginAuthority struct {
+type contractAuthority struct {
 	client *Client
-	oid    string
+	scope  wireContract
 }
 
-func (a cliLoginAuthority) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
-	return a.client.verify(ctx, wireRequest{Phase: cliOpenPhase, DatabaseOID: a.oid, Primary: wirePrimary(primary)}, 0)
+func (a contractAuthority) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	approval, err := a.client.verify(ctx, wireRequest{Phase: contractOpenPhase, wireContract: a.scope, Primary: wirePrimary(primary)}, 0)
+	if err != nil {
+		return store.WALApproval{}, err
+	}
+	approval.Scope = a.scope.walScope()
+	return approval, nil
 }
 
-func (a cliLoginAuthority) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
-	return a.client.confirm(ctx, approval, boundary, cliConfirmPhase, a.oid)
+func (a contractAuthority) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	return a.client.confirm(ctx, approval, boundary, contractConfirmPhase, a.scope)
 }
 
 func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -123,16 +130,16 @@ func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALAppr
 }
 
 func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
-	return c.confirm(ctx, approval, boundary, confirmPhase, "")
+	return c.confirm(ctx, approval, boundary, confirmPhase, wireContract{})
 }
 
-func (c *Client) confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary, phase, oid string) error {
+func (c *Client) confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary, phase string, scope wireContract) error {
 	insert := parseLSN(boundary.InsertLSN)
-	if approval.Generation == 0 || !validWALChannel(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
+	if approval.Scope != scope.walScope() || approval.Generation == 0 || !validWALChannel(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
 		return store.ErrWALSampleIneligible
 	}
 	_, err := c.verify(ctx, wireRequest{
-		Phase: phase, DatabaseOID: oid, Primary: wirePrimary(boundary.Primary),
+		Phase: phase, wireContract: scope, Primary: wirePrimary(boundary.Primary),
 		Generation: strconv.FormatUint(approval.Generation, 10), StandbyChannel: approval.Standby, InsertLSN: boundary.InsertLSN,
 	}, insert)
 	return err
@@ -239,7 +246,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	observed, err := time.Parse(time.RFC3339Nano, response.ObservedAt)
 	if err != nil || !utcInstant.MatchString(response.ObservedAt) || observed.Before(started.Add(-clockSkew)) ||
 		observed.After(time.Now().Add(clockSkew)) || response.Version != packet.Version || response.RequestID != packet.RequestID ||
-		response.InstallationID != packet.InstallationID || response.Phase != packet.Phase || !response.matchesCLILogin(packet, time.Now()) {
+		response.InstallationID != packet.InstallationID || response.Phase != packet.Phase || !response.matchesContract(packet, time.Now()) {
 		return store.WALApproval{}, errInvalidResponse
 	}
 

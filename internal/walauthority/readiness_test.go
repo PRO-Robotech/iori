@@ -154,11 +154,24 @@ func TestWALReadinessCallerIsPrimaryOrPinnedProxy(t *testing.T) {
 		{URI: readerURI, SPKISHA256: readerPin, Role: "databaseReader"}}
 	handler := mustTestOwner(t, config, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream))
 	login := testOwnerPacket(openPhase)
-	login.Phase, login.DatabaseOID = cliOpenPhase, "16401"
+	login.Phase = contractOpenPhase
+	login.wireContract = wireContract{Contract: store.ContractCLILogin, DatabaseOID: "16401", LoginOID: "16502"}
 	for _, peer := range []*tls.ConnectionState{proxy, reader} {
 		result := callKindPublication(t, t.Context(), handler, peer, login)
 		if result.Code != http.StatusForbidden {
 			t.Fatal("only the API may request CLI admission", result.Code)
+		}
+	}
+	for _, contract := range []store.DatabaseContract{store.ContractVaultRoute, store.ContractVaultWorkloadGuard, store.ContractFenceReader, store.ContractProjectionReader, store.ContractWorkloadSnapshot, store.ContractDeploymentAdmission} {
+		journal := login
+		journal.Contract = contract
+		for _, peer := range []*tls.ConnectionState{reader, wrongPin} {
+			if result := callKindPublication(t, t.Context(), handler, peer, journal); result.Code != http.StatusForbidden {
+				t.Fatal("accepted a journal caller without the pinned proxy identity", result.Code)
+			}
+		}
+		if result := callKindPublication(t, t.Context(), handler, proxy, journal); result.Code != http.StatusServiceUnavailable {
+			t.Fatal("pinned proxy without a publication must be unavailable", result.Code)
 		}
 	}
 	packet := testReadinessPacket(testAdmission(), "B/10", 0)

@@ -2524,6 +2524,30 @@ class NamespaceChartTests(unittest.TestCase):
                                 'lock_scope_enrollment_witness_pair');
         """), "t")
         self.assert_job_storage(docs, query)
+
+        # CNPG applies the journal ConfigMaps before reconciling managed
+        # certificate logins. The fence reader is created by postInit SQL.
+        contracts = {"iori-vault-route-ledger-init": "attempts.sql",
+                     "iori-vault-projection-ledger-init": "journal.sql",
+                     "iori-workload-fence-init": "contract.sql",
+                     "iori-workload-plan-init": "contract.sql",
+                     "iori-workload-readback-init": "contract.sql"}
+        for ref in init["postInitApplicationSQLRefs"]["configMapRefs"]:
+            name = ref["name"]
+            if name in contracts:
+                self.assertEqual(ref["key"], contracts.pop(name))
+                query(docs["ConfigMap", name]["data"][ref["key"]])
+        self.assertEqual(contracts, {})
+        for login, group in (("iori_vault_route", "iori_vault_route_runtime"),
+                             ("iori_vault_workload_guard", "iori_vault_route_runtime"),
+                             ("iori_vault_projection_proof", "iori_vault_projection_reader"),
+                             ("iori_workload_readback", "iori_workload_readback_runtime")):
+            role, = [entry for entry in cluster["managed"]["roles"] if entry["name"] == login]
+            self.assertTrue(role["login"] and role["inherit"] and role["disablePassword"])
+            self.assertEqual(role["inRoles"], [group])
+            self.assertFalse(any(role.get(flag, False) for flag in
+                                 ("superuser", "createdb", "createrole", "replication", "bypassrls")))
+            query(f"CREATE ROLE {login} LOGIN INHERIT PASSWORD NULL IN ROLE {group};")
         self.assertEqual(query("""
             WITH wal_tables (relation, role_name) AS (VALUES
                 ('iori_db_order.publications'::regclass, 'iori_db_order_runtime'),
@@ -2657,12 +2681,14 @@ class NamespaceChartTests(unittest.TestCase):
             # Exercise the actual controller queries with each restricted login.
             # The server, CA and loopback endpoint belong only to this test.
             check = subprocess.run(
-                ["go", "test", "-mod=readonly", "-count=1", "-v", "-run", "^TestInstalledControllerGrantsPostgres$",
-                 "./internal/dborderowner"], cwd=SOURCE, text=True, capture_output=True, timeout=180,
+                ["go", "test", "-mod=readonly", "-count=1", "-p=1", "-v", "-run",
+                 "^TestInstalled(ControllerGrants|WALContracts)Postgres$",
+                 "./internal/dborderowner", "./internal/walauthority"], cwd=SOURCE, text=True, capture_output=True, timeout=180,
                 env={**os.environ, "GOWORK": "off", "IORI_CHART_GRANTS_TLS": str(tls),
                      "IORI_CHART_GRANTS_PORT": str(port)})
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertIn("--- PASS: TestInstalledControllerGrantsPostgres ", check.stdout)
+            self.assertIn("--- PASS: TestInstalledWALContractsPostgres ", check.stdout)
 
     def test_iori_rejects_unified_carrier_input_drift(self):
         values = self.iori_inputs()

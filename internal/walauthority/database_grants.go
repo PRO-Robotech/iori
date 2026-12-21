@@ -1,0 +1,109 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package walauthority
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// A nonzero result names one exact installed login on the observed primary.
+// ObservedAt predates the catalog statement and all subsequent topology checks.
+type DatabaseGrant struct {
+	Contract              store.DatabaseContract
+	DatabaseOID, LoginOID uint32
+	ObservedAt            time.Time
+}
+
+// A value copy keeps an in-flight publication independent of the next refresh.
+type DatabaseGrants [len(databaseGrantChecks)]DatabaseGrant
+
+type grantCheck func(context.Context, store.QueryRower) (uint32, uint32, error)
+
+func routeGrantCheck(contract store.DatabaseContract) grantCheck {
+	return func(ctx context.Context, db store.QueryRower) (uint32, uint32, error) {
+		return store.ObserveVaultRouteGrants(ctx, db, contract)
+	}
+}
+
+type contractCheck struct {
+	contract store.DatabaseContract
+	check    grantCheck
+}
+
+var databaseGrantChecks = [...]contractCheck{
+	{store.ContractCLILogin, store.ObserveCLILoginGrants},
+	{store.ContractFenceReader, store.ObserveFenceReaderGrants},
+	{store.ContractVaultRoute, routeGrantCheck(store.ContractVaultRoute)},
+	{store.ContractVaultWorkloadGuard, routeGrantCheck(store.ContractVaultWorkloadGuard)},
+	{store.ContractProjectionReader, store.ObserveProjectionReaderGrants},
+	{store.ContractWorkloadSnapshot, store.ObserveWorkloadSnapshotGrants},
+	{store.ContractDeploymentAdmission, store.ObserveDeploymentAdmissionGrants},
+}
+
+// The server interrupts each slow statement without disconnecting the
+// observed primary. Keep a separate bound on the complete round trip and
+// reserve time for the final topology and admission checks.
+const (
+	catalogStatementTimeout   = 50 * time.Millisecond
+	catalogObservationTimeout = time.Duration(len(databaseGrantChecks)+2) * catalogStatementTimeout
+)
+
+func observeDatabaseGrants(ctx context.Context, conn *pgx.Conn) DatabaseGrants {
+	return observeGrantSet(ctx, conn, databaseGrantChecks)
+}
+
+func observeGrantSet(ctx context.Context, conn *pgx.Conn, checks [len(databaseGrantChecks)]contractCheck) DatabaseGrants {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= catalogObservationTimeout+catalogStatementTimeout {
+		return DatabaseGrants{}
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, catalogObservationTimeout)
+	defer cancel()
+	tx, err := conn.BeginTx(queryCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return DatabaseGrants{}
+	}
+	// The setting is transaction-local and cannot relax a stricter limit.
+	_, err = tx.Exec(queryCtx, `SELECT pg_catalog.set_config('statement_timeout', $1, true)
+		FROM pg_catalog.pg_settings
+		WHERE name='statement_timeout' AND (setting::bigint = 0 OR setting::bigint > $2)`,
+		catalogStatementTimeout.String(), catalogStatementTimeout.Milliseconds())
+	if err == nil {
+		_, err = tx.Exec(queryCtx, "SAVEPOINT catalog_read")
+	}
+	var grants DatabaseGrants
+	if err == nil {
+		grants = readGrantSet(queryCtx, tx, checks, func() error {
+			_, err := tx.Exec(queryCtx, "ROLLBACK TO SAVEPOINT catalog_read")
+			return err
+		})
+	}
+	if err := tx.Rollback(queryCtx); err != nil || queryCtx.Err() != nil {
+		return DatabaseGrants{}
+	}
+	return grants
+}
+
+func readGrantSet(ctx context.Context, db store.QueryRower, checks [len(databaseGrantChecks)]contractCheck, recoverQuery func() error) (grants DatabaseGrants) {
+	for i, entry := range checks {
+		if ctx.Err() != nil {
+			return DatabaseGrants{}
+		}
+		start := time.Now()
+		database, login, err := entry.check(ctx, db)
+		if err != nil || database == 0 || login == 0 {
+			// A SQL error aborts the transaction until the savepoint is restored.
+			if recoverQuery() != nil {
+				return DatabaseGrants{}
+			}
+			continue
+		}
+		grants[i] = DatabaseGrant{Contract: entry.contract, DatabaseOID: database, LoginOID: login, ObservedAt: start}
+	}
+	return grants
+}

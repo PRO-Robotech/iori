@@ -23,8 +23,8 @@ type cliGrantObserver struct {
 func (o *cliGrantObserver) observeReadinessStreams(ctx context.Context, a Admission) ([]StreamObservation, error) {
 	o.reconciliations.Add(1)
 	streams, err := stableTestStream(ctx, a)
-	streams[0].CLILoginDatabaseOID = o.oid.Load()
-	streams[0].CLILoginObservedAt = streams[0].ObservedAt
+	streams[0].Grants = DatabaseGrants{{Contract: store.ContractCLILogin, DatabaseOID: o.oid.Load(),
+		LoginOID: 16502, ObservedAt: streams[0].ObservedAt}}
 	return streams, err
 }
 
@@ -46,10 +46,10 @@ func TestCLILoginAdmissionRequiresPublishedDatabaseOnBothCalls(t *testing.T) {
 	cfg.Profile = ProfileKindSingleNode
 	api := testKindPublicationAPI(t, cfg, engine.answerKindObservation)
 	client := testClientForProfile(t, cfg.Profile, api.ServeHTTP)
-	if client.ForCLILogin(0) != nil {
+	if client.ForDatabaseContract(store.ContractCLILogin, 0, 16502) != nil || client.ForDatabaseContract(store.ContractCLILogin, 16401, 0) != nil || client.ForDatabaseContract("other", 16401, 16502) != nil {
 		t.Fatal("accepted zero database OID")
 	}
-	sessions := client.ForCLILogin(16401)
+	sessions := client.ForDatabaseContract(store.ContractCLILogin, 16401, 16502)
 	boundary := store.WALBoundary{Primary: a.Primary, InsertLSN: "A/FFFFFFF0"}
 	denied := func(reason string) {
 		t.Helper()
@@ -97,18 +97,18 @@ func TestCLILoginAdmissionRequiresPublishedDatabaseOnBothCalls(t *testing.T) {
 	publish(16401)
 	engine.mu.Lock()
 	// The CNPG placement check finished now, after the earlier ACL snapshot expired.
-	engine.readiness.publication.cliLoginObservedAt = time.Now().Add(-readinessMaxAge)
+	engine.readiness.publication.grants[0].ObservedAt = time.Now().Add(-readinessMaxAge)
 	engine.readiness.publication.observedAt = time.Now()
 	engine.mu.Unlock()
 	denied("stale grants and a fresh WAL sample")
 	publish(16401)
 	engine.mu.Lock()
-	engine.readiness.publication.cliLoginObservedAt = time.Time{}
+	engine.readiness.publication.grants[0].ObservedAt = time.Time{}
 	engine.mu.Unlock()
 	denied("no catalog timestamp")
 	publish(16401)
 	engine.mu.Lock()
-	engine.readiness.publication.cliLoginObservedAt = engine.readiness.publication.observedAt.Add(time.Millisecond)
+	engine.readiness.publication.grants[0].ObservedAt = engine.readiness.publication.observedAt.Add(time.Millisecond)
 	engine.mu.Unlock()
 	denied("catalog timestamp after WAL recheck")
 	publish(16401)
@@ -129,7 +129,8 @@ func TestCLILoginAdmissionRequiresPublishedDatabaseOnBothCalls(t *testing.T) {
 
 func TestCLILoginAdmissionWireScope(t *testing.T) {
 	packet := testOwnerPacket(openPhase)
-	packet.Phase, packet.DatabaseOID = cliOpenPhase, "16401"
+	packet.Phase = contractOpenPhase
+	packet.wireContract = wireContract{Contract: store.ContractCLILogin, DatabaseOID: "16401", LoginOID: "16502"}
 	accept := func(p wireRequest, want bool) {
 		t.Helper()
 		raw, err := json.Marshal(p)
@@ -145,30 +146,73 @@ func TestCLILoginAdmissionWireScope(t *testing.T) {
 		bad := packet
 		bad.DatabaseOID = oid
 		accept(bad, false)
+		bad = packet
+		bad.LoginOID = oid
+		accept(bad, false)
 	}
-	for _, phase := range []string{openPhase, confirmPhase, readinessPhase, cliConfirmPhase} {
+	for _, contract := range []store.DatabaseContract{"", "other", "CLI-login"} {
+		bad := packet
+		bad.Contract = contract
+		accept(bad, false)
+	}
+	for _, phase := range []string{openPhase, confirmPhase, readinessPhase, contractConfirmPhase} {
 		bad := packet
 		bad.Phase = phase
 		accept(bad, false)
 	}
 	now := time.Now()
-	reply := wireResponse{DatabaseOID: packet.DatabaseOID, CLILoginObservedAt: now.UTC().Format(time.RFC3339Nano)}
-	if !reply.matchesCLILogin(packet, now) {
+	reply := wireResponse{wireContract: packet.wireContract, ContractObservedAt: now.UTC().Format(time.RFC3339Nano)}
+	if !reply.matchesContract(packet, now) {
 		t.Fatal("current grant rejected")
 	}
-	if reply.matchesCLILogin(packet, now.Add(readinessMaxAge)) || reply.matchesCLILogin(packet, now.Add(-time.Second)) ||
-		reply.matchesCLILogin(testOwnerPacket(openPhase), now) {
+	if reply.matchesContract(packet, now.Add(readinessMaxAge)) || reply.matchesContract(packet, now.Add(-time.Second)) ||
+		reply.matchesContract(testOwnerPacket(openPhase), now) {
 		t.Fatal("stale, future, or unrelated grant accepted")
 	}
+	for _, scope := range []wireContract{
+		{Contract: store.ContractCLILogin, DatabaseOID: "16401", LoginOID: "16503"},
+		{Contract: store.ContractFenceReader, DatabaseOID: "16401", LoginOID: "16502"},
+	} {
+		bad := reply
+		bad.wireContract = scope
+		if bad.matchesContract(packet, now) {
+			t.Fatal("accepted another login or contract")
+		}
+	}
 	reply.DatabaseOID = "16402"
-	if reply.matchesCLILogin(packet, now) {
+	if reply.matchesContract(packet, now) {
 		t.Fatal("response accepted another database")
 	}
 	owner := mustTestOwner(t, testOwnerConfig(), admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream))
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		owner.ServeHTTP(w, r)
 	})
-	if _, err := client.ForCLILogin(16401).Open(t.Context(), testPrimary()); err == nil {
+	if _, err := client.ForDatabaseContract(store.ContractCLILogin, 16401, 16502).Open(t.Context(), testPrimary()); err == nil {
 		t.Fatal("ordinary owner without readiness granted CLI access")
+	}
+}
+
+func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
+	dedicated := map[store.DatabaseContract]string{
+		store.ContractVaultRoute:          "vaultRoute",
+		store.ContractVaultWorkloadGuard:  "vaultWorkloadGuard",
+		store.ContractProjectionReader:    "projectionProof",
+		store.ContractFenceReader:         "workloadFenceReadback",
+		store.ContractDeploymentAdmission: "workloadFenceReadback",
+		store.ContractWorkloadSnapshot:    "workloadReadback",
+	}
+	for _, role := range []string{"proxy", "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "databaseReader", "projectionReconciler", "assignmentController"} {
+		if !ValidPinnedCallerRole(role) {
+			t.Fatal("uninstallable WAL role", role)
+		}
+		owner := walPublication{config: OwnerConfig{AllowedCallers: []OwnerCaller{{Role: role}}}}
+		for _, check := range databaseGrantChecks {
+			scope := wireContract{Contract: check.contract, DatabaseOID: "16401", LoginOID: "16502"}
+			want := scope.Contract != store.ContractCLILogin && (role == "proxy" || dedicated[scope.Contract] == role)
+			if owner.allowsContract(1, scope) != want || owner.allowsContract(0, scope) != (scope.Contract == store.ContractCLILogin) ||
+				owner.allowsContract(-1, scope) || owner.allowsContract(2, scope) {
+				t.Errorf("role %q contract %q: incorrect caller binding", role, scope.Contract)
+			}
+		}
 	}
 }

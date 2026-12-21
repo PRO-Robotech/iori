@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 func TestWorkloadSnapshotNanosecondRoundTrip(t *testing.T) {
@@ -38,9 +39,16 @@ func TestWorkloadSnapshotNanosecondRoundTrip(t *testing.T) {
 }
 
 func TestD6WorkloadSnapshotStore(t *testing.T) {
-	admin, config := workloadStoreFixture(t)
+	admin, observer, config := workloadStoreFixture(t)
 	ctx := t.Context()
 	authority := &workloadFixtureAuthority{}
+	plain := struct{ store.WALAuthority }{authority}
+	if unscoped, err := OpenPostgresStore(ctx, config, plain); !errors.Is(err, errSnapshotStore) {
+		if unscoped != nil {
+			unscoped.Close()
+		}
+		t.Fatalf("snapshot store accepted a WAL authority without database contracts: %v", err)
+	}
 	writer, err := OpenPostgresStore(ctx, config, authority)
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +96,40 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			t.Fatalf("find snapshot %q: got %q, error=%v", expected, snapshot.SnapshotID, err)
 		}
 		return snapshot
+	}
+	var restrictedObserver bool
+	if err := observer.QueryRow(ctx, `SELECT NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS relation
+			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('snapshots', 'retention')
+			AND pg_catalog.has_any_column_privilege(session_user, relation.oid, 'SELECT'))
+		FROM pg_catalog.pg_namespace AS schema WHERE schema.nspname = 'iori_workload_readback'`).Scan(&restrictedObserver); err != nil || !restrictedObserver {
+		t.Fatalf("observer was not restricted to catalogs: %v", err)
+	}
+	publishObservation := func(ctx context.Context) (uint32, uint32, error) {
+		databaseOID, loginOID, err := store.ObserveWorkloadSnapshotGrants(ctx, observer)
+		if err != nil {
+			authority.grants.Store(nil)
+		} else {
+			authority.grants.Store(&workloadFixtureGrants{databaseOID: databaseOID, loginOID: loginOID})
+		}
+		return databaseOID, loginOID, err
+	}
+	probe := query
+	probe.ComponentID = "acl-drift"
+	probeSnapshot := workloadSnapshotFixture(probe.WorkloadSelection, "acl-drift", point, point, true)
+	requireUnavailable := func(t *testing.T) {
+		t.Helper()
+		if results, err := reader.FindWorkloadSnapshots(t.Context(), []effectreadback.WorkloadSnapshotQuery{query}, 4<<20); results != nil || !errors.Is(err, errSnapshotStore) {
+			t.Fatalf("read without the snapshot WAL contract: %+v, %v", results, err)
+		}
+		if err := writer.PutWorkloadSnapshot(t.Context(), probeSnapshot); !errors.Is(err, errSnapshotStore) {
+			t.Fatalf("write without the snapshot WAL contract: %v", err)
+		}
+	}
+	requireUnavailable(t)
+	databaseOID, loginOID, err := publishObservation(ctx)
+	if err != nil || databaseOID == 0 || loginOID == 0 {
+		t.Fatalf("restricted observer did not publish the snapshot contract: %d, %d, %v", databaseOID, loginOID, err)
 	}
 
 	t.Run("scope_and_closed_interval", func(t *testing.T) {
@@ -238,7 +280,7 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 		after := query
 		after.ComponentID = "written-after-admission"
 		put(t, workloadSnapshotFixture(before.WorkloadSelection, "before", point, point, true))
-		hook := &workloadOpenHook{WALAuthority: authority}
+		hook := &workloadOpenHook{workloadFixtureAuthority: authority}
 		batchReader, err := OpenPostgresStore(t.Context(), config, hook)
 		if err != nil {
 			t.Fatal(err)
@@ -350,11 +392,72 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 				t.Errorf("restricted login unexpectedly ran %q", statement)
 			}
 		}
-		execWorkloadStoreSQL(t, admin, "GRANT UPDATE (data) ON "+table+" TO "+config.ConnConfig.User)
-		unsafe, err := OpenPostgresStore(t.Context(), config, authority)
-		if err == nil {
-			unsafe.Close()
-			t.Fatal("admitted a runtime role with an immutable-column update grant")
+	})
+
+	t.Run("existing_sessions_require_observed_contract", func(t *testing.T) {
+		backendPID := func(t *testing.T, db *pgxpool.Pool) int32 {
+			t.Helper()
+			var pid int32
+			if err := db.QueryRow(t.Context(), `SELECT pg_catalog.pg_backend_pid()`).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			return pid
+		}
+		readerPID, writerPID := backendPID(t, reader.pool), backendPID(t, writer.pool)
+		for _, scenario := range []struct{ name, drift, restore string }{
+			{"missing_snapshot_insert", `REVOKE INSERT ON iori_workload_readback.snapshots FROM iori_workload_readback_runtime`,
+				`GRANT INSERT ON iori_workload_readback.snapshots TO iori_workload_readback_runtime`},
+			{"immutable_column_update", `GRANT UPDATE (data) ON iori_workload_readback.snapshots TO iori_workload_readback`,
+				`REVOKE UPDATE (data) ON iori_workload_readback.snapshots FROM iori_workload_readback`},
+			{"retention_column_insert", `GRANT INSERT (minimum_ns) ON iori_workload_readback.retention TO iori_workload_readback`,
+				`REVOKE INSERT (minimum_ns) ON iori_workload_readback.retention FROM iori_workload_readback`},
+			{"prune_execute", `GRANT EXECUTE ON FUNCTION iori_workload_readback.prune_expired_snapshots(integer) TO iori_workload_readback`,
+				`REVOKE EXECUTE ON FUNCTION iori_workload_readback.prune_expired_snapshots(integer) FROM iori_workload_readback`},
+			{"settable_privileged_role", `GRANT pg_read_all_data TO iori_workload_readback WITH INHERIT FALSE, SET TRUE`,
+				`REVOKE pg_read_all_data FROM iori_workload_readback`},
+			{"origin_only_admission_trigger", `ALTER TABLE iori_workload_readback.snapshots ENABLE TRIGGER admit_snapshot`,
+				`ALTER TABLE iori_workload_readback.snapshots ENABLE ALWAYS TRIGGER admit_snapshot`},
+			{"missing_admission_trigger", `DROP TRIGGER admit_snapshot ON iori_workload_readback.snapshots`,
+				`CREATE TRIGGER admit_snapshot BEFORE INSERT ON iori_workload_readback.snapshots
+					FOR EACH ROW EXECUTE FUNCTION iori_workload_readback.admit_snapshot();
+				ALTER TABLE iori_workload_readback.snapshots ENABLE ALWAYS TRIGGER admit_snapshot`},
+		} {
+			t.Run(scenario.name, func(t *testing.T) {
+				execWorkloadStoreSQL(t, admin, scenario.drift)
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if _, err := admin.Exec(ctx, scenario.restore, pgx.QueryExecModeSimpleProtocol); err != nil {
+						t.Error(err)
+					}
+				})
+				if db, login, err := publishObservation(t.Context()); err == nil || db != 0 || login != 0 {
+					t.Fatalf("observer published a drifted snapshot contract: %d, %d, %v", db, login, err)
+				}
+				opened, err := OpenPostgresStore(t.Context(), config, authority)
+				if err != nil {
+					t.Fatalf("serving session did not open with drift confined to the observed contract: %v", err)
+				}
+				opened.Close()
+				requireUnavailable(t)
+			})
+			if db, login, err := publishObservation(t.Context()); err != nil || db != databaseOID || login != loginOID {
+				t.Fatalf("observer did not republish restored snapshot grants: %d, %d, %v", db, login, err)
+			}
+			find(t, query, "closed")
+			if backendPID(t, reader.pool) != readerPID || backendPID(t, writer.pool) != writerPID {
+				t.Fatal("serving pools replaced PostgreSQL sessions during contract drift")
+			}
+		}
+		var count int
+		if err := admin.QueryRow(t.Context(), `SELECT count(*) FROM iori_workload_readback.snapshots WHERE snapshot_id = $1`, probeSnapshot.SnapshotID).
+			Scan(&count); err != nil || count != 0 {
+			t.Fatalf("writes without the observed contract reached the database: count=%d, %v", count, err)
+		}
+		put(t, probeSnapshot)
+		find(t, probe, probeSnapshot.SnapshotID)
+		if backendPID(t, writer.pool) != writerPID {
+			t.Fatal("writer recovered on a different PostgreSQL session")
 		}
 	})
 
@@ -393,9 +496,37 @@ type workloadFixtureAuthority struct {
 	unavailable atomic.Bool
 	opens       atomic.Uint64
 	confirms    atomic.Uint64
+	grants      atomic.Pointer[workloadFixtureGrants]
 }
 
-func (a *workloadFixtureAuthority) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+type workloadFixtureGrants struct {
+	databaseOID, loginOID uint32
+}
+
+func (*workloadFixtureAuthority) Open(context.Context, store.Primary) (store.WALApproval, error) {
+	return store.WALApproval{}, store.ErrWALAuthorityUnavailable
+}
+
+func (*workloadFixtureAuthority) Confirm(context.Context, store.WALApproval, store.WALBoundary) error {
+	return store.ErrWALAuthorityUnavailable
+}
+
+func (a *workloadFixtureAuthority) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	if contract != store.ContractWorkloadSnapshot || databaseOID == 0 || loginOID == 0 {
+		return nil
+	}
+	return workloadScopedFixtureAuthority{workloadFixtureAuthority: a, requested: workloadFixtureGrants{databaseOID: databaseOID, loginOID: loginOID}}
+}
+
+type workloadScopedFixtureAuthority struct {
+	*workloadFixtureAuthority
+	requested workloadFixtureGrants
+}
+
+func (a workloadScopedFixtureAuthority) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	if grants := a.grants.Load(); grants == nil || *grants != a.requested {
+		return store.WALApproval{}, store.ErrWALAuthorityUnavailable
+	}
 	a.opens.Add(1)
 	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
 		return store.WALApproval{}, errors.New("unexpected PostgreSQL fixture")
@@ -403,7 +534,10 @@ func (a *workloadFixtureAuthority) Open(_ context.Context, primary store.Primary
 	return store.WALApproval{Generation: 1, Primary: primary, Standby: "managed-workload-fixture"}, nil
 }
 
-func (a *workloadFixtureAuthority) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+func (a workloadScopedFixtureAuthority) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if grants := a.grants.Load(); grants == nil || *grants != a.requested {
+		return store.ErrWALAuthorityUnavailable
+	}
 	a.confirms.Add(1)
 	if a.unavailable.Load() || approval.Primary != boundary.Primary || boundary.InsertLSN == "" {
 		return errors.New("fixture WAL confirmation unavailable")
@@ -412,11 +546,24 @@ func (a *workloadFixtureAuthority) Confirm(_ context.Context, approval store.WAL
 }
 
 type workloadOpenHook struct {
+	*workloadFixtureAuthority
+	afterOpen func() error
+}
+
+func (a *workloadOpenHook) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	scoped := a.workloadFixtureAuthority.ForDatabaseContract(contract, databaseOID, loginOID)
+	if scoped == nil {
+		return nil
+	}
+	return workloadScopedOpenHook{WALAuthority: scoped, afterOpen: a.afterOpen}
+}
+
+type workloadScopedOpenHook struct {
 	store.WALAuthority
 	afterOpen func() error
 }
 
-func (a *workloadOpenHook) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+func (a workloadScopedOpenHook) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
 	approval, err := a.WALAuthority.Open(ctx, primary)
 	if err != nil {
 		return store.WALApproval{}, err
@@ -441,7 +588,7 @@ func workloadSnapshotFixture(selection effectreadback.WorkloadSelection, snapsho
 		MeasuredAt: through.Add(time.Nanosecond), ValidFrom: from, ValidThrough: through, Data: raw}
 }
 
-func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
+func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *pgxpool.Config) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -450,7 +597,8 @@ func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	ctx := t.Context()
 	const database = "iori_d6_workload_snapshot_test"
 	const admin = "iori_dl01_admin"
-	const runtime = "iori_d6_workload_snapshot_login"
+	const runtime = "iori_workload_readback"
+	const observer = "iori_d6_snapshot_grants_observer"
 	parse := func(role, db string) *pgxpool.Config {
 		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, role, db))
 		if err != nil {
@@ -473,6 +621,7 @@ func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
 		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
 	}
+	testpostgres.LockLogin(t, cluster.Config().ConnConfig, runtime)
 	execWorkloadStoreSQL(t, cluster, `DO $group$
 		BEGIN
 			PERFORM pg_advisory_xact_lock(20261204090000);
@@ -481,15 +630,20 @@ func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 			END IF;
 		END
 		$group$`)
-	execWorkloadStoreSQL(t, cluster, "CREATE ROLE "+runtime+" LOGIN IN ROLE iori_workload_readback_runtime")
+	execWorkloadStoreSQL(t, cluster, "CREATE ROLE "+runtime+" LOGIN IN ROLE iori_workload_readback_runtime; CREATE ROLE "+observer+" LOGIN NOINHERIT", pgx.QueryExecModeSimpleProtocol)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, "DROP ROLE "+runtime+", "+observer); err != nil {
+			t.Error(err)
+		}
+	})
 	execWorkloadStoreSQL(t, cluster, "CREATE DATABASE "+database)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, statement := range []string{"DROP DATABASE " + database, "DROP ROLE " + runtime} {
-			if _, err := cluster.Exec(cleanup, statement); err != nil {
-				t.Error(err)
-			}
+		if _, err := cluster.Exec(cleanup, "DROP DATABASE "+database); err != nil {
+			t.Error(err)
 		}
 	})
 	owner := connect(admin, database)
@@ -500,7 +654,9 @@ func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	execWorkloadStoreSQL(t, owner, string(migration), pgx.QueryExecModeSimpleProtocol)
 	execWorkloadStoreSQL(t, owner, string(migration), pgx.QueryExecModeSimpleProtocol)
 	execWorkloadStoreSQL(t, owner, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_readback_runtime")
-	return owner, parse(runtime, database)
+	config := parse(runtime, database)
+	config.MaxConns = 1
+	return owner, connect(observer, database), config
 }
 
 func execWorkloadStoreSQL(t *testing.T, db *pgxpool.Pool, sql string, args ...any) {

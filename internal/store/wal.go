@@ -19,7 +19,15 @@ type Primary struct {
 	FSYNC, FullPageWrites                               bool
 }
 
+// WALScope is empty for ordinary WAL. For journal and session operations
+// the approval cannot be confirmed under any other contract or login.
+type WALScope struct {
+	Contract              DatabaseContract
+	DatabaseOID, LoginOID uint32
+}
+
 type WALApproval struct {
+	Scope      WALScope `json:"-"`
 	Generation uint64
 	Primary    Primary
 	Standby    string
@@ -46,15 +54,8 @@ var (
 	ErrWALSampleIneligible = fmt.Errorf("%w: serving primary or WAL boundary is outside the durability requirements", ErrWALUnavailable)
 )
 
-// CLILoginWALAuthority restricts the ordinary session WAL checks to a
-// controller-approved database. There is no fallback to unscoped admission.
-type CLILoginWALAuthority interface {
-	WALAuthority
-	ForCLILogin(databaseOID uint32) WALAuthority
-}
-
 type databaseSession struct {
-	databaseOID uint32
+	databaseOID, loginOID uint32
 	WALBoundary
 	backendPID       int32
 	localFlushBehind bool
@@ -106,8 +107,9 @@ func sampleBoundSession(ctx context.Context, db QueryRower, checkLocalFlush, ide
 	if identifyDatabase {
 		// Identify the actual connection in the same SQL statement as the
 		// primary and backend. Policy and schema are observed by the controller.
-		query += `, (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())`
-		columns = append(columns, &session.databaseOID)
+		query += `, (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database()),
+			CASE WHEN current_user = session_user THEN session_user::pg_catalog.regrole::oid END`
+		columns = append(columns, &session.databaseOID, &session.loginOID)
 	}
 	if checkLocalFlush {
 		query += localFlush
@@ -225,17 +227,6 @@ func WithWALLocalFlush(ctx context.Context, pool *pgxpool.Pool, authority WALAut
 	}, walConfirmation{flushLocal: true})
 }
 
-// WithCLILoginWAL binds both WAL calls to the login database before
-// running any session SQL, including expiration cleanup.
-func WithCLILoginWAL(ctx context.Context, pool *pgxpool.Pool, authority CLILoginWALAuthority, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
-	if authority == nil {
-		return ErrWALAuthorityUnavailable
-	}
-	return withWALApproval(ctx, pool, authority, pgx.ReadCommitted, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
-		return apply(tx)
-	}, walConfirmation{flushLocal: true, bindDatabase: authority.ForCLILogin})
-}
-
 // WithWALApproval also exposes the approval used by the transaction. An
 // observation spanning separate transactions can require the same approval.
 func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {
@@ -243,8 +234,7 @@ func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 }
 
 type walConfirmation struct {
-	bindDatabase func(uint32) WALAuthority
-	flushLocal   bool
+	flushLocal bool
 	// A successful read must confirm its captured WAL boundary when the
 	// transaction was opened after approving a separate preliminary sample.
 	openBeforeAcquire bool
@@ -256,7 +246,11 @@ type walConfirmation struct {
 func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
 	apply func(pgx.Tx, WALApproval) (bool, error), confirmation walConfirmation) error {
 	var approval WALApproval
+	scoped, requiresContract := authority.(databaseContractAuthority)
 	if confirmation.openBeforeAcquire {
+		if requiresContract {
+			return ErrWALSampleIneligible
+		}
 		if access != pgx.ReadOnly {
 			return fmt.Errorf("%w: preliminary primary approval requires a read-only transaction", ErrWALSampleIneligible)
 		}
@@ -287,15 +281,15 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		_ = tx.Rollback(cleanup)
 	}()
 
-	initial, err := sampleBoundSession(ctx, tx, false, confirmation.bindDatabase != nil)
+	initial, err := sampleBoundSession(ctx, tx, false, requiresContract)
 	if err != nil {
 		return err
 	}
-	if confirmation.bindDatabase != nil {
-		if initial.databaseOID == 0 || confirmation.openBeforeAcquire {
+	if requiresContract {
+		if initial.databaseOID == 0 || initial.loginOID == 0 {
 			return ErrWALSampleIneligible
 		}
-		authority = confirmation.bindDatabase(initial.databaseOID)
+		authority = scoped.source.ForDatabaseContract(scoped.contract, initial.databaseOID, initial.loginOID)
 		if authority == nil {
 			return ErrWALAuthorityUnavailable
 		}

@@ -52,7 +52,7 @@ func (a *OwnerActivity) record(role, phase string) {
 		a.counts = make(map[string]walPhaseCounts)
 	}
 	counts := a.counts[role]
-	if phase == openPhase || phase == cliOpenPhase {
+	if phase == openPhase || phase == contractOpenPhase {
 		counts.open++
 	} else {
 		counts.confirm++

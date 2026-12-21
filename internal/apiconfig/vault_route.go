@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -148,7 +149,7 @@ func OpenVaultRoute(ctx context.Context, path string) (*http.Server, func(), err
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ledger, err := vaultgrant.OpenAttemptStore(startup, database, wal, cfg.InstallationID)
+	ledger, err := vaultgrant.OpenAttemptStore(startup, database, wal, cfg.InstallationID, store.ContractVaultRoute)
 	if err != nil {
 		_ = authority.Close()
 		return nil, nil, err

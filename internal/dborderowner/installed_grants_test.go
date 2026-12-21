@@ -32,7 +32,6 @@ func TestInstalledControllerGrantsPostgres(t *testing.T) {
 	config := func(login string) *pgxpool.Config {
 		t.Helper()
 		identity := map[string]string{
-			"iori_wal_observer": "iori_wal_observer",
 			scopeDirectoryLogin: "iori_database_qualification_directory",
 			scopeRegistrarLogin: "iori_controller",
 		}[login]
@@ -44,21 +43,6 @@ func TestInstalledControllerGrantsPostgres(t *testing.T) {
 		}
 		cfg.MaxConns = 1
 		return cfg
-	}
-	observer, err := pgxpool.NewWithConfig(ctx, config("iori_wal_observer"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer observer.Close()
-	var databaseOID uint32
-	if err := observer.QueryRow(ctx, `SELECT oid FROM pg_catalog.pg_database
-		WHERE datname = pg_catalog.current_database() AND datname = 'iori' AND session_user = 'iori_wal_observer'
-		AND pg_catalog.inet_server_addr() = '127.0.0.1'::inet AND pg_catalog.current_setting('cluster_name') = 'iori-dl01'
-		AND pg_catalog.current_setting('server_version_num')::integer BETWEEN 180000 AND 189999`).Scan(&databaseOID); err != nil {
-		t.Fatal("isolated chart primary required", err)
-	}
-	if oid, err := store.ObserveCLILoginGrants(ctx, observer); err != nil || oid != databaseOID {
-		t.Fatalf("CLI grant publication for the migrated database: %v, expected OID %d, got %d", err, databaseOID, oid)
 	}
 	wal := new(chartGrantsWAL)
 	if err := ConfirmScopeProviderReadiness(ctx, config(scopeRegistrarLogin), wal, "iori-mvp"); err != nil {

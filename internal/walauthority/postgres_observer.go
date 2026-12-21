@@ -57,8 +57,6 @@ var (
 	errPostgresUnproven                         = errors.New("authenticated PostgreSQL stream unavailable")
 )
 
-const cliLoginObservationTimeout = 50 * time.Millisecond
-
 // NewPostgresObserver takes ownership of the pools it opens. The connections
 // use installation-selected direct destinations and never follow SQL fallbacks.
 func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration) (*PostgresObserver, error) {
@@ -199,16 +197,15 @@ func (o *PostgresObserver) Close() {
 }
 
 type streamSample struct {
-	primary             store.Primary
-	pid                 int32
-	backendStart        time.Time
-	application         string
-	client              ReplicationClient
-	flush               string
-	replyTime           time.Time
-	clientAddress       string
-	cliLoginDatabaseOID uint32
-	cliLoginObservedAt  time.Time
+	primary       store.Primary
+	pid           int32
+	backendStart  time.Time
+	application   string
+	client        ReplicationClient
+	flush         string
+	replyTime     time.Time
+	clientAddress string
+	grants        DatabaseGrants
 }
 
 func (s streamSample) sameSender(other streamSample) bool {
@@ -237,12 +234,11 @@ func (p postgresPeer) readSender(ctx context.Context, channel string, cnpg bool,
 			if !readinessSender.sameSender(sample) || conn.Config().Database != "iori" {
 				return
 			}
-			// Use the TLS session that just proved the admitted primary. A
-			// catalog error only removes the optional CLI evidence.
-			started := time.Now()
-			oid := observeCLILoginDatabaseOID(ctx, conn)
-			if oid != 0 && p.validSession(tlsConn.ConnectionState(), time.Now()) {
-				sample.cliLoginDatabaseOID, sample.cliLoginObservedAt = oid, started
+			// Bind all catalog observations to the TLS connection that just
+			// proved the admitted primary. Never query on an operation's path.
+			grants := observeDatabaseGrants(ctx, conn)
+			if p.validSession(tlsConn.ConnectionState(), time.Now()) {
+				sample.grants = grants
 			}
 		}
 	}
@@ -357,7 +353,7 @@ func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, readi
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: after.application, Channel: a.Standby.Channel,
 		SystemIdentifier: receiver.systemID, Timeline: receiver.timeline, FlushLSN: flush,
 		SenderPID: after.pid, SenderStartedAt: after.backendStart,
-		CLILoginDatabaseOID: after.cliLoginDatabaseOID, CLILoginObservedAt: after.cliLoginObservedAt,
+		Grants: after.grants,
 	}}, nil
 }
 
@@ -392,23 +388,6 @@ func (p postgresPeer) readProjection(ctx context.Context, query, channel string,
 		after(conn.Conn(), tlsConn)
 	}
 	return nil
-}
-
-func observeCLILoginDatabaseOID(ctx context.Context, conn store.QueryRower) uint32 {
-	// Reserve time for the topology and admission rechecks before publication.
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*cliLoginObservationTimeout {
-		return 0
-	}
-	queryCtx, cancel := context.WithTimeout(ctx, cliLoginObservationTimeout)
-	defer cancel()
-	if queryCtx.Err() != nil {
-		return 0
-	}
-	oid, err := store.ObserveCLILoginGrants(queryCtx, conn)
-	if err != nil || queryCtx.Err() != nil {
-		return 0
-	}
-	return oid
 }
 
 func (p postgresPeer) validSession(state tls.ConnectionState, now time.Time) bool {

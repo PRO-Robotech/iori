@@ -24,7 +24,7 @@ const sessionStorageTimeout = 2 * time.Second
 // storage performs no schema changes and creates no additional pool.
 type postgresSessionStorage struct {
 	pool  *pgxpool.Pool
-	wal   store.CLILoginWALAuthority
+	wal   store.WALAuthority
 	scope [sha256.Size]byte
 	keys  *sessionKeys
 }
@@ -69,8 +69,8 @@ func (s *SessionStore) PruneExpired(ctx context.Context) (int64, error) {
 }
 
 func newPostgresSessionStorage(pool *pgxpool.Pool, wal store.WALAuthority, scope sessionScope, keys *sessionKeys) (*postgresSessionStorage, error) {
-	login, ok := wal.(store.CLILoginWALAuthority)
-	if pool == nil || !ok || login == nil || keys == nil || keys.ciphers[keys.active] == nil {
+	login, err := store.RequireDatabaseContract(wal, store.ContractCLILogin)
+	if pool == nil || err != nil || keys == nil || keys.ciphers[keys.active] == nil {
 		return nil, errors.New("durable CLI sessions require the installed database pool, WAL authority and key ring")
 	}
 	digest, err := scope.digest()
@@ -107,7 +107,7 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 func (p *postgresSessionStorage) scopedTransaction(ctx context.Context, mode pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
 	// The OAuth ceremony is installation-scoped before a user is authenticated.
 	// A session requires both WAL admission and the current CLI grant.
-	return store.WithCLILoginWAL(ctx, p.pool, p.wal, mode, func(tx pgx.Tx) (bool, error) {
+	return store.WithWALLocalFlush(ctx, p.pool, p.wal, pgx.ReadCommitted, mode, func(tx pgx.Tx) (bool, error) {
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('iori.cli_login_scope', $1, true)`, hex.EncodeToString(p.scope[:])); err != nil {
 			return false, ErrSessionUnavailable
 		}

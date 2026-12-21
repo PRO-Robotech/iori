@@ -101,13 +101,20 @@ func OpenPostgresDeploymentPodAdmissionReader(ctx context.Context, config *pgxpo
 	if config == nil || config.ConnConfig.User != deploymentPodAdmissionReaderLogin || authority == nil {
 		return nil, errPlanStore
 	}
+	scoped, err := store.RequireDatabaseContract(authority, store.ContractDeploymentAdmission)
+	if err != nil {
+		return nil, errPlanStore
+	}
 	pool, err := openPlanPool(ctx, config, func(ctx context.Context, conn *pgx.Conn) error {
-		return checkDeploymentPodAdmissionReader(ctx, conn, deploymentPodAdmissionReaderLogin)
+		if store.AuthenticateJournalSession(ctx, conn, store.ContractDeploymentAdmission) != nil {
+			return errPlanStore
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &PostgresDeploymentPodAdmissionReader{pool: pool, authority: authority}, nil
+	return &PostgresDeploymentPodAdmissionReader{pool: pool, authority: scoped}, nil
 }
 
 func (r *PostgresDeploymentPodAdmissionReader) Close() { r.pool.Close() }
@@ -268,42 +275,4 @@ func scanDeploymentPodAdmission(row pgx.Row) (*DeploymentPodAdmission, error) {
 		return nil, errPlanStore
 	}
 	return &record, nil
-}
-
-func checkDeploymentPodAdmissionReader(ctx context.Context, conn *pgx.Conn, readerLogin string) error {
-	const query = `SELECT current_user = session_user AND login.rolcanlogin
-		AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
-		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS other
-			WHERE other.oid <> login.oid AND pg_catalog.pg_has_role(session_user, other.oid, 'MEMBER'))
-		AND login.oid NOT IN (database.datdba, schema.nspowner, receipts.relowner, plans.relowner)
-		AND NOT pg_catalog.has_database_privilege(session_user, database.oid, 'CREATE')
-		AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
-		AND NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'CREATE')
-		AND receipts.relkind = 'r' AND receipts.relpersistence = 'p' AND NOT receipts.relrowsecurity
-		AND plans.relkind = 'r' AND plans.relpersistence = 'p' AND NOT plans.relrowsecurity
-		AND pg_catalog.has_table_privilege(session_user, receipts.oid, 'SELECT')
-		AND NOT pg_catalog.has_table_privilege(session_user, receipts.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
-		AND NOT pg_catalog.has_any_column_privilege(session_user, receipts.oid, 'INSERT, UPDATE, REFERENCES')
-		AND pg_catalog.has_table_privilege(session_user, plans.oid, 'SELECT')
-		AND NOT pg_catalog.has_any_column_privilege(session_user, plans.oid, 'INSERT, UPDATE, REFERENCES')
-		AND NOT pg_catalog.has_table_privilege(session_user, plans.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
-		AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS code WHERE code.pronamespace = schema.oid
-			AND (login.oid = code.proowner OR pg_catalog.has_function_privilege(session_user, code.oid, 'EXECUTE')))
-		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
-		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
-		AND pg_catalog.current_setting('session_replication_role') = 'origin'
-		AND pg_catalog.current_setting('fsync') = 'on'
-		AND pg_catalog.current_setting('full_page_writes') = 'on'
-		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
-	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_database AS database
-	CROSS JOIN pg_catalog.pg_namespace AS schema
-	JOIN pg_catalog.pg_class AS receipts ON receipts.relnamespace = schema.oid
-	JOIN pg_catalog.pg_class AS plans ON plans.relnamespace = schema.oid
-	WHERE login.rolname = session_user AND login.rolname = $1 AND database.datname = pg_catalog.current_database()
-	AND schema.nspname = 'iori_workload_plan' AND receipts.relname = 'deployment_pod_admissions' AND plans.relname = 'approved_plans'`
-	var allowed bool
-	if err := conn.QueryRow(ctx, query, readerLogin).Scan(&allowed); err != nil || !allowed {
-		return errPlanStore
-	}
-	return nil
 }

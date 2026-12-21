@@ -22,9 +22,12 @@ import (
 )
 
 func TestPostgresProjectionJournal(t *testing.T) {
-	admin, writerConfig, readerConfig := projectionJournalFixture(t)
+	admin, observer, writerConfig, readerConfig := projectionJournalFixture(t)
 	wal := &journalTestWAL{}
 	wal.generation.Store(1)
+	if _, _, err := wal.publishReaderGrants(t.Context(), observer); err != nil {
+		t.Fatal(err)
+	}
 	openWriter := func(t *testing.T) *PostgresJournal {
 		t.Helper()
 		journal, err := OpenPostgresJournal(t.Context(), writerConfig, wal)
@@ -233,18 +236,76 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		}
 	})
 
+	t.Run("existing_reader_requires_controller_publication", func(t *testing.T) {
+		ctx := t.Context()
+		key := key("user:publication")
+		want := Revision{Number: 1, Digest: desired}
+		apply(t, first, key, want.Digest, want.Number)
+		backendPID := func(t *testing.T, ctx context.Context) int32 {
+			t.Helper()
+			var pid int32
+			if err := reader.pool.QueryRow(ctx, `SELECT pg_catalog.pg_backend_pid()`).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			return pid
+		}
+		originalPID := backendPID(t, ctx)
+		originalPublication := *wal.readerGrants.Load()
+		for _, change := range []struct{ name, grant, revoke string }{
+			{"direct_table_access", "GRANT SELECT ON iori_vault_projection.revisions TO iori_vault_projection_proof",
+				"REVOKE SELECT ON iori_vault_projection.revisions FROM iori_vault_projection_proof"},
+			{"settable_writer_role", "GRANT iori_vault_projection_runtime TO iori_vault_projection_proof WITH INHERIT FALSE, SET TRUE",
+				"REVOKE iori_vault_projection_runtime FROM iori_vault_projection_proof"},
+		} {
+			t.Run(change.name, func(t *testing.T) {
+				execJournalSQL(t, admin, change.grant)
+				t.Cleanup(func() {
+					if _, err := admin.Exec(ctx, change.revoke); err != nil {
+						t.Fatal(err)
+					}
+					databaseOID, loginOID, err := wal.publishReaderGrants(ctx, observer)
+					if err != nil || databaseOID != originalPublication.databaseOID || loginOID != originalPublication.loginOID {
+						t.Fatalf("restored reader contract was not published: %d, %d, %v", databaseOID, loginOID, err)
+					}
+					if got, err := reader.ReadApplied(ctx, key); err != nil || got != want {
+						t.Fatalf("existing reader did not recover after publication: %+v, %v", got, err)
+					}
+					if got, err := reader.ReadAppliedWithoutLocalFlush(ctx, key); err != nil || got != want {
+						t.Fatalf("reader without local flush did not recover after publication: %+v, %v", got, err)
+					}
+					if backendPID(t, ctx) != originalPID {
+						t.Fatal("reader replaced the PostgreSQL session during contract drift")
+					}
+				})
+				if databaseOID, loginOID, err := wal.publishReaderGrants(t.Context(), observer); err == nil || databaseOID != 0 || loginOID != 0 {
+					t.Fatalf("observer published an unsafe projection ACL: %d, %d, %v", databaseOID, loginOID, err)
+				}
+				readClosed(t, key, ErrProjectionUnavailable)
+				if got, err := reader.ReadAppliedWithoutLocalFlush(t.Context(), key); got != (Revision{}) || !errors.Is(err, ErrProjectionUnavailable) {
+					t.Fatalf("reader without local flush returned proof without publication: %+v, %v", got, err)
+				}
+				reopened, err := OpenPostgresReader(t.Context(), readerConfig, wal)
+				if err != nil {
+					t.Fatalf("reader inspected the projection ACL during connection setup: %v", err)
+				}
+				defer reopened.Close()
+				if got, err := reopened.ReadApplied(t.Context(), key); got != (Revision{}) || !errors.Is(err, ErrProjectionUnavailable) {
+					t.Fatalf("new reader returned proof without publication: %+v, %v", got, err)
+				}
+			})
+		}
+	})
+
 	t.Run("dedicated_roles_and_logged_history", func(t *testing.T) {
 		for _, pool := range []*pgxpool.Pool{first.pool, reader.pool} {
 			if _, err := pool.Exec(t.Context(), "SELECT attempt_id FROM iori_vault_projection.revisions"); err == nil {
 				t.Fatal("runtime accessed another application's handle")
 			}
 		}
-		execJournalSQL(t, admin, "GRANT iori_vault_projection_runtime TO iori_d5_projection_reader WITH INHERIT FALSE, SET TRUE")
-		if bad, err := OpenPostgresReader(t.Context(), readerConfig, wal); err == nil {
+		if bad, err := OpenPostgresReader(t.Context(), readerConfig, struct{ store.WALAuthority }{wal}); err == nil {
 			bad.Close()
-			t.Fatal("reader with a SET-only writer role was admitted")
+			t.Fatal("reader accepted an unscoped WAL authority")
 		}
-		execJournalSQL(t, admin, "REVOKE iori_vault_projection_runtime FROM iori_d5_projection_reader")
 		if bad, err := OpenPostgresReader(t.Context(), writerConfig, wal); err == nil {
 			bad.Close()
 			t.Fatal("the proof service admitted the writer credential")
@@ -254,6 +315,9 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		if _, err := first.Apply(t.Context(), key, desired, callback(desired)); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatal("connection already in the pool accepted an unlogged journal")
 		}
+		if databaseOID, loginOID, err := wal.publishReaderGrants(t.Context(), observer); err == nil || databaseOID != 0 || loginOID != 0 {
+			t.Fatalf("observer published an unlogged journal: %d, %d, %v", databaseOID, loginOID, err)
+		}
 		readClosed(t, key, ErrProjectionUnavailable)
 	})
 }
@@ -262,6 +326,47 @@ type journalTestWAL struct {
 	generation    atomic.Uint64
 	confirmations atomic.Uint64
 	reject        atomic.Bool
+	readerGrants  atomic.Pointer[journalReaderGrants]
+}
+
+type journalReaderGrants struct {
+	databaseOID, loginOID uint32
+}
+
+func (w *journalTestWAL) publishReaderGrants(ctx context.Context, observer store.QueryRower) (uint32, uint32, error) {
+	databaseOID, loginOID, err := store.ObserveProjectionReaderGrants(ctx, observer)
+	if err != nil {
+		w.readerGrants.Store(nil)
+	} else {
+		w.readerGrants.Store(&journalReaderGrants{databaseOID: databaseOID, loginOID: loginOID})
+	}
+	return databaseOID, loginOID, err
+}
+
+func (w *journalTestWAL) ForDatabaseContract(contract store.DatabaseContract, databaseOID, loginOID uint32) store.WALAuthority {
+	if contract != store.ContractProjectionReader {
+		return nil
+	}
+	return journalReaderWAL{wal: w, grants: journalReaderGrants{databaseOID: databaseOID, loginOID: loginOID}}
+}
+
+type journalReaderWAL struct {
+	wal    *journalTestWAL
+	grants journalReaderGrants
+}
+
+func (w journalReaderWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	if published := w.wal.readerGrants.Load(); published == nil || *published != w.grants {
+		return store.WALApproval{}, store.ErrWALAuthorityUnavailable
+	}
+	return w.wal.Open(ctx, primary)
+}
+
+func (w journalReaderWAL) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if published := w.wal.readerGrants.Load(); published == nil || *published != w.grants {
+		return store.ErrWALAuthorityUnavailable
+	}
+	return w.wal.Confirm(ctx, approval, boundary)
 }
 
 func (w *journalTestWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -282,7 +387,7 @@ func (w *journalTestWAL) Confirm(_ context.Context, approval store.WALApproval, 
 func journalTestDigest(nibble string) string { return "sha256:" + strings.Repeat(nibble, 64) }
 
 func TestPostgresHumanProjectionWakeup(t *testing.T) {
-	admin, writer, _ := projectionJournalFixture(t)
+	admin, _, writer, _ := projectionJournalFixture(t)
 	journal, err := OpenPostgresJournal(t.Context(), writer, &journalTestWAL{})
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +422,7 @@ func TestPostgresHumanProjectionWakeup(t *testing.T) {
 	requireWakeup()
 }
 
-func projectionJournalFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pgxpool.Config) {
+func projectionJournalFixture(t *testing.T) (admin, observer *pgxpool.Pool, writer, reader *pgxpool.Config) {
 	t.Helper()
 	const database = "iori_d5_projection_test"
 	socket := os.Getenv("IORI_DL01_SOCKET")
@@ -351,16 +456,17 @@ func projectionJournalFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	for _, query := range []string{
 		"CREATE ROLE iori_vault_projection_runtime NOLOGIN",
 		"CREATE ROLE iori_vault_projection_reader NOLOGIN",
-		"CREATE ROLE iori_d5_projection_writer LOGIN IN ROLE iori_vault_projection_runtime",
-		"CREATE ROLE iori_d5_projection_reader LOGIN IN ROLE iori_vault_projection_reader",
+		"CREATE ROLE iori_vault_projection_reconcile LOGIN IN ROLE iori_vault_projection_runtime",
+		"CREATE ROLE iori_vault_projection_proof LOGIN IN ROLE iori_vault_projection_reader",
+		"CREATE ROLE iori_wal_observer LOGIN NOINHERIT",
 		"CREATE DATABASE " + database,
 	} {
 		execJournalSQL(t, cluster, query)
 	}
 	testpostgres.CleanupRoles(t, cluster, database,
-		[]string{"iori_d5_projection_writer", "iori_d5_projection_reader"},
+		[]string{"iori_vault_projection_reconcile", "iori_vault_projection_proof", "iori_wal_observer"},
 		[]string{"iori_vault_projection_runtime", "iori_vault_projection_reader"})
-	admin := open(parse("iori_dl01_admin", database))
+	admin = open(parse("iori_dl01_admin", database))
 	migration, err := os.ReadFile("../../deploy/postgresql/20261207030000_vault_projection_journal.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +475,20 @@ func projectionJournalFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	execJournalSQL(t, admin, string(migration), pgx.QueryExecModeSimpleProtocol)
 	execJournalSQL(t, admin, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
 		TO iori_vault_projection_runtime, iori_vault_projection_reader`)
-	return admin, parse("iori_d5_projection_writer", database), parse("iori_d5_projection_reader", database)
+	observer = open(parse("iori_wal_observer", database))
+	var restricted bool
+	if err := observer.QueryRow(t.Context(), `SELECT session_user = 'iori_wal_observer'
+		AND NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
+		AND NOT pg_catalog.has_table_privilege(session_user, history.oid, 'SELECT')
+		FROM pg_catalog.pg_namespace AS schema
+		JOIN pg_catalog.pg_class AS history ON history.relnamespace = schema.oid AND history.relname = 'revisions'
+		WHERE schema.nspname = 'iori_vault_projection'`).Scan(&restricted); err != nil || !restricted {
+		t.Fatalf("WAL observer fixture must have no projection schema or table access: %v", err)
+	}
+	writer = parse("iori_vault_projection_reconcile", database)
+	reader = parse("iori_vault_projection_proof", database)
+	reader.MaxConns = 1
+	return admin, observer, writer, reader
 }
 
 func execJournalSQL(t *testing.T, pool *pgxpool.Pool, query string, args ...any) {
