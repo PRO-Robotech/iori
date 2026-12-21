@@ -67,13 +67,6 @@ type JobPostgresStore struct {
 	authority store.WALAuthority
 }
 
-// OpenJobPostgresStore admits an external owner's writer in its own database.
-func OpenJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*JobPostgresStore, error) {
-	return openJobPostgresStore(ctx, config, authority, func(ctx context.Context, conn *pgx.Conn) error {
-		return store.CheckJobPlanWriterGrants(ctx, conn)
-	})
-}
-
 // OpenKindJobPostgresStore opens the installed proxy's dedicated mTLS login.
 // The connection can be admitted before the proxy starts serving. Operations
 // require a current Job plan grant observation from the WAL controller.

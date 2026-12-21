@@ -7,6 +7,7 @@
   {{- fail "managedQualification.kindAudit requires the managed cnpg release in prt-cnpg with cnpgNativeAudit disabled" -}}
 {{- end -}}
 {{- $namespace := .Release.Namespace -}}
+{{- $holder := include "iori.cnpgMigrationBrokerCustody" . -}}
 {{- $name := "iori-cnpg-qualification-capture" -}}
 {{- $rbac := "iori-cnpg-kind-audit" -}}
 {{- $mount := "/var/run/iori/cnpg-native-audit" -}}
@@ -192,7 +193,7 @@ spec:
           ports:
             - {name: reader, containerPort: 18447}
             - {name: ops, containerPort: 18081}
-          {{- if $managed.migrationBrokerCustody }}
+          {{- if $holder }}
           env:
             - {name: IORI_NATIVE_MIGRATION_BROKER, value: "true"}
             - name: IORI_CONTROLLER_POD_NAME
@@ -255,7 +256,7 @@ spec:
             sources:
               - serviceAccountToken: {path: token, expirationSeconds: 600}
               - serviceAccountToken: {path: profile-reader.token, expirationSeconds: 600}
-              {{- if $managed.migrationBrokerCustody }}
+              {{- if $holder }}
               - serviceAccountToken: {path: migration-holder.token, expirationSeconds: 600, audience: "iori://kind/cnpg-migration-holder"}
               {{- end }}
               - configMap:
@@ -271,7 +272,7 @@ spec:
                   items:
                     - {key: cnpg.json, path: cnpg.json}
                     - {key: capture.json, path: capture.json}
-                    {{- if $managed.migrationBrokerCustody }}
+                    {{- if $holder }}
                     - {key: migration-broker.json, path: migration-broker.json}
                     - {key: migration-openbao-ca.crt, path: migration-openbao-ca.crt}
                     {{- end }}
@@ -315,16 +316,10 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
-        {{- $readers := list "iori-controller" }}
-        {{- if not $managed.migrationBrokerCustody }}
-          {{- $readers = append $readers "iori-proxy" }}
-        {{- end }}
-        {{- range $peer := $readers }}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:
-            matchLabels: {app.kubernetes.io/name: {{ $peer }}, app.kubernetes.io/instance: {{ $peer }}}
-        {{- end }}
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
       ports: [{protocol: TCP, port: 18447}]
     - from:
         - ipBlock: {cidr: {{ $nodeCIDR | quote }}}

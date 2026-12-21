@@ -51,10 +51,15 @@ func TestBaoAnchorCatalogueRequiresItsExactProfile(t *testing.T) {
 	if validateKindAnchors(full, now, unifiedKindPKIProfile) == nil || validateKindAnchors(base, now, fullKindPKIProfile) == nil {
 		t.Fatal("accepted a public catalogue from a different certificate profile")
 	}
+	retired := maps.Clone(full)
+	retired["d5-reference-client.ca.crt"] = full["d5-lease-client.ca.crt"]
+	if validateKindAnchors(retired, now, fullKindPKIProfile) == nil {
+		t.Fatal("full profile accepted the retired reference issuer")
+	}
 	// Recomputed digests cannot legitimize a certificate with a different
 	// role, an additional issuer, or an alternate PEM representation.
 	for _, tc := range []struct{ name, key, value string }{
-		{"extra issuer", "d5-reference-client.ca.crt", full["d5-reference-client.ca.crt"]},
+		{"extra issuer", "d5-reference-client.ca.crt", full["d5-lease-client.ca.crt"]},
 		{"missing database binding issuer", kindD5BindingClientCA + ".ca.crt", ""},
 		{"database binding issuer swap", kindD5BindingClientCA + ".ca.crt", base["projection-client.ca.crt"]},
 		{"issuer swap", "kaname-login-edge.ca.crt", base["kaname-internal.ca.crt"]},
@@ -228,8 +233,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal("expected four component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
-			if len(d5Pins) != 10 || d5Pins["iori-proxy-server.spki.sha256"] == "" || !validD5CertificatePins(d5Pins, "") {
-				t.Fatal("expected ten D5 transport pins including the shared proxy")
+			if len(d5Pins) != 7 || d5Pins["iori-proxy-server.spki.sha256"] == "" || !validD5CertificatePins(d5Pins, "") {
+				t.Fatal("expected seven D5 transport pins including the shared proxy")
 			}
 			t.Run("Iori base verifies every installed role before publishing pins", func(t *testing.T) {
 				checksum := digest([]byte(strings.Join(ioriBaseCertificateRoles[:], "\n")))
@@ -297,7 +302,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal("accepted missing binding lease caller")
 			}
 			wrongD5 := maps.Clone(d5Pins)
-			wrongD5["d5-signer-wal.spki.sha256"] = wrongD5["d5-reference-wal.spki.sha256"]
+			wrongD5["d5-signer-wal.spki.sha256"] = wrongD5["d5-lease-server.spki.sha256"]
 			if validD5CertificatePins(wrongD5, "") {
 				t.Fatal("accepted the same key for distinct D5 transport identities")
 			}
@@ -441,12 +446,6 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	if !maps.Equal(databasePins, want) {
 		t.Fatal("database published an incorrect set of D5 certificate pins")
 	}
-	previousPins := maps.Clone(databasePins)
-	const legacyLeasePin = "d5-lease-client.spki.sha256"
-	previousPins[legacyLeasePin] = fullPins[legacyLeasePin]
-	if !validSPKIHash(previousPins[legacyLeasePin]) || validD5CertificatePins(previousPins, profile) {
-		t.Fatal("only the full profile may publish the legacy declaration pin")
-	}
 	duplicated := slices.Concat(names, names[:1])
 	slices.Sort(duplicated)
 	altered := slices.Clone(names)
@@ -503,7 +502,11 @@ func checkD5PinPublicationProfiles(t *testing.T, database, full map[string]strin
 	missing := maps.Clone(database)
 	delete(missing, bindingPin)
 	substituted := maps.Clone(missing)
-	substituted["d5-reference-wal.spki.sha256"] = full["d5-reference-wal.spki.sha256"]
+	substituted["d5-reference-wal.spki.sha256"] = database[bindingPin]
+	fullWithRetiredLeasePin := maps.Clone(full)
+	fullWithRetiredLeasePin["d5-lease-client.spki.sha256"] = digest([]byte("retired lease caller"))
+	databaseWithRetiredLeasePin := maps.Clone(database)
+	databaseWithRetiredLeasePin["d5-lease-client.spki.sha256"] = fullWithRetiredLeasePin["d5-lease-client.spki.sha256"]
 	missingTarget := maps.Clone(database)
 	delete(missingTarget, DatabaseEnrollmentAPIServerPin)
 	duplicateTarget := maps.Clone(database)
@@ -523,6 +526,8 @@ func checkD5PinPublicationProfiles(t *testing.T, database, full map[string]strin
 		{"unknown profile", "unknown", database, false},
 		{"database pins in full", "", database, false},
 		{"full pins in database", databaseProfile, full, false},
+		{"retired lease caller in full", "", fullWithRetiredLeasePin, false},
+		{"retired lease caller in database", databaseProfile, databaseWithRetiredLeasePin, false},
 		{"duplicate pin", databaseProfile, duplicate, false},
 		{"missing pin", databaseProfile, missing, false},
 		{"unexpected pin replacing required name", databaseProfile, substituted, false},

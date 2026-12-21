@@ -63,7 +63,7 @@ PUBLIC_CNPG_OWNERS = {"iori": "iori_migrate", "kaname": "kaname_migrator"}
 CERTIFICATE_VERIFY_RELEASES = {"iori", "kaname", "oci-publish"}
 KANAME_POSTGRES_CA = "kaname-postgres.ca.crt"
 INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
-    "d5-lease-client", "d5-reference-client", "owner-control-client", "plan-owner-client",
+    "d5-lease-client", "owner-control-client", "plan-owner-client",
 )}
 DATABASE_V2_PEER_NAMESPACES = {
     ("ConfigMap", "openbao-database-v2-runtime"): "prt-openbao",
@@ -313,7 +313,7 @@ class NamespaceChartTests(unittest.TestCase):
         cls.inventory = {**cls.full_inventory, "prt-iori": {
             **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
         }}
-        database_roles = [*iori_roles, "d5-lease-server", "d5-signer-wal",
+        database_roles = [*iori_roles, "d5-lease-server", "d5-reference-kaname", "d5-signer-wal",
                           "iori-controller-cnpg-audit-reader-client",
                           "iori-controller-database-provider-server", "iori-controller-openbao-audit-client", "iori-postgres-db-order-lease",
                           "iori-postgres-db-order-lease-manager", "iori-postgres-db-order-reader",
@@ -972,7 +972,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 51)
+        self.assertEqual(len(database_certificates), 52)
         fence_key = docs["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]["privateKey"]
         self.assertEqual(fence_key["algorithm"], "Ed25519")
         self.assertEqual(fence_key["rotationPolicy"], "Never")
@@ -1284,7 +1284,7 @@ class NamespaceChartTests(unittest.TestCase):
         # The Kind writer fence belongs only to the managed database profile.
         self.assertEqual(database.keys() - full.keys(), {"iori-cnpg-operator-fence-signing"})
         self.assertEqual((database.keys() & full.keys()) - profile.keys(), {
-            "d5-lease-server", "d5-signer-wal", "iori-controller-cnpg-audit-reader-client",
+            "d5-lease-server", "d5-reference-kaname", "d5-signer-wal", "iori-controller-cnpg-audit-reader-client",
             "iori-controller-database-provider-server", "iori-controller-openbao-audit-client",
             "iori-postgres-db-order-lease", "iori-postgres-db-order-qualification",
             "iori-postgres-db-order-lease-manager", "iori-postgres-db-order-reader",
@@ -1295,8 +1295,6 @@ class NamespaceChartTests(unittest.TestCase):
         })
         self.assertEqual(full.keys() - database.keys(), {
             "controller-owner-control", "controller-plan-owner",
-            "d5-lease-client", "d5-mount-read", "d5-reference-api-client",
-            "d5-reference-kaname", "d5-reference-server", "d5-reference-wal",
             "iori-postgres-db-order-proxy-qualification-directory",
             "iori-postgres-vault-projection-proof",
         })
@@ -2562,6 +2560,7 @@ class NamespaceChartTests(unittest.TestCase):
         for login, group in (("iori_vault_route", "iori_vault_route_runtime"),
                              ("iori_vault_workload_guard", "iori_vault_route_runtime"),
                              ("iori_vault_projection_proof", "iori_vault_projection_reader"),
+                             ("iori_workload_plan", "iori_workload_plan_runtime"),
                              ("iori_workload_readback", "iori_workload_readback_runtime")):
             role, = [entry for entry in cluster["managed"]["roles"] if entry["name"] == login]
             self.assertTrue(role["login"] and role["inherit"] and role["disablePassword"])
@@ -2776,7 +2775,7 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_iori_full_certificate_profile(self):
         full_pki = install_pki(self.server.documents, self.full_inventory)
-        self.assertEqual(len(full_pki["data"]), 32)
+        self.assertEqual(len(full_pki["data"]), 31)
         # The unified profiles exclude unused roles. Exercise full issuance independently.
         docs = self.render("iori", values={
             "certificateProfile": "full",

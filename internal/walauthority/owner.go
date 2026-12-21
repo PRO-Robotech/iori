@@ -55,10 +55,13 @@ type OwnerCaller struct {
 	Role       string // Optional fixed label for diagnostic counts.
 }
 
+// WorkloadPlanCallerRole identifies the dedicated external plan owner.
+const WorkloadPlanCallerRole = "workloadPlan"
+
 // ValidPinnedCallerRole reports whether name is an installed additional role.
 func ValidPinnedCallerRole(name string) bool {
 	switch name {
-	case "proxy", "assignmentController", "databaseReader", "leaseSigner", "vaultRoute",
+	case "proxy", "assignmentController", WorkloadPlanCallerRole, "leaseSigner", "vaultRoute",
 		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback", "workloadReadback", QualificationCaptureRole, MigrationStageIssuerRole:
 		return true
 	default:
@@ -215,7 +218,7 @@ func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if packet.Phase == readinessPhase && caller > 0 && a.config.AllowedCallers[caller-1].Role != "proxy" {
+	if caller > 0 && !allowsWALPhase(a.config.AllowedCallers[caller-1].Role, packet.Phase) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -251,6 +254,13 @@ func (a *walPublication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func allowsWALPhase(role, phase string) bool {
+	if role == WorkloadPlanCallerRole {
+		return contractPhase(phase)
+	}
+	return phase != readinessPhase || role == "proxy"
+}
+
 func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 	if !scope.valid() {
 		return false
@@ -276,6 +286,8 @@ func (a *walPublication) allowsContract(caller int, scope wireContract) bool {
 		default:
 			return false
 		}
+	case "assignmentController", WorkloadPlanCallerRole:
+		return scope.Contract == store.ContractWorkloadPlan
 	case MigrationStageIssuerRole:
 		return scope.Contract == store.ContractJobMigrationReader
 	case "leaseSigner":

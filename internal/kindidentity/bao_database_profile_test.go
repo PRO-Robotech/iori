@@ -15,6 +15,7 @@ import (
 var kindDatabaseTestRoles = []string{
 	"iori-cnpg-operator-fence-signing",
 	"d5-lease-server",
+	"d5-reference-kaname",
 	"d5-signer-wal",
 	"iori-controller-cnpg-audit-reader-client",
 	"iori-controller-database-provider-server",

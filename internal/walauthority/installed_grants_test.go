@@ -101,7 +101,7 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 	var canReadProtectedSchemas bool
 	if err := conn.QueryRow(ctx, `SELECT pg_catalog.bool_or(pg_catalog.has_schema_privilege(session_user, n.oid, 'USAGE'))
 		FROM pg_catalog.pg_namespace n WHERE n.nspname IN ('iori','iori_openbao_lease','iori_job_plan','iori_job_issuance_native',
-			'iori_job_migration','iori_job_pod_native','iori_job_outcome_native','iori_job_ledger')`).
+			'iori_job_migration','iori_job_pod_native','iori_job_outcome_native','iori_job_ledger','iori_workload_plan')`).
 		Scan(&canReadProtectedSchemas); err != nil || canReadProtectedSchemas {
 		t.Fatalf("the WAL observer must lack USAGE on protected schemas: %v", err)
 	}
@@ -147,6 +147,7 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 		store.ContractVaultWorkloadGuard:  "iori_vault_workload_guard",
 		store.ContractProjectionReader:    "iori_vault_projection_proof",
 		store.ContractWorkloadSnapshot:    "iori_workload_readback",
+		store.ContractWorkloadPlan:        "iori_workload_plan",
 		store.ContractJobReceiptWrite:     "iori_job_issuance",
 		store.ContractJobReceiptRead:      "iori_job_issuance_reader",
 		store.ContractJobPlan:             "iori_job_plan",
@@ -199,7 +200,7 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 				return 0, 0, err
 			}
 		}
-		grants := observeGrantSet(ctx, conn, checks)
+		grants := observeGrantSet(ctx, conn, checks[:])
 		if attempted == 0 || grants[0].Contract != store.ContractAPIRuntime || grants[1].Contract != store.ContractCLILogin {
 			t.Fatalf("lost confirmed primary and CLI grants after %d canceled queries", attempted)
 		}
@@ -223,7 +224,7 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 		return 0, 0, err
 	}
 	started := time.Now()
-	check(observeGrantSet(ctx, conn, checks), slow)
+	check(observeGrantSet(ctx, conn, checks[:]), slow)
 	if timeout == nil || time.Since(started) < catalogStatementTimeout/2 {
 		t.Fatal("statement cancellation did not run")
 	}
@@ -233,6 +234,31 @@ func TestInstalledWALContractsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close(context.Background())
+	for _, relation := range []string{"iori_workload_plan.approved_plans", "iori_workload_plan.deployment_pod_admissions"} {
+		t.Run(relation, func(t *testing.T) {
+			const runtime = "iori_workload_plan_runtime"
+			for _, drift := range []struct{ introduce, restore string }{
+				{"REVOKE SELECT ON " + relation + " FROM " + runtime, "GRANT SELECT ON " + relation + " TO " + runtime},
+				{"GRANT UPDATE (data) ON " + relation + " TO " + runtime, "REVOKE UPDATE (data) ON " + relation + " FROM " + runtime},
+			} {
+				if _, err := admin.Exec(ctx, drift.introduce); err != nil {
+					t.Fatal(err)
+				}
+				func() {
+					defer func() {
+						cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+						defer cancel()
+						if _, err := admin.Exec(cleanup, drift.restore); err != nil {
+							t.Error(err)
+						}
+					}()
+					check(observeDatabaseGrants(ctx, conn), store.ContractWorkloadPlan)
+				}()
+				check(observeDatabaseGrants(ctx, conn), "")
+			}
+		})
+	}
+
 	var checksum []byte
 	if err := admin.QueryRow(ctx, `SELECT m.checksum FROM iori.schema_migrations AS m, pg_catalog.pg_database AS d
 		WHERE m.version = 20261221140000 AND d.oid = $1 AND d.datname = current_database()

@@ -90,7 +90,7 @@
 {{- if include "iori.nativeJobsEnabled" $root -}}
   {{- $_ := set $cfg "jobIssuance" (dict "database" (include "iori.nativeJobDatabase" "issuance" | mustFromJson)
       "wal" $guard.nativeObservation.wal) -}}
-  {{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
+  {{- if include "iori.kindMigrationBrokerCustody" $root -}}
     {{- $_ := set $cfg "nativeJobMigration" (include "iori.nativeJobMigrationDelivery"
         (dict "root" $root "wal" $guard.nativeObservation.wal) | mustFromJson) -}}
   {{- end -}}

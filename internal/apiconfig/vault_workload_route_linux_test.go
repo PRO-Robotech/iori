@@ -30,6 +30,7 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 		"callerUri":"spiffe://fixture.test/delivery",
 		"kaname":{"serviceAccountClients":{"federation-key":"service-account"}},
 		"observation":{"serviceAccountId":"service-account","clientId":"federation-key"},
+		"scopedObservation":{"slot":"slot-a"},
 		"proof":{"profileId":"production"}
 	}`
 	for _, tc := range []struct {
@@ -37,7 +38,7 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 		raw     string
 		allowed bool
 	}{
-		{"strict workload shape", valid, true},
+		{"scoped workload shape", valid, true},
 		{"legacy CRUD projection", strings.Replace(valid, `"proof":`, `"projection":{},"proof":`, 1), false},
 		{"legacy CRUD body key", strings.Replace(valid, `"profileId":`, `"bodyKeyFile":"/private/key","profileId":`, 1), false},
 		{"alternate Vault token", strings.Replace(valid, `"proof":`, `"vault":{"tokenFile":"/private/token"},"proof":`, 1), false},
@@ -48,7 +49,7 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 		{"wrong client", strings.Replace(valid, admitted, `"serviceAccountClients":{"foreign":"service-account"}`, 1), false},
 		{"duplicate timeout", strings.Replace(valid, `"timeout":"2s"`, `"timeout":"2s","timeout":"1s"`, 1), false},
 		{"timeout outside the proof window", strings.Replace(valid, "2s", "4s", 1), false},
-		{"no file setting selects a scoped callback", strings.Replace(valid, `"proof":`, `"scopedObservation":true,"proof":`, 1), false},
+		{"no file setting selects a scoped callback", strings.Replace(valid, `"scopedObservation":{"slot":"slot-a"}`, `"scopedObservation":true`, 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeFile(t, dir, "vault-workload-route.json", []byte(tc.raw), 0600)
@@ -80,6 +81,8 @@ func TestVaultWorkloadRouteConfigurationSelectsNativeObservation(t *testing.T) {
 		allowed bool
 	}{
 		{"native mode", native, true},
+		{"direct Kubernetes observation", strings.Replace(native, `"nativeObservation":{`,
+			`"nativeObservation":{"kubernetes":{"readTokenFile":"/private/kube-token"},`, 1), false},
 		{"missing controller source", strings.Replace(native, observation, `"nativeObservation":{}`, 1), false},
 		{"foreign controller source", strings.Replace(native, installedWorkloadFenceFile, "/tmp/fence.json", 1), false},
 		{"missing Plan profile digest", strings.Replace(native, "sha256:", "", 1), false},
@@ -223,6 +226,33 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	}
 }
 
+func TestVaultWorkloadRouteRejectsDirectObservation(t *testing.T) {
+	const legacy = `{
+		"version":1,
+		"installationId":"fixture",
+		"timeout":"2s",
+		"callerUri":"spiffe://fixture.test/delivery",
+		"kaname":{"serviceAccountClients":{"federation-key":"service-account"}},
+		"observation":{"serviceAccountId":"service-account","clientId":"federation-key",
+			"kubernetes":{"tokenFile":"/opt/kube/read"},"material":{"kubernetes":{"readTokenFile":"/opt/kube/material"}}}
+	}`
+	for _, tc := range []struct {
+		name, body, message string
+	}{
+		{"fixed Deployment", legacy, "requires installed native or scoped observation"},
+		{"fixed Job", strings.Replace(legacy, `"observation":{`, `"observation":{"job":{"ownerId":"job-owner"},`, 1),
+			"observation has an unknown JSON property"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, protectedFixtureDir(t), "vault-workload-route.json", []byte(tc.body), 0600)
+			server, release, err := OpenVaultWorkloadRoute(t.Context(), path)
+			if server != nil || release != nil || err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("direct observation was not rejected before reading listener material: %v", err)
+			}
+		})
+	}
+}
+
 func TestScopedVaultWorkloadRouteRequiresDriverAndDeploymentAtStartup(t *testing.T) {
 	if server, release, err := OpenVaultWorkloadRouteWithScopedObserver(t.Context(), "", nil); server != nil || release != nil || err == nil ||
 		!strings.Contains(err.Error(), "requires an observation driver") {
@@ -241,8 +271,8 @@ func TestScopedVaultWorkloadRouteRequiresDriverAndDeploymentAtStartup(t *testing
 		return 0, nil
 	}
 	if server, release, err := OpenVaultWorkloadRouteWithScopedObserver(t.Context(), path, observe); server != nil || release != nil || err == nil ||
-		!strings.Contains(err.Error(), "requires a Deployment guard") {
-		t.Fatalf("Job mode did not fail before listener material was loaded: %v", err)
+		!strings.Contains(err.Error(), "observation has an unknown JSON property") {
+		t.Fatalf("fixed-slot Job was not rejected by the scoped configuration schema: %v", err)
 	}
 }
 

@@ -20,54 +20,135 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
+const nativeDeliveryObservationJSON = `"nativeObservation":{"workloadFenceConfigFile":"` + installedWorkloadFenceFile + `",
+	"subjectTokenAudience":"delivery-subject"}`
+
+const nativeDeliveryOwnerJSON = `{
+	"version":1,"installationId":"iori-mvp","clusterId":"iori-kind","timeout":"2s",
+	"kanameIssuer":"https://kaname.test","kanameTokenCaFile":"/opt/cas/token.pem",
+	"kaname":{"audience":"https://vault.test","timeout":"2s"},
+	"profileId":"profile-a","profileDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	"tokenReview":{"issuer":"https://cluster.test","localController":true},
+	` + nativeDeliveryObservationJSON + `,
+	"observationVault":{"origin":"https://vault.test","kvMount":"iori-kv"},
+	"routes":[{"kvMount":"iori-kv","guard":{"origin":"https://guard-a.test","peerUri":"spiffe://test/guard/a"},
+		"proofAudience":"iori:guard:a","signer":{"issuer":"delivery-a","keyId":"proof-a","seedFile":"/opt/keys/guard-a"}}]
+}`
+
 func TestWorkloadDeliveryOwnerConfigurationPinsAuthorityAndMounts(t *testing.T) {
 	dir := protectedFixtureDir(t)
-	const jobIssuance = `"jobIssuance":{"database":{"dsnFile":"/opt/job-issuance/dsn","caFile":"/opt/job-issuance/database.pem"},
-		"wal":{"owner":{"origin":"https://wal.test","peerUri":"spiffe://test/wal/owner"},"timeout":"2s"}},`
-	const jobScope = `"observation":{"targetId":"job-target","job":{"ownerId":"job-owner","controllerId":"job-controller"},`
-	const valid = `{
-		"version":1,"installationId":"installation-a","timeout":"2s",
-		"kanameIssuer":"https://kaname.test","kanameTokenCaFile":"/opt/cas/token.pem",
-		"kaname":{"audience":"https://vault.test","serviceAccountClients":{"client-a":"sa-a"},"timeout":"2s"},
-		"profileId":"profile-a","profileDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		"tokenReview":{"issuer":"https://cluster.test","credentialFile":"/opt/kube/review"},
-		"observation":{"slot":{"clusterId":"cluster-a"},"serviceAccountId":"sa-a","clientId":"client-a",
-			"kubernetes":{"tokenFile":"/opt/kube/read"},"material":{"kubernetes":{"readTokenFile":"/opt/kube/material"}}},
-		"observationVault":{"origin":"https://vault.test","namespace":"team/iori","kvMount":"iori-kv"},
-		"routes":[{"kvMount":"iori-kv","guard":{"origin":"https://guard-a.test","peerUri":"spiffe://test/guard/a"},
-			"proofAudience":"iori:guard:a","signer":{"issuer":"delivery-a","keyId":"proof-a","seedFile":"/opt/keys/guard-a"}}]
-	}`
 	for _, tc := range []struct {
 		name     string
 		from, to string
-		valid    bool
 	}{
-		{name: "installed route", valid: true},
-		{name: "separate Job issuance store", from: `"observation":{`, to: jobIssuance + jobScope, valid: true},
-		{name: "Job cannot select an uninstalled database Guard", from: `"observation":{`, to: `"jobDatabaseMount":"iori-d5-kv",` + jobIssuance + jobScope},
-		{name: "Job cannot omit issuance journal", from: `"observation":{`, to: jobScope},
-		{name: "Deployment cannot install Job issuance", from: `"observation":{`, to: jobIssuance + `"observation":{`},
-		{name: "Job issuance requires WAL trust", from: `"observation":{`, to: strings.Replace(jobIssuance, "spiffe://test/wal/owner", "", 1) + jobScope},
+		{name: "installed route"},
 		{name: "unknown additional credential", from: `"tokenReview":{`, to: `"tokenReview":{"vaultTokenFile":"/opt/token",`},
 		{name: "duplicate scope", from: `"profileId":"profile-a"`, to: `"profileId":"profile-a","profileId":"profile-a"`},
 		{name: "unbounded owner read", from: `"timeout":"2s"`, to: `"timeout":"4s"`},
 		{name: "Kaname portal admission", from: `"kaname":{`, to: `"kaname":{"portalClientId":"portal",`},
-		{name: "wrong federation client mapping", from: `"client-a":"sa-a"`, to: `"client-a":"sa-b"`},
-		{name: "extra federation client", from: `"client-a":"sa-a"`, to: `"client-a":"sa-a","client-b":"sa-a"`},
-		{name: "TokenReview shares observation file", from: `/opt/kube/review`, to: `/opt/kube/read`},
-		{name: "TokenReview shares material reader file", from: `/opt/kube/review`, to: `/opt/kube/material`},
+		{name: "static federation client", from: `"kaname":{`, to: `"kaname":{"serviceAccountClients":{"client-a":"sa-a"},`},
+		{name: "aliased federation audience", from: `"delivery-subject"`, to: `"https://kaname.test"`},
+		{name: "direct Kubernetes observation", from: `"nativeObservation":{`, to: `"nativeObservation":{"kubernetes":{"readTokenFile":"/opt/kube/read"},`},
 		{name: "unguarded primary mount", from: `"routes":[{"kvMount":"iori-kv"`, to: `"routes":[{"kvMount":"other"`},
 		{name: "guard points directly to Vault", from: `https://guard-a.test`, to: `https://vault.test`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := valid
+			body := nativeDeliveryOwnerJSON
 			if tc.from != "" {
-				body = strings.Replace(valid, tc.from, tc.to, 1)
+				body = strings.Replace(body, tc.from, tc.to, 1)
 			}
 			path := writeFile(t, dir, "delivery.json", []byte(body), 0600)
 			_, err := loadWorkloadDeliveryOwnerConfiguration(path)
-			if (err == nil) != tc.valid {
-				t.Fatalf("configuration admitted = %t, error = %v", err == nil, err)
+			if (err == nil) != (tc.from == "") {
+				t.Fatalf("unexpected configuration validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkloadDeliveryOwnerRejectsDirectObservation(t *testing.T) {
+	const oldObservation = `"observation":{"slot":{"clusterId":"iori-kind"},"serviceAccountId":"sa-a","clientId":"client-a",
+		"kubernetes":{"tokenFile":"/opt/kube/read"},"material":{"kubernetes":{"readTokenFile":"/opt/kube/material"}}}`
+	withoutNative := strings.Replace(nativeDeliveryOwnerJSON, nativeDeliveryObservationJSON+",", "", 1)
+	legacy := strings.Replace(nativeDeliveryOwnerJSON, nativeDeliveryObservationJSON, oldObservation, 1)
+	legacy = strings.Replace(legacy, `"clusterId":"iori-kind",`, "", 1)
+	legacy = strings.Replace(legacy, `"localController":true`, `"credentialFile":"/opt/kube/review"`, 1)
+	legacy = strings.Replace(legacy, `"kaname":{`, `"kaname":{"serviceAccountClients":{"client-a":"sa-a"},`, 1)
+	for _, tc := range []struct {
+		name, body, message string
+	}{
+		{"missing native source", withoutNative, "requires installed native observation"},
+		{"fixed slot with direct Pod and material credentials", legacy, "unknown JSON property"},
+		{"mixed native and direct profiles", strings.Replace(nativeDeliveryOwnerJSON, nativeDeliveryObservationJSON,
+			oldObservation+","+nativeDeliveryObservationJSON, 1), "unknown JSON property"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, protectedFixtureDir(t), "delivery.json", []byte(tc.body), 0600)
+			server, release, err := OpenWorkloadDeliveryOwner(t.Context(), path)
+			if server != nil || release != nil || err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("direct or missing observation was not rejected at config load: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkloadDeliveryNativeJobPinsIssuanceAuthorities(t *testing.T) {
+	var base workloadDeliveryOwnerConfiguration
+	if err := decodeStrictJSON([]byte(nativeDeliveryOwnerJSON), &base, "workload delivery"); err != nil {
+		t.Fatal(err)
+	}
+	base.NativeObservation.PlanDatabase = Database{DSNFile: "/opt/plan/dsn", CAFile: "/opt/plan/ca"}
+	base.NativeObservation.Job = &nativeJobObservationConfig{
+		PodDatabase: Database{DSNFile: "/opt/pod/dsn", CAFile: "/opt/pod/ca"},
+	}
+	base.NativeObservation.WAL = WALConfig{
+		Owner:   ReadOwner{Origin: "https://wal.test:443", PeerURI: "spiffe://test/wal/owner"},
+		Timeout: Duration(2 * time.Second),
+	}
+	base.JobIssuance = &jobIssuanceConfiguration{
+		Database: Database{DSNFile: "/opt/issuance/dsn", CAFile: "/opt/issuance/ca"},
+		WAL:      base.NativeObservation.WAL,
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*workloadDeliveryOwnerConfiguration)
+	}{
+		{name: "installed native Job with independent journals"},
+		{name: "Job without an issuance journal", change: func(c *workloadDeliveryOwnerConfiguration) { c.JobIssuance = nil }},
+		{name: "Deployment with an issuance journal", change: func(c *workloadDeliveryOwnerConfiguration) { c.NativeObservation.Job = nil }},
+		{name: "foreign cluster", change: func(c *workloadDeliveryOwnerConfiguration) { c.ClusterID = "foreign" }},
+		{name: "borrowed Pod SQL role", change: func(c *workloadDeliveryOwnerConfiguration) {
+			c.JobIssuance.Database = c.NativeObservation.Job.PodDatabase
+		}},
+		{name: "borrowed plan SQL role", change: func(c *workloadDeliveryOwnerConfiguration) { c.JobIssuance.Database = c.NativeObservation.PlanDatabase }},
+		{name: "DSN and CA share a file", change: func(c *workloadDeliveryOwnerConfiguration) {
+			c.JobIssuance.Database.CAFile = c.JobIssuance.Database.DSNFile
+		}},
+		{name: "other WAL authority", change: func(c *workloadDeliveryOwnerConfiguration) { c.JobIssuance.WAL.Owner.Origin = "https://other.test" }},
+		{name: "both WAL profiles point to an insecure endpoint", change: func(c *workloadDeliveryOwnerConfiguration) {
+			c.JobIssuance.WAL.Owner.Origin = "http://wal.test:443"
+			c.NativeObservation.WAL = c.JobIssuance.WAL
+		}},
+		{name: "both WAL profiles lack a peer pin", change: func(c *workloadDeliveryOwnerConfiguration) {
+			c.JobIssuance.WAL.Owner.PeerURI = ""
+			c.NativeObservation.WAL = c.JobIssuance.WAL
+		}},
+		{name: "both WAL profiles exceed the budget", change: func(c *workloadDeliveryOwnerConfiguration) {
+			c.JobIssuance.WAL.Timeout = Duration(4 * time.Second)
+			c.NativeObservation.WAL = c.JobIssuance.WAL
+		}},
+		{name: "Job reads directly from Kubernetes", change: func(c *workloadDeliveryOwnerConfiguration) {
+			c.NativeObservation.Kubernetes = workloadKubernetesReader{ReadTokenFile: "/opt/job/read"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, observation, issuance := base, *base.NativeObservation, *base.JobIssuance
+			cfg.NativeObservation, cfg.JobIssuance = &observation, &issuance
+			if tc.change != nil {
+				tc.change(&cfg)
+			}
+			if err := cfg.validate(); (err == nil) != (tc.change == nil) {
+				t.Fatalf("unexpected native Job configuration validation: %v", err)
 			}
 		})
 	}
@@ -87,13 +168,8 @@ func TestWorkloadDeliveryOwnerPodListenerUsesServerOnlyTLS13(t *testing.T) {
 		server.TLSConfig.ClientCAs != nil || !server.TLSConfig.SessionTicketsDisabled ||
 		!server.Protocols.HTTP1() || server.Protocols.HTTP2() || server.Protocols.UnencryptedHTTP2() ||
 		server.MaxHeaderBytes != 8<<10 || server.ReadHeaderTimeout <= 0 || server.ReadTimeout != workloaddelivery.MaxPrepareDuration ||
-		server.WriteTimeout != workloaddelivery.MaxPrepareDuration+2*time.Second {
+		server.WriteTimeout != workloaddelivery.MaxDeploymentPrepareDuration+2*time.Second {
 		t.Fatal("unexpected workload delivery listener bounds")
-	}
-	cfg.NativeObservation = &nativeVaultWorkloadObservation{}
-	native, err := cfg.listener()
-	if err != nil || native.ReadTimeout != server.ReadTimeout || native.WriteTimeout != workloaddelivery.MaxDeploymentPrepareDuration+2*time.Second {
-		t.Fatal("native delivery must budget both approvals without extending the request body deadline")
 	}
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.TLS.PeerCertificates) != 0 {
@@ -134,8 +210,9 @@ func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing
 	seedB := writeFile(t, dir, "seed-b", bytes.Repeat([]byte{2}, ed25519.SeedSize), 0600)
 	cfg := workloadDeliveryOwnerConfiguration{InstallationID: "installation-a", ProfileID: "profile-a",
 		ProfileDigest: "sha256:" + strings.Repeat("a", 64), KanameIssuer: "https://kaname.test", Kaname: KanameAdmission{Audience: "https://vault.test"},
-		Observation:      protectedWorkloadObservation{Slot: effectSlot{ClusterID: "cluster-a"}},
-		ObservationVault: workloadDeliveryVault{Origin: "https://vault.test", Namespace: "team/iori", KVMount: "iori-kv"},
+		ClusterID:         "cluster-a",
+		NativeObservation: &nativeVaultWorkloadObservation{},
+		ObservationVault:  workloadDeliveryVault{Origin: "https://vault.test", Namespace: "team/iori", KVMount: "iori-kv"},
 		Routes: []workloadDeliveryGuardRoute{
 			{KVMount: "iori-kv", Guard: ReadOwner{Origin: "https://guard-a.test", PeerURI: "spiffe://fixture.test/guard/a", TLS: clientA},
 				ProofAudience: "iori:guard:a", Signer: effectSigner{Issuer: "delivery-a", KeyID: "proof-a", SeedFile: signingKeyA}},
@@ -179,6 +256,12 @@ func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing
 			if routes[i].Database != (i == 1) || routes[i].Client.Endpoint() != want || routes[i].Signer.Endpoint() != want {
 				t.Fatalf("incorrect data route for mount %s", mount)
 			}
+		}
+		native.InstallationID, native.ClusterID = "iori-mvp", "iori-kind"
+		native.NativeObservation.Job = &nativeJobObservationConfig{}
+		jobRoutes, _, _, err := native.openRoutes(time.Second)
+		if err != nil || len(jobRoutes) != 2 || !jobRoutes[0].Signer.AllowsNativeJobs() || jobRoutes[1].Signer.AllowsNativeJobs() {
+			t.Fatalf("native Job proofs must use the primary mount: %v", err)
 		}
 		for _, mounts := range [][]string{{"iori-kv"}, {"iori-d5-kv", "other"}, {"../other"}} {
 			native.NativeObservation.DatabaseMounts = mounts
@@ -231,21 +314,6 @@ func TestWorkloadMountHandlerPreservesSignedRequest(t *testing.T) {
 		if called != want || w.Code != http.StatusForbidden || w.Header().Get("Location") != "" {
 			t.Fatalf("routing before signature verification changed %q: receiver %s, response %d", uri, called, w.Code)
 		}
-	}
-}
-
-func TestWorkloadDeliveryOwnerTokenReviewChecksRotatingCredentialSeparation(t *testing.T) {
-	dir := protectedFixtureDir(t)
-	review := writeFile(t, dir, "review", []byte("review-fixture\n"), 0600)
-	observe := writeFile(t, dir, "observe", []byte("observe-fixture"), 0600)
-	material := writeFile(t, dir, "material", []byte("material-fixture"), 0600)
-	credential := distinctWorkloadReviewCredential(review, observe, material)
-	if got, err := credential(t.Context()); err != nil || got != "review-fixture" {
-		t.Fatal("dedicated review credential could not be read")
-	}
-	writeFile(t, dir, "material", []byte("review-fixture"), 0600)
-	if got, err := credential(t.Context()); got != "" || err == nil || strings.Contains(err.Error(), "review-fixture") {
-		t.Fatal("shared review credential was accepted or exposed")
 	}
 }
 

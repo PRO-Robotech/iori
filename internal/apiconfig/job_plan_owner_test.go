@@ -4,52 +4,45 @@
 package apiconfig
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestDecodeProtectedJobPlanSlot(t *testing.T) {
+func TestWorkloadPlanOwnerRejectsStandaloneJobObservation(t *testing.T) {
 	const label = "workload plan owner configuration"
-	const raw = `{
-		"version":1,
-		"protectedJob":{"slot":{
-			"accountId":"account-a",
-			"projectId":"project-a",
-			"applicationId":"iap-0123456789abcdefg",
-			"environmentId":"ien-0123456789abcdefg",
-			"clusterId":"cluster-a",
-			"namespaceUid":"00000000-0000-4000-8000-000000000001",
-			"selectorLabels":{"component":"migration"},
-			"componentId":"migration",
-			"serviceAccountUid":"00000000-0000-4000-8000-000000000002"
-		}}
-	}`
-	var cfg workloadPlanOwnerConfiguration
+	for _, raw := range []string{
+		`{"version":1,"protectedJob":{}}`,
+		`{"version":1,"protectedJob":{"slot":{"namespaceUid":"00000000-0000-4000-8000-000000000001"},"material":{"kubernetes":{"readTokenFile":"/private/reader"}}}}`,
+	} {
+		var cfg workloadPlanOwnerConfiguration
+		if err := decodeStrictJSON([]byte(raw), &cfg, label); err == nil || !strings.Contains(err.Error(), "unknown JSON property") {
+			t.Fatalf("standalone Job observation must not receive Kubernetes credentials: %v", err)
+		}
+	}
+}
+
+func TestDecodeControllerObservedJobMaterial(t *testing.T) {
+	const label = "installed Job plan"
+	const raw = `{"material":{"clusterId":"cluster-a","kanameOrigin":"https://kaname.example","protectedOwnerOrigin":"https://delivery.example"}}`
+	var cfg proxyNativeJobPlanConfig
 	if err := decodeStrictJSON([]byte(raw), &cfg, label); err != nil {
 		t.Fatal(err)
 	}
-	want := protectedJobPlanSlot{
-		AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-0123456789abcdefg",
-		EnvironmentID: "ien-0123456789abcdefg", ClusterID: "cluster-a",
-		NamespaceUID: "00000000-0000-4000-8000-000000000001", SelectorLabels: map[string]string{"component": "migration"},
-		ComponentID: "migration", ServiceAccountUID: "00000000-0000-4000-8000-000000000002",
+	if cfg.Material != (proxyJobMaterial{ClusterID: "cluster-a", KanameOrigin: "https://kaname.example", ProtectedOwnerOrigin: "https://delivery.example"}) {
+		t.Fatal("incomplete published Job material reference")
 	}
-	if cfg.ProtectedJob == nil || !reflect.DeepEqual(cfg.ProtectedJob.Slot, want) {
-		t.Fatalf("protected Job slot did not retain every field: %+v", cfg.ProtectedJob)
-	}
-
 	for _, tc := range []struct{ name, replace, reason string }{
-		{"unknown slot property", `"unknown":true,"accountId"`, "has an unknown JSON property"},
-		{"case variant of slot property", `"AccountId"`, "has an unknown JSON property"},
-		{"duplicate slot property", `"accountId":"account-b","accountId"`, "has a duplicate JSON property"},
-		{"duplicate escaped slot property", `"account\u0049d":"account-b","accountId"`, "has a duplicate JSON property"},
+		{"Kubernetes reader", `"kubernetes":{"readTokenFile":"/private/reader"},"clusterId"`, "has an unknown JSON property"},
+		{"unknown material property", `"unknown":true,"clusterId"`, "has an unknown JSON property"},
+		{"case variant", `"ClusterId"`, "has an unknown JSON property"},
+		{"duplicate", `"clusterId":"cluster-b","clusterId"`, "has a duplicate JSON property"},
+		{"escaped duplicate", `"cluster\u0049d":"cluster-b","clusterId"`, "has a duplicate JSON property"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := strings.Replace(raw, `"accountId"`, tc.replace, 1)
-			var cfg workloadPlanOwnerConfiguration
+			input := strings.Replace(raw, `"clusterId"`, tc.replace, 1)
+			var cfg proxyNativeJobPlanConfig
 			err := decodeStrictJSON([]byte(input), &cfg, label)
-			want := label + ".protectedJob.slot " + tc.reason
+			want := label + ".material " + tc.reason
 			if err == nil || err.Error() != want {
 				t.Fatalf("decode error = %v, want %q", err, want)
 			}

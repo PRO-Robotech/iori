@@ -130,10 +130,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-proxy-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-registry-owner.prt-iori.svc.cluster.local", "iori-vault-projection-proof.prt-iori.svc.cluster.local", "iori-vault-route.prt-iori.svc.cluster.local", "iori-vault-workload-route.prt-iori.svc.cluster.local", "iori-wal-owner.prt-iori.svc.cluster.local", "iori-workload-delivery-owner.prt-iori.svc.cluster.local", "iori-workload-fence-readback.prt-iori.svc.cluster.local", "iori-workload-observer.prt-iori.svc.cluster.local", "iori-workload-readback.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-proxy"},
 	{name: "native-admission", namespace: "prt-iori", authority: "native-admission-server", dns: []string{"iori-controller-native-create.prt-iori.svc", "iori-controller-native-create.prt-iori.svc.cluster.local"}},
 	{name: "iori-api-to-proxy-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy"},
-	{name: "d5-reference-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-database-reference-owner.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-database-reference-owner"},
-	{name: "d5-reference-api-client", namespace: "prt-iori", authority: "d5-reference-client", uri: "spiffe://iori-kind.local/api/database-reference", d5Pin: true},
 	{name: "d5-lease-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-openbao-binding-lease.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-openbao-binding-lease", d5Pin: true},
-	{name: "d5-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/database-reference/lease", d5Pin: true},
 	{name: "iori-proxy-to-database-binding-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-binding-lease", d5Pin: true},
 	{name: "iori-proxy-to-database-data-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-data-lease", d5Pin: true},
 	{name: "iori-proxy-to-database-metadata-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/database-workload/verifier", d5Pin: true},
@@ -141,10 +138,8 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-proxy-to-kaname-registration-client", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"},
 	{name: "iori-controller-database-provider-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-controller-native-create.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-database-provider", d5Pin: true},
 	{name: databaseAuditClientName, namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-openbao-audit", d5Pin: true},
-	{name: "d5-reference-wal", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner", d5Pin: true},
 	{name: "d5-signer-wal", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease", d5Pin: true},
 	{name: "d5-reference-kaname", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-database-reference"},
-	{name: "d5-mount-read", namespace: "prt-iori", authority: kindD5BindingClientCA, commonName: "d5-mount-read"},
 	{name: "controller", namespace: "prt-iori", authority: "controller-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller"},
 	{name: "controller-owner-control", namespace: "prt-iori", authority: "owner-control-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-owner-control"},
 	{name: "controller-plan-owner", namespace: "prt-iori", authority: "plan-owner-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-owner"},
@@ -202,6 +197,7 @@ var ioriBaseCertificateRoles = [...]string{
 var ioriDatabaseAdditionalCertificateRoles = [...]string{
 	databaseOperatorFenceRole,
 	"d5-lease-server",
+	"d5-reference-kaname",
 	"d5-signer-wal",
 	"iori-controller-cnpg-audit-reader-client",
 	"iori-controller-database-provider-server",
@@ -261,8 +257,7 @@ func (profile kindPKIProfile) authorities() []string {
 			seen[role.authority] = true
 		}
 	}
-	// Unified Kind enrolls database publications dynamically, so its D5
-	// intermediate is required even without the static d5-mount-read role.
+	// Database publication enrollment uses this intermediate for dynamic issuance.
 	if !seen[kindD5BindingClientCA] {
 		result = append(result, kindD5BindingClientCA)
 	}

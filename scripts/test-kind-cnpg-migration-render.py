@@ -27,10 +27,11 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
     def test_v3_enrolls_public_issuers_and_installs_guarded_metadata(self):
         self.publish_native_job_key()
         cnpg = self.render_kind_mode()
+        bao = self.render_migration_openbao()
         self.install_cnpg()
         self.install_openbao()
         values = self.iori_inputs()
-        values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True}
+        values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
         values["nativeJobs"] = {"enabled": True}
 
         old = self.render_database_qualification(values)
@@ -54,6 +55,9 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
             expected[field] = {"uid": uid, "specSha256": "sha256:" + sha256(
                 json.dumps(issuer["spec"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 
+        self.install_migration_custody_policies(cnpg, bao)
+        partial = values | {"databaseOrder": values["databaseOrder"] | {"kindWriterFence": False}}
+        self.render_database_qualification(partial, error="migrationBrokerCustody requires the installed central API projection")
         active = self.render_database_qualification(values)
         cnpg_config = [json.loads(doc["data"]["cnpg.json"]) for (kind, _), doc in active.items()
                        if kind == "ConfigMap" and "cnpg.json" in doc.get("data", {})]
@@ -94,15 +98,17 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
             {"apiGroups": ["cert-manager.io"], "resources": ["issuers"],
              "resourceNames": [v[0] for v in ISSUERS.values()], "verbs": ["get"]}])
         broker = ("NetworkPolicy", "iori-cnpg-migration-broker")
-        egress, = active[broker]["spec"]["egress"]
+        self.assertNotIn(broker, active)
+        holder = cnpg["NetworkPolicy", NAMESPACE, "iori-cnpg-migration-holder"]["spec"]
+        egress, = [rule for rule in holder["egress"] if rule["ports"] == [{"protocol": "TCP", "port": 5432}]]
         ingress, = cnpg[broker[0], NAMESPACE, broker[1]]["spec"]["ingress"]
         self.assertEqual(egress, {"to": [
             {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
              "podSelector": {"matchLabels": {"cnpg.io/podRole": "instance", "cnpg.io/instanceRole": "primary"}}}],
             "ports": [{"protocol": "TCP", "port": 5432}]})
         self.assertEqual(ingress, {"from": [
-            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
-             "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy"}}}],
+            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
+             "podSelector": {"matchLabels": holder["podSelector"]["matchLabels"]}}],
             "ports": [{"protocol": "TCP", "port": 5432}]})
         sig = deepcopy(self.server.documents[f"/apis/cert-manager.io/v1/namespaces/{NAMESPACE}/issuers/{ISSUERS['brokerIssuer'][0]}"])
         sig["spec"]["vault"]["path"] = "pki-iori-postgres/sign/iori-cnpg-replication-client"

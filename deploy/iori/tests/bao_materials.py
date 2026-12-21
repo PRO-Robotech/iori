@@ -76,25 +76,17 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
         self.assertNotIn("tls-iori-migrator-to-postgres-client", str(files))
         self.assertNotIn("tls-iori-oauth-bootstrap-to-kaname-client", str(files))
 
-    def test_d5_api_client_uses_the_dedicated_issued_pair(self):
+    def test_public_profile_rejects_legacy_database_reference_origin(self):
         values = self.public_profile()
-        owner = {"origin": "https://iori-database-reference-owner.prt-iori.svc.cluster.local:443",
-                 "peerUri": "spiffe://iori-kind.local/owners/iori-database-reference-owner",
-                 "tls": {"certificateFile": "/var/run/iori/api/d5-reference-api-client.crt",
-                         "keyFile": "/var/run/iori/api/d5-reference-api-client.key",
-                         "caFile": "/var/run/iori/api/backend-servers-ca.crt"}}
+        owner = {}
         config = {"version": 1, "platform": {"references": {"databases": {"owner": owner}}}}
-        values["api"]["materialFiles"]["config.json"] = json.dumps(config)
-        docs = self.render(values, release="iori")
-        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
-        sources = next(v for v in pod["volumes"] if v["name"] == "material")["projected"]["sources"]
-        self.assertIn({"secret": {"name": "tls-iori-api-to-database-reference-client", "items": [
-            {"key": "tls.crt", "path": "d5-reference-api-client.crt"},
-            {"key": "tls.key", "path": "d5-reference-api-client.key"},
-        ]}}, sources)
-        owner["tls"]["keyFile"] = "/var/run/iori/api/api-to-wal.key"
-        values["api"]["materialFiles"]["config.json"] = json.dumps(config)
-        self.render(values, release="iori", expected="the API D5 owner requires the exact SPIFFE URI")
+        for origin in ("https://iori-database-reference-owner.prt-iori.svc.cluster.local:443",
+                       "https://iori-database-reference-owner.prt-iori.svc.cluster.local",
+                       "https://iori-database-reference-owner.prt-iori.svc:8443"):
+            with self.subTest(origin=origin):
+                owner["origin"] = origin
+                values["api"]["materialFiles"]["config.json"] = json.dumps(config)
+                self.render(values, release="iori", expected="the standalone database reference owner origin is retired")
 
     def test_public_profile_rejects_mixed_sources_and_untrusted_ca(self):
         data = self.public_profile()
@@ -117,5 +109,5 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
 
 if __name__ == "__main__":
     unittest.main(argv=["bao_materials.py", "BaoMaterialTests.test_public_profile_keeps_issuer_private_keys_out_of_helm",
-                        "BaoMaterialTests.test_d5_api_client_uses_the_dedicated_issued_pair",
+                        "BaoMaterialTests.test_public_profile_rejects_legacy_database_reference_origin",
                         "BaoMaterialTests.test_public_profile_rejects_mixed_sources_and_untrusted_ca"])

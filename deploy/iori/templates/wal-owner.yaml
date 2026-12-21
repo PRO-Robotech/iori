@@ -106,7 +106,7 @@
 {{- $caller := required "walOwner.callerUri is required" $owner.callerUri -}}
 {{- $callerRoles := dict
     "assignmentController" "iori-controller-to-proxy"
-    "databaseReader" "iori-database-reference-owner"
+    "workloadPlan" "iori-workload-plan-owner"
     "leaseSigner" "iori-openbao-binding-lease"
     "proxy" "iori-proxy-internal"
     "projectionReconciler" "iori-acl-controller-to-proxy" -}}
@@ -412,6 +412,9 @@
 {{- end -}}
 {{- if hasKey $additional "proxy" -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-proxy" | fromJson))) -}}
+{{- end -}}
+{{- if hasKey $additional "workloadPlan" -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-workload-plan-owner" | fromJson))) -}}
 {{- end -}}
 {{- if hasKey $additional "qualificationCapture" -}}
   {{- $ingressPeers = append $ingressPeers (include "iori.cnpgQualificationCapturePeer" . | fromJson) -}}

@@ -37,7 +37,7 @@ func (pod scopedRemotePod) open(observation protectedWorkloadObservation, key wo
 		ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}
 	if budget <= 0 || budget > vaultkv.MaxOperationTime || proofs == nil || claims == nil ||
 		proofs.Endpoint().AuthMode != vaultkv.AuthProtectedOAuth || proofs.Endpoint().Validate() != nil ||
-		observation.Job != nil || key.Address != address || key.TargetID != observation.TargetID || key.OwnerID != observation.WorkloadOwnerID ||
+		key.Address != address || key.TargetID != observation.TargetID || key.OwnerID != observation.WorkloadOwnerID ||
 		!observation.Render.ReadOnlyRootFilesystem || observation.Render.RuntimeClassName == "" || !exactHTTPSOrigin(observation.Kubernetes.Origin) {
 		return nil, nil, errors.New("scoped Guard Pod observation requires an exact protected Deployment slot")
 	}

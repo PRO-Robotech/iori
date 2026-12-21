@@ -35,11 +35,34 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 	ctx := t.Context()
 	admin, writerConfig := planStoreFixture(t)
 	authority := &planFixtureAuthority{}
-	writer, err := OpenPostgresStore(ctx, writerConfig, authority)
+	publication := &testpostgres.WorkloadPlanPublication{WAL: authority}
+	writerConfig.MaxConns = 1
+	writer, err := OpenPostgresStore(ctx, writerConfig, publication)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(writer.Close)
+
+	probe := planFixture("frontend", "receipt-profile")
+	unpublished := DeploymentPodAdmission{Selection: probe.Selection, ClusterID: "cluster-a", PodUID: "no-publication", Data: []byte("receipt")}
+	if got, err := writer.FindApprovedWorkloadPlan(ctx, probe.Selection); got != nil || !errors.Is(err, errPlanStore) {
+		t.Fatalf("missing publication authorized a plan read: %v", err)
+	}
+	if _, err := writer.PutApprovedWorkloadPlan(ctx, probe); !errors.Is(err, errPlanStore) {
+		t.Fatalf("missing publication authorized a plan write: %v", err)
+	}
+	if got, err := writer.FindDeploymentPodAdmission(ctx, probe.Selection.InstallationID, unpublished.ClusterID, unpublished.PodUID); got != nil || !errors.Is(err, errPlanStore) {
+		t.Fatalf("missing publication authorized an admission receipt read: %v", err)
+	}
+	if err := writer.RecordDeploymentPodAdmission(ctx, unpublished); !errors.Is(err, errPlanStore) {
+		t.Fatalf("missing publication authorized an admission receipt write: %v", err)
+	}
+	if err := publication.Refresh(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := writer.FindApprovedWorkloadPlan(ctx, probe.Selection); got != nil || err != nil {
+		t.Fatalf("refused write changed the journal or publication did not restore reads: %v", err)
+	}
 
 	const readerLogin = deploymentPodAdmissionReaderLogin
 	testpostgres.LockLogin(t, admin.Config().ConnConfig, readerLogin)
@@ -220,17 +243,37 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 			}
 		}
 		const receipt = "iori_workload_plan.deployment_pod_admissions"
+		backend := func() uint32 {
+			t.Helper()
+			conn, err := writer.pool.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Release()
+			return conn.Conn().PgConn().PID()
+		}
+		originalBackend := backend()
 		if _, err := writer.pool.Exec(t.Context(), "UPDATE "+receipt+" SET data = data"); err == nil {
 			t.Fatal("receipt writer could mutate an existing row")
 		}
 		execFixtureSQL(t, admin, "GRANT UPDATE (data) ON "+receipt+" TO iori_workload_plan_runtime")
-		if got, err := OpenPostgresStore(t.Context(), writerConfig, authority); got != nil || !errors.Is(err, errPlanStore) {
-			if got != nil {
-				got.Close()
-			}
-			t.Fatalf("writer admitted UPDATE privilege on a receipt: %v", err)
+		if err := publication.Refresh(t.Context(), admin); err == nil {
+			t.Fatal("controller published a contract with receipt UPDATE privileges")
+		}
+		if got, err := writer.FindDeploymentPodAdmission(t.Context(), record.Selection.InstallationID, record.ClusterID, record.PodUID); got != nil || !errors.Is(err, errPlanStore) {
+			t.Fatalf("pooled writer exposed a receipt during grant drift: %v", err)
+		}
+		if err := writer.RecordDeploymentPodAdmission(t.Context(), record); !errors.Is(err, errPlanStore) {
+			t.Fatalf("write replay succeeded during receipt grant drift: %v", err)
 		}
 		execFixtureSQL(t, admin, "REVOKE UPDATE (data) ON "+receipt+" FROM iori_workload_plan_runtime")
+		if err := publication.Refresh(t.Context(), admin); err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := writer.FindDeploymentPodAdmission(t.Context(), record.Selection.InstallationID, record.ClusterID, record.PodUID)
+		if err != nil || recovered == nil || !bytes.Equal(recovered.Data, record.Data) || backend() != originalBackend {
+			t.Fatalf("restored writer did not recover the existing receipt: %v", err)
+		}
 	})
 }
 

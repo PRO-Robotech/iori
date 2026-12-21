@@ -32,6 +32,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/testopenbao"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -205,38 +206,22 @@ func nativeDeploymentPlanRoundTrip(t *testing.T, projection nativeDeploymentProj
 ) *effectreadback.WorkloadPlan {
 	t.Helper()
 	database := projection.database
-	const login = "iori_native_deployment_join_login"
-	const runtime = "iori_workload_plan_runtime"
-	execJournalSQL(t, database, `DO $group$
-		BEGIN
-			PERFORM pg_advisory_xact_lock(20261205075400);
-			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_workload_plan_runtime') THEN
-				CREATE ROLE iori_workload_plan_runtime NOLOGIN;
-			END IF;
-		EXCEPTION WHEN duplicate_object OR unique_violation THEN
-			-- Another fixture database may provision the same cluster role.
-			NULL;
-		END
-	$group$`)
-	execJournalSQL(t, database, "CREATE ROLE "+login+" LOGIN IN ROLE "+runtime)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := database.Exec(ctx, "DROP ROLE "+login); err != nil {
-			t.Error(err)
-		}
-	})
+	login := testpostgres.ProvisionWorkloadPlanLogin(t, database)
 	migration, err := os.ReadFile("../../deploy/postgresql/20261205075400_workload_plans.sql")
 	if err != nil {
 		t.Fatal("cannot read the approved Plan schema", err)
 	}
 	execJournalSQL(t, database, string(migration), pgx.QueryExecModeSimpleProtocol)
-	execJournalSQL(t, database, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO "+runtime)
+	execJournalSQL(t, database, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_plan_runtime")
 	config := database.Config()
 	config.ConnConfig.User = login
+	publication := &testpostgres.WorkloadPlanPublication{WAL: projection.wal}
+	if err := publication.Refresh(t.Context(), database); err != nil {
+		t.Fatal(err)
+	}
 	open := func() *workloadplans.PostgresStore {
 		t.Helper()
-		plans, err := workloadplans.OpenPostgresStore(t.Context(), config, projection.wal)
+		plans, err := workloadplans.OpenPostgresStore(t.Context(), config, publication)
 		if err != nil {
 			t.Fatal("cannot open the PostgreSQL Plan store under its restricted login", err)
 		}

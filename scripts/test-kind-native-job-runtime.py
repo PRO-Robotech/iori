@@ -369,6 +369,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
         self.publish_native_job_key()
         v3_resources = self.render_kind_mode()
+        bao = self.render_migration_openbao()
         instances = v3_resources["NetworkPolicy", "prt-cnpg", "iori-cnpg-instances"]["spec"]
         self.assertEqual(instances["policyTypes"], ["Ingress"])
         self.assertEqual(instances["podSelector"], {"matchLabels": {"cnpg.io/podRole": "instance"}})
@@ -383,12 +384,14 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                                                         database_component="app")
         original_delivery = self.delivery_config(original)
         self.assertNotIn("nativeJobMigration", original_delivery)
+        self.assertNotIn(("NetworkPolicy", "iori-cnpg-migration-broker"), original)
         no_migration_api = json.loads(original["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertNotIn("migrationObservations", no_migration_api["cnpgKindWriterFence"])
         self.export("IORI_TEST_NATIVE_JOB_CNPG_PROFILE_DIR", {"fence-infrastructure-cnpg": no_migration_api})
         self.assertNotIn("'batch.kubernetes.io/controller-uid'", original["ValidatingAdmissionPolicy", CNPG_INGRESS]["spec"]["validations"][0]["expression"])
 
         self.install_cnpg_migration(v3_resources)
+        self.install_migration_custody_policies(v3_resources, bao)
         rendered = self.render_database_qualification(values)
         self.verify_job_observer_rbac(rendered, enabled=True)
         self.assert_cnpg_ingress_ownership(original)
@@ -410,21 +413,21 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(cfg["approvalKeyFile"], "/var/run/iori/public-pins/iori-api-migration-approval.ed25519")
         self.assertEqual(cfg["leaseWALPeerSpkiFile"], f"{db_mount}/iori-proxy-server.spki.sha256")
         self.assertNotIn("databaseProof", cfg)
+        self.assertNotIn("capture", cfg)
+        self.assertIn("brokerHolder", cfg)
         proof = cfg["centralDatabaseProof"]
         migration_api = json.loads(rendered["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertIs(migration_api["cnpgKindWriterFence"]["migrationObservations"], True)
         self.assertEqual(proof["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
         self.assertEqual(proof["owner"]["peerUri"], "spiffe://iori-kind.local/owners/iori-api")
-        self.assertEqual(proof["owner"]["tls"], cfg["capture"]["owner"]["tls"])
+        self.assertEqual(proof["owner"]["tls"], cfg["stage"]["owner"]["tls"])
         self.assertEqual(set(proof), {"owner", "peerSpkiSha256File"})
         self.assertEqual(proof["peerSpkiSha256File"], NATIVE["CENTRAL_PROJECTION_PIN_FILE"])
-        self.assertEqual(cfg["stage"]["owner"]["tls"], cfg["capture"]["owner"]["tls"])
         self.assertEqual(cfg["stage"]["owner"]["tls"]["certificateFile"], f"{db_mount}/verifier.crt")
         self.assertEqual(cfg["openBaoServerSpkiSha256"], NATIVE["pin"]("openbao-server"))
         self.assertEqual(cfg["stage"]["peerSpkiSha256"], NATIVE["pin"]("openbao-platform-database-server"))
-        self.assertEqual(cfg["capture"]["peerSpkiSha256"], NATIVE["pin"]("capture-server"))
         proxy = rendered["NetworkPolicy", "iori-proxy"]["spec"]
-        self.assertTrue(any(p["port"] == 18447 for r in proxy["egress"] for p in r.get("ports", [])))
+        self.assertFalse(any(p["port"] == 18447 for r in proxy["egress"] for p in r.get("ports", [])))
         cnpg, = [json.loads(doc["data"]["cnpg.json"]) for (kind, name), doc in rendered.items()
                  if kind == "ConfigMap" and name.startswith("iori-database-workload-material-")]
         self.assertEqual(cnpg["migration"]["bootstrapUid"], "f4ec31b3-aecc-46f9-820c-e6c822c79ff9")
@@ -455,9 +458,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertTrue(config["optional"])
         self.assertIn({"key": "migration-openbao-ca.crt", "path": "migration-openbao-ca.crt"}, config["items"])
 
-        environment = {"IORI_CERTIFICATE_PROFILE": "iori-database", "IORI_NATIVE_JOBS": "true", "IORI_NATIVE_MIGRATION_BROKER": "true"}
-        bao = self.render_openbao("iori-database", openbao={"ioriAdapterImage": FIXTURE["IMAGE"],
-                                                           "server": {"extraEnvironmentVars": environment}})
+        bao = self.render_migration_openbao()
         self.install_cnpg()
         self.install_openbao()
         install_d5_admission_guards(self.server.documents)
@@ -474,14 +475,6 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
 
         # The previous releases must have enabled their exact peers before
         # Iori may select custody. The Iori renderer only reads those policies.
-        self.pki = FIXTURE["install_pki"](self.server.documents, self.database_inventory)
-        self.pki["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
-        api, group, version = "/apis/networking.k8s.io/v1", "networking.k8s.io", "v1"
-        documents = self.server.documents
-        if api not in documents:
-            discovery = {"groupVersion": f"{group}/{version}", "version": version}
-            documents["/apis"]["groups"].append({"name": group, "versions": [discovery], "preferredVersion": discovery})
-            documents[api] = FIXTURE["fixture"].discovery(f"{group}/{version}", [("networkpolicies", "NetworkPolicy", True)])
         policy = cnpg["NetworkPolicy", "prt-cnpg", "iori-cnpg-migration-broker"]
         expected_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}},
                          "podSelector": {"matchLabels": {"app.kubernetes.io/name": capture, "app.kubernetes.io/instance": "cnpg"}}}
@@ -490,15 +483,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                       bao["NetworkPolicy", "openbao-native-audit"]["spec"]["ingress"])
         values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True,
                                    "migrationBrokerCustody": True}
-        for installed in (policy, bao["NetworkPolicy", "openbao-native-audit"]):
-            installed = deepcopy(installed)
-            meta = installed["metadata"]
-            name, namespace = meta["name"], meta["namespace"]
-            path = f"{api}/namespaces/{namespace}/networkpolicies/{name}"
-            meta.setdefault("annotations", {}).update({"meta.helm.sh/release-name": namespace[4:], "meta.helm.sh/release-namespace": namespace})
-            meta["labels"] = {"app.kubernetes.io/managed-by": "Helm"}
-            meta["uid"] = FIXTURE["fixture"].UID
-            documents[path] = installed
+        paths = self.install_migration_custody_policies(cnpg, bao)
         rendered = self.render_database_qualification(values)
         self.assertNotIn(("NetworkPolicy", "iori-cnpg-migration-broker"), rendered)
         delivery = self.delivery_config(rendered)["nativeJobMigration"]
@@ -523,8 +508,17 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.export("IORI_TEST_NATIVE_JOB_V3_PROFILE_DIR",
                     {"delivery-holder": self.delivery_config(rendered), "cnpg-holder": tenant})
         self.assert_migration_inventory(bao, cnpg, rendered)
-        del documents[path]
-        self.render_database_qualification(values, error=f"migrationBrokerCustody requires the installed {namespace}/{name} policy")
+        for path in paths:
+            installed = self.server.documents.pop(path)
+            name, namespace = installed["metadata"]["name"], installed["metadata"]["namespace"]
+            self.render_database_qualification(values, error=f"migrationBrokerCustody requires the installed {namespace}/{name} policy")
+            self.server.documents[path] = installed
+        values["databaseOrder"]["migrationBrokerCustody"] = False
+        self.render_database_qualification(values, error="native CNPG migrations require databaseOrder.migrationBrokerCustody")
+        values["nativeJobs"]["enabled"] = False
+        disabled = self.render_database_qualification(values)
+        self.assertNotIn("nativeJobMigration", self.delivery_config(disabled))
+        self.assertNotIn(("NetworkPolicy", "iori-cnpg-migration-broker"), disabled)
 
     def assert_migration_inventory(self, bao, cnpg, rendered):
         with patch.object(sys, "path", [str(HERE.parent / "deploy/iori/tests"), *sys.path]):

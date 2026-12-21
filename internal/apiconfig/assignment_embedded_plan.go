@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/PRO-Robotech/iori/internal/workloadplanapproval"
@@ -65,9 +66,9 @@ func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context,
 		return nil, err
 	}
 	db, effect := database.ConnConfig, effects.ConnConfig
-	if db.User != "iori_workload_plan" || effect.User != "iori_workload_fence" || db.Database != "iori" ||
+	if !store.InstalledDatabaseLogin(database, store.ContractWorkloadPlan.Login()) || effect.User != "iori_workload_fence" ||
 		effect.Database != db.Database || db.Host != effect.Host || db.Port != effect.Port ||
-		len(db.Fallbacks) != 0 || len(effect.Fallbacks) != 0 {
+		len(effect.Fallbacks) != 0 {
 		return nil, errors.New("embedded local plan requires the separate iori_workload_plan login on the workload CNPG endpoint")
 	}
 	loaded := &loadedAssignmentLocalPlan{profile: plan.ProfileID}
@@ -87,10 +88,7 @@ func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context,
 			return nil, errors.New("embedded local plan material reader credential unavailable")
 		}
 	}
-	// The controller can start before the database client policy has opened.
-	startup, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	storage, err := workloadplans.OpenPostgresStoreWithRetry(startup, database, wal, budget)
+	storage, err := workloadplans.OpenPostgresStore(ctx, database, wal)
 	if err != nil {
 		return nil, err
 	}

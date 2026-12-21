@@ -21,14 +21,16 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 func TestApprovedWorkloadPlanPostgres(t *testing.T) {
 	admin, config := planStoreFixture(t)
 	authority := &planFixtureAuthority{}
+	publication := publishedPlanFixture(t, admin, authority)
 	open := func() *PostgresStore {
 		t.Helper()
-		repo, err := OpenPostgresStore(t.Context(), config, authority)
+		repo, err := OpenPostgresStore(t.Context(), config, publication)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,12 +198,17 @@ func TestApprovedWorkloadPlanPostgres(t *testing.T) {
 		}
 		for _, privilege := range []string{"UPDATE (data)", "INSERT (approved_at)"} {
 			execFixtureSQL(t, admin, "GRANT "+privilege+" ON "+table+" TO "+config.ConnConfig.User)
-			unsafe, err := OpenPostgresStore(t.Context(), config, authority)
-			if err == nil {
-				unsafe.Close()
-				t.Errorf("admitted runtime with %s", privilege)
+			if err := publication.Refresh(t.Context(), admin); err == nil {
+				t.Fatalf("controller published a contract with %s", privilege)
+			}
+			if got, err := reader.FindApprovedWorkloadPlan(t.Context(), record.Selection); got != nil || !errors.Is(err, errPlanStore) {
+				t.Fatalf("pooled reader exposed a plan with %s: %v", privilege, err)
 			}
 			execFixtureSQL(t, admin, "REVOKE "+privilege+" ON "+table+" FROM "+config.ConnConfig.User)
+			if err := publication.Refresh(t.Context(), admin); err != nil {
+				t.Fatal(err)
+			}
+			assertPlan(t, find(t, record.Selection), original)
 		}
 		const insert = `INSERT INTO ` + table + ` (` + planKey + `, profile_id, data)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
@@ -281,6 +288,15 @@ func (a *planFixtureAuthority) Confirm(_ context.Context, approval store.WALAppr
 	return nil
 }
 
+func publishedPlanFixture(t *testing.T, admin store.QueryRower, authority *planFixtureAuthority) *testpostgres.WorkloadPlanPublication {
+	t.Helper()
+	publication := &testpostgres.WorkloadPlanPublication{WAL: authority}
+	if err := publication.Refresh(t.Context(), admin); err != nil {
+		t.Fatal(err)
+	}
+	return publication
+}
+
 func planStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	t.Helper()
 	return openPlanStoreFixture(t, false)
@@ -294,7 +310,6 @@ func openPlanStoreFixture(t *testing.T, jobPlans bool) (*pgxpool.Pool, *pgxpool.
 	}
 	const database = "iori_approved_workload_plans_test"
 	const admin = "iori_dl01_admin"
-	const runtime = "iori_approved_workload_plans_login"
 	parse := func(role, db string) *pgxpool.Config {
 		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, role, db))
 		if err != nil {
@@ -317,14 +332,7 @@ func openPlanStoreFixture(t *testing.T, jobPlans bool) (*pgxpool.Pool, *pgxpool.
 		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
 		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
 	}
-	execFixtureSQL(t, cluster, `DO $group$
-		BEGIN
-			PERFORM pg_advisory_xact_lock(20261205075400);
-			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_workload_plan_runtime') THEN
-				CREATE ROLE iori_workload_plan_runtime NOLOGIN;
-			END IF;
-		END
-		$group$`)
+	runtime := testpostgres.ProvisionWorkloadPlanLogin(t, cluster)
 	// The DL01 PostgreSQL server is also used by the ledger and issuance
 	// packages. Release the Job-specific group after dropping this database,
 	// including when fixture setup fails before a test starts.
@@ -338,15 +346,12 @@ func openPlanStoreFixture(t *testing.T, jobPlans bool) (*pgxpool.Pool, *pgxpool.
 			}
 		})
 	}
-	execFixtureSQL(t, cluster, "CREATE ROLE "+runtime+" LOGIN IN ROLE iori_workload_plan_runtime")
 	execFixtureSQL(t, cluster, "CREATE DATABASE "+database)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, statement := range []string{"DROP DATABASE " + database, "DROP ROLE " + runtime} {
-			if _, err := cluster.Exec(ctx, statement); err != nil {
-				t.Error(err)
-			}
+		if _, err := cluster.Exec(ctx, "DROP DATABASE "+database); err != nil {
+			t.Error(err)
 		}
 	})
 	owner := connect(admin, database)

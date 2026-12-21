@@ -232,9 +232,15 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
-            "prt-iori": 51, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
+            "prt-iori": 52, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
             "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 3, "prt-oci-publish": 3, "prt-zot": 1,
         })
+        identity = "tls-iori-database-reference-to-kaname-client"
+        migration_iam, = [item["spec"] for item in system
+                          if item["kind"] == "Certificate" and item["metadata"]["name"] == identity]
+        self.assertEqual(migration_iam["secretName"], identity)
+        self.assertEqual(migration_iam["issuerRef"]["name"], "bao-d5-reference-kaname")
+        self.assertEqual(migration_iam["uris"], ["spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-database-reference"])
         # Compare the actual rendered names to the independent live X.509
         # verifier. It derives each role from key usage on the signed leaf.
         verifier = spec_from_file_location("verify_kind_pki", Path(__file__).with_name("verify-kind-pki.py"))

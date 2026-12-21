@@ -36,6 +36,8 @@ type contractCheck struct {
 	check    grantCheck
 }
 
+var workloadPlanGrantCheck = contractCheck{store.ContractWorkloadPlan, store.ObserveWorkloadPlanGrants}
+
 var databaseGrantChecks = [...]contractCheck{
 	// Publish the API logins first even when several optional journal
 	// statements consume their full server-side timeout.
@@ -48,6 +50,7 @@ var databaseGrantChecks = [...]contractCheck{
 	{store.ContractProjectionReader, store.ObserveProjectionReaderGrants},
 	{store.ContractWorkloadSnapshot, store.ObserveWorkloadSnapshotGrants},
 	{store.ContractDeploymentAdmission, store.ObserveDeploymentAdmissionGrants},
+	workloadPlanGrantCheck,
 	{store.ContractJobReceiptWrite, store.ObserveJobReceiptWriteGrants},
 	{store.ContractJobReceiptRead, store.ObserveJobReceiptReadGrants},
 	{store.ContractJobPlan, store.ObserveJobPlanGrants},
@@ -69,11 +72,23 @@ const (
 	catalogObservationTimeout = 900 * time.Millisecond
 )
 
-func observeDatabaseGrants(ctx context.Context, conn *pgx.Conn) DatabaseGrants {
-	return observeGrantSet(ctx, conn, databaseGrantChecks)
+func databaseGrantChecksFor(database string) []contractCheck {
+	if database == "iori" {
+		return databaseGrantChecks[:]
+	}
+	// A separately configured PostgreSQL backend can publish its plan
+	// journals. Runtime contracts belong to the installation database.
+	return []contractCheck{workloadPlanGrantCheck}
 }
 
-func observeGrantSet(ctx context.Context, conn *pgx.Conn, checks [len(databaseGrantChecks)]contractCheck) DatabaseGrants {
+func observeDatabaseGrants(ctx context.Context, conn *pgx.Conn) DatabaseGrants {
+	if conn == nil {
+		return DatabaseGrants{}
+	}
+	return observeGrantSet(ctx, conn, databaseGrantChecksFor(conn.Config().Database))
+}
+
+func observeGrantSet(ctx context.Context, conn *pgx.Conn, checks []contractCheck) DatabaseGrants {
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= catalogObservationTimeout+catalogStatementTimeout {
 		return DatabaseGrants{}
 	}
@@ -104,7 +119,7 @@ func observeGrantSet(ctx context.Context, conn *pgx.Conn, checks [len(databaseGr
 	return grants
 }
 
-func readGrantSet(ctx context.Context, db store.QueryRower, checks [len(databaseGrantChecks)]contractCheck, recoverQuery func() error) (grants DatabaseGrants) {
+func readGrantSet(ctx context.Context, db store.QueryRower, checks []contractCheck, recoverQuery func() error) (grants DatabaseGrants) {
 	for i, entry := range checks {
 		if ctx.Err() != nil {
 			return DatabaseGrants{}

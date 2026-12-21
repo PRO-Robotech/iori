@@ -331,20 +331,11 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 		public, _ := platformsecrets.IoriD5LeasePublic.Path()
 		auditRules = append(auditRules, foundationACLRule{path: platformsecrets.Mount + "/data/" + public})
 		signer := foundationD5LeaseSigner()
-		roles := []FoundationKeyReader{{Role: signer, Keys: []platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}}}
-		if profile == fullKindPKIProfile {
-			roles = append(roles, FoundationKeyReader{
-				Role: FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
-				Keys: []platformsecrets.Key{platformsecrets.IoriD5LeasePublic},
-			})
+		rules, err := foundationSecretRules(signer, []platformsecrets.Key{platformsecrets.IoriD5LeaseSeed})
+		if err != nil {
+			return nil, err
 		}
-		for _, role := range roles {
-			rules, err := foundationSecretRules(role.Role, role.Keys)
-			if err != nil {
-				return nil, err
-			}
-			leaseWrites = append(leaseWrites, foundationRoleWrites(role.Role, rules)...)
-		}
+		leaseWrites = foundationRoleWrites(signer, rules)
 	}
 	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
 	writes = append(writes, leaseWrites...)

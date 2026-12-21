@@ -313,6 +313,7 @@ def checked_inputs(previous, expected):
 
 V78_PLATFORM_ADDITIONS = (
     "deploy/platform/cnpg/files/migration-bootstrap.sql",
+    "deploy/platform/cnpg/templates/_migration-broker.tpl",
     "deploy/platform/cnpg/templates/cnpg-migration-bootstrap.yaml",
     "deploy/platform/cnpg/templates/cnpg-migration-broker-network.yaml",
     "deploy/platform/kaname/files/publication-reader.sql",
@@ -335,7 +336,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "7253cbfdac7d78cacd3743a5cdb587c1d7b3d32706c27d26222ef158bb76cc3c")
+    return checked_inputs(previous, "ff67f5c7ddabecaccecbcbdbb9a08badbf0ab3c5b69eaf46c1336f840edd64e6")
 
 
 @cache
@@ -6746,6 +6747,25 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.assertEqual({str(p.relative_to(directory)) for p in directory.rglob("*")
                                   if p.is_file() and "__pycache__" not in p.parts}, expected)
             self.assertIn(str(base / "Chart.yaml"), v77_inputs())
+
+    def test_workload_services_use_controller_observations_without_audit_pvc(self):
+        secret = ("--secret", "workload-material-v1")
+        audit = ("--audit-claim", "old-audit")
+        for options in (secret, (*secret, *audit)):
+            delivery = self.render("workload-delivery-owner", *options)
+            self.assertNotEqual(delivery.returncode, 0)
+            self.assertIn("standalone delivery is retired", delivery.stderr)
+        retired = self.render("vault-workload-route", *secret, *audit)
+        self.assertNotEqual(retired.returncode, 0)
+        self.assertIn("--audit-claim is retired", retired.stderr)
+        route = self.render("vault-workload-route", *secret)
+        self.assertEqual(route.returncode, 0, route.stderr)
+        resources = json.loads(route.stdout)["items"]
+        deployment, = (obj for obj in resources if obj["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(any("persistentVolumeClaim" in volume for volume in pod["volumes"]))
+        self.assertNotIn("pod-audit", route.stdout)
 
     def test_managed_https_is_only_installed_by_the_openbao_parent(self):
         values = "deploy/kind-mvp/prerequisites/managed-https-issuer.yaml"

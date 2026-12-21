@@ -133,7 +133,8 @@ func TestWALReadinessInvalidatesOnRevocationGenerationAndFeedbackLoss(t *testing
 func TestWALReadinessCallerIsPrimaryOrPinnedProxy(t *testing.T) {
 	ca := newAuthorityTestCA(t)
 	const proxyURI = "spiffe://infra.example/ns/prt-iori/sa/iori-proxy-internal"
-	const readerURI = "spiffe://infra.example/ns/prt-iori/sa/database-reader"
+	const readerURI = "spiffe://infra.example/ns/prt-iori/sa/iori-controller-to-proxy"
+	const planURI = "spiffe://infra.example/ns/prt-iori/sa/iori-workload-plan-owner"
 	peer := func(uri string) (*tls.ConnectionState, [sha256.Size]byte) {
 		t.Helper()
 		cert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", uri)
@@ -149,9 +150,12 @@ func TestWALReadinessCallerIsPrimaryOrPinnedProxy(t *testing.T) {
 	proxy, proxyPin := peer(proxyURI)
 	wrongPin, _ := peer(proxyURI)
 	reader, readerPin := peer(readerURI)
+	planOwner, planPin := peer(planURI)
+	wrongPlanPin, _ := peer(planURI)
 	config := testOwnerConfig()
 	config.AllowedCallers = []OwnerCaller{{URI: proxyURI, SPKISHA256: proxyPin, Role: "proxy"},
-		{URI: readerURI, SPKISHA256: readerPin, Role: "databaseReader"}}
+		{URI: readerURI, SPKISHA256: readerPin, Role: "assignmentController"},
+		{URI: planURI, SPKISHA256: planPin, Role: WorkloadPlanCallerRole}}
 	handler := mustTestOwner(t, config, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream))
 	login := testOwnerPacket(openPhase)
 	login.Phase = contractOpenPhase
@@ -175,6 +179,25 @@ func TestWALReadinessCallerIsPrimaryOrPinnedProxy(t *testing.T) {
 			t.Fatal("pinned proxy without a publication must be unavailable", result.Code)
 		}
 	}
+	plan := login
+	plan.Contract = store.ContractWorkloadPlan
+	for _, caller := range []struct {
+		peer *tls.ConnectionState
+		want int
+	}{
+		{reader, http.StatusServiceUnavailable},
+		{planOwner, http.StatusServiceUnavailable},
+		{proxy, http.StatusForbidden},
+		{wrongPlanPin, http.StatusForbidden},
+	} {
+		if got := callKindPublication(t, t.Context(), handler, caller.peer, plan); got.Code != caller.want {
+			t.Fatalf("workload plan contract status = %d, want %d", got.Code, caller.want)
+		}
+	}
+	if got := callKindPublication(t, t.Context(), handler, planOwner, testOwnerPacket(openPhase)); got.Code != http.StatusForbidden {
+		t.Fatalf("dedicated workload plan certificate received ordinary WAL approval: %d", got.Code)
+	}
+
 	packet := testReadinessPacket(testAdmission(), "B/10", 0)
 	for _, tt := range []struct {
 		name  string

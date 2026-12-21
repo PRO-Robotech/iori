@@ -14,17 +14,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/controlpull"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
-
-func (cfg workloadDeliveryOwnerConfiguration) clusterID() string {
-	if cfg.NativeObservation != nil {
-		return cfg.ClusterID
-	}
-	return cfg.Observation.Slot.ClusterID
-}
 
 func (r workloadDeliveryTokenReview) validForNative(obs *nativeVaultWorkloadObservation) bool {
 	if !exactHTTPSOrigin(r.Issuer) || obs.WorkloadFenceConfigFile != installedWorkloadFenceFile || obs.Kubernetes != (workloadKubernetesReader{}) {
@@ -43,15 +38,19 @@ func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
 		!workloaddelivery.ValidFederatedAudiences(obs.SubjectTokenAudience, cfg.KanameIssuer, cfg.Kaname.Audience) ||
 		cfg.Kaname.Timeout.Value() <= 0 || cfg.Kaname.Timeout.Value() > vaultkv.MaxOperationTime ||
 		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 0 ||
-		cfg.Observation.WorkloadOwnerID != "" || cfg.Observation.Slot.ClusterID != "" ||
-		cfg.Observation.ServiceAccountID != "" || cfg.Observation.ClientID != "" || cfg.Observation.Job != nil ||
 		!cfg.TokenReview.validForNative(obs) {
 		return errors.New("native workload delivery requires an installed TokenReview mode, exact issuer and dynamic client admission")
 	}
-	if (obs.Job == nil) != (cfg.JobIssuance == nil) || (obs.Job != nil && (cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" ||
-		!validMaterialPath(cfg.JobIssuance.Database.DSNFile) || !validMaterialPath(cfg.JobIssuance.Database.CAFile) ||
-		cfg.JobIssuance.Database.DSNFile == obs.PlanDatabase.DSNFile || cfg.JobIssuance.Database.DSNFile == obs.Job.PodDatabase.DSNFile ||
-		cfg.JobIssuance.WAL != obs.WAL)) {
+	issuance := cfg.JobIssuance
+	// The installed owner uses an explicit :443. Check the same HTTPS
+	// syntax as the mTLS transport, keeping the two complete WAL pins equal.
+	_, walOriginErr := ioriclient.NormalizeOrigin(obs.WAL.Owner.Origin)
+	if (obs.Job == nil) != (issuance == nil) || (issuance != nil && (cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" ||
+		!validMaterialPath(issuance.Database.DSNFile) || !validMaterialPath(issuance.Database.CAFile) ||
+		issuance.Database.DSNFile == issuance.Database.CAFile ||
+		issuance.Database.DSNFile == obs.PlanDatabase.DSNFile || issuance.Database.DSNFile == obs.Job.PodDatabase.DSNFile ||
+		issuance.WAL != obs.WAL || walOriginErr != nil || !ownerhttp.ValidPeerURI(issuance.WAL.Owner.PeerURI) ||
+		issuance.WAL.Timeout.Value() <= 0 || issuance.WAL.Timeout.Value() > vaultkv.MaxOperationTime)) {
 		return errors.New("native Job delivery requires separate issuance and admitted Pod SQL roles on the installed WAL authority")
 	}
 	if migration := cfg.NativeJobMigration; migration != nil && (cfg.JobIssuance == nil || len(obs.DatabaseMounts) != 1 ||

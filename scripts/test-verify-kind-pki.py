@@ -496,7 +496,9 @@ class TrustDistributionTest(unittest.TestCase):
         base = yaml.safe_load(path.with_name("iori-base.yaml").read_text())
         self.assertEqual(len(base), len(set(base)))
         self.assertEqual(len(base), 36)
-        authorities = {inventory["prt-iori"]["certificates"]["d5-lease-client"]["authority"]}
+        lease_clients = ("iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client")
+        authorities = {inventory["prt-iori"]["certificates"][role]["authority"] for role in lease_clients}
+        self.assertEqual(authorities, {"d5-lease-client"})
         for namespace, profile in inventory.items():
             certificates = profile["certificates"]
             roles = base if namespace == "prt-iori" else certificates

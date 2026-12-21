@@ -489,20 +489,10 @@ func openJoinedNativePlanStore(t *testing.T, svc *joinedEffectServiceFixture, tr
 		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
 		t.Fatalf("isolated PostgreSQL 18 Plan fixture required: %v", err)
 	}
-	joinedEffectExec(t, cluster, `DO $group$
-		BEGIN
-			PERFORM pg_advisory_xact_lock(20261205075400);
-			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_workload_plan_runtime') THEN
-				CREATE ROLE iori_workload_plan_runtime NOLOGIN;
-			END IF;
-		END
-	$group$`)
+	role := testpostgres.ProvisionWorkloadPlanLogin(t, cluster)
 	database := "iori_d6_plan_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	role := database + "_login"
-	quotedDB, quotedRole := pgx.Identifier{database}.Sanitize(), pgx.Identifier{role}.Sanitize()
-	joinedEffectExec(t, cluster, "CREATE DATABASE "+quotedDB)
-	testpostgres.CleanupD6(t, cluster, database, role)
-	joinedEffectExec(t, cluster, "CREATE ROLE "+quotedRole+" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION IN ROLE iori_workload_plan_runtime")
+	joinedEffectExec(t, cluster, "CREATE DATABASE "+pgx.Identifier{database}.Sanitize())
+	testpostgres.CleanupD6Database(t, cluster, database)
 	admin := joinedEffectPool(t, socket, adminRole, database)
 	contract, err := os.ReadFile("../../deploy/postgresql/20261205075400_workload_plans.sql")
 	if err != nil {
@@ -512,7 +502,11 @@ func openJoinedNativePlanStore(t *testing.T, svc *joinedEffectServiceFixture, tr
 	joinedEffectExec(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_plan_runtime")
 	cfg := admin.Config()
 	cfg.ConnConfig.User = role
-	plans, err := workloadplans.OpenPostgresStore(t.Context(), cfg, svc.authority)
+	publication := &testpostgres.WorkloadPlanPublication{WAL: svc.authority}
+	if err := publication.Refresh(t.Context(), admin); err != nil {
+		t.Fatal(err)
+	}
+	plans, err := workloadplans.OpenPostgresStore(t.Context(), cfg, publication)
 	if err != nil {
 		t.Fatalf("open installed Plan store with its restricted login: %v", err)
 	}

@@ -65,28 +65,10 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "iori.apiD5Owner" -}}
-{{- $config := get .Values.api.materialFiles "config.json" | mustFromJson -}}
-{{- $owner := dig "platform" "references" "databases" "owner" (dict) $config | default dict -}}
-{{- if eq (trimSuffix ":443" ($owner.origin | default "")) "https://iori-database-reference-owner.prt-iori.svc.cluster.local" -}}
-  {{- $tls := dict "certificateFile" "/var/run/iori/api/d5-reference-api-client.crt"
-                  "keyFile" "/var/run/iori/api/d5-reference-api-client.key"
-                  "caFile" "/var/run/iori/api/backend-servers-ca.crt" -}}
-  {{- if not (and (eq $owner.peerUri "spiffe://iori-kind.local/owners/iori-database-reference-owner")
-                  (deepEqual $owner.tls $tls)) -}}
-    {{- fail "the API D5 owner requires the exact SPIFFE URI and its dedicated OpenBao-issued client and server trust" -}}
-  {{- end -}}
-  {{- "enabled" -}}
-{{- end -}}
-{{- end -}}
-
 {{- define "iori.apiBaoLeaves" -}}
 {{- $leaves := dict "kaname-registration-reader" "kaname-registration-reader" "api-to-kaname" "iori-api-to-kaname-client" -}}
 {{- if (include "iori.apiEnvironmentWithdrawal" . | mustFromJson) -}}
   {{- $_ := set $leaves "withdrawal-permit" "iori-environment-withdrawal-permit" -}}
-{{- end -}}
-{{- if include "iori.apiD5Owner" . -}}
-  {{- $_ := set $leaves "d5-reference-api-client" "d5-reference-api-client" -}}
 {{- end -}}
 {{- range $path := list "api" "api-private" "api-projection" "api-maintenance" -}}
   {{- $_ := set $leaves $path "iori-api-server" -}}
@@ -166,8 +148,15 @@
     {{- fail (printf "api.materialFiles entry %q must be valid UTF-8 text" $name) -}}
   {{- end -}}
   {{- $decoded := mustFromJson $text -}}
-  {{- if and (eq $name "config.json") (not (kindIs "map" $decoded)) -}}
-    {{- fail "API config.json must contain a public JSON object" -}}
+  {{- if eq $name "config.json" -}}
+    {{- if not (kindIs "map" $decoded) -}}
+      {{- fail "API config.json must contain a public JSON object" -}}
+    {{- end -}}
+    {{- $owner := dig "platform" "references" "databases" "owner" (dict) $decoded | default dict -}}
+    {{- $origin := get $owner "origin" -}}
+    {{- if and (kindIs "string" $origin) (regexMatch `(?i)^https?://iori-database-reference-owner(\.prt-iori(\.svc(\.cluster\.local)?)?)?\.?([:/?#]|$)` $origin) -}}
+      {{- fail "the standalone database reference owner origin is retired; use databaseOrder.nativeRuntime in the unified Kind iori-database profile" -}}
+    {{- end -}}
   {{- end -}}
   {{- $json := mustToJson $decoded -}}
   {{- if regexMatch `(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"(password|secret|client[_-]?secret|private[_-]?key|seed|token|bearer|access[_-]?token|refresh[_-]?token|dsn)"\s*:|://[^/\s"]+:[^/\s"]+@)` $json -}}

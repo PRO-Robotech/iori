@@ -249,22 +249,6 @@ prt-iori:
       uris:
         - spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
       persistent: true
-    d5-reference-server:
-      certificateName: tls-iori-database-reference-server
-      authority: backend-servers
-      usage: server auth
-      persistent: true
-      dnsNames:
-        - iori-database-reference-owner.prt-iori.svc.cluster.local
-      uris:
-        - spiffe://iori-kind.local/owners/iori-database-reference-owner
-    d5-reference-api-client:
-      certificateName: tls-iori-api-to-database-reference-client
-      authority: d5-reference-client
-      usage: client auth
-      persistent: true
-      uris:
-        - spiffe://iori-kind.local/api/database-reference
     d5-lease-server:
       certificateName: tls-iori-database-lease-server
       authority: backend-servers
@@ -274,13 +258,6 @@ prt-iori:
         - iori-openbao-binding-lease.prt-iori.svc.cluster.local
       uris:
         - spiffe://iori-kind.local/owners/iori-openbao-binding-lease
-    d5-lease-client:
-      certificateName: tls-iori-database-reference-to-lease-client
-      authority: d5-lease-client
-      usage: client auth
-      persistent: true
-      uris:
-        - spiffe://iori-kind.local/database-reference/lease
     iori-proxy-to-database-binding-lease-client:
       certificateName: tls-iori-proxy-to-database-binding-lease-client
       authority: d5-lease-client
@@ -330,13 +307,6 @@ prt-iori:
       persistent: true
       uris:
         - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-openbao-audit
-    d5-reference-wal:
-      certificateName: tls-iori-database-reference-to-proxy-client
-      authority: proxy-client
-      usage: client auth
-      persistent: true
-      uris:
-        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner
     d5-signer-wal:
       certificateName: tls-iori-database-lease-to-proxy-client
       authority: proxy-client
@@ -351,12 +321,6 @@ prt-iori:
       persistent: true
       uris:
         - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-database-reference
-    d5-mount-read:
-      certificateName: tls-iori-database-lease-to-openbao-client
-      authority: d5-binding-client
-      usage: client auth
-      commonName: d5-mount-read
-      persistent: true
     controller:
       certificateName: tls-iori-controller-to-api-client
       authority: controller-client

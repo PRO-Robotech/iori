@@ -31,8 +31,6 @@ func proxyMode(mode string) proxyOpenListener {
 		return proxyOpener(openRegistry)
 	case "kubernetes":
 		return proxyOpener(apiconfig.OpenKubernetesReadback)
-	case "database-reference":
-		return proxyOpener(apiconfig.OpenInstalledDatabaseReferenceOwner)
 	case "openbao-user":
 		return proxyOpener(apiconfig.OpenVaultRoute)
 	case apiconfig.ProxyVaultWorkloadMode:

@@ -257,10 +257,7 @@ type baoAuditTestRole struct {
 }
 
 var baoAuditTestRoles = map[string]baoAuditTestRole{
-	"bao-d5-reference-server":     {"bao-d5-reference-server", "bao-d5-reference-server", "prt-iori", "vault://prt-iori/bao-d5-reference-server", 60},
-	"bao-d5-reference-api-client": {"bao-d5-reference-api-client", "bao-d5-reference-api-client", "prt-iori", "vault://prt-iori/bao-d5-reference-api-client", 60},
-	"bao-d5-lease-server":         {"bao-d5-lease-server", "bao-d5-lease-server", "prt-iori", "vault://prt-iori/bao-d5-lease-server", 60},
-	"bao-d5-lease-client":         {"bao-d5-lease-client", "bao-d5-lease-client", "prt-iori", "vault://prt-iori/bao-d5-lease-client", 60},
+	"bao-d5-lease-server": {"bao-d5-lease-server", "bao-d5-lease-server", "prt-iori", "vault://prt-iori/bao-d5-lease-server", 60},
 
 	"bao-iori-proxy-to-database-metadata-client":      {"bao-iori-proxy-to-database-metadata-client", "bao-iori-proxy-to-database-metadata-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-database-metadata-client", 60},
 	"bao-iori-proxy-to-database-target-client":        {"bao-iori-proxy-to-database-target-client", "bao-iori-proxy-to-database-target-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-database-target-client", 60},
@@ -269,10 +266,8 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-iori-proxy-to-database-binding-lease-client": {"bao-iori-proxy-to-database-binding-lease-client", "bao-iori-proxy-to-database-binding-lease-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-database-binding-lease-client", 60},
 	"bao-iori-proxy-to-database-data-lease-client":    {"bao-iori-proxy-to-database-data-lease-client", "bao-iori-proxy-to-database-data-lease-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-database-data-lease-client", 60},
 
-	"bao-d5-reference-wal":                         {"bao-d5-reference-wal", "bao-d5-reference-wal", "prt-iori", "vault://prt-iori/bao-d5-reference-wal", 60},
 	"bao-d5-signer-wal":                            {"bao-d5-signer-wal", "bao-d5-signer-wal", "prt-iori", "vault://prt-iori/bao-d5-signer-wal", 60},
 	"bao-d5-reference-kaname":                      {"bao-d5-reference-kaname", "bao-d5-reference-kaname", "prt-iori", "vault://prt-iori/bao-d5-reference-kaname", 60},
-	"bao-d5-mount-read":                            {"bao-d5-mount-read", "bao-d5-mount-read", "prt-iori", "vault://prt-iori/bao-d5-mount-read", 60},
 	"iori-reader":                                  {"iori-reader", "iori-api", "prt-iori", "iori://kind/iori-reader", 300},
 	"openbao-platform-key-writer":                  {"openbao-platform-key-writer", "openbao-platform-controller", "prt-openbao", "iori://kind/openbao-platform-key-writer", 300},
 	"kaname-signing":                               {"kaname-signing", "kaname", "prt-kaname", "iori://kind/kaname-signing", 300},

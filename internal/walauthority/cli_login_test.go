@@ -210,14 +210,15 @@ func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
 		store.ContractDeploymentAdmission: true, store.ContractWorkloadSnapshot: true,
 		store.ContractJobReceiptWrite: true, store.ContractJobReceiptRead: true, store.ContractJobPlan: true,
 	}
-	for _, role := range []string{"proxy", "leaseSigner", MigrationStageIssuerRole, QualificationCaptureRole, "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "databaseReader", "projectionReconciler", "assignmentController"} {
+	for _, role := range []string{"proxy", "leaseSigner", MigrationStageIssuerRole, QualificationCaptureRole, "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "projectionReconciler", "assignmentController", WorkloadPlanCallerRole} {
 		if !ValidPinnedCallerRole(role) {
 			t.Fatal("uninstallable WAL role", role)
 		}
 		owner := walPublication{config: OwnerConfig{AllowedCallers: []OwnerCaller{{Role: role}}}}
 		for _, check := range databaseGrantChecks {
 			scope := wireContract{Contract: check.contract, DatabaseOID: "16401", LoginOID: "16502"}
-			want := dedicated[scope.Contract] == role || (role == "proxy" && proxy[scope.Contract])
+			want := dedicated[scope.Contract] == role || (role == "proxy" && proxy[scope.Contract]) ||
+				scope.Contract == store.ContractWorkloadPlan && (role == "assignmentController" || role == WorkloadPlanCallerRole)
 			if owner.allowsContract(1, scope) != want || owner.allowsContract(0, scope) != (scope.Contract == store.ContractCLILogin || scope.Contract == store.ContractJobOutcome ||
 				scope.Contract == store.ContractAPIRuntime || scope.Contract == store.ContractAPIReport) ||
 				owner.allowsContract(-1, scope) || owner.allowsContract(2, scope) {

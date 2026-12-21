@@ -23,7 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformgateway"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference-controller|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|managed-https-issuer-ready|openbao-binding-lease|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|public-gateway> | iori-adapter openbao-platform-controller KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kind-zot-trust sync|ready | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference-controller|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|managed-https-issuer-ready|openbao-binding-lease|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|public-gateway> | iori-adapter openbao-platform-controller KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kind-zot-trust sync|ready | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

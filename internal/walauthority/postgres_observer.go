@@ -231,7 +231,7 @@ func (p postgresPeer) readSender(ctx context.Context, channel string, cnpg bool,
 	var readCatalog func(*pgx.Conn, *tls.Conn)
 	if readinessSender != nil {
 		readCatalog = func(conn *pgx.Conn, tlsConn *tls.Conn) {
-			if !readinessSender.sameSender(sample) || conn.Config().Database != "iori" {
+			if !readinessSender.sameSender(sample) {
 				return
 			}
 			// Bind all catalog observations to the TLS connection that just

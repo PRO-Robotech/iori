@@ -12,12 +12,18 @@ import (
 // InstalledDatabaseLogin checks the local DSN of a certificate-only Iori
 // component. No server connection, password or alternate endpoint is needed.
 func InstalledDatabaseLogin(config *pgxpool.Config, login string) bool {
+	return DatabaseCertificateLogin(config, login) && config.ConnConfig.Database == "iori"
+}
+
+// DatabaseCertificateLogin checks a certificate-only login on one configured
+// database endpoint. A separate journal may have its own database name.
+func DatabaseCertificateLogin(config *pgxpool.Config, login string) bool {
 	if config == nil || config.ConnConfig == nil || login == "" {
 		return false
 	}
 	conn := config.ConnConfig
 	tls := conn.TLSConfig
-	return conn.Database == "iori" && conn.User == login && conn.Password == "" &&
+	return conn.Database != "" && conn.User == login && conn.Password == "" &&
 		conn.Host != "" && len(conn.Fallbacks) == 0 && tls != nil && tls.RootCAs != nil &&
 		!tls.InsecureSkipVerify && tls.ServerName == conn.Host && len(tls.Certificates) == 1 &&
 		len(tls.Certificates[0].Certificate) > 0 && tls.Certificates[0].PrivateKey != nil
@@ -39,6 +45,7 @@ const (
 	ContractVaultWorkloadGuard  DatabaseContract = "vault-workload-guard"
 	ContractProjectionReader    DatabaseContract = "vault-projection-reader"
 	ContractWorkloadSnapshot    DatabaseContract = "workload-snapshot"
+	ContractWorkloadPlan        DatabaseContract = "workload-plan"
 	ContractDeploymentAdmission DatabaseContract = "deployment-admission"
 	ContractJobReceiptWrite     DatabaseContract = "job-receipt-write"
 	ContractJobReceiptRead      DatabaseContract = "job-receipt-read"
@@ -71,6 +78,8 @@ func (c DatabaseContract) Login() string {
 		return "iori_vault_projection_proof"
 	case ContractWorkloadSnapshot:
 		return "iori_workload_readback"
+	case ContractWorkloadPlan:
+		return "iori_workload_plan"
 	case ContractJobReceiptWrite:
 		return "iori_job_issuance"
 	case ContractJobReceiptRead:

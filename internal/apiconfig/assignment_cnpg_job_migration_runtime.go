@@ -12,7 +12,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -24,15 +23,13 @@ import (
 )
 
 type NativeCNPGJobMigrationConfig struct {
-	BrokerHolder          *nativeCNPGMigrationHolderConfig `json:"brokerHolder,omitempty"`
+	BrokerHolder          *nativeCNPGMigrationHolderConfig `json:"brokerHolder"`
 	CNPGFile              string                           `json:"cnpgFile"`
 	ApprovalKeyFile       string                           `json:"approvalKeyFile"`
 	Lease                 NativeJobIssuanceConfig          `json:"lease"`
 	LeaseWALPeerSPKIFile  string                           `json:"leaseWALPeerSpkiFile"`
 	Stage                 NativeCNPGMigrationEndpoint      `json:"stage"`
-	Capture               NativeCNPGMigrationEndpoint      `json:"capture"`
-	DatabaseProof         NativeCNPGMigrationEndpoint      `json:"databaseProof"`
-	CentralDatabaseProof  *cnpgKindQualificationEndpoint   `json:"centralDatabaseProof,omitempty"`
+	CentralDatabaseProof  *cnpgKindQualificationEndpoint   `json:"centralDatabaseProof"`
 	OpenBaoCAFile         string                           `json:"openBaoCaFile"`
 	OpenBaoServerSPKIFile string                           `json:"openBaoServerSpkiFile,omitempty"`
 	OpenBaoServerSPKI     string                           `json:"openBaoServerSpkiSha256,omitempty"`
@@ -60,16 +57,9 @@ func (p NativeCNPGMigrationEndpoint) load(timeout time.Duration) (ownerhttp.Conf
 // Validate the selected authority before opening the lease writer or reading the
 // local credentials. The broker receives the order and observations from Iori.
 func (cfg NativeCNPGJobMigrationConfig) validMigrationReaders() bool {
-	central := cfg.CentralDatabaseProof
-	if cfg.BrokerHolder != nil && (central == nil || cfg.Capture != (NativeCNPGMigrationEndpoint{}) ||
-		!jwsv1.ValidJTI(cfg.BrokerHolder.RecipientUID) || !validMaterialPath(cfg.BrokerHolder.PublicCAFile)) {
-		return false
-	}
-	if central == nil {
-		return cfg.DatabaseProof.Owner.Origin == nativeMigrationDatabaseOrigin && cfg.DatabaseProof.Owner.PeerURI == nativeMigrationDatabaseURI
-	}
-	return cfg.DatabaseProof == (NativeCNPGMigrationEndpoint{}) && central.valid() && central.Owner.TLS == cfg.Stage.Owner.TLS &&
-		(cfg.BrokerHolder != nil || cfg.Capture.Owner.TLS == central.Owner.TLS)
+	holder, central := cfg.BrokerHolder, cfg.CentralDatabaseProof
+	return holder != nil && jwsv1.ValidJTI(holder.RecipientUID) && validMaterialPath(holder.PublicCAFile) &&
+		central != nil && central.valid() && central.Owner.TLS == cfg.Stage.Owner.TLS
 }
 
 // OpenNativeCNPGJobMigrationDelivery attaches the installed migration ports to
@@ -78,22 +68,18 @@ func (cfg NativeCNPGJobMigrationConfig) validMigrationReaders() bool {
 func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMigrationConfig,
 	waitNetwork WaitCNPGMigrationNetwork,
 ) (*AssignmentCNPGJobMigrationDelivery, func(), error) {
-	files := []string{cfg.CNPGFile, cfg.ApprovalKeyFile, cfg.Lease.Database.DSNFile, cfg.LeaseWALPeerSPKIFile, cfg.OpenBaoCAFile}
-	if cfg.OpenBaoServerSPKIFile != "" {
-		files = append(files, cfg.OpenBaoServerSPKIFile)
-	}
-	if cfg.BrokerHolder != nil {
-		files = append(files, cfg.BrokerHolder.PublicCAFile)
-	}
-	if ctx == nil || ctx.Err() != nil || waitNetwork == nil || !cfg.validMigrationReaders() || !distinctAssignmentDatabaseFiles(nil, files...) ||
+	if ctx == nil || ctx.Err() != nil || waitNetwork == nil || !cfg.validMigrationReaders() ||
 		cfg.Stage.Owner.Origin != "https://"+cnpgMigrationStageHost+cnpgMigrationStageAddress ||
 		cfg.Stage.Owner.PeerURI != cnpgMigrationStageServerURI {
 		return nil, nil, dborderowner.ErrInvalid
 	}
-	if cfg.BrokerHolder == nil {
-		if cfg.Capture.Owner.Origin != cnpgKindReaderOrigin || cfg.Capture.Owner.PeerURI != "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" {
-			return nil, nil, dborderowner.ErrInvalid
-		}
+	profile := cfg.BrokerHolder
+	files := []string{cfg.CNPGFile, cfg.ApprovalKeyFile, cfg.Lease.Database.DSNFile, cfg.LeaseWALPeerSPKIFile, cfg.OpenBaoCAFile, profile.PublicCAFile}
+	if cfg.OpenBaoServerSPKIFile != "" {
+		files = append(files, cfg.OpenBaoServerSPKIFile)
+	}
+	if !distinctAssignmentDatabaseFiles(nil, files...) {
+		return nil, nil, dborderowner.ErrInvalid
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(cfg.CNPGFile)
 	if err != nil {
@@ -110,17 +96,8 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if err != nil {
 		return nil, nil, err
 	}
-	var capturePeer ownerhttp.Config
-	peers := []ownerhttp.Config{stagePeer}
-	if cfg.BrokerHolder == nil {
-		capturePeer, err = cfg.Capture.load(cnpgMigrationStageRequestTimeout)
-		if err != nil {
-			return nil, nil, err
-		}
-		peers = append(peers, capturePeer)
-	}
 	baoPin, err := assignmentDatabaseOpenBaoV2Pin(cfg.OpenBaoServerSPKI, cfg.OpenBaoServerSPKIFile)
-	if err != nil || !distinctCNPGMigrationTransportKeys(baoPin, peers...) {
+	if err != nil || baoPin == ([sha256.Size]byte{}) || stagePeer.PeerSPKISHA256 == ([sha256.Size]byte{}) || baoPin == stagePeer.PeerSPKISHA256 {
 		return nil, nil, dborderowner.ErrDenied
 	}
 	roots, err := LoadRoots(cfg.OpenBaoCAFile)
@@ -128,13 +105,6 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		return nil, nil, err
 	}
 
-	var readTLS dbordereffect.ReadCNPGMigrationMachineTLS
-	if cfg.BrokerHolder == nil {
-		readTLS, err = newCNPGMigrationMachineTLSClient(capturePeer)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 	readLease, err := NewAssignmentCNPGMigrationStageLeaseReader(stagePeer)
 	if err != nil {
 		return nil, nil, err
@@ -143,40 +113,27 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if err != nil {
 		return nil, nil, err
 	}
-	readDatabase, err := cfg.migrationDatabaseReader(cnpg, baoPin, stagePeer, capturePeer)
+	readDatabase, err := cfg.CentralDatabaseProof.migrationPublicationReader(cnpg, baoPin, stagePeer.PeerSPKISHA256)
 	if err != nil {
 		return nil, nil, err
 	}
-	var jobObservations *cnpgKindMigrationProjection
-	if cfg.CentralDatabaseProof != nil {
-		pins := [][sha256.Size]byte{baoPin, stagePeer.PeerSPKISHA256}
-		if cfg.BrokerHolder == nil {
-			pins = append(pins, capturePeer.PeerSPKISHA256)
-		}
-		jobObservations, err = cfg.CentralDatabaseProof.migrationProjection(cnpg, cnpgKindCaptureCaller, pins...)
-		if err != nil {
-			return nil, nil, err
-		}
+	jobObservations, err := cfg.CentralDatabaseProof.migrationProjection(cnpg, cnpgKindCaptureCaller, baoPin, stagePeer.PeerSPKISHA256)
+	if err != nil {
+		return nil, nil, err
 	}
-	var holder *assignmentCNPGMigrationHolder
-	var recipientUID string
-	if profile := cfg.BrokerHolder; profile != nil {
-		serverCA := cnpg.file.Kubernetes.ServerCA
-		if jobObservations == nil || !validMaterialPath(profile.PublicCAFile) || !jwsv1.ValidJTI(profile.RecipientUID) ||
-			profile.RecipientUID != cnpg.qualificationActor().UID || serverCA == nil || profile.CADERSHA256 != serverCA.RootDERSHA256 {
-			return nil, nil, dborderowner.ErrDenied
-		}
-		ca, err := readMaterial(profile.PublicCAFile, maxCertificateSize, false)
-		if err != nil {
-			return nil, nil, err
-		}
-		holder = &assignmentCNPGMigrationHolder{projection: jobObservations, ca: ca, pin: profile.CADERSHA256, uid: profile.RecipientUID}
-		recipientUID = profile.RecipientUID
+	serverCA := cnpg.file.Kubernetes.ServerCA
+	if profile.RecipientUID != cnpg.qualificationActor().UID || serverCA == nil || profile.CADERSHA256 != serverCA.RootDERSHA256 {
+		return nil, nil, dborderowner.ErrDenied
 	}
+	ca, err := readMaterial(profile.PublicCAFile, maxCertificateSize, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	holder := &assignmentCNPGMigrationHolder{projection: jobObservations, ca: ca, pin: profile.CADERSHA256, uid: profile.RecipientUID}
 	stage, err := dbordereffect.NewCNPGMigrationOpenBaoStage(dbordereffect.CNPGMigrationOpenBaoStageConfig{
 		Vault: vaultkv.Endpoint{Origin: databaseOpenBaoOrigin, Namespace: kindidentity.CNPGMigrationStageVaultNamespace,
 			KVMount: dbordereffect.CNPGMigrationStagingMount, AuthMode: vaultkv.AuthProtectedOAuth},
-		RootCAs: roots, ServerSPKISHA256: baoPin, Timeout: cnpgMigrationStageOperationTimeout, Issue: issue, RecipientUID: recipientUID,
+		RootCAs: roots, ServerSPKISHA256: baoPin, Timeout: cnpgMigrationStageOperationTimeout, Issue: issue, RecipientUID: holder.uid,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -209,7 +166,7 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		stage.Close()
 	}
 	delivery, err := NewAssignmentCNPGJobMigrationDelivery(AssignmentCNPGJobMigrationDeliveryConfig{
-		ApprovalKey: approvalKey, ReadDatabase: readDatabase, ReadMachineTLS: readTLS, Journal: journal,
+		ApprovalKey: approvalKey, ReadDatabase: readDatabase, Journal: journal,
 		ReadLease: readLease, ReadPrepare: prepare.ConfirmReceipt, Stage: stage, WaitNetwork: waitNetwork, holder: holder,
 	})
 	if err != nil {
@@ -217,12 +174,7 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		return nil, nil, err
 	}
 	delivery.jobObservations = jobObservations
-	var revocation *dbordereffect.CNPGMigrationRevoker
-	if holder == nil {
-		revocation, err = dbordereffect.NewCNPGMigrationRevoker(readTLS, journal, stage)
-	} else {
-		revocation, err = dbordereffect.NewCNPGMigrationHolderRevoker(holder.drain, journal, stage)
-	}
+	revocation, err := dbordereffect.NewCNPGMigrationHolderRevoker(holder.drain, journal, stage)
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -238,31 +190,6 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		<-done
 		release()
 	}), nil
-}
-
-func (cfg NativeCNPGJobMigrationConfig) migrationDatabaseReader(cnpg *AssignmentDatabaseCNPG, baoPin [sha256.Size]byte, stage, capture ownerhttp.Config) (
-	dborderbridge.ReadNativeMigrationDatabaseOrder, error,
-) {
-	if cfg.CentralDatabaseProof != nil {
-		pins := [][sha256.Size]byte{baoPin, stage.PeerSPKISHA256}
-		verifier := cfg.Stage.Owner.TLS
-		if cfg.BrokerHolder == nil {
-			pins = append(pins, capture.PeerSPKISHA256)
-			verifier = cfg.Capture.Owner.TLS
-		}
-		if cfg.DatabaseProof != (NativeCNPGMigrationEndpoint{}) || cfg.CentralDatabaseProof.Owner.TLS != verifier {
-			return nil, dborderowner.ErrDenied
-		}
-		return cfg.CentralDatabaseProof.migrationPublicationReader(cnpg, pins...)
-	}
-	if cfg.DatabaseProof.Owner.Origin != nativeMigrationDatabaseOrigin || cfg.DatabaseProof.Owner.PeerURI != nativeMigrationDatabaseURI {
-		return nil, dborderowner.ErrInvalid
-	}
-	database, err := cfg.DatabaseProof.load(dborderowner.DatabaseProviderProbeLifetime)
-	if err != nil || !distinctCNPGMigrationTransportKeys(baoPin, stage, capture, database) {
-		return nil, dborderowner.ErrDenied
-	}
-	return NewAssignmentCNPGMigrationDatabaseProofClient("iori-mvp", database)
 }
 
 func (cfg NativeCNPGJobMigrationConfig) loadLease() (*pgxpool.Config, *walauthority.Client, error) {
@@ -298,20 +225,6 @@ func (cfg NativeCNPGJobMigrationConfig) loadLease() (*pgxpool.Config, *walauthor
 		return nil, nil, err
 	}
 	return cfgDB, owner, nil
-}
-
-func distinctCNPGMigrationTransportKeys(baoPin [sha256.Size]byte, peers ...ownerhttp.Config) bool {
-	if baoPin == ([sha256.Size]byte{}) {
-		return false
-	}
-	pins := map[[sha256.Size]byte]bool{baoPin: true}
-	for _, peer := range peers {
-		if pins[peer.PeerSPKISHA256] || peer.PeerSPKISHA256 == ([sha256.Size]byte{}) {
-			return false
-		}
-		pins[peer.PeerSPKISHA256] = true
-	}
-	return true
 }
 
 func runCNPGMigrationRevocations(ctx context.Context, run func(context.Context, int) error) {

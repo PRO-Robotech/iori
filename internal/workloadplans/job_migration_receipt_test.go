@@ -303,7 +303,7 @@ func (p *jobMigrationInsertPause) TraceQueryEnd(ctx context.Context, conn *pgx.C
 
 func openJobMigrationTestStore(t *testing.T, cfg *pgxpool.Config, wal store.WALAuthority) *JobPostgresStore {
 	t.Helper()
-	plans, err := OpenJobPostgresStore(t.Context(), cfg, wal)
+	plans, err := openFixtureJobPostgresStore(t.Context(), cfg, wal)
 	if err != nil {
 		t.Fatal(err)
 	}

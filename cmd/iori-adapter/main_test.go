@@ -75,6 +75,7 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"proxy", []string{"proxy", "--config", cfg}, 1, "proxy configuration has an unknown JSON property"},
 		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},
 		{"kubernetes", []string{"kubernetes", "--config", cfg}, 1, "Kubernetes readback configuration has an unknown JSON property"},
+		{"retired database declaration listener", []string{"database-reference", "--config", cfg}, 2, usage},
 		{"retired route listener", []string{"route-reference", "--config", cfg}, 2, "usage: iori-adapter"},
 		{"route reference controller", []string{"route-reference-controller", "--config", cfg}, 1, "route reference configuration has an unknown JSON property"},
 		{"user", []string{"openbao-user", "--config", cfg}, 1, "Vault route configuration has an unknown JSON property"},

@@ -27,7 +27,6 @@ type workloadPlanOwnerConfiguration struct {
 	Provisioners      []effectreadback.WorkloadPlanPeer        `json:"provisioners"`
 	FenceOwners       map[string]ReadOwner                     `json:"fenceOwners"`
 	DirectMaterials   map[string]workloadPlanMaterialAuthority `json:"directMaterials,omitempty"`
-	ProtectedJob      *protectedJobPlanOwnerConfiguration      `json:"protectedJob,omitempty"`
 	ScopedObservation *scopedWorkloadPlanConfig                `json:"scopedObservation,omitempty"`
 	Database          Database                                 `json:"database"`
 	WAL               WALConfig                                `json:"wal"`
@@ -57,16 +56,6 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if cfg.ProtectedJob != nil {
-		if cfg.ScopedObservation != nil || len(cfg.Readers)+len(cfg.Provisioners)+len(cfg.FenceOwners)+len(cfg.DirectMaterials) != 0 {
-			return nil, nil, nil, errors.New("protected Job plan owner requires dedicated listeners and database credentials")
-		}
-		cleanup, err := cfg.openProtectedJob(ctx, reader, publisher)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return reader, publisher, cleanup, nil
-	}
 	fences, err := cfg.loadFenceOwners(budget)
 	if err != nil {
 		return nil, nil, nil, err
@@ -83,9 +72,10 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	plans, err := workloadplans.OpenPostgresStore(startup, database, wal)
+	if !store.DatabaseCertificateLogin(database, store.ContractWorkloadPlan.Login()) {
+		return nil, nil, nil, errors.New("workload plan owner requires the certificate-only iori_workload_plan login")
+	}
+	plans, err := workloadplans.OpenPostgresStore(ctx, database, wal)
 	if err != nil {
 		return nil, nil, nil, err
 	}

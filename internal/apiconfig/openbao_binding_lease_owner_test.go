@@ -25,88 +25,87 @@ import (
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 )
 
-func TestOpenBaoBindingLeaseRejectsOverlappingCallerIdentities(t *testing.T) {
-	reader := openBaoLeaseCallerConfiguration{URI: leaseReaderURI, SPKISHA256: strings.Repeat("1", 64)}
-	workload := openBaoLeaseCallerConfiguration{URI: leaseProxyURI + "binding-lease", SPKISHA256: strings.Repeat("2", 64)}
-	data := openBaoDataLeaseCallerConfiguration{URI: leaseProxyURI + "data-lease", SPKISHA256: strings.Repeat("3", 64)}
-	for _, test := range []struct {
-		name    string
-		change  func(*openBaoLeaseCallerConfiguration, *openBaoDataLeaseCallerConfiguration)
-		message string
-	}{
-		{"binding URI", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) { w.URI = reader.URI }, "separate enrolled workload caller"},
-		{"binding pin", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) {
-			w.SPKISHA256 = reader.SPKISHA256
-		}, "separate enrolled workload caller"},
-		{"data URI", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) { d.URI = w.URI }, "separate enrolled caller"},
-		{"data pin", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) {
-			d.SPKISHA256 = w.SPKISHA256
-		}, "separate enrolled caller"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			binding, broker := workload, data
-			test.change(&binding, &broker)
-			cfg := map[string]any{
-				"version": 1, "installationId": "installation", "timeout": "1s",
-				"caller": reader, "workloadBindingCaller": binding, "dataCaller": broker,
-			}
-			raw, err := json.Marshal(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(t.TempDir(), "lease.json")
-			if err := os.WriteFile(path, raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := OpenOpenBaoBindingLeaseOwner(t.Context(), path); err == nil || !strings.Contains(err.Error(), test.message) {
-				t.Fatalf("expected %q, got %v", test.message, err)
-			}
-		})
-	}
-}
-
 func TestManagedOpenBaoBindingLeaseRequiresProjectedProxyCallers(t *testing.T) {
+	const invalidCallers = "requires separate projected binding and data callers"
+	const unknownProperty = "has an unknown JSON property"
 	for _, test := range []struct {
 		name   string
 		amend  func(map[string]any)
 		reason string
 	}{
-		{"legacy caller", func(cfg map[string]any) {
-			cfg["workloadBindingCaller"] = openBaoLeaseCallerConfiguration{URI: leaseReaderURI, SPKISHA256: strings.Repeat("1", 64)}
-		}, "requires separate projected binding and data callers"},
-		{"inline binding pin", func(cfg map[string]any) {
-			cfg["caller"] = openBaoLeaseCallerConfiguration{URI: leaseProxyURI + "binding-lease", SPKISHA256: strings.Repeat("1", 64)}
-		}, "requires separate projected binding and data callers"},
-		{"missing data caller", func(cfg map[string]any) { delete(cfg, "dataCaller") },
-			"requires separate projected binding and data callers"},
+		{"alternative binding caller", func(cfg map[string]any) {
+			cfg["workloadBindingCaller"] = cfg["caller"]
+		}, unknownProperty},
+		{"legacy reader URI", func(cfg map[string]any) {
+			cfg["caller"].(map[string]string)["uri"] = "spiffe://iori-kind.local/database-reference/lease"
+		}, invalidCallers},
 		{"legacy projected pin", func(cfg map[string]any) {
-			cfg["caller"] = openBaoLeaseCallerConfiguration{URI: leaseProxyURI + "binding-lease", SPKISHA256File: leasePinMount + "d5-lease-client.spki.sha256"}
-		}, "invalid OpenBao binding lease installation or caller"},
+			cfg["caller"].(map[string]string)["spkiSha256File"] = leasePinMount + "d5-lease-client.spki.sha256"
+		}, invalidCallers},
+		{"inline binding pin", func(cfg map[string]any) {
+			caller := cfg["caller"].(map[string]string)
+			delete(caller, "spkiSha256File")
+			caller["spkiSha256"] = strings.Repeat("1", 64)
+		}, unknownProperty},
+		{"inline data pin", func(cfg map[string]any) {
+			cfg["dataCaller"].(map[string]string)["spkiSha256"] = strings.Repeat("2", 64)
+		}, unknownProperty},
+		{"missing binding caller", func(cfg map[string]any) { delete(cfg, "caller") }, invalidCallers},
+		{"missing data caller", func(cfg map[string]any) { delete(cfg, "dataCaller") }, invalidCallers},
+		{"shared binding URI", func(cfg map[string]any) {
+			cfg["caller"].(map[string]string)["uri"] = leaseDataURI
+		}, invalidCallers},
+		{"shared data URI", func(cfg map[string]any) {
+			cfg["dataCaller"].(map[string]string)["uri"] = leaseBindingURI
+		}, invalidCallers},
+		{"shared pin path", func(cfg map[string]any) {
+			cfg["dataCaller"].(map[string]string)["spkiSha256File"] = leasePinMount + leaseBindingPin
+		}, invalidCallers},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cfg := map[string]any{
-				"version": 1, "installationId": "installation", "timeout": "1s",
-				"caller":     openBaoLeaseCallerConfiguration{URI: leaseProxyURI + "binding-lease", SPKISHA256File: leasePinMount + leaseBindingPin},
-				"dataCaller": openBaoDataLeaseCallerConfiguration{URI: leaseProxyURI + "data-lease", SPKISHA256File: leasePinMount + leaseDataPin},
-			}
+			cfg := openBaoBindingLeaseTestConfig()
 			test.amend(cfg)
-			raw, err := json.Marshal(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(t.TempDir(), "lease.json")
-			if err := os.WriteFile(path, raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := OpenOpenBaoBindingLeaseOwner(t.Context(), path); err == nil || !strings.Contains(err.Error(), test.reason) {
+			server, closeSigner, err := OpenOpenBaoBindingLeaseOwner(t.Context(), writeOpenBaoBindingLeaseTestConfig(t, cfg))
+			if server != nil || closeSigner != nil || err == nil || !strings.Contains(err.Error(), test.reason) {
 				t.Fatalf("expected %q, got %v", test.reason, err)
 			}
 		})
 	}
 }
 
+func TestOpenBaoBindingLeaseRejectsOverlappingCallerIdentities(t *testing.T) {
+	path := writeOpenBaoBindingLeaseTestConfig(t, openBaoBindingLeaseTestConfig())
+	server, closeSigner, err := openOpenBaoBindingLeaseOwner(t.Context(), path, func(string) (string, error) {
+		return strings.Repeat("1", 64), nil
+	})
+	if server != nil || closeSigner != nil || err == nil || !strings.Contains(err.Error(), "requires a separate enrolled caller") {
+		t.Fatalf("accepted the same SPKI in two projected pin files: %v", err)
+	}
+}
+
+func openBaoBindingLeaseTestConfig() map[string]any {
+	return map[string]any{
+		"version": 1, "installationId": "installation", "timeout": "1s",
+		"caller":     map[string]string{"uri": leaseBindingURI, "spkiSha256File": leasePinMount + leaseBindingPin},
+		"dataCaller": map[string]string{"uri": leaseDataURI, "spkiSha256File": leasePinMount + leaseDataPin},
+	}
+}
+
+func writeOpenBaoBindingLeaseTestConfig(t *testing.T, cfg map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(protectedFixtureDir(t), "lease.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestOpenBaoBindingLeaseRejectsExpiredEstablishedPeer(t *testing.T) {
-	uri, err := url.Parse("spiffe://iori.local/ns/prt-iori/sa/iori-database-reference-owner")
+	uri, err := url.Parse(leaseBindingURI)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +114,7 @@ func TestOpenBaoBindingLeaseRejectsExpiredEstablishedPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	leaf := &x509.Certificate{
-		Raw: []byte{2}, RawSubjectPublicKeyInfo: []byte("database reference peer key"), URIs: []*url.URL{uri},
+		Raw: []byte{2}, RawSubjectPublicKeyInfo: []byte("proxy binding peer key"), URIs: []*url.URL{uri},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		Extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: san}},
 	}

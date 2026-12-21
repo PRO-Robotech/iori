@@ -121,7 +121,7 @@ func prepareNativeGuardStockPlanProfile(t *testing.T, path string, selection eff
 	if err != nil || decodeStrictJSON(raw, &cfg, "native Plan owner profile") != nil {
 		t.Fatal("cannot read the private stock Plan owner profile")
 	}
-	if cfg.ProtectedJob != nil || cfg.InstallationID != selection.InstallationID ||
+	if cfg.InstallationID != selection.InstallationID ||
 		!nativeGuardLoopbackListener(cfg.Reader.Address) || !nativeGuardLoopbackListener(cfg.Publisher.Address) {
 		t.Fatal("native Plan owner requires the rendered installation and two loopback Deployment listeners")
 	}

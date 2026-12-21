@@ -13,7 +13,7 @@ func OpenFixture(t *testing.T) (*pgxpool.Pool, *PostgresStore, func() uint64) {
 	t.Helper()
 	admin, config := planStoreFixture(t)
 	authority := &planFixtureAuthority{}
-	storage, err := OpenPostgresStore(t.Context(), config, authority)
+	storage, err := OpenPostgresStore(t.Context(), config, publishedPlanFixture(t, admin, authority))
 	if err != nil {
 		t.Fatal(err)
 	}

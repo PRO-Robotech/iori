@@ -4,139 +4,14 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"encoding/json"
-	"net/http"
-	"sync"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
-
-const assignmentCNPGMigrationBrokerPath = "/internal/iori/v1/cnpg-migration-broker-tls"
-const cnpgMigrationBrokerRequestLimit = 8 << 10
-const cnpgMigrationBrokerResponseLimit = 192 << 10
-
-type cnpgMigrationBrokerRequest struct {
-	Version   int
-	Challenge string
-	Database  dbordereffect.CNPGMigrationDatabase
-}
-
-type cnpgMigrationBrokerResponse struct {
-	Request  cnpgMigrationBrokerRequest
-	Material dbordereffect.CNPGMigrationBrokerPEM
-}
-
-// OpenAssignmentCNPGMigrationMachineTLS reuses the installed proxy-to-capture
-// mTLS route. The proxy uses these machine credentials only inside the
-// migration broker. Workloads receive the broker's short-lived SQL login.
-func OpenAssignmentCNPGMigrationMachineTLS(endpoint AssignmentDatabaseQualificationEndpoint, timeout time.Duration) (
-	dbordereffect.ReadCNPGMigrationMachineTLS, error,
-) {
-	transport, err := endpoint.load(timeout)
-	if err != nil {
-		return nil, err
-	}
-	return newCNPGMigrationMachineTLSClient(transport)
-}
-
-func newCNPGMigrationMachineTLSClient(transport ownerhttp.Config) (dbordereffect.ReadCNPGMigrationMachineTLS, error) {
-	if transport.PeerSPKISHA256 == ([sha256.Size]byte{}) {
-		return nil, dborderowner.ErrInvalid
-	}
-	transport.Path = assignmentCNPGMigrationBrokerPath
-	transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
-	transport.RequestLimit, transport.ResponseLimit = cnpgMigrationBrokerRequestLimit, cnpgMigrationBrokerResponseLimit
-	client, err := ownerhttp.New(transport)
-	if err != nil {
-		return nil, err
-	}
-	return func(ctx context.Context, database dbordereffect.CNPGMigrationDatabase) (dbordereffect.CNPGMigrationMachineTLS, error) {
-		var empty dbordereffect.CNPGMigrationMachineTLS
-		challenge, err := uuid.NewRandom()
-		if err != nil {
-			return empty, dborderowner.ErrUnavailable
-		}
-		req := cnpgMigrationBrokerRequest{Version: 1, Challenge: challenge.String(), Database: database}
-		body, err := json.Marshal(req)
-		if err != nil {
-			return empty, dborderowner.ErrInvalid
-		}
-		raw, err := client.Post(ctx, body)
-		defer clear(raw)
-		if err != nil || ctx.Err() != nil {
-			return empty, dborderowner.ErrUnavailable
-		}
-		var reply cnpgMigrationBrokerResponse
-		defer func() { clear(reply.Material.TLSKey) }()
-		if json.Unmarshal(raw, &reply) != nil || reply.Request != req {
-			return empty, dborderowner.ErrDenied
-		}
-		wire, err := json.Marshal(reply)
-		defer clear(wire)
-		if err != nil || !bytes.Equal(raw, wire) {
-			return empty, dborderowner.ErrDenied
-		}
-		return reply.Material.MachineTLS(database)
-	}, nil
-}
-
-func (p databaseQualificationCaptureEnrollment) protectedMigrationBrokerHandler(audit *cnpgAuditCutAuthority,
-	caller AssignmentDatabaseQualificationPeer,
-) http.Handler {
-	var mu sync.Mutex
-	var authority *AssignmentDatabaseQualificationReadConfig
-	open := func() *AssignmentDatabaseQualificationReadConfig {
-		mu.Lock()
-		defer mu.Unlock()
-		if authority == nil {
-			cfg, err := p.openServerMetadata(audit, caller)
-			if err != nil {
-				return nil
-			}
-			authority = &cfg
-		}
-		return authority
-	}
-	return qualificationOwnerHandler(assignmentCNPGMigrationBrokerPath, cnpgMigrationBrokerRequestLimit, p.Read.Timeout.Value(), caller,
-		func(ctx context.Context, raw []byte) ([]byte, error) {
-			var req cnpgMigrationBrokerRequest
-			if !decodeDatabaseOwnerPacket(raw, &req) || req.Version != 1 || !jwsv1.ValidJTI(req.Challenge) {
-				return nil, dborderowner.ErrInvalid
-			}
-			if !audit.armed(ctx) {
-				return nil, dborderowner.ErrUnavailable
-			}
-			cfg := open()
-			if cfg == nil || ctx.Err() != nil {
-				return nil, dborderowner.ErrUnavailable
-			}
-			material, err := p.readMigrationBroker(ctx, audit, *cfg, req.Database)
-			defer clear(material.TLSKey)
-			if err != nil {
-				return nil, err
-			}
-			if ctx.Err() != nil {
-				return nil, dborderowner.ErrUnavailable
-			}
-			raw, err = json.Marshal(cnpgMigrationBrokerResponse{Request: req, Material: material})
-			if err != nil || len(raw) > cnpgMigrationBrokerResponseLimit {
-				clear(raw)
-				return nil, dborderowner.ErrUnavailable
-			}
-			return raw, nil
-		})
-}
 
 func (p databaseQualificationCaptureEnrollment) readMigrationBroker(ctx context.Context, audit *cnpgAuditCutAuthority,
 	cfg AssignmentDatabaseQualificationReadConfig, db dbordereffect.CNPGMigrationDatabase,

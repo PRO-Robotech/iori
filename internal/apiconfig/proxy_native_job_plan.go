@@ -37,6 +37,15 @@ import (
 
 // The plan service receives typed facts from the controller. The schema
 // deliberately has no fields for a Kubernetes origin, CA or access token.
+type protectedJobPlanRendering struct {
+	PodCreator       string `json:"podCreator"`
+	PodCreatorUID    string `json:"podCreatorUid,omitempty"`
+	CarrierImage     string `json:"carrierImage"`
+	RuntimeClassName string `json:"runtimeClassName"`
+	RunAsUser        int64  `json:"runAsUser"`
+	RunAsGroup       int64  `json:"runAsGroup"`
+}
+
 type proxyJobMaterial struct {
 	ClusterID            string `json:"clusterId"`
 	KanameOrigin         string `json:"kanameOrigin"`

@@ -46,7 +46,7 @@ func TestObserveDatabaseGrants(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), catalogObservationTimeout)
 			defer cancel()
 			recoveries := 0
-			got := readGrantSet(ctx, query, databaseGrantChecks, func() error { recoveries++; return nil })
+			got := readGrantSet(ctx, query, databaseGrantChecks[:], func() error { recoveries++; return nil })
 			if (recoveries == 1) != (tc.err != nil || tc.login == 0) {
 				t.Fatalf("unexpected recoveries %d", recoveries)
 			}
@@ -75,6 +75,13 @@ func TestObserveDatabaseGrants(t *testing.T) {
 			t.Fatal("catalog grants without a query")
 		}
 	})
+}
+
+func TestDedicatedDatabasePublishesOnlyTheWorkloadPlanContract(t *testing.T) {
+	checks := databaseGrantChecksFor("independent_workload_plans")
+	if len(checks) != 1 || checks[0].contract != store.ContractWorkloadPlan {
+		t.Fatal("a dedicated workload plan database can publish other contracts")
+	}
 }
 
 type catalogQueryFunc func(context.Context, string, ...any) pgx.Row

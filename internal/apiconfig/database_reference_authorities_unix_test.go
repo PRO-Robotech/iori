@@ -22,11 +22,14 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 func TestDatabaseReferenceLeaseClientPinsMutualTLSAndExactSignedReply(t *testing.T) {
@@ -83,7 +86,7 @@ func TestDatabaseReferenceLeaseClientPinsMutualTLSAndExactSignedReply(t *testing
 		_, _ = w.Write(append(raw, '\n'))
 	})
 	cfg := authority.config(server.URL)
-	client, _, _, err := cfg.open(time.Second)
+	client, _, _, err := cfg.openWithTrust(time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +114,7 @@ func TestDatabaseReferenceLeaseClientRejectsSubstitutedServingIdentity(t *testin
 	var calls atomic.Int32
 	server := authority.serve(t, other, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
 	cfg := authority.config(server.URL)
-	client, _, _, err := cfg.open(time.Second)
+	client, _, _, err := cfg.openWithTrust(time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,62 +122,8 @@ func TestDatabaseReferenceLeaseClientRejectsSubstitutedServingIdentity(t *testin
 		t.Fatal("another server certificate from the same CA and SPIFFE URI saw the challenged request")
 	}
 	cfg.PeerURI = "spiffe://database.example/other"
-	if _, _, _, err := cfg.open(time.Second); err == nil {
+	if _, _, _, err := cfg.openWithTrust(time.Second, nil); err == nil {
 		t.Fatal("a signer certificate was mounted under the wrong expected URI")
-	}
-}
-
-func TestDatabaseReferenceInstalledAuthoritiesLoadDedicatedIdentities(t *testing.T) {
-	authority := newDatabaseReferenceTestAuthority(t)
-	cfg := databaseReferenceTestConfig(t)
-	cfg.OpenBao.CAFile = authority.ca
-	cfg.OpenBao.AuthMount = "db-certs"
-	cfg.OpenBao.LeaseSigner = authority.config("https://127.0.0.1:8443")
-	profile := func(name string, serial int64, entity string) databaseReferenceCertificate {
-		return authority.credential(t, name, serial, entity)
-	}
-	cfg.OpenBao.MountRead = profile("mount-read", 5, "a674eec3-122f-44e9-8577-dbab573a45e7")
-	cfg.Orders[0].RoleRead = profile("role-read", 6, "d6033158-548a-43a2-97ae-8fca6df5d51e")
-	cfg.Orders[0].PolicyRead = profile("policy-read", 7, "9bc4418a-a8b1-4561-ad88-9dcebd1cbb3a")
-	cfg.Orders[0].Issue = profile("issue", 8, "6968b1a8-3e96-46b7-971a-aa2a2c6bf1f2")
-	plan, err := cfg.plan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	materials, err := cfg.installedAuthorities(plan)
-	if err != nil || materials.ports.ReadLease == nil || materials.ports.ReadCredential == nil ||
-		materials.ports.IssueCredential == nil || materials.signerPeer != authority.peerURI ||
-		materials.signerClient == nil || len(materials.pins) != 6 {
-		t.Fatal("the installed configuration did not assemble all independent authority ports")
-	}
-	clientIdentity := []vaultRouteIdentity{{materials.signerClient, x509.ExtKeyUsageClientAuth}}
-	reserved := []string{materials.signerPeer}
-	caller := [sha256.Size]byte{2}
-	if err := databaseReferenceSeparateIdentities(reserved, caller, plan.leaseKey, clientIdentity, materials.pins); err != nil {
-		t.Fatal(err)
-	}
-	overlap := append(materials.pins, sha256.Sum256(materials.signerClient.Leaf.RawSubjectPublicKeyInfo))
-	if err := databaseReferenceSeparateIdentities(reserved, caller, plan.leaseKey, clientIdentity, overlap); err == nil {
-		t.Fatal("lease client key was accepted as a different installation identity")
-	}
-	issued := cfg.Orders[0].Issue
-	cfg.Orders[0].Issue.CertificateCommonName = "unrelated-identity"
-	if _, err := cfg.installedAuthorities(plan); err == nil {
-		t.Fatal("installed profile accepted a certificate with a different enrollment CN")
-	}
-	foreignCA, _ := writeTLSFiles(t, protectedFixtureDir(t))
-	cfg.Orders[0].Issue = issued
-	cfg.Orders[0].Issue.CertificateCAFile = foreignCA
-	if _, err := cfg.installedAuthorities(plan); err == nil {
-		t.Fatal("installed profile accepted an enrolled CN signed by a different CA")
-	}
-	cfg.Orders[0].Issue = cfg.Orders[0].RoleRead
-	if _, err := cfg.installedAuthorities(plan); err == nil {
-		t.Fatal("installed profile accepted one OpenBao identity for multiple paths")
-	}
-	cfg.Orders[0].Issue = databaseReferenceCertificate{}
-	if _, err := cfg.installedAuthorities(plan); err == nil {
-		t.Fatal("installed profile supplied a credential without installed material")
 	}
 }
 
@@ -199,15 +148,34 @@ func newDatabaseReferenceTestAuthority(t *testing.T) databaseReferenceTestAuthor
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := databaseReferenceTestConfig(t).plan()
+	scope := dborderowner.Scope{InstallationID: "install", Address: store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
+	}}
+	registry := dborderowner.Config{Scope: scope, ClusterID: "cluster", NamespaceUID: "cb271230-4d2b-4b52-a564-6746439e53a8",
+		Vault:           vaultkv.Endpoint{Origin: "https://openbao.example", Namespace: "tenants/one", KVMount: "infra/database", AuthMode: vaultkv.AuthProtectedOAuth},
+		VaultPathPrefix: "infra/database/data/account/staging",
+	}
+	binding, err := registry.ExpectedBinding(dborderowner.Key{Scope: scope, RequestID: "primary"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan.fences[0].PolicyExpiresAt = plan.fences[0].PolicyExpiresAt.UTC()
+	request := dborderowner.OpenBaoBindingFenceRequest{
+		Challenge: [sha256.Size]byte{7}, ServerSPKISHA256: sha256.Sum256([]byte("fixture OpenBao server")),
+		Generation: "71a322cb-c06f-4684-bd3d-f2c65a809019", MountAccessor: "kv_fixture",
+		Enrollment: dborderowner.OpenBaoBindingFenceEnrollment{
+			Enrollment: dborderowner.OpenBaoBindingIssuerEnrollment{
+				Read: dborderowner.OpenBaoBindingRead{
+					Scope: scope, Vault: registry.Vault, Version: binding.Reference.Version,
+					Path: strings.Replace(binding.Reference.Path, "/data/", "/subkeys/", 1),
+				},
+				Role: "db-ref-role", Policy: "db-ref-policy",
+			},
+			PolicyExpiresAt: time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC), TokenExplicitMaxTTL: 15 * time.Second,
+		},
+	}
 	return databaseReferenceTestAuthority{dir: dir, ca: ca, caKey: caKey, peerURI: peer,
-		client: client, serving: serving, clientLeaf: scopedOwnerTestLeaf(t, client), signing: key,
-		request: dborderowner.OpenBaoBindingFenceRequest{Challenge: [sha256.Size]byte{7}, ServerSPKISHA256: plan.serverPin,
-			Generation: "71a322cb-c06f-4684-bd3d-f2c65a809019", MountAccessor: "kv_fixture", Enrollment: plan.fences[0]}}
+		client: client, serving: serving, clientLeaf: scopedOwnerTestLeaf(t, client), signing: key, request: request}
+
 }
 
 func (a databaseReferenceTestAuthority) config(origin string) databaseReferenceLeaseSigner {
@@ -217,7 +185,7 @@ func (a databaseReferenceTestAuthority) config(origin string) databaseReferenceL
 		ServingCertificateFile: a.serving.CertificateFile, ClientCertificateFile: a.client.CertificateFile, ClientKeyFile: a.client.KeyFile}
 }
 
-func (a databaseReferenceTestAuthority) credential(t *testing.T, name string, serial int64, entity string) databaseReferenceCertificate {
+func (a databaseReferenceTestAuthority) credential(t *testing.T, name string, serial int64, _ string) MTLS {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -241,8 +209,7 @@ func (a databaseReferenceTestAuthority) credential(t *testing.T, name string, se
 	if err != nil {
 		t.Fatal(err)
 	}
-	return databaseReferenceCertificate{Role: name, Policy: "policy-" + name, EntityID: entity,
-		CertificateCommonName: name, CertificateCAFile: a.ca,
+	return MTLS{CAFile: a.ca,
 		CertificateFile: writeFile(t, a.dir, name+".crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw}), 0644),
 		KeyFile:         writeFile(t, a.dir, name+".key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600)}
 }

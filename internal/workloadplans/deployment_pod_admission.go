@@ -98,19 +98,14 @@ var _ effectreadback.ApprovedWorkloadPlanReader = (*PostgresDeploymentPodAdmissi
 // OpenPostgresDeploymentPodAdmissionReader admits the existing fence reader
 // login to the durable approvals and admission receipts.
 func OpenPostgresDeploymentPodAdmissionReader(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*PostgresDeploymentPodAdmissionReader, error) {
-	if config == nil || config.ConnConfig.User != deploymentPodAdmissionReaderLogin || authority == nil {
+	if config == nil || config.ConnConfig == nil || config.ConnConfig.User != deploymentPodAdmissionReaderLogin {
 		return nil, errPlanStore
 	}
 	scoped, err := store.RequireDatabaseContract(authority, store.ContractDeploymentAdmission)
 	if err != nil {
 		return nil, errPlanStore
 	}
-	pool, err := openPlanPool(ctx, config, func(ctx context.Context, conn *pgx.Conn) error {
-		if store.AuthenticateJournalSession(ctx, conn, store.ContractDeploymentAdmission) != nil {
-			return errPlanStore
-		}
-		return nil
-	})
+	pool, err := openWorkloadPlanPool(ctx, config)
 	if err != nil {
 		return nil, err
 	}

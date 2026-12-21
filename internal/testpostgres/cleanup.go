@@ -28,6 +28,20 @@ func CleanupD6(t testing.TB, pool *pgxpool.Pool, database, role string) {
 	})
 }
 
+// CleanupD6Database registers cleanup for an isolated fixture whose login is
+// managed separately. Register child pools after this cleanup.
+func CleanupD6Database(t testing.TB, pool *pgxpool.Pool, database string) {
+	t.Helper()
+	if !strings.HasPrefix(database, "iori_d6_") {
+		t.Fatal("expected isolated D6 database")
+	}
+	t.Cleanup(func() {
+		if err := drop(pool.Exec, "DROP DATABASE", databaseBudget, database); err != nil {
+			t.Errorf("clean up isolated D6 fixture: %v", err)
+		}
+	})
+}
+
 // DROP DATABASE waits for a forced checkpoint, which may queue behind
 // a scheduled checkpoint (60 s observed). Leave room for both. Each role
 // cleanup gets a separate deadline even when dropping the database failed.

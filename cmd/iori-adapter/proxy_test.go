@@ -200,7 +200,7 @@ func TestProxyCancelsObserversBeforeStartupRollback(t *testing.T) {
 
 func TestProxyRejectsNonServingModesBeforeOpeningAnyProvider(t *testing.T) {
 	dir := proxyFixtureDir(t)
-	for _, mode := range []string{"portal-enroll", "controller-enroll", "openbao-binding-lease", "openbao-binding-enrollment", "route-reference", "route-reference-controller", "proxy"} {
+	for _, mode := range []string{"portal-enroll", "controller-enroll", "openbao-binding-lease", "openbao-binding-enrollment", "database-reference", "route-reference", "route-reference-controller", "proxy"} {
 		path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
 			Name: "registry", Mode: "registry", ConfigFile: filepath.Join(dir, "registry-unavailable"),
 		}, apiconfig.ProxyListener{

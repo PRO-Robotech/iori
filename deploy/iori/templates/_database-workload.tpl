@@ -114,10 +114,6 @@
   {{- $_ := mergeOverwrite $cfg $native.config -}}
   {{- $files = $native.files -}}
   {{- $sources = concat $sources $native.sources -}}
-  {{- if and (include "iori.nativeJobsEnabled" $root) $root.Values.databaseOrder.nativeEnrollment.migration (not (include "iori.kindMigrationBrokerCustody" $root)) -}}
-    {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
-          "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
-  {{- end -}}
   {{- if include "iori.apiCNPGKindWriterFenceEnabled" $root -}}
     {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels"
           (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api"))))

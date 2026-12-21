@@ -8,12 +8,15 @@ package apiconfig
 import (
 	"crypto/sha256"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
@@ -21,7 +24,19 @@ func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
 	embedded := cfg.AccountTemplate.Owners[0].EmbeddedWorkload
 	database := effectTestDatabase(t, cfg.StateDirectory, "iori", "iori_workload_plan", "iori_workload_plan_runtime",
 		"20261205075400_workload_plans.sql")
+	tlsDir := os.Getenv("IORI_WORKLOAD_PLAN_PG_TLS_DIR")
+	if !filepath.IsAbs(tlsDir) {
+		t.Fatal("requires the isolated workload plan PostgreSQL client certificate")
+	}
+	login := store.ContractWorkloadPlan.Login()
 	port := os.Getenv("IORI_EFFECT_OWNER_PG_PORT")
+	dsn := url.URL{Scheme: "postgres", User: url.User(login), Host: "127.0.0.1:" + port, Path: "/iori",
+		RawQuery: url.Values{
+			"sslmode": {"verify-full"}, "sslrootcert": {database.CAFile},
+			"sslcert": {filepath.Join(tlsDir, login+".crt")}, "sslkey": {filepath.Join(tlsDir, login+".key")},
+		}.Encode(),
+	}
+	database.DSNFile = writeFile(t, cfg.StateDirectory, "postgres-mtls-dsn", []byte(dsn.String()), 0400)
 	embedded.Database = Database{CAFile: database.CAFile, DSNFile: writeFile(t, cfg.StateDirectory, "workload-effect.dsn",
 		[]byte(fmt.Sprintf("host=127.0.0.1 port=%s dbname=iori user=iori_workload_fence sslmode=verify-full", port)), 0400)}
 	oldPlanOwner := embedded.PlanOwner
@@ -50,6 +65,22 @@ func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
 		t.Fatalf("installed local SQL controller did not start: %v", err)
 	}
 	runtime.Close()
+
+	planDB, err := database.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := pgx.ConnectConfig(t.Context(), planDB.ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var certificateLogin bool
+	err = writer.QueryRow(t.Context(), `SELECT session_user = $1 AND ssl AND COALESCE(client_dn, '') <> ''
+		FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()`, login).Scan(&certificateLogin)
+	_ = writer.Close(t.Context())
+	if err != nil || !certificateLogin {
+		t.Fatalf("workload plan fixture must use a PostgreSQL certificate login: %v", err)
+	}
 
 	t.Run("native preparation uses the Pod-bound identity credential", func(t *testing.T) {
 		original := embedded.LocalPlan
@@ -110,6 +141,11 @@ func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
 			func() { embedded.PlanOwner = oldPlanOwner }, func() { embedded.PlanOwner = ReadOwner{} }},
 		{"reused effect login", "separate database and material reader credentials",
 			func() { embedded.LocalPlan.Database = embedded.Database }, func() { embedded.LocalPlan.Database = database }},
+		{"missing PostgreSQL client certificate", "separate iori_workload_plan login",
+			func() {
+				embedded.LocalPlan.Database.DSNFile = writeFile(t, cfg.StateDirectory, "no-client-certificate.dsn",
+					[]byte(fmt.Sprintf("host=127.0.0.1 port=%s dbname=iori user=%s sslmode=verify-full", port, login)), 0400)
+			}, func() { embedded.LocalPlan.Database = database }},
 		{"wrong SQL role", "separate iori_workload_plan login",
 			func() {
 				embedded.LocalPlan.Database.DSNFile = writeFile(t, cfg.StateDirectory, "other-role.dsn",
@@ -141,11 +177,12 @@ func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
 	if _, err := admin.Exec(t.Context(), "REVOKE SELECT ON iori_workload_plan.approved_plans FROM iori_workload_plan_runtime"); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := store.ObserveWorkloadPlanGrants(t.Context(), admin); err == nil {
+		t.Fatal("controller published an incomplete workload plan grant")
+	}
 	runtime, err = open(t)
-	if runtime != nil {
-		runtime.Close()
+	if err != nil || runtime == nil || runtime.Poll == nil {
+		t.Fatalf("the controller must start independently of plan grant publication: %v", err)
 	}
-	if runtime != nil || err == nil || !strings.Contains(err.Error(), "approved workload plan store unavailable") {
-		t.Fatalf("runtime started without SQL plan read authority: %v", err)
-	}
+	runtime.Close()
 }

@@ -1501,8 +1501,8 @@ def web_probe_metrics(receipt, env, start, end, after):
 CERTIFICATE_BINDINGS_SHA256 = "442b832731753a452674fd54262244c4ee4b4437540fdfab19f1a3a0f6185643"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "f68a142975d498534e9322c77b33f1f493b313dcd7ddd37553bf3b5f0594b814"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "371ade14ac51039df62c24403ca38a06c2793d7fa6b8b93bf336d50204437408"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "497e98756e3a41e9f672d3a16ffa90d407846fcb94b6fcda995951cf68285d49"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "56ebb2c655a0ceebde8a76f7b99e05a87f8a83fa7b57d7910bad9583fe0cca8a"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -2782,11 +2782,11 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
     counts = {"prt-iori": 34, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 3, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 51, "prt-cnpg": 9, "prt-openbao": 10})
+        counts.update({"prt-iori": 52, "prt-cnpg": 9, "prt-openbao": 10})
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
     if database and native_jobs:
-        counts.update({"prt-iori": 52, "prt-openbao": 11})
+        counts.update({"prt-iori": 53, "prt-openbao": 11})
         unbound.update(("prt-cnpg", name) for name in TENANT_DATABASE_CLIENTS.values())
         expected_digest = NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256
     total = sum(counts.values())

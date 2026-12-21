@@ -52,7 +52,7 @@ if [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup || $patte
     port=$(python3 -c 'import socket; sock = socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1])')
     listen_addresses=127.0.0.1
 fi
-if [[ $pattern == --database-orders || -n ${IORI_API_TEST_BINARY:-} ]]; then
+if [[ $pattern == --database-orders || $pattern == --controller-startup || -n ${IORI_API_TEST_BINARY:-} ]]; then
     # A disposable CA inside the private fixture exercises PostgreSQL cert auth.
     # The SQL installer and replication tests still use the private Unix socket.
     (
@@ -63,6 +63,8 @@ if [[ $pattern == --database-orders || -n ${IORI_API_TEST_BINARY:-} ]]; then
             -addext 'keyUsage=critical,keyCertSign' -keyout ca.key -out ca.crt 2>/dev/null
         if [[ $pattern == --database-orders ]]; then
             clients=(iori_db_order_scope_registrar iori_scope_writer_first iori_scope_reader_first qualification writer)
+        elif [[ $pattern == --controller-startup ]]; then
+            clients=(iori_workload_plan)
         else
             clients=(iori_api)
         fi
@@ -95,6 +97,11 @@ hostssl iori_scope_enrollment_test iori_db_order_scope_registrar,iori_scope_writ
 hostssl iori_scope_enrollment_test +iori_db_order_qualification 127.0.0.1/32 cert map=iori_database_qualification
 HBA
         echo 'iori_database_qualification iori_database_qualification /^iori_dbo_q_[0-9a-f]{48}$' > "$scratch/data/pg_ident.conf"
+    elif [[ $pattern == --controller-startup ]]; then
+        cat > "$scratch/data/pg_hba.conf" <<'HBA'
+local all all trust
+hostssl iori iori_workload_plan 127.0.0.1/32 cert
+HBA
     else
         cat > "$scratch/data/pg_hba.conf" <<'HBA'
 local all iori_dl01_admin trust
@@ -107,15 +114,6 @@ synchronous_standby_names = 'iori_api_test_standby'
 synchronous_commit = local
 CONF
     fi
-elif [[ $pattern == --controller-startup ]]; then
-    (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=iori-api-test \
-        -addext 'subjectAltName=IP:127.0.0.1' -keyout "$scratch/server.key" -out "$scratch/server.crt" 2>/dev/null)
-    cat >> "$scratch/data/postgresql.conf" <<CONF
-ssl = on
-ssl_cert_file = '$scratch/server.crt'
-ssl_key_file = '$scratch/server.key'
-CONF
-    printf '%s\n' 'local all all trust' 'hostssl iori iori_workload_plan 127.0.0.1/32 trust' > "$scratch/data/pg_hba.conf"
 fi
 if ! "$pg_bindir/pg_ctl" -D "$scratch/data" -l "$scratch/postgres.log" -w -t 20 \
     -o "-p $port -c listen_addresses=$listen_addresses -c unix_socket_directories=$scratch -c unix_socket_permissions=0700 -c cluster_name=iori-dl01" \
@@ -139,7 +137,8 @@ if [[ $pattern == --database-orders ]]; then
     exit
 fi
 if [[ $pattern == --controller-startup ]]; then
-    IORI_DL01_SOCKET="$scratch" IORI_EFFECT_OWNER_PG_CA="$scratch/server.crt" IORI_EFFECT_OWNER_PG_PORT="$port" \
+    IORI_DL01_SOCKET="$scratch" IORI_EFFECT_OWNER_PG_CA="$scratch/ca.crt" IORI_EFFECT_OWNER_PG_PORT="$port" \
+        IORI_WORKLOAD_PLAN_PG_TLS_DIR="$scratch" \
         go test -mod=readonly -count=1 -v ./internal/apiconfig -run '^TestAssignmentControllerStartsWithLocalPlanPostgres$'
     exit
 fi

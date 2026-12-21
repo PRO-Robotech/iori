@@ -11,13 +11,11 @@ import (
 	"crypto/x509"
 	"maps"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
@@ -121,12 +119,8 @@ func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if req.URL.Path == assignmentCNPGMigrationBrokerPath || req.URL.Path == assignmentCNPGMaterialPath {
-		verifier := databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS)
-		reader := databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS)
-		allowed := req.URL.Path == assignmentCNPGMaterialPath && reader ||
-			req.URL.Path == assignmentCNPGMigrationBrokerPath && verifier
-		if !allowed {
+	if req.URL.Path == assignmentCNPGMaterialPath {
+		if !databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -201,11 +195,7 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	if err != nil {
 		return nil, err
 	}
-	var migrationBroker http.Handler = http.NotFoundHandler()
 	if cnpg.file.Migration != nil {
-		if os.Getenv(kindidentity.CNPGMigrationHolderEnabledEnv) != "true" {
-			migrationBroker = p.protectedMigrationBrokerHandler(r.audit, caller)
-		}
 		r.migrationMachine = func(ctx context.Context, db dbordereffect.CNPGMigrationDatabase) (dbordereffect.CNPGMigrationMachineTLS, error) {
 			if !r.audit.armed(ctx) {
 				return dbordereffect.CNPGMigrationMachineTLS{}, dborderowner.ErrUnavailable
@@ -226,16 +216,7 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	r.material = func(ctx context.Context, query cnpgKindMaterialQuery) (cnpgKindMaterialEvidence, error) {
 		return p.readMaterialEvidence(ctx, r.audit, grantRead, query, provenance)
 	}
-	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		switch req.URL.Path {
-		case assignmentCNPGMaterialPath:
-			material.ServeHTTP(w, req)
-		case assignmentCNPGMigrationBrokerPath:
-			migrationBroker.ServeHTTP(w, req)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
+	r.capture = material
 	return r.capture, nil
 }
 

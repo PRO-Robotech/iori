@@ -176,6 +176,16 @@ func (o *jobInstallationObservations) observeMaterial(ctx context.Context, expec
 	return err
 }
 
+func jobPlanVersionVerifier(reader *kubeobserve.ProfileIdentityReader, expected string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		err := reader.VerifyServerVersion(ctx, expected)
+		if errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) {
+			return jobledger.ErrDenied
+		}
+		return err
+	}
+}
+
 // The same pinned controller-to-proxy client already publishes Job plans.
 // All streams are opened by the controller and joined on shutdown.
 func (j assignmentInstallationNativeJob) startObserving(ctx context.Context, endpoint ownerhttp.Config,

@@ -54,15 +54,15 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         documents["/api/v1/nodes"] = {"apiVersion": "v1", "kind": "NodeList", "items": [self.node]}
         documents[MIRROR_PATH] = self.mirror
 
-    def render_kind_mode(self, *, kind_audit=True, legacy=False, migration_holder=False, error=None):
+    def render_kind_mode(self, *, kind_audit=True, legacy=False, migration_holder=None, error=None):
         self.install_kind_control_plane()
         item = fixture.PLAN["cnpg"]
         path = Path(self.work.name) / item.archive
         path.write_bytes(fixture.charts.package(fixture.SOURCE, item))
         overrides = Path(self.work.name) / "kind-audit-overrides.json"
         values = {"adapterImage": fixture.IMAGE, "managedQualification": {"enabled": True, "kindAudit": kind_audit}}
-        if migration_holder:
-            values["managedQualification"]["migrationBrokerCustody"] = True
+        if migration_holder is not None:
+            values["managedQualification"]["migrationBrokerCustody"] = migration_holder
         if legacy:
             values["cnpgNativeAudit"] = {"enabled": True, "controlPlaneNode": NODE, "apiserverCIDR": f"{ADDRESS}/32",
                                          "lifecycleCIDR": "172.18.0.1/32"}
@@ -83,6 +83,33 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
                 self.assertNotIn(key, objects)
                 objects[key] = doc
         return objects
+
+    def render_migration_openbao(self):
+        environment = {"IORI_CERTIFICATE_PROFILE": "iori-database", "IORI_NATIVE_JOBS": "true",
+                       "IORI_NATIVE_MIGRATION_BROKER": "true"}
+        return self.render_openbao("iori-database", openbao={"ioriAdapterImage": fixture.IMAGE,
+                                                           "server": {"extraEnvironmentVars": environment}})
+
+    def install_migration_custody_policies(self, cnpg, openbao):
+        api, group, version = "/apis/networking.k8s.io/v1", "networking.k8s.io", "v1"
+        documents = self.server.documents
+        if api not in documents:
+            discovery = {"groupVersion": f"{group}/{version}", "version": version}
+            documents["/apis"]["groups"].append({"name": group, "versions": [discovery], "preferredVersion": discovery})
+            documents[api] = fixture.fixture.discovery(f"{group}/{version}", [("networkpolicies", "NetworkPolicy", True)])
+        paths = []
+        for policy in (cnpg["NetworkPolicy", NAMESPACE, "iori-cnpg-migration-broker"],
+                       openbao["NetworkPolicy", "openbao-native-audit"]):
+            installed = deepcopy(policy)
+            meta = installed["metadata"]
+            name, namespace = meta["name"], meta["namespace"]
+            path = f"{api}/namespaces/{namespace}/networkpolicies/{name}"
+            meta.setdefault("annotations", {}).update({"meta.helm.sh/release-name": namespace[4:], "meta.helm.sh/release-namespace": namespace})
+            meta["labels"] = {"app.kubernetes.io/managed-by": "Helm"}
+            meta["uid"] = fixture.fixture.UID
+            documents[path] = installed
+            paths.append(path)
+        return paths
 
     def test_kind_audit_uses_the_live_control_plane_and_only_public_host_files(self):
         baseline = self.render_kind_mode(kind_audit=False)
@@ -183,6 +210,8 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         ])
         policy = resources["NetworkPolicy", NAMESPACE, CAPTURE]["spec"]
         self.assertEqual({port["port"] for rule in policy["ingress"] for port in rule["ports"]}, {18447, 18081})
+        readers, = [r["from"] for r in policy["ingress"] if any(p["port"] == 18447 for p in r["ports"])]
+        self.assertEqual([p["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for p in readers], ["iori-controller"])
         self.assertEqual({port["port"] for rule in policy["egress"] for port in rule["ports"]}, {53, 5432, 6443, 10443, 11443})
         self.assertIn({"to": [{"ipBlock": {"cidr": f"{ADDRESS}/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}, policy["egress"])
         for name in ("iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public"):
@@ -191,7 +220,7 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
             self.assertFalse(record.get("immutable"))
             self.assertEqual(record["metadata"]["annotations"]["meta.helm.sh/release-name"], "cnpg")
 
-    def test_native_jobs_install_only_the_migration_issuer_and_bootstrap_resources(self):
+    def test_native_jobs_install_migration_issuers_bootstrap_and_custody(self):
         path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-native-job-public"
         record = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
                   "metadata": {"name": "openbao-native-job-public", "namespace": "prt-openbao",
@@ -201,10 +230,17 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
                                                "meta.helm.sh/release-namespace": "prt-openbao"}},
                   "data": {"job-owner.ed25519": "B" + "A" * 42}}
         bootstrap = ("ConfigMap", NAMESPACE, "iori-cnpg-migration-bootstrap-v1")
-        self.assertNotIn(bootstrap, self.render_kind_mode())
+        broker = ("NetworkPolicy", NAMESPACE, "iori-cnpg-migration-broker")
+        holder = ("NetworkPolicy", NAMESPACE, "iori-cnpg-migration-holder")
+        inactive = self.render_kind_mode(migration_holder=False)
+        for key in (bootstrap, broker, holder):
+            self.assertNotIn(key, inactive)
         self.server.documents[path] = record
         active = self.render_kind_mode()
         self.assertNotIn(bootstrap, self.render_kind_mode(kind_audit=False))
+        self.assertEqual(active[broker]["metadata"]["annotations"]["iori.pro-robotech.io/migration-broker-custody"], "true")
+        self.assertIn(holder, active)
+        self.render_kind_mode(migration_holder=False, error="native CNPG migrations require managedQualification.migrationBrokerCustody")
         self.assertTrue(active[bootstrap]["immutable"])
         sql = (fixture.SOURCE / "internal/dbordereffect/cnpg_migration_bootstrap.sql").read_text()
         self.assertEqual(active[bootstrap]["data"], {"bootstrap.sql": sql})
@@ -242,4 +278,5 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
 if __name__ == "__main__":
     unittest.main(defaultTest=["KindCNPGChartTests.test_kind_audit_uses_the_live_control_plane_and_only_public_host_files",
                                "KindCNPGChartTests.test_kind_audit_limits_rbac_and_network",
+                               "KindCNPGChartTests.test_native_jobs_install_migration_issuers_bootstrap_and_custody",
                                "KindCNPGChartTests.test_kind_audit_refuses_conflicting_modes_and_unverified_control_plane"])

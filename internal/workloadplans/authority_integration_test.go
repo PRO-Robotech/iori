@@ -34,7 +34,7 @@ func TestApprovedWorkloadPlanAuthorityPostgresMTLS(t *testing.T) {
 	const journalCallerURI = "spiffe://workload-plan.test/caller/journal-reader"
 	admin, pg := planStoreFixture(t)
 	wal := &planFixtureAuthority{}
-	repo, err := OpenPostgresStore(t.Context(), pg, wal)
+	repo, err := OpenPostgresStore(t.Context(), pg, publishedPlanFixture(t, admin, wal))
 	if err != nil {
 		t.Fatal(err)
 	}

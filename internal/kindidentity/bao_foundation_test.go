@@ -25,14 +25,11 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 22 {
-		t.Fatalf("got %d foundation requests, want 22", len(plan))
+	if len(plan) != 20 {
+		t.Fatalf("got %d foundation requests, want 20", len(plan))
 	}
 	checkFoundationRole(t, plan[18:20], "iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease", map[string]string{
 		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1": `"read"`,
-	})
-	checkFoundationRole(t, plan[20:22], "iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner", map[string]string{
-		"platform-secrets/data/prt-iori/d5-lease-signing-public/v1": `"read"`,
 	})
 
 	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
@@ -173,10 +170,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-proxy-server":                         `"read"`,
 		"auth/k8s-kind/role/bao-native-admission":                          `"read"`,
 		"auth/k8s-kind/role/bao-iori-api-to-proxy-client":                  `"read"`,
-		"auth/k8s-kind/role/bao-d5-reference-server":                       `"read"`,
-		"auth/k8s-kind/role/bao-d5-reference-api-client":                   `"read"`,
 		"auth/k8s-kind/role/bao-d5-lease-server":                           `"read"`,
-		"auth/k8s-kind/role/bao-d5-lease-client":                           `"read"`,
 
 		"auth/k8s-kind/role/bao-iori-proxy-to-database-metadata-client":      `"read"`,
 		"auth/k8s-kind/role/bao-iori-proxy-to-database-target-client":        `"read"`,
@@ -186,10 +180,8 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-proxy-to-database-binding-lease-client": `"read"`,
 		"auth/k8s-kind/role/bao-iori-proxy-to-database-data-lease-client":    `"read"`,
 
-		"auth/k8s-kind/role/bao-d5-reference-wal":                    `"read"`,
 		"auth/k8s-kind/role/bao-d5-signer-wal":                       `"read"`,
 		"auth/k8s-kind/role/bao-d5-reference-kaname":                 `"read"`,
-		"auth/k8s-kind/role/bao-d5-mount-read":                       `"read"`,
 		"auth/k8s-kind/role/bao-controller":                          `"read"`,
 		"auth/k8s-kind/role/bao-controller-owner-control":            `"read"`,
 		"auth/k8s-kind/role/bao-controller-plan-owner":               `"read"`,
@@ -220,7 +212,7 @@ func TestIoriBaseFoundationOmitsDeferredGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	const auditor = "sys/policies/acl/openbao-platform-controller"
-	if len(base) != 18 || len(full) != len(base)+4 {
+	if len(base) != 18 || len(full) != len(base)+2 {
 		t.Fatalf("unexpected foundation request counts for base and full: %d and %d", len(base), len(full))
 	}
 	for i, request := range base {

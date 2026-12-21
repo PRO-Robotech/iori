@@ -727,9 +727,10 @@ def vault_projection_reconcile(args, revision, digest):
 def protected_workload_service(args, revision, digest):
     resources = private_mtls_service(args, revision, digest, config_option=args.config_option)
     pod = resources["items"][1]["spec"]["template"]["spec"]
-    pod["volumes"].append({"name": "pod-audit", "persistentVolumeClaim": {"claimName": args.audit_claim, "readOnly": True}})
     container = pod["containers"][0]
-    container["volumeMounts"].append({"name": "pod-audit", "mountPath": POD_AUDIT_MOUNT, "readOnly": True})
+    if args.release_version < 78:
+        pod["volumes"].append({"name": "pod-audit", "persistentVolumeClaim": {"claimName": args.audit_claim, "readOnly": True}})
+        container["volumeMounts"].append({"name": "pod-audit", "mountPath": POD_AUDIT_MOUNT, "readOnly": True})
     container["resources"] = {
         "requests": {"cpu": "100m", "memory": "64Mi"},
         "limits": {"cpu": "1", "memory": "512Mi"},
@@ -1181,10 +1182,10 @@ def main():
         )
         projection_parser.set_defaults(mount=mount, config_file="config.json", minimum_release_version=21)
     delivery_parser = subparsers.add_parser(
-        "workload-delivery-owner", help="render the private bound-Pod delivery owner with read-only audit access",
+        "workload-delivery-owner", help="render the historical standalone delivery owner for versions 19 to 77",
     )
     workload_vault_parser = subparsers.add_parser(
-        "vault-workload-route", help="render the private workload Vault route with read-only audit access",
+        "vault-workload-route", help="render the private scoped workload Vault route",
     )
     for workload, name, mount, config_option in (
         (delivery_parser, WORKLOAD_DELIVERY_OWNER, WORKLOAD_DELIVERY_MOUNT, "--config"),
@@ -1195,8 +1196,8 @@ def main():
                               metavar="NAMESPACE:LABEL=VALUE", help="allow selected pods to reach the private listener")
         workload.add_argument("--secret", type=secret_name, required=True,
                               help="operator-created versioned Secret containing configuration and credentials")
-        workload.add_argument("--audit-claim", type=secret_name, required=True,
-                              help="existing read-only claim supplied by the trusted Kubernetes Metadata audit sink")
+        workload.add_argument("--audit-claim", type=secret_name,
+                              help="read-only metadata audit claim for historical versions 19 to 77 only")
         workload.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json",
                               config_option=config_option, minimum_release_version=19)
     workload_parser = subparsers.add_parser("workload-readback", help="render the private workload reader and snapshot publisher")
@@ -1378,6 +1379,14 @@ def main():
             args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
+    if args.operation in ("workload-delivery-owner", "vault-workload-route"):
+        if args.release_version >= 78:
+            if args.operation == "workload-delivery-owner":
+                parser.error("standalone delivery is retired, install the Iori chart with native controller observations")
+            if args.audit_claim is not None:
+                parser.error("--audit-claim is retired, use scoped controller observations")
+        elif args.audit_claim is None:
+            parser.error("--audit-claim is required for historical workload services")
     if args.operation == "launch-admission" and args.release_version >= 59:
         for option in ("api_server_cidr", "issuer", "admission_config"):
             if not getattr(args, option):

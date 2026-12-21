@@ -27,12 +27,20 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
+// The isolated database fixture has no WAL observer. Exercise its exact
+// grants here, before running the same journal operations as the installed store.
+func openFixtureJobPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*JobPostgresStore, error) {
+	return openJobPostgresStore(ctx, config, authority, func(ctx context.Context, conn *pgx.Conn) error {
+		return store.CheckJobPlanWriterGrants(ctx, conn)
+	})
+}
+
 func TestApprovedJobPlanPostgres(t *testing.T) {
 	admin, jobConfig, workloadConfig := jobPlanStoreFixture(t)
 	wal := &planFixtureAuthority{}
 	open := func() *JobPostgresStore {
 		t.Helper()
-		repo, err := OpenJobPostgresStore(t.Context(), jobConfig, wal)
+		repo, err := openFixtureJobPostgresStore(t.Context(), jobConfig, wal)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,7 +264,7 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 		if _, err := admin.Exec(t.Context(), `UPDATE iori_job_plan.approved_plans SET definition_digest = definition_digest`); postgresCode(err) != "23514" {
 			t.Fatalf("an administrator could replace the stored approval through the data path: %v", err)
 		}
-		if candidate, err := OpenJobPostgresStore(t.Context(), workloadConfig, wal); candidate != nil || !errors.Is(err, jobledger.ErrUnavailable) {
+		if candidate, err := openFixtureJobPostgresStore(t.Context(), workloadConfig, wal); candidate != nil || !errors.Is(err, jobledger.ErrUnavailable) {
 			if candidate != nil {
 				candidate.Close()
 			}
@@ -270,7 +278,7 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 		}
 		mustDeny := func() {
 			t.Helper()
-			if candidate, err := OpenJobPostgresStore(t.Context(), jobConfig, wal); candidate != nil || !errors.Is(err, jobledger.ErrUnavailable) {
+			if candidate, err := openFixtureJobPostgresStore(t.Context(), jobConfig, wal); candidate != nil || !errors.Is(err, jobledger.ErrUnavailable) {
 				if candidate != nil {
 					candidate.Close()
 				}
@@ -299,7 +307,7 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 		config.MaxConns = 1
 		probe := &jobPlanWALProbe{admin: admin}
 		config.ConnConfig.Tracer = probe
-		plans, err := OpenJobPostgresStore(t.Context(), config, probe)
+		plans, err := openFixtureJobPostgresStore(t.Context(), config, probe)
 		if err != nil {
 			t.Fatal(err)
 		}

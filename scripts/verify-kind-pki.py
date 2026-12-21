@@ -104,8 +104,8 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 23, "peer": 3, "signer": 13, "ca": 1}
-NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=54, signer=14)
+DATABASE_CERTIFICATE_ROLES = {"client": 54, "server": 23, "peer": 3, "signer": 13, "ca": 1}
+NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=55, signer=14)
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 

@@ -281,7 +281,7 @@ func TestAssignmentDatabaseOfferLoadsDedicatedDirectoryCredential(t *testing.T) 
 		name       string
 		user       string
 		sslMode    string
-		credential databaseReferenceCertificate
+		credential MTLS
 		allowed    bool
 	}{
 		{"installed controller profile", login, "verify-full", dedicated, true},

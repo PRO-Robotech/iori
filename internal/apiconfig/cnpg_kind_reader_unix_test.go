@@ -102,6 +102,9 @@ func TestCNPGKindReaderDefersOnlyProtectedRoutes(t *testing.T) {
 	request(controller, assignmentCNPGMaterialPath, http.StatusServiceUnavailable)
 	request(verifier, assignmentCNPGMaterialPath, http.StatusForbidden)
 	request(wrong, assignmentCNPGMaterialPath, 0)
+	const formerBrokerPath = "/internal/iori/v1/cnpg-migration-broker-tls"
+	request(controller, formerBrokerPath, http.StatusNotFound)
+	request(verifier, formerBrokerPath, http.StatusForbidden)
 	request(verifier, formerGuardPath, http.StatusForbidden)
 	request(verifier, AssignmentDatabaseQualificationCapturePath, http.StatusForbidden)
 	changed := maps.Clone(pins)

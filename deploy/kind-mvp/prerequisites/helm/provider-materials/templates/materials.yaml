@@ -59,7 +59,7 @@
                      "zot-server.ca.crt" "image-signing.ca.crt" "envoy-control.ca.crt" "public-gateway.ca.crt" "iori-signing.ca.crt" "operator-client.ca.crt" "projection-client.ca.crt"
                      "backend-servers.ca.crt" "native-admission-server.ca.crt" "candidate-client.ca.crt"
                      "proxy-client.ca.crt" "owner-control-client.ca.crt" "plan-owner-client.ca.crt"
-                     "d5-reference-client.ca.crt" "d5-lease-client.ca.crt" "d5-binding-client.ca.crt"
+                     "d5-lease-client.ca.crt" "d5-binding-client.ca.crt"
                      "controller-client.ca.crt" "cnpg-webhook.ca.crt" "victoria-webhook.ca.crt" -}}
 {{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-bootstrap-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
 {{- $ca := lookup "v1" "ConfigMap" $.Release.Namespace $name | default dict -}}

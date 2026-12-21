@@ -104,6 +104,18 @@ func TestNativeJobMigrationRenderedProfileUsesTheInstalledAuthorities(t *testing
 	}
 }
 
+func TestNativeJobMigrationRejectsDirectEndpointConfiguration(t *testing.T) {
+	for _, field := range []string{"capture", "databaseProof"} {
+		t.Run(field, func(t *testing.T) {
+			var cfg workloadDeliveryOwnerConfiguration
+			input := []byte(`{"nativeJobMigration":{"brokerHolder":{},"centralDatabaseProof":{},"` + field + `":{}}}`)
+			if err := decodeStrictJSON(input, &cfg, "workload delivery owner configuration"); err == nil {
+				t.Fatalf("accepted the legacy migration endpoint %q", field)
+			}
+		})
+	}
+}
+
 func checkMigrationProfile(t *testing.T, dir, profile string) {
 	cfg := readNativeJobRenderedProfile(t, dir, "delivery-"+profile, func(cfg *workloadDeliveryOwnerConfiguration, raw []byte) error {
 		return cfg.installedPublicReferences().resolveWithLoader(raw, func() (map[string]string, error) { return publicPinFixture(22), nil })
@@ -115,7 +127,7 @@ func checkMigrationProfile(t *testing.T, dir, profile string) {
 	migration := cfg.NativeJobMigration
 	if migration == nil || cnpg.Migration == nil || !cnpg.Kubernetes.ManagedQualification ||
 		!jwsv1.ValidJTI(cnpg.Migration.BootstrapUID) || migration.Stage.Owner.PeerURI != cnpgMigrationStageServerURI ||
-		migration.CentralDatabaseProof == nil || migration.DatabaseProof != (NativeCNPGMigrationEndpoint{}) ||
+		migration.CentralDatabaseProof == nil ||
 		migration.CentralDatabaseProof.Owner.Origin != cnpgKindWriterFenceOrigin ||
 		migration.CentralDatabaseProof.Owner.PeerURI != cnpgKindWriterFenceServer ||
 		migration.CentralDatabaseProof.Owner.TLS != migration.Stage.Owner.TLS ||
@@ -123,16 +135,10 @@ func checkMigrationProfile(t *testing.T, dir, profile string) {
 		migration.Lease.WAL != cfg.NativeObservation.WAL {
 		t.Fatal("the migration must use the installed central API, pin directory and Job WAL authority")
 	}
-	if profile == "holder" {
-		h := migration.BrokerHolder
-		if h == nil || migration.Capture != (NativeCNPGMigrationEndpoint{}) || cnpg.Kubernetes.ServerCA == nil ||
-			h.RecipientUID != cnpg.Kubernetes.QualifierUID || h.CADERSHA256 != cnpg.Kubernetes.ServerCA.RootDERSHA256 ||
-			!validMaterialPath(h.PublicCAFile) {
-			t.Fatal("migration must stay with the confirmed credential holder")
-		}
-	} else if migration.BrokerHolder != nil || migration.Capture.Owner.Origin != cnpgKindReaderOrigin ||
-		migration.Capture.Owner.TLS != migration.Stage.Owner.TLS {
-		t.Fatal("unexpected V3 credential owner")
+	holder := migration.BrokerHolder
+	if holder == nil || cnpg.Kubernetes.ServerCA == nil || holder.RecipientUID != cnpg.Kubernetes.QualifierUID ||
+		holder.CADERSHA256 != cnpg.Kubernetes.ServerCA.RootDERSHA256 || !validMaterialPath(holder.PublicCAFile) {
+		t.Fatal("migration must stay with the confirmed credential holder")
 	}
 	for _, tc := range []struct {
 		name string
@@ -144,8 +150,11 @@ func checkMigrationProfile(t *testing.T, dir, profile string) {
 		{"borrowed issuance role", func(c *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
 			p.Lease.Database = c.JobIssuance.Database
 		}},
-		{"mixed direct and central database proof", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
-			p.DatabaseProof = p.Stage
+		{"missing broker holder", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			p.BrokerHolder = nil
+		}},
+		{"missing central database proof", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			p.CentralDatabaseProof = nil
 		}},
 		{"missing API pin projection", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
 			central := *p.CentralDatabaseProof
