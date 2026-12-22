@@ -216,11 +216,26 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
             {"key": "ca.crt", "path": "migration-kaname-ca.crt"}]}}, sources)
         self.assertIn({"configMap": {"name": "iori-api-config", "items": [
             {"key": "kaname-api.pb", "path": "migration-kaname-api.pb"}]}}, sources)
-        pin_volume, = [v["configMap"] for v in new_deploy["volumes"] if v["name"] == "iori-public-pins"]
+        # Native Jobs add their public verification key alongside the TLS
+        # pins. Only the certificate catalogue can supply the migration pins.
+        pins, = [v for v in new_deploy["volumes"] if v["name"] == "iori-public-pins"]
+        old_pins, = [v for v in old_deploy["volumes"] if v["name"] == pins["name"]]
+        self.assertEqual(pins, old_pins)
+        catalogue, jobs = pins["projected"]["sources"]
+        self.assertEqual(jobs, {"configMap": {"name": "iori-native-job-public", "items": [
+            {"key": "job-owner.ed25519", "path": "job-owner.ed25519"}]}})
+        self.assertEqual(set(catalogue), {"configMap"})
+        pin_volume = catalogue["configMap"]
         self.assertEqual(pin_volume["name"], "iori-certificates-public")
+        self.assertIs(pin_volume["optional"], False)
+        paths = [item["path"] for item in pin_volume["items"]]
+        self.assertEqual(len(set(paths)), len(paths))
+        self.assertNotIn("job-owner.ed25519", paths)
         for role in ("peer", "approvalPeer"):
             name = Path(proof[role]["peerSpkiSha256File"]).name
             self.assertIn({"key": name, "path": name}, pin_volume["items"])
+        mounts = [mount for mount in new_deploy["containers"][0]["volumeMounts"] if mount["name"] == pins["name"]]
+        self.assertEqual(mounts, [{"name": pins["name"], "mountPath": "/var/run/iori/public-pins", "readOnly": True}])
         self.assertEqual(new_deploy["containers"][0]["ports"], old_deploy["containers"][0]["ports"])
         self.assertEqual(new_deploy["initContainers"], old_deploy["initContainers"])
         self.assertEqual(new_deploy["serviceAccountName"], old_deploy["serviceAccountName"])

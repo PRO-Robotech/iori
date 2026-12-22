@@ -202,7 +202,9 @@ func testNativeVictoriaLogsBoundRates(t *testing.T, backend *http.Client, loopba
 		t.Fatal(err)
 	}
 	var requests atomic.Int32
-	proxyIP := [4]byte{127, 0, 0, 247}
+	// Both packages must keep the production port. The ingresslogs fixture
+	// binds 127.0.0.247 on that port during parallel go test runs.
+	proxyIP := [4]byte{127, 0, 0, 245}
 	startVictoriaLogsTestMTLS(t, backend.Transport, upstream, installed, proxyIP, certificate, clientRoots, &requests)
 	resolveVictoriaToLoopback(t, installed.Hostname(), proxyIP)
 	if got, err := legacy.Read(t.Context(), address, query); got != nil || err != ErrUnavailable || requests.Load() != 0 {

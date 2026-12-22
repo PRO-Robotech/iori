@@ -165,7 +165,6 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                     "keyFile": f"{mount}/api-client.key"},
         }})
         self.assertEqual(set(fence["fence"]["install"]["readerUris"]), {
-            "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy",
             "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy",
             "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
         })
@@ -204,7 +203,16 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(projection["listen"]["address"], ":11443")
         self.assertEqual(rendered["Service", "iori-api-projection"]["spec"]["ports"], [
             {"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"},
+            {"name": "acl-projection", "port": 11444, "targetPort": "acl-projection", "protocol": "TCP"},
         ])
+        acl = rendered["Deployment", "iori-acl-controller"]["spec"]
+        peer = {"podSelector": {"matchLabels": acl["selector"]["matchLabels"]}}
+        ingress = rendered["NetworkPolicy", "iori-api"]["spec"]["ingress"]
+        acl_port = {"port": 11444, "protocol": "TCP"}
+        self.assertEqual([rule for rule in ingress if peer in rule["from"] or acl_port in rule["ports"]],
+                         [{"from": [peer], "ports": [acl_port]}])
+        self.assertEqual(projection["aclFederation"]["audience"],
+                         "https://iori-api-projection.prt-iori.svc.cluster.local:11444")
         api = rendered["Deployment", "iori-api"]["spec"]["template"]["spec"]
         volumes = {v["name"]: v for v in api["volumes"]}
         tls = {(kind, ref["name"], item["key"], f'/var/run/iori/api/{item["path"]}')
@@ -533,8 +541,12 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
                     obj["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
                     system.append(obj)
         accepted = profiles.acceptance.verify_installed_certificates(system, database=True)
-        self.assertEqual(sum(item["kind"] == "Certificate" for item in accepted), 96)
-        self.assertEqual(sum(item["kind"] == "Issuer" for item in accepted), 99)
+        self.assertEqual(sum(item["kind"] == "Certificate" for item in accepted), 88)
+        self.assertEqual(sum(item["kind"] == "Issuer" for item in accepted), 91)
+        names = {item["metadata"]["name"] for item in system}
+        self.assertIn("tls-openbao-bootstrap-server", names)
+        self.assertTrue(names.isdisjoint({"tls-openbao-bootstrap-ca", "iori-kind-openbao-ca",
+                                        "tls-iori-acl-controller-to-proxy-client"}))
         for removed in ("tls-iori-database-reference-to-kaname-client", "bao-d5-reference-kaname",
                         "tls-openbao-platform-to-iori-postgres-client", APPROVAL_SECRET,
                         "bao-iori-cnpg-migration-broker-client", "bao-iori-cnpg-replication-client"):
@@ -574,7 +586,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(private_mounts, [("iori-api", "iori-api", "/var/run/iori/database-migration-approval", True)])
         base_pins = [
             "iori-api-to-proxy-client.spki.sha256", "iori-controller-to-proxy-client.spki.sha256",
-            "iori-acl-controller-to-proxy-client.spki.sha256", "iori-proxy-internal-client.spki.sha256",
+            "iori-proxy-internal-client.spki.sha256",
             "api-route-proof.ed25519", "vault-projection-proof-signing.ed25519", "delivery-proof.ed25519",
             "workload-owner.ed25519",
         ]

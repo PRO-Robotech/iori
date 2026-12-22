@@ -1,0 +1,18 @@
+{
+  "clusterId": "iori-kind",
+  "accountId": "account-a",
+  "projectId": "project-a",
+  "applicationId": "iap-00000000000000001",
+  "environmentId": "ien-00000000000000001",
+  "namespaceUid": "32bdfe48-92b2-4a44-8971-2251ef53c21c",
+  "serviceAccountUid": "be58ecc7-5f3e-4a04-bc1a-553c05b76135",
+  "deploymentUid": "cfeda3e1-eeca-4fd1-843c-97b8ddf51b72",
+  "selectorLabels": {
+    "app.kubernetes.io/name": "app",
+    "app.kubernetes.io/instance": "ien-00000000000000001"
+  },
+  "configId": "icf-00000000000000001",
+  "configVersion": 2,
+  "assignmentGeneration": 1,
+  "specRevision": 1
+}

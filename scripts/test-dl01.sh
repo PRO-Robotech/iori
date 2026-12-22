@@ -163,5 +163,11 @@ fi
     printf 'host=%s port=%s user=iori_dl01_admin dbname=postgres\n' "$scratch" "$port" > "$scratch/migration.dsn"
 )
 go run -mod=readonly ./cmd/iori-api migrate --dsn-file "$scratch/migration.dsn"
+# The local Deployment join replays public Kubernetes metadata. The external
+# Deployment test still requires its own pinned executable and live evidence.
+if [[ -n ${IORI_OPENBAO_NATIVE_BINARY:-} && -z ${IORI_D6_NATIVE_LOCAL_JOIN_INPUT_FILE:-} ]]; then
+    install -m 0600 scripts/testdata/native-deployment-local-identity.json "$scratch/public-identity.json"
+    export IORI_D6_NATIVE_LOCAL_JOIN_INPUT_FILE="$scratch/public-identity.json"
+fi
 # store and dbordereffect exercise the same fixed iori_api principal.
-IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -p=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger ./internal/jobissuance ./internal/dbordereffect ./internal/placementseal ./internal/routeledger ./internal/vaultgrant ./internal/vaultprojection -run "$pattern"
+IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -p=1 -v ./internal/apihttp ./internal/apiruntime ./internal/cliportal ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger ./internal/jobissuance ./internal/dbordereffect ./internal/placementseal ./internal/routeledger ./internal/vaultgrant ./internal/vaultprojection -run "$pattern"
