@@ -2046,12 +2046,550 @@ def installed_object(obj, version, kind, namespace, name, release=None):
     return meta
 
 
+KIND_IMAGE_UPSTREAM = "deploy/kind-mvp/prerequisites/upstream/"
+KIND_IMAGE_DIGEST = r"sha256:[0-9a-f]{64}"
+KIND_IMAGE_TAG = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}"
+
+# The guide supplies versions and digests. Keep the role-to-repository and
+# publication mode explicit so a valid digest for another role cannot stand in.
+KIND_PROVIDER_IMAGE_SOURCES = {
+    "cnpg-kaname-postgresql": "ghcr.io/cloudnative-pg/postgresql:16.",
+    "cnpg-iori-postgresql": "ghcr.io/cloudnative-pg/postgresql:18.",
+    "kyverno-admission": "reg.kyverno.io/kyverno/kyverno:",
+    "kyverno-pre": "reg.kyverno.io/kyverno/kyvernopre:",
+    "kyverno-background": "reg.kyverno.io/kyverno/background-controller:",
+    "kyverno-cleanup": "reg.kyverno.io/kyverno/cleanup-controller:",
+    "kyverno-reports": "reg.kyverno.io/kyverno/reports-controller:",
+}
+KIND_UPSTREAM_IMAGE_SOURCES = {
+    "kube-apiserver": ("registry.k8s.io/kube-apiserver:", "oci"),
+    "kube-controller-manager": ("registry.k8s.io/kube-controller-manager:", "oci"),
+    "kube-scheduler": ("registry.k8s.io/kube-scheduler:", "oci"),
+    "etcd": ("registry.k8s.io/etcd:", "oci"),
+    "kube-proxy": ("registry.k8s.io/kube-proxy:", "oci"),
+    "coredns": ("registry.k8s.io/coredns/coredns:", "oci"),
+    "cert-manager-controller": ("quay.io/jetstack/cert-manager-controller", "oci"),
+    "cert-manager-webhook": ("quay.io/jetstack/cert-manager-webhook", "oci"),
+    "cert-manager-cainjector": ("quay.io/jetstack/cert-manager-cainjector", "oci"),
+    "cert-manager-startupapicheck": ("quay.io/jetstack/cert-manager-startupapicheck", "oci"),
+    "trust-manager": ("quay.io/jetstack/trust-manager", "manifest"),
+    "openbao-agent-envoy": ("ghcr.io/openbao/openbao:", "single-manifest"),
+    "zot-registry": ("ghcr.io/project-zot/zot-linux-amd64:", "single-manifest"),
+    "cnpg-generated-bootstrap": ("ghcr.io/cloudnative-pg/cloudnative-pg:", "manifest"),
+    "kaname-mailbox": ("ghcr.io/axllent/mailpit:", "manifest"),
+    "envoy-dataplane": ("docker.io/envoyproxy/envoy:", "manifest"),
+    "victoria-operator": ("docker.io/victoriametrics/operator:", "manifest"),
+    "victoria-logs": ("docker.io/victoriametrics/victoria-logs", "manifest"),
+    "victoria-metrics": ("docker.io/victoriametrics/victoria-metrics", "manifest"),
+    "vmagent": ("docker.io/victoriametrics/vmagent", "direct-manifest"),
+    "vmagent-reloader": ("docker.io/victoriametrics/operator", "direct-manifest"),
+    "kyverno-tests": ("ghcr.io/kyverno/readiness-checker:", "direct-index"),
+}
+KIND_RELEASE_IMAGES = {
+    "IORI_ADAPTER_IMAGE": "iori-adapter",
+    "IORI_ADMIN_IMAGE": "iori-admin",
+    "IORI_CONTROLLER_IMAGE": "iori-controller",
+    "IORI_API_IMAGE": "iori-api",
+    "IORI_PROJECTION_IMAGE": "iori-vault-projection-owner",
+    "IORI_WAL_IMAGE": "iori-wal-owner",
+}
+KIND_IMAGE_VARIABLES_HEADER = "| Переменная | Образ или digest linux/amd64 |"
+KIND_PROVIDER_IMAGES_HEADER = "| Исходный репозиторий и тег | SHA-256 индекса | Путь в сборочном реестре и digest манифеста |"
+KIND_UPSTREAM_IMAGES_HEADER = "| Исходный образ | Индекс поставщика | Манифест linux/amd64 | Точный образ для загрузки |"
+
+
+def kind_image_package_file(package, name):
+    path = package / name
+    try:
+        require(path.resolve() == path and path.is_file(), f"missing or indirect image evidence: {name}")
+        return path.read_bytes()
+    except (OSError, RuntimeError):
+        raise AcceptanceFailure(f"cannot read image evidence: {name}") from None
+
+
+def kind_image_checksums(package):
+    sums = {}
+    try:
+        lines = kind_image_package_file(package, "SHA256SUMS").decode("ascii").splitlines()
+    except UnicodeDecodeError:
+        raise AcceptanceFailure("invalid image package SHA256SUMS") from None
+    for line in lines:
+        match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?([a-zA-Z0-9_.+/-]+)", line)
+        require(match, "invalid image package SHA256SUMS entry")
+        digest, name = match.groups()
+        require(all(part not in ("", ".", "..") for part in name.split("/")) and name not in sums,
+                "invalid or duplicate image package checksum path")
+        sums[name] = digest
+    return sums
+
+
+def kind_image_section(document, name):
+    start, end = f"<!-- package:{name} -->", f"<!-- /package:{name} -->"
+    if name == "inputs":
+        end = "<!-- package:end -->"
+    require(document.count(start) == 1 and document.count(end) == 1 and document.index(start) < document.index(end),
+            f"missing or duplicate Kind image section: {name}")
+    return document.split(start, 1)[1].split(end, 1)[0]
+
+
+def kind_image_table(document, header):
+    rows = re.findall(r"^" + re.escape(header) + r"\n\|[-|]+\|\n((?:\|[^\n]*\n)+)", document, re.MULTILINE)
+    require(document.splitlines().count(header) == len(rows) == 1, "missing or duplicate Kind image table")
+    columns = header.count(" | ") + 1
+    for line in rows[0].splitlines():
+        require(line.startswith("| ") and line.endswith(" |"), "invalid Kind image row")
+        cells = line[2:-2].split(" | ")
+        require(len(cells) == columns, "invalid Kind image columns")
+        yield cells
+
+
+def kind_image_code(cell):
+    match = re.fullmatch(r"`([^`\s]+)`", cell)
+    require(match, "invalid Kind image value")
+    return match[1]
+
+
+def kind_image_link(cell):
+    match = re.fullmatch(r"\[`([^`\s]+)`\]\(\.\./\.\./(" + re.escape(KIND_IMAGE_UPSTREAM)
+                         + r"[a-z0-9.-]+\.json)\)", cell)
+    require(match, "invalid Kind upstream image evidence link")
+    return match.groups()
+
+
+def kind_image_source(cell, source_prefix):
+    repository, tagged, tag_prefix = source_prefix.partition(":")
+    source = kind_image_code(cell)
+    if tagged:
+        image_repository, _, tag = source.partition(":")
+        require(image_repository == repository and re.fullmatch(KIND_IMAGE_TAG, tag) and tag.startswith(tag_prefix),
+                f"unexpected Kind upstream source: {repository}")
+    else:
+        require(source == repository, f"unexpected Kind upstream source: {repository}")
+    return source
+
+
+def kind_image_amd64(index, role):
+    index = console_json_object(index)
+    entries = index.get("manifests")
+    require(isinstance(entries, list) and all(isinstance(entry, dict)
+            and isinstance(entry.get("platform", {}), dict) for entry in entries),
+            f"invalid Kind image index: {role}")
+    children = [entry for entry in entries if entry.get("platform", {}).get("os") == "linux"
+                and entry["platform"].get("architecture") == "amd64"]
+    require(len(children) == 1 and isinstance(children[0].get("digest"), str)
+            and re.fullmatch(KIND_IMAGE_DIGEST, children[0]["digest"]),
+            f"expected one linux/amd64 image in Kind package: {role}")
+    return children[0]
+
+
+def kind_upstream_image_pins(document, registry, site_asset, sums):
+    seen = set()
+    for source_cell, index_cell, image_cell in kind_image_table(document, KIND_PROVIDER_IMAGES_HEADER):
+        index_digest, index = kind_image_link(index_cell)
+        role = index.removeprefix(KIND_IMAGE_UPSTREAM).removesuffix(".json")
+        require(role in KIND_PROVIDER_IMAGE_SOURCES and role not in seen, "unexpected or duplicate Kind provider image")
+        seen.add(role)
+        source = kind_image_source(source_cell, KIND_PROVIDER_IMAGE_SOURCES[role])
+        child = kind_image_amd64(site_asset(index), role)
+        expected = f"iori/upstream/{source}@{child['digest']}"
+        require(index_digest == "sha256:" + sums[index]
+                and child.get("mediaType") == "application/vnd.oci.image.manifest.v1+json"
+                and kind_image_code(image_cell) == expected, f"Kind provider image differs from checked index: {role}")
+        yield role, f"{registry}/{expected}"
+    require(seen == KIND_PROVIDER_IMAGE_SOURCES.keys(), "incomplete Kind provider image table")
+
+    seen.clear()
+    for source_cell, index_cell, manifest_cell, image_cell in kind_image_table(document, KIND_UPSTREAM_IMAGES_HEADER):
+        manifest_digest, manifest = kind_image_link(manifest_cell)
+        role = manifest.removeprefix(KIND_IMAGE_UPSTREAM).removesuffix(".manifest.json")
+        require(role in KIND_UPSTREAM_IMAGE_SOURCES and role not in seen and manifest.endswith(".manifest.json"),
+                "unexpected or duplicate Kind upstream image")
+        seen.add(role)
+        source_prefix, mode = KIND_UPSTREAM_IMAGE_SOURCES[role]
+        source = kind_image_source(source_cell, source_prefix)
+        raw = site_asset(manifest)
+        require(manifest_digest == "sha256:" + sums[manifest], f"unexpected Kind image manifest digest: {role}")
+        base = KIND_IMAGE_UPSTREAM + role
+        if mode == "single-manifest":
+            require(index_cell == "—", f"unexpected Kind image index: {role}")
+        else:
+            index_digest, index = kind_image_link(index_cell)
+            require(index == base + ".index.json", f"unexpected Kind image index path: {role}")
+            child = kind_image_amd64(site_asset(index), role)
+            require(index_digest == "sha256:" + sums[index] and child["digest"] == manifest_digest
+                    and child.get("size") == len(raw) and child.get("mediaType") == console_json_object(raw).get("mediaType"),
+                    f"Kind image manifest differs from checked index: {role}")
+        published = {"oci": ".oci.json", "direct-index": ".index.json"}.get(mode, ".manifest.json")
+        image, evidence = kind_image_link(image_cell)
+        require(evidence == base + published, f"unexpected Kind image publication evidence: {role}")
+        site_asset(evidence)
+        repository = source if mode.startswith("direct-") else f"{registry}/iori/upstream/{source}"
+        require(image == f"{repository}@sha256:{sums[evidence]}", f"Kind upstream image differs from checked evidence: {role}")
+        yield role, image
+    require(seen == KIND_UPSTREAM_IMAGE_SOURCES.keys(), "incomplete Kind upstream image table")
+
+
+def installed_image_pins(package, registry):
+    """Map install roles to exact pull references in an externally verified release package."""
+    require(isinstance(registry, str), "invalid Kind bootstrap registry IPv4 authority")
+    address, _, port = registry.partition(":")
+    try:
+        ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError:
+        raise AcceptanceFailure("invalid Kind bootstrap registry IPv4 authority") from None
+    require(re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535, "invalid Kind bootstrap registry port")
+    package = package.absolute()
+    sums = kind_image_checksums(package)
+
+    def verified_asset(name):
+        raw = kind_image_package_file(package, name)
+        require(sums.get(name) == hashlib.sha256(raw).hexdigest(), f"unexpected image evidence checksum: {name}")
+        return raw
+
+    release = console_json_object(verified_asset("release.json"))
+    components, assets = release.get("components"), release.get("siteAssets")
+    require(release.get("artifact") == "iori-release-components" and release.get("platform") == {"os": "linux", "architecture": "amd64"}
+            and isinstance(components, dict) and isinstance(assets, dict), "invalid Kind image release metadata")
+
+    def site_asset(name):
+        require(assets.get(name) == {"path": name, "sha256": sums.get(name)},
+                f"image evidence differs from release.json: {name}")
+        return verified_asset(name)
+
+    def component_digest(name):
+        component = components.get(name, {})
+        path = f"oci/{name}"
+        require(isinstance(component, dict) and component.get("path") == path
+                and isinstance(component.get("digest"), str) and re.fullmatch(KIND_IMAGE_DIGEST, component["digest"]),
+                f"invalid Kind image component: {name}")
+        digest = component["digest"]
+        require(kind_image_amd64(verified_asset(path + "/index.json"), name)["digest"] == digest,
+                f"Kind image component differs from checked OCI index: {name}")
+        return digest
+
+    def one_inline(document, prefix):
+        matches = re.findall(r"`(" + re.escape(prefix) + r"[^`\n]*)`", document)
+        require(len(matches) == 1, f"missing or duplicate Kind image reference: {prefix}")
+        return matches[0]
+
+    guide = site_asset("docs/deployment/openbao-kind.md").decode("utf-8")
+    document = kind_image_section(guide, "inputs")
+    values = kind_image_section(document, "helm-values")
+    blocks = re.findall(r"^```text\n([^\x60]+)^```$", values, re.MULTILINE)
+    require(len(blocks) == 1, "missing or duplicate Kind Helm image values")
+    helm = {}
+    for line in blocks[0].splitlines():
+        match = re.fullmatch(r"([A-Z_]+)=([^\s]+)", line)
+        require(match and match[1] not in helm, "invalid or duplicate Kind Helm image value")
+        helm[match[1]] = match[2]
+    require(helm.get("IORI_BOOTSTRAP_REGISTRY") == registry and helm.get("IORI_BOOTSTRAP_REGISTRY_IP") == address,
+            "Kind bootstrap registry differs from the checked instructions")
+
+    table = {}
+    for key, value in kind_image_table(document, KIND_IMAGE_VARIABLES_HEADER):
+        variable = kind_image_code(key)
+        require(variable not in table, "duplicate Kind image variable")
+        table[variable] = kind_image_code(value)
+    mirrored = {"IORI_ENVOY_GATEWAY_IMAGE": "iori/iori-envoy-gateway", "KANAME_IMAGE": "iori/kaname"}
+    packaged = {"IORI_CARRIER_DIGEST": "iori-launch-init", "IORI_NOTES_DIGEST": "iori-notes"}
+    require(table.keys() == KIND_RELEASE_IMAGES.keys() | mirrored.keys() | packaged.keys(), "unexpected Kind image variable inventory")
+    require(helm.keys() == table.keys() | {"IORI_BOOTSTRAP_REGISTRY", "IORI_BOOTSTRAP_REGISTRY_IP", "IORI_BOOTSTRAP_REGISTRY_CA"},
+            "unexpected Kind Helm image value inventory")
+
+    pins = {}
+    references = set()
+
+    def add(role, image):
+        reference, _, digest = image.partition("@")
+        require(re.fullmatch(KIND_IMAGE_DIGEST, digest) and role not in pins and reference not in references,
+                "invalid or duplicate Kind image role or pull reference")
+        pins[role] = image
+        references.add(reference)
+
+    for variable, name in KIND_RELEASE_IMAGES.items():
+        digest = component_digest(name)
+        image = f"docker.io/prorobotech/{name}@{digest}"
+        require(table[variable] == f"iori/{name}@{digest}" and helm[variable] == image,
+                f"Kind Helm image differs from the checked release component: {name}")
+        add(name, image)
+    for variable, name in packaged.items():
+        require(table[variable] == helm[variable] == component_digest(name),
+                f"Kind Helm digest differs from the checked release component: {name}")
+    for variable, repository in mirrored.items():
+        name, _, digest = table[variable].partition("@")
+        image = f"{registry}/{repository}@{digest}"
+        require(name == repository and helm[variable] == image, f"conflicting Kind registry image: {repository}")
+        if variable == "KANAME_IMAGE":
+            evidence = site_asset("deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest")
+            require(evidence.decode("ascii").strip() == digest, "Kind Kaname image differs from checked OCI digest")
+        add(repository.removeprefix("iori/"), image)
+
+    alpine = one_inline(document, "iori/imports/alpine")
+    source = site_asset("scripts/build-kind-kaname-oci.py").decode("utf-8")
+    require(re.findall(r'^ALPINE_MANIFEST_DIGEST = "(' + KIND_IMAGE_DIGEST + r')"$', source, re.MULTILINE)
+            == [alpine.removeprefix("iori/imports/alpine@")] and alpine.startswith("iori/imports/alpine@"),
+            "Kind Alpine image differs from checked build input")
+    add("alpine", f"{registry}/{alpine}")
+
+    vector = one_inline(document, "docker.io/timberio/vector")
+    template = site_asset("deploy/observability/templates/vector.yaml").decode("utf-8")
+    require(re.fullmatch(r"docker\.io/timberio/vector:" + KIND_IMAGE_TAG + "@" + KIND_IMAGE_DIGEST, vector)
+            and re.findall(r"^ +image: (\S+)$", template, re.MULTILINE) == [vector],
+            "Kind Vector image differs from checked DaemonSet")
+    add("vector", vector)
+
+    for role, image in kind_upstream_image_pins(document, registry, site_asset, sums):
+        add(role, image)
+    return pins
+
+
 def release_manifest(package):
     raw = (package / "release.json").read_bytes()
     sums = (package / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     require([line for line in sums if line.endswith("  release.json")] ==
             [hashlib.sha256(raw).hexdigest() + "  release.json"], "unexpected release.json checksum")
     return console_json_object(raw)
+
+
+@dataclass(frozen=True)
+class InstalledWorkload:
+    containers: dict
+    init: dict | None = None
+    sidecars: tuple = ()
+    replicas: int = 1
+    kind: str = "Deployment"
+    generated_by: str = ""
+
+
+def platform_image_plan():
+    """Expected image roles after admission on the single-node Kind profile."""
+    def database(role, replicas):
+        return InstalledWorkload({"postgres": role}, {"bootstrap-controller": "cnpg-generated-bootstrap",
+                                                      "bootstrap-instance": role}, replicas=replicas, kind="Cluster")
+
+    bao, adapter = "openbao-agent-envoy", "iori-adapter"
+    proxy = InstalledWorkload({"envoy": "envoy-dataplane", "shutdown-manager": "iori-envoy-gateway"},
+                              generated_by="GatewayClass")
+    return {
+        "prt-cert-manager": {
+            "cert-manager": InstalledWorkload({"cert-manager-controller": "cert-manager-controller"}),
+            "cert-manager-cainjector": InstalledWorkload({"cert-manager-cainjector": "cert-manager-cainjector"}),
+            "cert-manager-webhook": InstalledWorkload({"cert-manager-webhook": "cert-manager-webhook"}),
+        },
+        "prt-trust-manager": {"trust-manager": InstalledWorkload({"trust-manager": "trust-manager"})},
+        "prt-openbao": {
+            "openbao": InstalledWorkload({"openbao": bao, "openbao-tls": adapter},
+                                         {"install-openbao-hook": adapter, "prepare-openbao-tls": adapter}, kind="StatefulSet"),
+            "openbao-platform-controller": InstalledWorkload({"openbao-database-v2-agent": bao}, {"controller": adapter},
+                                                             sidecars=("controller",)),
+            "iori-managed-https-issuer-owner": InstalledWorkload({"issuer": adapter}),
+        },
+        "prt-cnpg": {
+            "cnpg": InstalledWorkload({"manager": "cnpg-generated-bootstrap"}),
+            "iori-cnpg-qualification-capture": InstalledWorkload({"audit": adapter}),
+        },
+        "prt-zot": {
+            "zot": InstalledWorkload({"zot": "zot-registry"}, kind="StatefulSet"),
+            "iori-kind-zot-trust": InstalledWorkload({"publish": adapter}, kind="DaemonSet"),
+        },
+        "prt-envoy": {
+            "envoy-gateway": InstalledWorkload({"envoy-gateway": "iori-envoy-gateway"}, {"openbao-agent": bao}),
+            "envoy-prt-envoy-public-gw": proxy,
+            "envoy-prt-iori-internal-gw": proxy,
+        },
+        "prt-observability": {
+            "iori-victoria-operator": InstalledWorkload({"operator": "victoria-operator"}),
+            "iori-observability-managed-vector": InstalledWorkload({"vector": "vector"}, kind="DaemonSet"),
+            "vlsingle-iori-observability": InstalledWorkload({"vlsingle": "victoria-logs"}, generated_by="VLSingle"),
+            "vmsingle-iori-observability": InstalledWorkload({"vmsingle": "victoria-metrics"}, generated_by="VMSingle"),
+            "vmagent-iori-observability": InstalledWorkload(
+                {"vmagent": "vmagent", "config-reloader": "vmagent-reloader"},
+                {"config-init": "vmagent-reloader"}, generated_by="VMAgent"),
+        },
+        "prt-kyverno": {
+            "kyverno-admission-controller": InstalledWorkload({"kyverno": "kyverno-admission"},
+                                                             {"install-iori-registry-helper": "iori-admin"}),
+            **{f"kyverno-{name}-controller": InstalledWorkload({"controller": f"kyverno-{name}"})
+               for name in ("background", "cleanup", "reports")},
+        },
+        "prt-kaname": {
+            "kaname-postgres": database("cnpg-kaname-postgresql", 1),
+            "kaname": InstalledWorkload({"kaname": "kaname"}, {"openbao-private-agent": bao, "migrate": "kaname",
+                                         "publish-model": "kaname"}, sidecars=("openbao-private-agent",)),
+            "kaname-mailbox": InstalledWorkload({"mailbox": "kaname-mailbox"}, kind="StatefulSet"),
+        },
+        "prt-oci-publish": {"application-publisher": InstalledWorkload({"application-publisher": adapter})},
+        "prt-iori": {
+            "iori-postgres": database("cnpg-iori-postgresql", 2),
+            "iori-acl-controller": InstalledWorkload({"iori-vault-projection-owner": "iori-vault-projection-owner"}),
+            "iori-admin": InstalledWorkload({"iori-admin": "iori-admin"}, {"prepare-user-workspace": "iori-admin"}, kind="StatefulSet"),
+            "iori-api": InstalledWorkload({"iori-api": "iori-api", "iori-infrastructure-controller": "iori-api"},
+                                          {"openbao-agent": bao, "iori-migrate": "iori-api"}, replicas=2),
+            "iori-controller": InstalledWorkload({"iori-controller": "iori-controller"}, {"openbao-agent": bao}),
+            "iori-gateway": InstalledWorkload({"iori-gateway": adapter}, kind="StatefulSet", replicas=2),
+            "iori-openbao-binding-lease": InstalledWorkload({"iori-openbao-binding-lease": adapter}, {"openbao-d5-key-agent": bao}),
+            "iori-proxy": InstalledWorkload({"iori-proxy": adapter}, {"openbao-agent": bao, "openbao-v2-proof-agent": bao}),
+        },
+    }
+
+
+def image_inventory_owner(obj, by_uid):
+    parents = [ref for ref in obj["metadata"].get("ownerReferences", []) if ref.get("controller") is True]
+    require(len(parents) == 1, "expected one controlling owner for the installed workload")
+    ref = parents[0]
+    parent = by_uid.get(ref.get("uid"))
+    require(parent and ref.get("kind") == parent["kind"] and ref.get("apiVersion") == parent["apiVersion"]
+            and parent["metadata"]["name"] == ref.get("name"), "installed workload owner UID or name differs")
+    return parent
+
+
+def verify_container_images(pod, workload, pins, location):
+    """Use imageID for the running manifest. The CRI image field may contain only a config digest."""
+    spec, status = pod["spec"], pod["status"]
+    require(status.get("phase") == "Running" and not spec.get("ephemeralContainers")
+            and not status.get("ephemeralContainerStatuses")
+            and [c.get("status") for c in status.get("conditions", []) if c.get("type") == "Ready"] == ["True"],
+            f"{location} needs a ready Pod without ephemeral containers")
+    evidence = {}
+    for key, states, images in (("initContainers", "initContainerStatuses", workload.init or {}),
+                                ("containers", "containerStatuses", workload.containers)):
+        containers, observed = spec.get(key, []), status.get(states, [])
+        require(len(containers) == len(observed) == len(images)
+                and {c.get("name") for c in containers} == {c.get("name") for c in observed} == images.keys(),
+                f"{location} has a different {key} inventory")
+        by_name = {c["name"]: c for c in observed}
+        for container in containers:
+            name = container["name"]
+            image = pins.get(images[name])
+            current = by_name[name]
+            require(image and container.get("image") == image, f"{location}/{name} differs from the packaged image")
+            repository, digest = image.split("@")
+            # Containerd drops a tag from a tag@digest reference. Keep registry ports intact.
+            host, leaf = repository.rsplit("/", 1)
+            canonical = f"{host}/{leaf.split(':', 1)[0]}@{digest}"
+            actual = current.get("imageID")
+            require(isinstance(actual, str) and actual.removeprefix("docker-pullable://") in (image, canonical),
+                    f"{location}/{name} runtime manifest differs from the package")
+            running = key == "containers" or name in workload.sidecars
+            state = current.get("state", {})
+            expected = "running" if running else "terminated"
+            require(container.get("restartPolicy") == ("Always" if name in workload.sidecars else None)
+                    and current.get("ready") is True and set(state) == {expected}
+                    and isinstance(state[expected], dict)
+                    and (running or state["terminated"].get("exitCode") == 0),
+                    f"{location}/{name} is not in its expected state")
+            evidence[f"{key}/{name}"] = canonical
+    return evidence
+
+
+def check_image_namespace(namespace, items, plan, pins):
+    """Resolve Pod → ReplicaSet → Deployment and direct operator ownership by UID."""
+    by_uid, workloads, seen, report = {}, {}, set(), []
+    for obj in items:
+        kind, meta = obj.get("kind"), obj.get("metadata", {})
+        version = {"Pod": "v1", "Cluster": "postgresql.cnpg.io/v1"}.get(kind, "apps/v1")
+        name = meta.get("name")
+        require(catalog_id(name, r"[a-z0-9][a-z0-9.-]*") and kind in
+                {"Pod", "ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Cluster"},
+                f"invalid workload inventory in {namespace}")
+        installed_object(obj, version, kind, namespace, name)
+        require(meta["uid"] not in by_uid and (kind, name) not in seen, f"duplicate object in {namespace}")
+        by_uid[meta["uid"]] = obj
+        seen.add((kind, name))
+        if kind in ("Pod", "ReplicaSet"):
+            continue
+        slot = re.sub(r"-[0-9a-f]{8}$", "", name) if namespace == "prt-envoy" and name.startswith("envoy-prt-") else name
+        expected = plan.get(slot)
+        require(expected and kind == expected.kind and slot not in workloads, f"unexpected workload in {namespace}")
+        if expected.generated_by:
+            envoy = expected.generated_by == "GatewayClass"
+            refs = meta.get("ownerReferences", [])
+            api = ("gateway.networking.k8s.io/v1" if envoy else "operator.victoriametrics.com/" +
+                   ("v1" if expected.generated_by == "VLSingle" else "v1beta1"))
+            require(len(refs) == 1 and refs[0].get("kind") == expected.generated_by
+                    and refs[0].get("apiVersion") == api and (envoy or refs[0].get("controller") is True)
+                    and refs[0].get("name") == ("envoy" if envoy else "iori-observability")
+                    and managed_https_uid(refs[0].get("uid"))
+                    and (not envoy or re.fullmatch(re.escape(slot) + r"-[0-9a-f]{8}", name)),
+                    f"{namespace}/{slot} has an unexpected operator owner")
+        else:
+            installed_object(obj, version, kind, namespace, name, RELEASES[namespace][0])
+        spec, status = obj["spec"], obj["status"]
+        if kind == "Cluster":
+            desired, ready = spec.get("instances"), status.get("readyInstances")
+        elif kind == "DaemonSet":
+            desired, ready = status.get("desiredNumberScheduled"), status.get("numberReady")
+        else:
+            desired, ready = spec.get("replicas"), status.get("readyReplicas")
+        if kind != "Cluster":
+            require(type(meta.get("generation")) is int and status.get("observedGeneration") == meta["generation"],
+                    f"{namespace}/{slot} has a pending generation")
+        require(type(desired) is int and type(ready) is int and desired == ready == expected.replicas,
+                f"{namespace}/{slot} is missing expected replicas")
+        workloads[slot] = meta["uid"]
+    require(workloads.keys() == plan.keys(), f"missing platform workloads in {namespace}")
+
+    owners = {value: slot for slot, value in workloads.items() if plan[slot].kind != "Deployment"}
+    for obj in items:
+        if obj["kind"] != "ReplicaSet":
+            continue
+        parent = image_inventory_owner(obj, by_uid)
+        require(parent["kind"] == "Deployment", f"unrecognized ReplicaSet owner in {namespace}")
+        if obj["spec"].get("replicas") == 0:
+            continue
+        slot = next((key for key, uid in workloads.items() if uid == parent["metadata"]["uid"]), None)
+        require(slot and slot not in owners.values()
+                and obj["spec"].get("replicas") == obj["status"].get("readyReplicas") == plan[slot].replicas,
+                f"unexpected active ReplicaSet in {namespace}")
+        owners[obj["metadata"]["uid"]] = slot
+
+    replicas = {key: 0 for key in plan}
+    for pod in items:
+        if pod["kind"] != "Pod":
+            continue
+        owner = image_inventory_owner(pod, by_uid)
+        slot = owners.get(owner["metadata"]["uid"])
+        require(slot, f"Pod has no active platform owner in {namespace}")
+        replicas[slot] += 1
+        meta = pod["metadata"]
+        if plan[slot].generated_by == "GatewayClass":
+            labels = meta.get("labels", {})
+            require(slot == "envoy-{}-{}".format(labels.get("gateway.envoyproxy.io/owning-gateway-namespace"),
+                                                 labels.get("gateway.envoyproxy.io/owning-gateway-name")),
+                    f"unexpected Envoy gateway in {namespace}")
+        images = verify_container_images(pod, plan[slot], pins, f"{namespace}/{slot}")
+        report.append({"namespace": namespace, "owner": slot, "ownerUID": workloads[slot],
+                       "pod": meta["name"], "podUID": meta["uid"], "images": images})
+    require(all(replicas[key] == workload.replicas for key, workload in plan.items()),
+            f"Pod count differs from the platform profile in {namespace}")
+    return report
+
+
+def verify_platform_images(read, package, registry, revision):
+    def cluster_uid():
+        obj = read("get", "namespace", "kube-system")
+        meta = obj.get("metadata", {})
+        require(obj.get("kind") == "Namespace" and obj.get("apiVersion") == "v1"
+                and meta.get("name") == "kube-system" and not meta.get("deletionTimestamp")
+                and managed_https_uid(meta.get("uid")), "invalid Kind cluster identity")
+        return meta["uid"]
+
+    plan = platform_image_plan()
+    require(plan.keys() == RELEASES.keys(), "incomplete platform image profile")
+    pins = installed_image_pins(package, registry)
+    uid = cluster_uid()
+    report = []
+    for namespace, workloads in sorted(plan.items()):
+        resources = "pods,replicasets.apps,deployments.apps,daemonsets.apps,statefulsets.apps"
+        if any(workload.kind == "Cluster" for workload in workloads.values()):
+            resources += ",clusters.postgresql.cnpg.io"
+        items = read("-n", namespace, "get", resources).get("items")
+        require(isinstance(items, list), f"missing image inventory in {namespace}")
+        report.extend(check_image_namespace(namespace, items, workloads, pins))
+    require(cluster_uid() == uid, "Kind cluster changed during the platform image check")
+    evidence = {"sourceRevision": revision, "kubeSystemUID": uid,
+                "pods": sorted(report, key=lambda p: (p["namespace"], p["pod"]))}
+    print("CHECK installed platform images", json.dumps(evidence, sort_keys=True, separators=(",", ":")), flush=True)
 
 
 def verify_console_candidate(read, client, registry):
@@ -3828,6 +4366,11 @@ class Acceptance:
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
         require(len(releases) == len(RELEASES) == 11 and actual == expected, "expected release inventory is not deployed")
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
+        if scenario == "platform-images":
+            self.phase("verify platform workload owners and running manifests before Helm tests")
+            revision, _ = verify_console_candidate(self.read_kube, client, registry)
+            verify_platform_images(self.read_kube, client.parent.parent, registry, revision)
+            return
         self.phase("verify controller-owned OpenBao and Kaname records and the absence of setup Jobs")
         self.verify_controller_state()
         self.phase("verify the Kaname federation reservation and controller binding")
@@ -6984,8 +7527,9 @@ def arguments():
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
     parser.add_argument("--notes-source", metavar="IMAGE",
                         help="test a pinned Notes image with notes, or append it after the packaged Notes trial in all")
-    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
-                        default="worker", help="one trial, or all ten standard trials in order plus an optional project build")
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO,
+                                              "platform-images", "all"), default="worker",
+                        help="platform-images before Helm tests, one user trial, or all standard trials")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")
@@ -7005,6 +7549,8 @@ def arguments():
     client = package / "bin" / "iori"
     require((package / "SHA256SUMS").is_file() and client.is_file() and client.resolve() == client
             and os.access(client, os.X_OK), "--package must contain its executable bin/iori and SHA256SUMS")
+    require(args.scenario != "platform-images" or not args.managed_https_route,
+            "platform-images requires a new installation before customer routes")
     for route in args.managed_https_route:
         managed_https_address(route)
     if args.notes_source is not None:

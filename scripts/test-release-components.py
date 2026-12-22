@@ -7182,6 +7182,18 @@ class ReleaseComponentsV82Test(ReleaseComponentsFixture):
 
 
 class ReleaseComponentsV83Test(ReleaseComponentsFixture):
+    def test_running_image_check_precedes_all_helm_tests(self):
+        book = (self.bundle / KIND_RUNBOOK).read_text()
+        preflight, = (line for line in book.splitlines(True) if line.endswith(" --scenario platform-images\n"))
+        first_hook, = (line for line in book.splitlines(True) if "/helm_service_checks.py\" --accept " in line)
+        self.assertLess(book.rindex("helm install --create-namespace --wait"), book.index(preflight))
+        self.assertLess(book.index(preflight), book.index(first_hook))
+        original = book.replace(preflight, "")
+        for altered in (original, original.replace(first_hook, first_hook + preflight), book.replace(preflight, preflight * 2)):
+            self.replace_site_asset(KIND_RUNBOOK, altered.encode())
+            self.update_bundle()
+            self.assertNotEqual(self.verify().returncode, 0)
+
     def test_only_the_iori_chart_changes_and_carries_the_pinned_journal(self):
         self.assertEqual(self.metadata["version"], 83)
         charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]

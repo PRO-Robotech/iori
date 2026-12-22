@@ -1171,6 +1171,200 @@ class PublicGatewayTest(unittest.TestCase):
                     acceptance.verify_public_gateway(self.runner)
 
 
+class InstalledImagePinsTest(unittest.TestCase):
+    registry = "192.0.2.17:5443"
+    guide = "docs/deployment/openbao-kind.md"
+    manifest_media_type = "application/vnd.oci.image.manifest.v1+json"
+
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.package = Path(scratch.name)
+        self.assets = {}
+        self.expected = {}
+        self.release = {
+            "artifact": "iori-release-components",
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "components": {},
+        }
+        self.table = []
+        self.helm = [
+            "IORI_BOOTSTRAP_REGISTRY_IP=192.0.2.17",
+            "IORI_BOOTSTRAP_REGISTRY=" + self.registry,
+            "IORI_BOOTSTRAP_REGISTRY_CA=../../ca.crt",
+        ]
+        for variable, name in acceptance.KIND_RELEASE_IMAGES.items():
+            digest = self.component(name)
+            image = self.expect(name, "docker.io/prorobotech/" + name, digest)
+            self.table.append(f"| `{variable}` | `iori/{name}@{digest}` |")
+            self.helm.append(f"{variable}={image}")
+        for variable, name in (("IORI_CARRIER_DIGEST", "iori-launch-init"), ("IORI_NOTES_DIGEST", "iori-notes")):
+            digest = self.component(name)
+            self.table.append(f"| `{variable}` | `{digest}` |")
+            self.helm.append(f"{variable}={digest}")
+        for variable, name in (("KANAME_IMAGE", "kaname"), ("IORI_ENVOY_GATEWAY_IMAGE", "iori-envoy-gateway")):
+            digest = self.digest(name.encode())
+            image = self.expect(name, f"{self.registry}/iori/{name}", digest)
+            self.table.append(f"| `{variable}` | `iori/{name}@{digest}` |")
+            self.helm.append(f"{variable}={image}")
+        self.assets["deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest"] = self.digest(b"kaname").encode()
+
+        alpine = self.digest(b"alpine")
+        self.expect("alpine", self.registry + "/iori/imports/alpine", alpine)
+        self.assets["scripts/build-kind-kaname-oci.py"] = f'ALPINE_MANIFEST_DIGEST = "{alpine}"\n'.encode()
+        vector = self.expect("vector", "docker.io/timberio/vector:0.63.0-debian", self.digest(b"vector"))
+        self.assets["deploy/observability/templates/vector.yaml"] = f"          image: {vector}\n".encode()
+        self.provider_rows = []
+        for role, prefix in acceptance.KIND_PROVIDER_IMAGE_SOURCES.items():
+            source = prefix + "2-example"
+            child = self.digest(role.encode())
+            path = self.upstream(role + ".json")
+            index = self.write_index(path, child)
+            self.expect(role, f"{self.registry}/iori/upstream/{source}", child)
+            self.provider_rows.append(f"| `{source}` | {index} | `iori/upstream/{source}@{child}` |")
+
+        self.upstream_rows = []
+        for role, (prefix, mode) in acceptance.KIND_UPSTREAM_IMAGE_SOURCES.items():
+            source = prefix + "v1.2.3" if prefix.endswith(":") else prefix
+            path = self.upstream(role + ".manifest.json")
+            raw = json.dumps({"mediaType": self.manifest_media_type, "fixture": role}).encode()
+            self.assets[path] = raw
+            manifest = self.link(path, self.digest(raw))
+            index_path = self.upstream(role + ".index.json")
+            index = "—" if mode == "single-manifest" else self.write_index(index_path, self.digest(raw), len(raw))
+            published = path
+            if mode == "oci":
+                published = self.upstream(role + ".oci.json")
+                self.assets[published] = raw + b"\n"
+            if mode == "direct-index":
+                published = index_path
+            prefix = "" if mode.startswith("direct-") else self.registry + "/iori/upstream/"
+            image = self.expect(role, prefix + source, self.digest(self.assets[published]))
+            self.upstream_rows.append(f"| `{source}` | {index} | {manifest} | {self.link(published, image)} |")
+        self.runbook = (
+            "<!-- package:inputs -->\n"
+            + acceptance.KIND_IMAGE_VARIABLES_HEADER + "\n|---|---|\n" + "\n".join(self.table) + "\n\n"
+            + "<!-- package:helm-values -->\n\n```text\n" + "\n".join(self.helm) + "\n```\n<!-- /package:helm-values -->\n\n"
+            + f"Alpine: `iori/imports/alpine@{alpine}`\nVector: `{vector}`\n\n"
+            + acceptance.KIND_PROVIDER_IMAGES_HEADER + "\n|---|---|---|\n" + "\n".join(self.provider_rows) + "\n\n"
+            + acceptance.KIND_UPSTREAM_IMAGES_HEADER + "\n|---|---|---|---|\n" + "\n".join(self.upstream_rows) + "\n\n"
+            + "<!-- package:end -->\n"
+        )
+        self.seal(self.runbook)
+
+    @staticmethod
+    def digest(raw):
+        return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    @staticmethod
+    def link(path, label):
+        return f"[`{label}`](../../{path})"
+
+    @staticmethod
+    def upstream(name):
+        return "deploy/kind-mvp/prerequisites/upstream/" + name
+
+    def expect(self, role, reference, digest):
+        image = f"{reference}@{digest}"
+        self.expected[role] = image
+        return image
+
+    def write_index(self, path, digest, size=1):
+        descriptor = {"mediaType": self.manifest_media_type, "size": size, "digest": digest,
+                      "platform": {"architecture": "amd64", "os": "linux"}}
+        raw = json.dumps({"manifests": [descriptor, {**descriptor, "platform": {"os": "linux", "architecture": "arm64"}}]}).encode()
+        self.assets[path] = raw
+        return self.link(path, self.digest(raw))
+
+    def component(self, name):
+        path = "oci/" + name
+        digest = self.digest(name.encode())
+        self.write_index(path + "/index.json", digest)
+        self.release["components"][name] = {"path": path, "digest": digest}
+        return digest
+
+    def seal(self, guide):
+        self.assets[self.guide] = guide.encode()
+        asset_hashes = {name: {"path": name, "sha256": self.digest(raw).removeprefix("sha256:")}
+                        for name, raw in self.assets.items() if not name.startswith("oci/")}
+        release = json.dumps({**self.release, "siteAssets": asset_hashes}).encode()
+        checksums = []
+        for name, raw in {**self.assets, "release.json": release}.items():
+            path = self.package / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            checksums.append(self.digest(raw).removeprefix("sha256:") + "  " + name)
+        (self.package / "SHA256SUMS").write_text("\n".join(checksums) + "\n")
+
+    def test_binds_all_canonical_pull_references(self):
+        pins = acceptance.installed_image_pins(self.package, self.registry)
+        self.assertEqual(pins, self.expected)
+        self.assertEqual(len(pins), 39)
+        self.assertEqual(sum(image.startswith(self.registry + "/") for image in pins.values()), 29)
+        pg16 = pins["cnpg-kaname-postgresql"].partition("@")
+        pg18 = pins["cnpg-iori-postgresql"].partition("@")
+        self.assertEqual(pg16[0], f"{self.registry}/iori/upstream/ghcr.io/cloudnative-pg/postgresql:16.2-example")
+        self.assertEqual(pg18[0], f"{self.registry}/iori/upstream/ghcr.io/cloudnative-pg/postgresql:18.2-example")
+        self.assertNotEqual(pg16[2], pg18[2])
+        self.assertEqual(pins["vmagent-reloader"].partition("@")[0], "docker.io/victoriametrics/operator")
+        self.assertEqual(pins["victoria-operator"].partition("@")[0],
+                         f"{self.registry}/iori/upstream/docker.io/victoriametrics/operator:v1.2.3")
+        self.assertEqual(pins["kyverno-tests"].partition("@")[0], "ghcr.io/kyverno/readiness-checker:v1.2.3")
+
+    def test_requires_the_exact_explicit_ipv4_registry(self):
+        for registry in ("registry.example:5443", "192.0.2.17", "192.0.2.17:05443", "192.0.2.17:65536",
+                         "192.0.2.18:5443", "192.0.2.17:5444"):
+            with self.subTest(registry=registry), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.installed_image_pins(self.package, registry)
+
+    def test_rejects_indirect_tampered_missing_and_duplicate_package_evidence(self):
+        path = self.package / self.guide
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "checksum"):
+            acceptance.installed_image_pins(self.package, self.registry)
+        path.unlink()
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "missing or indirect"):
+            acceptance.installed_image_pins(self.package, self.registry)
+        path.with_name("copy.md").write_bytes(original)
+        path.symlink_to("copy.md")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "missing or indirect"):
+            acceptance.installed_image_pins(self.package, self.registry)
+        path.unlink()
+        path.write_bytes(original)
+        sums = self.package / "SHA256SUMS"
+        sums.write_text(sums.read_text() + self.digest(original).removeprefix("sha256:") + "  ./" + self.guide + "\n")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "duplicate"):
+            acceptance.installed_image_pins(self.package, self.registry)
+
+    def test_rejects_conflicting_and_missing_pins_even_when_the_guide_is_checksummed(self):
+        upstream = next(row for row in self.upstream_rows if "kube-apiserver:" in row)
+        iam = "iori-api"
+        altered = self.expected[iam].replace("docker.io", self.registry)
+        provider = self.provider_rows[0]
+        wrong_provider = provider.replace("postgresql:16.", "postgresql:18.")
+        for old, new, message in (
+            (upstream + "\n", "", "incomplete Kind upstream"),
+            (upstream, upstream + "\n" + upstream, "duplicate Kind upstream"),
+            (provider, wrong_provider, "unexpected Kind upstream source"),
+            (provider, provider[:provider.rfind("@")] + "@" + self.digest(b"wrong") + "` |", "checked index"),
+            (self.expected[iam], altered, "checked release component"),
+            (self.expected[iam], self.expected[iam] + "\nIORI_API_IMAGE=" + self.expected[iam], "duplicate Kind Helm"),
+            (self.expected["vector"],
+             self.expected["vector"].replace("0.63.0", "0.64.0"), "checked DaemonSet"),
+        ):
+            with self.subTest(message=message):
+                self.seal(self.runbook.replace(old, new, 1))
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, message):
+                    acceptance.installed_image_pins(self.package, self.registry)
+
+    def test_release_component_cannot_disagree_with_its_oci_index(self):
+        self.release["components"]["iori-api"]["digest"] = self.digest(b"other OCI component")
+        self.seal(self.runbook)
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "checked OCI index"):
+            acceptance.installed_image_pins(self.package, self.registry)
+
+
 class ConsoleCandidateTest(unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
@@ -7169,6 +7363,163 @@ class AcceptanceInputTest(unittest.TestCase):
             self.assertEqual(acceptance.main(), 1)
         self.assertIn("FAIL arguments", stderr.getvalue())
         self.assertNotIn("private-input", stderr.getvalue())
+
+
+class PlatformImagesTest(unittest.TestCase):
+    namespace = "prt-iori"
+    tag = "registry.test:5050/iori/test:v2"
+    digest = "sha256:" + "1" * 64
+    image = tag + "@" + digest
+    canonical = "registry.test:5050/iori/test@" + digest
+
+    def setUp(self):
+        self.pins = {"test": self.image}
+        self.plan = {"owner": acceptance.InstalledWorkload(
+            {"server": "test"}, {"migrate": "test", "agent": "test"}, sidecars=("agent",), replicas=2)}
+        self.items = []
+
+        def add(kind, name, parent=None):
+            uid = "e2c2256a-883f-4046-a91f-%012d" % (len(self.items) + 1)
+            meta = {"name": name, "namespace": self.namespace, "uid": uid, "generation": 1}
+            if parent is not None:
+                meta["ownerReferences"] = [{"apiVersion": "apps/v1", "kind": parent["kind"], "controller": True,
+                                            "name": parent["metadata"]["name"], "uid": parent["metadata"]["uid"]}]
+            else:
+                meta.update(labels={"app.kubernetes.io/managed-by": "Helm"},
+                            annotations={"meta.helm.sh/release-namespace": self.namespace, "meta.helm.sh/release-name": "iori"})
+            obj = {"apiVersion": "v1" if kind == "Pod" else "apps/v1", "kind": kind, "metadata": meta,
+                   "spec": {"replicas": 2}, "status": {"readyReplicas": 2, "observedGeneration": 1}}
+            self.items.append(obj)
+            return obj
+
+        self.deployment = add("Deployment", "owner")
+        self.rs = add("ReplicaSet", "owner-current", self.deployment)
+        for name in ("first", "last"):
+            pod = add("Pod", name, self.rs)
+            pod["spec"] = {"containers": [{"name": "server", "image": self.image}],
+                           "initContainers": [{"name": "migrate", "image": self.image},
+                                              {"name": "agent", "image": self.image, "restartPolicy": "Always"}]}
+            pod["status"] = {
+                "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{"name": "server", "imageID": "docker-pullable://" + self.canonical,
+                                       "ready": True, "state": {"running": {}}}],
+                "initContainerStatuses": [
+                    {"name": "agent", "imageID": self.image, "ready": True, "state": {"running": {}}},
+                    {"name": "migrate", "imageID": self.canonical, "ready": True, "state": {"terminated": {"exitCode": 0}}},
+                ],
+            }
+        self.pod = self.items[-1]
+
+    def check(self):
+        return acceptance.check_image_namespace(self.namespace, self.items, self.plan, self.pins)
+
+    def test_every_replica_reports_exact_runtime_images_by_name(self):
+        rows = self.check()
+        self.assertEqual([row["pod"] for row in rows], ["first", "last"])
+        for row in rows:
+            self.assertEqual(row["images"], {name: self.canonical for name in
+                                              ("containers/server", "initContainers/agent", "initContainers/migrate")})
+
+    def test_runtime_requires_the_repository_and_manifest_digest(self):
+        for bad in (None, "", self.digest, "containerd://" + self.digest, self.canonical.replace("5050", "80"),
+                    self.image.replace("/test:", "/other:"), self.canonical[:-1] + "2"):
+            with self.subTest(bad=bad), self.assertRaises(acceptance.AcceptanceFailure):
+                self.pod["status"]["initContainerStatuses"][1]["imageID"] = bad
+                self.check()
+
+    def test_no_partial_or_extra_inventory(self):
+        for case in ("ephemeral", "container", "wrong tag", "duplicate", "old owner", "old replica set", "wrong release",
+                     "fewer pods", "wrong count", "partial rollout", "generation", "terminating", "failed init",
+                     "stopped sidecar", "unready"):
+            with self.subTest(case=case), self.assertRaises(acceptance.AcceptanceFailure):
+                self.setUp()
+                spec, status = self.pod["spec"], self.pod["status"]
+                if case == "ephemeral":
+                    spec["ephemeralContainers"] = [{"name": "debug"}]
+                elif case == "container":
+                    spec["containers"].append({"name": "other", "image": self.image})
+                elif case == "wrong tag":
+                    spec["containers"][0]["image"] = self.canonical
+                elif case == "duplicate":
+                    status["initContainerStatuses"][1]["name"] = "agent"
+                elif case == "old owner":
+                    self.rs["metadata"]["ownerReferences"][0]["uid"] = self.pod["metadata"]["uid"]
+                elif case == "old replica set":
+                    self.pod["metadata"]["ownerReferences"][0]["uid"] = self.deployment["metadata"]["uid"]
+                elif case == "wrong release":
+                    self.deployment["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other"
+                elif case == "fewer pods":
+                    self.items.pop()
+                elif case == "wrong count":
+                    self.deployment["spec"]["replicas"] = 1
+                elif case == "partial rollout":
+                    self.rs["status"]["readyReplicas"] = 1
+                elif case == "generation":
+                    self.deployment["metadata"]["generation"] += 1
+                elif case == "terminating":
+                    self.pod["metadata"]["deletionTimestamp"] = "2026-12-22T00:00:00Z"
+                elif case == "failed init":
+                    status["initContainerStatuses"][1]["state"]["terminated"]["exitCode"] = 1
+                elif case == "stopped sidecar":
+                    status["initContainerStatuses"][0]["state"] = {"terminated": {"exitCode": 0}}
+                elif case == "unready":
+                    status["conditions"][0]["status"] = "False"
+                self.check()
+
+    def test_profile_covers_every_release_and_effective_image_role(self):
+        plan = acceptance.platform_image_plan()
+        self.assertEqual(plan.keys(), acceptance.RELEASES.keys())
+        owners = [workload for namespace in plan.values() for workload in namespace.values()]
+        self.assertEqual(len(owners), 35)
+        self.assertEqual(sum(w.replicas for w in owners), 38)
+        self.assertEqual(sum((len(w.containers) + len(w.init or {})) * w.replicas for w in owners), 68)
+        roles = {role for w in owners for role in (*w.containers.values(), *(w.init or {}).values())}
+        providers = set(acceptance.KIND_PROVIDER_IMAGE_SOURCES) - {"kyverno-pre"}
+        upstream = set(acceptance.KIND_UPSTREAM_IMAGE_SOURCES) - {
+            "kube-apiserver", "kube-controller-manager", "kube-scheduler", "etcd", "kube-proxy", "coredns",
+            "cert-manager-startupapicheck", "kyverno-tests",
+        }
+        packaged = set(acceptance.KIND_RELEASE_IMAGES.values()) - {"iori-wal-owner"}
+        self.assertEqual(roles, providers | upstream | packaged | {"kaname", "iori-envoy-gateway", "vector"})
+
+    def test_no_report_across_different_cluster_lifetimes(self):
+        def cluster(suffix):
+            return {"kind": "Namespace", "apiVersion": "v1",
+                    "metadata": {"name": "kube-system", "uid": "e2c2256a-883f-4046-a91f-%012d" % suffix}}
+
+        for changed in (True, False):
+            read = Mock(side_effect=[cluster(1), {"items": self.items}, cluster(2 if changed else 1)])
+            output = io.StringIO()
+            with (self.subTest(changed=changed), patch.object(acceptance, "RELEASES", {self.namespace: ("iori",)}),
+                  patch.object(acceptance, "platform_image_plan", return_value={self.namespace: self.plan}),
+                  patch.object(acceptance, "installed_image_pins", return_value=self.pins), redirect_stdout(output)):
+                if changed:
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "cluster changed"):
+                        acceptance.verify_platform_images(read, Path("/package"), "192.0.2.1:5050", "a" * 40)
+                    self.assertEqual(output.getvalue(), "")
+                else:
+                    acceptance.verify_platform_images(read, Path("/package"), "192.0.2.1:5050", "a" * 40)
+                    evidence = json.loads(output.getvalue().removeprefix("CHECK installed platform images "))
+                    self.assertEqual(evidence["kubeSystemUID"], cluster(1)["metadata"]["uid"])
+                    self.assertEqual(evidence["sourceRevision"], "a" * 40)
+                    self.assertEqual(len(evidence["pods"]), 2)
+                self.assertEqual(read.call_args_list, [
+                    call("get", "namespace", "kube-system"),
+                    call("-n", self.namespace, "get", "pods,replicasets.apps,deployments.apps,daemonsets.apps,statefulsets.apps"),
+                    call("get", "namespace", "kube-system"),
+                ])
+
+    def test_platform_images_stops_before_registration_or_helm_tests(self):
+        releases = [{"namespace": ns, "name": names[0], "status": "deployed", "revision": 1}
+                    for ns, names in acceptance.RELEASES.items()]
+        runner = acceptance.Acceptance()
+        client = Path("/package/bin/iori")
+        with (patch.object(acceptance, "output", side_effect=[b"kind-iori-rollout\n", json.dumps(releases)]) as output,
+              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
+              patch.object(acceptance, "verify_platform_images") as inventory, redirect_stdout(io.StringIO())):
+            runner.run("kind-iori-rollout", client, "192.0.2.1:5050", "platform-images")
+        self.assertEqual(output.call_count, 2)
+        inventory.assert_called_once_with(runner.read_kube, client.parent.parent, "192.0.2.1:5050", "a" * 40)
 
 
 if __name__ == "__main__":

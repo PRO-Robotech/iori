@@ -306,9 +306,12 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
 ## Приёмка чартов
 
-После последнего install выполните три команды на том же стенде до создания пользовательских маршрутов. Для проверки PKI нужен Python с пакетом `cryptography`, поддерживающим проверку цепочки X.509.
+Сначала сохраните вывод `platform-images` вместе с SHA-256 проверенного пакета. На чистом одноузловом профиле ожидаются 11 релизов, 35 владельцев нагрузок, 38 готовых Pod и 68 контейнеров с учётом init. Проверка читает публичные метаданные владельцев, сравнивает каждую реплику после admission с пинами пакета и проверяет фактический `imageID`. Она не создаёт ресурсы и не читает Secret. Запускайте её до `helm test`, пока в пространствах имён нет тестовых Pod.
+
+После последнего install выполните четыре команды на том же стенде до создания пользовательских маршрутов. Для проверки PKI нужен Python с пакетом `cryptography`, поддерживающим проверку цепочки X.509.
 
 ```sh
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario platform-images
 python3 -IB "$IORI_PACKAGE/deploy/platform/tests/helm_service_checks.py" --accept --kubeconfig "$KUBECONFIG" --kube-context kind-iori-rollout
 helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
 python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout

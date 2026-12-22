@@ -1294,6 +1294,12 @@ def kind_runbook(document, revision, components, version):
             acceptance = [line for line in body.splitlines()
                           if re.match(r"[ \t]*python3[ \t]+.*deploy/iori/tests/accept_openbao_kind\.py", line)]
             expected = [entry + " --scenario all"]
+            # The first v83 archives predate the read-only image check.
+            if version >= 83 and any("--scenario platform-images" in line for line in acceptance):
+                preflight = entry + " --scenario platform-images"
+                if preflight not in acceptance or not body.index(commands[-1]) < body.index(preflight) < body.index(checks[0]):
+                    raise ValueError("verify running Kind images after install and before Helm tests")
+                expected.insert(0, preflight)
         else:
             acceptance = [line for line in body.splitlines() if line.startswith(invocation)]
             expected = [entry + flag for flag in ("", " --scenario web", " --scenario promote", " --scenario catalog")]
