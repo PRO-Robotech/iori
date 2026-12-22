@@ -10,12 +10,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 const (
 	MetricsProofLifetime = 2 * time.Minute
 	metricsRefresh       = 15 * time.Second
+	maxMetricsRetirePage = 16
 )
 
 var metricsTimeLimit = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
@@ -185,27 +187,69 @@ func (r *Registry) recordMetricObservation(digest string, checkedAt, observedAt 
 	return checked(next)
 }
 
-// RevokeMetrics retires the exact route, denies reads using its digest and
-// records when its absence was confirmed. Confirm must verify the deletion of
-// that exact Kubernetes UID and its authority on every attempt.
-func RevokeMetrics(ctx context.Context, store Store, digest, routeUID string, version kubeobserve.ManagedHTTPSRevision, confirm func(context.Context) error) error {
-	return revokeMetrics(ctx, store, digest, routeUID, version, confirm, time.Now)
+// ExpiredMetricsRoutes supplies one digest-ordered page for retirement checks.
+// Entries without metrics observations also need verification after cutover.
+func (r *Registry) ExpiredMetricsRoutes(installationID, clusterID, after string, now time.Time) ([]kubeobserve.ManagedHTTPSAccessLogBinding, error) {
+	at := now.UnixMilli()
+	if !r.writable() || !jwsv1.ValidID(installationID) || !jwsv1.ValidID(clusterID) || (after != "" && !validDigest(after)) ||
+		at <= 0 || at > metricsTimeLimit {
+		return nil, ErrInvalid
+	}
+	var digests []string
+	for digest, route := range r.data.Routes {
+		if digest > after && route.InstallationID == installationID && route.ClusterID == clusterID {
+			if proof, observed := r.data.MetricRoutes[digest]; !observed || at >= proof.expiresAt() {
+				digests = append(digests, digest)
+			}
+		}
+	}
+	slices.Sort(digests)
+	digests = digests[:min(len(digests), maxMetricsRetirePage)]
+	routes := make([]kubeobserve.ManagedHTTPSAccessLogBinding, 0, len(digests))
+	for _, digest := range digests {
+		routes = append(routes, r.data.Routes[digest].binding(digest))
+	}
+	return routes, nil
 }
 
-func revokeMetrics(ctx context.Context, store Store, digest, routeUID string, version kubeobserve.ManagedHTTPSRevision, confirm func(context.Context) error, now func() time.Time) error {
-	if confirm == nil {
+// RevokeMetrics retires the exact binding and records when its absence was
+// confirmed. An already superseded binding retains its historical evidence.
+// Confirm must verify absence at the exact placement before every CAS attempt.
+func RevokeMetrics(ctx context.Context, store Store, binding kubeobserve.ManagedHTTPSAccessLogBinding, confirm func(context.Context) error) error {
+	return revokeMetrics(ctx, store, binding, confirm, time.Now)
+}
+
+func revokeMetrics(ctx context.Context, store Store, binding kubeobserve.ManagedHTTPSAccessLogBinding, confirm func(context.Context) error, now func() time.Time) error {
+	digest, expected := binding.Digest, recordFor(binding)
+	if confirm == nil || !validDigest(digest) || !expected.valid() {
 		return ErrInvalid
 	}
 	return updateRegistry(ctx, store, func(_ kubeobserve.ObservationRegistryRecord, registry *Registry) (*Registry, error) {
-		next, err := registry.retireRoute(digest, routeUID, version, false)
+		if !registry.writable() {
+			return nil, ErrInvalid
+		}
+		if active, found := registry.data.Routes[digest]; found {
+			if active != expected {
+				return nil, ErrStale
+			}
+		} else {
+			at, withdrawn := registry.data.MetricRevoked[digest]
+			if !withdrawn || registry.data.Revoked[digest] != expected.routeStamp {
+				return nil, ErrStale
+			}
+			if at != 0 {
+				return registry, nil
+			}
+			if !registry.data.MetricRoutes[digest].Binding.sameLifetime(expected) {
+				return nil, ErrStale
+			}
+		}
+		next, err := registry.retireRoute(digest, binding.HTTPRoute.UID, binding.Revision, false)
 		if err != nil {
 			return nil, err
 		}
 		if err := confirmObservation(ctx, confirm); err != nil {
 			return nil, err
-		}
-		if next.data.MetricRevoked[digest] != 0 {
-			return next, nil
 		}
 		at := ceilMillis(now())
 		if at <= 0 || at > metricsTimeLimit || at < next.data.MetricRoutes[digest].ObservedAt {
@@ -213,7 +257,7 @@ func revokeMetrics(ctx context.Context, store Store, digest, routeUID string, ve
 		}
 		data := next.data
 		data.setMetricRevoked(digest, at)
-		return checked(data)
+		return &Registry{data: data}, nil
 	})
 }
 

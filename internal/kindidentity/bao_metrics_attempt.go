@@ -28,9 +28,10 @@ const (
 var errMetricsProfile = errors.New("invalid OpenBao metrics attempt profile")
 
 type baoMetricsRegistry struct {
-	role   FoundationRole
-	shards []string
-	policy string
+	role     FoundationRole
+	shards   []string
+	policy   string
+	metadata map[string]string
 }
 
 func configuredMetricsRegistry() (*baoMetricsRegistry, error) {
@@ -72,7 +73,7 @@ func decodeMetricsRegistry(raw []byte, now time.Time) (*baoMetricsRegistry, erro
 	}
 	return &baoMetricsRegistry{
 		role:   FoundationRole{Name: "iori-metrics-attempt-" + generation, Namespace: "prt-iori", ServiceAccount: "iori-proxy"},
-		shards: paths[:], policy: string(policy),
+		shards: paths[:], policy: string(policy), metadata: metricsattempt.ShardMetadata(installation, generation, fenceAt),
 	}, nil
 }
 
@@ -104,11 +105,18 @@ func (r *baoMetricsRegistry) initialize(ctx context.Context, bao baoClient, root
 	if _, err := bao.readKVConfig(ctx, root, baoMetricsConfig); err != nil {
 		return err
 	}
-	if err := bao.call(ctx, http.MethodPost, baoMetricsConfig, root, []byte(`{"cas_required":true,"max_versions":1,"delete_version_after":"0s"}`), nil); err != nil {
+	if err := bao.call(ctx, http.MethodPost, baoMetricsConfig, root, []byte(`{"cas_required":true,"metadata_cas_required":true,"max_versions":1,"delete_version_after":"0s"}`), nil); err != nil {
 		return err
+	}
+	metadata, err := json.Marshal(map[string]any{"metadata_cas": 0, "custom_metadata": r.metadata})
+	if err != nil {
+		return errMetricsProfile
 	}
 	for _, path := range r.shards {
 		if err := bao.call(ctx, http.MethodPost, path, root, []byte(`{"options":{"cas":0},"data":{"entries":{}}}`), nil); err != nil {
+			return err
+		}
+		if err := bao.call(ctx, http.MethodPost, metricsMetadataPath(path), root, metadata, nil); err != nil {
 			return err
 		}
 	}
@@ -139,7 +147,8 @@ type metricsRegistryRead func(context.Context, string) (map[string]any, error)
 
 func (r *baoMetricsRegistry) checkKV(ctx context.Context, read metricsRegistryRead, initializing bool) error {
 	config, err := read(ctx, baoMetricsConfig)
-	if err != nil || config["cas_required"] != true || config["max_versions"] != json.Number("1") || config["delete_version_after"] != "0s" {
+	if err != nil || config["cas_required"] != true || config["metadata_cas_required"] != true ||
+		config["max_versions"] != json.Number("1") || config["delete_version_after"] != "0s" {
 		return errors.Join(errors.New("unexpected OpenBao metrics KV configuration"), err)
 	}
 	for _, path := range r.shards {
@@ -152,6 +161,7 @@ func (r *baoMetricsRegistry) checkKV(ctx context.Context, read metricsRegistryRe
 		keyMax := data["max_versions"]
 		if err != nil || versionErr != nil || current == 0 || initializing && current != 1 || len(versions) != 1 ||
 			latest["deletion_time"] != "" || latest["destroyed"] != false || data["delete_version_after"] != "0s" ||
+			data["current_metadata_version"] != json.Number("1") || !metricsattempt.MatchesShardMetadata(data["custom_metadata"], r.metadata) ||
 			(keyMax != json.Number("0") && keyMax != json.Number("1")) {
 			return errors.Join(fmt.Errorf("OpenBao metrics shard is unavailable at %s", path), err)
 		}

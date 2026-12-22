@@ -28,7 +28,7 @@ const (
 	MaxProofLifetime = metricsgrant.Lifetime
 	// The issuer, replicas and recovery controller each need a clock within
 	// one second of the same time reference.
-	clockSkew      = time.Second
+	clockSkew      = metricsgrant.ClockSkew
 	attemptTimeout = 2 * time.Second
 	maxConcurrent  = 8
 	maxCASAttempts = 4
@@ -78,6 +78,7 @@ type Client struct {
 	installationID string
 	acceptAfter    time.Time
 	paths          [shardCount]string
+	metadata       map[string]string
 	tokenFile      string
 	http           *http.Client
 	slots          chan struct{}
@@ -87,8 +88,9 @@ var _ Consumer = (*Client)(nil)
 
 // New binds the client to a single installation and a new or existing fenced
 // generation. The platform controller seeds its shards before dispatch with
-// options.cas=0 and data.entries={}, then grants only read/update on those
-// exact data paths. KV must enforce CAS, retain one version and disable TTL.
+// options.cas=0 and data.entries={} and binds their metadata to this profile.
+// The controller grants only read/update on those exact data paths. KV must
+// enforce CAS for data and metadata, retain one version and disable TTL.
 func New(cfg Config) (*Client, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	paths, pathErr := ShardPaths(cfg.InstallationID, cfg.Generation)
@@ -104,6 +106,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		installationID: cfg.InstallationID, tokenFile: cfg.AgentTokenFile,
 		acceptAfter: cfg.FenceAt.Add(MaxProofLifetime + 2*clockSkew),
+		metadata:    ShardMetadata(cfg.InstallationID, cfg.Generation, cfg.FenceAt),
 		http:        client, slots: make(chan struct{}, maxConcurrent),
 	}
 	for shard, path := range paths {
@@ -125,6 +128,31 @@ func ShardPaths(installationID, generation string) ([shardCount]string, error) {
 		paths[shard] = prefix + hex.EncodeToString([]byte{byte(shard)})
 	}
 	return paths, nil
+}
+
+// ShardMetadata binds a preseeded shard to the immutable installed epoch
+// and the exact externally confirmed cutoff. Reading a shard never supplies
+// the trusted generation or cutoff. Only cold bootstrap sets these fields.
+func ShardMetadata(installationID, generation string, fenceAt time.Time) map[string]string {
+	return map[string]string{
+		"installation_id": installationID,
+		"generation":      generation,
+		"fence_at":        fenceAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+// MatchesShardMetadata compares the KV response with the installed binding.
+func MatchesShardMetadata(value any, expected map[string]string) bool {
+	metadata, ok := value.(map[string]any)
+	if !ok || len(metadata) != len(expected) {
+		return false
+	}
+	for name, attribute := range expected {
+		if metadata[name] != attribute {
+			return false
+		}
+	}
+	return true
 }
 
 func validTokenFile(path string) bool {

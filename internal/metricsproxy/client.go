@@ -34,8 +34,9 @@ type request struct {
 }
 
 type result struct {
-	RequestID string              `json:"request_id"`
-	Samples   []appmetrics.Sample `json:"samples"`
+	RequestID string                `json:"request_id"`
+	Coverage  []appmetrics.Interval `json:"coverage"`
+	Samples   []appmetrics.Sample   `json:"samples"`
 }
 
 type Client struct {
@@ -69,26 +70,36 @@ func targetAddress(t metricsgrant.Target) store.Address {
 // Read can only relay the authenticated public operation selected in apihttp.
 // It never sends the user's OAuth bearer to the Proxy.
 func (c *Client) Read(ctx context.Context, address store.Address, q appmetrics.Query) ([]appmetrics.Sample, error) {
+	series, err := c.ReadCovered(ctx, address, q)
+	return series.Samples, err
+}
+
+// ReadCovered preserves confirmed periods even when no events were observed.
+func (c *Client) ReadCovered(ctx context.Context, address store.Address, q appmetrics.Query) (appmetrics.Series, error) {
 	if c == nil || ctx == nil || ctx.Err() != nil {
-		return nil, appmetrics.ErrUnavailable
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
 	}
 	proof, claims, ok := metricsgrant.Forward(ctx, c.trust, q, time.Now())
 	if !ok || targetAddress(claims.Target) != address {
-		return nil, appmetrics.ErrUnavailable
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
 	}
 	ctx, cancel := context.WithDeadline(ctx, claims.ExpiresAt())
 	defer cancel()
 	body, err := json.Marshal(request{Proof: proof})
 	if err != nil {
-		return nil, appmetrics.ErrUnavailable
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
 	}
 	raw, err := c.transport.Post(ctx, body)
 	var reply result
 	if err != nil || ctx.Err() != nil || !exactJSON(raw, &reply) || reply.RequestID != claims.RequestID ||
 		!validSamples(q, reply.Samples) || !time.Now().Before(claims.ExpiresAt()) {
-		return nil, appmetrics.ErrUnavailable
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
 	}
-	return reply.Samples, nil
+	series := appmetrics.Series{Query: q, Samples: reply.Samples, Coverage: reply.Coverage}
+	if !series.ValidCoverage() {
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
+	}
+	return series, nil
 }
 
 // Both ends use the same closed structs and encoding. Reject duplicate fields,

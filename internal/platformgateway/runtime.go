@@ -307,8 +307,11 @@ func loadGatewayMaterial(directory string) (gatewayMaterial, error) {
 func (m gatewayMaterial) identities() (gatewayIdentities, error) {
 	var identities gatewayIdentities
 	err := withGatewayGeneration(m.directory, func(projection, generation *os.Root) error {
-		var err error
-		identities, err = loadGatewayIdentities(projection, generation, m.trust, time.Now())
+		trust, err := loadGatewayTrust(projection, generation)
+		if err != nil {
+			return err
+		}
+		identities, err = loadGatewayIdentities(projection, generation, trust, time.Now())
 		return err
 	})
 	return identities, err

@@ -114,11 +114,12 @@ func (f describeObservationFailure) detail() string {
 type describeObservationSource struct {
 	Source string `json:"source"`
 	describeObservationFailure
-	Count   *int     `json:"count,omitempty"`
-	Latest  string   `json:"latest,omitempty"`
-	Rate    *float64 `json:"ratePerSecond,omitempty"`
-	Limit   int      `json:"limit,omitempty"`
-	Command string   `json:"command"`
+	Count    *int                `json:"count,omitempty"`
+	Latest   string              `json:"latest,omitempty"`
+	Rate     *float64            `json:"ratePerSecond,omitempty"`
+	Coverage []contract.Interval `json:"coverage,omitempty"`
+	Limit    int                 `json:"limit,omitempty"`
+	Command  string              `json:"command"`
 }
 
 type describeObservability struct {
@@ -171,6 +172,7 @@ func collectDescribeObservability(ctx context.Context, client *ioriclient.Client
 		} else {
 			n := len(series.Samples)
 			row.Count, row.State = &n, "empty"
+			row.Coverage = series.Coverage
 			row.RequestID = meta.RequestID
 			if n != 0 {
 				sample := series.Samples[n-1]
@@ -241,7 +243,14 @@ func (report describeObservability) write(out io.Writer) error {
 		if row.Rate != nil {
 			rate = strconv.FormatFloat(*row.Rate, 'g', 6, 64)
 		}
-		table.add(row.Source, row.State, count, row.Latest, rate, row.detail())
+		detail := row.detail()
+		if row.Count != nil && (row.Source == contract.RequestRate || row.Source == contract.HTTP5xxRate) {
+			q := contract.Query{Start: report.Start, End: report.End, Step: report.MetricsStep}
+			if coverage := metricCoverageDetail(q, row.Coverage); coverage != "" {
+				detail = strings.TrimSpace(detail + " " + coverage)
+			}
+		}
+		table.add(row.Source, row.State, count, row.Latest, rate, detail)
 	}
 	if err := table.write(out, "table"); err != nil {
 		return err

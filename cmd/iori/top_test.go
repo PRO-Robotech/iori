@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -113,6 +114,65 @@ func TestTopEmptySeriesAndMissingObservation(t *testing.T) {
 	m.Series[0].Samples = []contract.Sample{{Timestamp: 100, Value: 0}}
 	if err := writeEnvironmentMetrics(&out, "table", m); err != nil || !strings.Contains(strings.Join(strings.Fields(out.String()), " "), "http-5xx-rate - - 0") {
 		t.Fatalf("missing observations: %v %s", err, &out)
+	}
+}
+
+func TestTopReportsCoverageGapsAndPreservesMeasuredZero(t *testing.T) {
+	q := contract.Query{Metric: contract.RequestRate, Start: 100, End: 227, Step: 30}
+	errQuery := q
+	errQuery.Metric = contract.HTTP5xxRate
+	complete := []contract.Interval{{Start: 100, End: 220}}
+	partial := []contract.Interval{{Start: 130, End: 160}, {Start: 190, End: 220}}
+	result := environmentMetrics{EnvironmentID: logEnvironment, Series: []contract.Series{
+		{Query: q, Coverage: partial, Samples: []contract.Sample{{Timestamp: 160, Value: 0}}},
+		{Query: errQuery, Coverage: complete, Samples: []contract.Sample{}},
+	}}
+	for _, format := range []string{"table", "wide"} {
+		var out bytes.Buffer
+		if err := writeEnvironmentMetrics(&out, format, result); err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(strings.Fields(out.String()), " ")
+		want := []string{"[1970-01-01T00:01:40Z, 1970-01-01T00:02:10Z)", "[1970-01-01T00:02:40Z, 1970-01-01T00:03:10Z)",
+			"request-rate Unconfirmed intervals", "1970-01-01T00:02:40Z"}
+		if format == "wide" {
+			want = append(want, "1970-01-01T00:02:40Z 0 -")
+		} else {
+			want = append(want, "request-rate 0 1970-01-01T00:02:40Z 1")
+		}
+		for _, token := range want {
+			if !strings.Contains(text, token) {
+				t.Fatalf("%s missing %q: %s", format, token, &out)
+			}
+		}
+		if strings.Contains(text, "http-5xx-rate Unconfirmed") || strings.Contains(text, "1970-01-01T00:03:47Z") {
+			t.Fatalf("%s marked a fully covered grid or incomplete trailing interval as a gap: %s", format, &out)
+		}
+	}
+	var out bytes.Buffer
+	if err := writeEnvironmentMetrics(&out, "json", result); err != nil {
+		t.Fatal(err)
+	}
+	var exported environmentMetrics
+	if err := json.Unmarshal(out.Bytes(), &exported); err != nil || len(exported.Series) != 2 ||
+		!slices.Equal(exported.Series[0].Coverage, partial) || !slices.Equal(exported.Series[1].Coverage, complete) {
+		t.Fatalf("lost JSON coverage: %s %v", &out, err)
+	}
+	result.Series[0].Samples = []contract.Sample{}
+	for _, tc := range []struct {
+		coverage []contract.Interval
+		note     string
+	}{
+		{partial, "request-rate  Unconfirmed intervals"},
+		{nil, "request-rate  Coverage unknown"},
+		{complete, ""},
+	} {
+		out.Reset()
+		result.Series[0].Coverage = tc.coverage
+		if err := writeEnvironmentMetrics(&out, "table", result); err != nil || !strings.Contains(out.String(), "No HTTP samples") ||
+			tc.note != "" && !strings.Contains(out.String(), tc.note) || tc.note == "" && strings.Count(out.String(), "\n") != 1 {
+			t.Fatalf("empty series did not distinguish its coverage: %v\n%s", err, &out)
+		}
 	}
 }
 

@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,7 +80,7 @@ func TestConsumeWritesOnlyDigestAndPrunesExpiredEntries(t *testing.T) {
 		}
 		if r.Method == http.MethodGet {
 			read++
-			return testReply(http.StatusOK, readReply(t, 2, entries)), nil
+			return testReply(http.StatusOK, readReply(t, 2, entries, c.metadata)), nil
 		}
 		written++
 		raw, err := io.ReadAll(r.Body)
@@ -100,7 +99,7 @@ func TestConsumeWritesOnlyDigestAndPrunesExpiredEntries(t *testing.T) {
 			updated[newKey] < expiresAt.UnixMilli() || updated[newKey] > expiresAt.UnixMilli()+1 {
 			t.Fatal("write did not preserve live digests and record the new expiry")
 		}
-		return testReply(http.StatusOK, writeReply(3)), nil
+		return testReply(http.StatusOK, writeReply(t, 3, c.metadata)), nil
 	})
 	if ok, err := c.Consume(t.Context(), cfg.InstallationID, requestID, expiresAt); !ok || err != nil || read != 1 || written != 1 {
 		t.Fatalf("Consume = %v, %v after %d reads and %d writes", ok, err, read, written)
@@ -123,15 +122,15 @@ func TestConsumeRetriesOnlyRecognizedCASConflict(t *testing.T) {
 			c.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodGet {
 					if writes == 0 {
-						return testReply(http.StatusOK, readReply(t, 1, map[string]int64{})), nil
+						return testReply(http.StatusOK, readReply(t, 1, map[string]int64{}, c.metadata)), nil
 					}
-					return testReply(http.StatusOK, readReply(t, 2, map[string]int64{strings.Repeat("a", 64): time.Now().UnixMilli()})), nil
+					return testReply(http.StatusOK, readReply(t, 2, map[string]int64{strings.Repeat("a", 64): time.Now().UnixMilli()}, c.metadata)), nil
 				}
 				writes++
 				if writes == 1 {
 					return testReply(http.StatusBadRequest, tc.body), nil
 				}
-				return testReply(http.StatusOK, writeReply(3)), nil
+				return testReply(http.StatusOK, writeReply(t, 3, c.metadata)), nil
 			})
 			ok, err := c.Consume(t.Context(), cfg.InstallationID, rand.Text(), time.Now().Add(8*time.Second))
 			if tc.want && (!ok || err != nil || writes != 2) || !tc.want && (ok || !errors.Is(err, ErrUnavailable) || writes != 1) {
@@ -142,6 +141,9 @@ func TestConsumeRetriesOnlyRecognizedCASConflict(t *testing.T) {
 }
 
 func TestConsumeFailsClosedForMissingCorruptOrFullShard(t *testing.T) {
+	cfg := fixtureConfig(t)
+	metadata := ShardMetadata(cfg.InstallationID, cfg.Generation, cfg.FenceAt)
+	changed := ShardMetadata(cfg.InstallationID, cfg.Generation, cfg.FenceAt.Add(time.Nanosecond))
 	full := make(map[string]int64, shardCapacity)
 	for i := range shardCapacity {
 		full[fmt.Sprintf("%064x", i)] = time.Now().Add(8 * time.Second).UnixMilli()
@@ -154,12 +156,13 @@ func TestConsumeFailsClosedForMissingCorruptOrFullShard(t *testing.T) {
 		{"missing", `{"errors":[]}`, http.StatusNotFound, ErrUnavailable},
 		{"revoked", `{"errors":["permission denied"]}`, http.StatusForbidden, ErrPermissionDenied},
 		{"duplicate version", `{"data":{"data":{"entries":{}},"metadata":{"version":7,"version":1,"deletion_time":"","destroyed":false}}}`, http.StatusOK, ErrUnavailable},
-		{"unexpected empty", readReply(t, 2, map[string]int64{}), http.StatusOK, ErrUnavailable},
+		{"missing profile binding", readReply(t, 1, map[string]int64{}, nil), http.StatusOK, ErrUnavailable},
+		{"mismatched fence", readReply(t, 1, map[string]int64{}, changed), http.StatusOK, ErrUnavailable},
+		{"unexpected empty", readReply(t, 2, map[string]int64{}, metadata), http.StatusOK, ErrUnavailable},
 		{"oversized", strings.Repeat(" ", maxKVBody+1), http.StatusOK, ErrUnavailable},
-		{"capacity", readReply(t, 2, full), http.StatusOK, ErrCapacity},
+		{"capacity", readReply(t, 2, full, metadata), http.StatusOK, ErrCapacity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := fixtureConfig(t)
 			c := newClient(t, cfg)
 			c.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodGet {
@@ -171,6 +174,25 @@ func TestConsumeFailsClosedForMissingCorruptOrFullShard(t *testing.T) {
 				t.Fatalf("Consume = %v, %v", ok, err)
 			}
 		})
+	}
+}
+
+func TestConsumeRejectsCASAcknowledgmentForDifferentProfile(t *testing.T) {
+	cfg := fixtureConfig(t)
+	c := newClient(t, cfg)
+	changed := ShardMetadata(cfg.InstallationID, uuid.NewString(), cfg.FenceAt)
+	reads, writes := 0, 0
+	c.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			reads++
+			return testReply(http.StatusOK, readReply(t, 1, map[string]int64{}, c.metadata)), nil
+		}
+		writes++
+		return testReply(http.StatusOK, writeReply(t, 2, changed)), nil
+	})
+	ok, err := c.Consume(t.Context(), cfg.InstallationID, rand.Text(), time.Now().Add(MaxProofLifetime))
+	if ok || !errors.Is(err, ErrUnavailable) || reads != 1 || writes != 1 {
+		t.Fatalf("Consume = %v, %v after %d reads and %d writes", ok, err, reads, writes)
 	}
 }
 
@@ -216,17 +238,27 @@ func testReply(status int, body string) *http.Response {
 	}
 }
 
-func readReply(t *testing.T, version int64, entries map[string]int64) string {
+func readReply(t *testing.T, version int64, entries map[string]int64, metadata map[string]string) string {
 	t.Helper()
 	raw, err := json.Marshal(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf(`{"data":{"data":{"entries":%s},"metadata":%s}}`, raw, versionReply(version))
+	return fmt.Sprintf(`{"data":{"data":{"entries":%s},"metadata":%s}}`, raw, versionReply(t, version, metadata))
 }
 
-func versionReply(version int64) string {
-	return `{"deletion_time":"","destroyed":false,"version":` + strconv.FormatInt(version, 10) + `}`
+func versionReply(t *testing.T, version int64, metadata map[string]string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"deletion_time": "", "destroyed": false, "version": version, "custom_metadata": metadata,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
-func writeReply(version int64) string { return `{"data":` + versionReply(version) + `}` }
+func writeReply(t *testing.T, version int64, metadata map[string]string) string {
+	t.Helper()
+	return `{"data":` + versionReply(t, version, metadata) + `}`
+}

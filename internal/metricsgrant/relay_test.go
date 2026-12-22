@@ -120,7 +120,7 @@ func TestForwardIsLimitedToTheRelayedContextTrustQueryAndLifetime(t *testing.T) 
 		"unrelayed":    {parent, f.trust, f.claims.Query, f.now},
 		"other trust":  {ctx, otherTrust, f.claims.Query, f.now},
 		"other query":  {ctx, f.trust, otherQuery, f.now},
-		"before issue": {ctx, f.trust, f.claims.Query, f.now.Add(-time.Millisecond)},
+		"before issue": {ctx, f.trust, f.claims.Query, f.now.Add(-2*metricsgrant.ClockSkew - time.Millisecond)},
 		"expiry":       {ctx, f.trust, f.claims.Query, f.claims.ExpiresAt()},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -155,7 +155,7 @@ func TestForwardRechecksGatewayClaimsTheAPIOnlyRelays(t *testing.T) {
 		"audience":          func(c *metricsgrant.Claims) { c.Audience = "iori-api" },
 		"cluster":           func(c *metricsgrant.Claims) { c.ClusterID = "other-cluster" },
 		"installation":      func(c *metricsgrant.Claims) { c.InstallationID = "other-installation" },
-		"future issuance":   func(c *metricsgrant.Claims) { c.IssuedMS += 500 },
+		"future issuance":   func(c *metricsgrant.Claims) { c.IssuedMS += (2 * metricsgrant.ClockSkew).Milliseconds() + 500 },
 		"overlong lifetime": func(c *metricsgrant.Claims) { c.IssuedMS-- },
 	} {
 		t.Run(name, func(t *testing.T) {

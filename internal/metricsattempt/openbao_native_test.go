@@ -59,12 +59,20 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	bao.expect(t, http.MethodPost, "sys/mounts/"+Mount, init.Root, map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil, http.StatusNoContent)
 	bao.waitForKV(t, init.Root)
 	bao.expect(t, http.MethodPost, Mount+"/config", init.Root,
-		map[string]any{"cas_required": true, "max_versions": 1, "delete_version_after": "0s"}, nil, http.StatusNoContent)
+		map[string]any{"cas_required": true, "metadata_cas_required": true, "max_versions": 1, "delete_version_after": "0s"}, nil, http.StatusNoContent)
 	bao.configureAuth(t, init.Root)
 
 	cfg := bao.cfg
 	bao.seed(t, init.Root, cfg, "old")
 	bao.login(t, cfg, "old")
+	stop()
+	dataDirectory := filepath.Join(bao.dir, "data")
+	snapshot := filepath.Join(bao.dir, "snapshot")
+	if err := os.CopyFS(snapshot, os.DirFS(dataDirectory)); err != nil {
+		t.Fatal(err)
+	}
+	stop = bao.start(t)
+	unseal()
 	a, b := newClient(t, cfg), newClient(t, cfg)
 	ctx := t.Context()
 	contested, expires := rand.Text(), time.Now().Add(MaxProofLifetime)
@@ -112,7 +120,7 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 		t.Fatalf("replica replay of the lost write = %v, %v", ok, err)
 	}
 	stop()
-	bao.start(t)
+	stop = bao.start(t)
 	unseal()
 	restarted := newClient(t, cfg)
 	if !time.Now().Add(clockSkew).Before(lostExpiry) {
@@ -160,7 +168,6 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	}
 	shard := sha256.Sum256([]byte(freshID))[0] % shardCount
 	removed := strings.TrimPrefix(c.paths[shard], bao.cfg.Origin+"/v1/")
-	bao.expect(t, http.MethodDelete, strings.Replace(removed, "/data/", "/metadata/", 1), init.Root, nil, nil, http.StatusNoContent)
 	var sameShard string
 	for {
 		sameShard = rand.Text()
@@ -168,6 +175,32 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 			break
 		}
 	}
+	metadata := strings.Replace(removed, "/data/", "/metadata/", 1)
+	changed := ShardMetadata(cfg.InstallationID, recovered.Generation, recovered.FenceAt.Add(time.Nanosecond))
+	race := newClient(t, recovered)
+	base := race.http.Transport
+	var writeStatus int
+	race.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			// A stale metadata CAS must fail independently of data versions.
+			var rejection struct{ Errors []string }
+			bao.expect(t, http.MethodPost, metadata, init.Root, map[string]any{
+				"metadata_cas": 0, "custom_metadata": changed,
+			}, &rejection, http.StatusBadRequest)
+			bao.expect(t, http.MethodPost, metadata, init.Root, map[string]any{
+				"metadata_cas": 1, "custom_metadata": changed,
+			}, nil, http.StatusNoContent)
+		}
+		resp, err := base.RoundTrip(req)
+		if resp != nil && req.Method == http.MethodPost {
+			writeStatus = resp.StatusCode
+		}
+		return resp, err
+	})
+	if ok, err := race.Consume(ctx, cfg.InstallationID, sameShard, freshExpiry); ok || !errors.Is(err, ErrUnavailable) || writeStatus != http.StatusOK {
+		t.Fatalf("metadata changed before successful data CAS acknowledgement = %v, %v (HTTP %d)", ok, err, writeStatus)
+	}
+	bao.expect(t, http.MethodDelete, metadata, init.Root, nil, nil, http.StatusNoContent)
 	newToken, err := readAgentToken(recovered.AgentTokenFile)
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +210,35 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	}, nil, http.StatusForbidden)
 	if ok, err := c.Consume(ctx, cfg.InstallationID, sameShard, freshExpiry); ok || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("new attempt on a removed shard = %v, %v", ok, err)
+	}
+
+	// Restore persistent storage from before the first dispatch. The old
+	// service token is still present there, so only installed profile binding
+	// can reject a freshly timed profile for the same restored generation.
+	stop()
+	if err := os.Rename(dataDirectory, filepath.Join(bao.dir, "post-consumption")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(dataDirectory, os.DirFS(snapshot)); err != nil {
+		t.Fatal(err)
+	}
+	bao.start(t)
+	unseal()
+	oldShard := sha256.Sum256([]byte(contested))[0] % shardCount
+	oldData := strings.TrimPrefix(a.paths[oldShard], bao.cfg.Origin+"/v1/")
+	var backup struct {
+		Data struct {
+			Metadata struct{ Version int }
+		}
+	}
+	bao.expect(t, http.MethodGet, oldData, oldToken, nil, &backup, http.StatusOK)
+	if backup.Data.Metadata.Version != 1 {
+		t.Fatal("fixture did not restore the version from before consumption")
+	}
+	changedFence := cfg
+	changedFence.FenceAt = cfg.FenceAt.Add(30 * time.Second)
+	if ok, err := newClient(t, changedFence).Consume(ctx, cfg.InstallationID, rand.Text(), time.Now().Add(MaxProofLifetime)); ok || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("restored generation reissued with modified fenceAt = %v, %v", ok, err)
 	}
 }
 
@@ -300,6 +362,9 @@ func (b nativeBao) seed(t *testing.T, root string, cfg Config, role string) {
 		b.expect(t, http.MethodPost, path, root, map[string]any{
 			"options": map[string]int{"cas": 0}, "data": map[string]any{"entries": map[string]int64{}},
 		}, nil, http.StatusOK)
+		b.expect(t, http.MethodPost, strings.Replace(path, "/data/", "/metadata/", 1), root, map[string]any{
+			"metadata_cas": 0, "custom_metadata": ShardMetadata(cfg.InstallationID, cfg.Generation, cfg.FenceAt),
+		}, nil, http.StatusNoContent)
 	}
 	b.expect(t, http.MethodPost, "sys/policies/acl/"+role, root, map[string]string{"policy": policy.String()}, nil, http.StatusNoContent)
 	b.expect(t, http.MethodPost, "auth/metrics-kube/role/"+role, root, map[string]any{

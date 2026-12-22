@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -15,7 +16,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
-const managedHTTPSMetricsSyncInterval = 15 * time.Second
+const (
+	managedHTTPSMetricsSyncInterval = 15 * time.Second
+	managedHTTPSMetricsRetireBudget = 3 * time.Second
+)
 
 func (r *assignmentManagedHTTPSRuntime) openObservationRegistry(reader kubeobserve.RouteReferenceReaderConfig, config *assignmentObservationRegistry) error {
 	if config == nil {
@@ -57,12 +61,20 @@ func (r *assignmentManagedHTTPSRuntime) withMetricsMirror(run AssignmentControll
 func (r *assignmentManagedHTTPSRuntime) runMetricsMirror(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	var lastFailure string
+	var cursor, lastFailure string
 	for ctx.Err() == nil {
-		if err := r.metricsMirror.Sync(ctx); err == nil {
+		var err error
+		if r.observer != nil {
+			profile := r.authority.profile
+			sweep, cancel := context.WithTimeout(ctx, managedHTTPSMetricsRetireBudget)
+			cursor, err = retireMissingManagedHTTPSMetrics(sweep, r.registry, profile.InstallationID, profile.ClusterID,
+				cursor, time.Now(), r.observer.HTTPRouteAbsent)
+			cancel()
+		}
+		if err = errors.Join(err, r.metricsMirror.Sync(ctx)); err == nil {
 			lastFailure = ""
 		} else if ctx.Err() == nil && err.Error() != lastFailure {
-			slog.WarnContext(ctx, "managed HTTPS metrics projection deferred", "error", err)
+			slog.WarnContext(ctx, "managed HTTPS metrics registry reconciliation deferred", "error", err)
 			lastFailure = err.Error()
 		}
 		select {
@@ -71,6 +83,44 @@ func (r *assignmentManagedHTTPSRuntime) runMetricsMirror(ctx context.Context, in
 		case <-ticker.C:
 		}
 	}
+}
+
+func retireMissingManagedHTTPSMetrics(ctx context.Context, store observationregistry.Store, installationID, clusterID, after string,
+	now time.Time, check func(context.Context, kubeobserve.RouteReferenceObject) (bool, error),
+) (string, error) {
+	record, err := store.Read(ctx)
+	if err != nil {
+		return after, err
+	}
+	snapshot, err := observationregistry.Decode([]byte(record.JSON))
+	if err != nil {
+		return after, err
+	}
+	routes, err := snapshot.ExpiredMetricsRoutes(installationID, clusterID, after, now)
+	if err != nil || len(routes) == 0 {
+		return "", err
+	}
+	var failure error
+	for _, binding := range routes {
+		if err := ctx.Err(); err != nil {
+			return after, errors.Join(failure, err)
+		}
+		after = binding.Digest
+		missing, err := check(ctx, binding.HTTPRoute)
+		if err == nil && missing {
+			err = observationregistry.RevokeMetrics(ctx, store, binding, func(ctx context.Context) error {
+				missing, err := check(ctx, binding.HTTPRoute)
+				if err == nil && !missing {
+					return observationregistry.ErrStale
+				}
+				return err
+			})
+		}
+		if failure == nil && err != nil && !errors.Is(err, observationregistry.ErrStale) {
+			failure = err
+		}
+	}
+	return after, failure
 }
 
 func (w *loadedAssignmentInstallationWorkload) publishManagedHTTPSObservation(ctx context.Context, workload assignmentcontroller.ManagedHTTPSWorkload,

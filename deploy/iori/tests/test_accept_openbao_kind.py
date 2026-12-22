@@ -4150,6 +4150,22 @@ class WebObservationTest(unittest.TestCase):
             with self.subTest(response=response), self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.web_probe_metrics(response, self.env, self.start, end, self.start)
 
+    def test_metrics_accept_partial_coverage_and_reject_unconfirmed_samples(self):
+        step = acceptance.WEB_OBSERVATION_STEP
+        end = self.start + 3 * step
+        result = self.metrics(end, [(2 * step, 0.25)], [(2 * step, 0)])
+        coverage = [{"start": self.start + step, "end": self.start + 2 * step}]
+        for series in result["series"]:
+            series["coverage"] = deepcopy(coverage)
+        self.assertTrue(acceptance.web_probe_metrics(result, self.env, self.start, end, self.start))
+        for invalid in (None, [], [{"start": self.start + 2 * step, "end": end}],
+                        coverage + [{"start": self.start + 2 * step, "end": end}],
+                        [{"start": self.start + 1, "end": self.start + 2 * step}]):
+            response = deepcopy(result)
+            response["series"][0]["coverage"] = invalid
+            with self.subTest(coverage=invalid), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.web_probe_metrics(response, self.env, self.start, end, self.start)
+
     def verify_probe(self, frames, *, expected_error=None, probe_body=None):
         runner, console, connection = acceptance.Acceptance(), Mock(), Mock()
         runner.ensure_sign_in = Mock()

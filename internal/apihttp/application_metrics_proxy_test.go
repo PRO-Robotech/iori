@@ -40,11 +40,12 @@ import (
 // and the final VictoriaLogs read are test doubles.
 func TestApplicationMetricsProtectedPath(t *testing.T) {
 	for _, tc := range []struct {
-		name                                 string
-		deny, revoke, changed, foreignServer bool
-		status, consumes, reads              int
+		name                                        string
+		deny, revoke, changed, foreignServer, empty bool
+		status, consumes, reads                     int
 	}{
 		{name: "delegated reader", status: 200, consumes: 1, reads: 1},
+		{name: "empty observations with a coverage gap", empty: true, status: 200, consumes: 1, reads: 1},
 		{name: "visibility alone", deny: true, status: 403},
 		{name: "Kaname revoked after read", revoke: true, status: 401, consumes: 1, reads: 1},
 		{name: "different projection at Proxy", changed: true, status: 503},
@@ -95,6 +96,9 @@ func TestApplicationMetricsProtectedPath(t *testing.T) {
 					if a != metricsAddress || query != q || tenant != scope.Tenant || !slices.Equal(windows, scope.Windows) {
 						t.Error("backend scope differs from evidence")
 					}
+					if tc.empty {
+						return []appmetrics.Sample{}, nil
+					}
 					return []appmetrics.Sample{{Timestamp: q.Start + q.Step, Value: 33}, want}, nil
 				}),
 			}
@@ -127,11 +131,7 @@ func TestApplicationMetricsProtectedPath(t *testing.T) {
 			if tc.revoke {
 				apiIAM.afterErr = access.ErrUnauthenticated
 			}
-			edge := metricsTestEdge(t, apiIAM, &metricsRepository{address: metricsAddress}, func(ctx context.Context, a store.Address, q appmetrics.Query) ([]appmetrics.Sample, error) {
-				rows, err := private.Read(ctx, a, q)
-				apiIAM.active = true
-				return rows, err
-			})
+			edge := metricsReaderEdge(t, apiIAM, &metricsRepository{address: metricsAddress}, metricsCoveredTestReader{private, apiIAM})
 			identity := metricsgrant.APIIdentity
 			if tc.foreignServer {
 				identity = metricsgrant.ProxyIdentity
@@ -184,7 +184,12 @@ func TestApplicationMetricsProtectedPath(t *testing.T) {
 				}
 				return
 			}
-			if series.Query != q || !slices.Equal(series.Samples, []appmetrics.Sample{want}) ||
+			expected := []appmetrics.Sample{want}
+			if tc.empty {
+				expected = []appmetrics.Sample{}
+			}
+			if series.Query != q || series.Samples == nil || !slices.Equal(series.Samples, expected) ||
+				!slices.Equal(series.Coverage, []appmetrics.Interval{{Start: q.Start + q.Step, End: q.End}}) ||
 				!slices.Equal(gatewayIAM.checks, []string{metricsgrant.Action}) || !slices.Equal(apiIAM.checks, []string{metricsgrant.Action, metricsgrant.Action}) {
 				t.Fatal("missing authorization, partial bucket or wrong series")
 			}
@@ -217,6 +222,17 @@ func TestApplicationMetricsProtectedPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+type metricsCoveredTestReader struct {
+	*metricsproxy.Client
+	iam *metricsAuthorization
+}
+
+func (r metricsCoveredTestReader) ReadCovered(ctx context.Context, a store.Address, q appmetrics.Query) (appmetrics.Series, error) {
+	rows, err := r.Client.ReadCovered(ctx, a, q)
+	r.iam.active = true
+	return rows, err
 }
 
 type metricsTestReadBound func(context.Context, store.Address, appmetrics.Query, contract.Tenant, []appmetrics.RouteWindow) ([]appmetrics.Sample, error)

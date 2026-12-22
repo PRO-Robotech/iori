@@ -150,7 +150,7 @@ func TestMetricsCoverageRequiresEveryKnownComponent(t *testing.T) {
 	confirm := func(context.Context) error { return nil }
 	clock := func() time.Time { return metricsEpoch.Add(45*time.Second + time.Millisecond) }
 	for range 2 {
-		if err := revokeMetrics(t.Context(), store, right.Digest, right.HTTPRoute.UID, right.Revision, confirm, clock); err != nil {
+		if err := revokeMetrics(t.Context(), store, right, confirm, clock); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -162,6 +162,36 @@ func TestMetricsCoverageRequiresEveryKnownComponent(t *testing.T) {
 	if len(result.Windows) != 1 || result.Windows[0].Digest != left.Digest ||
 		!slices.Equal(result.Covered, []MetricInterval{{Start: base + 46, End: base + 50}}) {
 		t.Fatalf("verified retirement did not bound coverage: %+v", result)
+	}
+}
+
+func TestRevokeExpiredComponentRestoresMetricsForItsEnvironment(t *testing.T) {
+	web := fixtureBinding(1)
+	removed := inAccount(fixtureBinding(2), web)
+	removed.Address, removed.ComponentID = web.Address, "other-web"
+	registry := observeMetrics(t, New(), web, 0)
+	registry = observeMetrics(t, registry, removed, 5)
+	registry = observeMetrics(t, registry, web, 20)
+	registry = observeMetrics(t, registry, removed, 25)
+	registry = observeMetrics(t, registry, web, 100)
+	registry = observeMetrics(t, registry, web, 140)
+	assertMetricsError(t, registry, web, 135, 140, 146, ErrStale)
+	page, err := registry.ExpiredMetricsRoutes(web.InstallationID, web.ClusterID, "", metricsEpoch.Add(146*time.Second))
+	if err != nil || len(page) != 1 || page[0] != removed {
+		t.Fatalf("expired component selection: %+v, %v", page, err)
+	}
+	store := &metricsStore{t: t, current: registry}
+	err = revokeMetrics(t.Context(), store, page[0], func(context.Context) error { return nil },
+		func() time.Time { return metricsEpoch.Add(146*time.Second + time.Millisecond) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry = observeMetrics(t, store.current, web, 160)
+	result := resolvedMetrics(t, registry, web, 140, 160, 160)
+	base := metricsEpoch.Unix()
+	if !slices.Equal(result.Windows, []MetricWindow{{Digest: web.Digest, Start: base + 140, End: base + 160}}) ||
+		!slices.Equal(result.Covered, []MetricInterval{{Start: base + 147, End: base + 160}}) {
+		t.Fatalf("unexpected environment coverage after retirement: %+v", result)
 	}
 }
 
@@ -250,6 +280,79 @@ func TestPublishMetricsReconfirmsAfterCASConflict(t *testing.T) {
 	}
 	if recorded, err := Decode([]byte(record.JSON)); err != nil || len(recorded.data.MetricRoutes) != 0 {
 		t.Fatalf("failed confirmation changed the registry: %v", err)
+	}
+}
+
+func TestExpiredMetricsRoutesHonorsInstallationAndAdvancesItsCursor(t *testing.T) {
+	view := New()
+	for i := 1; i <= maxMetricsRetirePage+2; i++ {
+		view = observeMetrics(t, view, fixtureBinding(i), 0)
+	}
+	fresh := fixtureBinding(maxMetricsRetirePage + 3)
+	view = observeMetrics(t, view, fresh, 100)
+	foreign := fixtureBinding(maxMetricsRetirePage + 4)
+	foreign.ClusterID = "other-cluster"
+	view, _ = publish(t, view, foreign)
+	page, err := view.ExpiredMetricsRoutes(fresh.InstallationID, fresh.ClusterID, "", metricsEpoch.Add(MetricsProofLifetime))
+	if err != nil || len(page) != maxMetricsRetirePage || page[0].Digest != fixtureDigest(1) ||
+		page[len(page)-1].Digest != fixtureDigest(maxMetricsRetirePage) {
+		t.Fatalf("first expired page has %d entries, error %v", len(page), err)
+	}
+	page, err = view.ExpiredMetricsRoutes(fresh.InstallationID, fresh.ClusterID, page[len(page)-1].Digest, metricsEpoch.Add(MetricsProofLifetime))
+	if err != nil || len(page) != 2 || page[0].Digest != fixtureDigest(maxMetricsRetirePage+1) ||
+		page[1].Digest != fixtureDigest(maxMetricsRetirePage+2) {
+		t.Fatalf("second expired page has %d entries, error %v", len(page), err)
+	}
+}
+
+func TestRevokeMetricsCannotWithdrawADifferentOrSupersededBinding(t *testing.T) {
+	binding := fixtureBinding(1)
+	first := observeMetrics(t, observeMetrics(t, New(), binding, 0), binding, 20)
+	changed := binding
+	changed.Revision.Revision++
+	updated := observeMetrics(t, first, changed, 30)
+	wrongScope := binding
+	wrongScope.Address.ProjectID = "other-project"
+	for _, test := range []struct {
+		name    string
+		current *Registry
+		target  kubeobserve.ManagedHTTPSAccessLogBinding
+	}{
+		{name: "current revision advanced", current: updated, target: binding},
+		{name: "same UID moved to different scope in candidate", current: first, target: wrongScope},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := &metricsStore{t: t, current: test.current}
+			err := RevokeMetrics(t.Context(), store, test.target, func(context.Context) error {
+				t.Fatal("unmatched retirement reached the Kubernetes confirmation")
+				return nil
+			})
+			if !errors.Is(err, ErrStale) || store.writes != 0 {
+				t.Fatalf("unmatched retirement attempted a write: %v", err)
+			}
+		})
+	}
+
+	replacement := replacementFixture(binding, 902)
+	updated = observeMetrics(t, first, replacement, 35)
+	current := storedRegistry(t, first, "first")
+	checks, writes := 0, 0
+	store := registryStoreFixture{
+		read: func(context.Context) (kubeobserve.ObservationRegistryRecord, error) { return current, nil },
+		cas: func(context.Context, kubeobserve.ObservationRegistryRecord, string) error {
+			writes++
+			current = storedRegistry(t, updated, "replacement")
+			return kubeobserve.ErrObservationRegistryConflict
+		},
+	}
+	err := revokeMetrics(t.Context(), store, binding, func(context.Context) error { checks++; return nil },
+		func() time.Time { return metricsEpoch.Add(36 * time.Second) })
+	if !errors.Is(err, ErrStale) || checks != 1 || writes != 1 {
+		t.Fatalf("revoke crossed a concurrent replacement: checks %d, CAS attempts %d, error %v", checks, writes, err)
+	}
+	result := resolvedMetrics(t, updated, replacement, 5, 19, 36)
+	if len(result.Windows) != 1 || result.Windows[0].Digest != binding.Digest {
+		t.Fatalf("concurrent replacement lost verified history: %+v", result)
 	}
 }
 

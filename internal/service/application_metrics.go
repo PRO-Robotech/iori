@@ -19,6 +19,11 @@ type ApplicationMetricsReader interface {
 	Read(context.Context, store.Address, appmetrics.Query) ([]appmetrics.Sample, error)
 }
 
+// ApplicationMetricsCoveredReader returns a series with verified bucket coverage.
+type ApplicationMetricsCoveredReader interface {
+	ReadCovered(context.Context, store.Address, appmetrics.Query) (appmetrics.Series, error)
+}
+
 func (s *Service) WithApplicationMetrics(reader ApplicationMetricsReader) (*Service, error) {
 	if reader == nil {
 		return nil, errors.New("application metrics requires its private reader")
@@ -51,15 +56,24 @@ func (s *Service) ReadApplicationMetrics(ctx context.Context, environmentID stri
 		return appmetrics.Series{}, err
 	}
 
-	samples, readErr := s.applicationMetrics.Read(ctx, address, query)
+	series := appmetrics.Series{Query: query}
+	var readErr error
+	if covered, ok := s.applicationMetrics.(ApplicationMetricsCoveredReader); ok {
+		series, readErr = covered.ReadCovered(ctx, address, query)
+		if readErr == nil && (series.Query != query || !series.ValidCoverage()) {
+			readErr = appmetrics.ErrUnavailable
+		}
+	} else {
+		series.Samples, readErr = s.applicationMetrics.Read(ctx, address, query)
+	}
 	if err := s.recheckPlannedEnvironment(ctx, caller, address, readRevisionStatus, readEnvironment); err != nil {
 		return appmetrics.Series{}, err
 	}
 	if readErr != nil {
 		return appmetrics.Series{}, apierror.DependencyFor(apierror.SourceVictoriaMetrics, readErr)
 	}
-	if samples == nil {
-		samples = []appmetrics.Sample{}
+	if series.Samples == nil {
+		series.Samples = []appmetrics.Sample{}
 	}
-	return appmetrics.Series{Query: query, Samples: samples}, nil
+	return series, nil
 }

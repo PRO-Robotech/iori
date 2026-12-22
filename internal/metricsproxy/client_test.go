@@ -116,7 +116,8 @@ func TestMetricsProxyClientSendsProofOnlyAndChecksResponseBinding(t *testing.T) 
 	}
 	step := f.claims.Query.Start + f.claims.Query.Step
 	row := `{"timestamp":` + strconv.FormatInt(step, 10) + `,"value":1.5}`
-	resultPrefix := `{"request_id":"` + f.claims.RequestID + `","samples":`
+	prefix := `{"request_id":"` + f.claims.RequestID + `",`
+	resultPrefix := prefix + `"coverage":[{"start":` + strconv.FormatInt(f.claims.Query.Start, 10) + `,"end":` + strconv.FormatInt(step, 10) + `}],"samples":`
 	type reply struct {
 		body, mime string
 		status     int
@@ -145,7 +146,10 @@ func TestMetricsProxyClientSendsProofOnlyAndChecksResponseBinding(t *testing.T) 
 		t.Fatal(err)
 	}
 	for name, body := range map[string]string{
-		"wrong request ID": `{"request_id":"BBCDEFGHIJKLMNOPQRSTUVWXYZ","samples":[` + row + `]}`,
+		"wrong request ID": strings.Replace(resultPrefix, f.claims.RequestID, "BBCDEFGHIJKLMNOPQRSTUVWXYZ", 1) + `[` + row + `]}`,
+		"missing coverage": prefix + `"samples":[]}`,
+		"invalid coverage": prefix + `"coverage":[],"samples":[]}`,
+		"uncovered sample": resultPrefix + `[{"timestamp":` + strconv.FormatInt(step+f.claims.Query.Step, 10) + `,"value":1}]}`,
 		"missing samples":  `{"request_id":"` + f.claims.RequestID + `"}`,
 		"null samples":     resultPrefix + `null}`,
 		"extra member":     resultPrefix + `[],"tenant":17}`,

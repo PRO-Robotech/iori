@@ -6,6 +6,7 @@ package ioriclient
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -45,7 +46,7 @@ func TestMetricSeriesRequiresExactEchoAndFiniteSortedSamples(t *testing.T) {
 	const prefix = `{"metric":"request-rate","start":100,"end":160,"step":30,"samples":`
 	const good = prefix + `[{"timestamp":100,"value":0},{"timestamp":160,"value":3.5}]}`
 	series, err := decodeMetricSeries([]byte(good), q)
-	if err != nil || series.Query != q || len(series.Samples) != 2 || series.Samples[0].Value != 0 || series.Samples[1].Value != 3.5 {
+	if err != nil || series.Query != q || series.Coverage != nil || len(series.Samples) != 2 || series.Samples[0].Value != 0 || series.Samples[1].Value != 3.5 {
 		t.Fatalf("sparse series %v %v", series, err)
 	}
 	empty, err := decodeMetricSeries([]byte(prefix+"[]}"), q)
@@ -83,5 +84,42 @@ func TestMetricSeriesRequiresExactEchoAndFiniteSortedSamples(t *testing.T) {
 	}
 	if _, err := json.Marshal(series); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMetricSeriesDecodesOptionalCoverageStrictly(t *testing.T) {
+	q := contract.Query{Metric: contract.RequestRate, Start: 100, End: 227, Step: 30}
+	const prefix = `{"metric":"request-rate","start":100,"end":227,"step":30,`
+	const coverage = `"coverage":[{"start":100,"end":130},{"start":160,"end":220}]`
+	const samples = `"samples":[{"timestamp":130,"value":0},{"timestamp":190,"value":5}]`
+	want := []contract.Interval{{Start: 100, End: 130}, {Start: 160, End: 220}}
+	for _, rows := range []string{samples, `"samples":[]`} {
+		series, err := decodeMetricSeries([]byte(prefix+rows+","+coverage+"}"), q)
+		if err != nil || !slices.Equal(series.Coverage, want) || series.Samples == nil {
+			t.Fatalf("explicit coverage not preserved: %+v, %v", series, err)
+		}
+	}
+	for name, fields := range map[string]string{
+		"alias":            samples + "," + strings.Replace(coverage, `"coverage"`, `"Coverage"`, 1),
+		"duplicate":        samples + "," + coverage + "," + coverage,
+		"nested alias":     samples + "," + strings.Replace(coverage, `"start"`, `"Start"`, 1),
+		"nested extra":     samples + "," + strings.Replace(coverage, `"start":100`, `"start":100,"tenant":17`, 1),
+		"nested duplicate": samples + "," + strings.Replace(coverage, `"start":100`, `"start":100,"start":100`, 1),
+		"unknown together": samples + "," + coverage + `,"tenant":17`,
+		"null":             samples + `,"coverage":null`,
+		"empty":            samples + `,"coverage":[]`,
+		"null endpoint":    samples + `,"coverage":[{"start":null,"end":130}]`,
+		"null interval":    samples + `,"coverage":[null]`,
+		"wrong type":       samples + `,"coverage":{"start":100,"end":130}`,
+		"off grid end":     samples + "," + strings.Replace(coverage, `"end":220`, `"end":227`, 1),
+		"unmerged":         samples + "," + strings.Replace(coverage, `"start":160`, `"start":130`, 1),
+		"left sample":      strings.Replace(samples, `"timestamp":130`, `"timestamp":100`, 1) + "," + coverage,
+		"gap sample":       strings.Replace(samples, `"timestamp":190`, `"timestamp":160`, 1) + "," + coverage,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, err := decodeMetricSeries([]byte(prefix+fields+"}"), q); err == nil || got.Coverage != nil || got.Samples != nil {
+				t.Fatalf("invalid coverage accepted: %+v, %v", got, err)
+			}
+		})
 	}
 }

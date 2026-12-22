@@ -23,6 +23,7 @@ const (
 
 type Query = contract.Query
 type Sample = contract.Sample
+type Interval = contract.Interval
 type Series = contract.Series
 
 func expression(query Query, addr store.Address) (string, bool) {

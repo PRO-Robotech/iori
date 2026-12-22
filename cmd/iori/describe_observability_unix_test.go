@@ -115,8 +115,11 @@ func TestDescribeObservabilityThroughAttachedAdmin(t *testing.T) {
 			validateWindow("step", strconv.Itoa(describeMetricStep))
 			switch r.URL.Query().Get("metric") {
 			case contract.RequestRate:
-				fmt.Fprintf(w, `{"metric":%q,"start":%s,"end":%s,"step":%d,"samples":[{"timestamp":%s,"value":0}]}`,
-					contract.RequestRate, startUnix, endUnix, describeMetricStep, startUnix)
+				_ = json.NewEncoder(w).Encode(contract.Series{
+					Query:    contract.Query{Metric: contract.RequestRate, Start: start.Unix(), End: end.Unix(), Step: describeMetricStep},
+					Samples:  []contract.Sample{{Timestamp: end.Unix(), Value: 0}},
+					Coverage: []contract.Interval{{Start: end.Unix() - describeMetricStep, End: end.Unix()}},
+				})
 			case contract.HTTP5xxRate:
 				fail(http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 			default:
@@ -175,6 +178,7 @@ func TestDescribeObservabilityThroughAttachedAdmin(t *testing.T) {
 				build.State != "forbidden" || build.Count != nil || build.RequestID != requestID ||
 				ingress.State != "empty" || ingress.Count == nil || *ingress.Count != 0 ||
 				requests.State != "available" || requests.Rate == nil || *requests.Rate != 0 ||
+				len(requests.Coverage) != 1 || requests.Coverage[0] != (contract.Interval{Start: end.Unix() - describeMetricStep, End: end.Unix()}) ||
 				errors.State != "unavailable" || errors.Rate != nil || errors.RequestID != requestID {
 				t.Fatal("summary discarded one source or conflated a read error, missing sample and measured zero")
 			}
@@ -185,6 +189,7 @@ func TestDescribeObservabilityThroughAttachedAdmin(t *testing.T) {
 		func() string {
 			confirmPrivate()
 			if !strings.Contains(out.String(), "limit_reached") || !strings.Contains(out.String(), "Repeat this window") ||
+				!strings.Contains(out.String(), "Unconfirmed intervals (UTC)") ||
 				!strings.Contains(out.String(), "iori logs env/"+reservationEnv+" --source ingress --start "+startUnix+" --end "+endUnix) ||
 				strings.Count(out.String(), "iori top env/"+reservationEnv+" --start "+startUnix+" --end "+endUnix) != 1 {
 				t.Fatal("summary lost the limit or exact repeat commands")

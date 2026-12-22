@@ -73,6 +73,16 @@ func TestClaimsAndVerifyBindTheOperationToTheInstalledTrust(t *testing.T) {
 		t.Fatal("valid operation rejected at issuance")
 	}
 	proof := signGrant(t, f, f.claims)
+	for _, delta := range []time.Duration{200 * time.Millisecond, 2 * metricsgrant.ClockSkew} {
+		if got, ok := metricsgrant.Verify(proof, f.trust, f.public, f.now.Add(-delta)); !ok || got != f.claims {
+			t.Fatalf("valid Gateway clock lead %v rejected", delta)
+		}
+	}
+	for _, at := range []time.Time{f.now.Add(-2*metricsgrant.ClockSkew - time.Millisecond), f.claims.ExpiresAt()} {
+		if _, ok := metricsgrant.Verify(proof, f.trust, f.public, at); ok {
+			t.Fatal("incorrect clock lead or extended expiry accepted")
+		}
+	}
 	if got, ok := metricsgrant.Verify(proof, f.trust, f.public, f.claims.ExpiresAt().Add(-time.Millisecond)); !ok || got != f.claims {
 		t.Fatalf("verified claims=%+v ok=%v", got, ok)
 	}
@@ -99,7 +109,8 @@ func TestClaimsAndVerifyBindTheOperationToTheInstalledTrust(t *testing.T) {
 		"invalid step":       func(c *metricsgrant.Claims) { c.Query.Step = 0 },
 		"unsigned future":    func(c *metricsgrant.Claims) { c.Query.End = f.now.Unix() + 1 },
 		"query digest":       func(c *metricsgrant.Claims) { c.QueryDigest = strings.ToUpper(c.QueryDigest) },
-		"future issued":      func(c *metricsgrant.Claims) { c.IssuedMS++ },
+		"future issued":      func(c *metricsgrant.Claims) { c.IssuedMS += (2 * metricsgrant.ClockSkew).Milliseconds() + 1 },
+		"non-positive life":  func(c *metricsgrant.Claims) { c.IssuedMS++; c.ExpiresMS = c.IssuedMS },
 		"already expired":    func(c *metricsgrant.Claims) { c.ExpiresMS = f.now.UnixMilli() },
 		"lifetime exceeded":  func(c *metricsgrant.Claims) { c.ExpiresMS++ },
 	} {
@@ -112,7 +123,7 @@ func TestClaimsAndVerifyBindTheOperationToTheInstalledTrust(t *testing.T) {
 			}
 		})
 	}
-	for _, now := range []time.Time{f.now.Add(-time.Millisecond), f.claims.ExpiresAt(), f.claims.ExpiresAt().Add(time.Millisecond)} {
+	for _, now := range []time.Time{f.now.Add(-2*metricsgrant.ClockSkew - time.Millisecond), f.claims.ExpiresAt(), f.claims.ExpiresAt().Add(time.Millisecond)} {
 		if got, ok := metricsgrant.Verify(proof, f.trust, f.public, now); f.claims.Valid(f.trust, now) || ok || got != (metricsgrant.Claims{}) {
 			t.Fatalf("accepted outside proof lifetime at %s: %+v ok=%v", now, got, ok)
 		}

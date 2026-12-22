@@ -20,11 +20,14 @@ import (
 )
 
 const (
-	Header        = "X-Iori-Gateway-Proof"
-	Type          = "iori-application-metrics-read-v1+jws"
-	Audience      = "iori-proxy"
-	Action        = "v_readrevisionstatus"
-	Lifetime      = 10 * time.Second
+	Header   = "X-Iori-Gateway-Proof"
+	Type     = "iori-application-metrics-read-v1+jws"
+	Audience = "iori-proxy"
+	Action   = "v_readrevisionstatus"
+	Lifetime = 10 * time.Second
+	// ClockSkew bounds one process's offset from the common time source.
+	// The relative offset of two such processes is at most twice this.
+	ClockSkew     = time.Second
 	APIIdentity   = "spiffe://iori-kind.local/owners/iori-api"
 	ProxyIdentity = "spiffe://iori-kind.local/owners/iori-proxy"
 	APICaller     = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api"
@@ -97,7 +100,8 @@ func (c Claims) Valid(t Trust, now time.Time) bool {
 		jwsv1.ValidID(c.ClientID) && (c.ActorAccount == "" || jwsv1.ValidID(c.ActorAccount)) && c.Level > 0 &&
 		c.Method == http.MethodGet && c.Action == Action && c.Target.Valid() &&
 		c.Path == "/iori/v1/environments/"+c.Target.EnvironmentID+"/metrics" &&
-		c.IssuedMS > 0 && c.IssuedMS <= now.UnixMilli() && now.UnixMilli() < c.ExpiresMS &&
+		c.IssuedMS > 0 && c.IssuedMS <= now.Add(2*ClockSkew).UnixMilli() &&
+		c.IssuedMS < c.ExpiresMS && now.UnixMilli() < c.ExpiresMS &&
 		c.ExpiresMS <= jwsv1.MaxSafeEpoch && c.ExpiresMS-c.IssuedMS <= Lifetime.Milliseconds() &&
 		c.Query.Valid(time.UnixMilli(c.IssuedMS)) && digest.MatchString(c.QueryDigest)
 }

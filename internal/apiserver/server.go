@@ -41,8 +41,7 @@ type Config struct {
 	PublicAddress, PrivateAddress, OpsAddress string
 	PublicCertificate, PrivateCertificate     tls.Certificate
 	ControllerRoots                           *x509.CertPool
-	GatewayRoots                              *x509.CertPool
-	GatewayCertificate                        func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	GatewayIdentity                           metricsgrant.ServerMaterial
 	Maintenance                               *http.Server
 	VaultProjectionAuthority                  *http.Server
 	ShutdownTimeout                           time.Duration
@@ -116,22 +115,13 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		Certificates: []tls.Certificate{cfg.PublicCertificate},
 		MinVersion:   tls.VersionTLS12,
 	}
-	if cfg.GatewayRoots != nil {
-		server.public.TLSConfig = gatewayTLS(cfg)
+	if cfg.GatewayIdentity != nil {
+		server.public.TLSConfig, err = metricsgrant.ServerTLS(metricsgrant.GatewayCaller, cfg.GatewayIdentity)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return server, nil
-}
-
-func gatewayTLS(cfg Config) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: cfg.GatewayCertificate,
-		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: cfg.GatewayRoots.Clone(), SessionTicketsDisabled: true,
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if !metricsgrant.VerifiedClient(state, metricsgrant.GatewayCaller) {
-				return errors.New("verified Iori Gateway client required")
-			}
-			return nil
-		},
-	}
 }
 
 func openPrivateListener(cfg Config, deps Dependencies, accepting func() bool) (*apigrpc.Server, error) {
@@ -222,10 +212,6 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.ControllerRoots == nil || cfg.ControllerRoots.Equal(x509.NewCertPool()) {
 		return errors.New("private API requires explicit controller client trust roots")
-	}
-	if (cfg.GatewayRoots == nil) != (cfg.GatewayCertificate == nil) ||
-		(cfg.GatewayRoots != nil && cfg.GatewayRoots.Equal(x509.NewCertPool())) {
-		return errors.New("Gateway ingress requires both the explicit CA and a serving identity")
 	}
 	return nil
 }

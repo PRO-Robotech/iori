@@ -4,9 +4,12 @@
 package platformgateway
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
+	"net/http"
 	"os"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/metricsproxy"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 // An incomplete protected profile must never select the legacy path.
@@ -29,12 +33,12 @@ func (m gatewayMaterial) newRuntimeGateway(hosts Hosts, upstreams map[Backend]Up
 	if err != nil || !trust.Valid() {
 		return nil, gatewayMaterialError
 	}
-	if _, _, err = m.metricsCredentials(); err != nil {
+	if _, _, _, err = m.metricsCredentials(); err != nil {
 		return nil, err
 	}
 	api := upstreams[Iori]
 	api.TLS = &tls.Config{RootCAs: m.trust.backend, MinVersion: tls.VersionTLS13, GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		client, _, err := m.metricsCredentials()
+		client, _, _, err := m.metricsCredentials()
 		if err != nil {
 			return nil, err
 		}
@@ -42,35 +46,84 @@ func (m gatewayMaterial) newRuntimeGateway(hosts Hosts, upstreams map[Backend]Up
 	}}
 	upstreams[Iori] = api
 	scope := metricsproxy.ProjectedScope{Trust: trust, Registry: registry}
-	return NewWithMetricsProof(hosts, upstreams, policy, MetricsAdmission{
+	g, err := NewWithMetricsProof(hosts, upstreams, policy, MetricsAdmission{
 		Trust: trust, Target: scope.Target,
 		SigningKey: func() (ed25519.PrivateKey, error) {
-			_, signer, err := m.metricsCredentials()
+			_, signer, _, err := m.metricsCredentials()
 			return signer, err
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	exchange := g.upstreams[Iori].transport
+	for _, transport := range []*http.Transport{exchange.reads, exchange.writes} {
+		transport.DialTLSContext = m.metricsDialer(transport.TLSClientConfig)
+	}
+	return g, nil
+}
+
+func (m gatewayMaterial) metricsDialer(base *tls.Config) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		client, _, roots, err := m.metricsCredentials()
+		if err != nil {
+			return nil, err
+		}
+		cfg := base.Clone()
+		cfg.RootCAs = roots
+		cfg.NextProtos = []string{"http/1.1"}
+		requested := false
+		cfg.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if info.SupportsCertificate(&client) != nil {
+				return nil, gatewayMaterialError
+			}
+			requested = true
+			return &client, nil
+		}
+		dialer := tls.Dialer{Config: cfg}
+		conn, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		if !requested {
+			_ = conn.Close()
+			return nil, gatewayMaterialError
+		}
+		return conn, nil
+	}
 }
 
 // Load both credentials from one pinned Kubernetes projected-volume generation.
 // Only this process receives the signing key. Renewal requires no restart.
-func (m gatewayMaterial) metricsCredentials() (tls.Certificate, ed25519.PrivateKey, error) {
+func (m gatewayMaterial) metricsCredentials() (tls.Certificate, ed25519.PrivateKey, *x509.CertPool, error) {
 	var client tls.Certificate
 	var key ed25519.PrivateKey
+	var roots *x509.CertPool
 	err := withGatewayGeneration(m.directory, func(projection, generation *os.Root) error {
+		raw, err := readGatewayFile(projection, generation, "backend-ca.crt", false, 128<<10)
+		if err != nil {
+			return gatewayMaterialError
+		}
+		roots, err = ownerhttp.SystemRoots(raw, time.Now())
+		if err != nil {
+			return gatewayMaterialError
+		}
 		now := time.Now()
 		cert, err := readGatewayIdentity(projection, generation, gatewayIdentityProfile{
 			file: "api", san: metricsgrant.GatewayCaller, tag: 6, usage: x509.ExtKeyUsageClientAuth,
-		}, m.trust.backend, now)
+		}, roots, now)
 		if err != nil {
 			return gatewayMaterialError
 		}
 		proof, err := readGatewayIdentity(projection, generation, gatewayIdentityProfile{
 			file: "gateway-proof", san: metricsgrant.SigningIdentity, tag: 6, usage: x509.ExtKeyUsageCodeSigning,
-		}, m.trust.backend, now)
+		}, roots, now)
 		if err != nil {
 			return gatewayMaterialError
 		}
-		public, valid := metricsgrant.SigningPublicKey(proof.Certificate[0], m.trust.backend, now)
+		public, valid := metricsgrant.SigningPublicKey(proof.Certificate[0], roots, now)
 		signer, ok := proof.PrivateKey.(ed25519.PrivateKey)
 		if !valid || !ok || !public.Equal(signer.Public()) || public.Equal(cert.Leaf.PublicKey) {
 			return gatewayMaterialError
@@ -79,7 +132,7 @@ func (m gatewayMaterial) metricsCredentials() (tls.Certificate, ed25519.PrivateK
 		return nil
 	})
 	if err != nil {
-		return tls.Certificate{}, nil, gatewayMaterialError
+		return tls.Certificate{}, nil, nil, gatewayMaterialError
 	}
-	return client, key, nil
+	return client, key, roots, nil
 }

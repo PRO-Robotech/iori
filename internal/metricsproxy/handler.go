@@ -154,7 +154,7 @@ func (h *handler) read(ctx context.Context, proof string) ([]byte, int) {
 			complete = append(complete, row)
 		}
 	}
-	body, err := json.Marshal(result{RequestID: claims.RequestID, Samples: complete})
+	body, err := json.Marshal(result{RequestID: claims.RequestID, Coverage: scope.coverage(claims.Query), Samples: complete})
 	if err != nil || len(body) > responseLimit || ctx.Err() != nil || !time.Now().Before(claims.ExpiresAt()) {
 		return nil, http.StatusServiceUnavailable
 	}
@@ -208,4 +208,23 @@ func (s Scope) covers(start, end int64) bool {
 		}
 	}
 	return false
+}
+
+// Align ownership evidence inwards to the public grid. No tenant IDs, route
+// UIDs or routing digests are exposed to callers, even for an empty series.
+func (s Scope) coverage(q appmetrics.Query) []appmetrics.Interval {
+	periods := make([]appmetrics.Interval, 0, len(s.Covered))
+	for _, span := range s.Covered {
+		start := q.Start + ((span.Start-q.Start+q.Step-1)/q.Step)*q.Step
+		end := q.Start + ((span.End-q.Start)/q.Step)*q.Step
+		if end <= start {
+			continue
+		}
+		if n := len(periods); n > 0 && periods[n-1].End == start {
+			periods[n-1].End = end
+			continue
+		}
+		periods = append(periods, appmetrics.Interval{Start: start, End: end})
+	}
+	return periods
 }

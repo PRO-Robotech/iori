@@ -236,7 +236,7 @@ func TestProxyRejectsUntrustedOrExpiredProofBeforeResolvingScope(t *testing.T) {
 		"query":         func(c *metricsgrant.Claims) { c.Query.Step = 0 },
 		"query digest":  func(c *metricsgrant.Claims) { c.QueryDigest = "invalid" },
 		"expired":       func(c *metricsgrant.Claims) { c.ExpiresMS = now.Add(-time.Second).UnixMilli() },
-		"future-issued": func(c *metricsgrant.Claims) { c.IssuedMS = now.Add(time.Second).UnixMilli() },
+		"future-issued": func(c *metricsgrant.Claims) { c.IssuedMS = now.Add(2*metricsgrant.ClockSkew + time.Second).UnixMilli() },
 		"long lifetime": func(c *metricsgrant.Claims) { c.ExpiresMS = c.IssuedMS + 11_000 },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -440,7 +440,9 @@ func TestProxyReturnsOnlyCompleteConfirmedIntervals(t *testing.T) {
 	})
 	proof := signMetricsProof(t, f.private, f.claims)
 	w := expectProxyStatus(t, newMetricsHandler(t, cfg), proxyRequest(t, proof, api), http.StatusOK)
-	want := result{RequestID: f.claims.RequestID, Samples: []appmetrics.Sample{
+	want := result{RequestID: f.claims.RequestID, Coverage: []appmetrics.Interval{
+		{Start: q.Start + 30, End: q.Start + 90}, {Start: q.Start + 120, End: q.Start + 150},
+	}, Samples: []appmetrics.Sample{
 		{Timestamp: q.Start + 60, Value: 0}, {Timestamp: q.Start + 90, Value: 3}, {Timestamp: q.Start + 150, Value: 5},
 	}}
 	expected, err := json.Marshal(want)

@@ -1126,7 +1126,13 @@ paths:
     get:
       operationId: ApplicationMetrics_Read
       summary: Прочитать агрегированные HTTP-метрики приложения в окружении
-      description: Доступно при настроенном приватном соединении с VictoriaMetrics. Для запроса требуется readRevisionStatus на точном зарегистрированном окружении. Iori получает четыре идентификатора из подтверждённого адреса окружения и проверяет доступ повторно перед ответом. Временной диапазон задаётся в секундах Unix UTC. Начало должно предшествовать концу, находиться в пределах последних семи суток, а диапазон ограничен 24 часами и 1441 точкой. Пустой ряд означает отсутствие наблюдений.
+      description: >-
+        Доступно при настроенном приватном источнике статистики. Для запроса требуется readRevisionStatus
+        на точном зарегистрированном окружении. Iori получает область из подтверждённого адреса окружения
+        и проверяет доступ повторно перед ответом. Временной диапазон задаётся в секундах Unix UTC.
+        Начало должно предшествовать концу, находиться в пределах последних семи суток, а диапазон ограничен
+        24 часами и 1441 точкой. Пустой массив samples означает отсутствие наблюдений в подтверждённых интервалах,
+        если источник передал coverage. При отсутствии coverage покрытие неизвестно.
       x-iori-http-only: true
       x-kaname-action: readRevisionStatus
       x-kaname-permission: iori.environments.getRevisionStatus
@@ -1137,7 +1143,7 @@ paths:
       - name: metric
         in: query
         required: true
-        description: Запросы в секунду по совпавшему HTTPRoute или только его ответы 5xx. Скорость вычисляется за пять минут.
+        description: Запросы в секунду по HTTPRoute или только его ответы 5xx. Источник с подтверждённым покрытием вычисляет скорость для каждого полного интервала длиной step.
         schema:
           type: string
           enum: [request-rate, http-5xx-rate]
@@ -1176,6 +1182,7 @@ paths:
                   samples:
                     type: array
                     maxItems: 1441
+                    description: При наличии coverage отметка времени каждой точки совпадает с правой границей её полного интервала измерения.
                     items:
                       type: object
                       additionalProperties: false
@@ -1183,6 +1190,22 @@ paths:
                       properties:
                         timestamp: {type: integer, format: int64}
                         value: {type: number, minimum: 0}
+                  coverage:
+                    type: array
+                    minItems: 1
+                    maxItems: 64
+                    description: >-
+                      Подтверждённые полуоткрытые интервалы [start, end) на сетке запроса. Они содержат только полные
+                      шаги, упорядочены по возрастанию, не пересекаются и объединены при смежности. Пропуски
+                      обозначают неподтверждённые интервалы и не дают значения скорости. Отсутствие поля означает
+                      неизвестное покрытие.
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [start, end]
+                      properties:
+                        start: {type: integer, format: int64, minimum: 1}
+                        end: {type: integer, format: int64, minimum: 1}
         '400':
           $ref: '#/components/responses/Status400'
         '401':

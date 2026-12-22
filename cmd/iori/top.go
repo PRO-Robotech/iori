@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
@@ -148,9 +149,24 @@ func writeEnvironmentMetrics(out io.Writer, format string, m environmentMetrics)
 	if len(m.Series) != 2 {
 		return errors.New("missing HTTP series")
 	}
-	if len(m.Series[0].Samples) == 0 && len(m.Series[1].Samples) == 0 {
-		_, err := fmt.Fprintf(out, "No HTTP samples for %s in this window. Check route traffic or try a longer --since.\n", m.EnvironmentID)
-		return err
+	noSamples := len(m.Series[0].Samples) == 0 && len(m.Series[1].Samples) == 0
+	var coverageNotes []string
+	if noSamples || len(m.Series[0].Coverage) != 0 || len(m.Series[1].Coverage) != 0 {
+		for _, series := range m.Series {
+			if detail := metricCoverageDetail(series.Query, series.Coverage); detail != "" {
+				coverageNotes = append(coverageNotes, series.Metric+"  "+detail)
+			}
+		}
+	}
+	if noSamples {
+		message := "No HTTP samples for %s in this window. Check route traffic or try a longer --since.\n"
+		if len(coverageNotes) != 0 {
+			message = "No HTTP samples returned for %s.\n"
+		}
+		if _, err := fmt.Fprintf(out, message, m.EnvironmentID); err != nil {
+			return err
+		}
+		return writeMetricCoverageNotes(out, coverageNotes)
 	}
 	table := resourceTable{kind: "environment", header: []string{"ENVIRONMENT", "METRIC", "RATE/S", "OBSERVED AT (UTC)", "SAMPLES"}}
 	stamp := func(v int64) string { return time.Unix(v, 0).UTC().Format(time.RFC3339) }
@@ -185,5 +201,42 @@ func writeEnvironmentMetrics(out io.Writer, format string, m environmentMetrics)
 			table.add(m.EnvironmentID, series.Metric, rate, timestamp, strconv.Itoa(len(series.Samples)))
 		}
 	}
-	return table.write(out, format)
+	if err := table.write(out, format); err != nil {
+		return err
+	}
+	return writeMetricCoverageNotes(out, coverageNotes)
+}
+
+func writeMetricCoverageNotes(out io.Writer, notes []string) error {
+	for _, note := range notes {
+		if _, err := fmt.Fprintln(out, note); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func metricCoverageDetail(q contract.Query, coverage []contract.Interval) string {
+	if len(coverage) == 0 {
+		return "Coverage unknown"
+	}
+	gridEnd := q.End - (q.End-q.Start)%q.Step
+	var gaps []string
+	addGap := func(start, end int64) {
+		if start < end {
+			from := time.Unix(start, 0).UTC().Format(time.RFC3339)
+			to := time.Unix(end, 0).UTC().Format(time.RFC3339)
+			gaps = append(gaps, fmt.Sprintf("[%s, %s)", from, to))
+		}
+	}
+	end := q.Start
+	for _, interval := range coverage {
+		addGap(end, interval.Start)
+		end = interval.End
+	}
+	addGap(end, gridEnd)
+	if len(gaps) == 0 {
+		return ""
+	}
+	return "Unconfirmed intervals (UTC) " + strings.Join(gaps, ", ")
 }

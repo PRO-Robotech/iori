@@ -148,8 +148,28 @@ func TestOpenBaoNativeMetricsRegistryBootstrapAndAudit(t *testing.T) {
 	if err := registry.audit(ctx, audit); err != nil {
 		t.Fatalf("audit of advanced shard: %v", err)
 	}
+	fenceAt, err := time.Parse(time.RFC3339Nano, registry.metadata["fence_at"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedFence, err := decodeMetricsRegistry([]byte(metricsRegistryFixtureProfile(registry.metadata["generation"], fenceAt.Add(time.Second))), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := changedFence.audit(ctx, audit); err == nil {
+		t.Fatal("same generation was adopted with a different fenceAt")
+	}
 	if err := other.audit(ctx, audit); err == nil {
 		t.Fatal("old registry was adopted into a new generation")
+	}
+	changed := metricsMetadataPath(registry.shards[len(registry.shards)-1])
+	if err := bao.writeKindPKI(ctx, root, changed, map[string]any{
+		"metadata_cas": 1, "custom_metadata": registry.metadata,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.audit(ctx, audit); err == nil || !strings.Contains(err.Error(), changed) {
+		t.Fatalf("audit accepted an updated metadata revision: %v", err)
 	}
 	if err := bao.call(ctx, http.MethodDelete, metadata, root, nil, nil); err != nil {
 		t.Fatal(err)

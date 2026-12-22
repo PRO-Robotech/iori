@@ -4,10 +4,32 @@
 package ownerhttp
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"time"
 )
+
+// SystemRoots reads the platform's single public trust anchor. Never extend
+// it with the host's roots, an application CA or an intermediate issuer.
+func SystemRoots(raw []byte, now time.Time) (*x509.CertPool, error) {
+	raw = bytes.TrimSpace(raw)
+	block, rest := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 ||
+		!bytes.Equal(raw, bytes.TrimSpace(pem.EncodeToMemory(block))) {
+		return nil, ErrInvalidConfig
+	}
+	root, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || !root.IsCA || !root.BasicConstraintsValid || root.KeyUsage&x509.KeyUsageCertSign == 0 ||
+		!bytes.Equal(root.RawSubject, root.RawIssuer) || root.CheckSignatureFrom(root) != nil ||
+		now.Before(root.NotBefore) || !now.Before(root.NotAfter) {
+		return nil, ErrInvalidConfig
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(root)
+	return pool, nil
+}
 
 // CertificateChainValidAt checks the validity periods of a previously
 // verified chain or the certificate material retained by the local peer.

@@ -6,8 +6,12 @@ package platformgateway
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/metricsgrant"
@@ -99,4 +103,77 @@ func TestProtectedGatewayActivationAndRenewal(t *testing.T) {
 	if _, err := sign(); err == nil {
 		t.Fatal("accepted a Kaname credential as Iori Gateway")
 	}
+}
+
+func TestGatewayMetricsDialUsesCurrentSystemRoot(t *testing.T) {
+	fixture := newRuntimeFixture(t)
+	fixture.publish(fixture.metricsGeneration(100))
+	material := fixture.loadedMaterial()
+	t.Setenv("IORI_GATEWAY_METRICS_INSTALLATION_ID", "install")
+	t.Setenv("IORI_GATEWAY_METRICS_CLUSTER_ID", "iori-kind")
+	t.Setenv("IORI_GATEWAY_METRICS_REGISTRY_UID", "ed7daf76-3f52-48bf-ac9f-25f17d072f53")
+	g, err := material.newRuntimeGateway(routeTestHosts, material.upstreams(), NewPolicy(policyUser(), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.CloseIdleConnections)
+	server := func(f *runtimeFixture, clientAuth tls.ClientAuthType) string {
+		leaf := f.leaf(gatewayIdentityProfile{san: ioriKindHost, usage: x509.ExtKeyUsageServerAuth}, 250)
+		uri, err := url.Parse(metricsgrant.APIIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf.URIs = []*url.URL{uri}
+		raw := make(map[string][]byte)
+		f.issue(raw, "upstream", leaf, "backend", runtimeKey(t))
+		pair, err := tls.X509KeyPair(raw["upstream.crt"], raw["upstream.key"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := x509.NewCertPool()
+		pool.AddCert(f.roots["backend"].cert)
+		srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientAuth: clientAuth, ClientCAs: pool, MinVersion: tls.VersionTLS13}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv.Listener.Addr().String()
+	}
+	check := func(address string, allowed bool) {
+		t.Helper()
+		for _, tr := range []*http.Transport{g.upstreams[Iori].transport.reads, g.upstreams[Iori].transport.writes} {
+			conn, err := tr.DialTLSContext(t.Context(), "tcp", address)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if (err == nil) != allowed {
+				t.Fatalf("allowed=%v, handshake error %v", allowed, err)
+			}
+		}
+	}
+	old := server(fixture, tls.RequireAndVerifyClientCert)
+	next := newRuntimeFixture(t)
+	replacement := server(next, tls.RequireAndVerifyClientCert)
+	check(old, true)
+	check(replacement, false)
+	check(server(fixture, tls.NoClientCert), false)
+	extra := fixture.metricsGeneration(135)
+	extra["backend-ca.crt"] = append(extra["backend-ca.crt"], next.roots["backend"].pem...)
+	fixture.publish(extra)
+	if _, err := g.metrics.SigningKey(); err == nil {
+		t.Fatal("two roots selected for the single system CA")
+	}
+	check(old, false)
+	mixed := fixture.metricsGeneration(150)
+	mixed["backend-ca.crt"] = next.roots["backend"].pem
+	fixture.publish(mixed)
+	if _, err := g.metrics.SigningKey(); err == nil {
+		t.Fatal("accepted old signer after trust changed")
+	}
+	check(old, false)
+	fixture.publish(next.metricsGeneration(200))
+	if _, err := g.metrics.SigningKey(); err != nil {
+		t.Fatal(err)
+	}
+	check(replacement, true)
+	check(old, false)
 }

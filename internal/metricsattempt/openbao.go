@@ -101,7 +101,7 @@ func (c *Client) read(ctx context.Context, endpoint, token string) (int64, map[s
 	data, _ := reply["data"].(map[string]any)
 	payload, _ := data["data"].(map[string]any)
 	entries, ok := payload["entries"].(map[string]any)
-	version := liveVersion(data["metadata"])
+	version := c.liveVersion(data["metadata"])
 	if !ok || len(payload) != 1 || len(entries) > shardCapacity || version == 0 || (version == 1) != (len(entries) == 0) {
 		return 0, nil, ErrUnavailable
 	}
@@ -131,15 +131,19 @@ func (c *Client) write(ctx context.Context, endpoint, token string, version int6
 	if err != nil {
 		return err
 	}
-	if liveVersion(reply["data"]) != version+1 {
+	// The data CAS uses a separate version counter from metadata CAS. Bao
+	// returns the custom metadata it observed in this data write, so a change
+	// between the read and write may spend the ID but cannot permit dispatch.
+	if c.liveVersion(reply["data"]) != version+1 {
 		return ErrUnavailable
 	}
 	return nil
 }
 
-func liveVersion(value any) int64 {
+func (c *Client) liveVersion(value any) int64 {
 	metadata, _ := value.(map[string]any)
-	if metadata["deletion_time"] != "" || metadata["destroyed"] != false {
+	if metadata["deletion_time"] != "" || metadata["destroyed"] != false ||
+		!MatchesShardMetadata(metadata["custom_metadata"], c.metadata) {
 		return 0
 	}
 	version := positiveInt(metadata["version"])

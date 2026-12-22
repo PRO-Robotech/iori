@@ -103,8 +103,22 @@ func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server)
 		return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
 	}
 	config := server.TLSConfig
+	if profile.Mode == apiconfig.ProxyApplicationMetricsMode {
+		if len(config.Certificates) != 0 || config.GetConfigForClient == nil || config.GetCertificate != nil ||
+			config.MinVersion != tls.VersionTLS13 || !config.SessionTicketsDisabled || config.VerifyConnection == nil ||
+			config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil {
+			return fmt.Errorf("proxy listener %q requires the protected metrics TLS profile", profile.Name)
+		}
+		live, err := config.GetConfigForClient(nil)
+		if err != nil || live == nil || len(live.Certificates) != 1 || live.Certificates[0].Leaf == nil || live.Certificates[0].PrivateKey == nil ||
+			live.GetConfigForClient != nil || live.GetCertificate != nil || live.VerifyConnection == nil ||
+			live.MinVersion != tls.VersionTLS13 || !live.SessionTicketsDisabled || live.ClientAuth != tls.RequireAndVerifyClientCert || live.ClientCAs == nil {
+			return fmt.Errorf("proxy listener %q requires a rotating TLS 1.3 identity and a pinned API client", profile.Name)
+		}
+		return nil
+	}
 	if len(config.Certificates) == 0 {
-		if (profile.Mode != "vault-projection-proof" && profile.Mode != "postgres-wal" && profile.Mode != apiconfig.ProxyApplicationMetricsMode) || config.GetCertificate == nil || config.GetConfigForClient != nil ||
+		if (profile.Mode != "vault-projection-proof" && profile.Mode != "postgres-wal") || config.GetCertificate == nil || config.GetConfigForClient != nil ||
 			config.MinVersion != tls.VersionTLS13 || !config.SessionTicketsDisabled {
 			return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
 		}
@@ -112,11 +126,6 @@ func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server)
 		if err != nil || cert == nil || cert.Leaf == nil || cert.PrivateKey == nil || len(cert.Certificate) == 0 {
 			return fmt.Errorf("proxy listener %q requires its projected server certificate", profile.Name)
 		}
-	}
-	if profile.Mode == apiconfig.ProxyApplicationMetricsMode &&
-		(len(config.Certificates) != 0 || config.MinVersion != tls.VersionTLS13 || config.VerifyConnection == nil ||
-			config.GetCertificate == nil || !config.SessionTicketsDisabled || config.GetConfigForClient != nil) {
-		return fmt.Errorf("proxy listener %q requires a rotating TLS 1.3 identity and a pinned API client", profile.Name)
 	}
 	if profile.Mode == workloadDeliveryMode {
 		// This mode uses the delivery owner's bound Pod tokens at /v1/prepare.

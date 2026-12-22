@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,7 +68,7 @@ func TestOpenApplicationMetricsListener(t *testing.T) {
 	}
 	t.Cleanup(release)
 	if server.TLSConfig.MinVersion != tls.VersionTLS13 || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert ||
-		server.TLSConfig.VerifyConnection == nil || server.TLSConfig.GetCertificate == nil || !server.TLSConfig.SessionTicketsDisabled {
+		server.TLSConfig.VerifyConnection == nil || server.TLSConfig.GetConfigForClient == nil || !server.TLSConfig.SessionTicketsDisabled {
 		t.Fatal("incomplete mutual TLS")
 	}
 	listener := effectTestListener(t)
@@ -95,14 +96,32 @@ func TestOpenApplicationMetricsListener(t *testing.T) {
 	if _, err := post(issue("gateway", metricsgrant.GatewayCaller, x509.ExtKeyUsageClientAuth)); err == nil {
 		t.Fatal("Gateway bypassed the API")
 	}
-	first, err := server.TLSConfig.GetCertificate(nil)
+	first, err := server.TLSConfig.GetConfigForClient(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	issue("proxy", metricsgrant.ProxyIdentity, x509.ExtKeyUsageServerAuth)
-	refreshed, err := server.TLSConfig.GetCertificate(nil)
-	if err != nil || refreshed.Leaf.Equal(first.Leaf) {
+	refreshed, err := server.TLSConfig.GetConfigForClient(nil)
+	if err != nil || refreshed.Certificates[0].Leaf.Equal(first.Certificates[0].Leaf) {
 		t.Fatal("listener failed to reload a valid renewal")
+	}
+	// A trust-manager update can arrive before the newly issued leaves.
+	// A running listener must not reuse any material from the former CA.
+	writeTLSFiles(t, filepath.Dir(api.CAFile))
+	if _, err := server.TLSConfig.GetConfigForClient(nil); err == nil {
+		t.Fatal("kept serving the old leaf under new trust")
+	}
+	issue("proxy", metricsgrant.ProxyIdentity, x509.ExtKeyUsageServerAuth)
+	if _, err := post(api); err == nil {
+		t.Fatal("old API client accepted under a new root")
+	}
+	api = issue("api", metricsgrant.APICaller, x509.ExtKeyUsageClientAuth)
+	if status, err := post(api); err != nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("old signer should be unavailable: %d %v", status, err)
+	}
+	issue("proof", metricsgrant.SigningIdentity, x509.ExtKeyUsageCodeSigning)
+	if status, err := post(api); err != nil || status != http.StatusForbidden {
+		t.Fatalf("new root and leaves did not recover: %d %v", status, err)
 	}
 	issue("proof", metricsgrant.APICaller, x509.ExtKeyUsageClientAuth)
 	if status, err := post(api); err != nil || status != http.StatusServiceUnavailable {
@@ -173,30 +192,39 @@ func TestApplicationMetricsProfilePinsAPIServerAndGatewayTrust(t *testing.T) {
 		Private: ControllerListener{Address: ":8444", CertificateFile: private.CertificateFile, KeyFile: private.KeyFile, ClientCAFile: private.CAFile},
 	}
 	base, err := cfg.LoadServer()
-	if err != nil || base.GatewayRoots != nil || base.GatewayCertificate != nil {
+	if err != nil || base.GatewayIdentity != nil {
 		t.Fatal("changed an unselected listener")
 	}
 	cfg.Runtime.Victoria = &victoriaConfig{ClusterID: p.ClusterID, RegistryUID: p.RegistryUID,
 		MetricsProxy: &metricsProxyEndpoint{Origin: "https://iori-proxy.prt-iori.svc.cluster.local:11443", TLS: api}}
 	server, err := cfg.LoadServer()
-	if err != nil || server.GatewayCertificate == nil || server.GatewayRoots == nil {
+	if err != nil || server.GatewayIdentity == nil {
 		t.Fatal("missing mTLS ingress for required Gateway")
 	}
-	first, err := server.GatewayCertificate(nil)
+	first, _, err := server.GatewayIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
 	issue("public", metricsgrant.ProxyIdentity, x509.ExtKeyUsageServerAuth)
-	if _, err := server.GatewayCertificate(nil); err == nil {
+	if _, _, err := server.GatewayIdentity(); err == nil {
 		t.Fatal("chose Proxy certificate during API renewal")
 	}
 	if _, err := cfg.LoadServer(); err == nil {
 		t.Fatal("started with a different server identity")
 	}
 	issue("public", metricsgrant.APIIdentity, x509.ExtKeyUsageServerAuth)
-	next, err := server.GatewayCertificate(nil)
+	next, _, err := server.GatewayIdentity()
 	if err != nil || next.Leaf.Equal(first.Leaf) {
 		t.Fatal("failed to load renewed API certificate")
+	}
+	writeTLSFiles(t, filepath.Dir(api.CAFile))
+	if _, _, err := server.GatewayIdentity(); err == nil {
+		t.Fatal("served stale material after a root switch")
+	}
+	issue("public", metricsgrant.APIIdentity, x509.ExtKeyUsageServerAuth)
+	renewed, roots, err := server.GatewayIdentity()
+	if err != nil || renewed.Leaf.Equal(next.Leaf) || roots == nil {
+		t.Fatal("API did not adopt the newly issued trust bundle")
 	}
 	cfg.Runtime.Victoria.MetricsProxy.TLS.CAFile = ""
 	if _, err := cfg.LoadServer(); err == nil {

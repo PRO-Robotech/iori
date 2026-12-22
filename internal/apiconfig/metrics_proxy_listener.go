@@ -80,22 +80,23 @@ func (p metricsListenerProfile) open() (*http.Server, error) {
 	}
 	scope := metricsproxy.ProjectedScope{Trust: trust, Registry: registry}
 	clientTLS := func() (*tls.Config, error) {
-		cfg, err := p.Client.Load()
-		if err != nil || !metricsIdentity(&cfg.Certificates[0], cfg.RootCAs, observabilityhttp.VictoriaStatsProxyClientURI, x509.ExtKeyUsageClientAuth) {
-			return nil, errMetricsProfile
-		}
-		cfg.MinVersion = tls.VersionTLS13
-		return cfg, nil
+		return metricsClientTLS(p.Client, observabilityhttp.VictoriaStatsProxyClientURI)
 	}
-	outbound, err := clientTLS()
+	if _, err := clientTLS(); err != nil {
+		return nil, err
+	}
+	serving := metricsServingIdentity(p.Listen, p.Client.CAFile, metricsgrant.ProxyIdentity)
+	inbound, err := metricsgrant.ServerTLS(metricsgrant.APICaller, serving)
 	if err != nil {
 		return nil, err
 	}
-	serving := metricsServingIdentity(p.Listen, outbound.RootCAs, metricsgrant.ProxyIdentity)
-	if _, err = serving(nil); err != nil {
-		return nil, err
+	key := func() (ed25519.PublicKey, error) {
+		roots, err := metricsSystemRoots(p.Client.CAFile)
+		if err != nil {
+			return nil, errMetricsProfile
+		}
+		return p.gatewayKey(roots)
 	}
-	key := func() (ed25519.PublicKey, error) { return p.gatewayKey(outbound.RootCAs) }
 	if _, err = key(); err != nil {
 		return nil, err
 	}
@@ -115,16 +116,7 @@ func (p metricsListenerProfile) open() (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	server := ownerHTTPServer(p.Listen.Address, &tls.Config{
-		MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: outbound.RootCAs,
-		GetCertificate: serving, SessionTicketsDisabled: true,
-		VerifyConnection: func(s tls.ConnectionState) error {
-			if !metricsgrant.VerifiedClient(s, metricsgrant.APICaller) {
-				return errMetricsProfile
-			}
-			return nil
-		},
-	}, 5*time.Second)
+	server := ownerHTTPServer(p.Listen.Address, inbound, 5*time.Second)
 	server.Handler = handler
 	server.ReadTimeout = 3 * time.Second
 	server.ReadHeaderTimeout = 2 * time.Second

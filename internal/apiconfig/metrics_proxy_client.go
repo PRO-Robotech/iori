@@ -21,6 +21,27 @@ import (
 
 var errMetricsProfile = errors.New("invalid protected application metrics profile")
 
+func metricsSystemRoots(file string) (*x509.CertPool, error) {
+	raw, err := readMaterial(file, maxCertificateSize, false)
+	if err != nil {
+		return nil, errMetricsProfile
+	}
+	defer clear(raw)
+	return ownerhttp.SystemRoots(raw, time.Now())
+}
+
+func metricsClientTLS(files MTLS, uri string) (*tls.Config, error) {
+	roots, err := metricsSystemRoots(files.CAFile)
+	if err != nil {
+		return nil, errMetricsProfile
+	}
+	pair, err := loadKeyPair(files.CertificateFile, files.KeyFile)
+	if err != nil || !metricsIdentity(&pair, roots, uri, x509.ExtKeyUsageClientAuth) {
+		return nil, errMetricsProfile
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{pair}}, nil
+}
+
 // The API gets a client identity and the system CA. Neither Gateway signing
 // material nor credentials for the Proxy's destinations belong in this profile.
 type metricsProxyEndpoint struct {
@@ -29,25 +50,25 @@ type metricsProxyEndpoint struct {
 }
 
 func (p metricsProxyEndpoint) gateway(cfg *apiserver.Config, listener HTTPSListener) error {
-	roots, err := LoadRoots(p.TLS.CAFile)
-	if err != nil {
-		return errMetricsProfile
-	}
-	get := metricsServingIdentity(listener, roots, metricsgrant.APIIdentity)
-	if _, err = get(nil); err != nil {
+	get := metricsServingIdentity(listener, p.TLS.CAFile, metricsgrant.APIIdentity)
+	if _, _, err := get(); err != nil {
 		return err
 	}
-	cfg.GatewayRoots, cfg.GatewayCertificate = roots, get
+	cfg.GatewayIdentity = get
 	return nil
 }
 
-func metricsServingIdentity(files HTTPSListener, roots *x509.CertPool, uri string) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	return func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+func metricsServingIdentity(files HTTPSListener, caFile, uri string) metricsgrant.ServerMaterial {
+	return func() (tls.Certificate, *x509.CertPool, error) {
+		roots, err := metricsSystemRoots(caFile)
+		if err != nil {
+			return tls.Certificate{}, nil, errMetricsProfile
+		}
 		pair, err := loadKeyPair(files.CertificateFile, files.KeyFile)
 		if err != nil || !metricsIdentity(&pair, roots, uri, x509.ExtKeyUsageServerAuth) {
-			return nil, errMetricsProfile
+			return tls.Certificate{}, nil, errMetricsProfile
 		}
-		return &pair, nil
+		return pair, roots, nil
 	}
 }
 
@@ -90,22 +111,27 @@ type metricsProxyReader struct {
 }
 
 func (r metricsProxyReader) client() (*metricsproxy.Client, error) {
-	tlsConfig, err := r.endpoint.TLS.Load()
-	if err != nil || !metricsIdentity(&tlsConfig.Certificates[0], tlsConfig.RootCAs, metricsgrant.APICaller, x509.ExtKeyUsageClientAuth) {
+	tlsConfig, err := metricsClientTLS(r.endpoint.TLS, metricsgrant.APICaller)
+	if err != nil {
 		return nil, errMetricsProfile
 	}
 	return metricsproxy.NewClient(r.trust, r.endpoint.Origin, tlsConfig.Certificates[0], tlsConfig.RootCAs)
 }
 
 func (r metricsProxyReader) Read(ctx context.Context, address store.Address, query appmetrics.Query) ([]appmetrics.Sample, error) {
+	series, err := r.ReadCovered(ctx, address, query)
+	return series.Samples, err
+}
+
+func (r metricsProxyReader) ReadCovered(ctx context.Context, address store.Address, query appmetrics.Query) (appmetrics.Series, error) {
 	// ownerhttp pins one identity per client. Load the current projected pair
 	// for each exchange, including a renewal that changed the public key.
 	if ctx == nil || ctx.Err() != nil {
-		return nil, appmetrics.ErrUnavailable
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
 	}
 	c, err := r.client()
 	if err != nil {
-		return nil, appmetrics.ErrUnavailable
+		return appmetrics.Series{}, appmetrics.ErrUnavailable
 	}
-	return c.Read(ctx, address, query)
+	return c.ReadCovered(ctx, address, query)
 }

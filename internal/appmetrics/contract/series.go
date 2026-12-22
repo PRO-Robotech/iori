@@ -4,7 +4,10 @@
 // Package contract defines the HTTP series shared by Iori and its CLI.
 package contract
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 const (
 	RequestRate = "request-rate"
@@ -15,6 +18,7 @@ const (
 	minStepSeconds     = 15
 	maxStepSeconds     = 3600
 	maxSamples         = 1441
+	maxCoverageWindows = 64
 )
 
 type Query struct {
@@ -29,9 +33,47 @@ type Sample struct {
 	Value     float64 `json:"value"`
 }
 
+// Interval is a half-open interval of Unix seconds.
+type Interval struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+}
+
 type Series struct {
 	Query
-	Samples []Sample `json:"samples"`
+	Samples  []Sample   `json:"samples"`
+	Coverage []Interval `json:"coverage,omitempty"`
+}
+
+// ValidCoverage checks explicit coverage and that each sample describes a
+// complete covered bucket at its right edge. An omitted coverage is unknown.
+func (s Series) ValidCoverage() bool {
+	if s.Start <= 0 || s.End <= s.Start || s.Step <= 0 || len(s.Coverage) == 0 || len(s.Coverage) > maxCoverageWindows {
+		return false
+	}
+	var lastEnd int64
+	for _, interval := range s.Coverage {
+		if interval.Start < s.Start || interval.Start >= interval.End || interval.End > s.End || interval.Start <= lastEnd ||
+			(interval.Start-s.Start)%s.Step != 0 || (interval.End-s.Start)%s.Step != 0 {
+			return false
+		}
+		lastEnd = interval.End
+	}
+	previous := s.Start
+	window := 0
+	for _, sample := range s.Samples {
+		if !s.Contains(sample.Timestamp, previous) || sample.Value < 0 || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
+			return false
+		}
+		for window < len(s.Coverage) && sample.Timestamp > s.Coverage[window].End {
+			window++
+		}
+		if window == len(s.Coverage) || sample.Timestamp-s.Step < s.Coverage[window].Start {
+			return false
+		}
+		previous = sample.Timestamp
+	}
+	return true
 }
 
 // Valid bounds the time, number of evaluations and supported signals.

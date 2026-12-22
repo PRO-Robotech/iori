@@ -1539,19 +1539,34 @@ def web_probe_metrics(receipt, env, start, end, after):
             and isinstance(series, list) and len(series) == 2,
             "top did not report both series for the requested environment")
     positive_requests, zero_errors = set(), set()
+    series_fields = {"metric", "start", "end", "step", "samples"}
     for metric, entry in zip(("request-rate", "http-5xx-rate"), series):
-        require(isinstance(entry, dict) and set(entry) == {"metric", "start", "end", "step", "samples"}
+        require(isinstance(entry, dict) and set(entry) in (series_fields, series_fields | {"coverage"})
                 and entry["metric"] == metric
                 and all(type(entry[key]) is int and entry[key] == expected for key, expected in (
                     ("start", start), ("end", end), ("step", WEB_OBSERVATION_STEP)))
                 and isinstance(entry["samples"], list), "top changed the requested metric or time grid")
-        previous = start - 1
+        coverage = entry.get("coverage")
+        if "coverage" in entry:
+            require(isinstance(coverage, list) and 1 <= len(coverage) <= 64, "invalid top coverage")
+            previous = start - 1
+            for interval in coverage:
+                require(isinstance(interval, dict) and set(interval) == {"start", "end"}
+                        and type(interval["start"]) is int and type(interval["end"]) is int
+                        and previous < interval["start"] < interval["end"] <= end
+                        and (interval["start"] - start) % WEB_OBSERVATION_STEP == 0
+                        and (interval["end"] - start) % WEB_OBSERVATION_STEP == 0, "invalid top coverage interval")
+                previous = interval["end"]
+        previous = start if coverage is not None else start - 1
         for sample in entry["samples"]:
             require(isinstance(sample, dict) and set(sample) == {"timestamp", "value"}, "invalid top sample")
             when, value = sample["timestamp"], sample["value"]
             require(type(when) is int and previous < when <= end and (when - start) % WEB_OBSERVATION_STEP == 0
                     and type(value) in (int, float) and 0 <= value <= sys.float_info.max,
                     "top returned an invalid sample on the requested time grid")
+            if coverage is not None:
+                require(any(interval["start"] <= when - WEB_OBSERVATION_STEP and when <= interval["end"]
+                            for interval in coverage), "top returned a sample outside confirmed coverage")
             previous = when
             if when > after:
                 if metric == "request-rate" and value > 0:

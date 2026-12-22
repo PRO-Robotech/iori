@@ -17,7 +17,7 @@ import (
 )
 
 // ReadApplicationMetrics sends one scope-bound HTTP-only metrics query.
-// The API owns the VictoriaMetrics selector and rechecks the environment.
+// The API rechecks access to the environment before returning the series.
 func (c *Client) ReadApplicationMetrics(ctx context.Context, env string, q contract.Query) (contract.Series, ResponseMeta, error) {
 	if !environmentID.MatchString(env) || !q.Valid(time.Now()) {
 		return contract.Series{}, ResponseMeta{}, inputError("invalid Iori metrics environment, signal or time window")
@@ -41,7 +41,11 @@ func decodeMetricSeries(raw []byte, want contract.Query) (contract.Series, error
 	if len(raw) > 256<<10 {
 		return contract.Series{}, invalid
 	}
-	if _, err := jcs.Transform(raw); err != nil || json.Unmarshal(raw, &doc) != nil || len(doc) != 5 {
+	if _, err := jcs.Transform(raw); err != nil || json.Unmarshal(raw, &doc) != nil {
+		return contract.Series{}, invalid
+	}
+	coverage, hasCoverage := doc["coverage"]
+	if len(doc) != 5 && !(len(doc) == 6 && hasCoverage) {
 		return contract.Series{}, invalid
 	}
 	var result contract.Series
@@ -61,6 +65,23 @@ func decodeMetricSeries(raw []byte, want contract.Query) (contract.Series, error
 		}
 		previous = sample.Timestamp
 		result.Samples = append(result.Samples, sample)
+	}
+	if hasCoverage {
+		var intervals []map[string]json.RawMessage
+		if json.Unmarshal(coverage, &intervals) != nil {
+			return contract.Series{}, invalid
+		}
+		result.Coverage = make([]contract.Interval, 0, len(intervals))
+		for _, fields := range intervals {
+			var interval contract.Interval
+			if len(fields) != 2 || json.Unmarshal(fields["start"], &interval.Start) != nil || json.Unmarshal(fields["end"], &interval.End) != nil {
+				return contract.Series{}, invalid
+			}
+			result.Coverage = append(result.Coverage, interval)
+		}
+		if !result.ValidCoverage() {
+			return contract.Series{}, invalid
+		}
 	}
 	return result, nil
 }

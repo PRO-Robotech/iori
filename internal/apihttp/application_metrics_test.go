@@ -116,6 +116,14 @@ func (f metricsRead) Read(ctx context.Context, address store.Address, query appm
 
 func metricsTestEdge(t *testing.T, authority *metricsAuthorization, repo *metricsRepository, backend metricsRead) http.Handler {
 	t.Helper()
+	if backend == nil {
+		return metricsReaderEdge(t, authority, repo, nil)
+	}
+	return metricsReaderEdge(t, authority, repo, backend)
+}
+
+func metricsReaderEdge(t *testing.T, authority *metricsAuthorization, repo *metricsRepository, backend service.ApplicationMetricsReader) http.Handler {
+	t.Helper()
 	keys, err := service.NewPreconditionKeys("v1", map[string][]byte{"v1": make([]byte, 32)})
 	if err != nil {
 		t.Fatal(err)
