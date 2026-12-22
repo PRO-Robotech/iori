@@ -1,0 +1,303 @@
+diff --git a/deploy/iori/files/kind/api.yaml b/deploy/iori/files/kind/api.yaml
+index 672a57b3f62161a85ed5754b8eac2e73228067d4..a0e6da8c5a2e3cd7cda86f30b86694d0f33d2077 100644
+--- a/deploy/iori/files/kind/api.yaml
++++ b/deploy/iori/files/kind/api.yaml
+@@ -1,4 +1,5 @@
+ cliLogin:
++  consoleEnabled: true
+   primary:
+     allowedAcrs:
+     - '2'
+@@ -35,7 +36,6 @@ cliLogin:
+       timeout: 3s
+       useIssuerJwks: true
+     origin: https://iori-registration-login.prt-iori.svc.cluster.local
+-  revisionApiCaFile: /var/run/iori/api/public-gateway-ca.crt
+   vault:
+     allowedAcrs:
+     - '2'
+diff --git a/deploy/iori/templates/_bao-api-materials.tpl b/deploy/iori/templates/_bao-api-materials.tpl
+index 1ee68214b62cab9478be799ff42e09650acfdd61..ad43f763e1b83edf4ffda3315ed09c74b95509c4 100644
+--- a/deploy/iori/templates/_bao-api-materials.tpl
++++ b/deploy/iori/templates/_bao-api-materials.tpl
+@@ -23,23 +23,29 @@
+ {{- end -}}
+ {{- end -}}
+
+-{{- define "iori.apiBaoTrust" -}}
+-{{- $authorities := include "iori.apiBaoAuthorities" . | mustFromJson -}}
+-{{- $data := include "iori.baoTrustData" (dict "root" . "keys" (include "iori.caIssuerKeys" $authorities | fromJsonArray)) | mustFromJson -}}
++{{- define "iori.baoTrustFiles" -}}
++{{- $data := include "iori.baoTrustData" (dict "root" .root "keys" (values .files)) | mustFromJson -}}
+ {{- $trust := dict -}}
+-{{- range $path, $authority := $authorities -}}
+-  {{- $key := printf "%s.ca.crt" $authority -}}
++{{- range $path, $key := .files -}}
+   {{- $value := get $data $key -}}
+   {{- if not (and (kindIs "string" $value) (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $value)) -}}
+-    {{- fail (printf "API requires one public issuer certificate in bao-certificates-trust/%s" $key) -}}
++    {{- fail (printf "%s requires one public issuer certificate in bao-certificates-trust/%s" $.component $key) -}}
+   {{- end -}}
+   {{- $_ := set $trust $path $value -}}
+ {{- end -}}
+ {{- $trust | mustToJson -}}
+ {{- end -}}
+
++{{- define "iori.apiBaoTrust" -}}
++{{- $files := dict -}}
++{{- range $path, $authority := (include "iori.apiBaoAuthorities" . | mustFromJson) -}}
++  {{- $_ := set $files $path (printf "%s.ca.crt" $authority) -}}
++{{- end -}}
++{{- include "iori.baoTrustFiles" (dict "root" . "files" $files "component" "API") -}}
++{{- end -}}
++
+ {{- define "iori.apiBaoAuthorities" -}}
+-{{- $files := dict "kaname-ca.crt" "kaname-server" "public-gateway-ca.crt" "public-gateway"
++{{- $files := dict "kaname-ca.crt" "kaname-server"
+          "backend-servers-ca.crt" "backend-servers" "candidate-client-ca.crt" "candidate-client"
+          "controller-client-ca.crt" "controller-client" "maintenance-client-ca.crt" "operator-client"
+          "workload-status-ca.crt" "backend-servers" -}}
+diff --git a/deploy/iori/templates/admin.yaml b/deploy/iori/templates/admin.yaml
+index fbcc50e18e419380a827a09a3ec82304ed5e25ab..ca9f91c06151e31a2db361f4c7a435edde384206 100644
+--- a/deploy/iori/templates/admin.yaml
++++ b/deploy/iori/templates/admin.yaml
+@@ -83,7 +83,7 @@
+   {{- $public = dict "workload.pem" $fed.publicKeyPem -}}
+   {{- $trust := .Values.api.materialFiles -}}
+   {{- if .Values.api.baoCertificates.enabled -}}
+-    {{- $trust = include "iori.apiBaoTrust" . | fromJson -}}
++    {{- $trust = include "iori.baoTrustFiles" (dict "root" . "files" $publicCAs "component" "admin") | fromJson -}}
+   {{- end -}}
+   {{- range $key := list "public-gateway-ca.crt" "kaname-ca.crt" -}}
+     {{- $pem := get $trust $key -}}
+diff --git a/deploy/iori/tests/bao_install.py b/deploy/iori/tests/bao_install.py
+index 442ee043dcb7fd19e9f2a325dd90227833b4820c..e7c5a95a56f8429e9536ae3e2e92223ccb9274ca 100644
+--- a/deploy/iori/tests/bao_install.py
++++ b/deploy/iori/tests/bao_install.py
+@@ -332,6 +332,7 @@ class BaoInstallTests(CNPGMutualTLS):
+         self.assertEqual(listener["address"], ":11443")
+         self.assertEqual(docs["Service", "iori-api-projection"]["spec"]["ports"], [
+             {"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"},
++            {"name": "acl-projection", "port": 11444, "targetPort": "acl-projection", "protocol": "TCP"},
+         ])
+         server = docs["Certificate", "tls-iori-api-server"]["spec"]
+         self.assertIn("iori-api-projection.prt-iori.svc.cluster.local", server["dnsNames"])
+@@ -350,6 +351,10 @@ class BaoInstallTests(CNPGMutualTLS):
+                       "app.kubernetes.io/instance": entry["podInstance"],
+                   }}} for entry in (readback, plan, scoped_profile)]
+         self.assertCountEqual(projection["from"], base_projection["from"] + peers)
++        acl_ingress, = [rule for rule in ingress if rule["ports"] == [{"port": 11444, "protocol": "TCP"}]]
++        acl_labels = docs["Deployment", "iori-acl-controller"]["spec"]["selector"]["matchLabels"]
++        self.assertEqual(acl_labels["app.kubernetes.io/name"], "iori-acl-controller")
++        self.assertEqual(acl_ingress["from"], [{"podSelector": {"matchLabels": acl_labels}}])
+
+         api_pod = pod(docs, "Deployment", "iori-api")
+         volumes = {volume["name"]: volume for volume in api_pod["volumes"]}
+@@ -1085,12 +1090,17 @@ class BaoInstallTests(CNPGMutualTLS):
+             "ports": [{"port": 8025, "protocol": "TCP"}],
+         })
+         rendered = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
++        self.assertIs(rendered["cliLogin"]["consoleEnabled"], True)
++        self.assertNotIn("revisionApiCaFile", rendered["cliLogin"])
+         self.assertEqual(rendered["runtime"]["workloadEnrollment"]["clusterId"], "iori-kind")
+         login = rendered["cliLogin"]["registration"]["kaname"]
+         self.assertEqual(login["clientIdFile"], "/var/run/iori/api-oauth-registration/client-id")
+         self.assertEqual(login["enrollmentReceipt"], "/var/run/iori/api-oauth-registration-receipt/client-id")
+-        self.assertEqual([c["name"] for c in pod(docs, "Deployment", "iori-api")["initContainers"]],
+-                         ["openbao-agent", "iori-migrate"])
++        api = pod(docs, "Deployment", "iori-api")
++        self.assertEqual([c["name"] for c in api["initContainers"]], ["openbao-agent", "iori-migrate"])
++        api_material_sources = volumes(api)["material"]["projected"]["sources"]
++        self.assertNotIn("trust-public-gateway", [source.get("configMap", {}).get("name")
++                                                  for source in api_material_sources])
+         self.assertNotIn(("BackendTLSPolicy", "iori-registration-login"), docs)
+         self.assertFalse(any("registration" in name and kind in {"Deployment", "StatefulSet", "Pod"} for kind, name in docs))
+         self.assertFalse(any(kind == "Gateway" and name != "internal-gw" for kind, name in docs))
+@@ -1234,8 +1244,17 @@ class BaoInstallTests(CNPGMutualTLS):
+         self.assertIn({"configMap": {"name": "trust-openbao-root",
+                                      "items": [{"key": "ca.crt", "path": "managed-https-route-ca.crt"}]}},
+                       volumes(assignment)["material"]["projected"]["sources"])
+-        self.assertEqual(sum(len(docs[kind, NATIVE_SERVICE]["webhooks"]) for kind in
+-                             ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")), 6)
++        # This profile has managed HTTPS and no native Job signing. Check each
++        # path so a missing CertificateRequest guard cannot be hidden by a duplicate.
++        expected = [(name, "/validate/" + name) for name in (
++            "native-create", "native-update", "managed-https-create", "managed-https-request",
++            "native-material-create",
++        )] + [("native-pod", "/validate")]
++        for kind, endpoints in (("ValidatingWebhookConfiguration", expected),
++                                ("MutatingWebhookConfiguration", [("native-pod", "/mutate")])):
++            actual = [(hook["name"], hook["clientConfig"]["service"]["path"])
++                      for hook in docs[kind, NATIVE_SERVICE]["webhooks"]]
++            self.assertCountEqual(actual, [(name + ".iori.pro-robotech.io", path) for name, path in endpoints])
+         embedded = account["owners"][0]["embeddedWorkload"]
+         api_profile = json.loads(public_api["data"]["config.json"])["vaultProjectionAuthority"]["nativeWorkloads"]
+         self.assertEqual(embedded["localPlan"]["preparation"]["profileDigest"], api_profile["profileDigest"])
+diff --git a/deploy/iori/tests/proxy.py b/deploy/iori/tests/proxy.py
+index 1a96a4ab7134d0c17e375f81a83b32288593ea5e..4e3f5ce029d3ab1efede082964de5e0fa62031c0 100644
+--- a/deploy/iori/tests/proxy.py
++++ b/deploy/iori/tests/proxy.py
+@@ -1407,7 +1407,7 @@ class ProxyRenderTests(unittest.TestCase):
+                                     "clientCAFile": f"{mount}/client-ca.crt"}},
+             "fence": {"controllerId": "installation-controller", "install": {
+                 "clusterId": "kind-cluster", "systemAccountId": "acc00000000000000001",
+-                "readerUris": ["spiffe://fixture.test/acl-controller", "spiffe://fixture.test/api"],
++                "readerUris": ["spiffe://fixture.test/api"],
+             }, "database": {"dsnFile": f"{mount}/fence.dsn", "caFile": f"{mount}/postgres-ca.crt"},
+                 "wal": {"owner": {"origin": "https://iori-wal-owner.prt-iori.svc.cluster.local:443",
+                                   "peerUri": "spiffe://fixture.test/wal-owner", "tls": {
+@@ -1423,6 +1423,9 @@ class ProxyRenderTests(unittest.TestCase):
+             {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE},
+         ])
+         self.assert_local_workload_profile(docs, values)
++        obsolete = deepcopy(values)
++        obsolete["proxy"]["fence"]["readers"]["aclController"] = "spiffe://fixture.test/acl-controller"
++        self.render(obsolete, expected="proxy.fence.readers permits only proxy or api")
+         for field, value in (("apiServerIP", "10.96.0.2"), ("apiServerPort", 6443)):
+             with self.subTest(field=field):
+                 foreign_api = deepcopy(values)
+diff --git a/docs/deployment/api.md b/docs/deployment/api.md
+index 0644f82b1a221a7ab743d96cfb4191359fcacbb2..c9fbb9eb285a45ea3c3b2ab6fa7a3c9f8f8bf095 100644
+--- a/docs/deployment/api.md
++++ b/docs/deployment/api.md
+@@ -25,6 +25,7 @@ Init-контейнер `iori-migrate` применяет миграции до
+ | `public`, `private`, `ops`, `shutdownTimeout` | `public.address` на `0.0.0.0:8443` с серверной TLS-парой. `private.address` на `0.0.0.0:9443` с серверной парой и CA контроллеров. `ops.address` на `0.0.0.0:8081` для проб kubelet. `shutdownTimeout` до `25s` оставляет запас в 30 секундах завершения Pod. Чарт передаёт `--kubernetes`, чтобы процесс проверял профиль портов и время завершения перед запуском. |
+ | `database`, `preconditionKeys`, `cursorKeys`, `vaultDigestKeys` | DSN и отдельный CA базы. Для каждого из трёх назначений свои ключи. При замене активного ключа учитывайте проверку уже выпущенных предпосылок, курсоров и квитанций. |
+ | `runtime` | Точный issuer Kaname, разные аудитории публичного и приватного API, профили контроллеров, ключи регистрации и подписанного барьера. `runtime.kanameAuthorities` закрепляет дескриптор и mTLS-профиль регистрации. |
++| `cliLogin` | `cliLogin.consoleEnabled: true` включает встроенную консоль на основном HTTPS origin. Она читает данные через публичный обработчик API в том же процессе с правами вошедшего пользователя Kaname. |
+ | `platform` | Для каждой зависимости закрепите endpoint, доверенный CA и разрешённую идентичность. Нужны владельцы WAL, OCI, маршрута, привязок БД, размещения, свидетельств исполнения и подтверждения профиля Vault. Для `protected-oauth` закрепите выделенную аудиторию того же issuer Kaname, параметры Vault и ключи доказательств. |
+
+ ### Удостоверения контроллеров
+diff --git a/docs/deployment/browser.md b/docs/deployment/browser.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff4774f7d9affa39fadc2d57975f6467ede55e6c
+--- /dev/null
++++ b/docs/deployment/browser.md
+@@ -0,0 +1,41 @@
++# Приложения и ревизии в браузере
++
++После установки версии с `cliLogin.consoleEnabled: true` откройте `/console` на основном HTTPS-адресе Iori. Для профиля Kind это `https://iori-api.prt-iori.svc.cluster.local/console`. Это имя HTTPS-маршрута. Для браузера оно должно разрешаться в адрес Envoy `public-gw`, а системный CA должен быть доверенным. Внутри кластера обычный DNS вернёт адрес внутреннего Service `iori-api`, доступного только прикладному Gateway. Внешнее разрешение имени и доступ с компьютера владельца пока не проверены на стенде.
++
++## Откройте приложение
++
++1. Скопируйте ID проекта у владельца или из `iori get projects -o name`. В приглашении `iori>` опустите префикс `iori`. Для запроса списка проектов через CLI нужен профиль регистрации Kaname того же пользователя.
++2. В поле «Идентификатор» вставьте `project/PROJECT_ID` и нажмите «Открыть». Можно выбрать тип ресурса и ввести только ID. При доступе к конкретному приложению или окружению подойдут `app/APP_ID` и `env/ENV_ID`.
++3. Выберите «Войти через Kaname». После входа вы вернётесь к выбранному ресурсу. «Войти снова» повторяет вход через Kaname. При действующей сессии Kaname может использовать тот же аккаунт. Для проверки прав другого пользователя откройте ссылку в отдельном профиле браузера. Откройте приложение и его окружение. В списках видны доступные вам приложения и окружения с подтверждённой регистрацией в Kaname. Состояние развёртывания смотрите на странице ревизии.
++4. В истории выберите номер ревизии. Сверьте ID, целевую ревизию, время проверки и диагностику. Для заменённой ревизии есть ссылка на целевую. Ссылку можно передать коллеге. При открытии Iori проверит его собственные права.
++
++| Экран | Ссылка после основного адреса | Та же проверка в CLI |
++|---|---|---|
++| Приложения проекта | `/console/projects/PROJECT_ID` | `iori get apps --project PROJECT_ID` |
++| Окружения приложения | `/console/applications/APP_ID` | `iori get envs --app APP_ID` |
++| История окружения | `/console/environments/ENV_ID` | `iori get revisions --env ENV_ID` |
++| Состояние и диагностика | `/environments/ENV_ID/revisions/N` | `iori status env/ENV_ID --revision N` |
++
++Если ресурс недоступен, проверьте ID и текущего пользователя. Владелец проверяет разрешения на каждый уровень отдельно. Доступ к статусу конкретной ревизии может быть выдан без доступа ко всему списку приложений или истории.
++
++Консоль пока предназначена для просмотра. Создание, изменения и удаление выполняются через [CLI](cli.md). События окружения выводит `iori events --for env/ENV_ID -o wide`. Проверка полного цикла записи через UI остаётся открытой.
++
++## Как устроен доступ
++
++- Envoy и прикладной Gateway принимают запрос на основном адресе. Пути регистрации и Vault обслуживают только вход. HTML, CSS и JavaScript встроены в Iori API. Отдельных Pod и релизов для интерфейса нет.
++- Вход использует существующую браузерную сессию Kaname. Браузер хранит закрытую от JavaScript cookie и получает подтверждение для конкретного пути. Токен Kaname остаётся на сервере. В профиле с PostgreSQL реплики видят одно зашифрованное состояние сессии. Смена пользователя делает старые подтверждения недействительными.
++- По запросу каталога или статуса сервер заново проверяет личность и вызывает соответствующий метод SDK. Встроенный обработчик принимает только четыре чтения. Проверки маршрута, прав Gateway и привязки решения к запросу совпадают с внешним вызовом. Обработчик публичного API повторяет проверку исходного пользователя. Для этого не требуется соединение от API обратно к Gateway.
++- Код выдаёт браузеру только поля текущего экрана. Курсор передаётся в заголовке следующей страницы. Если курсор устарел, консоль открывает начало списка и показывает уведомление. Скрытие вкладки очищает результаты, возвращение запускает новое чтение. При истечении срока наблюдения браузер снимает признак готовности.
++
++## Как повторить локальную проверку
++
++Запускайте из корня исходников. Для теста с Chromium нужны Node.js и Playwright Core 1.56.1, закреплённый в файле зависимостей теста. Браузерный тест не меняет конфигурацию стенда.
++
++```sh
++go test -mod=readonly -race ./internal/cliportal ./internal/platformgateway ./internal/apiserver
++npm ci --ignore-scripts --prefix internal/cliportal/testdata/browser
++node internal/cliportal/testdata/browser/node_modules/playwright-core/cli.js install chromium --only-shell
++go test -mod=readonly -race -tags browser -count=1 -run '^TestConsoleChromium$' -v ./internal/cliportal
++```
++
++Для сохранения снимков укажите абсолютный каталог в `IORI_BROWSER_SCREENSHOTS`. Тест открывает локальный TLS Gateway, проходит пять экранов на ширине 1240 и 360 пикселей, проверяет переходы по страницам, диагностику и прямую ссылку. Ответы Kaname и каталога здесь тестовые. Личная проверка на Kind должна использовать реальные записи пользователя.
+diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
+index e9ffd10c81989cb16a30c1f24acab719b3441b57..4c9363ff0f90b82da461be82fee9547bb1ef7b37 100644
+--- a/docs/deployment/cli.md
++++ b/docs/deployment/cli.md
+@@ -1,5 +1,7 @@
+ # CLI Iori
+
++Проверить состояние по тем же ID можно в [браузерной консоли](browser.md). Команды `create app`, `create env` и `events` используют те же обработчики, что `app create`, `env create` и `get events`. Выданную команду подтверждения плана можно выполнить без изменений.
++
+ Укажите в `IORI_BUNDLE` абсолютный путь к проверенному распакованному пакету той же версии, что установлена на площадке. На компьютере клиента начните со справки поставляемого CLI.
+
+ ```sh
+@@ -17,7 +19,7 @@ export PATH="$IORI_BUNDLE/bin:$PATH"
+ source <(iori completion bash)
+ ```
+
+-Введите `iori get dat` и нажмите Tab. Bash дополнит строку до `iori get databases `. В приглашении `iori>` после `iori admin attach console` подсказки уже включены. Наберите `get dat` и нажмите Tab. Если есть несколько вариантов, например после `get app`, консоль покажет `app` и `apps`. Для выполнения команды нажмите Enter.
++Введите `iori get dat` и нажмите Tab. Bash дополнит строку до `iori get databases `. Также можно дополнить `iori create a` до `iori create app ` или `iori events --fo` до `iori events --for `. В приглашении `iori>` после `iori admin attach console` подсказки уже включены. Наберите `get dat` и нажмите Tab. Если есть несколько вариантов, например после `get app`, консоль покажет `app` и `apps`. Для выполнения команды нажмите Enter.
+
+ Подсказки используют только встроенные названия команд и ресурсов. Они работают без обращения к API, чтения профиля и перечисления ваших приложений. Ввод пароля, кода подтверждения и содержимого файла через `put` остаётся приватным. В интерактивной консоли доступны команды `workload` и `web`. Для регистрации, подтверждения почты и восстановления доступа подсказки доступны в локальном терминале через `iori admin attach auth`.
+
+@@ -62,7 +64,7 @@ source <(iori completion bash)
+    get envs
+    ```
+
+-   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `app create --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста) · [Notes с PostgreSQL](#notes-с-postgresql-из-консоли-admin)
++   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `create app --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста) · [Notes с PostgreSQL](#notes-с-postgresql-из-консоли-admin)
+
+ 3. Прочитайте состояние, журналы и события. После выбора приложения вместо `env/ENV_ID` в командах чтения ниже можно указать `env/ENV_NAME`. `help`, `get --help` и `help top` работают в той же консоли. [Обращение к окружению по имени](#обращение-к-окружению-по-имени)
+
+@@ -72,7 +74,7 @@ source <(iori completion bash)
+    | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
+    | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
+    | HTTP, журналы и ресурсы | `describe env/ENV_ID --observability --resources`, `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide` |
+-   | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
++   | Действия в окружении | `events --for env/ENV_ID -o wide` показывает аудит Iori |
+    | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID`, `top database/SOURCE_ID --env env/ENV_ID` |
+    | Согласование миграции PostgreSQL | `database migration preview --env env/JOB_ENV_ID`, затем ручное подтверждение выбранного отпечатка. [Проверка цели и подтверждение](#подтверждение-миграции-postgresql) |
+
+@@ -168,7 +170,7 @@ export IORI_TOKEN_FILE=/path/to/kaname-access-token
+
+ Используйте подтверждённое окружение и разрешённую неизменяемую ссылку на OCI-образ в `spec.json`. `deploy` выводит квитанцию записи Iori и сообщает путь журнала в stderr. В интерактивном режиме сохраните предложенную перед запросом команду `operation get --id IOR_ID`, чтобы прочитать квитанцию после потери ответа, даже если файл намерения недоступен. Для раннего локального среза ожидание готовности проверяется с тестовым источником статуса. [Проверка локального API](platform.md#локальная-проверка-dl01)
+
+-Команда `"$IORI_BUNDLE/bin/iori" app create --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует приложение и его первое окружение. Команда `"$IORI_BUNDLE/bin/iori" env create --app "$APPLICATION_ID" --name production` добавляет окружение у подтверждённого приложения. Если опустить имя, Iori предложит имя на основе ID.
++Команда `"$IORI_BUNDLE/bin/iori" create app --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует приложение и его первое окружение. Команда `"$IORI_BUNDLE/bin/iori" create env --app "$APPLICATION_ID" --name production` добавляет окружение у подтверждённого приложения. Если опустить имя, Iori предложит имя на основе ID. Формы `app create` и `env create` выполняют те же операции с теми же флагами. В консоли admin используйте `help create` или `create app --help`.
+
+ При настроенном регистрационном профиле CLI сохраняет намерение, резервирует ID в Iori, регистрирует ресурсы в Kaname и подтверждает их в Iori. Для нового приложения с настроенной федерацией CLI также подключает его сервисную учётную запись. При успешном завершении вы получаете итоговую квитанцию подтверждения окружения. Без регистрационного профиля команда завершается квитанцией резервирования. В настроенном профиле `--reserve-only` позволяет остановиться после резервирования, выдать права на точные ID и продолжить через `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH`. Подробности приведены в [первом сценарии через admin](#первый-project-app-и-environment) и в [описании восстановления](#намерение-и-восстановление-квитанции).
+
+@@ -1252,12 +1254,12 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
+ promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID --spec target.yaml --wait --intent-file promote.intent.json
+ ```
+
+-Для просмотра событий аудита окружения используйте основной вход пользователя с правом `readAudit` на этом Env. `get events` показывает время, действие, результат и принятую операцию. Широкий формат добавляет идентификаторы запроса и события, клиента, субъекта и поколение назначения. JSON использует тот же ответ, что `audit list`. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
++Для просмотра событий аудита окружения используйте основной вход пользователя с правом `readAudit` на этом Env. Команды `events` и `get events` показывают время, действие, результат и принятую операцию. Справка доступна через `events --help`. Широкий формат добавляет идентификаторы запроса и события, клиента, субъекта и поколение назначения. JSON использует тот же ответ, что `audit list`. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
+
+ ```text
+-get events --for env/ENVIRONMENT_ID -o wide
+-get events --env env/ENVIRONMENT_ID --page-size 20 -o json
+-get events --env env/ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN -o json
++events --for env/ENVIRONMENT_ID -o wide
++events --env env/ENVIRONMENT_ID --page-size 20 -o json
++events --env env/ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN -o json
+ ```
+
+ Закончив работу, введите `exit`. Консоль удаляет временный профиль, удостоверения, переданные файлы и журналы этой сессии. Сохраните нужные публичные ID и номера ревизий заранее. Оператор завершает локальный канал callback. Браузерную сессию завершайте в Kaname по правилам площадки.
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index 0ba7a85784f04a58e02c3287ac9757a40d447b54..3ec1a050cb36be7b076dd18d6a5d9a99546642f5 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -143,7 +143,7 @@ RENDERABLE_IMAGES = {
+     76: V32_IMAGES | {"iori-admin"},
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
+-    **dict.fromkeys(range(79, 87), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
++    **dict.fromkeys(range(79, 88), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
+                     | {"iori-admin", "iori-notes"}),
+ }
+ V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+@@ -215,6 +215,7 @@ NATIVE_COMPONENTS = {
+     84: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     85: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     86: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    87: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532
+ PORTAL_MOUNT = "/var/run/iori/portal"

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
 // NewTestConsole shares the same OAuth fixture and revision data with the
@@ -40,4 +42,25 @@ func NewTestConsole(t *testing.T, origin string, transport http.RoundTripper) (h
 		t.Errorf("a browser read called the network API %q", r.URL.Path)
 		w.WriteHeader(http.StatusBadGateway)
 	}), nil), revisionTestStatus(7, 0)
+}
+
+func TestBrowserCursorRejectionRequiresContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		reason       string
+		continuation bool
+		want         int
+	}{
+		{400, "INVALID_CURSOR", true, 400},
+		{400, "INVALID_CURSOR", false, 503},
+		{400, "INVALID_ARGUMENT", true, 503},
+		{403, "PERMISSION_DENIED", true, 403},
+		{429, "RATE_LIMITED", true, 429},
+		{503, "DEPENDENCY_UNAVAILABLE", true, 503},
+	} {
+		err := &ioriclient.APIError{HTTPStatus: tc.status, Reason: tc.reason}
+		if got := browserErrorStatus(err, tc.continuation); got != tc.want {
+			t.Errorf("%s continuation=%v: got %d, want %d", tc.reason, tc.continuation, got, tc.want)
+		}
+	}
 }

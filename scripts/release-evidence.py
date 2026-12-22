@@ -119,6 +119,7 @@ COMPONENTS = {
     84: V79_COMPONENTS,
     85: V79_COMPONENTS,
     86: V79_COMPONENTS,
+    87: V79_COMPONENTS,
 }
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",

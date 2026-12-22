@@ -34,10 +34,10 @@ const (
 )
 
 type consoleAuthority struct {
-	revoked, mixed, blocked atomic.Bool
-	calls                   atomic.Int32
-	entered, release        chan struct{}
-	status                  []byte
+	revoked, mixed, blocked, expired atomic.Bool
+	calls                            atomic.Int32
+	entered, release                 chan struct{}
+	status                           []byte
 }
 
 func (*consoleAuthority) Authenticate(_ context.Context, token string) (access.Actor, error) {
@@ -91,7 +91,12 @@ func (a *consoleAuthority) api(t *testing.T, w http.ResponseWriter, r *http.Requ
 		}
 		_, _ = io.WriteString(w, `{"applications":[`+row+`],"nextPageToken":"`+consoleToken+`"}`)
 	case "/iori/v1/applications?pageSize=25&pageToken=" + consoleToken + "&projectId=prj-test":
-		_, _ = io.WriteString(w, `{"applications":[{"name":"ledger","id":"iap-00000000000000002","registration":"pending",`+common+`}]}`)
+		if a.expired.Swap(false) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"code":3,"message":"cursor diagnostic","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"INVALID_CURSOR"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"applications":[{"name":"ledger","id":"iap-00000000000000002","registration":"confirmed",`+common+`}]}`)
 	case "/iori/v1/environments?applicationId=" + consoleApp + "&pageSize=25":
 		_, _ = io.WriteString(w, `{"environments":[{"name":"staging","id":"`+consoleEnv+`","applicationId":"`+consoleApp+`","registration":"confirmed",`+common+`}]}`)
 	case "/iori/v1/environments/" + consoleEnv + "/specRevisions?pageSize=25":
@@ -232,6 +237,10 @@ func TestBrowserCatalogViaGateway(t *testing.T) {
 		if !strings.Contains(body, tc.marker) {
 			t.Errorf("missing projection for %s", tc.path)
 		}
+	}
+	a.expired.Store(true)
+	if b.request(t, "GET", read, proof, 400, consoleToken) != "" {
+		t.Fatal("cursor diagnostic leaked")
 	}
 	a.mixed.Store(true)
 	b.request(t, "GET", read, proof, 503)

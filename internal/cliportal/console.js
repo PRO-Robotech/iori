@@ -18,8 +18,8 @@
     const waiting = revision ? "Проверяем состояние ревизии…" : "Загружаем список…";
     const unavailable = "Сервис временно недоступен. Повторите запрос позже.";
     const signedOut = "Войдите через Kaname, чтобы увидеть данные.";
-    const pages = [""];
-    let next = "";
+    const pages = [{token: "", before: null}];
+    let next = null;
     let generation = 0;
     let pageVersion = 0;
     let request;
@@ -55,7 +55,7 @@
             parent.replaceChildren();
             parent.hidden = true;
         }
-        next = "";
+        next = null;
         delete notice.dataset.state;
         notice.textContent = message;
     }
@@ -89,7 +89,7 @@
         if (view.items.length) {
             const table = node("table");
             const head = table.createTHead().insertRow();
-            for (const label of [heading, ...(history ? [] : ["Регистрация"]), "Создано", ""]) {
+            for (const label of [heading, "Создано", ""]) {
                 const cell = node("th", label);
                 cell.scope = "col";
                 head.append(cell);
@@ -102,13 +102,7 @@
                 const title = link(history ? "№" + row.id : row.name, target);
                 const first = tr.insertCell();
                 first.append(title);
-                if (!history) {
-                    first.append(node("code", row.id));
-                    const confirmed = row.registration === "confirmed";
-                    const badge = node("span", confirmed ? "Подтверждено" : "Ожидает подтверждения");
-                    badge.className = confirmed ? "confirmed" : "pending";
-                    tr.insertCell().append(badge);
-                }
+                if (!history) first.append(node("code", row.id));
                 tr.insertCell().append(time(row.createdAt));
                 const arrow = tr.insertCell();
                 arrow.setAttribute("aria-hidden", "true");
@@ -118,12 +112,20 @@
         } else {
             results.append(node("p", "На этой странице нет доступных записей."));
         }
-        next = view.next || "";
-        if (next && pages.includes(next)) throw new Error("invalid page sequence");
+        next = view.next ? {token: view.next, before: history ? view.items.at(-1).id : null} : null;
         byId("previous").disabled = pages.length === 1;
         byId("next").disabled = !next;
         byId("number").textContent = "Страница " + pages.length;
         pager.hidden = !next && pages.length === 1;
+    }
+
+    function validPage(view) {
+        if (view.next && pages.some(page => page.token === view.next)) return false;
+        if (scope !== "environments") return true;
+        const {before} = pages.at(-1);
+        if (!view.items.length) return !before && !view.next;
+        if (before && BigInt(view.items[0].id) >= BigInt(before)) return false;
+        return !view.next || view.items.at(-1).id !== "1";
     }
 
     function display(view, started) {
@@ -155,12 +157,12 @@
         }
     }
 
-    async function read(version) {
+    async function read(version, restarted = false) {
         if (version !== generation) return;
         request = new AbortController();
         const started = performance.now();
         const headers = {"X-Iori-Revision-View": proof};
-        if (!revision && pages.length > 1) headers["X-Iori-Page-Token"] = pages.at(-1);
+        if (!revision && pages.length > 1) headers["X-Iori-Page-Token"] = pages.at(-1).token;
         try {
             const response = await fetch(location.pathname + (revision ? "/status" : "/catalog"), {
                 credentials: "same-origin", cache: "no-store", redirect: "error", headers,
@@ -169,10 +171,17 @@
             if (version !== generation) return;
             if (response.status === 401) return changeSession();
             if (response.status === 403 || response.status === 404) return reset("Ресурс недоступен. Проверьте идентификатор и права.");
+            if (response.status === 400 && !revision && pages.length > 1) {
+                pages.splice(1);
+                clear(waiting);
+                return read(version, true);
+            }
             if (!response.ok) return retry(version, Number(response.headers.get("Retry-After")) * 1000);
             const view = await response.json();
             if (version !== generation) return;
+            if (!revision && !validPage(view)) return reset("Нарушен порядок страниц. Обновите список.");
             display(view, started);
+            if (restarted) notice.textContent = "Ссылка на страницу устарела. Показываем начало списка.";
             retries = 0;
             nextPoll = setTimeout(() => void read(version), revision ? 2000 : 30000);
         } catch {
@@ -241,6 +250,13 @@
                 method: "POST", mode: "cors", credentials: "same-origin", cache: "no-store",
                 redirect: "error", signal: AbortSignal.timeout(20000),
             });
+            if (version !== pageVersion) return;
+            if (response.status === 429) {
+                const seconds = Number(response.headers.get("Retry-After"));
+                return clear(Number.isSafeInteger(seconds) && seconds > 0
+                    ? "Слишком много попыток входа. Повторите через " + seconds + " с."
+                    : "Слишком много попыток входа. Повторите позже.");
+            }
             if (!response.ok) throw new Error("sign-in rejected");
             const {authorizationUrl} = await response.json();
             const target = new URL(authorizationUrl);

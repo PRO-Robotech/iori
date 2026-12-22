@@ -1407,7 +1407,7 @@ class ProxyRenderTests(unittest.TestCase):
                                     "clientCAFile": f"{mount}/client-ca.crt"}},
             "fence": {"controllerId": "installation-controller", "install": {
                 "clusterId": "kind-cluster", "systemAccountId": "acc00000000000000001",
-                "readerUris": ["spiffe://fixture.test/acl-controller", "spiffe://fixture.test/api"],
+                "readerUris": ["spiffe://fixture.test/api"],
             }, "database": {"dsnFile": f"{mount}/fence.dsn", "caFile": f"{mount}/postgres-ca.crt"},
                 "wal": {"owner": {"origin": "https://iori-wal-owner.prt-iori.svc.cluster.local:443",
                                   "peerUri": "spiffe://fixture.test/wal-owner", "tls": {
@@ -1423,6 +1423,9 @@ class ProxyRenderTests(unittest.TestCase):
             {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE},
         ])
         self.assert_local_workload_profile(docs, values)
+        obsolete = deepcopy(values)
+        obsolete["proxy"]["fence"]["readers"]["aclController"] = "spiffe://fixture.test/acl-controller"
+        self.render(obsolete, expected="proxy.fence.readers permits only proxy or api")
         for field, value in (("apiServerIP", "10.96.0.2"), ("apiServerPort", 6443)):
             with self.subTest(field=field):
                 foreign_api = deepcopy(values)

@@ -28,10 +28,9 @@ var consolePage = template.Must(template.New("console").Parse(consoleHTML))
 
 // The browser receives a projection, never the raw spec, digest or operation data.
 type catalogRow struct {
-	ID           string `json:"id"`
-	Name         string `json:"name,omitempty"`
-	Registration string `json:"registration,omitempty"`
-	CreatedAt    string `json:"createdAt"`
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	CreatedAt string `json:"createdAt"`
 }
 
 type catalogView struct {
@@ -63,7 +62,7 @@ func (h *Handler) catalog(ctx context.Context, route portalroute.Route, token st
 				return catalogView{}, meta, errCatalogScope
 			}
 			view.Items = append(view.Items, catalogRow{ID: app.GetId(), Name: app.GetName(),
-				Registration: app.GetRegistration(), CreatedAt: app.GetCreatedAt().AsTime().Format(time.RFC3339Nano)})
+				CreatedAt: app.GetCreatedAt().AsTime().Format(time.RFC3339Nano)})
 		}
 	case "applications":
 		list, info, err := h.revisions.ListEnvironments(ctx, route.ID, page)
@@ -76,7 +75,7 @@ func (h *Handler) catalog(ctx context.Context, route portalroute.Route, token st
 				return catalogView{}, meta, errCatalogScope
 			}
 			view.Items = append(view.Items, catalogRow{ID: env.GetId(), Name: env.GetName(),
-				Registration: env.GetRegistration(), CreatedAt: env.GetCreatedAt().AsTime().Format(time.RFC3339Nano)})
+				CreatedAt: env.GetCreatedAt().AsTime().Format(time.RFC3339Nano)})
 		}
 	case "environments":
 		list, info, err := h.revisions.ListSpecRevisions(ctx, route.ID, size, token)

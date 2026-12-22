@@ -16,6 +16,12 @@ async function check(browser, name, width, height) {
     const errors = [];
     let logins = 0;
     let catalogs = 0;
+    let limitLogin = true;
+    let expireCursor = true;
+    let unorderedHistory = false;
+    const project = "/console/projects/prj-test";
+    const history = "/console/environments/ien-00000000000000001/catalog";
+    const expectedFailures = new Set();
     page.setDefaultTimeout(8000);
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", request => {
@@ -24,12 +30,31 @@ async function check(browser, name, width, height) {
         if (request.url().endsWith("/catalog")) catalogs++;
     });
     page.on("response", response => {
-        if (response.url().startsWith(origin) && response.status() >= 400)
+        if (response.url().startsWith(origin) && response.status() >= 400 &&
+            !expectedFailures.delete(response.status() + " " + response.url()))
             errors.push("unexpected HTTP " + response.status() + " " + new URL(response.url()).pathname);
     });
     await context.route("**/*", async route => {
         const url = new URL(route.request().url());
-        if (url.origin === origin) return route.continue();
+        if (url.origin === origin) {
+            if (url.pathname === project && limitLogin && route.request().method() === "POST") {
+                limitLogin = false;
+                expectedFailures.add("429 " + url.href);
+                return route.fulfill({status: 429, headers: {"Retry-After": "60"}, body: ""});
+            }
+            if (url.pathname === project + "/catalog" && expireCursor && route.request().headers()["x-iori-page-token"]) {
+                expireCursor = false;
+                expectedFailures.add("400 " + url.href);
+                return route.fulfill({status: 400, body: ""});
+            }
+            if (url.pathname === history && unorderedHistory) {
+                const continuation = route.request().headers()["x-iori-page-token"];
+                const json = {items: [{id: "9007199254740993", createdAt: "2026-12-21T10:00:00Z"}]};
+                if (!continuation) json.next = "next_page_0123456789";
+                return route.fulfill({json});
+            }
+            return route.continue();
+        }
         if (url.origin === "https://kaname.test" && url.pathname === "/iam/v1/authorize") {
             logins++;
             const callback = new URL("/cli/v1/oauth/callback", origin);
@@ -58,8 +83,15 @@ async function check(browser, name, width, height) {
     await page.waitForURL("**/console/projects/prj-test");
     await page.waitForFunction(() => document.querySelector("#notice").textContent.includes("Войдите"));
     await page.getByRole("button", {name: "Войти через Kaname"}).click();
+    await page.getByText("Слишком много попыток входа. Повторите через 60 с.", {exact: true}).waitFor();
+    await page.getByRole("button", {name: "Войти через Kaname"}).click();
     await link("notes").waitFor();
+    assert.equal(await page.getByText("Регистрация", {exact: true}).count(), 0);
     await inspect("apps");
+    await page.locator("#next").click();
+    await page.getByText("Ссылка на страницу устарела. Показываем начало списка.", {exact: true}).waitFor();
+    await link("notes").waitFor();
+    assert.equal(await page.locator("#previous").isDisabled(), true);
     await page.locator("#next").click();
     await link("ledger").waitFor();
     await page.locator("#previous").click();
@@ -78,6 +110,16 @@ async function check(browser, name, width, height) {
     await page.fill("#resource", "env/ien-00000000000000001");
     await page.keyboard.press("Enter");
     await link("№7").waitFor();
+    unorderedHistory = true;
+    await page.locator("#refresh").click();
+    await link("№9007199254740993").waitFor();
+    await page.locator("#next").click();
+    await page.getByText("Нарушен порядок страниц. Обновите список.", {exact: true}).waitFor();
+    assert.equal(await page.locator("#results").isHidden(), true);
+    unorderedHistory = false;
+    await page.locator("#refresh").click();
+    await link("№7").waitFor();
+    assert.equal(expectedFailures.size, 0);
     assert.equal(logins, 1);
     assert.ok(catalogs >= 7);
     assert.deepEqual(errors, []);

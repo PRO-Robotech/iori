@@ -166,7 +166,8 @@ func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser st
 		}
 	}
 	if err != nil {
-		status := revisionErrorStatus(err)
+		continuation := route.Name == portalroute.Catalog && r.Header.Get(portalroute.CursorHeader) != ""
+		status := browserErrorStatus(err, continuation)
 		if status == http.StatusUnauthorized && meta.Challenge.Kind == ioriclient.ChallengeInvalidToken {
 			h.sessions.closeRevisionSession(r.Context(), browser, path, proof)
 		}
@@ -190,10 +191,14 @@ func revisionSessionErrorStatus(err error) int {
 	return http.StatusServiceUnavailable
 }
 
-func revisionErrorStatus(err error) int {
+func browserErrorStatus(err error, continuation bool) int {
 	var remote *ioriclient.APIError
 	if errors.As(err, &remote) {
 		switch remote.HTTPStatus {
+		case http.StatusBadRequest:
+			if continuation && remote.Reason == "INVALID_CURSOR" {
+				return http.StatusBadRequest
+			}
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			return remote.HTTPStatus
 		}

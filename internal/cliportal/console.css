@@ -80,9 +80,6 @@ td:first-child a::after { content: ""; position: absolute; inset: 0 }
 td:first-child code { display: block; color: var(--muted); margin-top: 3px }
 td:last-child { width: 2em; text-align: end; font-size: 1.15rem; color: var(--link) }
 tbody tr:hover, tbody tr:focus-within { background: #f2faf8 }
-.confirmed, .pending { display: inline-flex; align-items: center; gap: 7px; font-size: .86rem; color: var(--link) }
-.pending { color: #8c550a }
-.confirmed::before, .pending::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
 .pager { justify-content: end; margin-top: 18px; font-size: .9rem }
 dl { display: grid; grid-template-columns: 1fr 2fr; padding: 12px 24px; margin-bottom: 16px }
 dt, dd { padding-block: 9px; margin: 0 }
