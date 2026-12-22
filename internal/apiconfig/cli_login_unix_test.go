@@ -80,6 +80,33 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("protected runtime requires one system issuer without a rotation plan", func(t *testing.T) {
+		systemRuntime := loaded
+		systemRuntime.PublicKaname.ReadTLS = func() (access.KanameTLSMaterial, error) {
+			t.Fatal("CLI login called the public API's admission material reader")
+			return access.KanameTLSMaterial{}, nil
+		}
+		login, closeLogin, err := base.open(systemRuntime)
+		if err != nil || login == nil || closeLogin == nil {
+			t.Fatalf("could not open CLI login with one shared CA: %v", err)
+		}
+		if err := closeLogin(); err != nil {
+			t.Fatal(err)
+		}
+
+		split := base
+		split.Primary.Kaname.InspectionTLS = createKanamePKI(t, 313).identity
+		login, closeLogin, err = split.open(loaded)
+		if err != nil || login == nil || closeLogin == nil {
+			t.Fatalf("separate issuers failed in the compatibility profile: %v", err)
+		}
+		if err := closeLogin(); err != nil {
+			t.Fatal(err)
+		}
+		if login, closeLogin, err := split.open(systemRuntime); login != nil || closeLogin != nil || err == nil {
+			t.Fatal("the protected runtime accepted separate system issuers")
+		}
+	})
 	sameSecretDifferentFile := writeFile(t, dir, "copied.secret", []byte("synthetic-primary-secret\r\n"), 0600)
 	t.Run("installation with native registration login", func(t *testing.T) {
 		cfg := base

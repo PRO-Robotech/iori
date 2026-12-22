@@ -96,7 +96,7 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	}
 	defer clear(client.secret)
 	profile := CLILoginProfile{Origin: cfg.Origin, AllowedACRs: cfg.AllowedACRs, Kaname: cfg.Kaname}
-	handler, closePortal, err := profile.open(cfg.APIOrigin, client, !cfg.LoginOnly, apiRoots, nil)
+	handler, closePortal, err := profile.open(cfg.APIOrigin, client, portalTLSProfile{oauthPeer: portalOAuthGateway}, !cfg.LoginOnly, apiRoots, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -131,7 +131,19 @@ func (c PortalKaname) loadOAuthClient() (portalOAuthClient, error) {
 	return portalOAuthClient{id: clientID, secret: value}, nil
 }
 
-func (c PortalKaname) openClient(redirectURI string, client portalOAuthClient) (*cliportal.Kaname, error) {
+type portalOAuthPeer uint8
+
+const (
+	portalOAuthKaname portalOAuthPeer = iota
+	portalOAuthGateway
+)
+
+type portalTLSProfile struct {
+	oauthPeer portalOAuthPeer
+	systemCA  bool
+}
+
+func (c PortalKaname) openClient(redirectURI string, client portalOAuthClient, profile portalTLSProfile) (*cliportal.Kaname, error) {
 	admission := access.KanameConfig{
 		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
 		PortalClientID: client.id, Timeout: c.Timeout.Value(),
@@ -144,7 +156,7 @@ func (c PortalKaname) openClient(redirectURI string, client portalOAuthClient) (
 	}
 	return cliportal.NewKaname(cliportal.KanameConfig{
 		Origin: c.Origin, RedirectURI: redirectURI, ClientID: client.id, ClientSecret: string(client.secret),
-		ReadTLS: c.tlsMaterial(), Timeout: c.Timeout.Value(),
+		ReadTLS: c.tlsMaterial(profile), Timeout: c.Timeout.Value(),
 		TokenProfile: ioricred.Config{
 			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: client.id, Keys: c.Keys,
 			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
@@ -153,28 +165,44 @@ func (c PortalKaname) openClient(redirectURI string, client portalOAuthClient) (
 	})
 }
 
-func (c PortalKaname) tlsMaterial() func() (cliportal.KanameTLSMaterial, error) {
-	// The portal serializes reads. Pin each installed client identity across
-	// key and certificate changes, with independent identities per lane.
+func (c PortalKaname) tlsMaterial(profile portalTLSProfile) func() (cliportal.KanameTLSMaterial, error) {
+	// A plan supplied independently of the bundle also selects the system
+	// issuer rules when a standalone portal has no embedded runtime profile.
+	_, rotationScheduled := os.LookupEnv("IORI_SYSTEM_CA_ROTATION")
+	systemCA := profile.systemCA || rotationScheduled
+	directOAuth := profile.oauthPeer == portalOAuthKaname
+	// The portal serializes reads. Keep the installed URI for each lane
+	// across key and certificate changes.
 	var inspectionURI, revocationURI string
 	return func() (cliportal.KanameTLSMaterial, error) {
-		roots, err := LoadRoots(c.OAuthCAFile)
+		now := time.Now()
+		raw, err := readMaterial(c.OAuthCAFile, maxCertificateSize, false)
+		if err != nil {
+			return cliportal.KanameTLSMaterial{}, errKanameTLS
+		}
+		oauthRoots, err := portalTLSRoots(raw, now, systemCA && directOAuth)
 		if err != nil {
 			return cliportal.KanameTLSMaterial{}, err
 		}
-		now := time.Now()
-		primary, deadline, err := portalInspectionTLS(c.InspectionTLS, &inspectionURI, now)
-		if err != nil {
-			return cliportal.KanameTLSMaterial{}, err
+		oauth := &tls.Config{RootCAs: oauthRoots, MinVersion: tls.VersionTLS12}
+		oauthDeadline := ownerhttp.SystemChainDeadline
+		if directOAuth {
+			oauth.VerifyConnection = checkKanamePeer
+		} else {
+			oauthDeadline = portalGatewayDeadline
+		}
+		primary, deadline, err := portalInspectionTLS(c.InspectionTLS, &inspectionURI, now, systemCA)
+		if err != nil || (systemCA && directOAuth && !oauthRoots.Equal(primary.RootCAs)) {
+			return cliportal.KanameTLSMaterial{}, errKanameTLS
 		}
 		material := cliportal.KanameTLSMaterial{
-			OAuth:     &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, VerifyConnection: checkKanamePeer},
+			OAuth: oauth, OAuthPeerDeadline: oauthDeadline,
 			Admission: access.KanameTLSMaterial{Primary: primary, Deadline: deadline},
 		}
 		if c.SessionRevocation != nil {
-			revocation, deadline, err := portalInspectionTLS(c.SessionRevocation.TLS, &revocationURI, now)
-			if err != nil {
-				return cliportal.KanameTLSMaterial{}, err
+			revocation, deadline, err := portalInspectionTLS(c.SessionRevocation.TLS, &revocationURI, now, systemCA)
+			if err != nil || (systemCA && !primary.RootCAs.Equal(revocation.RootCAs)) {
+				return cliportal.KanameTLSMaterial{}, errKanameTLS
 			}
 			material.Admission.Revocation = revocation
 			if deadline.Before(material.Admission.Deadline) {
@@ -185,8 +213,29 @@ func (c PortalKaname) tlsMaterial() func() (cliportal.KanameTLSMaterial, error) 
 	}
 }
 
-func portalInspectionTLS(files MTLS, identity *string, now time.Time) (*tls.Config, time.Time, error) {
-	cert, roots, err := portalInspectionMaterial(files)
+// The terminating Gateway has its own HTTPS chain. TLS has already verified
+// its exact hostname and configured roots before this runs.
+func portalGatewayDeadline(state tls.ConnectionState, now time.Time) time.Time {
+	for _, chain := range state.VerifiedChains {
+		if ownerhttp.CertificateChainValidAt(chain, now) {
+			return portalChainExpiry(chain)
+		}
+	}
+	return time.Time{}
+}
+
+func portalChainExpiry(chain []*x509.Certificate) time.Time {
+	deadline := chain[0].NotAfter
+	for _, certificate := range chain[1:] {
+		if certificate.NotAfter.Before(deadline) {
+			deadline = certificate.NotAfter
+		}
+	}
+	return deadline
+}
+
+func portalInspectionTLS(files MTLS, identity *string, now time.Time, systemCA bool) (*tls.Config, time.Time, error) {
+	cert, roots, err := portalInspectionMaterial(files, now, systemCA)
 	if err != nil || cert.Leaf == nil || cert.Leaf.IsCA || len(cert.Leaf.URIs) != 1 {
 		return nil, time.Time{}, errKanameTLS
 	}
@@ -194,49 +243,75 @@ func portalInspectionTLS(files MTLS, identity *string, now time.Time) (*tls.Conf
 	if !ownerhttp.ValidPeerURI(uri) || !ownerhttp.MatchesOnlyURI(cert.Leaf, uri) || (*identity != "" && uri != *identity) {
 		return nil, time.Time{}, errKanameTLS
 	}
-	// Kaname validates the client issuer using its own CA. The portal projects
-	// the server CA and the client pair, whose issuers can be distinct.
-	deadline := cert.Leaf.NotAfter
-	for _, der := range cert.Certificate {
-		issued, err := x509.ParseCertificate(der)
-		if err != nil || now.Before(issued.NotBefore) || !now.Before(issued.NotAfter) {
-			return nil, time.Time{}, errKanameTLS
+	var deadline time.Time
+	if systemCA {
+		chain := systemIdentityChain(&cert, roots, uri, x509.ExtKeyUsageClientAuth, now)
+		deadline = ownerhttp.SystemIdentityDeadline(cert.Leaf, [][]*x509.Certificate{chain}, now)
+	} else {
+		// With separate issuers, Kaname validates the client chain against
+		// its own CA. The projected roots here authenticate the server.
+		chain := []*x509.Certificate{cert.Leaf}
+		for _, der := range cert.Certificate[1:] {
+			issued, err := x509.ParseCertificate(der)
+			if err != nil {
+				return nil, time.Time{}, errKanameTLS
+			}
+			chain = append(chain, issued)
 		}
-		if issued.NotAfter.Before(deadline) {
-			deadline = issued.NotAfter
+		if ownerhttp.CertificateChainValidAt(chain, now) {
+			deadline = portalChainExpiry(chain)
 		}
+	}
+	if !now.Before(deadline) {
+		return nil, time.Time{}, errKanameTLS
 	}
 	*identity = uri
 	return &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert},
 		MinVersion: tls.VersionTLS12, VerifyConnection: checkKanamePeer}, deadline, nil
 }
 
-func portalInspectionMaterial(files MTLS) (tls.Certificate, *x509.CertPool, error) {
-	directory := filepath.Dir(files.CAFile)
-	if directory != filepath.Dir(files.CertificateFile) || directory != filepath.Dir(files.KeyFile) {
-		cfg, err := files.Load()
-		if err != nil {
-			return tls.Certificate{}, nil, err
-		}
-		return cfg.Certificates[0], cfg.RootCAs, nil
-	}
+func portalInspectionMaterial(files MTLS, now time.Time, systemCA bool) (tls.Certificate, *x509.CertPool, error) {
 	paths := [3]kanameTLSFile{{files.CAFile, maxCertificateSize, false}, {files.CertificateFile, maxCertificateSize, false}, {files.KeyFile, maxPrivateKeySize, true}}
 	for _, file := range paths {
 		if !validMaterialPath(file.path) {
 			return tls.Certificate{}, nil, errKanameTLS
 		}
 	}
-	raw, err := readSystemKanameTLS(paths)
-	defer clear(raw[2])
+	var raw [3][]byte
+	defer func() { clear(raw[2]) }()
+	directory := filepath.Dir(files.CAFile)
+	if directory == filepath.Dir(files.CertificateFile) && directory == filepath.Dir(files.KeyFile) {
+		material, err := readSystemKanameTLS(paths)
+		raw = material
+		if err != nil {
+			return tls.Certificate{}, nil, err
+		}
+	} else {
+		for i, file := range paths {
+			contents, err := readMaterial(file.path, file.limit, file.secret)
+			if err != nil {
+				return tls.Certificate{}, nil, err
+			}
+			raw[i] = contents
+		}
+	}
+	pair, err := parseKeyPair(raw[1], raw[2])
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}
-	pair, err := parseKeyPair(raw[1], raw[2])
-	roots := x509.NewCertPool()
-	if err != nil || !roots.AppendCertsFromPEM(raw[0]) {
-		return tls.Certificate{}, nil, errKanameTLS
+	roots, err := portalTLSRoots(raw[0], now, systemCA)
+	return pair, roots, err
+}
+
+func portalTLSRoots(raw []byte, now time.Time, systemCA bool) (*x509.CertPool, error) {
+	if systemCA {
+		return ownerhttp.SystemRoots(raw, now)
 	}
-	return pair, roots, nil
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(raw) {
+		return nil, errKanameTLS
+	}
+	return roots, nil
 }
 
 func (c PortalKaname) oauthClientID() (string, error) {

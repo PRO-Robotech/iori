@@ -64,7 +64,7 @@ func NewWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout 
 }
 
 // NewWorkloadEnrollmentVerifierWithTLS verifies the installed Kaname server and
-// bounds each exchange by the lifetime of its verified system CA chain.
+// bounds each operation by the lifetimes of the system CA chains it uses.
 func NewWorkloadEnrollmentVerifierWithTLS(origin string, profile WorkloadEnrollmentTLS, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
 	config := profile.Config
 	if config == nil || config.InsecureSkipVerify || config.VerifyConnection == nil || profile.PeerDeadline == nil {
@@ -102,7 +102,7 @@ func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Contex
 	if !expected.valid() || len(bearer) > 16<<10 || !compactJWT.MatchString(bearer) {
 		return ErrNativeWorkloadEnrollmentRejected
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	ctx, cancel := c.enrollmentContext(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -142,7 +142,7 @@ func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Contex
 	if !matches || !expected.ExpiresAt.After(time.Now()) {
 		return ErrNativeWorkloadEnrollmentRejected
 	}
-	return ctx.Err()
+	return workloadEnrollmentResult(ctx)
 }
 
 func matchingWorkloadFederationIssuance(raw []byte, input WorkloadFederationInput, expected NativeWorkloadEnrollment) bool {

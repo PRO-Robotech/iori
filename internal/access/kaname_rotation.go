@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/tlstrust"
 )
 
 // KanameTLSMaterial carries the current installed profiles and the deadline
@@ -34,7 +35,7 @@ type kanameGeneration struct {
 	rotation            *kanameRotation
 	client              *Kaname
 	primary, revocation *tls.Config
-	deadline            ownerhttp.TrustDeadline
+	deadline            tlstrust.Deadline
 }
 
 func newRotatingKaname(cfg KanameConfig) (*Kaname, error) {

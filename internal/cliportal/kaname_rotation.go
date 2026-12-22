@@ -14,13 +14,15 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/tlstrust"
 )
 
 // KanameTLSMaterial covers the public OAuth lane and the private Kaname
 // channels used by a single CLI login profile.
 type KanameTLSMaterial struct {
-	OAuth     *tls.Config
-	Admission access.KanameTLSMaterial
+	OAuth             *tls.Config
+	OAuthPeerDeadline func(tls.ConnectionState, time.Time) time.Time
+	Admission         access.KanameTLSMaterial
 }
 
 type kanameRotation struct {
@@ -34,7 +36,7 @@ type kanameRotation struct {
 type kanameGeneration struct {
 	material  KanameTLSMaterial
 	transport *kanameTransport
-	deadline  ownerhttp.TrustDeadline
+	deadline  tlstrust.Deadline
 }
 
 func (r *kanameRotation) load() (*kanameGeneration, error) {
@@ -59,10 +61,10 @@ func (r *kanameRotation) load() (*kanameGeneration, error) {
 	g := &kanameGeneration{material: material}
 	g.deadline.Shorten(material.Admission.Deadline)
 	config := r.config
-	config.TLSConfig = g.boundTLS(material.OAuth)
+	config.TLSConfig = g.boundTLS(material.OAuth, material.OAuthPeerDeadline)
 	admission := material.Admission
-	admission.Primary = g.boundTLS(admission.Primary)
-	admission.Revocation = g.boundTLS(admission.Revocation)
+	admission.Primary = g.boundTLS(admission.Primary, ownerhttp.SystemChainDeadline)
+	admission.Revocation = g.boundTLS(admission.Revocation, ownerhttp.SystemChainDeadline)
 	config.LiveAdmission.TLSConfig = admission.Primary
 	config.LiveAdmission.ReadTLS = func() (access.KanameTLSMaterial, error) {
 		if !g.valid() {
@@ -121,9 +123,12 @@ func (r *kanameRotation) retire() error {
 	return g.transport.close()
 }
 
-func (g *kanameGeneration) boundTLS(base *tls.Config) *tls.Config {
+func (g *kanameGeneration) boundTLS(base *tls.Config, peerDeadline func(tls.ConnectionState, time.Time) time.Time) *tls.Config {
 	if base == nil {
 		return nil
+	}
+	if peerDeadline == nil {
+		peerDeadline = ownerhttp.SystemChainDeadline
 	}
 	config := base.Clone()
 	config.VerifyConnection = func(state tls.ConnectionState) error {
@@ -132,7 +137,7 @@ func (g *kanameGeneration) boundTLS(base *tls.Config) *tls.Config {
 				return err
 			}
 		}
-		cutoff := ownerhttp.SystemChainDeadline(state, time.Now())
+		cutoff := peerDeadline(state, time.Now())
 		if cutoff.IsZero() {
 			return ErrKanameUnavailable
 		}

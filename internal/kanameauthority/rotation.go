@@ -15,7 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/tlstrust"
 )
 
 type authorityConnection interface {
@@ -35,7 +35,7 @@ type authorityGeneration struct {
 	conn           *grpc.ClientConn
 	config         *tls.Config
 	clientDeadline time.Time
-	deadline       ownerhttp.TrustDeadline
+	deadline       tlstrust.Deadline
 }
 
 func scopedConnection(peer Peer) (authorityConnection, error) {

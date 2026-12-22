@@ -1,7 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-package ownerhttp
+// Package tlstrust bounds requests by the lifetime of their authenticated peers.
+package tlstrust
 
 import (
 	"context"
@@ -9,10 +10,10 @@ import (
 	"time"
 )
 
-// TrustDeadline bounds all requests using one generation of TLS material.
+// Deadline bounds all requests using one generation of TLS material.
 // Its zero value trusts nothing. A handshake can shorten the lifetime after
 // requests have started, including requests waiting on a different channel.
-type TrustDeadline struct {
+type Deadline struct {
 	mu     sync.Mutex
 	until  time.Time
 	ctx    context.Context
@@ -23,7 +24,7 @@ type TrustDeadline struct {
 
 // Shorten retains the earliest observed cutoff. It cannot reopen a closed
 // generation or extend a deadline already bound to a request.
-func (d *TrustDeadline) Shorten(until time.Time) {
+func (d *Deadline) Shorten(until time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed || (!d.until.IsZero() && !until.Before(d.until)) {
@@ -43,26 +44,26 @@ func (d *TrustDeadline) Shorten(until time.Time) {
 	}
 }
 
-func (d *TrustDeadline) Time() time.Time {
+func (d *Deadline) Time() time.Time {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.until
 }
 
 // Valid checks the cutoff synchronously even if the timer has not run yet.
-func (d *TrustDeadline) Valid() bool {
+func (d *Deadline) Valid() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.validLocked()
 }
 
-func (d *TrustDeadline) validLocked() bool {
+func (d *Deadline) validLocked() bool {
 	return !d.closed && time.Now().Before(d.until) && (d.ctx == nil || d.ctx.Err() == nil)
 }
 
 // Bind preserves the caller's earlier deadline. The shared timer also cancels
 // all in-flight calls if a later handshake discovers an earlier cutoff.
-func (d *TrustDeadline) Bind(parent context.Context) (context.Context, context.CancelFunc) {
+func (d *Deadline) Bind(parent context.Context) (context.Context, context.CancelFunc) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	ctx, cancel := context.WithDeadline(parent, d.until)
@@ -82,13 +83,13 @@ func (d *TrustDeadline) Bind(parent context.Context) (context.Context, context.C
 }
 
 // Close retires the generation even when certificates remain valid.
-func (d *TrustDeadline) Close() {
+func (d *Deadline) Close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.closeLocked()
 }
 
-func (d *TrustDeadline) closeLocked() {
+func (d *Deadline) closeLocked() {
 	d.closed = true
 	if d.timer != nil {
 		d.timer.Stop()

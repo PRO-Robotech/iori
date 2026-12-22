@@ -85,7 +85,10 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 			return nil, nil, errors.New("could not load trusted Iori API CA for revision links")
 		}
 	}
-	primary, closePrimary, err := c.Primary.open(c.Primary.Origin, primaryClient, revisionRoots != nil, revisionRoots, create)
+	// loadRuntime enables the public admission material reader for the
+	// protected metrics runtime, which uses the single system CA.
+	trust := portalTLSProfile{systemCA: runtime.PublicKaname.ReadTLS != nil}
+	primary, closePrimary, err := c.Primary.open(c.Primary.Origin, primaryClient, trust, revisionRoots != nil, revisionRoots, create)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open primary CLI login: %w", err)
 	}
@@ -109,13 +112,13 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 		}
 	}()
 	if c.Vault != nil {
-		vault, closeVault, err = c.Vault.open(c.Primary.Origin, vaultClient, false, nil, create)
+		vault, closeVault, err = c.Vault.open(c.Primary.Origin, vaultClient, trust, false, nil, create)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Vault CLI login: %w", err)
 		}
 	}
 	if c.Registration != nil {
-		registration, closeRegistration, err = c.Registration.open(c.Primary.Origin, registrationClient, false, nil, create)
+		registration, closeRegistration, err = c.Registration.open(c.Primary.Origin, registrationClient, trust, false, nil, create)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Kaname registration CLI login: %w", err)
 		}
@@ -175,7 +178,7 @@ func (c CLILoginConfig) loadVaultClient(runtime apiruntime.Config, primary porta
 	return client, nil
 }
 
-func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, revisions bool, revisionRoots *x509.CertPool, create cliSessionFactory) (*cliportal.Handler, func() error, error) {
+func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, trust portalTLSProfile, revisions bool, revisionRoots *x509.CertPool, create cliSessionFactory) (*cliportal.Handler, func() error, error) {
 	config := cliportal.SessionConfig{
 		PortalOrigin: p.Origin, APIOrigins: []string{apiOrigin}, AllowedACRs: p.AllowedACRs,
 	}
@@ -189,7 +192,7 @@ func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, revisi
 	if err != nil {
 		return nil, nil, err
 	}
-	backend, err := p.Kaname.openClient(p.Origin+cliportal.KanameOAuthCallbackPath, client)
+	backend, err := p.Kaname.openClient(p.Origin+cliportal.KanameOAuthCallbackPath, client, trust)
 	if err != nil {
 		return nil, nil, err
 	}

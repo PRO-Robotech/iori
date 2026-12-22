@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-package ownerhttp
+package tlstrust
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 )
 
 func TestTrustDeadlineRetainsEarliestConcurrentHandshake(t *testing.T) {
-	var generation TrustDeadline
+	var generation Deadline
 	if !generation.Time().IsZero() {
 		t.Fatal("empty generation already trusted")
 	}
@@ -33,7 +33,7 @@ func TestTrustDeadlineRetainsEarliestConcurrentHandshake(t *testing.T) {
 
 func TestTrustDeadlineCancelsInFlightCalls(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var generation TrustDeadline
+		var generation Deadline
 		empty, cancel := generation.Bind(t.Context())
 		defer cancel()
 		if empty.Err() == nil || generation.Valid() {
@@ -67,7 +67,7 @@ func TestTrustDeadlineCancelsInFlightCalls(t *testing.T) {
 
 func TestTrustDeadlineCannotReopenAfterClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var generation TrustDeadline
+		var generation Deadline
 		generation.Shorten(time.Now().Add(time.Minute))
 		first, cancel := generation.Bind(t.Context())
 		defer cancel()

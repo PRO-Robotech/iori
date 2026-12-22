@@ -72,6 +72,9 @@ func (c *WorkloadEnrollmentVerifier) ObserveWorkloadEnrollment(ctx context.Conte
 	if err != nil {
 		return WorkloadServiceAccountTicket{}, err
 	}
+	if err := workloadEnrollmentResult(ctx); err != nil {
+		return WorkloadServiceAccountTicket{}, err
+	}
 	return account.ticket, nil
 }
 
@@ -86,6 +89,9 @@ func (c *WorkloadEnrollmentVerifier) ObserveKnownWorkloadEnrollment(ctx context.
 	defer cancel()
 	account, err := c.readObservedWorkloadAccount(ctx, expected, ticket, bearer)
 	if err != nil {
+		return WorkloadServiceAccountTicket{}, err
+	}
+	if err := workloadEnrollmentResult(ctx); err != nil {
 		return WorkloadServiceAccountTicket{}, err
 	}
 	return account.ticket, nil
@@ -134,7 +140,7 @@ func (c *WorkloadEnrollmentVerifier) workloadObservationContext(ctx context.Cont
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	ctx, cancel := c.enrollmentContext(ctx)
 	return ctx, cancel, nil
 }
 
@@ -206,7 +212,7 @@ func (c *WorkloadEnrollmentVerifier) readObservedWorkloadAccount(ctx context.Con
 	if !expected.matchesWorkloadAccount(&live) || live.GetId() != serviceAccountID || !live.GetCreatedAt().AsTime().Equal(createdAt) {
 		return observedWorkloadAccount{}, ErrNativeWorkloadEnrollmentRejected
 	}
-	if err := ctx.Err(); err != nil {
+	if err := workloadEnrollmentResult(ctx); err != nil {
 		return observedWorkloadAccount{}, err
 	}
 	return observedWorkloadAccount{ticket: ticket, createdAt: createdAt}, nil
@@ -229,7 +235,7 @@ func (c *WorkloadEnrollmentVerifier) readWorkloadAccountAfterCreation(ctx contex
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return workloadEnrollmentResult(ctx)
 		case <-time.After(wait):
 		}
 	}
@@ -394,7 +400,7 @@ func (c *WorkloadEnrollmentVerifier) observeWorkloadIssue(ctx context.Context, e
 		createdAt.Before(op.GetCreatedAt().AsTime()) || createdAt.After(op.GetModifiedAt().AsTime()) {
 		return ObservedWorkloadFederationIssuance{}, ErrNativeWorkloadEnrollmentRejected
 	}
-	if err := ctx.Err(); err != nil {
+	if err := workloadEnrollmentResult(ctx); err != nil {
 		return ObservedWorkloadFederationIssuance{}, err
 	}
 	return ObservedWorkloadFederationIssuance{

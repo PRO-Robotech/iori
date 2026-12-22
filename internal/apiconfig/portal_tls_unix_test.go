@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log"
@@ -127,7 +128,7 @@ func checkPortalKanameTrust(t *testing.T, role string) {
 		InspectionTLS: projection.files, Timeout: Duration(4 * time.Second),
 	}
 	backend, err := profile.openClient("https://"+role+".login.test"+cliportal.KanameOAuthCallbackPath,
-		portalOAuthClient{id: "oic-" + role, secret: []byte("client-secret-" + role)})
+		portalOAuthClient{id: "oic-" + role, secret: []byte("client-secret-" + role)}, portalTLSProfile{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,4 +330,183 @@ func portalTLSJWT(t *testing.T, key *ecdsa.PrivateKey, issuer, audience, client,
 		t.Fatal(err)
 	}
 	return message + "." + enc.EncodeToString(signature[:]), jwks
+}
+
+func TestPortalTLSUsesConfiguredOAuthPeer(t *testing.T) {
+	var calls atomic.Int64
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if len(r.TLS.PeerCertificates) != 0 || r.URL.Path != "/iam/v1/token" {
+			t.Error("unexpected OAuth Gateway request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+	}))
+	defer gateway.Close()
+	certificate := gateway.Certificate()
+	if len(certificate.URIs) != 0 {
+		t.Fatal("Gateway fixture has a URI identity")
+	}
+	ca := writeFile(t, protectedFixtureDir(t), "gateway.pem",
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw}), 0644)
+	pki := createKanamePKI(t, 530)
+	profile := PortalKaname{
+		Origin: gateway.URL, Issuer: gateway.URL, Audience: "https://iori.test", OAuthCAFile: ca,
+		IntrospectionURL: gateway.URL + "/internal/tokens/introspect", IAMAddress: gateway.Listener.Addr().String(),
+		InspectionTLS: pki.identity, UseIssuerJWKS: true, Timeout: Duration(time.Second),
+	}
+	client := portalOAuthClient{id: "oic-fixture", secret: []byte("client-secret-fixture")}
+	for _, test := range []struct {
+		name  string
+		peer  portalOAuthPeer
+		ca    string
+		want  error
+		calls int64
+	}{
+		{"autonomous Gateway", portalOAuthGateway, ca, cliportal.ErrInvalidCredential, 1},
+		{"direct Kaname", portalOAuthKaname, ca, cliportal.ErrKanameUnavailable, 0},
+		{"Gateway with foreign CA", portalOAuthGateway, pki.ca, cliportal.ErrKanameUnavailable, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			profile.OAuthCAFile = test.ca
+			trust := portalTLSProfile{oauthPeer: test.peer}
+			backend, err := profile.openClient("https://login.test"+cliportal.KanameOAuthCallbackPath, client, trust)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.Close()
+			before := calls.Load()
+			_, err = backend.Exchange(t.Context(), "code", fixturePortalVerifier, "2")
+			if !errors.Is(err, test.want) || calls.Load()-before != test.calls {
+				t.Fatalf("OAuth Gateway calls=%d, error=%v", calls.Load()-before, err)
+			}
+			material, err := profile.tlsMaterial(trust)()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := material.Admission.Primary.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{certificate}}); err == nil {
+				t.Fatal("the private lane accepted the Gateway's DNS-only identity")
+			}
+		})
+	}
+}
+
+func TestPortalSystemClientCutoffInterruptsRevocation(t *testing.T) {
+	old, next := createKanamePKI(t, 540), createKanamePKI(t, 550)
+	var replies atomic.Pointer[portalTLSReplies]
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(replies.Load().exchange)
+	}))
+	defer gateway.Close()
+	externalCA := writeFile(t, protectedFixtureDir(t), "gateway.pem",
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gateway.Certificate().Raw}), 0644)
+	const audience, clientID, jti = "https://iori.test", "oic-fixture", "session-fixture"
+	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer, jwks := portalTLSJWT(t, signingKey, gateway.URL, audience, clientID, jti)
+	exchange, err := json.Marshal(map[string]any{"access_token": bearer, "token_type": "Bearer", "expires_in": 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies.Store(&portalTLSReplies{exchange: exchange, jwks: jwks, bearer: bearer})
+
+	var privateTLS atomic.Pointer[tls.Config]
+	revocation := &portalTLSRevocation{jti: jti}
+	rpc := grpc.NewServer()
+	iamv1.RegisterInternalSessionRevocationsServiceServer(rpc, revocation)
+	defer rpc.Stop()
+	private := portalTLSPeer(t, &privateTLS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/.well-known/kaname/jwks.json":
+			w.Header().Set("Content-Type", "application/jwk-set+json")
+			_, _ = w.Write(replies.Load().jwks)
+		case len(r.TLS.PeerCertificates) != 1:
+			t.Error("private call without its client certificate")
+			w.WriteHeader(http.StatusForbidden)
+		case strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc"):
+			revocation.serial.Store(r.TLS.PeerCertificates[0].SerialNumber.Int64())
+			rpc.ServeHTTP(w, r)
+		default:
+			if r.TLS.PeerCertificates[0].SerialNumber.Int64() != 550 || r.FormValue("token") != bearer {
+				t.Error("introspection did not use the replacement client and exact bearer")
+			}
+			_, _ = io.WriteString(w, `{"active":true}`)
+		}
+	}))
+	tlsConfig := next.server(t, 551, kindKanameServerURI)
+	tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
+	start := time.Now().UTC()
+	cutoff := start.Add(2 * time.Second)
+	overlap := kanameTLSRotation(t, old, next, start.Add(-time.Minute), cutoff)
+	tlsConfig.ClientCAs, err = LoadRoots(overlap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateTLS.Store(tlsConfig)
+
+	// The server is already on its next key. The dedicated revocation
+	// client is the only credential still signed by the retiring issuer.
+	old.ca, next.ca, next.identity.CAFile = overlap, overlap, overlap
+	projection := kanameTLSProjection(t)
+	projection.publish(old, 1, false)
+	profile := PortalKaname{
+		Origin: gateway.URL, Issuer: gateway.URL, Audience: audience, OAuthCAFile: externalCA, UseIssuerJWKS: true,
+		IntrospectionURL: private.URL + "/internal/tokens/introspect", IAMAddress: private.Listener.Addr().String(),
+		InspectionTLS: next.identity, Timeout: Duration(10 * time.Second),
+		SessionRevocation: &KanameSessionRevocation{Address: private.Listener.Addr().String(), TLS: projection.files},
+	}
+	trust := portalTLSProfile{oauthPeer: portalOAuthGateway}
+	material, err := profile.tlsMaterial(trust)()
+	if err != nil || !material.Admission.Deadline.Equal(cutoff) {
+		t.Fatalf("dedicated client cutoff=%v, error=%v", material.Admission.Deadline, err)
+	}
+	backend, err := profile.openClient("https://login.test"+cliportal.KanameOAuthCallbackPath,
+		portalOAuthClient{id: clientID, secret: []byte("client-secret-fixture")}, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+
+	hold := &portalTLSBarrier{entered: make(chan struct{}), release: make(chan struct{})}
+	revocation.barrier.Store(hold)
+	defer close(hold.release)
+	result := make(chan error, 1)
+	go func() {
+		grant, err := backend.Exchange(t.Context(), "code", fixturePortalVerifier, "2")
+		if grant != (cliportal.AccessGrant{}) {
+			t.Error("pending revocation returned a grant after its client cutoff")
+		}
+		result <- err
+	}()
+	select {
+	case <-hold.entered:
+		if revocation.serial.Load() != 540 {
+			t.Fatal("revocation did not use the retiring client")
+		}
+	case err := <-result:
+		t.Fatalf("revocation failed before the cutoff: %v", err)
+	case <-time.After(time.Until(cutoff)):
+		t.Fatal("revocation did not start before the cutoff")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, cliportal.ErrKanameUnavailable) || time.Now().Before(cutoff) {
+			t.Fatalf("pending revocation did not fail closed at the cutoff: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending revocation remained open after the client cutoff")
+	}
+	revocation.barrier.Store(nil)
+	if _, err := backend.Exchange(t.Context(), "code", fixturePortalVerifier, "2"); !errors.Is(err, cliportal.ErrKanameUnavailable) {
+		t.Fatalf("stale revocation projection was accepted: %v", err)
+	}
+	projection.publish(next, 2, false)
+	grant, err := backend.Exchange(t.Context(), "code", fixturePortalVerifier, "2")
+	if err != nil || grant.AccessToken != bearer || revocation.serial.Load() != 550 {
+		t.Fatalf("replacement revocation client failed: %v (serial %d)", err, revocation.serial.Load())
+	}
 }
