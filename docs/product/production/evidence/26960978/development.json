@@ -1,0 +1,52 @@
+{
+  "scope": "local-development-tests",
+  "source": "269609780e3b7c27df4d3b1ebcc5dc232ffa539f",
+  "tree": "6c551c8082959de7cae1b250706a12212acb8d11",
+  "date": "2026-12-22",
+  "publishedDockerHubSource": "0ead5e53f46e2dd0343444eb44c88f83be79e16e",
+  "includedInPublishedImages": false,
+  "cleanKindAcceptance": false,
+  "productionReady": false,
+  "verification": {
+    "apiGeneration": "passed",
+    "goVet": "passed",
+    "actionlint": "passed",
+    "goShortRacePackagesWithTests": 126,
+    "releaseTests": 429,
+    "kanameBuildInputTests": 12,
+    "postgresql": {
+      "version": "18.6",
+      "tests": 82,
+      "skipped": 0,
+      "protectedActiveEnvironmentSubtests": [
+        "initial_worker",
+        "separate_web_with_database",
+        "worker_with_historical_job",
+        "worker_with_deleted_vault_item"
+      ]
+    },
+    "cli": {
+      "builds": 2,
+      "buildFlags": [
+        "-trimpath",
+        "-mod=readonly"
+      ],
+      "sha256": "575d985c6da5d38ec5a5704257217190808ff32285ead72438c3ae30bd4f4478",
+      "goVersion": "go1.26.12",
+      "target": "linux/amd64"
+    },
+    "gatewayLogin": {
+      "cli": "compiled",
+      "portal": "real-handler",
+      "gateway": "real-handler",
+      "identityDecisions": "fixture",
+      "applicationList": "fixture",
+      "expectedExitCodes": [
+        0,
+        4,
+        5,
+        0
+      ]
+    }
+  }
+}
