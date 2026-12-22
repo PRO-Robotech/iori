@@ -5,7 +5,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, codex/iori-dockerhub-044eca45]
+    branches: [main, codex/iori-dockerhub-12c58087]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         shell: bash
     env:
       # A publication commit supplies the workflow. The release embeds the earlier source SHA.
-      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-044eca45' && '044eca450142dfdcb33ee467eb39ee658f66bc2e' || github.sha }}
+      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-12c58087' && '12c58087a330e10b25c9042494baba9e259f95ce' || github.sha }}
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -34,7 +34,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: .ci-inputs
-          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/
+            /deploy/platform/helm/
+            /docs/deployment/openbao-kind-v88.md
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
@@ -77,6 +81,10 @@ jobs:
           done
 
           cmp -- "$work/first.tar.gz" "$work/second.tar.gz"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/codex/iori-dockerhub-12c58087 ]]; then
+            cmp -- "$work/first/docs/deployment/openbao-kind.md" .ci-inputs/docs/deployment/openbao-kind-v88.md
+            diff -r -- "$work/first/deploy/platform/helm" .ci-inputs/deploy/platform/helm
+          fi
           IORI_CLI_BIN="$work/first/bin/iori" go test -mod=readonly -count=1 -race -v \
             -run '^TestCompiledCLILoginThroughPortal$' ./internal/cliportal | tee "$work/portal-test.log"
           grep -q '^--- PASS: TestCompiledCLILoginThroughPortal ' "$work/portal-test.log"
@@ -102,18 +110,159 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  dockerhub:
-    name: Publish seven verified Iori images including the launcher
-    needs: verify
+  console:
+    name: Test browser session boundaries
     if: >-
       github.repository == 'PRO-Robotech/iori' &&
       github.event_name == 'push' && !github.event.deleted &&
-      github.ref == 'refs/heads/codex/iori-dockerhub-044eca45'
+      github.ref == 'refs/heads/codex/iori-dockerhub-12c58087'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SOURCE_REVISION: 12c58087a330e10b25c9042494baba9e259f95ce
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOWORK: 'off'
+      KUBECONFIG: /dev/null
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Test console navigation and browser session boundaries
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          bash .github/scripts/prepare-kaname-module.sh
+          browser=internal/cliportal/testdata/browser
+          npm ci --ignore-scripts --prefix "$browser"
+          node "$browser/node_modules/playwright-core/cli.js" install chromium --only-shell
+          go test -mod=readonly -race -tags browser -count=1 -v \
+            -run '^Test(ConsoleChromium|BrowserCatalogViaGateway|BrowserDropsInflightCatalogOnUserSwitch|BrowserCursorRejectionRequiresContinuation)$' \
+            ./internal/cliportal | tee "$RUNNER_TEMP/browser.log"
+          grep -q '^--- PASS: TestConsoleChromium ' "$RUNNER_TEMP/browser.log"
+
+  platform-pki:
+    name: Check OpenBao issuance and the Helm profiles
+    if: >-
+      github.repository == 'PRO-Robotech/iori' &&
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/codex/iori-dockerhub-12c58087'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      SOURCE_REVISION: 12c58087a330e10b25c9042494baba9e259f95ce
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOWORK: 'off'
+      KUBECONFIG: /dev/null
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Verify the pinned Helm CLI and the Iori, OpenBao, CNPG and Proxy profiles
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          bash .github/scripts/prepare-kaname-module.sh
+          /usr/bin/python3 -IB -c 'import yaml, cryptography.x509 as x509; assert hasattr(x509.Certificate, "not_valid_after_utc")'
+          tools=$(mktemp -d)
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz -o "$tools/helm.tgz"
+          echo "c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3  $tools/helm.tgz" | sha256sum -c -
+          tar -xzf "$tools/helm.tgz" --directory "$tools" linux-amd64/helm
+          export PATH="$tools/linux-amd64:$PATH"
+          helm version --short
+          /usr/bin/python3 -B deploy/iori/tests/proxy.py -v
+          /usr/bin/python3 -B deploy/iori/tests/bao_install.py -v
+          /usr/bin/python3 -B deploy/iori/tests/cnpg_mtls.py -v
+          /usr/bin/python3 -B scripts/test-kind-hook-charts.py -v
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz -o "$tools/openbao.tgz"
+          echo "131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd  $tools/openbao.tgz" | sha256sum -c -
+          tar -xzf "$tools/openbao.tgz" --directory "$tools" bao
+          echo "3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8  $tools/bao" | sha256sum -c -
+          export IORI_TEST_OPENBAO_2_7_3="$tools/bao"
+          go test -mod=readonly -race -count=1 -v -run '^TestOpenBaoNativeFoundation$' ./internal/kindidentity |
+            tee "$RUNNER_TEMP/openbao-issuer.log"
+          grep -q '^--- PASS: TestOpenBaoNativeFoundation ' "$RUNNER_TEMP/openbao-issuer.log"
+          for profile in iori-base iori-database full; do
+            grep -q "PASS: TestOpenBaoNativeFoundation/$profile " "$RUNNER_TEMP/openbao-issuer.log"
+            for role in cnpg-webhook victoria-webhook kyverno-admission kyverno-cleanup; do
+              grep -q "PASS: TestOpenBaoNativeFoundation/$profile/$role " "$RUNNER_TEMP/openbao-issuer.log"
+            done
+          done
+          /usr/bin/python3 -B deploy/iori/tests/test_accept_openbao_kind.py -v
+          /usr/bin/python3 -B scripts/test-kind-database-install-network.py -v
+          /usr/bin/python3 -B scripts/test-namespace-charts.py -v
+          /usr/bin/python3 -B scripts/test-verify-kind-pki.py -v
+
+  browser-postgres:
+    name: Test isolated browser and CLI sessions on PostgreSQL 18
+    if: >-
+      github.repository == 'PRO-Robotech/iori' &&
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/codex/iori-dockerhub-12c58087'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      SOURCE_REVISION: 12c58087a330e10b25c9042494baba9e259f95ce
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOWORK: 'off'
+      KUBECONFIG: /dev/null
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Verify real session storage across API replicas
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          bash .github/scripts/prepare-kaname-module.sh
+          export PG_BINDIR=/usr/lib/postgresql/18/bin GOFLAGS=-race
+          "$PG_BINDIR/postgres" --version
+          result="$RUNNER_TEMP/iori-browser-postgres.log"
+          ./scripts/test-dl01.sh '^(TestPostgresGatewayBrowserSessions|TestPostgresConsoleBoundToViewerAcrossReplicas|TestPostgresCLISessionStorageFencesAndQuota|TestPostgresCLILoginHTTPAcrossReplicas|TestObserveCLILoginGrantsPostgres)$' | tee "$result"
+          for name in TestPostgresGatewayBrowserSessions TestPostgresConsoleBoundToViewerAcrossReplicas TestPostgresCLISessionStorageFencesAndQuota TestPostgresCLILoginHTTPAcrossReplicas TestObserveCLILoginGrantsPostgres; do
+            grep -q "^--- PASS: $name " "$result"
+          done
+
+  dockerhub:
+    name: Publish eight verified Iori images including the launcher and Notes
+    needs: [verify, console, platform-pki, browser-postgres]
+    if: >-
+      github.repository == 'PRO-Robotech/iori' &&
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/codex/iori-dockerhub-12c58087'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    concurrency: dockerhub-iori-044eca45
+    concurrency: dockerhub-iori-12c58087
     env:
-      SOURCE_REVISION: 044eca450142dfdcb33ee467eb39ee658f66bc2e
+      SOURCE_REVISION: 12c58087a330e10b25c9042494baba9e259f95ce
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -144,7 +293,7 @@ jobs:
           VERIFIED_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
-          test "$VERIFIED_SHA256" = 61837a1519d2138fe0257d1105553f61e74d77d5babd0790d28c472eba6a6fc3
+          test "$VERIFIED_SHA256" = fabb10e596049a4345ffdf8c2fa13aab7487db4192c07afec000e1900740ca73
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           epoch=$(git show -s --format=%ct "$SOURCE_REVISION")
           bundle="$RUNNER_TEMP/components"
@@ -153,7 +302,7 @@ jobs:
           checksum=$(tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -C "$bundle" -cf - . |
             gzip -n | sha256sum)
           test "${checksum%% *}" = "$VERIFIED_SHA256"
-      - name: Test the publisher offline and check all seven pinned layouts
+      - name: Test the publisher offline and check all eight pinned layouts
         run: |
           python3 -IB .github/scripts/test-publish-dockerhub.py "$RUNNER_TEMP/components/oci"
           python3 -IB .github/scripts/publish-dockerhub.py "$RUNNER_TEMP/components/oci"
@@ -194,6 +343,6 @@ jobs:
           done < "$RUNNER_TEMP/images.txt"
           python3 -IB .github/scripts/publish-dockerhub.py "$scratch/oci" | diff -u "$RUNNER_TEMP/images.txt" -
           {
-            echo '### Docker Hub · Iori 044eca45 · linux/amd64'
+            echo '### Docker Hub · Iori 12c58087 · linux/amd64'
             sed 's/^/- /' "$RUNNER_TEMP/images.txt"
           } >> "$GITHUB_STEP_SUMMARY"
