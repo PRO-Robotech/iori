@@ -804,17 +804,22 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertEqual(guide.read(), (VENDOR.parent / "kaname/README.md.in").read_bytes())
 
     def test_reproducible_package_and_unmodified_vendor_bytes(self):
-        for domain in ("cnpg", "trust-manager"):
+        first = {domain: charts.package(SOURCE, item) for domain, item in PLAN.items()}
+        for domain in reversed(PLAN):
             with self.subTest(domain=domain):
                 item = PLAN[domain]
-                data = charts.package(SOURCE, item)
+                data = first[domain]
                 self.assertEqual(data, charts.package(SOURCE, item))
-                name, = item.dependencies
                 with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
-                    self.assertEqual(archive.extractfile(f"{item.chart}/charts/{name}").read(),
-                                     (VENDOR / name).read_bytes())
-                with self.assertRaisesRegex(ValueError, "digest mismatch"):
-                    charts.package(SOURCE, replace(item, dependencies={name: "0" * 64}))
+                    for name in item.dependencies:
+                        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                            wrong = {**item.dependencies, name: "0" * 64}
+                            charts.package(SOURCE, replace(item, dependencies=wrong))
+                        # Extracted or transformed dependencies have separate content checks.
+                        if domain == "kaname" or name in (charts.OPENBAO_ARCHIVE, charts.ZOT_ARCHIVE, charts.ENVOY_ARCHIVE):
+                            continue
+                        self.assertEqual(archive.extractfile(f"{item.chart}/charts/{name}").read(),
+                                         (VENDOR / name).read_bytes())
 
     def test_openbao_receives_the_same_active_role_list_as_iori(self):
         key = "files/platform/iori-base.yaml"
