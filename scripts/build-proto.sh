@@ -38,8 +38,11 @@ go mod download "$kaname_module@$version"
 proxy=$(python3 -c 'from pathlib import Path; import sys; print((Path(sys.argv[1]) / "cache/download").as_uri())' "$(go env GOMODCACHE)")
 # Verify the actual ZIP against go.sum with a fresh cache, independent of the
 # ordinary cache's stored zip hash. This pass reads only from the local proxy.
-if ! download=$(GOMODCACHE="$scratch/cache" GOPROXY="$proxy" GONOPROXY=none GOSUMDB=off \
-    go mod download -modcacherw -json "$kaname_module@$version"); then
+# Reuse the toolchain selected above. Running the original go shim with a new
+# GOMODCACHE can unpack a second, read-only toolchain into the disposable cache.
+selected_go="$(go env GOROOT)/bin/go"
+if ! download=$(GOTOOLCHAIN=local GOMODCACHE="$scratch/cache" GOPROXY="$proxy" GONOPROXY=none GOSUMDB=off \
+    "$selected_go" mod download -modcacherw -json "$kaname_module@$version"); then
     printf '%s\n' "$download" >&2
     exit 1
 fi
