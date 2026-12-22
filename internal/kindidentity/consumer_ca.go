@@ -124,18 +124,9 @@ func verifiedConsumerCAProfile(now time.Time, profile kindPKIProfile, read func(
 			consumerCASecret("prt-cnpg", "iori-cnpg-server-ca", "ca.crt", root),
 		}})
 	}
-	webhooks, err := verifiedKyvernoPublicCAs(now, func(name string) ([]byte, error) {
-		if name == "root.crt" {
-			return root, nil
-		}
-		return read(name)
-	})
+	kyverno, err := kyvernoWebhookTrust(root, now)
 	if err != nil {
 		return nil, err
-	}
-	kyverno := consumerCAGroup{namespace: kyvernoProfileNamespace}
-	for _, webhook := range webhooks {
-		kyverno.secrets = append(kyverno.secrets, consumerCASecret(kyverno.namespace, webhook.secretName, "tls.crt", webhook.certificate))
 	}
 	// The catalogue already proved the serving issuer. The open port must
 	// independently confirm this exact trust before the Issuer uses it.

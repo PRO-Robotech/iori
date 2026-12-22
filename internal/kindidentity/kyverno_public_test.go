@@ -6,59 +6,94 @@ package kindidentity
 import (
 	"bytes"
 	"crypto/x509"
-	"os"
 	"testing"
 	"time"
 )
 
-func TestKyvernoPublicCAsTrustOnlyTheirOpenBaoIssuers(t *testing.T) {
+func TestKyvernoWebhookTrust(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	rootKey := kindPKITestKey(t)
 	root := kindPKITestCA(t, kindPKIRootName, 1, 1, now, kindPKIRootTTL, rootKey, nil, rootKey)
-	admissionKey, cleanupKey := kindPKITestKey(t), kindPKITestKey(t)
-	admission := kindPKITestCA(t, "Iori Kind kyverno-admission CA", 2, 0, now, kindPKICATTL, admissionKey, root, rootKey)
-	cleanup := kindPKITestCA(t, "Iori Kind kyverno-cleanup CA", 3, 0, now, kindPKICATTL, cleanupKey, root, rootKey)
-	files := map[string][]byte{
-		"root.crt":                 []byte(kindPKIPublicPEM(root)),
-		"kyverno-admission.ca.crt": trustManagerPEM(admission),
-		"kyverno-cleanup.ca.crt":   trustManagerPEM(cleanup),
+	pem := trustManagerPEM(root)
+	got, err := kyvernoWebhookTrust(pem, now)
+	if err != nil || got.namespace != "prt-kyverno" || len(got.secrets) != 2 {
+		t.Fatalf("invalid Kyverno CA projection: %v", err)
 	}
-	read := func(name string) ([]byte, error) {
-		if value, ok := files[name]; ok {
-			return value, nil
-		}
-		return nil, os.ErrNotExist
+	names := map[string]bool{
+		"iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca":           true,
+		"kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca": true,
 	}
-	verified, err := verifiedKyvernoPublicCAs(now, read)
-	if err != nil || len(verified) != 2 {
-		t.Fatalf("could not verify Kyverno intermediate CAs: %v", err)
+	for _, secret := range got.secrets {
+		if !names[secret.Metadata.Name] || secret.Metadata.Namespace != got.namespace || !secret.Immutable ||
+			secret.Type != "Opaque" || len(secret.Data) != 1 || !bytes.Equal(secret.Data["tls.crt"], pem) {
+			t.Fatalf("unexpected trust Secret for %s", secret.Metadata.Name)
+		}
+		delete(names, secret.Metadata.Name)
 	}
-	admissionLeaf := cnpgTestLeaf(t, admission, admissionKey, now, 4)
-	cleanupLeaf := cnpgTestLeaf(t, cleanup, cleanupKey, now, 5)
-	for i, leaves := range [][2]*x509.Certificate{{admissionLeaf, cleanupLeaf}, {cleanupLeaf, admissionLeaf}} {
-		ca := verified[i]
-		if !bytes.Equal(ca.certificate, files[ca.authority+".ca.crt"]) {
-			t.Fatalf("unexpected publication for %s", ca.authority)
-		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(ca.certificate) {
-			t.Fatal("could not load the pinned intermediate as a trust anchor")
-		}
-		options := x509.VerifyOptions{Roots: roots, CurrentTime: now}
-		if _, err := leaves[0].Verify(options); err != nil {
-			t.Fatalf("the intended leaf chain did not verify for %s: %v", ca.authority, err)
-		}
-		if _, err := leaves[1].Verify(options); err == nil {
-			t.Fatalf("the sibling leaf was trusted by %s", ca.authority)
-		}
+	issuer := kindPKITestCA(t, "Iori Kind kyverno-admission CA", 2, 0, now, kindPKICATTL, kindPKITestKey(t), root, rootKey)
+	for _, tc := range []struct {
+		name  string
+		value []byte
+		at    time.Time
+	}{
+		{"empty", nil, now},
+		{"malformed", []byte("invalid"), now},
+		{"intermediate", trustManagerPEM(issuer), now},
+		{"multiple certificates", bytes.Join([][]byte{pem, pem}, []byte("\n")), now},
+		{"trailing LF", []byte(kindPKIPublicPEM(root)), now},
+		{"expired", pem, root.NotAfter.Add(time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := kyvernoWebhookTrust(tc.value, tc.at); err == nil || len(got.secrets) != 0 {
+				t.Fatal("published invalid Kyverno trust material")
+			}
+		})
 	}
+}
 
-	shared := kindPKITestCA(t, "Iori Kind kyverno-cleanup CA", 6, 0, now, kindPKICATTL, admissionKey, root, rootKey)
-	for _, candidate := range [][]byte{files["kyverno-admission.ca.crt"], trustManagerPEM(shared), []byte(kindPKIPublicPEM(cleanup)),
-		[]byte(kindPKIPublicPEM(cleanup) + kindPKIPublicPEM(root)), nil} {
-		files["kyverno-cleanup.ca.crt"] = candidate
-		if result, err := verifiedKyvernoPublicCAs(now, read); result != nil || err == nil {
-			t.Fatal("accepted a substituted or non-canonical Kyverno issuer")
+// Check the service names kube-apiserver uses independently of the role inventory.
+func checkSystemWebhookNames(t *testing.T, root *x509.Certificate, public map[string]string, read func(string) ([]byte, error), now time.Time) {
+	t.Helper()
+	services := map[string]string{
+		"cnpg-webhook":      "cnpg-webhook-service.prt-cnpg.svc",
+		"kyverno-admission": "iori-kyverno-svc.prt-kyverno.svc",
+		"kyverno-cleanup":   "kyverno-cleanup-controller.prt-kyverno.svc",
+		"victoria-webhook":  "iori-victoria-operator.prt-observability.svc",
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	seen := map[string]bool{}
+	for _, role := range kindPKIRoles {
+		if role.authority != kindRootAuthority {
+			continue
 		}
+		if services[role.name] == "" || seen[role.name] {
+			t.Fatalf("unexpected direct role %s", role.name)
+		}
+		seen[role.name] = true
+		leaves, err := verifyBaoCertificates([]kindPKIRole{role}, now, read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert := leaves[role.name]
+		for other, dns := range services {
+			opts := x509.VerifyOptions{Roots: roots, CurrentTime: now, DNSName: dns}
+			if _, err := cert.Verify(opts); (err == nil) != (role.name == other) {
+				t.Fatalf("%s unexpected server verification for %s: %v", role.name, dns, err)
+			}
+		}
+		if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err == nil {
+			t.Fatalf("accepted server %s as a client", role.name)
+		}
+		key := role.name + ".crt"
+		leaf := public[key]
+		public[key] += public["root.crt"]
+		if _, err := verifyBaoCertificates([]kindPKIRole{role}, now, read); err == nil {
+			t.Fatalf("accepted an embedded root for %s", role.name)
+		}
+		public[key] = leaf
+	}
+	if len(seen) != len(services) {
+		t.Fatalf("missing direct webhook in %v", seen)
 	}
 }

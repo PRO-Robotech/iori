@@ -132,16 +132,6 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 	return f
 }
 
-type issuerTestTransport http.HandlerFunc
-
-func (transport issuerTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	w := httptest.NewRecorder()
-	transport(w, r)
-	result := w.Result()
-	result.Request = r
-	return result, nil
-}
-
 func (f *routeIssuerFixture) kubernetes(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	t.Helper()
 	if r.URL.Scheme != "https" || r.URL.Host != "kubernetes.default.svc" || r.Header.Get("Authorization") != "Bearer "+f.credential {

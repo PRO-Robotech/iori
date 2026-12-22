@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	kindPKIRootMount       = "pki-root"
+	kindRootAuthority      = "root"
+	kindPKIRootMount       = "pki-" + kindRootAuthority
 	kindPKIRootName        = "Iori Kind Root CA"
 	kindPKIRootTTL         = 365 * 24 * time.Hour
 	kindPKICATTL           = 90 * 24 * time.Hour
@@ -65,12 +66,12 @@ var kindApplicationPublisherRole = kindPKIRole{
 }
 
 var kindPKIRoles = [...]kindPKIRole{
-	{name: "cnpg-webhook", namespace: "prt-cnpg", authority: "cnpg-webhook", dns: []string{"cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"}},
-	{name: "kyverno-admission", namespace: "prt-kyverno", authority: "kyverno-admission", dns: []string{"iori-kyverno-svc", "iori-kyverno-svc.prt-kyverno", "iori-kyverno-svc.prt-kyverno.svc", "iori-kyverno-svc.prt-kyverno.svc.cluster.local"}},
-	{name: "kyverno-cleanup", namespace: "prt-kyverno", authority: "kyverno-cleanup", dns: []string{"kyverno-cleanup-controller", "kyverno-cleanup-controller.prt-kyverno", "kyverno-cleanup-controller.prt-kyverno.svc", "kyverno-cleanup-controller.prt-kyverno.svc.cluster.local"}},
+	{name: "cnpg-webhook", namespace: "prt-cnpg", authority: kindRootAuthority, dns: []string{"cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"}},
+	{name: "kyverno-admission", namespace: "prt-kyverno", authority: kindRootAuthority, dns: []string{"iori-kyverno-svc", "iori-kyverno-svc.prt-kyverno", "iori-kyverno-svc.prt-kyverno.svc", "iori-kyverno-svc.prt-kyverno.svc.cluster.local"}},
+	{name: "kyverno-cleanup", namespace: "prt-kyverno", authority: kindRootAuthority, dns: []string{"kyverno-cleanup-controller", "kyverno-cleanup-controller.prt-kyverno", "kyverno-cleanup-controller.prt-kyverno.svc", "kyverno-cleanup-controller.prt-kyverno.svc.cluster.local"}},
 	{name: "victoria-logs-server", namespace: "prt-observability", authority: "backend-servers", dns: []string{"vlsingle-iori-observability.prt-observability.svc"}},
 	{name: "victoria-metrics-server", namespace: "prt-observability", authority: "backend-servers", dns: []string{"vmsingle-iori-observability.prt-observability.svc"}},
-	{name: "victoria-webhook", namespace: "prt-observability", authority: "victoria-webhook", dns: []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, operatorRSA: true},
+	{name: "victoria-webhook", namespace: "prt-observability", authority: kindRootAuthority, dns: []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, operatorRSA: true},
 	{name: "kaname-server", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, uri: "spiffe://kaname.local/ns/prt-kaname/sa/kaname"},
 	{name: "kaname-internal", namespace: "prt-openbao", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"},
 	// Kaname's login peer uses a fixed logical URI. The signing role and Secret
@@ -241,7 +242,7 @@ func (profile kindPKIProfile) authorities() []string {
 	var result []string
 	seen := map[string]bool{}
 	for _, role := range profile.roles() {
-		if !seen[role.authority] {
+		if role.authority != kindRootAuthority && !seen[role.authority] {
 			result = append(result, role.authority)
 			seen[role.authority] = true
 		}
@@ -291,7 +292,9 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kin
 	rootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootCA.Raw}))
 	anchors := map[string]string{"root.crt": rootPEM}
 	keys := map[[sha256.Size]byte]bool{sha256.Sum256(rootCA.RawSubjectPublicKeyInfo): true}
-	issuers := make(map[string]string)
+	// The DNS-only platform webhooks use the existing root mount directly.
+	// Each cert-manager identity retains its own exact sign path and SANs.
+	issuers := map[string]string{kindRootAuthority: root.IssuerID}
 	for _, role := range profile.installationRoles(nativeJobs) {
 		mount := "pki-" + role.authority
 		if id := issuers[role.authority]; id != "" {
@@ -313,18 +316,11 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kin
 				return nil, fmt.Errorf("OpenBao Kind %s: %w", role.name, err)
 			}
 		}
-		signer := intermediate.IssuerID
-		if kyvernoLeafOnly(role) {
-			signer, err = b.kyvernoLeafIssuer(ctx, token, mount, intermediate, rootCA)
-			if err != nil {
-				return nil, fmt.Errorf("OpenBao Kind %s: %w", role.name, err)
-			}
-		}
-		if err := b.configureKindPKILeaf(ctx, token, mount, role, signer); err != nil {
+		if err := b.configureKindPKILeaf(ctx, token, mount, role, intermediate.IssuerID); err != nil {
 			return nil, err
 		}
 		anchors[role.authority+".ca.crt"] = intermediate.Certificate
-		issuers[role.authority] = signer
+		issuers[role.authority] = intermediate.IssuerID
 	}
 	// The operator trust and any D5 authority with no static leaf need only
 	// their intermediates at bootstrap. Database signing grants are installed
@@ -465,57 +461,6 @@ func (b baoClient) prepareKindIntermediateAt(
 
 func isDatabaseIssuer(authority string) bool {
 	return authority == "kaname-postgres" || authority == "iori-postgres"
-}
-
-func kyvernoLeafOnly(role kindPKIRole) bool {
-	return role.namespace == "prt-kyverno" && role.name == role.authority &&
-		(role.name == "kyverno-admission" || role.name == "kyverno-cleanup")
-}
-
-// Kyverno v1.20.0 requires exactly one PEM block in the serving tls.crt.
-// cert-manager omits a self-signed end of the chain. Use a second certificate
-// for the SAME non-exportable issuing key, name and SKI. The trust distributed
-// to the webhooks remains the original platform-signed intermediate.
-func (b baoClient) kyvernoLeafIssuer(ctx context.Context, token, mount string, issuer kindPKIIssuerData, root *x509.Certificate) (string, error) {
-	authority := strings.TrimPrefix(mount, "pki-")
-	intermediate, err := kindIntermediate(root, issuer.Certificate, authority, time.Now())
-	if err != nil || (authority != "kyverno-admission" && authority != "kyverno-cleanup") {
-		return "", errors.New("invalid OpenBao Kyverno issuer")
-	}
-	anchor, id, err := b.sameKeyIssuer(ctx, token, mount, issuer, intermediate)
-	if err != nil {
-		return "", err
-	}
-	// Automatic discovery can include both representations of the same key.
-	// Limit only this issuer's presentation. Keep the default issuer intact.
-	if err := b.writeKindPKI(ctx, token, mount+"/issuer/"+id, map[string]any{
-		"manual_chain": []string{id}, "usage": []string{"issuing-certificates"},
-	}, nil); err != nil {
-		return "", err
-	}
-	var stored kindPKIResponse[kindPKIIssuerData]
-	if err := b.call(ctx, http.MethodGet, mount+"/issuer/"+id, token, nil, &stored); err != nil {
-		return "", err
-	}
-	defer clear(stored.Data.PrivateKey)
-	if !issuingOnly(stored.Data.Usage) {
-		return "", errors.New("unexpected OpenBao Kyverno issuer usage")
-	}
-	if len(stored.Data.PrivateKey) != 0 || stored.Data.IssuerID != id || stored.Data.KeyID != issuer.KeyID ||
-		!sameKindPKICert(stored.Data.Certificate, anchor) || len(stored.Data.Chain) != 1 || !sameKindPKICert(stored.Data.Chain[0], anchor) {
-		return "", fmt.Errorf("unexpected OpenBao Kyverno issuer or chain length (%d certificates)", len(stored.Data.Chain))
-	}
-	return id, nil
-}
-
-func issuingOnly(usage string) bool {
-	// OpenBao also reports read-only, which carries no additional permission.
-	switch usage {
-	case "issuing-certificates", "issuing-certificates,read-only", "read-only,issuing-certificates":
-		return true
-	default:
-		return false
-	}
 }
 
 // PostgreSQL uses OpenSSL without partial-chain verification. Publish the

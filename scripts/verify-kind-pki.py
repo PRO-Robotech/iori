@@ -74,7 +74,7 @@ NAMESPACE_AUTHORITIES = {
         "proxy-client public-gateway zot-server"
     ),
     "prt-kaname": "iori-signing kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
-    "prt-openbao": "cnpg-webhook envoy-control kyverno-admission kyverno-cleanup victoria-webhook",
+    "prt-openbao": "envoy-control",
 }
 OBSERVABILITY_NAMESPACE = "prt-observability"
 VICTORIA_LOGS = ("vlsingle-iori-observability", 9428, "tls-victoria-logs-server")
@@ -112,6 +112,7 @@ IORI_LISTENERS = (
 )
 DATABASE_CERTIFICATE_ROLES = {"client": 47, "server": 23, "peer": 3, "signer": 13}
 NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=48, signer=14)
+SYSTEM_INTERMEDIATE_COUNT = 19
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
@@ -495,23 +496,51 @@ def verify_openbao_bootstrap_secret(kube, leaf):
             f"{INITIAL_SERVER[0]}/{trust['name']}: {trust['key']} differs from the issued bootstrap certificate")
 
 
+def root_webhook_leaf(pem, ca, root, name):
+    # cert-manager excludes the self-signed root from tls.crt. Kyverno
+    # also requires exactly one PEM block in the serving Secret.
+    leaf = single_pem_certificate(pem, name, trailing_lf=pem.endswith(b"\n"))
+    require(ca.removesuffix(b"\n") == root.public_bytes(Encoding.PEM).removesuffix(b"\n"),
+            f"{name}: expected the system root as the webhook CA")
+    try:
+        leaf.verify_directly_issued_by(root)
+    except (InvalidSignature, ValueError) as error:
+        raise KIND["AcceptanceFailure"](f"{name}: webhook leaf is not signed by the system root") from error
+    constraints = extension(leaf, x509.BasicConstraints)
+    usage = extension(leaf, x509.KeyUsage)
+    require((not constraints or not constraints.ca) and usage and usage.digital_signature and not usage.key_cert_sign
+            and extension(leaf, x509.ExtendedKeyUsage) == x509.ExtendedKeyUsage([EKU.SERVER_AUTH]),
+            f"{name}: expected a non-CA leaf with only TLS server EKU")
+    return leaf
+
+
 def verify(objects, requests, public, managed=None):
     system = KIND["verify_installed_certificates"](objects, managed, database=True)
     require(public.get("immutable") is True, "mutable OpenBao PKI")
-    data = public["data"]
+    catalogue = {name: x509.load_pem_x509_certificate(pem.encode()) for name, pem in public["data"].items()}
     now = datetime.now(timezone.utc)
-    root = x509.load_pem_x509_certificate(data["root.crt"].encode())
+    root = catalogue["root.crt"]
     current_ca(root, root, now)
     certs, issuers = {}, {}
     for obj in system:
         m = obj["metadata"]
         (certs if obj["kind"] == "Certificate" else issuers)[m["namespace"], m["name"]] = obj
-    verify_issuer_connections(issuers, data)
+    verify_issuer_connections(issuers, public["data"])
     signed = current_requests(requests)
-    leaves, authorities, key_set, count = {}, {}, {public_key(root)}, Counter()
+    leaves, authorities, direct_root, key_set, count = {}, {}, set(), set(), Counter()
+    ca_keys = {public_key(ca) for ca in catalogue.values()}
+    root_webhooks = KIND["ROOT_WEBHOOK_CERTIFICATES"]
     for (ns, name), cert in sorted(certs.items()):
         spec = cert["spec"]
         bootstrap = (ns, name) == INITIAL_SERVER
+        mount = None
+        if not bootstrap:
+            issuer_name = spec["issuerRef"]["name"]
+            vault = issuers[ns, issuer_name]["spec"]["vault"]
+            mount, operation, subject = vault["path"].split("/")
+            require(mount.startswith("pki-") and operation == "sign" and
+                    issuer_name == "bao-" + subject == vault["auth"]["kubernetes"]["role"],
+                    "unexpected issuer or Kubernetes authentication role")
         req = signed[cert["metadata"]["uid"], int(cert["status"]["revision"])]
         require(req["metadata"]["namespace"] == ns and req["spec"]["issuerRef"]["name"] == spec["issuerRef"]["name"],
                 "certificate request belongs to another issuer")
@@ -520,35 +549,41 @@ def verify(objects, requests, public, managed=None):
         if bootstrap:
             require(req["spec"]["issuerRef"] == spec["issuerRef"], "unexpected OpenBao bootstrap request Issuer")
             leaf = bootstrap_server_certificate(pem)
+        elif mount == "pki-root":
+            address = ns, subject
+            ref = {"group": "cert-manager.io", "kind": "Issuer", "name": issuer_name}
+            require(root_webhooks.get(address) == name and address not in direct_root and
+                    req["spec"]["issuerRef"] == ref and req["spec"].get("username") == CERT_MANAGER and
+                    not req["spec"].get("isCA"),
+                    f"{ns}/{name}: unexpected system-root webhook identity or request Issuer")
+            ca = base64.b64decode(req["status"].get("ca", ""), validate=True)
+            leaf = root_webhook_leaf(pem, ca, root, name)
+            direct_root.add(address)
         else:
             leaf = x509.load_pem_x509_certificates(pem)[0]
+            issuer = catalogue[mount[4:] + ".ca.crt"]
+            current_ca(issuer, root, now)
+            leaf.verify_directly_issued_by(issuer)
+            authorities[mount] = public_key(issuer)
         require(csr.is_signature_valid and public_key(csr) == public_key(leaf), "invalid CSR or key mismatch")
         require(leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc, "leaf is outside validity period")
         check_names(csr, spec)
         check_names(leaf, spec)
         key = public_key(leaf)
-        require(key not in key_set, "public key assigned twice")
+        require(key not in key_set and key not in ca_keys, "public key assigned twice")
         key_set.add(key)
         role = role_of(leaf)
         require(name.endswith("-" + role), "certificate name conflicts with actual key usage")
         leaves[ns, name] = leaf
         count[role] += 1
-        if not bootstrap:
-            vault = issuers[ns, spec["issuerRef"]["name"]]["spec"]["vault"]
-            mount, operation, subject = vault["path"].split("/")
-            require(mount.startswith("pki-") and operation == "sign" and
-                    spec["issuerRef"]["name"] == "bao-" + subject == vault["auth"]["kubernetes"]["role"],
-                    "unexpected issuer or Kubernetes authentication role")
-            issuer = x509.load_pem_x509_certificate(data[mount[4:] + ".ca.crt"].encode())
-            current_ca(issuer, root, now)
-            leaf.verify_directly_issued_by(issuer)
-            authorities[mount] = public_key(issuer)
         print(ns, name, role, spec["secretName"])
-    require(len(authorities) == len(set(authorities.values())) == 23 and
-            not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
+    require_inventory(direct_root, root_webhooks.keys(), "direct system-root webhook leaf")
+    require(len(authorities) == len(set(authorities.values())) == SYSTEM_INTERMEDIATE_COUNT,
+            "intermediate key reuse or unexpected issuer count")
     require(count == NATIVE_JOB_CERTIFICATE_ROLES, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
-          f"{len(leaves) - 1} OpenBao leaves and 1 self-signed bootstrap server")
+          f"{len(direct_root)} direct system-root webhook leaves, {len(leaves) - len(direct_root) - 1} "
+          "intermediate-issued leaves and 1 self-signed bootstrap server")
     return leaves, root
 
 
@@ -1062,6 +1097,7 @@ def main():
         probe(kube, root, leaves["prt-zot", "tls-zot-server"], "prt-zot", "zot", 5000, path, status)
     verify_iori_listeners(kube, read, leaves, root)
     verify_native_admission_bundles(read, root)
+    KIND["verify_kyverno_webhook_ca_secrets"](read, public["data"]["root.crt"])
     verify_managed_issuer_client(read, leaves)
     verify_victoria_services(kube, read, leaves, public)
     verify_cnpg_metrics(kube, read, leaves, public)

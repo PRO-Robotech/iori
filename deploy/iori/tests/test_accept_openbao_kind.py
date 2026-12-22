@@ -386,6 +386,32 @@ class CertificateInventoryTest(unittest.TestCase):
     def setUp(self):
         self.items = installed_profile()
 
+    def test_only_the_four_webhooks_use_the_system_root_path(self):
+        system = acceptance.verify_installed_certificates(self.items)
+        expected = {("prt-cnpg", "bao-cnpg-webhook"), ("prt-observability", "bao-victoria-webhook"),
+                    ("prt-kyverno", "bao-kyverno-admission"), ("prt-kyverno", "bao-kyverno-cleanup")}
+        root = {(obj["metadata"]["namespace"], obj["metadata"]["name"])
+                for obj in system if obj["kind"] == "Issuer"
+                and obj["spec"].get("vault", {}).get("path", "").startswith("pki-root/")}
+        self.assertEqual(root, expected)
+
+    def test_rejects_legacy_webhook_and_unrelated_system_root_paths(self):
+        cnpg, = [obj for obj in self.items if obj["metadata"]["name"] == "bao-cnpg-webhook"]
+        tenant, = [obj for obj in self.items if obj["metadata"]["name"] == "bao-victoria-logs-server"]
+        vault = cnpg["spec"]["vault"]
+        for obj, field, value in (
+            (vault, "path", "pki-cnpg-webhook/sign/cnpg-webhook"),
+            (vault, "path", "pki-root/sign/kyverno-admission"),
+            (vault, "path", "pki-root/issue/cnpg-webhook"),
+            (vault["auth"]["kubernetes"], "role", "bao-victoria-webhook"),
+            (vault["auth"]["kubernetes"], "serviceAccountRef", {"name": "bao-other"}),
+            (cnpg["metadata"], "namespace", "prt-observability"),
+            (tenant["spec"]["vault"], "path", "pki-root/sign/victoria-logs-server"),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(obj, {field: value}), \
+                    self.assertRaisesRegex(acceptance.AcceptanceFailure, "system-root webhook Issuer"):
+                acceptance.verify_installed_certificates(self.items)
+
     def test_system_inventory_has_only_the_expected_openbao_certificates(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
@@ -7018,8 +7044,39 @@ class AcceptanceInputTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure):
                     acceptance.verify_platform_keys(read)
 
+    def test_kyverno_webhook_public_secrets_both_hold_only_the_system_root(self):
+        root = trust.pem("root")
+        names = ("iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca",
+                 "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca")
+        secrets = {name: {
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
+            "metadata": {"name": name, "namespace": "prt-kyverno", "resourceVersion": "1",
+                         "uid": f"00000000-0000-4000-8000-{index:012d}",
+                         "labels": {"app.kubernetes.io/managed-by": "openbao-platform-controller"}},
+            "data": {"tls.crt": base64.b64encode(root.encode()).decode()},
+        } for index, name in enumerate(names, 1)}
+        read = Mock(side_effect=lambda kind, name, flag, ns: secrets[name])
+        acceptance.verify_kyverno_webhook_ca_secrets(read, root)
+        self.assertEqual(read.call_args_list, [call("secret", name, "-n", "prt-kyverno") for name in names])
+        for name in names:
+            secret = secrets[name]
+            for obj, change in (
+                (secret, {"immutable": False}),
+                (secret, {"type": "kubernetes.io/tls"}),
+                (secret, {"data": {"tls.crt": base64.b64encode(trust.pem("kyverno").encode()).decode()}}),
+                (secret, {"data": {"tls.crt": base64.b64encode((root + "\n").encode()).decode()}}),
+                (secret["data"], {"tls.key": "unexpected"}),
+                (secret["metadata"], {"name": "other"}),
+                (secret["metadata"], {"namespace": "other"}),
+                (secret["metadata"], {"deletionTimestamp": "now"}),
+                (secret["metadata"], {"labels": {"app.kubernetes.io/managed-by": "bao-kyverno-profile"}}),
+            ):
+                with self.subTest(name=name, change=change), patch.dict(obj, change), \
+                        self.assertRaisesRegex(acceptance.AcceptanceFailure, "immutable public OpenBao root"):
+                    acceptance.verify_kyverno_webhook_ca_secrets(read, root)
+
     def test_kyverno_signature_policy_and_live_registration_are_both_required(self):
-        ca = trust.pem("kyverno")
+        ca = trust.pem("root")
         conditions = [{"name": "iori-account-namespace",
                        "expression": "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"}]
         rules = [
@@ -7055,7 +7112,8 @@ class AcceptanceInputTest(unittest.TestCase):
                 (config, {"webhooks": []}), (config, {"webhooks": [hook, hook]}),
                 (hook, {"failurePolicy": "Ignore"}), (hook, {"rules": rules[1:]}),
                 (hook, {"matchConditions": [{"name": "iori-account-namespace", "expression": "false"}]}),
-                (client, {"caBundle": "invalid!"}), (client, {"caBundle": base64.b64encode(b"other").decode()}),
+                (client, {"caBundle": "invalid!"}),
+                (client, {"caBundle": base64.b64encode(trust.pem("kyverno").encode()).decode()}),
                 (client["service"], {"namespace": "other"}), (client["service"], {"port": 8443}),
         ]:
             with self.subTest(change=replacement), patch.dict(target, replacement):

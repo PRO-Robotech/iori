@@ -253,13 +253,20 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                           for name, (source, _, destinations) in pki.openbao_bundle_plan().items()}, plan)
         referenced = {(x["metadata"]["namespace"], x["spec"]["issuerRef"]["name"])
                       for x in system if x["kind"] == "Certificate"}
-        issued = {x["spec"]["vault"]["path"].split("/", 1)[0] for x in system
-                  if x["kind"] == "Issuer" and "vault" in x["spec"] and
+        issued = {(x["metadata"]["namespace"], x["metadata"]["name"]): x["spec"]["vault"]["path"]
+                  for x in system if x["kind"] == "Issuer" and "vault" in x["spec"] and
                   (x["metadata"]["namespace"], x["metadata"]["name"]) in referenced}
-        self.assertNotIn("pki-application-publisher-server", issued)
-        self.assertIn("pki-application-publisher-client", issued)
-        self.assertNotIn("pki-projection-client", issued)
-        self.assertEqual(len(issued), 23)
+        self.assertEqual({address: path for address, path in issued.items() if path.startswith("pki-root/")}, {
+            ("prt-cnpg", "bao-cnpg-webhook"): "pki-root/sign/cnpg-webhook",
+            ("prt-observability", "bao-victoria-webhook"): "pki-root/sign/victoria-webhook",
+            ("prt-kyverno", "bao-kyverno-admission"): "pki-root/sign/kyverno-admission",
+            ("prt-kyverno", "bao-kyverno-cleanup"): "pki-root/sign/kyverno-cleanup",
+        })
+        intermediates = {path.split("/", 1)[0] for path in issued.values()} - {"pki-root"}
+        self.assertNotIn("pki-application-publisher-server", intermediates)
+        self.assertIn("pki-application-publisher-client", intermediates)
+        self.assertNotIn("pki-projection-client", intermediates)
+        self.assertEqual(len(intermediates), 19)
         for ns, signer in (("prt-iori", "iori-environment-withdrawal-permit"),
                            ("prt-kaname", "kaname-environment-withdrawal-receipt")):
             leaf, = [x for x in system if x["kind"] == "Certificate" and x["spec"].get("commonName") == signer]

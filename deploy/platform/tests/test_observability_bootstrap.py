@@ -33,6 +33,7 @@ class ObservabilityBootstrapTests(unittest.TestCase):
     render = RENDER.render
     assert_trust_target_writer = RENDER.assert_trust_target_writer
     assert_rbac_binding = RENDER.assert_rbac_binding
+    assert_system_webhook_certificate = RENDER.assert_system_webhook_certificate
 
     def test_cold_install_creates_backends_after_operator_readiness(self):
         docs = self.render("observability")
@@ -43,6 +44,12 @@ class ObservabilityBootstrapTests(unittest.TestCase):
         port = next(p["containerPort"] for p in container["ports"] if p["name"] == "webhook")
         service = docs["Service", "iori-victoria-operator"]
         self.assertIn({"name": "webhook", "port": port, "targetPort": "webhook"}, service["spec"]["ports"])
+        self.assert_system_webhook_certificate(
+            docs, NAMESPACE, "victoria-webhook", "tls-victoria-operator-webhook-server", "iori-victoria-operator-validation",
+            ["iori-victoria-operator", "iori-victoria-operator.prt-observability",
+             "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"],
+            algorithm="RSA",
+        )
         config = docs["ValidatingWebhookConfiguration", "iori-victoria-operator-admission"]
         self.assertEqual(config["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
                          f"{NAMESPACE}/tls-victoria-operator-webhook-server")
@@ -51,7 +58,7 @@ class ObservabilityBootstrapTests(unittest.TestCase):
             self.assertEqual(webhook["failurePolicy"], "Fail")
             client = webhook["clientConfig"]
             self.assertEqual(client["service"]["port"], port)
-            self.assertEqual(b64decode(client["caBundle"]).decode(), self.pki["data"]["victoria-webhook.ca.crt"])
+            self.assertEqual(b64decode(client["caBundle"]).decode(), self.pki["data"]["root.crt"])
         resources = {resource for hook in config["webhooks"] for rule in hook["rules"] for resource in rule["resources"]}
         for kind, _, resource in BACKENDS:
             self.assertIn(resource, resources)

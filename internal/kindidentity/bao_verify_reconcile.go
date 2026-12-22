@@ -142,7 +142,10 @@ func (api *kubernetesAPI) reconcileCertificatePublication(ctx context.Context, g
 			return fmt.Errorf("certificate %s: %w", role.name, err)
 		}
 		proofs = append(proofs, proof)
-		byFile[role.name+".crt"], byFile[role.name+".issuer.crt"] = chain, []byte(anchors[role.authority+".ca.crt"])
+		byFile[role.name+".crt"] = chain
+		if role.authority != kindRootAuthority {
+			byFile[role.name+".issuer.crt"] = []byte(anchors[role.authority+".ca.crt"])
+		}
 	}
 	read := func(file string) ([]byte, error) {
 		if value := byFile[file]; len(value) > 0 {

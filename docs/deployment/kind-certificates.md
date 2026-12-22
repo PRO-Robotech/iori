@@ -1,6 +1,6 @@
 # Сертификаты Iori и служб Kind
 
-В профиле поставки v86 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
+В профиле поставки v88 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
 
 | Namespace | `iori-base` | `iori-database` |
 |---|---:|---:|
@@ -28,7 +28,9 @@
 
 При включённом заказе баз `iori-controller` использует три раздельных ключа PostgreSQL. Писатель фиксирует состояние заказа. С `tls-iori-database-reader-to-postgres-client` контроллер проверяет метаданные под именем и OID читателя назначенного окружения. С `tls-iori-database-lease-manager-to-postgres-client` он вызывает только `activate_publication` в схеме аренды. Подписывать аренду может отдельный `iori-openbao-binding-lease`. У двух новых клиентов общий издатель PostgreSQL, дополнительные корни и Bundle не нужны.
 
-Каталог доверия `iori-database` распространяется через 28 Bundle в 71 целевую ConfigMap. Все 28 проекций доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
+Вебхуки CNPG, Victoria и два вебхука Kyverno получают серверные сертификаты прямо от системного корня OpenBao. У каждого сервиса собственные ключ и DNS-имена. В `tls.crt` серверной пары находится только сертификат сервиса. При проверке каждого из четырёх подключений требуется DNS-имя конкретного сервиса.
+
+Каталог доверия `iori-database` распространяется через 24 Bundle в 67 целевых ConfigMap. Все 24 проекции доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
 
 В профиле базы только API Iori получает ключ `tls-iori-cnpg-operator-fence-signer` в `prt-iori`. Сборщик подтверждений CNPG запрашивает его подпись по отдельному маршруту на порту `11443`. Контроллер OpenBao запрашивает через этот же API список назначений и подтверждает актуальность пары ролей PostgreSQL. Клиенты предъявляют разные сертификаты. URI и отпечаток открытого ключа проверяются для каждого назначения. [Проверка полномочий CNPG](cnpg-writer-fence.md)
 

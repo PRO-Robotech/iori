@@ -357,10 +357,17 @@ V78_PLATFORM_ADDITIONS = (
 
 
 @cache
+def v87_inputs():
+    # Restore v87 from a1e35051 before applying earlier deltas.
+    previous = archived_inputs(87, {})
+    return checked_inputs(previous, "835a3b7c0d109051d1f673f61d5368bac0f1948a7c3f612a76e2a4c66c2cc1e6")
+
+
+@cache
 def v86_inputs():
     # Restore the exact v86 inputs from 3d712409 before any earlier delta.
-    previous = archived_inputs(86, {}, additions=HELM_INVENTORY["V87_HELM_ADDITIONS"])
-    return checked_inputs(previous, "8c9de3db72c9180df6be36992061b521b70790283d0fdec58f10e1d7623bc194")
+    previous = archived_inputs(86, v87_inputs(), additions=HELM_INVENTORY["V87_HELM_ADDITIONS"])
+    return v87_inputs() | checked_inputs(previous, "8c9de3db72c9180df6be36992061b521b70790283d0fdec58f10e1d7623bc194")
 
 
 @cache
@@ -419,7 +426,7 @@ def restore_native_chart_source(root, version):
         if path.parts[0] == "internal":
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(SCRIPTS.parent / path, root / path)
-    inputs = {83: v83_inputs, 84: v84_inputs, 85: v85_inputs, 86: v86_inputs}
+    inputs = {83: v83_inputs, 84: v84_inputs, 85: v85_inputs, 86: v86_inputs, 87: v87_inputs}
     historical = inputs[max(83, version)]()
     if version < 83:
         for path in HELM_INVENTORY["V83_HELM_ADDITIONS"]:
@@ -689,11 +696,12 @@ class HelmAssetInventoryTest(unittest.TestCase):
         v82 = v82_inputs()[KIND_RUNBOOK]
         v83 = v83_inputs()[KIND_RUNBOOK]
         v84 = v84_inputs()[KIND_RUNBOOK]
+        v87 = v87_inputs()[KIND_RUNBOOK]
         components["iori-notes"] = {"digest": "sha256:" + "e" * 64}
         plans = (
             (range(61, 73), archived), (range(73, 75), previous), (range(75, 77), v76),
             ((77,), v77), (range(78, 81), v80), ((81,), v81), ((82,), v82),
-            ((83,), v83), ((84,), v84), ((85, 86, 87), current),
+            ((83,), v83), ((84,), v84), ((85, 86, 87), v87), ((88,), current),
         )
         # The v83 acceptance preflight changed without modifying the v82 install commands.
         pins = HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"]
@@ -702,6 +710,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(pins[84], pins[85])
         self.assertEqual(pins[85], pins[86])
         self.assertEqual(pins[86], pins[87])
+        self.assertEqual(pins[87], pins[88])
         self.assertNotIn(b"--scenario platform-images", v82)
         self.assertIn(b"--scenario platform-images", current)
         for versions, expected in plans:
@@ -1445,30 +1454,34 @@ class ReleaseComponentsFixture(unittest.TestCase):
         (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).write_bytes(journal)
         self.metadata["contracts"]["vaultProjectionJournal"]["sha256"] = hashlib.sha256(journal).hexdigest()
 
+    def downgrade_to_v87(self):
+        self.assertEqual(self.metadata["version"], 88)
+        self.restore_native_release_inputs(87, v87_inputs())
+
     def downgrade_to_v86(self):
-        self.assertEqual(self.metadata["version"], 87)
+        self.assertIn(self.metadata["version"], (87, 88))
         self.restore_native_release_inputs(86, v86_inputs())
 
     def downgrade_to_v85(self):
-        self.assertIn(self.metadata["version"], (86, 87))
+        self.assertIn(self.metadata["version"], (86, 87, 88))
         self.restore_native_release_inputs(85, v85_inputs())
 
     def downgrade_to_v84(self):
-        self.assertIn(self.metadata["version"], (85, 86, 87))
+        self.assertIn(self.metadata["version"], (85, 86, 87, 88))
         self.restore_native_release_inputs(84, v84_inputs())
 
     def downgrade_to_v83(self):
-        self.assertIn(self.metadata["version"], (84, 85, 86, 87))
+        self.assertIn(self.metadata["version"], (84, 85, 86, 87, 88))
         self.restore_native_release_inputs(83, v83_inputs())
 
     def downgrade_to_v82(self):
-        self.assertIn(self.metadata["version"], (83, 84, 85, 86, 87))
+        self.assertIn(self.metadata["version"], (83, 84, 85, 86, 87, 88))
         previous = v82_inputs()
         self.replace_projection_journal(previous[VAULT_PROJECTION_JOURNAL_SOURCE])
         self.restore_native_release_inputs(82, previous)
 
     def downgrade_to_v81(self):
-        self.assertIn(self.metadata["version"], (82, 83, 84, 85, 86, 87))
+        self.assertIn(self.metadata["version"], (82, 83, 84, 85, 86, 87, 88))
         self.restore_kaname_chart(V82_KANAME_INSTALLATION, V81_KANAME_INSTALLATION)
         previous = v81_inputs()
         self.replace_projection_journal(previous[VAULT_PROJECTION_JOURNAL_SOURCE])
@@ -7094,8 +7107,12 @@ class ReleaseComponentsV81Test(ReleaseComponentsFixture):
         path = "scripts/render-release-components.py"
         current = (SCRIPTS.parent / path).read_bytes()
         self.assert_packaged_renderer(current)
+        v87 = v87_inputs()[path]
+        self.assertNotEqual(current, v87)
+        self.downgrade_to_v87()
+        self.assert_packaged_renderer(v87)
         v86 = v86_inputs()[path]
-        self.assertNotEqual(current, v86)
+        self.assertNotEqual(v87, v86)
         self.downgrade_to_v86()
         self.assert_packaged_renderer(v86)
         v85 = v85_inputs()[path]
@@ -7142,9 +7159,11 @@ class ReleaseComponentsV81Test(ReleaseComponentsFixture):
         v78 = v78_inputs()[path]
         self.assertNotEqual(v79, v78)
         self.assertIn(b"IORI_BUILD_REGISTRY_TLS_DIR", current)
-        for version, expected in ((87, current), (86, current), (85, current), (84, current), (83, current),
-                                  (82, current), (81, v81), (80, v80), (79, v79), (78, v78)):
+        for version, expected in ((88, current), (87, current), (86, current), (85, current), (84, current),
+                                  (83, current), (82, current), (81, v81), (80, v80), (79, v79), (78, v78)):
             with self.subTest(version=version):
+                if version == 87:
+                    self.downgrade_to_v87()
                 if version == 86:
                     self.downgrade_to_v86()
                 if version == 85:
@@ -7583,6 +7602,10 @@ class ReleaseComponentsV87Test(ReleaseComponentsFixture):
     )
     acceptance_inputs = ("deploy/iori/tests/bao_install.py", "deploy/iori/tests/proxy.py")
 
+    def setUp(self):
+        super().setUp()
+        self.downgrade_to_v87()
+
     def test_release_pins_the_embedded_console_and_keeps_the_installation_profile(self):
         self.assertEqual(self.metadata["version"], 87)
         charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
@@ -7672,6 +7695,124 @@ class ReleaseComponentsV87Test(ReleaseComponentsFixture):
         result = self.verify()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unexpected release site asset inventory", result.stderr)
+
+
+class ReleaseComponentsV88Test(ReleaseComponentsFixture):
+    changed_charts = (
+        PLATFORM_OPENBAO_CHART,
+        "deploy/platform/helm/iori-cnpg-0.2.0.tgz",
+        "deploy/platform/helm/iori-zot-0.2.0.tgz",
+        "deploy/platform/helm/iori-envoy-0.2.0.tgz",
+        PLATFORM_OBSERVABILITY_CHART,
+        "deploy/platform/helm/iori-kyverno-0.2.0.tgz",
+        PLATFORM_KANAME_CHART,
+        "deploy/platform/helm/iori-oci-publish-0.2.0.tgz",
+        PLATFORM_IORI_CHART,
+    )
+    inventory = HELM_INVENTORY["KIND_PKI_INVENTORY"]
+    trust_fixture = "deploy/iori/tests/trust_manager_fixture.py"
+    changed_inputs = (
+        inventory,
+        "deploy/iori/tests/accept_openbao_kind.py",
+        "deploy/iori/tests/test_accept_openbao_kind.py",
+        trust_fixture,
+        "scripts/test-verify-kind-pki.py",
+        "scripts/verify-kind-pki.py",
+    )
+
+    def test_release_pins_the_system_webhook_profiles_and_preserves_the_installation_plan(self):
+        self.assertEqual(self.metadata["version"], 88)
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
+        self.assertEqual(charts[88].keys(), charts[87].keys())
+        self.assertEqual(len(charts[88]), 11)
+        self.assertEqual({path for path in charts[88] if charts[88][path] != charts[87][path]},
+                         set(self.changed_charts))
+        assets = HELM_INVENTORY["helm_assets_for_version"]
+        self.assertEqual(assets(88), assets(87))
+        for name in ("KIND_INSTALL_PLAN_SHA256", "PLATFORM_INSTALLATIONS_SHA256", "VAULT_PROJECTION_JOURNAL_SHA256",
+                     "KANAME_NATIVE_RELEASES", "DATABASE_ORDER_SCOPE_SQL_SHA256", "OPENBAO_BINDING_LEASE_SQL_SHA256"):
+            self.assertEqual(HELM_INVENTORY[name][88], HELM_INVENTORY[name][87], name)
+        components = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
+        self.assertEqual(components[88], components[87])
+        self.assertEqual(set(self.metadata["components"]), components[88])
+
+        updated_inventory = v87_inputs()[self.inventory]
+        for role in ("cnpg-webhook", "kyverno-admission", "kyverno-cleanup", "victoria-webhook"):
+            authority = f"      authority: {role}\n".encode("ascii")
+            self.assertEqual(updated_inventory.count(authority), 1)
+            updated_inventory = updated_inventory.replace(authority, b"      authority: root\n")
+        self.assertEqual((self.bundle / self.inventory).read_bytes(), updated_inventory)
+
+        prior = archived_native_charts(87)
+        for path in charts[88]:
+            with self.subTest(path=path):
+                chart_bytes = (self.bundle / path).read_bytes()
+                if path not in self.changed_charts:
+                    self.assertEqual(chart_bytes, prior[path])
+                    continue
+                expected = {
+                    "files/platform/inventory.yaml": self.inventory,
+                    "templates/platform/_trust-manager.tpl": "deploy/platform/shared/templates/_trust-manager.tpl",
+                }
+                if path != PLATFORM_OPENBAO_CHART:
+                    expected["templates/platform/_public-trust.tpl"] = "deploy/platform/shared/templates/_public-trust.tpl"
+                if path == PLATFORM_OBSERVABILITY_CHART:
+                    expected["templates/victoria-webhook.yaml"] = (
+                        "deploy/platform/observability/templates/victoria-webhook.yaml"
+                    )
+                with (tarfile.open(fileobj=io.BytesIO(prior[path]), mode="r:gz") as old,
+                      tarfile.open(fileobj=io.BytesIO(chart_bytes), mode="r:gz") as new):
+                    names = new.getnames()
+                    self.assertEqual(names, old.getnames())
+                    archive_root = names[0].split("/", 1)[0]
+                    changed = {name.split("/", 1)[1] for name in names
+                               if old.extractfile(name).read() != new.extractfile(name).read()}
+                    self.assertEqual(changed, expected.keys())
+                    for member, source in expected.items():
+                        self.assertEqual(new.extractfile(f"{archive_root}/{member}").read(),
+                                         (SCRIPTS.parent / source).read_bytes())
+        for check in (self.verify, self.render):
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_each_profile_packages_its_trust_distribution_counts(self):
+        instructions = (self.bundle / KIND_RUNBOOK).read_text(encoding="utf-8")
+        self.assertRegex(instructions, r"24 `Bundle`[^\n]+67 целев[^\n]+ConfigMap")
+        self.downgrade_to_v87()
+        instructions = (self.bundle / KIND_RUNBOOK).read_text(encoding="utf-8")
+        self.assertRegex(instructions, r"28 `Bundle`[^\n]+71 целев[^\n]+ConfigMap")
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v87_and_v88_reject_each_others_charts_and_pinned_inputs_with_valid_checksums(self):
+        registry = HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"]
+        self.assertEqual(registry[88].keys(), registry[87].keys() | {self.trust_fixture})
+        self.assertEqual({path for path, digest in registry[88].items() if registry[87].get(path) != digest},
+                         set(self.changed_inputs))
+        paths = (*self.changed_charts, *self.changed_inputs)
+        current = {path: (self.bundle / path).read_bytes() for path in paths}
+        former = v87_inputs() | archived_native_charts(87)
+        shared_inputs = tuple(path for path in self.changed_inputs if path in registry[87])
+        for version, matching, mismatched, inputs in (
+            (88, current, former, self.changed_inputs),
+            (87, former, current, shared_inputs),
+        ):
+            if version == 87:
+                self.downgrade_to_v87()
+            for path in (*self.changed_charts, *inputs):
+                with self.subTest(version=version, path=path):
+                    self.assertEqual((self.bundle / path).read_bytes(), matching[path])
+                    self.assertNotEqual(matching[path], mismatched[path])
+                    self.replace_site_asset(path, mismatched[path])
+                    self.update_bundle()
+                    result = self.verify()
+                    self.assertNotEqual(result.returncode, 0)
+                    kind = "namespace chart" if path in self.changed_charts else "Kind build registry input"
+                    self.assertIn(f"unexpected {kind} digest: {path}", result.stderr)
+                    self.replace_site_asset(path, matching[path])
+                    self.update_bundle()
+            result = self.verify()
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class ReleaseComponentsV79Test(ReleaseComponentsFixture):

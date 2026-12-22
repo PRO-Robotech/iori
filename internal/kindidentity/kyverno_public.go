@@ -6,51 +6,21 @@ package kindidentity
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"time"
 )
 
 const kyvernoProfileNamespace = "prt-kyverno"
 
-type kyvernoPublicCA struct {
-	authority   string
-	secretName  string
-	certificate []byte
-}
-
-func verifiedKyvernoPublicCAs(now time.Time, read func(string) ([]byte, error)) ([]kyvernoPublicCA, error) {
-	rootPEM, err := read("root.crt")
-	if err != nil {
-		return nil, errors.New("missing OpenBao platform root for the Kyverno profile")
-	}
+// Kyverno v1.20 reads a separate CA Secret per webhook. Both contain only
+// the public system root. kube-apiserver verifies each distinct Service DNS
+// name and cert-manager keeps the two serving keys in separate Secrets.
+func kyvernoWebhookTrust(rootPEM []byte, now time.Time) (consumerCAGroup, error) {
 	root, err := kindRoot(string(rootPEM), now)
-	if err != nil {
-		return nil, err
+	if err != nil || !bytes.Equal(rootPEM, trustManagerPEM(root)) {
+		return consumerCAGroup{}, errors.New("invalid projected OpenBao root for Kyverno webhooks")
 	}
-	authorities := []kyvernoPublicCA{
-		{authority: "kyverno-admission", secretName: "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca"},
-		{authority: "kyverno-cleanup", secretName: "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca"},
-	}
-	seen := make(map[string]bool, len(authorities))
-	for i, ca := range authorities {
-		issuerPEM, err := read(ca.authority + ".ca.crt")
-		if err != nil {
-			return nil, fmt.Errorf("missing OpenBao issuer for %s", ca.authority)
-		}
-		issuer, err := kindIntermediate(root, string(issuerPEM), ca.authority, now)
-		if err != nil {
-			return nil, err
-		}
-		canonical := trustManagerPEM(issuer)
-		if !bytes.Equal(issuerPEM, canonical) {
-			return nil, fmt.Errorf("OpenBao issuer for %s must be a single canonical PEM certificate", ca.authority)
-		}
-		key := string(issuer.RawSubjectPublicKeyInfo)
-		if seen[key] {
-			return nil, errors.New("OpenBao Kyverno issuing key shared across roles")
-		}
-		seen[key] = true
-		authorities[i].certificate = canonical
-	}
-	return authorities, nil
+	return consumerCAGroup{namespace: kyvernoProfileNamespace, secrets: []cnpgPublicSecret{
+		consumerCASecret(kyvernoProfileNamespace, "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca", "tls.crt", rootPEM),
+		consumerCASecret(kyvernoProfileNamespace, "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca", "tls.crt", rootPEM),
+	}}, nil
 }

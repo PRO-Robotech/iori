@@ -169,9 +169,13 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 	})
 	for _, role := range profile.installationRoles(nativeJobs) {
 		t.Run(role.name, func(t *testing.T) {
-			issuer, err := kindIntermediate(root, anchors[role.authority+".ca.crt"], role.authority, time.Now())
-			if err != nil {
-				t.Fatal(err)
+			issuer := root
+			if role.authority != kindRootAuthority {
+				var err error
+				issuer, err = kindIntermediate(root, anchors[role.authority+".ca.crt"], role.authority, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if role.name == cnpgTenantServerRole {
 				role.dns = []string{"iori-ffeeddccbbaa998877665544-pg-rw.prt-cnpg.svc"}
@@ -217,6 +221,9 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 			// Exercise the same least-privilege signing policy cert-manager gets
 			// through Kubernetes auth. The real request must still succeed.
 			token := issuerPolicyTestToken(t, ctx, bao, init.Root, role.name)
+			if role.authority == kindRootAuthority {
+				checkSystemWebhookPolicy(t, ctx, bao, token, role, req)
+			}
 			checkCNPGReplicationNames(t, ctx, bao, token, role, req)
 			if role.name == cnpgTenantServerRole {
 				checkCNPGTenantIssuer(t, ctx, bao, token, req)
@@ -236,12 +243,9 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 					t.Fatal("admission signing response did not include the verified OpenBao CA chain")
 				}
 			}
-			if role.namespace == "prt-kyverno" {
-				// cert-manager omits the self-signed certificate when assembling
-				// tls.crt. Kyverno only accepts a single serving certificate.
-				anchor, err := sameKeyAnchor(issuer, signed.Data.IssuingCA, time.Now())
-				if err != nil || len(signed.Data.Chain) != 1 || !sameKindPKICert(signed.Data.Chain[0], anchor) {
-					t.Fatalf("unexpected Kyverno signing response: chain length %d, issuer check %v", len(signed.Data.Chain), err)
+			if role.authority == kindRootAuthority {
+				if !sameKindPKICert(signed.Data.IssuingCA, root) || len(signed.Data.Chain) != 1 || !sameKindPKICert(signed.Data.Chain[0], root) {
+					t.Fatalf("unexpected direct webhook signing response: chain length %d", len(signed.Data.Chain))
 				}
 			}
 		})
@@ -260,6 +264,24 @@ func issuerPolicyTestToken(t *testing.T, ctx context.Context, bao baoClient, roo
 		t.Fatalf("cannot exercise signing policy %s: %v", name, err)
 	}
 	return issued.Auth.Token
+}
+
+func checkSystemWebhookPolicy(t *testing.T, ctx context.Context, bao baoClient, token string, role kindPKIRole, req map[string]any) {
+	t.Helper()
+	for _, other := range kindPKIRoles {
+		if other.authority != kindRootAuthority || other.name == role.name {
+			continue
+		}
+		foreign := maps.Clone(req)
+		foreign["alt_names"] = strings.Join(other.dns, ",")
+		for _, name := range []string{role.name, other.name} {
+			sign := "pki-root/sign/" + name
+			err := bao.writeKindPKI(ctx, token, sign, foreign, nil)
+			if err == nil || err.Error() != fmt.Sprintf("OpenBao %s returned HTTP %d", sign, http.StatusForbidden) {
+				t.Fatalf("%s did not deny %s DNS names at %s through its ACL: %v", role.name, other.name, sign, err)
+			}
+		}
+	}
 }
 
 func checkCNPGReplicationNames(t *testing.T, ctx context.Context, bao baoClient, token string, role kindPKIRole, req map[string]any) {

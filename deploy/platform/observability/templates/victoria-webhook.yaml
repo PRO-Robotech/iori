@@ -9,7 +9,7 @@
 {{- $selector := fromYaml (include "vm.selectorLabels" (dict "helm" $operator "kindOverride" "vmoperator")) -}}
 {{- $disabledFor := $webhooks.disabledFor | default list -}}
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
-{{- $ca := get $pki "victoria-webhook.ca.crt" | b64enc -}}
+{{- $ca := required "missing OpenBao system CA for the Victoria webhook" (get $pki "root.crt") | b64enc -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:

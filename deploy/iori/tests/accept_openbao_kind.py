@@ -1578,11 +1578,17 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "c1c15ec8515b2caeccfc6574aa38806530f170842eb245fb6a06e4a67a203e06"
+CERTIFICATE_BINDINGS_SHA256 = "c96fe2072cf38fae922923cf1131c865bcbb8692e38bd97f5350ad52f272877c"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "dece2226d748d58291faa57f4ac836f8eed5f8395951ee9e0ad619e9ef8bbee0"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "f156d31d245370f7791d6cbb0e675158391388db0945b41a3704f1db918293ca"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "edf971f804f1c252f223c6a0153172c528d33d19a89fd6fbba43c9ffc4720c27"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "7f96c25dfe72894285765ac8b45c47729d02e5c30cdee5a603e51f42d8bb450d"
+ROOT_WEBHOOK_CERTIFICATES = {
+    ("prt-cnpg", "cnpg-webhook"): "tls-cnpg-webhook-server",
+    ("prt-observability", "victoria-webhook"): "tls-victoria-operator-webhook-server",
+    ("prt-kyverno", "kyverno-admission"): "tls-kyverno-admission-server",
+    ("prt-kyverno", "kyverno-cleanup"): "tls-kyverno-cleanup-server",
+}
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -3733,6 +3739,7 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
         expected_digest = NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256
     total = sum(counts.values())
     issuers, references, leaves, outputs = set(), set(), set(), set()
+    root_issuers = set()
     system, dynamic, trust_manager = [], [], []
     for obj in items:
         meta, spec = obj["metadata"], obj["spec"]
@@ -3750,6 +3757,17 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
                     for c in obj.get("status", {}).get("conditions", [])),
                 f"{ns}/{name} has no current Ready condition")
         if obj["kind"] == "Issuer":
+            path = spec.get("vault", {}).get("path", "")
+            if path.partition("/")[0] == "pki-root":
+                role = name.removeprefix("bao-")
+                address = ns, role
+                auth = spec["vault"].get("auth", {}).get("kubernetes")
+                require(address in ROOT_WEBHOOK_CERTIFICATES and name == "bao-" + role
+                        and path == f"pki-root/sign/{role}" and address not in root_issuers
+                        and auth == {"mountPath": "/v1/auth/k8s-kind", "role": name,
+                                     "serviceAccountRef": {"name": name}},
+                        f"{ns}/{name}: unexpected system-root webhook Issuer")
+                root_issuers.add(address)
             if (ns, name) == ("prt-openbao", OPENBAO_BOOTSTRAP_ISSUER):
                 require(spec == {"selfSigned": {}}, "unexpected OpenBao bootstrap Issuer")
             if (ns, name) == ("prt-openbao", "bao-openbao-server"):
@@ -3784,6 +3802,7 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
                 frozenset({"client auth"}): "client", frozenset({"client auth", "server auth"}): "peer"}[frozenset(usage)]
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
     verify_trust_manager_identity(trust_manager)
+    require(root_issuers == ROOT_WEBHOOK_CERTIFICATES.keys(), "missing system-root webhook Issuer")
     require(not any(counts.values()) and len(leaves) == len(outputs) == len(references) == total
             and references.isdisjoint(unbound) and issuers == references | unbound,
             "unexpected certificate, output or issuer inventory")
@@ -4100,7 +4119,24 @@ KYVERNO_ACCOUNT_CONDITION = {
 }
 
 
-def verify_kyverno_image_admission(policy, registrations, ca):
+def verify_kyverno_webhook_ca_secrets(read, root):
+    expected = {"tls.crt": base64.b64encode(root.encode("ascii")).decode("ascii")}
+    for name in ("iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca",
+                 "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca"):
+        secret = read("secret", name, "-n", "prt-kyverno")
+        meta = secret.get("metadata", {})
+        require(secret.get("apiVersion") == "v1" and secret.get("kind") == "Secret"
+                and meta.get("name") == name and meta.get("namespace") == "prt-kyverno"
+                and managed_https_uid(meta.get("uid")) and meta.get("resourceVersion")
+                and meta.get("labels") == {"app.kubernetes.io/managed-by": "openbao-platform-controller"}
+                and not any(meta.get(field) for field in ("annotations", "ownerReferences", "deletionTimestamp",
+                                                         "finalizers", "generateName"))
+                and secret.get("immutable") is True and secret.get("type") == "Opaque" and not secret.get("stringData")
+                and secret.get("data") == expected,
+                f"prt-kyverno/{name}: expected the controller's immutable public OpenBao root")
+
+
+def verify_kyverno_image_admission(policy, registrations, root):
     meta = policy.get("metadata", {})
     spec = policy.get("spec", {})
     status = policy.get("status", {}).get("conditionStatus", {})
@@ -4133,8 +4169,8 @@ def verify_kyverno_image_admission(policy, registrations, ca):
         injected = base64.b64decode(client.get("caBundle", ""), validate=True)
     except (ValueError, TypeError) as error:
         raise AcceptanceFailure("invalid Kyverno admission CA bundle") from error
-    require(injected and injected.strip() == ca.encode("ascii").strip(),
-            "Kyverno image webhook CA differs from the trust-manager admission issuer")
+    require(injected and injected.strip() == root.encode("ascii").strip(),
+            "Kyverno image webhook CA differs from the OpenBao root")
     for origin, configuration, rules in (
             ("policy", spec, spec.get("matchConstraints", {}).get("resourceRules", [])),
             ("webhook", hook, hook.get("rules", []))):
@@ -4160,11 +4196,10 @@ def verify_admission_transport(runner):
                for kind in ADMISSION_PATHS]
     verify_admission_bundles(configs, root, native_cnpg_ingress=installed_cnpg_ingress_policy(lambda *args: read("get", *args)))
     verify_cnpg_admission(lambda *args: read("get", *args), root)
-    kyverno_ca = read_bundle_ca(lambda *args: read("get", *args), "prt-openbao",
-                                "trust-kyverno-admission", "kyverno-admission.ca.crt")
+    verify_kyverno_webhook_ca_secrets(lambda *args: read("get", *args), root)
     verify_kyverno_image_admission(
         read("get", "imagevalidatingpolicies.policies.kyverno.io", KYVERNO_IMAGE_POLICY),
-        read("get", "validatingwebhookconfigurations.admissionregistration.k8s.io")["items"], kyverno_ca,
+        read("get", "validatingwebhookconfigurations.admissionregistration.k8s.io")["items"], root,
     )
     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

@@ -25,7 +25,7 @@ def platform_anchors(inventory, active_iori_roles):
         certificates = profile["certificates"]
         roles = active_iori_roles if namespace == "prt-iori" else certificates
         authorities.update(certificates[role]["authority"] for role in roles)
-    keys = {"root.crt"} | {f"{name}.ca.crt" for name in authorities}
+    keys = {"root.crt"} | {f"{name}.ca.crt" for name in authorities - {"root"}}
     keys.update(f"{name}.anchor.crt" for name in authorities if name.endswith("-postgres"))
     return {key: pem(key) for key in sorted(keys)}
 

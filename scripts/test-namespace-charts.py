@@ -68,6 +68,7 @@ FIXED_SLOT_RBAC = "iori-fixed-slot-readback"
 INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
     "d5-lease-client", "owner-control-client", "plan-owner-client",
 )}
+SYSTEM_WEBHOOK_ROLES = {"cnpg-webhook", "victoria-webhook", "kyverno-admission", "kyverno-cleanup"}
 DATABASE_V2_PEER_NAMESPACES = {
     ("ConfigMap", "openbao-database-v2-runtime"): "prt-openbao",
     **{(kind, "iori-database-v2-enrollment-token"): "prt-openbao" for kind in ("Role", "RoleBinding")},
@@ -75,11 +76,11 @@ DATABASE_V2_PEER_NAMESPACES = {
     **{(kind, "iori-database-v2-platform-certificate-requester"): "prt-cert-manager" for kind in ("Role", "RoleBinding")},
 }
 UNUSED_TRUST_TARGETS = {
-    "prt-cnpg": {"trust-cnpg-webhook", "trust-openbao-root", "trust-openbao-server"},
+    "prt-cnpg": {"trust-openbao-root", "trust-openbao-server"},
     "prt-envoy": {"trust-envoy-control", "trust-openbao-root", "trust-public-gateway"},
     "prt-kaname": {"trust-kaname-postgres-anchor"},
-    "prt-kyverno": {"trust-kyverno-admission", "trust-kyverno-cleanup", "trust-openbao-root", "trust-openbao-server"},
-    "prt-observability": {"trust-openbao-root", "trust-openbao-server", "trust-victoria-webhook"},
+    "prt-kyverno": {"trust-openbao-root", "trust-openbao-server"},
+    "prt-observability": {"trust-openbao-root", "trust-openbao-server"},
     "prt-oci-publish": {"trust-openbao-server"},
     "prt-zot": {"trust-openbao-server"},
 }
@@ -196,7 +197,7 @@ def trust_bundle_plan(inventory, *, cnpg_audit=False):
         if namespace in ("prt-kyverno", "prt-iori"):
             issuers.add("zot-server")
         inputs = {"trust-openbao-root": "root.crt"}
-        for issuer in issuers:
+        for issuer in issuers - {"root"}:
             name = "bao-certificates-trust" if issuer == "kaname-postgres" else "trust-" + issuer
             inputs[name] = issuer + ".ca.crt"
             if issuer.endswith("-postgres"):
@@ -713,6 +714,47 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertCountEqual(certificates["resourceNames"], [item["name"] for item in actual.values()])
         self.assertEqual(resources["RoleBinding", name]["subjects"], [
             {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
+
+    def assert_system_webhook_certificate(self, resources, namespace, role, name, secret, dns_names, *, algorithm="ECDSA"):
+        identity = "bao-" + role
+        account = resources["ServiceAccount", identity]
+        self.assertEqual(account["metadata"]["namespace"], namespace)
+        self.assertIs(account["automountServiceAccountToken"], False)
+        issuer = resources["Issuer", identity]
+        self.assertEqual(issuer["metadata"]["namespace"], namespace)
+        self.assertEqual(issuer["spec"]["vault"], {
+            "server": "https://openbao.prt-openbao.svc.cluster.local:8200",
+            "path": f"pki-root/sign/{role}",
+            "caBundle": base64.b64encode(self.pki["data"]["openbao-server.ca.crt"].encode()).decode(),
+            "auth": {"kubernetes": {
+                "mountPath": "/v1/auth/k8s-kind", "role": identity, "serviceAccountRef": {"name": identity},
+            }},
+        })
+        certificate = resources["Certificate", name]
+        self.assertEqual(certificate["metadata"]["namespace"], namespace)
+        self.assertEqual(certificate["spec"], {
+            "secretName": secret,
+            "issuerRef": {"group": "cert-manager.io", "kind": "Issuer", "name": identity},
+            "duration": "24h", "renewBefore": "8h",
+            "privateKey": {"algorithm": algorithm, "size": 2048 if algorithm == "RSA" else 256,
+                           "encoding": "PKCS8", "rotationPolicy": "Always"},
+            "usages": ["digital signature", "server auth"], "dnsNames": dns_names,
+        })
+        rule, = resources["Role", "bao-certificates-tokenrequest"]["rules"]
+        self.assertIn(identity, rule["resourceNames"])
+
+    def assert_system_webhook_trust(self, docs, inventory, counts, *, cnpg_audit=False):
+        plan = trust_bundle_plan(inventory, cnpg_audit=cnpg_audit)
+        distribution = json.loads(docs["ConfigMap", "openbao-trust-plan"]["data"]["distribution.json"])
+        self.assertEqual(distribution, {key: consumers for key, consumers in plan.values()})
+        names = docs["ClusterRole", "openbao-trust-bundles"]["rules"][0]["resourceNames"]
+        self.assertEqual(names, sorted(plan))
+        self.assertEqual((len(names), sum(map(len, distribution.values()))), counts)
+        self.assertEqual(distribution["root.crt"], ["prt-iori", "prt-kaname", "prt-oci-publish", "prt-openbao", "prt-zot"])
+        self.assertNotIn("root.ca.crt", distribution)
+        for role in SYSTEM_WEBHOOK_ROLES:
+            self.assertNotIn(f"{role}.ca.crt", distribution)
+            self.assertNotIn(f"trust-{role}", names)
 
     def assert_trust_target_writer(self, resources, namespace, inventory, *, cnpg_audit=False):
         plan = trust_bundle_plan(inventory, cnpg_audit=cnpg_audit)
@@ -3132,7 +3174,7 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_iori_full_certificate_profile(self):
         full_pki = install_pki(self.server.documents, self.full_inventory)
-        self.assertEqual(len(full_pki["data"]), 30)
+        self.assertEqual(len(full_pki["data"]), 26)
         self.assertEqual(set(full_pki["data"]) - set(self.pki["data"]),
                          {"plan-owner-client.ca.crt", "owner-control-client.ca.crt", "d5-lease-client.ca.crt"})
         self.assertNotIn("projection-client.ca.crt", full_pki["data"])
@@ -3486,6 +3528,7 @@ class NamespaceChartTests(unittest.TestCase):
     def test_openbao(self):
         expected_bundles = trust_bundle_plan(self.inventory)
         docs = self.render_openbao()
+        self.assert_system_webhook_trust(docs, self.inventory, (23, 61))
         self.assertIn(("StatefulSet", "openbao"), docs)
         self.assertNotIn(("Service", "openbao-native-audit"), docs)
         pod = docs["StatefulSet", "openbao"]["spec"]["template"]["spec"]
@@ -3497,8 +3540,6 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
         self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
         self.assertFalse([name for kind, name in docs if kind == "Bundle"])
-        self.assertEqual(len(expected_bundles), 27)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 65)
         self.assertNotIn("trust-projection-client", expected_bundles)
         self.assertNotIn("trust-application-publisher-server", expected_bundles)
         self.assertEqual(expected_bundles["trust-application-publisher-client"][1], ["prt-iori", "prt-oci-publish", "prt-openbao"])
@@ -3509,11 +3550,9 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIs(plan["immutable"], True)
         self.assertEqual(set(plan["data"]), {"distribution.json"})
         distribution = plan["data"]["distribution.json"]
-        self.assertEqual(json.loads(distribution), {key: consumers for key, consumers in expected_bundles.values()})
         self.assertEqual(plan["metadata"]["annotations"]["iori.pro-robotech.io/distribution-sha256"],
                          sha256(distribution.encode("utf-8")).hexdigest())
         trust_keys = {key for key, _ in expected_bundles.values()}
-        self.assertEqual(len(trust_keys), 27)
         self.assertEqual({key for key, _ in trust_bundle_plan(self.full_inventory).values()} - trust_keys,
                          INACTIVE_CA_KEYS)
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
@@ -3624,6 +3663,10 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(docs["ValidatingAdmissionPolicyBinding", name]["spec"],
                              {"policyName": name, "validationActions": ["Deny"]})
 
+    def test_openbao_database_system_webhook_trust(self):
+        docs = self.render_openbao("iori-database")
+        self.assert_system_webhook_trust(docs, self.database_inventory, (24, 67), cnpg_audit=True)
+
     def test_cert_manager(self):
         docs = self.render("cert-manager")
         self.assertIn(("Deployment", "cert-manager"), docs)
@@ -3720,7 +3763,81 @@ class NamespaceChartTests(unittest.TestCase):
         operator = docs["Deployment", "cnpg"]["spec"]["template"]["spec"]["containers"][0]
         scopes = [item["value"] for item in operator["env"] if item["name"] == "WATCH_NAMESPACE"]
         self.assertEqual(scopes, ["prt-iori,prt-kaname,prt-cnpg"])
-        self.assertIn(("Certificate", "tls-cnpg-webhook-server"), docs)
+        self.assert_system_webhook_certificate(
+            docs, "prt-cnpg", "cnpg-webhook", "tls-cnpg-webhook-server", "cnpg-webhook-cert",
+            ["cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"],
+        )
+        for kind, name in (("MutatingWebhookConfiguration", "cnpg-mutating-webhook-configuration"),
+                           ("ValidatingWebhookConfiguration", "cnpg-validating-webhook-configuration")):
+            annotations = docs[kind, name]["metadata"]["annotations"]
+            self.assertEqual(annotations["cert-manager.io/inject-ca-from"], "prt-cnpg/tls-cnpg-webhook-server")
+
+    def test_system_webhook_inventory_rejects_invalid_root_roles(self):
+        inventory_path = "files/platform/inventory.yaml"
+        packaged_members = charts.members
+        inventory = yaml.safe_load(packaged_members(SOURCE, PLAN["cnpg"])[inventory_path])
+        role = "cnpg-webhook"
+        namespace = "prt-cnpg"
+        location = f"bao-certificates inventory {namespace}/{role}"
+        profile_error = "requires the pinned webhook namespace, system issuer and a DNS-only server profile"
+
+        def render_invalid(profiles, error):
+            def members(*args, **kwargs):
+                files = packaged_members(*args, **kwargs)
+                files[inventory_path] = yaml.safe_dump(profiles).encode()
+                return files
+
+            with patch.object(charts, "members", side_effect=members):
+                self.render("cnpg", error=error)
+
+        for description, changes in (
+            ("intermediate issuer", {"authority": role}), ("client auth", {"usage": "client auth"}),
+            ("dual usage", {"controlPlane": True}), ("no DNS SAN", {"dnsNames": []}),
+            ("URI SAN", {"uris": ["spiffe://iori-kind.local/owners/cnpg"]}),
+            ("IP SAN", {"ipAddresses": ["192.0.2.42"]}), ("common name", {"commonName": role}),
+            ("invalid certificate name", {"certificateName": "cnpg-webhook"}),
+        ):
+            with self.subTest(case=description):
+                profiles = deepcopy(inventory)
+                profiles[namespace]["certificates"][role].update(changes)
+                error = ("certificateName must be a lowercase DNS name with the tls- prefix"
+                         if "certificateName" in changes else profile_error)
+                render_invalid(profiles, f"{location} {error}")
+
+        for description, new_namespace, new_role, error in (
+            ("foreign role", namespace, "foreign-webhook",
+             f"bao-certificates inventory {namespace}/foreign-webhook {profile_error}"),
+            ("wrong namespace", "prt-kyverno", role, f"bao-certificates inventory prt-kyverno/{role} {profile_error}"),
+            ("missing webhook", None, None, "the system issuer requires all four platform webhooks"),
+        ):
+            with self.subTest(case=description):
+                profiles = deepcopy(inventory)
+                certificate = profiles[namespace]["certificates"].pop(role)
+                if new_namespace is not None:
+                    profiles[new_namespace]["certificates"][new_role] = certificate
+                render_invalid(profiles, error)
+
+    def test_system_webhook_trust_rejects_missing_or_replaced_root(self):
+        documents = self.server.documents
+        anchors = self.pki["data"]
+        for description, data in (
+            ("missing system CA", {key: pem for key, pem in anchors.items() if key != "root.crt"}),
+            ("legacy system CA key", {**anchors, "root.ca.crt": anchors["root.crt"]}),
+            ("legacy webhook CA key", {**anchors, "cnpg-webhook.ca.crt": trust.pem("cnpg-webhook")}),
+        ):
+            with self.subTest(case=description):
+                trust.install(documents, fixture.UID, data)
+                self.render("cnpg", error="openbao-trust-source has unexpected public CA keys")
+
+        trust.install(documents, fixture.UID, anchors)
+        path = trust.TARGETS + "trust-openbao-root"
+        target = documents.pop(path)
+        self.render("cnpg", error="expected the current trust-manager Bundle target prt-openbao/trust-openbao-root")
+        documents[path] = target
+        wrong = anchors["openbao-server.ca.crt"]
+        target["data"]["ca.crt"] = wrong
+        target["metadata"]["annotations"]["trust.cert-manager.io/hash"] = sha256(wrong.encode()).hexdigest()
+        self.render("cnpg", error="Bundle trust-openbao-root does not match the single sealed CA for root.crt")
 
     def test_public_trust_rejects_foreign_owner_and_issuer(self):
         annotations = self.pki["metadata"]["annotations"]
@@ -4022,6 +4139,13 @@ class NamespaceChartTests(unittest.TestCase):
         self.server.documents[guard] = obj
         self.render(item.domain, error="unexpected Kyverno Pod guard", flags=["-f", str(helper), "--set-string", image])
         self.assertNotIn(("Job", "bao-kyverno-profile"), docs)
+        for role, service in (("kyverno-admission", "iori-kyverno-svc"),
+                              ("kyverno-cleanup", "kyverno-cleanup-controller")):
+            self.assert_system_webhook_certificate(
+                docs, "prt-kyverno", role, f"tls-{role}-server",
+                f"{service}.prt-kyverno.svc.kyverno-tls-pair",
+                [service, f"{service}.prt-kyverno", f"{service}.prt-kyverno.svc", f"{service}.prt-kyverno.svc.cluster.local"],
+            )
         self.assertEqual(set(docs["ConfigMap", "iori-zot-admission-ca"]["data"]), {"docker-config.json"})
         self.assertIn('"name": "trust-zot-server"', json.dumps(docs["Deployment", "kyverno-admission-controller"]))
         self.assertEqual(sum(1 for kind, _ in docs if kind == "Deployment"), 4)

@@ -42,10 +42,10 @@ func TestPrepareKindPKI(t *testing.T) {
 		issuerCount  int
 		nativeJobs   bool
 	}{
-		{"iori-base", unifiedKindPKIProfile, 27, 24, false},
-		{"iori-database", databaseKindPKIProfile, 28, 25, false},
-		{"iori-database-with-jobs", databaseKindPKIProfile, 28, 25, true},
-		{"full", fullKindPKIProfile, 30, 27, false},
+		{"iori-base", unifiedKindPKIProfile, 23, 20, false},
+		{"iori-database", databaseKindPKIProfile, 24, 21, false},
+		{"iori-database-with-jobs", databaseKindPKIProfile, 24, 21, true},
+		{"full", fullKindPKIProfile, 26, 23, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			steps, want := kindPKIInstallationFixture(t, tc.profile, tc.nativeJobs)
@@ -76,82 +76,71 @@ func TestPrepareKindPKI(t *testing.T) {
 	}
 }
 
-func TestKyvernoIssuerUsage(t *testing.T) {
-	for _, usage := range []string{"issuing-certificates", "issuing-certificates,read-only", "read-only,issuing-certificates"} {
-		if !issuingOnly(usage) {
-			t.Fatalf("rejected issuing usage %q", usage)
-		}
-	}
-	for _, usage := range []string{"", "read-only", "crl-signing,issuing-certificates,read-only", "issuing-certificates,ocsp-signing", "issuing-certificates,other"} {
-		if issuingOnly(usage) {
-			t.Fatalf("accepted unexpected usage %q", usage)
-		}
-	}
-}
-
 func TestPrepareKindPKIStopsOnInvalidCA(t *testing.T) {
-	tests := []struct {
-		name string
-		step int
-		edit func([]kindPKITestStep)
-		want string
-	}{
-		{
-			name: "private key returned", step: 1, want: "invalid OpenBao Kind root CA",
-			edit: func(steps []kindPKITestStep) { steps[1].reply["private_key"] = "unexpected-private-key" },
-		},
-		{
-			name: "invalid issuer reference", step: 1, want: "invalid OpenBao Kind root CA",
-			edit: func(steps []kindPKITestStep) { steps[1].reply["issuer_id"] = "../foreign" },
-		},
-		{
-			name: "CSR for different subject", step: 3, want: "invalid intermediate CA certificate request",
-			edit: func(steps []kindPKITestStep) { steps[3].reply["csr"] = steps[12].reply["csr"] },
-		},
-		{
-			name: "unverified CSR signature", step: 3, want: "invalid intermediate CA certificate request",
-			edit: func(steps []kindPKITestStep) {
-				block, _ := pem.Decode([]byte(steps[3].reply["csr"].(string)))
-				block.Bytes[len(block.Bytes)-1] ^= 1
-				steps[3].reply["csr"] = string(pem.EncodeToMemory(block))
-			},
-		},
-		{
-			name: "signed CA chain switched", step: 4, want: "invalid signed intermediate CA certificate",
-			edit: func(steps []kindPKITestStep) {
-				intermediate := steps[4].reply["certificate"].(string)
-				steps[4].reply["ca_chain"] = []string{intermediate, intermediate}
-			},
-		},
-		{
-			name: "unsigned CA instead of intermediate", step: 4, want: "invalid signed intermediate CA certificate",
-			edit: func(steps []kindPKITestStep) { steps[4].reply["certificate"] = steps[1].reply["certificate"] },
-		},
-		{
-			name: "issuer attached to foreign key", step: 5, want: "unexpected imported CA issuer binding",
-			edit: func(steps []kindPKITestStep) {
-				steps[5].reply["mapping"].(map[string]string)[kindPKITestID(103)] = kindPKITestID(108)
-			},
-		},
-		{
-			name: "different enabled issuer", step: 7, want: "unexpected persisted intermediate CA",
-			edit: func(steps []kindPKITestStep) { steps[7].reply["issuer_id"] = kindPKITestID(108) },
-		},
+	// Identify the first intermediate by its API endpoints. Directly issued
+	// webhooks no longer have intermediate setup calls of their own.
+	const first = "pki-backend-servers"
+	const generate = first + "/intermediate/generate/internal"
+	const sign = "pki-root/issuer/" // Includes the runtime-generated issuer ID.
+	const rootPath = "pki-root/root/generate/internal"
+	find := func(t *testing.T, steps []kindPKITestStep, path string) int {
+		t.Helper()
+		i := slices.IndexFunc(steps, func(step kindPKITestStep) bool {
+			return step.path == path || path == sign && strings.HasPrefix(step.path, sign) && strings.HasSuffix(step.path, "/sign-intermediate")
+		})
+		if i < 0 {
+			t.Fatalf("fixture does not exercise %s", path)
+		}
+		return i
 	}
-	for _, tt := range tests {
+	for _, tt := range []struct {
+		name, path, want string
+		edit             func(map[string]any, map[string]any, map[string]any)
+	}{
+		{"private key returned", rootPath, "invalid OpenBao Kind root CA", func(reply, _, _ map[string]any) {
+			reply["private_key"] = "unexpected-private-key"
+		}},
+		{"invalid issuer reference", rootPath, "invalid OpenBao Kind root CA", func(reply, _, _ map[string]any) {
+			reply["issuer_id"] = "../foreign"
+		}},
+		{"CSR for different subject", generate, "invalid intermediate CA certificate request", func(reply, _, other map[string]any) {
+			reply["csr"] = other["csr"]
+		}},
+		{"unverified CSR signature", generate, "invalid intermediate CA certificate request", func(reply, _, _ map[string]any) {
+			block, _ := pem.Decode([]byte(reply["csr"].(string)))
+			block.Bytes[len(block.Bytes)-1] ^= 1
+			reply["csr"] = string(pem.EncodeToMemory(block))
+		}},
+		{"signed CA chain switched", sign, "invalid signed intermediate CA certificate", func(reply, _, _ map[string]any) {
+			intermediate := reply["certificate"].(string)
+			reply["ca_chain"] = []string{intermediate, intermediate}
+		}},
+		{"unsigned CA instead of intermediate", sign, "invalid signed intermediate CA certificate", func(reply, root, _ map[string]any) {
+			reply["certificate"] = root["certificate"]
+		}},
+		{"issuer attached to foreign key", first + "/intermediate/set-signed", "unexpected imported CA issuer binding", func(reply, _, other map[string]any) {
+			for id := range reply["mapping"].(map[string]string) {
+				reply["mapping"].(map[string]string)[id] = other["key_id"].(string)
+			}
+		}},
+		{"different enabled issuer", first + "/issuer/default", "unexpected persisted intermediate CA", func(reply, root, _ map[string]any) {
+			reply["issuer_id"] = root["issuer_id"]
+		}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			steps, _ := kindPKIFixture(t)
-			tt.edit(steps)
-			bao, calls := serveKindPKIFixture(t, steps[:tt.step+1])
+			step := find(t, steps, tt.path)
+			tt.edit(steps[step].reply, steps[find(t, steps, rootPath)].reply, steps[find(t, steps, "pki-kaname-server/intermediate/generate/internal")].reply)
+			bao, calls := serveKindPKIFixture(t, steps[:step+1])
 			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, unifiedKindPKIProfile, false)
 			if anchors != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatal("invalid PKI did not fail closed at the expected step")
+				t.Fatalf("invalid PKI did not fail closed at %s, want %q", tt.path, tt.want)
 			}
 			if strings.Contains(err.Error(), kindPKITestToken) || strings.Contains(err.Error(), "unexpected-private-key") {
 				t.Fatal("OpenBao PKI error contains a credential")
 			}
-			if got := calls.Load(); got != int32(tt.step+1) {
-				t.Fatalf("OpenBao requests = %d, want %d", got, tt.step+1)
+			if got := calls.Load(); got != int32(step+1) {
+				t.Fatalf("OpenBao requests = %d, want %d", got, step+1)
 			}
 		})
 	}
@@ -186,11 +175,24 @@ func kindPolicyFixture(name, document string) map[string]any {
 	}
 }
 
+type issuerTestTransport http.HandlerFunc
+
+func (transport issuerTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	transport(w, r)
+	result := w.Result()
+	result.Request = r
+	return result, nil
+}
+
 func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *atomic.Int32) {
 	t.Helper()
 	var calls atomic.Int32
 	var policies sync.Map
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := issuerTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		index := int(calls.Add(1)) - 1
 		if index >= len(steps) {
 			t.Errorf("unexpected OpenBao request after failed or completed step")
@@ -241,9 +243,8 @@ func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *ato
 		if err := json.NewEncoder(w).Encode(map[string]any{"data": step.reply}); err != nil {
 			t.Errorf("could not encode OpenBao fixture response: %v", err)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return baoClient{origin: server.URL, http: server.Client()}, &calls
+	})
+	return baoClient{origin: "https://openbao.prt-openbao.svc.cluster.local:8200", http: &http.Client{Transport: transport}}, &calls
 }
 
 // These leaf roles are excluded from the base chart profile.
@@ -302,17 +303,17 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 			"format": "pem", "ttl": "8760h0m0s", "max_path_length": 1, "exclude_cn_from_sans": true,
 		}, map[string]any{"certificate": rootPEM, "issuing_ca": rootPEM, "issuer_id": rootID, "key_id": kindPKITestID(2)}),
 	}
-	issuerIDs := map[string]string{}
+	issuerIDs := map[string]string{"root": rootID}
 	for i, profile := range []struct {
 		name, namespace, authority, cn string
 		dns, uris                      []string
 	}{
-		{"cnpg-webhook", "prt-cnpg", "cnpg-webhook", "", []string{"cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"}, []string{}},
-		{"kyverno-admission", "prt-kyverno", "kyverno-admission", "", []string{"iori-kyverno-svc", "iori-kyverno-svc.prt-kyverno", "iori-kyverno-svc.prt-kyverno.svc", "iori-kyverno-svc.prt-kyverno.svc.cluster.local"}, []string{}},
-		{"kyverno-cleanup", "prt-kyverno", "kyverno-cleanup", "", []string{"kyverno-cleanup-controller", "kyverno-cleanup-controller.prt-kyverno", "kyverno-cleanup-controller.prt-kyverno.svc", "kyverno-cleanup-controller.prt-kyverno.svc.cluster.local"}, []string{}},
+		{"cnpg-webhook", "prt-cnpg", "root", "", []string{"cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"}, []string{}},
+		{"kyverno-admission", "prt-kyverno", "root", "", []string{"iori-kyverno-svc", "iori-kyverno-svc.prt-kyverno", "iori-kyverno-svc.prt-kyverno.svc", "iori-kyverno-svc.prt-kyverno.svc.cluster.local"}, []string{}},
+		{"kyverno-cleanup", "prt-kyverno", "root", "", []string{"kyverno-cleanup-controller", "kyverno-cleanup-controller.prt-kyverno", "kyverno-cleanup-controller.prt-kyverno.svc", "kyverno-cleanup-controller.prt-kyverno.svc.cluster.local"}, []string{}},
 		{"victoria-logs-server", "prt-observability", "backend-servers", "", []string{"vlsingle-iori-observability.prt-observability.svc"}, []string{}},
 		{"victoria-metrics-server", "prt-observability", "backend-servers", "", []string{"vmsingle-iori-observability.prt-observability.svc"}, []string{}},
-		{"victoria-webhook", "prt-observability", "victoria-webhook", "", []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, []string{}},
+		{"victoria-webhook", "prt-observability", "root", "", []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, []string{}},
 		{"kaname-server", "prt-kaname", "kaname-server", "", []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kaname"}},
 		{"kaname-internal", "prt-openbao", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"}},
 		{"iori-gateway-to-kaname-login-client", "prt-iori", "kaname-login-edge", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"}},
@@ -458,7 +459,7 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 					"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
 				}},
 			)
-			if strings.HasSuffix(profile.authority, "-postgres") || profile.namespace == "prt-kyverno" {
+			if strings.HasSuffix(profile.authority, "-postgres") {
 				anchor := kindPKITestCA(t, caName, int64(500+i), 0, now, 89*24*time.Hour, key, nil, key)
 				anchorPEM := kindPKIPublicPEM(anchor)
 				anchorID := kindPKITestID(500 + i)
@@ -468,25 +469,13 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 						"ttl": "2136h0m0s", "max_path_length": 0, "exclude_cn_from_sans": true,
 					}, map[string]any{"certificate": anchorPEM, "issuing_ca": anchorPEM, "issuer_id": anchorID, "key_id": keyID}),
 				)
-				if profile.namespace == "prt-kyverno" {
-					steps = append(steps, post(path+"/issuer/"+anchorID, map[string]any{
-						"manual_chain": []string{anchorID}, "usage": []string{"issuing-certificates"},
-					}, nil))
-					steps = append(steps, kindPKITestStep{method: http.MethodGet, path: path + "/issuer/" + anchorID, reply: map[string]any{
-						"usage":       "issuing-certificates,read-only",
-						"certificate": anchorPEM, "ca_chain": []string{anchorPEM}, "issuer_id": anchorID, "key_id": keyID,
-					}})
-					signerID = anchorID
-					issuerIDs[profile.authority] = anchorID
-				} else {
-					anchors[profile.authority+".anchor.crt"] = anchorPEM
-					steps = append(steps,
-						kindPKITestStep{method: http.MethodDelete, path: path + "/issuer/" + anchorID},
-						kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
-							"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
-						}},
-					)
-				}
+				anchors[profile.authority+".anchor.crt"] = anchorPEM
+				steps = append(steps,
+					kindPKITestStep{method: http.MethodDelete, path: path + "/issuer/" + anchorID},
+					kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
+						"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
+					}},
+				)
 			}
 		}
 		if profile.name == "" {

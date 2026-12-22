@@ -75,6 +75,8 @@ true
 {{- define "iori.platform.pkiKeys" -}}
 {{- $inventory := .Files.Get "files/platform/inventory.yaml" | fromYaml -}}
 {{- $certificateLocations := dict -}}
+{{- $webhookNamespaces := dict "cnpg-webhook" "prt-cnpg" "victoria-webhook" "prt-observability"
+      "kyverno-admission" "prt-kyverno" "kyverno-cleanup" "prt-kyverno" -}}
 {{- $usageSuffixes := dict "client auth" "-client" "server auth" "-server" "code signing" "-signer" "" "-signer" -}}
 {{- range $inventoryNamespace, $inventoryProfile := $inventory -}}
   {{- range $role, $cert := $inventoryProfile.certificates -}}
@@ -86,6 +88,14 @@ true
     {{- $usage := get $cert "usage" -}}
     {{- if not (and (kindIs "string" $usage) (hasKey $usageSuffixes $usage)) -}}
       {{- fail (printf "%s usage must be client auth, server auth, code signing, or empty for digital signature" $location) -}}
+    {{- end -}}
+    {{- if or (hasKey $webhookNamespaces $role) (eq $cert.authority "root") -}}
+      {{- if not (and (eq (get $webhookNamespaces $role) $inventoryNamespace) (eq $cert.authority "root")
+                      (eq $usage "server auth") (not $cert.controlPlane) (not (empty $cert.dnsNames))
+                      (empty $cert.commonName) (empty $cert.uris) (empty $cert.ipAddresses)) -}}
+        {{- fail (printf "%s requires the pinned webhook namespace, system issuer and a DNS-only server profile" $location) -}}
+      {{- end -}}
+      {{- $_ := unset $webhookNamespaces $role -}}
     {{- end -}}
     {{- if and (hasKey $cert "controlPlane") (not (kindIs "bool" $cert.controlPlane)) -}}
       {{- fail (printf "%s controlPlane must be a boolean" $location) -}}
@@ -102,6 +112,9 @@ true
     {{- end -}}
     {{- $_ := set $certificateLocations $name $location -}}
   {{- end -}}
+{{- end -}}
+{{- if $webhookNamespaces -}}
+  {{- fail "the system issuer requires all four platform webhooks" -}}
 {{- end -}}
 {{- keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha | mustToJson -}}
 {{- end -}}

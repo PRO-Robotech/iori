@@ -123,8 +123,8 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 	expected := map[string]struct{ field, anchor string }{
 		testConsumerIori:    {"ca.crt", "iori-postgres.anchor.crt"},
 		testConsumerKaname:  {"ca.crt", "kaname-postgres.anchor.crt"},
-		testConsumerApprove: {"tls.crt", "kyverno-admission.ca.crt"},
-		testConsumerCleanup: {"tls.crt", "kyverno-cleanup.ca.crt"},
+		testConsumerApprove: {"tls.crt", "root.crt"},
+		testConsumerCleanup: {"tls.crt", "root.crt"},
 		testConsumerServing: {"ca.crt", "openbao-server.ca.crt"},
 	}
 	for _, group := range groups {
@@ -141,7 +141,7 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 	}
 	wantReads := map[string]int{
 		"root.crt": 1, "iori-postgres.ca.crt": 1, "iori-postgres.anchor.crt": 1,
-		"kaname-postgres.ca.crt": 1, "kaname-postgres.anchor.crt": 1, "kyverno-admission.ca.crt": 1, "kyverno-cleanup.ca.crt": 1,
+		"kaname-postgres.ca.crt": 1, "kaname-postgres.anchor.crt": 1,
 		"openbao-server.ca.crt": 1,
 	}
 	if len(expected) != 0 || !maps.Equal(reads, wantReads) {
@@ -152,8 +152,8 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 		{"foreign PostgreSQL issuer", "iori-postgres.ca.crt", "kaname-postgres.ca.crt"},
 		{"wrong same-key anchor", "kaname-postgres.anchor.crt", "iori-postgres.anchor.crt"},
 		{"non-self-signed PostgreSQL anchor", "kaname-postgres.anchor.crt", "kaname-postgres.ca.crt"},
-		{"foreign Kyverno issuer", "kyverno-cleanup.ca.crt", "kyverno-admission.ca.crt"},
-		{"wrong platform root", "root.crt", "kyverno-admission.ca.crt"},
+		{"absent platform root", "root.crt", ""},
+		{"wrong platform root", "root.crt", "openbao-server.ca.crt"},
 		{"missing OpenBao serving issuer", "openbao-server.ca.crt", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

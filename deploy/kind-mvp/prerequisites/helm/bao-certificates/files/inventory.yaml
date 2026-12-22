@@ -3,7 +3,7 @@ prt-cnpg:
   certificates:
     cnpg-webhook:
       certificateName: tls-cnpg-webhook-server
-      authority: cnpg-webhook
+      authority: root
       usage: server auth
       secretName: cnpg-webhook-cert
       dnsNames:
@@ -14,7 +14,7 @@ prt-kyverno:
   certificates:
     kyverno-admission:
       certificateName: tls-kyverno-admission-server
-      authority: kyverno-admission
+      authority: root
       usage: server auth
       secretName: iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair
       dnsNames:
@@ -24,7 +24,7 @@ prt-kyverno:
         - iori-kyverno-svc.prt-kyverno.svc.cluster.local
     kyverno-cleanup:
       certificateName: tls-kyverno-cleanup-server
-      authority: kyverno-cleanup
+      authority: root
       usage: server auth
       secretName: kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair
       dnsNames:
@@ -50,7 +50,7 @@ prt-observability:
     victoria-webhook:
       certificateName: tls-victoria-operator-webhook-server
       secretName: iori-victoria-operator-validation
-      authority: victoria-webhook
+      authority: root
       usage: server auth
       algorithm: RSA
       dnsNames:

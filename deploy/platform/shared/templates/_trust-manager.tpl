@@ -1,5 +1,5 @@
-{{/* Each CA has its own Bundle. Combining independent issuers in one PEM
-     would allow credentials for one component to authenticate as another. */}}
+{{/* One Bundle per trust anchor. Webhooks issued directly by OpenBao use
+     root.crt. Keep the remaining isolated authorities in separate pools. */}}
 {{- define "iori.trust.name" -}}
 {{- if eq . "root.crt" -}}trust-openbao-root
 {{- else if eq . "kaname-postgres.ca.crt" -}}bao-certificates-trust
@@ -103,7 +103,7 @@
     {{- $issuers = append $issuers (get $profile.certificates $role).authority -}}
   {{- end -}}
   {{- range $issuer := uniq $issuers -}}
-    {{- $key := printf "%s.ca.crt" $issuer -}}
+    {{- $key := ternary "root.crt" (printf "%s.ca.crt" $issuer) (eq $issuer "root") -}}
     {{- $consumers := get $targets $key | default (list "prt-openbao") -}}
     {{- if or (has $ns $localIssuers) (has $issuer $peers) -}}
       {{- $consumers = append $consumers $ns -}}

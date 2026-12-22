@@ -375,20 +375,20 @@ func verifyBaoCertificates(roles []kindPKIRole, now time.Time, read func(string)
 	}
 	leaves := make(map[string]*x509.Certificate, len(roles))
 	for _, role := range roles {
-		pinned, err := read(role.name + ".issuer.crt")
-		if err != nil {
-			return nil, fmt.Errorf("missing %s issuer", role.name)
-		}
-		issuer, err := kindIntermediate(root, string(pinned), role.authority, now)
-		if err != nil {
-			return nil, err
+		issuer := root
+		if role.authority != kindRootAuthority {
+			pinned, err := read(role.name + ".issuer.crt")
+			if err != nil {
+				return nil, fmt.Errorf("missing %s issuer", role.name)
+			}
+			issuer, err = kindIntermediate(root, string(pinned), role.authority, now)
+			if err != nil {
+				return nil, err
+			}
 		}
 		chain, err := read(role.name + ".crt")
 		if err != nil {
 			return nil, fmt.Errorf("missing %s leaf certificate", role.name)
-		}
-		if kyvernoLeafOnly(role) && len(decodeKindPKIPEM(string(chain), "CERTIFICATE")) == 0 {
-			return nil, fmt.Errorf("%s requires exactly one serving certificate", role.name)
 		}
 		leaf := verifiedKindLeaf(chain, role, issuer, root, now)
 		if leaf == nil {
@@ -427,9 +427,15 @@ func verifyPublisherCertificate(chain []byte, intermediatePEM, rootPEM string, n
 }
 
 func verifiedKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) *x509.Certificate {
+	// cert-manager omits the self-signed root from tls.crt. A direct
+	// webhook leaf must never carry a second certificate (including the CA).
+	maxIndex := 2
+	if role.authority == kindRootAuthority {
+		maxIndex = 0
+	}
 	var leaf *x509.Certificate
 	for index, rest := 0, bytes.TrimSpace(chain); len(rest) != 0; index++ {
-		if index > 2 || !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----\n")) {
+		if index > maxIndex || !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----\n")) {
 			return nil
 		}
 		block, next := pem.Decode(rest)
@@ -450,7 +456,7 @@ func verifiedKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certifi
 }
 
 func verifiedParsedKindLeaf(leaf *x509.Certificate, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) *x509.Certificate {
-	if leaf == nil {
+	if leaf == nil || issuer == nil || root == nil || (role.authority == kindRootAuthority) != issuer.Equal(root) {
 		return nil
 	}
 	if role.ed25519 {

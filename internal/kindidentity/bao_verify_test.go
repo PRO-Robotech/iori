@@ -89,7 +89,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		key  *ecdsa.PrivateKey
 		cert *x509.Certificate
 	}
-	authorities := make(map[string]authority)
+	authorities := map[string]authority{kindRootAuthority: {key: rootKey, cert: root}}
 	publisherKey := kindPKITestKey(t)
 	var sharedPublisherClient string
 	for i, role := range append(slices.Clone(kindPKIRoles[:]), databaseOperatorFenceSigningRole) {
@@ -100,7 +100,6 @@ func TestBaoCertificateProjection(t *testing.T) {
 			authorities[role.authority] = issuer
 		}
 		ca := issuer.cert
-		public[role.name+".issuer.crt"] = kindPKIPublicPEM(ca)
 		spec := &x509.Certificate{
 			SerialNumber: big.NewInt(100), NotBefore: now.Add(-30 * time.Second), NotAfter: now.Add(24 * time.Hour),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -164,12 +163,31 @@ func TestBaoCertificateProjection(t *testing.T) {
 		if role.name == "iori-controller-database-provider-server" || role.name == "d5-lease-server" {
 			testDatabaseWorkloadServerTrust(t, role, spec, ca, root, issue)
 		}
-		public[role.name+".crt"] = leaf + kindPKIPublicPEM(ca)
-		if verifiedKindLeaf([]byte(leaf), role, ca, root, now) == nil || verifiedKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) == nil {
-			t.Fatalf("refused valid %s chain", role.name)
+		public[role.name+".crt"] = leaf
+		if verifiedKindLeaf([]byte(leaf), role, ca, root, now) == nil {
+			t.Fatalf("refused valid %s leaf", role.name)
 		}
-		if role.namespace == "prt-kyverno" {
-			public[role.name+".crt"] = leaf
+		if role.authority == kindRootAuthority {
+			// The old per-webhook issuer must not be accepted even with identical SANs.
+			oldKey := kindPKITestKey(t)
+			old := kindPKITestCA(t, "Iori Kind "+role.name+" CA", int64(400+i), 0, now, kindPKICATTL, oldKey, root, rootKey)
+			der, err := x509.CreateCertificate(rand.Reader, spec, old, pub, oldKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if verifiedParsedKindLeaf(stale, role, old, root, now) != nil || verifiedParsedKindLeaf(stale, role, root, root, now) != nil {
+				t.Fatalf("accepted a stale issuer for %s", role.name)
+			}
+		} else {
+			public[role.name+".issuer.crt"] = kindPKIPublicPEM(ca)
+			public[role.name+".crt"] += kindPKIPublicPEM(ca)
+			if verifiedKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) == nil {
+				t.Fatalf("refused valid %s chain", role.name)
+			}
 		}
 		for _, edit := range []func(*x509.Certificate){
 			func(c *x509.Certificate) { c.Subject.CommonName = "arbitrary" },
@@ -213,14 +231,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		}
 		return []byte(value), nil
 	}
-	for _, name := range []string{"kyverno-admission", "kyverno-cleanup"} {
-		leaf := public[name+".crt"]
-		public[name+".crt"] += public[name+".issuer.crt"]
-		if _, err := verifiedPublications("prt-kyverno", "", "", now.Add(time.Hour), read); err == nil {
-			t.Fatalf("accepted a chain in the single-certificate Kyverno pair for %s", name)
-		}
-		public[name+".crt"] = leaf
-	}
+	checkSystemWebhookNames(t, root, public, read, now.Add(time.Hour))
 	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy", "prt-oci-publish", "prt-cnpg", "prt-kyverno", "prt-observability"} {
 		publications, err := verifiedPublications(ns, "", "", now.Add(time.Hour), read)
 		if err != nil {
