@@ -73,6 +73,10 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 		t.Fatal(err)
 	}
 	volume := t.TempDir()
+	// The explicit journal path requires trusted ancestors regardless of umask.
+	if err := os.Chmod(volume, 0700); err != nil {
+		t.Fatal(err)
+	}
 	directory := filepath.Join(volume, "journal")
 	if err := os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)

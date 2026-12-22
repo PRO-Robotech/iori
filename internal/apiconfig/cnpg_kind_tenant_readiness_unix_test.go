@@ -32,7 +32,7 @@ func TestCNPGKindReadyWaitsForTenantPKI(t *testing.T) {
 			Namespace: "prt-cnpg", ClusterID: "iori-kind", NamespaceUID: "7ed4fa7f-afd7-4799-9893-79d6fea91993"},
 		ConfigurationSHA256: [32]byte{2},
 	}
-	path := filepath.Join(t.TempDir(), "events.jsonl")
+	path := filepath.Join(protectedFixtureDir(t), "events.jsonl")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}

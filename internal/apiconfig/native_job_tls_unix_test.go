@@ -70,7 +70,7 @@ func TestNativeJobServerPinRequiresTheProjectedServerIdentity(t *testing.T) {
 				t.Fatal(err)
 			}
 			cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-			got, err := nativeJobServerPin(writeFile(t, t.TempDir(), "projected.crt", cert, 0600), config)
+			got, err := nativeJobServerPin(writeFile(t, protectedFixtureDir(t), "projected.crt", cert, 0600), config)
 			if test.mutate != nil {
 				if err == nil || got != ([sha256.Size]byte{}) {
 					t.Fatal("invalid certificate produced a proxy pin")

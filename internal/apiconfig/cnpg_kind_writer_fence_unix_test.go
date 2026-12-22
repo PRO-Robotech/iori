@@ -109,7 +109,7 @@ func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dir := t.TempDir()
+			dir := protectedFixtureDir(t)
 			token := filepath.Join(dir, "token")
 			if err := os.WriteFile(token, []byte("fixture-token"), 0o600); err != nil {
 				t.Fatal(err)

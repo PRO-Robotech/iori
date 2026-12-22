@@ -42,7 +42,7 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	}
 	for _, dsn := range []string{"postgres://iori_migrate@db.test/iori?sslmode=verify-full", "postgres://iori_api@db.test/other?sslmode=verify-full"} {
 		invalid := config
-		invalid.Database.DSNFile = writeFile(t, t.TempDir(), "other-dsn", []byte(dsn), 0600)
+		invalid.Database.DSNFile = writeFile(t, protectedFixtureDir(t), "other-dsn", []byte(dsn), 0600)
 		if _, err := invalid.LoadRuntime(); err == nil || !strings.Contains(err.Error(), "login iori_api") {
 			t.Fatalf("unregistered API profile: %v", err)
 		}

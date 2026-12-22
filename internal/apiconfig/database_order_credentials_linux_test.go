@@ -112,7 +112,7 @@ func TestDatabaseOpenBaoServingPeer(t *testing.T) {
 }
 
 func TestDatabaseDataTrustRequiresOneServingCertificateSource(t *testing.T) {
-	dir := t.TempDir()
+	dir := protectedFixtureDir(t)
 	root := databaseOpenBaoTestCA(t, 1, "Iori Kind Root CA", nil)
 	issuer := databaseOpenBaoTestCA(t, 2, "Iori Kind openbao-server CA", root)
 	dns := []string{"openbao", "openbao.prt-openbao.svc", kindidentity.OpenBaoServerName}

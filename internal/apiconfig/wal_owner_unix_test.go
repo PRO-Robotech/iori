@@ -11,7 +11,7 @@ import (
 )
 
 func TestWALRejectsLegacyDirectKindBackend(t *testing.T) {
-	directory := t.TempDir()
+	directory := protectedFixtureDir(t)
 	raw := `{
 		"version": 1, "installationId": "iori-mvp", "profile": "kind-single-node", "timeout": "3s",
 		"callerUri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api",
