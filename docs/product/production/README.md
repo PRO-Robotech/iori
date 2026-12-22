@@ -10,7 +10,7 @@
 |---|---|
 | Пользовательская приёмка | [Матрица CLI, UI, интеграций и отказов](acceptance-matrix.md) |
 | Актуальные требования владельца | [Установка, состав Pod, доверие, CLI и условия личной приёмки](owner-requirements.md) |
-| Действующая цель | [Промт production v1](../../prompts/production-v1-goal.md) |
+| Действующая цель | [Промт production v1](../../prompts/production-v1-goal.md) · [Ход работ и проверки](production-progress.md) |
 | Целевая архитектура | [Границы и потоки](target-architecture.md) · [Схема](target-architecture.svg) · [Исходник](target-architecture.drawio) |
 | Переход | [Изменения по компонентам и этапы П0–П9](architecture-transition.md) |
 | HTTPS приложений, проект контракта | [Частный CA проекта, Let’s Encrypt и привязка к SA](application-https.md) · [Схема выбора](managed-https-v1.schema.json) |
