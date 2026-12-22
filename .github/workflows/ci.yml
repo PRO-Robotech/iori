@@ -5,7 +5,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, codex/iori-dockerhub-044eca45]
+    branches: [main, codex/iori-dockerhub-e67ff76b]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         shell: bash
     env:
       # A publication commit supplies the workflow. The release embeds the earlier source SHA.
-      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-044eca45' && '044eca450142dfdcb33ee467eb39ee658f66bc2e' || github.sha }}
+      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-e67ff76b' && 'e67ff76b5689c4bd5b47fe7eea429c7f3a1635b3' || github.sha }}
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -34,7 +34,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: .ci-inputs
-          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/
+            /deploy/platform/helm/
+            /docs/deployment/openbao-kind-v86.md
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
@@ -77,6 +81,10 @@ jobs:
           done
 
           cmp -- "$work/first.tar.gz" "$work/second.tar.gz"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/codex/iori-dockerhub-e67ff76b ]]; then
+            cmp -- "$work/first/docs/deployment/openbao-kind.md" .ci-inputs/docs/deployment/openbao-kind-v86.md
+            diff -r -- "$work/first/deploy/platform/helm" .ci-inputs/deploy/platform/helm
+          fi
           IORI_CLI_BIN="$work/first/bin/iori" go test -mod=readonly -count=1 -race -v \
             -run '^TestCompiledCLILoginThroughPortal$' ./internal/cliportal | tee "$work/portal-test.log"
           grep -q '^--- PASS: TestCompiledCLILoginThroughPortal ' "$work/portal-test.log"
@@ -103,17 +111,17 @@ jobs:
           if-no-files-found: error
 
   dockerhub:
-    name: Publish seven verified Iori images including the launcher
+    name: Publish eight verified Iori images including the launcher and Notes
     needs: verify
     if: >-
       github.repository == 'PRO-Robotech/iori' &&
       github.event_name == 'push' && !github.event.deleted &&
-      github.ref == 'refs/heads/codex/iori-dockerhub-044eca45'
+      github.ref == 'refs/heads/codex/iori-dockerhub-e67ff76b'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    concurrency: dockerhub-iori-044eca45
+    concurrency: dockerhub-iori-e67ff76b
     env:
-      SOURCE_REVISION: 044eca450142dfdcb33ee467eb39ee658f66bc2e
+      SOURCE_REVISION: e67ff76b5689c4bd5b47fe7eea429c7f3a1635b3
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -144,7 +152,7 @@ jobs:
           VERIFIED_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
-          test "$VERIFIED_SHA256" = 61837a1519d2138fe0257d1105553f61e74d77d5babd0790d28c472eba6a6fc3
+          test "$VERIFIED_SHA256" = 48878d665248a47835ef4815fb2bf9320b2a786198a3c5de5a2ced69f210948d
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           epoch=$(git show -s --format=%ct "$SOURCE_REVISION")
           bundle="$RUNNER_TEMP/components"
@@ -153,7 +161,7 @@ jobs:
           checksum=$(tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -C "$bundle" -cf - . |
             gzip -n | sha256sum)
           test "${checksum%% *}" = "$VERIFIED_SHA256"
-      - name: Test the publisher offline and check all seven pinned layouts
+      - name: Test the publisher offline and check all eight pinned layouts
         run: |
           python3 -IB .github/scripts/test-publish-dockerhub.py "$RUNNER_TEMP/components/oci"
           python3 -IB .github/scripts/publish-dockerhub.py "$RUNNER_TEMP/components/oci"
@@ -194,6 +202,6 @@ jobs:
           done < "$RUNNER_TEMP/images.txt"
           python3 -IB .github/scripts/publish-dockerhub.py "$scratch/oci" | diff -u "$RUNNER_TEMP/images.txt" -
           {
-            echo '### Docker Hub · Iori 044eca45 · linux/amd64'
+            echo '### Docker Hub · Iori e67ff76b · linux/amd64'
             sed 's/^/- /' "$RUNNER_TEMP/images.txt"
           } >> "$GITHUB_STEP_SUMMARY"
