@@ -290,14 +290,8 @@ func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTP
 			return ManagedHTTPSObservation{}, err
 		}
 	}
-	for object, before := range stamps {
-		after, err := o.read(ctx, credential, managedHTTPSIdentity{resource: object, uid: before.uid})
-		if err != nil {
-			return ManagedHTTPSObservation{}, err
-		}
-		if before != after.stamp {
-			return ManagedHTTPSObservation{}, fmt.Errorf("%w: %s changed during probe", ErrManagedHTTPSPending, object.kind)
-		}
+	if err := o.confirmRouteStamps(ctx, credential, stamps); err != nil {
+		return ManagedHTTPSObservation{}, err
 	}
 	if ctx.Err() != nil {
 		return ManagedHTTPSObservation{}, unavailable(ctx)
@@ -333,6 +327,21 @@ func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTP
 		return ManagedHTTPSObservation{}, fmt.Errorf("%w: serving certificate expired during observation", ErrManagedHTTPSPending)
 	}
 	return observation, nil
+}
+
+func (o *ManagedHTTPSObserver) confirmRouteStamps(ctx context.Context, credential string,
+	stamps map[routeReferenceResource]routeReferenceStamp,
+) error {
+	for object, before := range stamps {
+		after, err := o.read(ctx, credential, managedHTTPSIdentity{resource: object, uid: before.uid})
+		if err != nil {
+			return err
+		}
+		if before != after.stamp {
+			return fmt.Errorf("%w: %s changed during verification", ErrManagedHTTPSPending, object.kind)
+		}
+	}
+	return nil
 }
 
 func (o *ManagedHTTPSObserver) readWorkload(ctx context.Context, token string, p *ManagedHTTPSRoute) (map[routeReferenceResource]routeReferenceStamp, error) {

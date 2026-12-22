@@ -12,9 +12,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/issuercontrol"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/managedroute"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -31,6 +33,7 @@ type managedHTTPSSelection struct {
 	plan      *kubeobserve.ManagedHTTPSRoute
 	policy    *ioriv1.TrustedBuildState
 	issuer    *ioriv1.ManagedHTTPSIssuerStatus
+	issuance  *ioriv1.ManagedHTTPSIssuance
 }
 
 func (a *managedHTTPSAuthority) admittedRoute(ctx context.Context, attempt kubeobserve.ManagedHTTPSCreateAttempt) (*kubeobserve.ManagedHTTPSRoute, error) {
@@ -97,6 +100,53 @@ func (a *managedHTTPSAuthority) selectionRequest(ctx context.Context, scope owne
 func (a *managedHTTPSAuthority) resolve(ctx context.Context, scope ownercontrol.Scope,
 	component string, version kubeobserve.ManagedHTTPSRevision,
 ) (managedHTTPSSelection, error) {
+	return a.resolveWithCheck(ctx, scope, component, version, nil)
+}
+
+// Certificate issuance is independent of the writer's dispatch. Pin the
+// completed Issuer receipt and run all Kubernetes reads between two fresh
+// reads of the same live assignment, including on automatic renewal.
+func (a *managedHTTPSAuthority) checkCertificate(ctx context.Context, address kubeobserve.RouteReferenceAddress,
+	version kubeobserve.ManagedHTTPSRevision, issuerUID string, inspect func(*kubeobserve.ManagedHTTPSRoute) error,
+) error {
+	scope := ownercontrol.Scope{InstallationID: a.lookup.key.InstallationID, ControllerID: a.lookup.controller, Target: a.lookup.target,
+		Address: fenceproof.Address(address)}
+	ctx = controllertarget.WithManagedHTTPSReadRetries(ctx, address.EnvironmentID)
+	_, err := a.resolveWithCheck(ctx, scope, a.lookup.component, version, func(bound managedHTTPSSelection) error {
+		if inspect == nil || issuerUID == "" || bound.issuer.GetIssuerUid() != issuerUID || !bound.permitsCertificate(version) {
+			return workloadfence.ErrStale
+		}
+		return inspect(bound.plan)
+	})
+	return err
+}
+
+// Rebuild the canonical API assignment from the independently observed
+// installation and native workload. A matching issuer status alone does
+// not authorize a certificate or a renewal.
+func (b managedHTTPSSelection) permitsCertificate(version kubeobserve.ManagedHTTPSRevision) bool {
+	grant := b.issuance
+	if grant == nil || b.plan == nil || len(grant.ProtoReflect().GetUnknown()) != 0 ||
+		grant.GetIssuerUid() == "" || grant.GetIssuerUid() != b.issuer.GetIssuerUid() {
+		return false
+	}
+	profile, target := b.plan.IssuerProfile(), b.plan.IssuerTarget()
+	addr := target.Address
+	name := managedroute.Name(profile.InstallationID, profile.ClusterID, addr.AccountID, addr.ProjectID, addr.ApplicationID, addr.EnvironmentID, target.ComponentID)
+	if grant.GetRouteName() != name {
+		return false
+	}
+	intent := issuercontrol.AssignmentIntent{
+		Ref:            issuercontrol.AssignmentRef{ID: grant.GetAssignmentId(), Digest: grant.GetAssignmentDigest()},
+		InstallationID: profile.InstallationID, ClusterID: profile.ClusterID,
+		Target: target, Revision: version, SpecDigest: b.selection.specDigest, Action: issuercontrol.AssignmentEnsure,
+	}
+	return intent.Validate() == nil
+}
+
+func (a *managedHTTPSAuthority) resolveWithCheck(ctx context.Context, scope ownercontrol.Scope,
+	component string, version kubeobserve.ManagedHTTPSRevision, inspect func(managedHTTPSSelection) error,
+) (managedHTTPSSelection, error) {
 	request, err := a.selectionRequest(ctx, scope, component, version)
 	if err != nil {
 		return managedHTTPSSelection{}, err
@@ -109,6 +159,11 @@ func (a *managedHTTPSAuthority) resolve(ctx context.Context, scope ownercontrol.
 	bound, err := a.observeOpen(ctx, request, opening)
 	if err != nil {
 		return managedHTTPSSelection{}, err
+	}
+	if inspect != nil {
+		if err := inspect(bound); err != nil {
+			return managedHTTPSSelection{}, err
+		}
 	}
 	closing, err := a.lookup.readDeploymentTarget(ctx, request.query)
 	if err != nil {
@@ -198,7 +253,8 @@ func (a *managedHTTPSAuthority) observeOpen(ctx context.Context, request managed
 	if issuer != nil && !matchesManagedIssuer(issuer, selected, request.pair) {
 		return managedHTTPSSelection{}, workloadfence.ErrStale
 	}
-	return managedHTTPSSelection{selection: selected, plan: plan, policy: policy, issuer: proto.CloneOf(issuer)}, nil
+	return managedHTTPSSelection{selection: selected, plan: plan, policy: policy, issuer: proto.CloneOf(issuer),
+		issuance: proto.CloneOf(target.GetManagedHttpsIssuance())}, nil
 }
 
 func matchesManagedIssuer(issuer *ioriv1.ManagedHTTPSIssuerStatus, selected directDeploymentSelection, pair workloadfence.Pair) bool {
@@ -222,7 +278,8 @@ func (a *managedHTTPSAuthority) confirmSelection(ctx context.Context, request ma
 		return workloadfence.ErrStale
 	}
 	confirmedPolicy, err := controllertarget.ManagedHTTPSBasePolicy(target, request.pair)
-	if err != nil || !proto.Equal(confirmedPolicy, bound.policy) || !proto.Equal(target.GetManagedHttpsIssuer(), bound.issuer) {
+	if err != nil || !proto.Equal(confirmedPolicy, bound.policy) || !proto.Equal(target.GetManagedHttpsIssuer(), bound.issuer) ||
+		!proto.Equal(target.GetManagedHttpsIssuance(), bound.issuance) {
 		return workloadfence.ErrStale
 	}
 	return ctx.Err()
@@ -254,7 +311,7 @@ func (a *managedHTTPSAuthority) planFromDeclaration(selected directDeploymentSel
 	if err != nil {
 		return nil, err
 	}
-	if component.GetKind() != "web" || component.GetRoute() != nil || component.GetSuspended() {
+	if !managedroute.Automatic(component) || component.GetSuspended() {
 		return nil, workloadfence.ErrDenied
 	}
 	address := selected.plan.Scope.Address

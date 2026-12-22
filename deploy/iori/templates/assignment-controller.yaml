@@ -790,6 +790,37 @@ webhooks:
       - {operations: [CREATE], apiGroups: [gateway.envoyproxy.io], apiVersions: ["*"], resources: [envoyproxies], scope: Namespaced}
       - {operations: [CREATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [gateways], scope: Namespaced}
       - {operations: [CREATE, UPDATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [httproutes], scope: Namespaced}
+  - name: managed-https-request.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate/managed-https-request
+        port: 443
+    matchConditions:
+      - name: reserved-route-certificate-request
+        expression: >-
+          (has(object.spec) && has(object.spec.issuerRef) && has(object.spec.issuerRef.name) &&
+           object.spec.issuerRef.name.startsWith('bao-iori-web-')) ||
+          (has(object.metadata.name) && object.metadata.name.startsWith('iori-web-')) ||
+          (has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(ref,
+           ref.apiVersion.startsWith('cert-manager.io/') && ref.kind == 'Certificate' &&
+           ref.name.startsWith('iori-web-')))
+      - name: create-or-first-approval
+        expression: >-
+          request.operation == 'CREATE' ||
+          (has(object.status) && has(object.status.conditions) &&
+           object.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True') &&
+           !(oldObject != null && has(oldObject.status) && has(oldObject.status.conditions) &&
+             oldObject.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True')))
+    rules:
+      - {operations: [CREATE], apiGroups: [cert-manager.io], apiVersions: ["*"], resources: [certificaterequests], scope: Namespaced}
+      - {operations: [UPDATE], apiGroups: [cert-manager.io], apiVersions: ["*"], resources: [certificaterequests/status], scope: Namespaced}
   {{- end }}
   {{- if $prepareDeliveryMaterial }}
   {{- $deploymentPod := "has(%[1]s.spec.serviceAccountName) && %[1]s.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$') && has(%[1]s.metadata.ownerReferences) && %[1]s.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')" }}

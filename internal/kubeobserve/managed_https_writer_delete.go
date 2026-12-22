@@ -40,11 +40,11 @@ func (w *ManagedHTTPSWriter) Delete(ctx context.Context, plan *ManagedHTTPSRoute
 	if receipt == nil {
 		return nil // This journal has never authorized a route with this name.
 	}
-	binding, _, err := w.receiptDigests(plan)
+	binding, _, err := w.reader.receiptDigests(plan)
 	if err != nil {
 		return err
 	}
-	if receipt.Binding != binding || (receipt.Version != version && !version.advances(receipt.Version)) {
+	if !receipt.matchesRoute(plan.target.Address, binding) || (receipt.Version != version && !version.advances(receipt.Version)) {
 		return fmt.Errorf("%w: stale retirement or route lifetime", ErrManagedHTTPSMismatch)
 	}
 	if receipt.Retired {
@@ -62,6 +62,7 @@ func (w *ManagedHTTPSWriter) Delete(ctx context.Context, plan *ManagedHTTPSRoute
 		}
 		return checkRetirement(ctx)
 	}
+	receipt.Schema, receipt.Address = 2, plan.target.Address
 	receipt.Version, receipt.Retiring = version, true
 	if err := w.config.Receipts.save(plan.name, receipt); err != nil {
 		return err

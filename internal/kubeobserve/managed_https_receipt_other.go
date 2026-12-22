@@ -7,6 +7,6 @@ package kubeobserve
 
 import "os"
 
-func lockManagedHTTPSReceipt(*os.File, string) (func(), error) {
+func lockManagedHTTPSReceipt(*os.File, string, bool) (func(), error) {
 	return nil, ErrManagedHTTPSReceipt
 }

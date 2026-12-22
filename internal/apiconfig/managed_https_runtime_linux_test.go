@@ -85,8 +85,10 @@ func TestManagedHTTPSRuntimeMountsOnServerTLSWithOptIn(t *testing.T) {
 	if err != nil || f.workload.managedHTTPS() != nil {
 		t.Fatalf("ordinary listener lost its optional behavior: %v", err)
 	}
-	if got := managedHTTPSFixtureReview(t, server, nativeadmission.ManagedHTTPSCreatePath, []byte("{}")).Code; got != http.StatusNotFound {
-		t.Fatalf("disabled managed HTTPS mount returned status %d", got)
+	for _, path := range []string{nativeadmission.ManagedHTTPSCreatePath, nativeadmission.ManagedHTTPSRequestPath} {
+		if got := managedHTTPSFixtureReview(t, server, path, []byte("{}")).Code; got != http.StatusNotFound {
+			t.Fatalf("disabled managed HTTPS mount %s returned status %d", path, got)
+		}
 	}
 	config.ManagedHTTPS = enrolled
 	server, err = f.workload.openNativeWorkloadAdmission(f.config, nil)
@@ -98,6 +100,7 @@ func TestManagedHTTPSRuntimeMountsOnServerTLSWithOptIn(t *testing.T) {
 	}
 	for _, path := range []string{
 		nativeadmission.ManagedHTTPSCreatePath,
+		nativeadmission.ManagedHTTPSRequestPath,
 		nativeadmission.NativeCreatePath,
 		nativeadmission.NativeUpdatePath,
 	} {
@@ -401,7 +404,7 @@ func newManagedHTTPSRuntimeFixture(t *testing.T) *managedHTTPSRuntimeFixture {
 func newManagedHTTPSRuntimePortFixture(t *testing.T, port int32) *managedHTTPSRuntimeFixture {
 	t.Helper()
 	const environment, application = "ien-0123456789abcdefg", "iap-0123456789abcdefg"
-	address := fenceproof.Address{AccountID: "acc0123456789abcdefg", ProjectID: "project", ApplicationID: application, EnvironmentID: environment}
+	address := fenceproof.Address{AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg", ApplicationID: application, EnvironmentID: environment}
 	scope := ownercontrol.Scope{InstallationID: "installation", ControllerID: "controller", Address: address,
 		Target: store.FenceTarget{Kind: "workloads", TargetID: "ordinary-workloads"}}
 	_, digest, _ := store.CanonicalFenceTargets([]store.FenceTarget{scope.Target})

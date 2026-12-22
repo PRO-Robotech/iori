@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/issuercontrol"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/managedroute"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -87,7 +88,7 @@ func (a *managedIssuerAuthority) desired(ctx context.Context, slot store.Managed
 	if err != nil {
 		return nil, err
 	}
-	automatic := component.GetKind() == "web" && component.GetRoute() == nil
+	automatic := managedroute.Automatic(component)
 	if automatic && component.GetSuspended() || !automatic && (previous == nil || original.Action == issuercontrol.AssignmentRetire) {
 		return nil, nil
 	}

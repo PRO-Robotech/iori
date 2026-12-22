@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/issuercontrol"
+	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -252,11 +254,15 @@ func (a *managedIssuerAuthority) Report(ctx context.Context, result issuercontro
 }
 
 // lookup never requests an effect. The API returns a UID only for the exact
-// workload lifetime reported by the issuer and currently assigned for reading.
-func (a *managedIssuerAuthority) lookup(ctx context.Context, state store.AssignmentState) (*ioriv1.ManagedHTTPSIssuerStatus, error) {
+// active workload lifetime reported by the issuer, before withdrawal begins.
+func (a *managedIssuerAuthority) lookup(ctx context.Context, state store.AssignmentState) (*service.ManagedIssuerRead, error) {
 	pin := a.projection.config.Installation
-	active := state.Latest
-	if active == nil || state.Current == nil || active.ControllerSubjectID != pin.ControllerSubjectID ||
+	active, latest := state.Active, state.Latest
+	if active == nil || latest == nil || state.Current == nil || active.ActivatedAt == nil || latest.ActivatedAt == nil ||
+		active.Generation != latest.Generation || active.ControllerSubjectID != latest.ControllerSubjectID ||
+		active.ControllerHomeAccountID != latest.ControllerHomeAccountID ||
+		active.TargetsDigest != latest.TargetsDigest || !slices.Equal(active.Targets, latest.Targets) ||
+		active.ControllerSubjectID != pin.ControllerSubjectID ||
 		active.ControllerHomeAccountID != pin.ControllerHomeAccountID || state.Address.AccountID == pin.ControllerHomeAccountID ||
 		len(active.Targets) != 1 || active.Targets[0] != (store.FenceTarget{Kind: "workloads", TargetID: pin.TargetID}) {
 		return nil, nil
@@ -278,9 +284,24 @@ func (a *managedIssuerAuthority) lookup(ctx context.Context, state store.Assignm
 	if err != nil {
 		return nil, err
 	}
-	return &ioriv1.ManagedHTTPSIssuerStatus{
-		ComponentId: slot.ComponentID, ClusterId: intent.ClusterID, NamespaceUid: intent.Target.Deployment.NamespaceUID,
-		DeploymentUid: record.DeploymentUID, ServiceAccountUid: string(intent.Target.ServiceAccountUID), IssuerUid: record.IssuerUID,
-		Generation: record.Generation, Revision: record.Revision, SpecDigest: record.SpecDigest, ProtectedTargetsDigest: record.TargetsDigest,
+	// Read the deletion intent after the issuer receipt. A prepared withdrawal
+	// stops issuance while the issuer controller still owns the current receipt.
+	deletion, err := a.repo.ReadEnvironmentDeletionIntent(ctx, slot.Address)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if deletion != nil {
+		return nil, nil
+	}
+	return &service.ManagedIssuerRead{
+		InstallationID: slot.InstallationID, AssignmentID: intent.Ref.ID, AssignmentDigest: intent.Ref.Digest,
+		Status: &ioriv1.ManagedHTTPSIssuerStatus{
+			ComponentId: slot.ComponentID, ClusterId: intent.ClusterID, NamespaceUid: intent.Target.Deployment.NamespaceUID,
+			DeploymentUid: record.DeploymentUID, ServiceAccountUid: string(intent.Target.ServiceAccountUID), IssuerUid: record.IssuerUID,
+			Generation: record.Generation, Revision: record.Revision, SpecDigest: record.SpecDigest, ProtectedTargetsDigest: record.TargetsDigest,
+		},
 	}, nil
 }

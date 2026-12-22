@@ -399,6 +399,13 @@ V82_BUILD_REGISTRY_SHA256 = {
     **V81_BUILD_REGISTRY_SHA256,
     KIND_PKI_INVENTORY: "b3636041a58c6114f50f893f997b78200e6bab2cef66601df451cb784c99ab10",
 }
+V84_BUILD_REGISTRY_SHA256 = {
+    **V82_BUILD_REGISTRY_SHA256,
+    "deploy/iori/templates/assignment-controller.yaml": "c38170a1fe953019791b1269cb59ec95b7e89b0288a481728f2175b04a6bdd66",
+    "deploy/iori/tests/accept_openbao_kind.py": "8ac6e142b97170218ce022dcbdcb381cd1a7052f69ccf25b0c3d98eceb087af0",
+    "deploy/iori/tests/controller_installation_workload.py": "25d48339ab6f93f2808f4711b05c762db93c7583431e10b16e4fb9558aa83351",
+    "deploy/iori/tests/test_accept_openbao_kind.py": "5f047f7a75b0810c4e3aaf14025dde8a86a7abfaa367a79274d9a7b2eccde577",
+}
 KIND_BUILD_REGISTRY_SHA256 = {
     59: V59_BUILD_REGISTRY_SHA256,
     60: V59_BUILD_REGISTRY_SHA256,
@@ -425,6 +432,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     81: V81_BUILD_REGISTRY_SHA256,
     82: V82_BUILD_REGISTRY_SHA256,
     83: V82_BUILD_REGISTRY_SHA256,
+    84: V84_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -496,6 +504,7 @@ KANAME_NATIVE_RELEASES = {
     81: (V81_KANAME_NATIVE_DIGEST, V81_KANAME_NATIVE_INPUT_SHA256),
     82: (V82_KANAME_NATIVE_DIGEST, V82_KANAME_NATIVE_INPUT_SHA256),
     83: (V82_KANAME_NATIVE_DIGEST, V82_KANAME_NATIVE_INPUT_SHA256),
+    84: (V82_KANAME_NATIVE_DIGEST, V82_KANAME_NATIVE_INPUT_SHA256),
 }
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
@@ -531,6 +540,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     81: "a04c1e4bf8ab34c32d66be3c8ecc213263f91cabd02ed1b8496ec02c451bf759",
     82: "8b50d9962f73165471165fa2656f138e1ef7dee37a6e17a39bbd4a0d5c7dc5f2",
     83: "8b50d9962f73165471165fa2656f138e1ef7dee37a6e17a39bbd4a0d5c7dc5f2",
+    84: "8b50d9962f73165471165fa2656f138e1ef7dee37a6e17a39bbd4a0d5c7dc5f2",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -546,6 +556,7 @@ PLATFORM_INSTALLATIONS_SHA256 = {
     81: "c16f4a02146cecbfbeb58a9f25d3652729d771ac42743b29723e7c9d1b187086",
     82: "149b70c1ae14356dc606cbf01512706511006437a150134e709bca9b7f8805df",
     83: "149b70c1ae14356dc606cbf01512706511006437a150134e709bca9b7f8805df",
+    84: "149b70c1ae14356dc606cbf01512706511006437a150134e709bca9b7f8805df",
 }
 V78_HELPER_SHA256 = "82f48eb2e4a0b98369c5d1fe8b9ceced4b4f417efc527877bd06af7f67405ac0"
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
@@ -715,9 +726,14 @@ V83_PLATFORM_CHARTS = {
     **V82_PLATFORM_CHARTS,
     UNIFIED_IORI_CHART: "1beb3a229632cf3f28973c6b27597693f9160fbaeeae58dd5e452717ee9dba64",
 }
+V84_PLATFORM_CHARTS = {
+    **V83_PLATFORM_CHARTS,
+    UNIFIED_IORI_CHART: "bd328ce4a11296293018dd9603ca1665414b3af7d27dca6c026de571022a581d",
+}
 VAULT_PROJECTION_JOURNAL_SHA256 = {
     82: "b25c7049a047246362be7d7c1153c6c076f6df4bb5aa8017655e41dcd1f93824",
     83: "1db988221611c2f69c5afc225c3f23984b348bc497e61f06a42489c902c9a29e",
+    84: "1db988221611c2f69c5afc225c3f23984b348bc497e61f06a42489c902c9a29e",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -744,6 +760,7 @@ PLATFORM_CHARTS_SHA256 = {
     81: V81_PLATFORM_CHARTS,
     82: V82_PLATFORM_CHARTS,
     83: V83_PLATFORM_CHARTS,
+    84: V84_PLATFORM_CHARTS,
 }
 V62_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
@@ -793,6 +810,7 @@ DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     81: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
     82: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
     83: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    84: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
 }
 V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
@@ -832,6 +850,7 @@ OPENBAO_BINDING_LEASE_SQL_SHA256 = {
     81: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     82: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     83: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
+    84: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
@@ -1295,7 +1314,7 @@ def kind_runbook(document, revision, components, version):
                           if re.match(r"[ \t]*python3[ \t]+.*deploy/iori/tests/accept_openbao_kind\.py", line)]
             expected = [entry + " --scenario all"]
             # The first v83 archives predate the read-only image check.
-            if version >= 83 and any("--scenario platform-images" in line for line in acceptance):
+            if version >= 84 or (version == 83 and any("--scenario platform-images" in line for line in acceptance)):
                 preflight = entry + " --scenario platform-images"
                 if preflight not in acceptance or not body.index(commands[-1]) < body.index(preflight) < body.index(checks[0]):
                     raise ValueError("verify running Kind images after install and before Helm tests")

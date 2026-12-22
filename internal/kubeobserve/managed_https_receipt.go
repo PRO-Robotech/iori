@@ -38,7 +38,10 @@ func (r ManagedHTTPSRevision) advances(previous ManagedHTTPSRevision) bool {
 }
 
 type managedHTTPSReceipt struct {
-	Schema       int                          `json:"schema"`
+	Schema int `json:"schema"`
+	// Resolve renewals from the protected route receipt, never from a
+	// namespace, owner label or project supplied by the requester.
+	Address      RouteReferenceAddress        `json:"address,omitzero"`
 	Binding      string                       `json:"binding"`
 	Version      ManagedHTTPSRevision         `json:"version"`
 	ManifestHash string                       `json:"manifestHash"`
@@ -61,8 +64,28 @@ type managedHTTPSClaim struct {
 	Updates           []json.RawMessage    `json:"updates,omitempty"`
 }
 
+// A schema 1 receipt can only be upgraded under an independent assignment.
+// Its binding already commits to the canonical route name, deployment and SA.
+// Never recover an address from a CertificateRequest.
+func (r managedHTTPSReceipt) matchesRoute(address RouteReferenceAddress, binding string) bool {
+	return r.Binding == binding && (r.Schema == 1 || r.Address == address)
+}
+
 func (r managedHTTPSReceipt) valid() bool {
-	if r.Schema != 1 || !validWorkloadMarker(r.Binding, "sha256:") || !r.Version.valid() ||
+	switch r.Schema {
+	case 1:
+		if r.Address != (RouteReferenceAddress{}) {
+			return false
+		}
+	case 2:
+		if !nameform.OK(r.Address.AccountID) || !jwsv1.ValidID(r.Address.ProjectID) ||
+			!jwsv1.ValidApplicationID(r.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(r.Address.EnvironmentID) {
+			return false
+		}
+	default:
+		return false
+	}
+	if !validWorkloadMarker(r.Binding, "sha256:") || !r.Version.valid() ||
 		!validWorkloadMarker(r.ManifestHash, "sha256:") || !routeReferenceUID(r.IssuerUID) ||
 		r.Resources == nil || (r.Retired && (!r.Retiring || len(r.Resources) != 0)) {
 		return false
@@ -145,6 +168,10 @@ func (j *ManagedHTTPSReceipts) openDirectory() (*os.File, error) {
 }
 
 func (j *ManagedHTTPSReceipts) lock(key string) (func(), error) {
+	return j.lockRoute(key, true)
+}
+
+func (j *ManagedHTTPSReceipts) lockRoute(key string, create bool) (func(), error) {
 	if j == nil || !nameform.OK(key) {
 		return nil, ErrInvalidConfig
 	}
@@ -153,7 +180,7 @@ func (j *ManagedHTTPSReceipts) lock(key string) (func(), error) {
 		return nil, err
 	}
 	defer dir.Close()
-	release, err := lockManagedHTTPSReceipt(dir, "."+key+".lock")
+	release, err := lockManagedHTTPSReceipt(dir, "."+key+".lock", create)
 	if err != nil {
 		return nil, ErrManagedHTTPSReceipt
 	}
@@ -191,7 +218,7 @@ func (j *ManagedHTTPSReceipts) load(key string) (*managedHTTPSReceipt, error) {
 }
 
 func (j *ManagedHTTPSReceipts) save(key string, receipt *managedHTTPSReceipt) error {
-	if receipt == nil || !receipt.valid() {
+	if receipt == nil || receipt.Schema != 2 || !receipt.valid() {
 		return ErrManagedHTTPSReceipt
 	}
 	dir, err := j.openDirectory()

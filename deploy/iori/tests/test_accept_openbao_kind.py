@@ -137,7 +137,7 @@ class AdmissionTransportTest(unittest.TestCase):
             ("ValidatingWebhookConfiguration", ["/validate", "/validate/native-create",
                                                   "/validate/native-update", "/validate/native-material-create",
                                                   "/validate/native-job", "/validate/native-job-pod",
-                                                  "/validate/managed-https-create"]),
+                                                  "/validate/managed-https-create", "/validate/managed-https-request"]),
         ):
             self.configs.append({
                 "kind": kind, "metadata": {"name": self.name, "annotations": {
@@ -147,7 +147,7 @@ class AdmissionTransportTest(unittest.TestCase):
                     "caBundle": base64.b64encode(self.root.encode()).decode()}} for path in paths],
             })
 
-        self.managed = self.configs[1]["webhooks"][-1]
+        self.managed, self.managed_request = self.configs[1]["webhooks"][-2:]
         self.managed.update({
             "name": "managed-https-create.iori.pro-robotech.io", "admissionReviewVersions": ["v1"],
             "sideEffects": "NoneOnDryRun", "matchPolicy": "Exact", "timeoutSeconds": 5,
@@ -166,6 +166,14 @@ class AdmissionTransportTest(unittest.TestCase):
                     ("gateway.networking.k8s.io", "gateways", False), ("gateway.networking.k8s.io", "httproutes", True),
                 )
             ],
+        })
+        self.managed_request.update({
+            "name": "managed-https-request.iori.pro-robotech.io", "admissionReviewVersions": ["v1"],
+            "sideEffects": "None", "matchPolicy": "Exact", "timeoutSeconds": 5,
+            "namespaceSelector": {}, "objectSelector": {},
+            "matchConditions": [{"name": name, "expression": expression}
+                                for name, expression in acceptance.MANAGED_HTTPS_REQUEST_ADMISSION_CONDITIONS],
+            "rules": deepcopy(acceptance.MANAGED_HTTPS_REQUEST_ADMISSION_RULES),
         })
 
     def test_managed_https_route_requires_exact_rules_and_selector(self):
@@ -191,15 +199,44 @@ class AdmissionTransportTest(unittest.TestCase):
             lambda hook: hook["rules"][-1].update(resources=["gateways"]),
         ):
             altered = deepcopy(self.configs)
-            mutate(altered[1]["webhooks"][-1])
+            mutate(altered[1]["webhooks"][-2])
             with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "pinned CREATE and UPDATE rules"):
                 acceptance.verify_admission_bundles(altered, self.root)
 
-    def test_managed_https_route_must_be_registered_on_validating_webhook(self):
-        altered = deepcopy(self.configs)
-        altered[0]["webhooks"].append(altered[1]["webhooks"].pop())
-        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
-            acceptance.verify_admission_bundles(altered, self.root)
+    def test_managed_https_request_requires_reserved_scope_and_first_approval(self):
+        acceptance.verify_admission_bundles(self.configs, self.root)
+        reserved, approval = self.managed_request["matchConditions"]
+        for mutate in (
+            lambda hook: hook.update(name="foreign.iori.pro-robotech.io"),
+            lambda hook: hook.update(admissionReviewVersions=["v1beta1"]),
+            lambda hook: hook.update(sideEffects="NoneOnDryRun"),
+            lambda hook: hook.update(matchPolicy="Equivalent"),
+            lambda hook: hook.update(timeoutSeconds=6),
+            lambda hook: hook.update(namespaceSelector={"matchLabels": {"skip": "true"}}),
+            lambda hook: hook.update(objectSelector={"matchLabels": {"skip": "true"}}),
+            lambda hook: hook["matchConditions"][0].update(expression="true"),
+            lambda hook: hook["matchConditions"][0].update(expression=reserved["expression"].replace(
+                "ref.name.startsWith('iori-web-')", "false")),
+            lambda hook: hook["matchConditions"][1].update(expression=approval["expression"].replace(
+                "oldObject.status.conditions.exists(", "object.status.conditions.exists(")),
+            lambda hook: hook["matchConditions"].pop(),
+            lambda hook: hook["rules"][0].update(apiVersions=["v1"]),
+            lambda hook: hook["rules"][1].update(apiVersions=["v1"]),
+            lambda hook: hook["rules"][1].update(resources=["certificaterequests/*"]),
+            lambda hook: hook["rules"][0].update(operations=["CREATE", "UPDATE"]),
+            lambda hook: hook["rules"].pop(),
+        ):
+            altered = deepcopy(self.configs)
+            mutate(altered[1]["webhooks"][-1])
+            with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "CREATE and first approval"):
+                acceptance.verify_admission_bundles(altered, self.root)
+
+    def test_managed_https_routes_must_be_registered_on_validating_webhook(self):
+        for index in (-2, -1):
+            altered = deepcopy(self.configs)
+            altered[0]["webhooks"].append(altered[1]["webhooks"].pop(index))
+            with self.subTest(index=index), self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
+                acceptance.verify_admission_bundles(altered, self.root)
 
     def test_native_cnpg_ingress_requires_the_exact_webhook_exclusion(self):
         with self.assertRaises(acceptance.AcceptanceFailure):

@@ -6,6 +6,7 @@ package controllertarget
 import (
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/managedroute"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -14,14 +15,10 @@ import (
 // The ordinary installation admits base workloads outside policy transitions.
 // Match both the active policy and the admission stored on the open fence.
 func ManagedHTTPSBasePolicy(target *ioriv1.ControllerTarget, pair workloadfence.Pair) (*ioriv1.TrustedBuildState, error) {
-	policy := target.GetTrustedBuildState()
-	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
-		policy.GetAssignmentGeneration() != pair.Generation || policy.GetGeneration() < 0 || policy.GetTransitionOpen() ||
-		policy.GetTransition() != nil || target.GetActiveTrustedBuildBarrier() != nil || policy.GetPolicyId() != "" ||
-		policy.GetPolicyRevision() != "" || policy.GetPolicyDigest() != "" || len(policy.GetRequiredPlatforms()) == 0 {
+	if !managedroute.BasePolicy(target, pair.Generation) {
 		return nil, workloadfence.ErrDenied
 	}
-	return policy, nil
+	return target.GetTrustedBuildState(), nil
 }
 
 // ManagedHTTPSComponent checks the exact accepted declaration before the API

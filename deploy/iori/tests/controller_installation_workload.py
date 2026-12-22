@@ -10,6 +10,7 @@ import unittest
 
 import yaml
 
+from accept_openbao_kind import verify_managed_https_request_admission_route
 import controller_issued as issued
 import proxy as fixture
 
@@ -276,6 +277,12 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertIn("object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$')", condition["expression"])
         self.assertNotIn("objectSelector", managed)
         self.assertNotIn("namespaceSelector", managed)
+        request_hook, = [hook for hook in webhooks if hook["name"] == "managed-https-request.iori.pro-robotech.io"]
+        verify_managed_https_request_admission_route(request_hook)
+        self.assertEqual(request_hook["failurePolicy"], "Fail")
+        self.assertEqual(request_hook["clientConfig"], {
+            "service": {"name": NATIVE_SERVICE, "namespace": NAMESPACE, "port": 443, "path": "/validate/managed-https-request"},
+        })
         self.assertEqual(rendered["ClusterRoleBinding"]["subjects"], [{
             "kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE,
         }])
@@ -288,6 +295,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(by_resource["discovery.k8s.io", "endpointslices"]["verbs"], ["list", "watch"])
         self.assertEqual(by_resource["cert-manager.io", "issuers"]["verbs"], ["get"])
         self.assertEqual(by_resource["cert-manager.io", "certificaterequests"]["verbs"], ["get"])
+        self.assertNotIn(("cert-manager.io", "certificaterequests/status"), by_resource)
         self.assertNotIn(("", "secrets"), by_resource)
         pod = rendered["Deployment"]["spec"]["template"]["spec"]
         self.assertIn({"name": "managed-https-audit", "persistentVolumeClaim": {

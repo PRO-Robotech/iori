@@ -57,7 +57,8 @@ func TestManagedHTTPSReceiptsUseEnrolledVolumeForEveryOperation(t *testing.T) {
 		t.Fatalf("missing receipt: %v %v", current, err)
 	}
 	digest := "sha256:" + strings.Repeat("a", 64)
-	receipt := &managedHTTPSReceipt{Schema: 1, Binding: digest, Version: ManagedHTTPSRevision{Generation: 1, Revision: 1, TargetsDigest: digest}, ManifestHash: digest, IssuerUID: routeReferenceTestUID(1), Resources: map[string]managedHTTPSClaim{}}
+	_, target := managedHTTPSFixtureInputs()
+	receipt := &managedHTTPSReceipt{Schema: 2, Address: target.Address, Binding: digest, Version: ManagedHTTPSRevision{Generation: 1, Revision: 1, TargetsDigest: digest}, ManifestHash: digest, IssuerUID: routeReferenceTestUID(1), Resources: map[string]managedHTTPSClaim{}}
 	if err := receipts.save(key, receipt); err != nil {
 		t.Fatal(err)
 	}

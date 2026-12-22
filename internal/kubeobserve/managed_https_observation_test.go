@@ -144,9 +144,8 @@ func newManagedHTTPSFixture(t *testing.T) *managedHTTPSFixture {
 	}
 	requestRef := route.certificateRequest(1)
 	requestRef.uid = routeReferenceTestUID(13)
-	request := add(requestRef, httpsFixtureObject{
-		"issuerRef": route.issuerRef(), "username": "system:serviceaccount:prt-cert-manager:cert-manager", "uid": profile.CertificateRequester.UID,
-	}, httpsFixtureObject{
+	csr := managedHTTPSCSR(t, managedHTTPSCSRTemplate(t, route.Hostname()), f.leaf.PrivateKey.(*ecdsa.PrivateKey))
+	request := add(requestRef, managedHTTPSCSRSpec(route, csr), httpsFixtureObject{
 		"certificate": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.leaf.Leaf.Raw}),
 		"conditions":  []httpsFixtureObject{httpsCondition("Approved", "cert-manager.io"), httpsCondition("Ready", "Issued")},
 	})
@@ -306,6 +305,11 @@ func TestManagedHTTPSObservationRequiresCurrentRouteAndServingTLS(t *testing.T) 
 		}},
 		{name: "forged CSR requester", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
 			f.kube[f.route.certificateRequest(1).resource.path()]["spec"].(map[string]any)["username"] = "system:serviceaccount:tenant:application"
+		}},
+		{name: "issued leaf key differs from CSR", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			request := f.kube[f.route.certificateRequest(1).resource.path()]
+			request["status"].(map[string]any)["certificate"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.old.Leaf.Raw})
+			f.oldLeaf = true
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

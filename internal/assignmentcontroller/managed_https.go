@@ -12,6 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/managedroute"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -75,7 +76,7 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 		return nil
 	}
 	owner, component, observed := enrollment.Owners[0], components[0], workloads[0]
-	if component.GetKind() != "web" || component.GetRoute() != nil ||
+	if !managedroute.Automatic(component) ||
 		component.GetComponentId() != owner.OrdinaryWorkloadComponentID || observed.GetComponentId() != component.GetComponentId() ||
 		observed.GetKind() != "web" || observed.GetState() != "ready" ||
 		len(observed.GetReadyInstances()) != int(component.GetReplicas()) {

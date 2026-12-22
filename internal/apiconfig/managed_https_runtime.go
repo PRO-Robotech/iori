@@ -50,6 +50,7 @@ type assignmentObservationRegistry struct {
 }
 
 type assignmentManagedHTTPSRuntime struct {
+	requests        nativeadmission.ManagedHTTPSRequestAdmission
 	guard           *nativeadmission.ManagedHTTPSAdmission
 	writer          *kubeobserve.ManagedHTTPSWriter
 	observer        *kubeobserve.ManagedHTTPSObserver
@@ -133,6 +134,12 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 		return nil, err
 	}
 	runtime := &assignmentManagedHTTPSRuntime{guard: guard, writer: writer, observer: observer, authority: authority}
+	runtime.requests = nativeadmission.ManagedHTTPSRequestAdmission{
+		Requester: profile.CertificateRequester,
+		Check: func(ctx context.Context, req kubeobserve.ManagedHTTPSCertificateRequest) error {
+			return observer.CheckCertificateRequest(ctx, receipts, req, authority.checkCertificate)
+		},
+	}
 	reader.Credentials = w.effectCredential
 	if err := runtime.openObservationRegistry(reader, config.ObservationRegistry); err != nil {
 		runtime.close()

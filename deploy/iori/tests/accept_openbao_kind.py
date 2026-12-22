@@ -3762,6 +3762,7 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
 ADMISSION_SERVICE = "iori-controller-native-create"
 ADMISSION_SOURCE = "prt-iori/tls-iori-controller-admission-server"
 MANAGED_HTTPS_ADMISSION_PATH = "/validate/managed-https-create"
+MANAGED_HTTPS_REQUEST_ADMISSION_PATH = "/validate/managed-https-request"
 MANAGED_HTTPS_ADMISSION_CONDITION = (
     'request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" || '
     "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
@@ -3791,11 +3792,31 @@ MANAGED_HTTPS_ADMISSION_RULES = [
         ("gateway.networking.k8s.io", "gateways", False), ("gateway.networking.k8s.io", "httproutes", True),
     )
 ]
+MANAGED_HTTPS_REQUEST_ADMISSION_RULES = [
+    {"operations": [operation], "apiGroups": ["cert-manager.io"],
+     "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
+    for operation, resource in (("CREATE", "certificaterequests"), ("UPDATE", "certificaterequests/status"))
+]
+MANAGED_HTTPS_REQUEST_ADMISSION_CONDITIONS = [
+    ("reserved-route-certificate-request",
+     "(has(object.spec) && has(object.spec.issuerRef) && has(object.spec.issuerRef.name) && "
+     "object.spec.issuerRef.name.startsWith('bao-iori-web-')) || "
+     "(has(object.metadata.name) && object.metadata.name.startsWith('iori-web-')) || "
+     "(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(ref, "
+     "ref.apiVersion.startsWith('cert-manager.io/') && ref.kind == 'Certificate' && "
+     "ref.name.startsWith('iori-web-')))"),
+    ("create-or-first-approval",
+     "request.operation == 'CREATE' || "
+     "(has(object.status) && has(object.status.conditions) && "
+     "object.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True') && "
+     "!(oldObject != null && has(oldObject.status) && has(oldObject.status.conditions) && "
+     "oldObject.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True')))"),
+]
 ADMISSION_PATHS = {
     "MutatingWebhookConfiguration": {"/mutate", "/mutate/native-job-pod"},
     "ValidatingWebhookConfiguration": {
         "/validate", "/validate/native-create", "/validate/native-update", "/validate/native-material-create",
-        "/validate/native-job", "/validate/native-job-pod", MANAGED_HTTPS_ADMISSION_PATH,
+        "/validate/native-job", "/validate/native-job-pod", MANAGED_HTTPS_ADMISSION_PATH, MANAGED_HTTPS_REQUEST_ADMISSION_PATH,
     },
 }
 
@@ -3811,6 +3832,15 @@ def verify_managed_https_admission_route(hook, *, native_cnpg_ingress=False):
             and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
             and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and conditions == expected,
             "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
+
+
+def verify_managed_https_request_admission_route(hook):
+    conditions = [(item.get("name"), " ".join(item.get("expression", "").split())) for item in hook.get("matchConditions", [])]
+    require(hook.get("name") == "managed-https-request.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
+            and hook.get("sideEffects") == "None" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
+            and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
+            and hook.get("rules") == MANAGED_HTTPS_REQUEST_ADMISSION_RULES and conditions == MANAGED_HTTPS_REQUEST_ADMISSION_CONDITIONS,
+            "managed HTTPS request admission route does not match the pinned CREATE and first approval rules and conditions")
 
 
 def verify_admission_bundles(configs, root, *, native_cnpg_ingress=False):
@@ -3834,6 +3864,8 @@ def verify_admission_bundles(configs, root, *, native_cnpg_ingress=False):
             remaining.remove(path)
             if path == MANAGED_HTTPS_ADMISSION_PATH:
                 verify_managed_https_admission_route(hook, native_cnpg_ingress=native_cnpg_ingress)
+            elif path == MANAGED_HTTPS_REQUEST_ADMISSION_PATH:
+                verify_managed_https_request_admission_route(hook)
             try:
                 bundle = base64.b64decode(client.get("caBundle", ""), validate=True)
             except (TypeError, ValueError) as error:

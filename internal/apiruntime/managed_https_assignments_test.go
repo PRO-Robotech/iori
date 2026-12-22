@@ -28,8 +28,10 @@ const managedTestUID = "81f43f15-559f-48ea-82ee-75623f9faa1f"
 type managedTestRepository struct {
 	current         *store.ManagedIssuerRecord
 	deletion        *store.EnvironmentDeletionIntent
+	deletionErr     error
 	writes, reports int
 	onRead          func()
+	onSlotRead      func()
 }
 
 func (r *managedTestRepository) ReadManagedIssuer(_ context.Context, slot store.ManagedIssuerSlot) (*store.ManagedIssuerRecord, error) {
@@ -37,6 +39,9 @@ func (r *managedTestRepository) ReadManagedIssuer(_ context.Context, slot store.
 		return nil, nil
 	}
 	copy := *r.current
+	if r.onSlotRead != nil {
+		r.onSlotRead()
+	}
 	return &copy, nil
 }
 func (r *managedTestRepository) ReadManagedIssuerRef(ctx context.Context, installation, id, digest string) (*store.ManagedIssuerRecord, error) {
@@ -73,7 +78,7 @@ func (r *managedTestRepository) ReportManagedIssuer(_ context.Context, record st
 	return nil
 }
 func (r *managedTestRepository) ReadEnvironmentDeletionIntent(context.Context, store.Address) (*store.EnvironmentDeletionIntent, error) {
-	return r.deletion, nil
+	return r.deletion, r.deletionErr
 }
 
 type managedTestTargets struct {
@@ -118,6 +123,20 @@ func (f *managedTestTargets) declare(t *testing.T, revision int64, kind string) 
 		ComponentFingerprints: []*ioriv1.ComponentFingerprint{{ComponentId: "app", Fingerprint: normalized.ComponentFingerprints["app"]}}}
 	f.target.Target.Revision = proto.Int64(revision)
 	f.candidate.Revision = revision
+}
+
+func (f *managedTestTargets) assignmentState() store.AssignmentState {
+	activated := time.Now().UTC()
+	record := &store.AssignmentRecord{
+		Generation: f.target.GetTarget().GetGeneration(), ActivatedAt: &activated,
+		ControllerSubjectID: f.pin.ControllerSubjectID, ControllerHomeAccountID: f.pin.ControllerHomeAccountID,
+		Targets: []store.FenceTarget{{Kind: "workloads", TargetID: f.pin.TargetID}}, TargetsDigest: f.candidate.TargetsDigest,
+	}
+	current := f.target.GetCurrent()
+	return store.AssignmentState{
+		Address: f.candidate.Address, Active: record, Latest: record,
+		Current: &store.Snapshot{Revision: current.GetRevision(), Digest: current.GetSpecDigest()},
+	}
 }
 
 func newManagedTestAuthority(t *testing.T) (*managedIssuerAuthority, *managedTestTargets, *managedTestRepository) {
@@ -181,10 +200,7 @@ func TestManagedIssuerUsesDurableIntentForEachEffect(t *testing.T) {
 	a, f, repo := newManagedTestAuthority(t)
 	ctx := t.Context()
 	item := pullManaged(t, a)
-	address := f.candidate.Address
-	state := store.AssignmentState{Address: address, Latest: &store.AssignmentRecord{Generation: 1, ControllerHomeAccountID: f.pin.ControllerHomeAccountID,
-		ControllerSubjectID: f.pin.ControllerSubjectID, Targets: []store.FenceTarget{{Kind: "workloads", TargetID: f.pin.TargetID}}, TargetsDigest: item.Revision.TargetsDigest},
-		Current: &store.Snapshot{Revision: item.Revision.Revision, Digest: item.SpecDigest}}
+	state := f.assignmentState()
 	if status, err := a.lookup(ctx, state); status != nil || err != nil {
 		t.Fatal("unreported status leaked")
 	}
@@ -200,7 +216,8 @@ func TestManagedIssuerUsesDurableIntentForEachEffect(t *testing.T) {
 		t.Fatal("report replay")
 	}
 	status, err := a.lookup(ctx, state)
-	if err != nil || status.GetIssuerUid() != managedTestUID || status.GetDeploymentUid() != f.kube.DeploymentUID {
+	if err != nil || status == nil || status.Status.GetIssuerUid() != managedTestUID || status.Status.GetDeploymentUid() != f.kube.DeploymentUID ||
+		status.AssignmentID != item.Ref.ID || status.AssignmentDigest != item.Ref.Digest || status.InstallationID != item.InstallationID {
 		t.Fatal("missing exact status")
 	}
 	state.Current.Revision++
@@ -310,5 +327,95 @@ func TestManagedIssuerRequiresPositiveWithdrawal(t *testing.T) {
 	retired := pullManaged(t, a)
 	if retired.Retirement == nil || retired.Retirement.ID != repo.deletion.OperationID || retired.Retirement.OldIssuerUID != managedTestUID {
 		t.Fatal("wrong withdrawal")
+	}
+}
+
+func TestManagedIssuerLookupRequiresCurrentActiveAssignment(t *testing.T) {
+	a, f, _ := newManagedTestAuthority(t)
+	ctx := t.Context()
+	item := pullManaged(t, a)
+	if err := a.Report(ctx, issuercontrol.AssignmentResult{Ref: item.Ref, Action: item.Action, IssuerUID: managedTestUID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*store.AssignmentState)
+	}{
+		{"no active assignment", func(state *store.AssignmentState) { state.Active = nil }},
+		{"latest awaiting activation", func(state *store.AssignmentState) { state.Latest.ActivatedAt = nil }},
+		{"superseded generation", func(state *store.AssignmentState) { state.Latest.Generation++ }},
+		{"receipt from previous generation", func(state *store.AssignmentState) {
+			state.Active.Generation++
+			state.Latest.Generation++
+		}},
+		{"changed controller", func(state *store.AssignmentState) {
+			state.Active.ControllerSubjectID = "sva00000000000000003"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := f.assignmentState()
+			latest := *state.Latest
+			state.Latest = &latest
+			tc.change(&state)
+			if status, err := a.lookup(t.Context(), state); status != nil || err != nil {
+				t.Fatalf("lookup returned %v, %v", status, err)
+			}
+		})
+	}
+}
+
+func TestManagedIssuerLookupStopsBeforeWithdrawalReconciliation(t *testing.T) {
+	a, f, repo := newManagedTestAuthority(t)
+	ctx := t.Context()
+	item := pullManaged(t, a)
+	if err := a.Report(ctx, issuercontrol.AssignmentResult{Ref: item.Ref, Action: item.Action, IssuerUID: managedTestUID}); err != nil {
+		t.Fatal(err)
+	}
+	state := f.assignmentState()
+	if status, err := a.lookup(ctx, state); err != nil || status == nil || status.Status.GetIssuerUid() != managedTestUID {
+		t.Fatalf("lookup before withdrawal returned %v, %v", status, err)
+	}
+	repo.onSlotRead = func() {
+		now := time.Now().UTC()
+		repo.deletion = &store.EnvironmentDeletionIntent{Address: state.Address, OperationID: "ior00000000000000001",
+			Revision: item.Revision.Revision, Generation: item.Revision.Generation, SourceVersion: now, PreparedAt: now}
+		repo.onSlotRead = nil
+	}
+	if status, err := a.lookup(ctx, state); status != nil || err != nil {
+		t.Fatalf("lookup during withdrawal returned %v, %v", status, err)
+	}
+	if repo.current.Action != string(issuercontrol.AssignmentEnsure) || !repo.current.Completed {
+		t.Fatal("lookup changed the current issuer receipt")
+	}
+	retired := pullManaged(t, a)
+	if retired.Action != issuercontrol.AssignmentRetire || retired.Retirement == nil || retired.Retirement.OldIssuerUID != managedTestUID {
+		t.Fatalf("incorrect retirement assignment %v", retired)
+	}
+	if _, err := a.Recheck(ctx, retired.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Report(ctx, issuercontrol.AssignmentResult{Ref: retired.Ref, Action: retired.Action, IssuerUID: managedTestUID}); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := a.lookup(ctx, state); status != nil || err != nil {
+		t.Fatalf("lookup after withdrawal returned %v, %v", status, err)
+	}
+}
+
+func TestManagedIssuerLookupRequiresConfirmedDeletionIntentRead(t *testing.T) {
+	a, f, repo := newManagedTestAuthority(t)
+	ctx := t.Context()
+	item := pullManaged(t, a)
+	if err := a.Report(ctx, issuercontrol.AssignmentResult{Ref: item.Ref, Action: item.Action, IssuerUID: managedTestUID}); err != nil {
+		t.Fatal(err)
+	}
+	repo.deletionErr = errors.New("deletion intent read unavailable")
+	state := f.assignmentState()
+	if status, err := a.lookup(ctx, state); status != nil || !errors.Is(err, repo.deletionErr) {
+		t.Fatalf("lookup during dependency error returned %v, %v", status, err)
+	}
+	repo.deletionErr = nil
+	if status, err := a.lookup(ctx, state); err != nil || status == nil || status.Status.GetIssuerUid() != managedTestUID {
+		t.Fatalf("lookup after dependency recovery returned %v, %v", status, err)
 	}
 }

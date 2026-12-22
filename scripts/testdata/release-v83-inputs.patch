@@ -1,0 +1,331 @@
+diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
+index 78ae42a3fdb7defdf0b3365c9dbd31414e8b875d..b19bd4f8bbc9e40bca1a1d6832f839fde0433839 100644
+--- a/deploy/iori/templates/assignment-controller.yaml
++++ b/deploy/iori/templates/assignment-controller.yaml
+@@ -790,6 +790,37 @@ webhooks:
+       - {operations: [CREATE], apiGroups: [gateway.envoyproxy.io], apiVersions: ["*"], resources: [envoyproxies], scope: Namespaced}
+       - {operations: [CREATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [gateways], scope: Namespaced}
+       - {operations: [CREATE, UPDATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [httproutes], scope: Namespaced}
++  - name: managed-https-request.iori.pro-robotech.io
++    admissionReviewVersions: [v1]
++    sideEffects: None
++    failurePolicy: Fail
++    matchPolicy: Exact
++    timeoutSeconds: 5
++    clientConfig:
++      service:
++        name: {{ $webhook }}
++        namespace: {{ .Release.Namespace | quote }}
++        path: /validate/managed-https-request
++        port: 443
++    matchConditions:
++      - name: reserved-route-certificate-request
++        expression: >-
++          (has(object.spec) && has(object.spec.issuerRef) && has(object.spec.issuerRef.name) &&
++           object.spec.issuerRef.name.startsWith('bao-iori-web-')) ||
++          (has(object.metadata.name) && object.metadata.name.startsWith('iori-web-')) ||
++          (has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(ref,
++           ref.apiVersion.startsWith('cert-manager.io/') && ref.kind == 'Certificate' &&
++           ref.name.startsWith('iori-web-')))
++      - name: create-or-first-approval
++        expression: >-
++          request.operation == 'CREATE' ||
++          (has(object.status) && has(object.status.conditions) &&
++           object.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True') &&
++           !(oldObject != null && has(oldObject.status) && has(oldObject.status.conditions) &&
++             oldObject.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True')))
++    rules:
++      - {operations: [CREATE], apiGroups: [cert-manager.io], apiVersions: ["*"], resources: [certificaterequests], scope: Namespaced}
++      - {operations: [UPDATE], apiGroups: [cert-manager.io], apiVersions: ["*"], resources: [certificaterequests/status], scope: Namespaced}
+   {{- end }}
+   {{- if $prepareDeliveryMaterial }}
+   {{- $deploymentPod := "has(%[1]s.spec.serviceAccountName) && %[1]s.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$') && has(%[1]s.metadata.ownerReferences) && %[1]s.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')" }}
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index d845f2eea7de87c53062a17062dd305de5e3fbe8..539763c82379aca8d1e1b70a043ccbbdefe94b08 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -3762,6 +3762,7 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
+ ADMISSION_SERVICE = "iori-controller-native-create"
+ ADMISSION_SOURCE = "prt-iori/tls-iori-controller-admission-server"
+ MANAGED_HTTPS_ADMISSION_PATH = "/validate/managed-https-create"
++MANAGED_HTTPS_REQUEST_ADMISSION_PATH = "/validate/managed-https-request"
+ MANAGED_HTTPS_ADMISSION_CONDITION = (
+     'request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" || '
+     "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
+@@ -3791,11 +3792,31 @@ MANAGED_HTTPS_ADMISSION_RULES = [
+         ("gateway.networking.k8s.io", "gateways", False), ("gateway.networking.k8s.io", "httproutes", True),
+     )
+ ]
++MANAGED_HTTPS_REQUEST_ADMISSION_RULES = [
++    {"operations": [operation], "apiGroups": ["cert-manager.io"],
++     "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
++    for operation, resource in (("CREATE", "certificaterequests"), ("UPDATE", "certificaterequests/status"))
++]
++MANAGED_HTTPS_REQUEST_ADMISSION_CONDITIONS = [
++    ("reserved-route-certificate-request",
++     "(has(object.spec) && has(object.spec.issuerRef) && has(object.spec.issuerRef.name) && "
++     "object.spec.issuerRef.name.startsWith('bao-iori-web-')) || "
++     "(has(object.metadata.name) && object.metadata.name.startsWith('iori-web-')) || "
++     "(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(ref, "
++     "ref.apiVersion.startsWith('cert-manager.io/') && ref.kind == 'Certificate' && "
++     "ref.name.startsWith('iori-web-')))"),
++    ("create-or-first-approval",
++     "request.operation == 'CREATE' || "
++     "(has(object.status) && has(object.status.conditions) && "
++     "object.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True') && "
++     "!(oldObject != null && has(oldObject.status) && has(oldObject.status.conditions) && "
++     "oldObject.status.conditions.exists(condition, condition.type == 'Approved' && condition.status == 'True')))"),
++]
+ ADMISSION_PATHS = {
+     "MutatingWebhookConfiguration": {"/mutate", "/mutate/native-job-pod"},
+     "ValidatingWebhookConfiguration": {
+         "/validate", "/validate/native-create", "/validate/native-update", "/validate/native-material-create",
+-        "/validate/native-job", "/validate/native-job-pod", MANAGED_HTTPS_ADMISSION_PATH,
++        "/validate/native-job", "/validate/native-job-pod", MANAGED_HTTPS_ADMISSION_PATH, MANAGED_HTTPS_REQUEST_ADMISSION_PATH,
+     },
+ }
+
+@@ -3813,6 +3834,15 @@ def verify_managed_https_admission_route(hook, *, native_cnpg_ingress=False):
+             "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
+
+
++def verify_managed_https_request_admission_route(hook):
++    conditions = [(item.get("name"), " ".join(item.get("expression", "").split())) for item in hook.get("matchConditions", [])]
++    require(hook.get("name") == "managed-https-request.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
++            and hook.get("sideEffects") == "None" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
++            and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
++            and hook.get("rules") == MANAGED_HTTPS_REQUEST_ADMISSION_RULES and conditions == MANAGED_HTTPS_REQUEST_ADMISSION_CONDITIONS,
++            "managed HTTPS request admission route does not match the pinned CREATE and first approval rules and conditions")
++
++
+ def verify_admission_bundles(configs, root, *, native_cnpg_ingress=False):
+     require(len(configs) == 2 and {c["kind"] for c in configs} == set(ADMISSION_PATHS),
+             "both Iori webhook registrations are required")
+@@ -3834,6 +3864,8 @@ def verify_admission_bundles(configs, root, *, native_cnpg_ingress=False):
+             remaining.remove(path)
+             if path == MANAGED_HTTPS_ADMISSION_PATH:
+                 verify_managed_https_admission_route(hook, native_cnpg_ingress=native_cnpg_ingress)
++            elif path == MANAGED_HTTPS_REQUEST_ADMISSION_PATH:
++                verify_managed_https_request_admission_route(hook)
+             try:
+                 bundle = base64.b64decode(client.get("caBundle", ""), validate=True)
+             except (TypeError, ValueError) as error:
+diff --git a/deploy/iori/tests/controller_installation_workload.py b/deploy/iori/tests/controller_installation_workload.py
+index bd66655c4321fa5551a5f25e36e801201c51f5af..e65a167f1d0c617bbaef57e24d82aade954ab30e 100644
+--- a/deploy/iori/tests/controller_installation_workload.py
++++ b/deploy/iori/tests/controller_installation_workload.py
+@@ -10,6 +10,7 @@ import unittest
+
+ import yaml
+
++from accept_openbao_kind import verify_managed_https_request_admission_route
+ import controller_issued as issued
+ import proxy as fixture
+
+@@ -276,6 +277,12 @@ class InstallationWorkloadTests(unittest.TestCase):
+         self.assertIn("object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$')", condition["expression"])
+         self.assertNotIn("objectSelector", managed)
+         self.assertNotIn("namespaceSelector", managed)
++        request_hook, = [hook for hook in webhooks if hook["name"] == "managed-https-request.iori.pro-robotech.io"]
++        verify_managed_https_request_admission_route(request_hook)
++        self.assertEqual(request_hook["failurePolicy"], "Fail")
++        self.assertEqual(request_hook["clientConfig"], {
++            "service": {"name": NATIVE_SERVICE, "namespace": NAMESPACE, "port": 443, "path": "/validate/managed-https-request"},
++        })
+         self.assertEqual(rendered["ClusterRoleBinding"]["subjects"], [{
+             "kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE,
+         }])
+@@ -288,6 +295,7 @@ class InstallationWorkloadTests(unittest.TestCase):
+         self.assertEqual(by_resource["discovery.k8s.io", "endpointslices"]["verbs"], ["list", "watch"])
+         self.assertEqual(by_resource["cert-manager.io", "issuers"]["verbs"], ["get"])
+         self.assertEqual(by_resource["cert-manager.io", "certificaterequests"]["verbs"], ["get"])
++        self.assertNotIn(("cert-manager.io", "certificaterequests/status"), by_resource)
+         self.assertNotIn(("", "secrets"), by_resource)
+         pod = rendered["Deployment"]["spec"]["template"]["spec"]
+         self.assertIn({"name": "managed-https-audit", "persistentVolumeClaim": {
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index a94d092cf44af57834672751e9e500fb270f92af..2c1a1f9ca4526a5c9c9987c9cd4b406c2ef2c5a0 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -137,7 +137,7 @@ class AdmissionTransportTest(unittest.TestCase):
+             ("ValidatingWebhookConfiguration", ["/validate", "/validate/native-create",
+                                                   "/validate/native-update", "/validate/native-material-create",
+                                                   "/validate/native-job", "/validate/native-job-pod",
+-                                                  "/validate/managed-https-create"]),
++                                                  "/validate/managed-https-create", "/validate/managed-https-request"]),
+         ):
+             self.configs.append({
+                 "kind": kind, "metadata": {"name": self.name, "annotations": {
+@@ -147,7 +147,7 @@ class AdmissionTransportTest(unittest.TestCase):
+                     "caBundle": base64.b64encode(self.root.encode()).decode()}} for path in paths],
+             })
+
+-        self.managed = self.configs[1]["webhooks"][-1]
++        self.managed, self.managed_request = self.configs[1]["webhooks"][-2:]
+         self.managed.update({
+             "name": "managed-https-create.iori.pro-robotech.io", "admissionReviewVersions": ["v1"],
+             "sideEffects": "NoneOnDryRun", "matchPolicy": "Exact", "timeoutSeconds": 5,
+@@ -167,6 +167,14 @@ class AdmissionTransportTest(unittest.TestCase):
+                 )
+             ],
+         })
++        self.managed_request.update({
++            "name": "managed-https-request.iori.pro-robotech.io", "admissionReviewVersions": ["v1"],
++            "sideEffects": "None", "matchPolicy": "Exact", "timeoutSeconds": 5,
++            "namespaceSelector": {}, "objectSelector": {},
++            "matchConditions": [{"name": name, "expression": expression}
++                                for name, expression in acceptance.MANAGED_HTTPS_REQUEST_ADMISSION_CONDITIONS],
++            "rules": deepcopy(acceptance.MANAGED_HTTPS_REQUEST_ADMISSION_RULES),
++        })
+
+     def test_managed_https_route_requires_exact_rules_and_selector(self):
+         acceptance.verify_admission_bundles(self.configs, self.root)
+@@ -191,15 +199,44 @@ class AdmissionTransportTest(unittest.TestCase):
+             lambda hook: hook["rules"][-1].update(resources=["gateways"]),
+         ):
+             altered = deepcopy(self.configs)
+-            mutate(altered[1]["webhooks"][-1])
++            mutate(altered[1]["webhooks"][-2])
+             with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "pinned CREATE and UPDATE rules"):
+                 acceptance.verify_admission_bundles(altered, self.root)
+
+-    def test_managed_https_route_must_be_registered_on_validating_webhook(self):
+-        altered = deepcopy(self.configs)
+-        altered[0]["webhooks"].append(altered[1]["webhooks"].pop())
+-        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
+-            acceptance.verify_admission_bundles(altered, self.root)
++    def test_managed_https_request_requires_reserved_scope_and_first_approval(self):
++        acceptance.verify_admission_bundles(self.configs, self.root)
++        reserved, approval = self.managed_request["matchConditions"]
++        for mutate in (
++            lambda hook: hook.update(name="foreign.iori.pro-robotech.io"),
++            lambda hook: hook.update(admissionReviewVersions=["v1beta1"]),
++            lambda hook: hook.update(sideEffects="NoneOnDryRun"),
++            lambda hook: hook.update(matchPolicy="Equivalent"),
++            lambda hook: hook.update(timeoutSeconds=6),
++            lambda hook: hook.update(namespaceSelector={"matchLabels": {"skip": "true"}}),
++            lambda hook: hook.update(objectSelector={"matchLabels": {"skip": "true"}}),
++            lambda hook: hook["matchConditions"][0].update(expression="true"),
++            lambda hook: hook["matchConditions"][0].update(expression=reserved["expression"].replace(
++                "ref.name.startsWith('iori-web-')", "false")),
++            lambda hook: hook["matchConditions"][1].update(expression=approval["expression"].replace(
++                "oldObject.status.conditions.exists(", "object.status.conditions.exists(")),
++            lambda hook: hook["matchConditions"].pop(),
++            lambda hook: hook["rules"][0].update(apiVersions=["v1"]),
++            lambda hook: hook["rules"][1].update(apiVersions=["v1"]),
++            lambda hook: hook["rules"][1].update(resources=["certificaterequests/*"]),
++            lambda hook: hook["rules"][0].update(operations=["CREATE", "UPDATE"]),
++            lambda hook: hook["rules"].pop(),
++        ):
++            altered = deepcopy(self.configs)
++            mutate(altered[1]["webhooks"][-1])
++            with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "CREATE and first approval"):
++                acceptance.verify_admission_bundles(altered, self.root)
++
++    def test_managed_https_routes_must_be_registered_on_validating_webhook(self):
++        for index in (-2, -1):
++            altered = deepcopy(self.configs)
++            altered[0]["webhooks"].append(altered[1]["webhooks"].pop(index))
++            with self.subTest(index=index), self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
++                acceptance.verify_admission_bundles(altered, self.root)
+
+     def test_native_cnpg_ingress_requires_the_exact_webhook_exclusion(self):
+         with self.assertRaises(acceptance.AcceptanceFailure):
+diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
+index f86ae64f256f76079a259469e13f2a4f81e4be35..5fe27cb60bf8b8d4cf6af13799415985421195c9 100644
+--- a/docs/deployment/openbao-bootstrap-calls.md
++++ b/docs/deployment/openbao-bootstrap-calls.md
+@@ -186,6 +186,7 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
+ | `/validate/native-update` | Проверяет изменение Deployment и его подресурса scale по действующему назначению. |
+ | `/validate/native-material-create` | Проверяет создание ConfigMap с материалами доставки. |
+ | [`/validate/managed-https-create`](../../internal/nativeadmission/managed_https_admission.go) | Сверяет создание Service, NetworkPolicy, Certificate, EnvoyProxy, Gateway и HTTPRoute с планом HTTPS конкретного компонента. Для Service, NetworkPolicy и HTTPRoute также проверяет UPDATE. |
++| [`/validate/managed-https-request`](../../internal/nativeadmission/managed_https_request.go) | Сверяет CREATE запроса сертификата и первое одобрение в status с действующим назначением, UID аккаунта cert-manager и приложения, владельцем Certificate, ревизией и DNS-именем. При продлении проверяет их заново. Обращается к Iori API и Kubernetes API, без чтения приватного ключа и без записи в OpenBao. |
+ | `/mutate`, `/validate` | Подготавливает и проверяет управляемый Pod. Для реального разрешённого Pod Deployment связывает UID с проверенным планом и существующей идентичностью приложения. |
+
+ [Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.
+diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
+index 61a9e0d1b88fbd3b88c4536d30655d1925b7af8c..fc3d62958d0533540cbb1e07c7c97fa2123a7aa7 100644
+--- a/docs/deployment/openbao-kind.md
++++ b/docs/deployment/openbao-kind.md
+@@ -10,7 +10,9 @@
+
+ <a id="профиль-v82-и-граница-проверки"></a>
+
+-## Профиль v83 и граница проверки
++## Профиль v84 и граница проверки
++
++В v84 контроллер Iori проверяет новые запросы cert-manager при выдаче и продлении автоматического HTTPS. Для проверки служит существующий TLS-сервер контроллера. Число релизов и порядок установки сохранены. Приёмка регистрации вебхука и проверка реальной выдачи на приложении выполняются отдельно.
+
+ Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. CNPG управляет ролями Kaname через `DatabaseRole` и правами на базу через `Database`. При запуске сервер сверяет определения функций с установленной версией схемы. Kaname публикует отдельную привязку федеративного аккаунта для ACL. Журнал ACL доступен через Iori API, чтение профиля и метаданных OpenBao использует Kubernetes Auth.
+
+@@ -57,7 +59,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ * Для Pod сервера OpenBao поставляется отдельный `RuntimeClass/iori-openbao`. Конфигурация Kind передаёт containerd [профиль runc](../../deploy/kind-mvp/prerequisites/node/openbao-runtime.json) через существующее подключение каталога `node` только для чтения. Мягкий и жёсткий лимиты `RLIMIT_CORE` равны нулю до запуска процесса. Профиль сохраняет остальные поля `cri-base.json` узла и исключает обработчик подключения файлов идентификации узла. Для других Pod настройки runc остаются прежними. При сообщении `no runtime for "iori-openbao" is configured` проверьте точную версию конфигурации Kind и заново разверните стенд из одного пакета.
+ * Воспроизводимая сборка пакета проверяет SHA-256 исходного архива OpenBao 0.30.8. Вложенная зависимость v78 содержит изменения шаблона StatefulSet для проверки неизменности HCL, указания RuntimeClass, прямого запуска сервера с файлом ConfigMap и штатной задержки остановки перед SIGTERM. Установка не требует обработки манифестов. Контрольная сумма вложенной зависимости отличается от upstream. Сборка архивов v76 и v77 сохраняет исходные байты зависимости.
+ * Подсеть Pod — `10.244.0.0/16`. Чарт `kaname` закрепляет в `iori-kind-identity-config` единственный готовый IPv4-адрес Kubernetes из EndpointSlice сервиса `default/kubernetes`. Действующий `openbao-platform-controller` сравнивает его со своим адресом API и сверяет `issuer` с `https://kubernetes.default.svc.cluster.local`, а `jwks_uri` со штатным `https://<адрес узла>:6443/openid/v1/jwks`. Iori и издатель приложений проверяют тот же адрес. Исходящий доступ ограничен этим узлом и портом. При смене адреса узла профиль нужно установить заново. Адрес Service — `10.96.0.1:443`.
+-* Входящий запрос к [вебхуку контроллера](#вебхук-контроллера) проходит по обычному TLS. На обеих конфигурациях задана аннотация `cert-manager.io/inject-ca-from: prt-iori/tls-iori-controller-admission-server`. CA во все шесть записей подставляет cert-manager. Для хука не требуются файлы на узле, ключ клиента и дополнительные параметры kube-apiserver.
++* Входящий запрос к [вебхуку контроллера](#вебхук-контроллера) проходит по обычному TLS. На обеих конфигурациях задана аннотация `cert-manager.io/inject-ca-from: prt-iori/tls-iori-controller-admission-server`. CA во все семь записей подставляет cert-manager. Для хука не требуются файлы на узле, ключ клиента и дополнительные параметры kube-apiserver.
+ * Внутри Kind `kubeadm` ждёт до четырёх минут ответа API при начальной регистрации. Этот интервал охватывает загрузку статического Pod API-сервера и создание первой привязки RBAC. После настройки узла Kind отдельно ждёт его готовности до 180 секунд.
+ * Kubelet загружает одновременно до трёх образов разных Pod. Он сохраняет режим `AlwaysVerify` для проверки прав. При холодном старте проверьте доступность адресов из описи до создания Kind. Отсутствие прогресса Deployment в течение 600 секунд может завершить установку раньше таймаута Helm.
+ * С версии комплекта v71 узел также загружает `docker.io/timberio/vector:0.63.0-debian@sha256:66a72f7c2ba5e0a8a188cf8d5ea50eb7f9802b24150190fed33e577eb60bba54` напрямую из Docker Hub. Образ входит в конфигурацию DaemonSet релиза `iori-observability`. Проверьте доступ к этому репозиторию вместе с образами Iori.
+@@ -282,7 +284,9 @@ cert-manager выпускает `tls-victoria-logs-server` и `tls-victoria-metr
+
+ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:443`. Service направляет запрос в `iori-controller` на порт 9444. Сервер предъявляет `tls-iori-controller-admission-server`. В обратном направлении контроллер обращается к API Kubernetes с токеном ServiceAccount `prt-iori/iori-controller`.
+
+-В обеих конфигурациях вебхука проверьте заполнение `caBundle` и `failurePolicy: Fail` для всех шести путей. `/validate/native-create` и `/validate/native-update` проверяют операции с ресурсами приложения, `/validate/native-material-create` проверяет материалы доставки, `/mutate` и `/validate` подготавливают и проверяют Pod. Путь `/validate/managed-https-create` проверяет создание объектов маршрута для конкретного web-компонента. Приёмочный сценарий выполняет эти проверки до регистрации пользователя.
++В обеих конфигурациях вебхука проверьте заполнение `caBundle` и `failurePolicy: Fail` для всех семи путей. `/validate/native-create` и `/validate/native-update` проверяют операции с ресурсами приложения, `/validate/native-material-create` проверяет материалы доставки, `/mutate` и `/validate` подготавливают и проверяют Pod. Путь `/validate/managed-https-create` проверяет создание объектов маршрута для конкретного web-компонента, а также изменения Service, NetworkPolicy и HTTPRoute.
++
++Для `/validate/managed-https-request` проверьте регистрацию CREATE для `certificaterequests` и UPDATE для `certificaterequests/status` при первом переходе в `Approved=True`. Условия должны охватывать зарезервированные имена маршрутов и издателей Iori. Приёмочный сценарий сверяет конфигурацию до регистрации пользователя. Отдельно на действующем приложении проверьте начальную выдачу, следующую ревизию при продлении и отказ после отзыва назначения. В ответе AdmissionReview код 503 означает временную недоступность проверки, код 403 означает запрет. Оба ответа останавливают операцию.
+
+ ## Какие Pod остаются после установки
+
+diff --git a/proto/kacho/cloud/iori/v1/resources.proto b/proto/kacho/cloud/iori/v1/resources.proto
+index 74a639f2c9938e55c269b9a174baeeaec6c3d0a5..4000608b56c016947c1f82963fce0eb7f98587c3 100644
+--- a/proto/kacho/cloud/iori/v1/resources.proto
++++ b/proto/kacho/cloud/iori/v1/resources.proto
+@@ -412,6 +412,9 @@ message ControllerTarget {
+   // Confirmed by the issuer reconciler through the central API. An absent
+   // status means the controller must wait before creating route resources.
+   ManagedHTTPSIssuerStatus managed_https_issuer = 12;
++  // Present only for an active, automatically managed web route. Admission
++  // must read it again for each request and approval. Never cache this field.
++  ManagedHTTPSIssuance managed_https_issuance = 13;
+ }
+
+ // Private readback bound to one accepted revision and Kubernetes lifetime.
+@@ -856,3 +859,15 @@ message TrustedBuildBarrierActivation {
+   string bundle_digest = 2;
+   google.protobuf.Timestamp expires_at = 3;
+ }
++
++// The current assignment for the installation's managed route profile.
++// The digest commits to the complete issuer assignment, including the
++// namespace, application SA and Deployment UIDs, component, spec and version.
++// This is bound to the surrounding authenticated GetTarget response. It is
++// neither a bearer credential nor permission to choose a different DNS zone.
++message ManagedHTTPSIssuance {
++  string assignment_id = 1;
++  string assignment_digest = 2;
++  string route_name = 3;
++  string issuer_uid = 4;
++}
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index e1fc9790621c7aba598a670435f114b962c0bc0e..a2ae0e46061620aecd8fbc204a09a46f58db9cab 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -143,7 +143,7 @@ RENDERABLE_IMAGES = {
+     76: V32_IMAGES | {"iori-admin"},
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
+-    **dict.fromkeys((79, 80, 81, 82, 83), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
++    **dict.fromkeys(range(79, 85), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
+                     | {"iori-admin", "iori-notes"}),
+ }
+ V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+@@ -212,6 +212,7 @@ NATIVE_COMPONENTS = {
+     81: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     82: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     83: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    84: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532
+ PORTAL_MOUNT = "/var/run/iori/portal"

@@ -186,6 +186,7 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 | `/validate/native-update` | Проверяет изменение Deployment и его подресурса scale по действующему назначению. |
 | `/validate/native-material-create` | Проверяет создание ConfigMap с материалами доставки. |
 | [`/validate/managed-https-create`](../../internal/nativeadmission/managed_https_admission.go) | Сверяет создание Service, NetworkPolicy, Certificate, EnvoyProxy, Gateway и HTTPRoute с планом HTTPS конкретного компонента. Для Service, NetworkPolicy и HTTPRoute также проверяет UPDATE. |
+| [`/validate/managed-https-request`](../../internal/nativeadmission/managed_https_request.go) | Сверяет CREATE запроса сертификата и первое одобрение в status с действующим назначением, UID аккаунта cert-manager и приложения, владельцем Certificate, ревизией и DNS-именем. При продлении проверяет их заново. Обращается к Iori API и Kubernetes API, без чтения приватного ключа и без записи в OpenBao. |
 | `/mutate`, `/validate` | Подготавливает и проверяет управляемый Pod. Для реального разрешённого Pod Deployment связывает UID с проверенным планом и существующей идентичностью приложения. |
 
 [Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.

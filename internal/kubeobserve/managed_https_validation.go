@@ -316,23 +316,19 @@ func (p *ManagedHTTPSRoute) certificateRevision(certificate managedHTTPSDocument
 func (p *ManagedHTTPSRoute) verifyCertificateRequest(current managedHTTPSCertificateRevision, certUID string,
 	request managedHTTPSDocument,
 ) (*x509.Certificate, error) {
-	var spec struct {
-		IssuerRef     managedHTTPSIssuerRef
-		Username, UID string
-		IsCA          bool
-	}
 	var status struct {
 		Certificate []byte
 		Conditions  []routeReferenceCondition
 	}
 	owner := managedHTTPSOwnerReference{APIVersion: managedHTTPSCertVersion, Kind: "Certificate", Name: p.certificateName(), UID: certUID}
-	requester := p.profile.CertificateRequester
 	if !slices.Equal(request.owners, []managedHTTPSOwnerReference{owner}) ||
 		request.annotations["cert-manager.io/certificate-name"] != p.certificateName() ||
-		request.annotations["cert-manager.io/certificate-revision"] != strconv.FormatInt(current.revision, 10) ||
-		json.Unmarshal(request.spec, &spec) != nil || spec.IsCA || spec.IssuerRef != p.issuerRef() ||
-		spec.Username != "system:serviceaccount:"+requester.Namespace+":"+requester.Name || spec.UID != requester.UID {
+		request.annotations["cert-manager.io/certificate-revision"] != strconv.FormatInt(current.revision, 10) {
 		return nil, fmt.Errorf("%w: CertificateRequest identity", ErrManagedHTTPSMismatch)
+	}
+	csr, err := p.checkRequestProfile(request.spec)
+	if err != nil {
+		return nil, err
 	}
 	if json.Unmarshal(request.status, &status) != nil {
 		return nil, ErrManagedHTTPSPending
@@ -355,6 +351,7 @@ func (p *ManagedHTTPSRoute) verifyCertificateRequest(current managedHTTPSCertifi
 	leaf, err := x509.ParseCertificate(block.Bytes)
 	if err != nil || leaf.IsCA || leaf.Subject.CommonName != "" || !leaf.NotBefore.Equal(current.notBefore) ||
 		!leaf.NotAfter.Equal(current.notAfter) || !exactManagedHTTPSSAN(leaf, p.hostname) ||
+		!bytes.Equal(leaf.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) ||
 		!slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) || len(leaf.UnknownExtKeyUsage) != 0 {
 		return nil, fmt.Errorf("%w: managed HTTPS certificate identity", ErrManagedHTTPSMismatch)
 	}

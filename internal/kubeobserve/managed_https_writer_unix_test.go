@@ -645,3 +645,77 @@ func TestManagedHTTPSWriterRetirementRejectsAReplacementUID(t *testing.T) {
 		t.Fatalf("retirement touched a replacement object: %v %v", err, f.events)
 	}
 }
+
+func TestManagedHTTPSWriterUpgradesReceiptOnlyUnderCurrentAuthority(t *testing.T) {
+	for _, retire := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retirement=%v", retire), func(t *testing.T) {
+			f, writer := newManagedHTTPSWriterFixture(t)
+			p, version := f.fixture.route, managedHTTPSFixtureVersion(1)
+			provision := writer.Provision(version, f.fixture.uids.Issuer)
+			initial, err := provision(t.Context(), p, f.check)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts := writer.config.Receipts
+			path := receipts.directory + "/" + p.name + ".https.json"
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr, err := json.Marshal(p.target.Address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Use the exact bytes an older writer left on disk.
+			legacy := strings.Replace(string(before), `"schema":2,"address":`+string(addr), `"schema":1`, 1)
+			if legacy == string(before) {
+				t.Fatal("receipt fixture did not change")
+			}
+			if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := receipts.requestReceipt(p.name, p.target.Address.AccountID, initial.Certificate); !errors.Is(err, ErrManagedHTTPSMismatch) {
+				t.Fatalf("legacy record permitted renewal: %v", err)
+			}
+			reconcile := func(route *ManagedHTTPSRoute) error {
+				if retire {
+					return writer.Delete(t.Context(), route, managedHTTPSFixtureVersion(2), f.check)
+				}
+				got, err := provision(t.Context(), route, f.check)
+				if err == nil && got != initial {
+					t.Fatal("resource identity changed during upgrade")
+				}
+				return err
+			}
+			f.failCheck = true
+			if !errors.Is(reconcile(p), ErrManagedHTTPSMismatch) {
+				t.Fatal("reconciled without authority")
+			}
+			f.failCheck = false
+			target := p.target
+			target.ServiceAccountUID = UID(routeReferenceTestUID(96))
+			other, err := PlanManagedHTTPSRoute(p.profile, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(reconcile(other), ErrManagedHTTPSMismatch) {
+				t.Fatal("reconciled under a replacement SA")
+			}
+			if raw, err := os.ReadFile(path); err != nil || string(raw) != legacy || len(f.events) != 6 {
+				t.Fatal("unauthorized migration changed the journal or resources")
+			}
+			if err := reconcile(p); err != nil {
+				t.Fatal(err)
+			}
+			current, err := receipts.load(p.name)
+			if err != nil || current == nil || current.Schema != 2 || current.Address != p.target.Address || current.Retired != retire {
+				t.Fatalf("incorrect migration: %v", err)
+			}
+			if !retire {
+				if _, err := receipts.requestReceipt(p.name, p.target.Address.AccountID, initial.Certificate); err != nil || len(f.events) != 6 {
+					t.Fatalf("migration lost the claim or repeated writes: %v", err)
+				}
+			}
+		})
+	}
+}

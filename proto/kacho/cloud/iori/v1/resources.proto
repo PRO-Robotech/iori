@@ -412,6 +412,9 @@ message ControllerTarget {
   // Confirmed by the issuer reconciler through the central API. An absent
   // status means the controller must wait before creating route resources.
   ManagedHTTPSIssuerStatus managed_https_issuer = 12;
+  // Present only for an active, automatically managed web route. Admission
+  // must read it again for each request and approval. Never cache this field.
+  ManagedHTTPSIssuance managed_https_issuance = 13;
 }
 
 // Private readback bound to one accepted revision and Kubernetes lifetime.
@@ -855,4 +858,16 @@ message TrustedBuildBarrierActivation {
   string operation_id = 1;
   string bundle_digest = 2;
   google.protobuf.Timestamp expires_at = 3;
+}
+
+// The current assignment for the installation's managed route profile.
+// The digest commits to the complete issuer assignment, including the
+// namespace, application SA and Deployment UIDs, component, spec and version.
+// This is bound to the surrounding authenticated GetTarget response. It is
+// neither a bearer credential nor permission to choose a different DNS zone.
+message ManagedHTTPSIssuance {
+  string assignment_id = 1;
+  string assignment_digest = 2;
+  string route_name = 3;
+  string issuer_uid = 4;
 }

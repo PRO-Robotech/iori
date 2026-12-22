@@ -140,6 +140,7 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 			return nil, err
 		}
 		handler = mountEffectReaderPath(handler, nativeadmission.ManagedHTTPSCreatePath, managed.guard)
+		handler = mountEffectReaderPath(handler, nativeadmission.ManagedHTTPSRequestPath, managed.requests)
 		w.managedHTTPSRuntime = managed
 		closePlan := w.embedded.local.close
 		w.embedded.local.close = func() {

@@ -28,9 +28,17 @@ const (
 	controllerListParallelism = 8
 )
 
+// ManagedIssuerRead binds a completed controller observation to its stored,
+// independently verified assignment. The service decides whether the current
+// live target still permits automatic issuance.
+type ManagedIssuerRead struct {
+	Status                                         *ioriv1.ManagedHTTPSIssuerStatus
+	InstallationID, AssignmentID, AssignmentDigest string
+}
+
 // ManagedIssuerLookup reads an observation bound to the exact assignment
 // already authorized by GetTarget. It cannot initiate issuer work.
-type ManagedIssuerLookup func(context.Context, store.AssignmentState) (*ioriv1.ManagedHTTPSIssuerStatus, error)
+type ManagedIssuerLookup func(context.Context, store.AssignmentState) (*ManagedIssuerRead, error)
 
 func (s *Service) WithManagedIssuerLookup(lookup ManagedIssuerLookup) *Service {
 	enabled := *s
@@ -332,9 +340,9 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if err != nil {
 		return nil, err
 	}
-	var issuer *ioriv1.ManagedHTTPSIssuerStatus
+	var observation *ManagedIssuerRead
 	if s.managedIssuer != nil && identity != nil && mode == "active" && state.Current != nil {
-		issuer, err = s.managedIssuer(ctx, state)
+		observation, err = s.managedIssuer(ctx, state)
 		if err != nil || ctx.Err() != nil {
 			return nil, apierror.Dependency()
 		}
@@ -349,11 +357,7 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	}
 	if planState == "usable" && identity != nil && identity.GetExpiresAt().AsTime().After(time.Now()) {
 		target.LiveWorkloadIdentity = identity
-		if issuer != nil && issuer.GetClusterId() == identity.GetClusterId() &&
-			issuer.GetGeneration() == target.GetTarget().GetGeneration() && issuer.GetRevision() == target.GetCurrent().GetRevision() &&
-			issuer.GetSpecDigest() == target.GetCurrent().GetSpecDigest() && issuer.GetProtectedTargetsDigest() == target.GetProtectedTargetsDigest() {
-			target.ManagedHttpsIssuer = issuer
-		}
+		observation.attach(target)
 	}
 	return target, nil
 }

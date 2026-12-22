@@ -118,7 +118,7 @@ func (w *ManagedHTTPSWriter) ensure(ctx context.Context, p *ManagedHTTPSRoute, v
 	if err != nil {
 		return ManagedHTTPSUIDs{}, err
 	}
-	binding, digest, err := w.receiptDigests(p)
+	binding, digest, err := w.reader.receiptDigests(p)
 	if err != nil {
 		return ManagedHTTPSUIDs{}, err
 	}
@@ -137,16 +137,17 @@ func (w *ManagedHTTPSWriter) ensure(ctx context.Context, p *ManagedHTTPSRoute, v
 		return ManagedHTTPSUIDs{}, err
 	}
 	if receipt == nil || (receipt.Retired && version.advances(receipt.Version)) {
-		receipt = &managedHTTPSReceipt{Schema: 1, Binding: binding, Version: version, ManifestHash: digest,
+		receipt = &managedHTTPSReceipt{Schema: 2, Address: p.target.Address, Binding: binding, Version: version, ManifestHash: digest,
 			IssuerUID: issuerUID, Resources: map[string]managedHTTPSClaim{}}
 		if err := w.config.Receipts.save(p.name, receipt); err != nil {
 			return ManagedHTTPSUIDs{}, err
 		}
-	} else if receipt.Retiring || receipt.Binding != binding || receipt.IssuerUID != issuerUID ||
+	} else if receipt.Retiring || !receipt.matchesRoute(p.target.Address, binding) || receipt.IssuerUID != issuerUID ||
 		(receipt.Version == version && receipt.ManifestHash != digest) ||
 		(receipt.Version != version && !version.advances(receipt.Version)) {
 		return ManagedHTTPSUIDs{}, fmt.Errorf("%w: assignment or route version", ErrManagedHTTPSMismatch)
-	} else if receipt.Version != version {
+	} else if receipt.Version != version || receipt.Schema == 1 {
+		receipt.Schema, receipt.Address = 2, p.target.Address
 		receipt.Version, receipt.ManifestHash = version, digest
 		if err := w.config.Receipts.save(p.name, receipt); err != nil {
 			return ManagedHTTPSUIDs{}, err
@@ -173,8 +174,8 @@ func (w *ManagedHTTPSWriter) valid(p *ManagedHTTPSRoute, version ManagedHTTPSRev
 	return w != nil && p != nil && len(p.objects) != 0 && w.config.ClusterID == p.profile.ClusterID && version.valid() && check != nil
 }
 
-func (w *ManagedHTTPSWriter) receiptDigests(p *ManagedHTTPSRoute) (binding, desired string, err error) {
-	envelope, err := json.Marshal([]any{w.reader.origin.String(), p.name, p.hostname, p.profile, p.target.Deployment, p.target.ServiceAccountUID})
+func (o *ManagedHTTPSObserver) receiptDigests(p *ManagedHTTPSRoute) (binding, desired string, err error) {
+	envelope, err := json.Marshal([]any{o.origin.String(), p.name, p.hostname, p.profile, p.target.Deployment, p.target.ServiceAccountUID})
 	if err != nil {
 		return "", "", ErrInvalidConfig
 	}

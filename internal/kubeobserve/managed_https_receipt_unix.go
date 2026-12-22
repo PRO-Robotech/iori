@@ -11,9 +11,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func lockManagedHTTPSReceipt(dir *os.File, name string) (func(), error) {
+func lockManagedHTTPSReceipt(dir *os.File, name string, create bool) (func(), error) {
 	var stat unix.Stat_t
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	flags := unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+	if create {
+		flags |= unix.O_RDWR | unix.O_CREAT
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
