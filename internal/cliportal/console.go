@@ -82,7 +82,7 @@ type catalogView struct {
 var errCatalogScope = errors.New("catalog does not match the requested scope")
 
 func (h *Handler) catalog(ctx context.Context, route portalroute.Route, token string) (catalogView, ioriclient.ResponseMeta, error) {
-	size := int32(25)
+	size := int32(portalroute.CatalogPageSize)
 	page := ioriclient.CatalogPage{Size: &size}
 	if token != "" {
 		page.Token = &token

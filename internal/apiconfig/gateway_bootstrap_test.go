@@ -6,12 +6,15 @@ package apiconfig
 import (
 	"context"
 	"errors"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
 func TestGatewayOAuthControllerProfiles(t *testing.T) {
@@ -34,6 +37,75 @@ func TestGatewayOAuthControllerProfiles(t *testing.T) {
 				t.Fatal("invalid installed OAuth authority")
 			}
 		})
+	}
+}
+
+func TestGatewayOAuthBrowserSelection(t *testing.T) {
+	const env = "IORI_GATEWAY_BROWSER_ORIGIN"
+	const origin = "https://iori-console.prt-iori.svc.cluster.local"
+	t.Setenv(env, "")
+	if err := os.Unsetenv(env); err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := configuredGatewayOAuthProfiles()
+	if err != nil || !slices.Equal(profiles, gatewayEnrollmentProfiles[:]) || len(profiles) != 3 {
+		t.Fatalf("unexpected default OAuth profiles: %v, %v", profiles, err)
+	}
+	for _, value := range []string{"", origin + "/", origin + ":443", " " + origin, "https://example.test"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(env, value)
+			err := ReconcileGatewayOAuth(t.Context(), "invalid-kubernetes-origin")
+			if err == nil || err.Error() != "invalid gateway browser OAuth origin" {
+				t.Fatalf("unexpected browser origin result: %v", err)
+			}
+		})
+	}
+	t.Setenv(env, origin)
+	profiles, err = configuredGatewayOAuthProfiles()
+	if err != nil || len(profiles) != 4 || !slices.Equal(profiles[:3], gatewayEnrollmentProfiles[:]) {
+		t.Fatalf("unexpected browser OAuth profiles: %v, %v", profiles, err)
+	}
+	profile := profiles[3]
+	config := gatewayOAuthConfig(kubeobserve.PortalEnrollmentConfig{}, profile)
+	if config.Purpose != platformsecrets.OAuthBrowser || config.ReceiptName != "iori-gateway-browser-oauth-receipt" ||
+		config.ClientName != "iori-gateway-browser" || config.PortalOrigin != origin ||
+		config.Audience != "https://iori-api.prt-iori.svc.cluster.local" || config.Mode != platformsecrets.ModeBootstrap ||
+		config.SecretName != "" || !profile.selectAudience {
+		t.Fatalf("invalid browser OAuth profile: %+v", config)
+	}
+}
+
+func TestGatewayOAuthBrowserReceiptCollisions(t *testing.T) {
+	t.Setenv("IORI_GATEWAY_BROWSER_ORIGIN", "https://iori-console.prt-iori.svc.cluster.local")
+	profiles, err := configuredGatewayOAuthProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery := kubeobserve.PortalEnrollmentConfig{}
+	ids := map[platformsecrets.OAuthEnrollmentPurpose]string{
+		platformsecrets.OAuthPrimary:      "oic-00000000000000001",
+		platformsecrets.OAuthRegistration: "oic-00000000000000002",
+		platformsecrets.OAuthVault:        "oic-00000000000000003",
+	}
+	read := func(_ context.Context, cfg kubeobserve.OpenBaoPortalEnrollmentConfig) (string, error) {
+		if id := ids[cfg.Purpose]; id != "" {
+			return id, nil
+		}
+		return "", kubeobserve.ErrPortalOAuthReceiptPending
+	}
+	pending, err := pendingGatewayOAuthReceipts(t.Context(), delivery, profiles, read)
+	if err != nil || len(pending) != 1 || pending[0].purpose != platformsecrets.OAuthBrowser {
+		t.Fatalf("unexpected pending receipts: %v, %v", pending, err)
+	}
+	for _, profile := range gatewayEnrollmentProfiles {
+		ids[platformsecrets.OAuthBrowser] = ids[profile.purpose]
+		if _, err := pendingGatewayOAuthReceipts(t.Context(), delivery, profiles, read); err == nil {
+			t.Fatalf("accepted browser OAuth client ID shared with %s", profile.purpose)
+		}
+	}
+	ids[platformsecrets.OAuthBrowser] = "oic-00000000000000004"
+	if pending, err := pendingGatewayOAuthReceipts(t.Context(), delivery, profiles, read); err != nil || len(pending) != 0 {
+		t.Fatalf("distinct receipts failed: %v, %v", pending, err)
 	}
 }
 

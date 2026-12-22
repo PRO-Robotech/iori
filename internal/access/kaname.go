@@ -72,6 +72,10 @@ type KanameConfig struct {
 	// claims. NewDirectKaname enables it for the credential relay.
 	RequireDirectAudience bool
 
+	// BrowserReadClientID pins the separate Gateway browser OAuth client on the
+	// primary user authority. Admission also requires a WithBrowserRead context.
+	BrowserReadClientID string
+
 	// When set, both fields select a separate mTLS channel for IsRevoked only.
 	RevocationAddress   string
 	RevocationTLSConfig *tls.Config
@@ -88,6 +92,7 @@ type kanameProfile struct {
 	excludedAudience      string
 	requireDirectAudience bool
 	portalClientID        string
+	browserReadClientID   string
 	serviceAccountClients map[string]string
 	timeout               time.Duration
 	vaultExchange         VaultExchangeTransport
@@ -109,6 +114,7 @@ type actorVerification struct {
 	authority      *Kaname
 	actor          Actor
 	request        context.Context
+	browserRead    *browserReadAdmission
 	tokenID        string
 	revalidate     func(context.Context) error
 	credentialCopy func() []byte
@@ -139,6 +145,10 @@ func newKaname(cfg KanameConfig, generation *kanameGeneration) (*Kaname, error) 
 	if cfg.Issuer == "" || cfg.Audience == "" || cfg.Timeout <= 0 ||
 		cfg.Audience == cfg.ExcludedAudience || (cfg.PortalClientID == "" && len(cfg.ServiceAccountClients) == 0) {
 		return nil, errors.New("Kaname requires an issuer, audience, allowed client and positive timeout")
+	}
+	if cfg.BrowserReadClientID != "" && (!browserOAuthClientID.MatchString(cfg.BrowserReadClientID) ||
+		cfg.PortalClientID == "" || cfg.BrowserReadClientID == cfg.PortalClientID || cfg.RequireDirectAudience) {
+		return nil, errors.New("Kaname browser reads require a separate OAuth client on the primary user authority")
 	}
 	if !verifiedClientTLS(cfg.TLSConfig) {
 		return nil, errors.New("Kaname requires a client certificate and verified server TLS")
@@ -195,7 +205,8 @@ func newKaname(cfg KanameConfig, generation *kanameGeneration) (*Kaname, error) 
 		kanameProfile: kanameProfile{
 			introspectionURL: endpoint.String(), issuer: cfg.Issuer, audience: cfg.Audience, excludedAudience: cfg.ExcludedAudience,
 			requireDirectAudience: cfg.RequireDirectAudience, portalClientID: cfg.PortalClientID, serviceAccountClients: clients,
-			timeout: cfg.Timeout, vaultExchange: cfg.VaultExchange,
+			browserReadClientID: cfg.BrowserReadClientID,
+			timeout:             cfg.Timeout, vaultExchange: cfg.VaultExchange,
 		},
 		introspection: &http.Client{
 			Transport:     introspectionTransport,
@@ -265,7 +276,8 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 	if len(bearer) == 0 || len(bearer)+len("token=") > maxIntrospectionForm {
 		return Actor{}, ErrUnauthenticated
 	}
-	actor, jti, err := k.candidate(bearer)
+	browser := browserReadFromContext(ctx)
+	actor, jti, err := k.candidate(bearer, browser)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -298,8 +310,11 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 		return Actor{}, ErrUnauthenticated
 	}
 	actor.verification = &actorVerification{
-		authority: k, actor: actor, request: requestContext, tokenID: jti, revalidate: revalidate,
-		credentialCopy: func() []byte { return []byte(bearer) }, digest: sha256.Sum256([]byte(bearer)),
+		authority: k, actor: actor, request: requestContext, browserRead: browser, tokenID: jti, revalidate: revalidate,
+	}
+	if browser == nil {
+		actor.verification.credentialCopy = func() []byte { return []byte(bearer) }
+		actor.verification.digest = sha256.Sum256([]byte(bearer))
 	}
 	return actor, nil
 }
@@ -374,6 +389,12 @@ func (k *Kaname) checkSessionRevocation(ctx context.Context, jti string) error {
 var ioriRelation = regexp.MustCompile(`^v_[a-z][a-z0-9_]*$`)
 
 func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string) (bool, error) {
+	if browser := browserReadFromContext(ctx); browser != nil {
+		if !browserReadQuestion(object, relation) {
+			return false, ErrUnauthenticated
+		}
+		return k.askIAM(ctx, actor, actor.SubjectID, object, relation, browser)
+	}
 	// This question is valid only for the caller's own interactive session.
 	// Keep it out of the general stored-initiator and controller checks.
 	if source, database := strings.CutPrefix(object, "iori_database:"); database {
@@ -382,7 +403,7 @@ func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string
 			!databaseidentity.ValidSourceID(source) || relation != "v_migratedatabase" {
 			return false, fmt.Errorf("%w: invalid database migration question", ErrUnavailable)
 		}
-		return k.askIAM(ctx, actor, actor.SubjectID, object, relation)
+		return k.askIAM(ctx, actor, actor.SubjectID, object, relation, nil)
 	}
 	return k.checkSubject(ctx, actor, actor.SubjectID, object, relation)
 }
@@ -390,7 +411,7 @@ func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string
 // Revalidate confirms the original credential for this attempt. It exposes no
 // token and confers no permission on a resource owned by another authority.
 func (k *Kaname) Revalidate(ctx context.Context, actor Actor) error {
-	verification, err := k.verificationFor(actor)
+	verification, err := k.verificationFor(actor, browserReadFromContext(ctx))
 	if err != nil {
 		return err
 	}
@@ -402,7 +423,7 @@ func (k *Kaname) Revalidate(ctx context.Context, actor Actor) error {
 // CredentialDigest returns the hash of the exact original bearer after fresh
 // admission. It binds a proof to the bearer without exporting the credential.
 func (k *Kaname) CredentialDigest(ctx context.Context, actor Actor) ([sha256.Size]byte, error) {
-	verification, err := k.verificationFor(actor)
+	verification, err := k.verificationFor(actor, nil)
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
@@ -478,7 +499,7 @@ func (k *Kaname) ExchangeVaultGrant(ctx context.Context, actor Actor, digest [sh
 // returning.
 func (k *Kaname) withOriginalCredential(ctx context.Context, actor Actor, digest [sha256.Size]byte,
 	preflight func(context.Context) error, use func(context.Context, []byte) error) error {
-	verification, err := k.verificationFor(actor)
+	verification, err := k.verificationFor(actor, nil)
 	if err != nil {
 		return err
 	}
@@ -590,11 +611,11 @@ func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, objec
 	if !allowedQuestion(object, relation) {
 		return false, fmt.Errorf("%w: invalid Kaname permission question", ErrUnavailable)
 	}
-	return k.askIAM(ctx, actor, subjectID, object, relation)
+	return k.askIAM(ctx, actor, subjectID, object, relation, nil)
 }
 
-func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, relation string) (bool, error) {
-	verification, err := k.verificationFor(actor)
+func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, relation string, browser *browserReadAdmission) (bool, error) {
+	verification, err := k.verificationFor(actor, browser)
 	if err != nil {
 		return false, err
 	}
@@ -637,12 +658,18 @@ func (k *Kaname) checkIAM(ctx context.Context, subjectID, object, relation strin
 	return reply.GetAllowed(), nil
 }
 
-func (k *Kaname) verificationFor(actor Actor) (*actorVerification, error) {
+func (k *Kaname) verificationFor(actor Actor, browser *browserReadAdmission) (*actorVerification, error) {
 	verification := actor.verification
 	actor.verification = nil
+	if k == nil || verification == nil || verification.browserRead != browser {
+		return nil, ErrUnauthenticated
+	}
+	if browser != nil && (k.browserReadClientID != browser.clientID || actor.ClientID != browser.clientID || actor.InstallationController) {
+		return nil, ErrUnauthenticated
+	}
 	// Private mTLS admission sets this field independently of Kaname.
 	actor.InstallationController = false
-	if k == nil || verification == nil || verification.authority == nil || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
+	if verification.authority == nil || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
 		return nil, ErrUnauthenticated
 	}
 	if k.rotation != nil {

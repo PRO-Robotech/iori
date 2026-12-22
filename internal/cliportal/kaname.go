@@ -32,6 +32,8 @@ const (
 
 	// KanameOAuthCallbackPath is the exact HTTPS callback registered in Kaname.
 	KanameOAuthCallbackPath = loginPath + "/oauth/callback"
+	// BrowserOAuthCallbackPath is the HTTPS callback for the Gateway browser client.
+	BrowserOAuthCallbackPath = "/console/oauth/callback"
 )
 
 var (
@@ -104,13 +106,22 @@ func (k *Kaname) cliSessionClient() (issuer, audience, clientID, redirectURI str
 }
 
 func NewKaname(config KanameConfig) (*Kaname, error) {
+	return newKaname(config, KanameOAuthCallbackPath)
+}
+
+// NewBrowserKaname creates a Kaname client for the Gateway browser callback.
+func NewBrowserKaname(config KanameConfig) (*Kaname, error) {
+	return newKaname(config, BrowserOAuthCallbackPath)
+}
+
+func newKaname(config KanameConfig, callbackPath string) (*Kaname, error) {
 	if config.Timeout == 0 {
 		config.Timeout = kanameDefaultTimeout
 	}
 	origin, err := ioriclient.NormalizeOrigin(config.Origin)
 	issuerOrigin, issuerErr := ioriclient.NormalizeOrigin(config.TokenProfile.Issuer)
 	if err != nil || issuerErr != nil || origin != issuerOrigin ||
-		!validKanameEndpoint(config.RedirectURI, KanameOAuthCallbackPath) ||
+		!validKanameEndpoint(config.RedirectURI, callbackPath) ||
 		!validKanameSecret(config.ClientSecret) || config.ClientID == "" ||
 		config.ClientID != config.TokenProfile.PortalClientID || len(config.TokenProfile.ServiceAccountClients) != 0 ||
 		config.Timeout <= 0 || config.Timeout > kanameMaxTimeout {

@@ -948,22 +948,22 @@ func TestKanameDirectAudienceProfile(t *testing.T) {
 func TestKanameServiceAccountRequiresExactClientBinding(t *testing.T) {
 	jwt := testJWT(t, serviceAccountClaims())
 	authority := &Kaname{kanameProfile: kanameProfile{issuer: testIssuer, audience: testAudience, portalClientID: "portal"}}
-	if _, _, err := authority.candidate(jwt); !errors.Is(err, ErrUnauthenticated) {
+	if _, _, err := authority.candidate(jwt, nil); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("unconfigured service account = %v", err)
 	}
 	authority.serviceAccountClients = map[string]string{"sack1": "sva2"}
-	if _, _, err := authority.candidate(jwt); !errors.Is(err, ErrUnauthenticated) {
+	if _, _, err := authority.candidate(jwt, nil); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("mismatched service account = %v", err)
 	}
 	authority.serviceAccountClients["sack1"] = "sva1"
-	actor, jti, err := authority.candidate(jwt)
+	actor, jti, err := authority.candidate(jwt, nil)
 	if err != nil || jti != "" || actor.SubjectID != "service_account:sva1" || actor.ClientID != "sack1" || actor.AccountID != "acc1" || actor.Level != 0 {
 		t.Fatalf("service account profile = %+v, JTI %q, error %v", actor, jti, err)
 	}
 	for _, account := range []string{"", "acc2", " account"} {
 		claims := serviceAccountClaims()
 		claims["kaname_active_account"] = account
-		if _, _, err := authority.candidate(testJWT(t, claims)); !errors.Is(err, ErrUnauthenticated) {
+		if _, _, err := authority.candidate(testJWT(t, claims), nil); !errors.Is(err, ErrUnauthenticated) {
 			t.Fatalf("mismatched service account scope accepted: %v", err)
 		}
 	}

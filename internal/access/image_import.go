@@ -16,7 +16,7 @@ import (
 // ImageImportTokenID returns the non-secret revocation key for a verified
 // interactive credential. The credential itself stays in the original request.
 func (k *Kaname) ImageImportTokenID(ctx context.Context, actor Actor) (string, error) {
-	verification, err := k.verificationFor(actor)
+	verification, err := k.verificationFor(actor, nil)
 	if err != nil {
 		return "", err
 	}

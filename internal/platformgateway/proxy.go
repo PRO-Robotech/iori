@@ -86,7 +86,7 @@ const (
 )
 
 // New requires a dedicated listener reachable only by the trusted Envoy edge.
-// Envoy must set X-Iori-Gateway-Client-IP from the direct peer on Login routes.
+// Envoy must set X-Iori-Gateway-Client-IP from the direct peer on sign-in routes.
 func New(hosts Hosts, upstreams map[Backend]Upstream, authorize Authorizer) (*Gateway, error) {
 	if authorize == nil {
 		return nil, errors.New("platform gateway requires an authorizer")
@@ -308,24 +308,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeGatewayFailure(w, route, err)
 			return
 		}
-		if route.Name == applicationMetricsRoute && (forward.Body != http.NoBody || forward.GetBody != nil ||
-			!emptyRequestBody(forward, forward.Header)) {
-			writeGatewayFailure(w, route, ErrForbidden)
+		if err := g.attachMetricsProof(ctx, route, admission, forward); err != nil {
+			writeGatewayFailure(w, route, err)
 			return
-		}
-		if route.Name == applicationMetricsRoute && g.metrics != nil {
-			forward.Header.Del(metricsgrant.Header)
-			if exact, ok := admission.confirmed(); ok {
-				proof, err := g.metrics.issue(ctx, exact)
-				if err != nil {
-					writeGatewayFailure(w, route, err)
-					return
-				}
-				forward.Header.Set(metricsgrant.Header, proof)
-			} else if admission.outcome != visibilityOnly {
-				writeGatewayFailure(w, route, ErrForbidden)
-				return
-			}
 		}
 	}
 	upstream := g.upstreams[route.Backend]
@@ -431,17 +416,25 @@ func gatewayHeaders(route Route, r *http.Request) (http.Header, error) {
 		}
 	}
 	if route.Backend == Login {
-		values := input.Values(clientIPHeader)
-		if len(values) != 1 {
-			return nil, ErrInvalidRequest
-		}
-		ip, err := netip.ParseAddr(values[0])
-		if err != nil || ip.Zone() != "" {
-			return nil, ErrInvalidRequest
+		ip, err := envoyClientIP(input)
+		if err != nil {
+			return nil, err
 		}
 		out.Set(forwardedForHeader, ip.String())
 	}
 	return out, nil
+}
+
+func envoyClientIP(header http.Header) (netip.Addr, error) {
+	values := header.Values(clientIPHeader)
+	if len(values) != 1 {
+		return netip.Addr{}, ErrInvalidRequest
+	}
+	ip, err := netip.ParseAddr(values[0])
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, ErrInvalidRequest
+	}
+	return ip, nil
 }
 
 func copyHeaders(dst, src http.Header, names ...string) {

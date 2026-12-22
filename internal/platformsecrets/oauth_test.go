@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,51 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 )
+
+func TestOAuthBrowserWriterUsesSeparateKVPaths(t *testing.T) {
+	if !OAuthBrowser.Valid() {
+		t.Fatal("browser must be a recognized enrollment purpose")
+	}
+	if _, err := OpenOAuthEnrollmentStore(OAuthBrowser, OAuthEnrollmentAgentSocket); err == nil {
+		t.Fatal("standalone enrollment agent accepted browser purpose")
+	}
+	claim := OAuthEnrollmentClaim{Attempt: strings.Repeat("a", 32), Binding: strings.Repeat("b", 64)}
+	metadata := map[string]any{
+		"current_version": json.Number("1"),
+		"versions":        map[string]any{"1": map[string]any{"deletion_time": "", "destroyed": false}},
+	}
+	var requests []string
+	writer, err := OpenOAuthEnrollmentWriter(OAuthBrowser, func(_ context.Context, method, path string, _ []byte) (map[string]any, error) {
+		requests = append(requests, method+" "+path)
+		if method == http.MethodPost {
+			return map[string]any{"version": json.Number("1")}, nil
+		}
+		return metadata, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.CreateClaim(t.Context(), claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.CreateCredentials(t.Context(), OAuthEnrollmentCredentials{
+		Claim: claim, Client: kanameauthority.InteractiveClientCredentials{
+			ID: "ic-00000000000000000", ClientID: "oic-00000000000000000", ClientSecret: []byte(strings.Repeat("A", 43)),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.ConfirmCredentials(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(requests, []string{
+		"POST platform-secrets/data/prt-iori/cli-oauth/browser/v1/claim",
+		"POST platform-secrets/data/prt-iori/cli-oauth/browser/v1/credentials",
+		"GET platform-secrets/metadata/prt-iori/cli-oauth/browser/v1/credentials",
+	}) {
+		t.Fatalf("unexpected browser enrollment paths: %v", requests)
+	}
+}
 
 func TestOAuthAgentUsesExactCASPaths(t *testing.T) {
 	for _, purpose := range []OAuthEnrollmentPurpose{OAuthPrimary, OAuthRegistration, OAuthVault} {

@@ -157,7 +157,7 @@ type portalPublicReceipt struct {
 // observing a previous claim can publish stored credentials, never invoke
 // Kaname Create. Verify mode requires the completed, immutable receipt.
 func EnsureOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentConfig, store PortalEnrollmentKV, prepare PreparePortalClient) (string, error) {
-	if ctx == nil || store == nil {
+	if ctx == nil || store == nil || cfg.Purpose == platformsecrets.OAuthBrowser {
 		return "", PortalEnrollmentConfiguration
 	}
 	p, err := openBaoPortalReceipt(cfg)
@@ -190,6 +190,15 @@ func openBaoPortalReceipt(cfg OpenBaoPortalEnrollmentConfig) (openBaoPortalEnrol
 	issuer, issuerErr := ioriclient.NormalizeOrigin(cfg.Issuer)
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
 	callback := origin + cliportal.KanameOAuthCallbackPath
+	if cfg.Purpose == platformsecrets.OAuthBrowser {
+		if cfg.ClientName != cliportal.KindBrowserClientName || cfg.ReceiptName != cliportal.KindBrowserReceiptName ||
+			cfg.PortalOrigin != cliportal.KindBrowserOrigin || cfg.Audience != cliportal.KindBrowserAudience {
+			return openBaoPortalEnrollment{}, PortalEnrollmentConfiguration
+		}
+		callback = origin + cliportal.BrowserOAuthCallbackPath
+	} else if cfg.ClientName == cliportal.KindBrowserClientName || cfg.ReceiptName == cliportal.KindBrowserReceiptName {
+		return openBaoPortalEnrollment{}, PortalEnrollmentConfiguration
+	}
 	if cfg.SecretName != "" || !cfg.Purpose.Valid() || !dnsSubdomain(cfg.ReceiptName) ||
 		!nameform.OK(cfg.Namespace) || !nameform.OK(cfg.ReleaseName) ||
 		!nameform.OK(cfg.InstallationID) || !nameform.OK(cfg.ClientName) ||
@@ -392,7 +401,7 @@ func (p openBaoPortalEnrollment) spec(uid, attempt string) kanameauthority.Inter
 		Name: p.cfg.ClientName, RedirectURI: p.callback, Audience: p.cfg.Audience,
 		Labels: map[string]string{
 			"iori-installation": p.cfg.InstallationID, "iori-receipt-uid": uid,
-			"iori-enrollment-purpose": string(p.cfg.Purpose), "iori-enrollment-attempt": attempt,
+			kanameauthority.EnrollmentPurposeLabel: string(p.cfg.Purpose), "iori-enrollment-attempt": attempt,
 		},
 	}
 }

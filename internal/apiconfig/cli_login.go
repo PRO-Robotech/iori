@@ -22,11 +22,12 @@ import (
 // CLILoginConfig enables CLI sign-in on the existing public API listener.
 // The primary origin is also the only origin serving Iori resource APIs.
 type CLILoginConfig struct {
-	Primary        CLILoginProfile   `json:"primary"`
-	Vault          *CLILoginProfile  `json:"vault,omitempty"`
-	Registration   *CLILoginProfile  `json:"registration,omitempty"`
-	ConsoleEnabled bool              `json:"consoleEnabled,omitempty"`
-	Postgres       *CLILoginPostgres `json:"postgres,omitempty"`
+	Primary        CLILoginProfile       `json:"primary"`
+	Vault          *CLILoginProfile      `json:"vault,omitempty"`
+	Registration   *CLILoginProfile      `json:"registration,omitempty"`
+	ConsoleEnabled bool                  `json:"consoleEnabled,omitempty"`
+	GatewayBrowser *GatewayBrowserConfig `json:"gatewayBrowser,omitempty"`
+	Postgres       *CLILoginPostgres     `json:"postgres,omitempty"`
 }
 
 type CLILoginPostgres struct {
@@ -78,6 +79,13 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 			return nil, nil, err
 		}
 		defer clear(registrationClient.secret)
+	}
+	if c.GatewayBrowser != nil {
+		browser := runtime.Listeners.Browser
+		if browser == nil || c.ConsoleEnabled || create == nil || runtime.Listeners.GatewayIdentity == nil ||
+			browser.Binding.ClientID == primaryClient.id || browser.Binding.ClientID == vaultClient.id || browser.Binding.ClientID == registrationClient.id {
+			return nil, nil, errors.New("Gateway browser requires an independent Kaname client, mutual TLS and durable storage")
+		}
 	}
 	newPrimary := cliportal.NewLoginHandler
 	if c.ConsoleEnabled {

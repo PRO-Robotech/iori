@@ -35,7 +35,7 @@ func (c *CatalogAuthority) Check(ctx context.Context, actor Actor, object, relat
 	if !catalogQuestion(object, relation) {
 		return false, fmt.Errorf("%w: invalid native catalog permission question", ErrUnavailable)
 	}
-	return c.authority.askIAM(ctx, actor, actor.SubjectID, object, relation)
+	return c.authority.askIAM(ctx, actor, actor.SubjectID, object, relation, nil)
 }
 
 func catalogQuestion(object, relation string) bool {

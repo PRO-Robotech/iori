@@ -10,6 +10,24 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
+// NewGatewayBrowser serves the console and its OAuth callback on a dedicated
+// origin. Console reads use the local Gateway dispatcher for the Iori API origin.
+func NewGatewayBrowser(origin string, sessions *SessionStore, kaname Backend, dispatcher http.RoundTripper, apiOrigin string) (*Handler, error) {
+	handler, err := newLoginHandler(origin, sessions, kaname, true)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := sessions.apiOrigins[apiOrigin]; !ok || !DistinctBrowserHost(origin, apiOrigin) {
+		return nil, errors.New("gateway browser requires a distinct, configured Iori API origin")
+	}
+	handler.revisions, err = ioriclient.NewLocalReader(apiOrigin, revisionRecipient, dispatcher)
+	if err != nil {
+		return nil, err
+	}
+	handler.embeddedReads = true
+	return handler, nil
+}
+
 // NewEmbeddedHandler enables portal reads when the API installs its local dispatcher.
 func NewEmbeddedHandler(origin string, sessions *SessionStore, kaname Backend) (*Handler, error) {
 	handler, err := NewLoginHandler(origin, sessions, kaname)

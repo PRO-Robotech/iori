@@ -9,12 +9,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 const (
+	CatalogPageSize    = 25
+	StatisticsWindow   = 15 * time.Minute
 	ViewHeader         = "X-Iori-Revision-View"
 	CursorHeader       = "X-Iori-Page-Token"
 	ScriptPath         = "/assets/console.js"
@@ -40,6 +43,11 @@ type Route struct {
 	Revision int64
 	Database string
 	Metric   string
+}
+
+// MetricsQuery pins the observation to the instant the browser read was admitted.
+func (r Route) MetricsQuery(now time.Time) metrics.Query {
+	return metrics.Query{Metric: r.Metric, Start: now.Add(-StatisticsWindow).Unix(), End: now.Unix(), Step: 60}
 }
 
 // AcceptsCursor applies to paginated SDK reads only. Live observations

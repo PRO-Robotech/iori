@@ -25,8 +25,8 @@ const (
 var errPlatformPortalNotFound = errors.New("the OpenBao portal record is absent")
 
 // OpenGatewayOAuthWriter opens an exact, write-only credential delivery lane.
-// The controller reads the claim and version metadata. The API reads the
-// actual OAuth credential through its separately authenticated Agent.
+// The controller reads only claims and version metadata. An Agent delivers
+// CLI credentials to the API and the separate browser credential to Gateway.
 func OpenGatewayOAuthWriter(ctx context.Context, purpose platformsecrets.OAuthEnrollmentPurpose) (
 	*platformsecrets.OAuthEnrollmentWriter, time.Time, func(), error,
 ) {

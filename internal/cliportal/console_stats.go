@@ -16,7 +16,7 @@ import (
 	workload "github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 )
 
-const consoleStatisticsWindow = 15 * time.Minute
+const consoleStatisticsWindow = portalroute.StatisticsWindow
 
 var (
 	errStatisticsScope           = errors.New("invalid browser statistics scope")
@@ -100,9 +100,7 @@ func (h *Handler) statistics(ctx context.Context, route portalroute.Route, now t
 		}
 		return projectResources(snapshot), meta, nil
 	case "metrics":
-		series, meta, err := h.revisions.ReadApplicationMetrics(ctx, route.ID, appmetrics.Query{
-			Metric: route.Metric, Start: now.Add(-consoleStatisticsWindow).Unix(), End: now.Unix(), Step: 60,
-		})
+		series, meta, err := h.revisions.ReadApplicationMetrics(ctx, route.ID, route.MetricsQuery(now))
 		if err != nil {
 			return nil, meta, err
 		}

@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
@@ -133,6 +135,14 @@ func FoundationProxyReader() FoundationKeyReader {
 	}
 }
 
+func gatewayBrowserEnabled() bool {
+	return os.Getenv(cliportal.BrowserOriginEnv) == cliportal.KindBrowserOrigin
+}
+
+func foundationGatewayBrowserReader() FoundationRole {
+	return FoundationRole{Name: "iori-gateway-browser-reader", Namespace: "prt-iori", ServiceAccount: "kacho-iori-gateway"}
+}
+
 func FoundationAuditor() FoundationRole {
 	const name = "openbao-platform-controller"
 	return FoundationRole{Name: name, Namespace: "prt-openbao", ServiceAccount: name}
@@ -163,11 +173,17 @@ func foundationD5LeaseSigner() FoundationRole {
 }
 
 // The controller may create each credential once and read its version metadata.
-// Only the API reader receives the stored credentials through its Agent.
+// Each credential record is readable by its profile's consumer.
 func foundationOAuthRules(initialize bool) []foundationACLRule {
+	purposes := []platformsecrets.OAuthEnrollmentPurpose{
+		platformsecrets.OAuthPrimary, platformsecrets.OAuthRegistration, platformsecrets.OAuthVault,
+	}
+	if initialize && gatewayBrowserEnabled() {
+		purposes = append(purposes, platformsecrets.OAuthBrowser)
+	}
 	var rules []foundationACLRule
-	for _, purpose := range []string{"primary", "registration", "vault"} {
-		base := "prt-iori/cli-oauth/" + purpose + "/v1/"
+	for _, purpose := range purposes {
+		base := foundationOAuthBase(purpose)
 		if !initialize {
 			rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + base + "credentials"})
 			continue
@@ -180,6 +196,10 @@ func foundationOAuthRules(initialize bool) []foundationACLRule {
 		)
 	}
 	return rules
+}
+
+func foundationOAuthBase(purpose platformsecrets.OAuthEnrollmentPurpose) string {
+	return "prt-iori/cli-oauth/" + string(purpose) + "/v1/"
 }
 
 type foundationRoleConfig struct {
@@ -240,8 +260,9 @@ func installationFoundationPlanWithMetrics(kubernetesCA string, profile kindPKIP
 
 	auditRules := append([]foundationACLRule{{path: FoundationKVConfigPath}}, metrics.auditRules()...)
 	var keyWriterRules []foundationACLRule
+	browserEnabled := gatewayBrowserEnabled()
 	for _, consumer := range FoundationConsumers() {
-		for _, key := range consumer.Keys {
+		for _, key := range platformKeyTargets(consumer, browserEnabled) {
 			path, _ := key.Path()
 			keyWriterRules = append(keyWriterRules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path, capabilities: `"create"`})
 			auditRules = append(auditRules, foundationACLRule{path: platformsecrets.Mount + "/metadata/" + path})
@@ -270,6 +291,16 @@ func installationFoundationPlanWithMetrics(kubernetesCA string, profile kindPKIP
 	}
 	writes = append(writes, foundationRoleWrites(proxy.Role, proxyRules)...)
 	auditRules = append(auditRules, foundationACLRule{path: proxy.Role.Path()})
+	if browserEnabled {
+		browser := foundationGatewayBrowserReader()
+		rules, err := foundationSecretRules(browser, []platformsecrets.Key{platformsecrets.IoriGatewayBrowserSession})
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + foundationOAuthBase(platformsecrets.OAuthBrowser) + "credentials"})
+		writes = append(writes, foundationRoleWrites(browser, rules)...)
+		auditRules = append(auditRules, foundationACLRule{path: browser.Path()})
+	}
 	oauth := foundationOAuthPublisher()
 	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
 	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})

@@ -59,8 +59,32 @@ func NewWithMetricsProof(hosts Hosts, upstreams map[Backend]Upstream, policy *Po
 	return g, nil
 }
 
-// Only ServeHTTP can produce a confirmedAuthorization for this call. There
-// is deliberately no endpoint accepting claims or a signing task from Iori.
+// The public and browser paths both invoke this after authorizeRequest.
+// The browser never asks for a visibility-only lookup.
+func (g *Gateway) attachMetricsProof(ctx context.Context, route Route, admission Authorization, forward *http.Request) error {
+	if route.Name != applicationMetricsRoute {
+		return nil
+	}
+	if forward.Body != http.NoBody || forward.GetBody != nil || !emptyRequestBody(forward, forward.Header) {
+		return ErrForbidden
+	}
+	forward.Header.Del(metricsgrant.Header)
+	if g.metrics == nil || admission.outcome == visibilityOnly {
+		return nil
+	}
+	exact, ok := admission.confirmed()
+	if !ok {
+		return ErrForbidden
+	}
+	proof, err := g.metrics.issue(ctx, exact)
+	if err != nil {
+		return err
+	}
+	forward.Header.Set(metricsgrant.Header, proof)
+	return nil
+}
+
+// Neither a browser nor Iori can submit claims or a signing task.
 func (m *MetricsAdmission) issue(ctx context.Context, a confirmedAuthorization) (string, error) {
 	t, grant := a.target, a.grant
 	if t.route != applicationMetricsRoute || t.backend != Iori || grant.action != metricsgrant.Action ||

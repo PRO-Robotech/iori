@@ -46,6 +46,8 @@ func ReconcileOpenBaoPlatformKeys(ctx context.Context, kubernetesOrigin string) 
 	put := newPlatformKeyWriter(platformKeyWriterTokenFile, os.Getenv("IORI_CONTROLLER_POD_NAME"), os.Getenv("IORI_CONTROLLER_POD_UID"), func() (baoClient, error) {
 		return openPlatformListener()
 	})
+	ensure := ensurePublicPlatformKey(read.Metadata, put)
+	browserEnabled := gatewayBrowserEnabled()
 	var problems []error
 	for _, consumer := range FoundationConsumers() {
 		namespace := consumer.Reader.Namespace
@@ -54,7 +56,8 @@ func ReconcileOpenBaoPlatformKeys(ctx context.Context, kubernetesOrigin string) 
 			var envoyImage string
 			envoyImage, err = api.platformConsumerImage(ctx, namespace)
 			if err == nil {
-				err = api.reconcilePlatformKeys(ctx, consumer, envoyImage, ensurePublicPlatformKey(read.Metadata, put))
+				consumer.Keys = platformKeyTargets(consumer, browserEnabled)
+				err = api.reconcilePlatformKeys(ctx, consumer, envoyImage, ensure)
 			}
 		}
 		if err != nil && !errors.Is(err, errKubernetesNotFound) && !errors.Is(err, errPlatformKeyConsumerPending) {
@@ -70,6 +73,14 @@ func ReconcileOpenBaoPlatformKeys(ctx context.Context, kubernetesOrigin string) 
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// The controller provisions the browser key under the Iori installation reservation.
+func platformKeyTargets(consumer FoundationConsumer, browserEnabled bool) []platformsecrets.Key {
+	if browserEnabled && consumer.Reader.Namespace == "prt-iori" {
+		return append(consumer.Keys, platformsecrets.IoriGatewayBrowserSession)
+	}
+	return consumer.Keys
 }
 
 type platformKeyMetadata func(context.Context, platformsecrets.Key) (platformsecrets.Metadata, error)
@@ -112,8 +123,9 @@ func validPlatformKeyMetadata(ctx context.Context, read platformKeyMetadata, key
 
 func newPlatformKeyWriter(tokenFile, podName, podUID string, open func() (baoClient, error)) createPlatformKey {
 	allowed := make(map[platformsecrets.Key]bool)
+	browserEnabled := gatewayBrowserEnabled()
 	for _, consumer := range FoundationConsumers() {
-		for _, key := range consumer.Keys {
+		for _, key := range platformKeyTargets(consumer, browserEnabled) {
 			allowed[key] = true
 		}
 	}

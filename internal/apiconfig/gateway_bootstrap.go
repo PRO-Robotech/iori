@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -46,33 +48,50 @@ var gatewayEnrollmentProfiles = [...]gatewayEnrollmentProfile{
 	{platformsecrets.OAuthVault, "https://iori-vault-portal.prt-iori.svc.cluster.local", "https://openbao.prt-openbao.svc.cluster.local:8200", true},
 }
 
-// ReconcileGatewayOAuth enrolls the three installed clients after their
+// ReconcileGatewayOAuth enrolls the configured clients after their
 // Helm receipt reservations become visible. The OpenBao platform controller
 // alone can write those receipts and create the corresponding KV records.
 func ReconcileGatewayOAuth(ctx context.Context, origin string) error {
+	profiles, err := configuredGatewayOAuthProfiles()
+	if err != nil {
+		return err
+	}
 	delivery, err := gatewayOAuthDelivery(origin)
 	if err != nil {
 		return err
 	}
 	// Check every reservation before attempting Kaname Create. Give
 	// unwritten receipts the attempt budget before verifying sealed ones.
-	profiles, err := pendingGatewayOAuthReceipts(ctx, delivery)
+	pending, err := pendingGatewayOAuthReceipts(ctx, delivery, profiles, kubeobserve.ReadSealedOAuthPortalClient)
 	if err != nil {
 		return err
 	}
-	if len(profiles) == 0 {
-		profiles = gatewayEnrollmentProfiles[:]
+	if len(pending) == 0 {
+		pending = profiles
 	}
-	for _, profile := range profiles {
+	for _, profile := range pending {
 		if err := reconcileGatewayOAuthProfile(ctx, delivery, profile); err != nil {
 			return fmt.Errorf("gateway %s OAuth: %w", profile.purpose, err)
 		}
 	}
-	pending, err := pendingGatewayOAuthReceipts(ctx, delivery)
+	pending, err = pendingGatewayOAuthReceipts(ctx, delivery, profiles, kubeobserve.ReadSealedOAuthPortalClient)
 	if err == nil && len(pending) != 0 {
 		return kubeobserve.ErrPortalOAuthReceiptPending
 	}
 	return err
+}
+
+func configuredGatewayOAuthProfiles() ([]gatewayEnrollmentProfile, error) {
+	origin, enabled := os.LookupEnv(cliportal.BrowserOriginEnv)
+	if !enabled {
+		return gatewayEnrollmentProfiles[:], nil
+	}
+	if origin != cliportal.KindBrowserOrigin {
+		return nil, errors.New("invalid gateway browser OAuth origin")
+	}
+	return append(gatewayEnrollmentProfiles[:], gatewayEnrollmentProfile{
+		purpose: platformsecrets.OAuthBrowser, origin: origin, audience: cliportal.KindBrowserAudience, selectAudience: true,
+	}), nil
 }
 
 func reconcileGatewayOAuthProfile(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig, profile gatewayEnrollmentProfile) error {
@@ -110,11 +129,13 @@ func gatewayOAuthPreparation(prepare kubeobserve.PreparePortalClient) kubeobserv
 	}
 }
 
-func pendingGatewayOAuthReceipts(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) ([]gatewayEnrollmentProfile, error) {
-	clients := make(map[string]bool, len(gatewayEnrollmentProfiles))
+func pendingGatewayOAuthReceipts(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig, profiles []gatewayEnrollmentProfile,
+	read func(context.Context, kubeobserve.OpenBaoPortalEnrollmentConfig) (string, error),
+) ([]gatewayEnrollmentProfile, error) {
+	clients := make(map[string]bool, len(profiles))
 	var pending []gatewayEnrollmentProfile
-	for _, profile := range gatewayEnrollmentProfiles {
-		id, err := kubeobserve.ReadSealedOAuthPortalClient(ctx, gatewayOAuthConfig(delivery, profile))
+	for _, profile := range profiles {
+		id, err := read(ctx, gatewayOAuthConfig(delivery, profile))
 		if errors.Is(err, kubeobserve.ErrPortalOAuthReceiptPending) {
 			pending = append(pending, profile)
 			continue
@@ -154,8 +175,12 @@ func gatewayOAuthDelivery(origin string) (kubeobserve.PortalEnrollmentConfig, er
 func gatewayOAuthConfig(delivery kubeobserve.PortalEnrollmentConfig, profile gatewayEnrollmentProfile) kubeobserve.OpenBaoPortalEnrollmentConfig {
 	purpose := string(profile.purpose)
 	delivery.PortalOrigin, delivery.Audience, delivery.ClientName = profile.origin, profile.audience, "iori-cli-"+purpose
+	receipt := "iori-api-oauth-" + purpose + "-receipt"
+	if profile.purpose == platformsecrets.OAuthBrowser {
+		delivery.ClientName, receipt = cliportal.KindBrowserClientName, cliportal.KindBrowserReceiptName
+	}
 	return kubeobserve.OpenBaoPortalEnrollmentConfig{
-		PortalEnrollmentConfig: delivery, ReceiptName: "iori-api-oauth-" + purpose + "-receipt",
+		PortalEnrollmentConfig: delivery, ReceiptName: receipt,
 		Purpose: profile.purpose, Mode: platformsecrets.ModeBootstrap,
 	}
 }

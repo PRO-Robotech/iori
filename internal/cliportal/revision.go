@@ -138,19 +138,17 @@ func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser st
 		w.WriteHeader(revisionSessionErrorStatus(err))
 		return
 	}
-	identity, err := h.verify(r.Context(), credential)
-	if errors.Is(err, ErrSessionNotFound) || err == nil && identity != credential.Identity {
-		h.sessions.closeRevisionSession(r.Context(), browser, path, proof)
-		w.WriteHeader(http.StatusUnauthorized)
+	if err := h.verifyBrowserCredential(r.Context(), browser, path, proof, credential); err != nil {
+		w.WriteHeader(revisionSessionErrorStatus(err))
 		return
 	}
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
+	identity := credential.Identity
 	ctx := context.WithValue(r.Context(), revisionRecipientKey{}, ioriclient.Credential{
 		Bearer: credential.AccessToken, SubjectID: identity.SubjectID, ClientID: identity.ClientID,
 	})
+	read := BrowserRead{Page: route, Identity: identity, ExpiresAt: credential.ExpiresAt,
+		AsOf: time.Now().UTC(), Cursor: r.Header.Get(portalroute.CursorHeader)}
+	ctx = context.WithValue(ctx, browserReadKey{}, read)
 	var view any
 	var meta ioriclient.ResponseMeta
 	if route.Name == portalroute.Catalog {
@@ -159,14 +157,14 @@ func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser st
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		cursor := r.Header.Get(portalroute.CursorHeader)
+		cursor := read.Cursor
 		switch route.Scope {
 		case "projects", "applications", "environments":
 			view, meta, err = h.catalog(ctx, route, cursor)
 		case "events", "application-logs", "build-logs", "ingress-logs", "database-logs":
-			view, meta, err = h.diagnosticLogs(ctx, route, time.Now().UTC(), cursor)
+			view, meta, err = h.diagnosticLogs(ctx, route, read.AsOf, cursor)
 		case "metrics", "resources", "database-status", "database-metrics":
-			view, meta, err = h.statistics(ctx, route, time.Now().UTC())
+			view, meta, err = h.statistics(ctx, route, read.AsOf)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -191,11 +189,33 @@ func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser st
 		w.WriteHeader(status)
 		return
 	}
-	if _, err := h.sessions.readRevisionCredential(r.Context(), browser, path, proof); err != nil {
+	if h.browserOnly {
+		if err := h.verifyBrowserCredential(r.Context(), browser, path, proof, credential); err != nil {
+			w.WriteHeader(revisionSessionErrorStatus(err))
+			return
+		}
+	}
+	// Check the browser binding after all upstream calls, including verification.
+	current, err := h.sessions.readRevisionCredential(r.Context(), browser, path, proof)
+	if err != nil {
 		w.WriteHeader(revisionSessionErrorStatus(err))
 		return
 	}
+	if h.browserOnly && (current.Identity != identity || !current.ExpiresAt.Equal(credential.ExpiresAt) ||
+		!sameSecret(current.AccessToken, credential.AccessToken)) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 	writeSessionJSON(w, http.StatusOK, view)
+}
+
+func (h *Handler) verifyBrowserCredential(ctx context.Context, browser, path, proof string, credential SessionCredential) error {
+	identity, err := h.verify(ctx, credential)
+	if errors.Is(err, ErrSessionNotFound) || err == nil && identity != credential.Identity {
+		h.sessions.closeRevisionSession(ctx, browser, path, proof)
+		return ErrSessionNotFound
+	}
+	return err
 }
 
 func revisionSessionErrorStatus(err error) int {

@@ -371,6 +371,12 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 	if result.PublicKaname, err = c.loadKanameAdmission(runtime.PublicKaname); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("load runtime.publicKaname: %w", err)
 	}
+	if c.CLILogin != nil && c.CLILogin.GatewayBrowser != nil {
+		result.Listeners.Browser, err = c.loadBrowserProfile(result.PublicKaname)
+		if err != nil {
+			return apiruntime.Config{}, err
+		}
+	}
 	if c.Maintenance != nil {
 		if result.Maintenance, err = c.Maintenance.load(result.PublicKaname.PortalClientID); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("configure maintenance API: %w", err)

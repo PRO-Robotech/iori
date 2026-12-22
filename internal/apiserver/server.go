@@ -48,6 +48,8 @@ type Config struct {
 	ShutdownTimeout                           time.Duration
 	CeremonyAvailable                         bool
 	PublicLogin                               *cliportal.PublicLogin
+	Browser                                   *cliportal.BrowserProfile
+	BrowserSessions                           http.Handler
 	ImagePipeline                             *applicationpublish.Gate
 	ImageImportAuthority                      *http.Server
 }
@@ -113,6 +115,15 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 			return nil, err
 		}
 		public = login.Mount(public, probes.accepting.Load)
+	}
+	if cfg.Browser != nil || cfg.BrowserSessions != nil {
+		if cfg.Browser == nil || cfg.BrowserSessions == nil || cfg.PublicLogin == nil || cfg.GatewayIdentity == nil {
+			return nil, errors.New("browser reads require a complete Gateway mTLS and session profile")
+		}
+		public, err = platformgateway.BrowserAPI(*cfg.Browser, cfg.BrowserSessions, public, probes.accepting.Load)
+		if err != nil {
+			return nil, err
+		}
 	}
 	private, err := openPrivateListener(cfg, deps, probes.accepting.Load)
 	if err != nil {

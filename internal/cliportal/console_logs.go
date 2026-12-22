@@ -93,7 +93,7 @@ func (h *Handler) diagnosticLogs(ctx context.Context, route portalroute.Route, n
 }
 
 func (h *Handler) diagnosticAuditEvents(ctx context.Context, envID, cursor string) (any, ioriclient.ResponseMeta, error) {
-	size := int32(25)
+	size := int32(portalroute.CatalogPageSize)
 	query := ioriclient.CatalogPage{Size: &size}
 	if cursor != "" {
 		query.Token = &cursor

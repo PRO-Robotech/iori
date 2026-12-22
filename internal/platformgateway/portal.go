@@ -5,6 +5,7 @@ package platformgateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -19,12 +20,13 @@ import (
 // The SDK bounds page tokens to 2048 bytes, leaving room for other parameters.
 const maxPortalReadQueryBytes = 4 << 10
 
-// PortalReadDispatcher admits SDK reads from the embedded portal and calls the
-// public Iori API handler in process.
+// PortalReadDispatcher admits the fixed set of local SDK reads. The embedded
+// API and the Gateway each install their own transport when starting up.
 type PortalReadDispatcher struct {
-	hosts  Hosts
-	policy *Policy
-	api    http.Handler
+	hosts   Hosts
+	policy  *Policy
+	api     http.Handler
+	gateway *Gateway
 }
 
 func NewPortalReadDispatcher(origin string, authority access.Authority, api http.Handler) (*PortalReadDispatcher, error) {
@@ -144,6 +146,10 @@ func (d *PortalReadDispatcher) dispatch(w http.ResponseWriter, route Route, orig
 	}
 	// The SDK prepares the server-side credential and the opted-in preference.
 	copyHeaders(forward.Header, headers, "Accept", "Authorization", "Prefer")
+	if d.gateway != nil && !boundBrowserRead(route, forward) {
+		writeGatewayFailure(w, route, ErrForbidden)
+		return
+	}
 	ctx := access.WithTraceID(forward.Context(), rand.Text())
 	admission, err := authorizeRequest(ctx, d.policy, route, forward)
 	if err != nil {
@@ -156,9 +162,20 @@ func (d *PortalReadDispatcher) dispatch(w http.ResponseWriter, route Route, orig
 		writeGatewayFailure(w, route, ErrForbidden)
 		return
 	}
-	if ctx.Err() == nil {
-		d.api.ServeHTTP(w, forward)
+	if ctx.Err() != nil {
+		return
 	}
+	if d.gateway == nil {
+		d.api.ServeHTTP(w, forward)
+		return
+	}
+	if err := d.gateway.attachMetricsProof(ctx, route, admission, forward); err != nil {
+		writeGatewayFailure(w, route, err)
+		return
+	}
+	forward.Header.Set(browserProfileHeader, browserProfileValue)
+	forward = forward.WithContext(context.WithValue(forward.Context(), requestRouteKey{}, route))
+	d.gateway.upstreams[Iori].ServeHTTP(w, forward)
 }
 
 type portalReadReply struct {

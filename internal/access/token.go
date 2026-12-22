@@ -21,7 +21,14 @@ var canonicalID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 
 // candidate reads the profile claims in the exact token that will be sent to
 // Kaname. A candidate has no authority until introspection accepts that token.
-func (k *Kaname) candidate(raw string) (Actor, string, error) {
+func (k *Kaname) candidate(raw string, browser *browserReadAdmission) (Actor, string, error) {
+	clientID, direct := k.portalClientID, k.requireDirectAudience
+	if browser != nil {
+		if k.browserReadClientID == "" || browser.clientID != k.browserReadClientID {
+			return Actor{}, "", ErrUnauthenticated
+		}
+		clientID, direct = k.browserReadClientID, true
+	}
 	parts := strings.SplitN(raw, ".", 4)
 	if len(parts) != 3 || strings.ContainsAny(raw, "\r\n") {
 		return Actor{}, "", ErrUnauthenticated
@@ -39,12 +46,12 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	claims, err := decodeObject(claimBytes)
-	if err != nil || claims.string("iss") != k.issuer || !claims.hasAudience(k.audience, k.requireDirectAudience) ||
+	if err != nil || claims.string("iss") != k.issuer || !claims.hasAudience(k.audience, direct) ||
 		(k.excludedAudience != "" && claims.hasAudience(k.excludedAudience, false)) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	_, delegated := claims["act"]
-	if k.requireDirectAudience && delegated {
+	if direct && delegated {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	if _, senderConstrained := claims["cnf"]; senderConstrained {
@@ -52,6 +59,9 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 	}
 	subjectID := claims.string("kaname_principal_id")
 	principalType := claims.string("kaname_principal_type")
+	if browser != nil && principalType != "user" {
+		return Actor{}, "", ErrUnauthenticated
+	}
 	jti := claims.string("jti")
 	if !canonicalID.MatchString(subjectID) || !canonicalID.MatchString(jti) || claims.string("sub") != subjectID {
 		return Actor{}, "", ErrUnauthenticated
@@ -74,8 +84,8 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 	case "user":
 		actor.ClientID = claims.string("client_id")
 		actor.Level = acrlevel.Rank(claims.string("acr"))
-		if k.portalClientID == "" || actor.ClientID != k.portalClientID ||
-			actor.Level == 0 || claims.epoch("auth_time").IsZero() {
+		if clientID == "" || actor.ClientID != clientID ||
+			actor.Level == 0 || (browser != nil && actor.Level < 2) || claims.epoch("auth_time").IsZero() {
 			return Actor{}, "", ErrUnauthenticated
 		}
 		return actor, jti, nil

@@ -18,11 +18,111 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
 var fixturePortalOAuthSecret = strings.Repeat("A", 43)
+
+func TestOpenBaoBrowserPortalEnrollmentScope(t *testing.T) {
+	const origin = "https://iori-console.prt-iori.svc.cluster.local"
+	const callback = origin + "/console/oauth/callback"
+	const receipt = "iori-gateway-browser-oauth-receipt"
+	const attempt = "0123456789abcdef0123456789abcdef"
+	roots, _, _ := managedHTTPSLeaf(t, "kubernetes.test")
+	cfg := OpenBaoPortalEnrollmentConfig{
+		PortalEnrollmentConfig: PortalEnrollmentConfig{
+			KubernetesOrigin: "https://kubernetes.test", RootCAs: roots, RequestTimeout: time.Second,
+			Credential:     func(context.Context) (string, error) { return "fixture-token", nil },
+			InstallationID: "iori-mvp", Namespace: "prt-iori", ReleaseName: "iori",
+			ClientName: "iori-gateway-browser", Issuer: "https://kaname.test",
+			PortalOrigin: origin, Audience: "https://iori-api.prt-iori.svc.cluster.local",
+		},
+		ReceiptName: receipt, Purpose: platformsecrets.OAuthBrowser, Mode: platformsecrets.ModeBootstrap,
+	}
+	p, err := openBaoPortalReceipt(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.http.CloseIdleConnections()
+	spec := p.spec(testPortalUID, attempt)
+	if p.callback != callback || spec.Name != cfg.ClientName || spec.RedirectURI != callback || spec.Audience != cfg.Audience ||
+		spec.Labels["iori-enrollment-purpose"] != "browser" || spec.Labels["iori-receipt-uid"] != testPortalUID ||
+		spec.Labels["iori-enrollment-attempt"] != attempt || spec.Labels["iori-installation"] != cfg.InstallationID {
+		t.Fatalf("invalid browser enrollment scope: %+v", spec)
+	}
+	if _, err := EnsureOpenBaoPortalClient(t.Context(), cfg, &portalOAuthFixtureKV{}, nil); !errors.Is(err, PortalEnrollmentConfiguration) {
+		t.Fatalf("standalone enrollment accepted browser purpose: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*OpenBaoPortalEnrollmentConfig)
+	}{
+		{"foreign origin", func(c *OpenBaoPortalEnrollmentConfig) { c.PortalOrigin = "https://other.test" }},
+		{"foreign audience", func(c *OpenBaoPortalEnrollmentConfig) { c.Audience = "https://other.test" }},
+		{"CLI name", func(c *OpenBaoPortalEnrollmentConfig) { c.ClientName = "iori-cli-primary" }},
+		{"CLI receipt", func(c *OpenBaoPortalEnrollmentConfig) { c.ReceiptName = "iori-api-oauth-primary-receipt" }},
+		{"CLI purpose with browser name", func(c *OpenBaoPortalEnrollmentConfig) {
+			c.Purpose, c.ReceiptName = platformsecrets.OAuthPrimary, "iori-api-oauth-primary-receipt"
+		}},
+		{"CLI purpose with browser receipt", func(c *OpenBaoPortalEnrollmentConfig) {
+			c.Purpose, c.ClientName = platformsecrets.OAuthPrimary, "iori-cli-primary"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			altered := cfg
+			tc.change(&altered)
+			if _, err := openBaoPortalReceipt(altered); !errors.Is(err, PortalEnrollmentConfiguration) {
+				t.Fatalf("unexpected configuration result: %v", err)
+			}
+		})
+	}
+
+	metadata := portalEnrollmentMetadata{
+		Namespace: cfg.Namespace, Name: cfg.ReceiptName, UID: testPortalUID, ResourceVersion: "1",
+		Labels: map[string]string{portalInstallID: cfg.InstallationID, "app.kubernetes.io/managed-by": "Helm"},
+		Annotations: map[string]string{
+			"meta.helm.sh/release-name": cfg.ReleaseName, "meta.helm.sh/release-namespace": cfg.Namespace,
+			"helm.sh/resource-policy": "keep",
+			portalName:                cfg.ClientName, portalIssuer: cfg.Issuer, portalAudience: cfg.Audience,
+			portalCallback: callback, portalPurpose: "browser",
+		},
+	}
+	sealed := portalPublicReceipt{APIVersion: "v1", Kind: "ConfigMap", Immutable: true, Data: map[string]string{
+		receiptAttemptKey: attempt, receiptResourceKey: testPortalResourceID, portalClientIDKey: testPortalClientID,
+		receiptBindingKey: platformsecrets.OAuthEnrollmentBinding(cfg.InstallationID, cfg.Namespace, cfg.ReleaseName,
+			receipt, testPortalUID, platformsecrets.OAuthBrowser, cfg.ClientName, cfg.Issuer, cfg.Audience, callback),
+	}}
+	p.http.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.Path != "/api/v1/namespaces/prt-iori/configmaps/"+receipt ||
+			req.Header.Get("Authorization") != "Bearer fixture-token" {
+			t.Fatalf("unexpected receipt request: %s %s", req.Method, req.URL)
+		}
+		reply := sealed
+		reply.Metadata, _ = json.Marshal(metadata)
+		recorder := httptest.NewRecorder()
+		recorder.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(recorder).Encode(reply); err != nil {
+			t.Fatal(err)
+		}
+		return recorder.Result(), nil
+	})
+	marker, observed, err := p.read(t.Context())
+	if data, ok := p.publicReceiptData(marker, observed); err != nil || !ok || data[portalClientIDKey] != testPortalClientID {
+		t.Fatalf("browser receipt readback failed: %v, %v", data, err)
+	}
+	cliCallback := origin + cliportal.KanameOAuthCallbackPath
+	marker.Data[receiptBindingKey] = platformsecrets.OAuthEnrollmentBinding(cfg.InstallationID, cfg.Namespace, cfg.ReleaseName,
+		receipt, testPortalUID, platformsecrets.OAuthBrowser, cfg.ClientName, cfg.Issuer, cfg.Audience, cliCallback)
+	if _, ok := p.publicReceiptData(marker, observed); ok {
+		t.Fatal("browser receipt accepted a binding to the CLI callback")
+	}
+	metadata.Annotations[portalCallback] = cliCallback
+	if _, _, err := p.read(t.Context()); err == nil {
+		t.Fatal("browser receipt accepted a CLI callback annotation")
+	}
+}
 
 type portalOAuthFixture struct {
 	mu          sync.Mutex

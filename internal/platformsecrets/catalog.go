@@ -14,6 +14,7 @@ const (
 	IoriCursors                  Key = "iori-cursors"
 	IoriVaultDigests             Key = "iori-vault-digests"
 	IoriCLISession               Key = "iori-cli-session"
+	IoriGatewayBrowserSession    Key = "iori-gateway-browser-session"
 	IoriVaultRouteBody           Key = "iori-vault-route-body"
 	IoriD5LeaseSeed              Key = "iori-d5-lease-seed"
 	IoriD5LeasePublic            Key = "iori-d5-lease-public"
@@ -34,6 +35,8 @@ func (k Key) Path() (string, bool) {
 		return "prt-iori/vault-digests/v1", true
 	case IoriCLISession:
 		return "prt-iori/cli-session/v1", true
+	case IoriGatewayBrowserSession:
+		return "prt-iori/gateway-browser-session/v1", true
 	case IoriVaultRouteBody:
 		return "prt-iori/vault-route-body/v1", true
 	case IoriD5LeaseSeed:

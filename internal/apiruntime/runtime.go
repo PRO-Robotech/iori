@@ -217,7 +217,21 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	// A token presented on one listener cannot also be issued for the other.
 	cfg.PublicKaname.ExcludedAudience = cfg.PrivateKaname.Audience
 	cfg.PublicKaname.VaultExchange = authorities.Vault.Exchange
-	public, err := access.NewKaname(cfg.PublicKaname)
+	// Only this listener can select the Gateway browser's dedicated client.
+	// Keep the original profile for maintenance and all other authorities.
+	publicProfile := cfg.PublicKaname
+	if publicProfile.BrowserReadClientID != "" || cfg.Listeners.BrowserSessions != nil {
+		return nil, errors.New("browser admission and storage must be configured together by the public API")
+	}
+	if browser := cfg.Listeners.Browser; browser != nil {
+		if cfg.OpenDurableCLILogin == nil || cfg.Listeners.GatewayIdentity == nil ||
+			browser.Binding.Audience != publicProfile.Audience || browser.Binding.Issuer != publicProfile.Issuer ||
+			browser.Binding.ClientID == "" || browser.Binding.ClientID == publicProfile.PortalClientID {
+			return nil, errors.New("browser requires durable sessions, a dedicated client, Gateway mTLS and the public Iori audience")
+		}
+		publicProfile.BrowserReadClientID = browser.Binding.ClientID
+	}
+	public, err := access.NewKaname(publicProfile)
 	if err != nil {
 		return nil, errors.New("could not configure public Kaname admission")
 	}
@@ -270,6 +284,12 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			return nil, errors.New("durable CLI login requires its handler and close function")
 		}
 		cfg.Listeners.PublicLogin = cliLogin
+		if browser := cfg.Listeners.Browser; browser != nil {
+			cfg.Listeners.BrowserSessions, err = cliportal.NewBrowserSessionHandler(pools.ordinary, authorities.WAL, browser.Session, browser.Binding)
+			if err != nil {
+				return nil, fmt.Errorf("configure Gateway browser storage: %w", err)
+			}
+		}
 	}
 	var isolatedReports *pgxpool.Pool
 	if cfg.TrustedBuildTransition != nil {

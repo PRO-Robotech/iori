@@ -116,10 +116,15 @@ func runGateway(ctx context.Context, material gatewayMaterial) error {
 		return err
 	}
 	defer gateway.CloseIdleConnections()
+	handler, closeBrowser, err := material.publicHandler(gateway, readBrowserSnapshot)
+	if err != nil {
+		return err
+	}
+	defer closeBrowser()
 
 	var ready atomic.Bool
 	public := &http.Server{
-		Addr: gatewayPublicAddr, Handler: gateway, TLSConfig: material.serverTLS(),
+		Addr: gatewayPublicAddr, Handler: handler, TLSConfig: material.serverTLS(),
 		ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 64 << 10, ErrorLog: log.New(io.Discard, "", 0),
 	}

@@ -30,6 +30,7 @@ type Handler struct {
 	kaname        Backend
 	revisions     *ioriclient.Client
 	embeddedReads bool
+	browserOnly   bool
 }
 
 type kanameBrowserLogin interface {
@@ -59,21 +60,37 @@ func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin
 
 // NewLoginHandler only serves browser sign-in and the CLI credential exchange.
 func NewLoginHandler(origin string, sessions *SessionStore, kaname Backend) (*Handler, error) {
+	return newLoginHandler(origin, sessions, kaname, false)
+}
+
+func newLoginHandler(origin string, sessions *SessionStore, kaname Backend, browserOnly bool) (*Handler, error) {
 	canonical, err := ioriclient.NormalizeOrigin(origin)
 	if err != nil || canonical != origin || sessions == nil || sessions.storage == nil || sessions.portalOrigin != origin || kaname == nil {
-		return nil, errors.New("CLI portal requires an exact HTTPS origin, session store and Kaname backend")
+		return nil, errors.New("portal requires an exact HTTPS origin, session store and Kaname backend")
 	}
-	if binding := sessions.binding; binding != nil {
-		client, ok := kaname.(cliSessionClient)
-		if !ok {
-			return nil, errors.New("durable CLI sessions require a pinned Kaname OAuth client")
-		}
+	handler := &Handler{origin: canonical, sessions: sessions, kaname: kaname, browserOnly: browserOnly}
+	binding := sessions.binding
+	client, pinned := kaname.(cliSessionClient)
+	if binding != nil && !pinned {
+		return nil, errors.New("durable portal sessions require a pinned Kaname OAuth client")
+	}
+	if pinned && (browserOnly || binding != nil) {
 		issuer, audience, clientID, redirectURI := client.cliSessionClient()
-		if issuer != binding.Issuer || audience != binding.Audience || clientID != binding.ClientID || redirectURI != origin+KanameOAuthCallbackPath {
-			return nil, errors.New("durable CLI session binding differs from the Kaname OAuth client")
+		if redirectURI != origin+handler.oauthCallbackPath() {
+			return nil, errors.New("portal origin differs from the Kaname OAuth callback")
+		}
+		if binding != nil && (issuer != binding.Issuer || audience != binding.Audience || clientID != binding.ClientID) {
+			return nil, errors.New("durable portal session binding differs from the Kaname OAuth client")
 		}
 	}
-	return &Handler{origin: canonical, sessions: sessions, kaname: kaname}, nil
+	return handler, nil
+}
+
+func (h *Handler) oauthCallbackPath() string {
+	if h.browserOnly {
+		return BrowserOAuthCallbackPath
+	}
+	return KanameOAuthCallbackPath
 }
 
 func (h *Handler) CloseIdleConnections() {
@@ -86,20 +103,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self' http://127.0.0.1:*; base-uri 'none'; frame-ancestors 'none'")
+	formAction := "'self' http://127.0.0.1:*"
+	if h.browserOnly {
+		formAction = "'self'"
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action "+formAction+"; base-uri 'none'; frame-ancestors 'none'")
 	if requestHTTPSOrigin(r) != h.origin || r.URL.RawPath != "" {
 		writeSessionError(w, ErrSessionNotFound)
 		return
 	}
-	if r.URL.Path == KanameOAuthCallbackPath && r.Method == http.MethodGet {
+	if r.URL.Path == h.oauthCallbackPath() && r.Method == http.MethodGet {
 		h.oauthCallback(w, r)
+		return
+	}
+	browserPath := h.servesBrowserPath(r.URL.Path)
+	if h.browserOnly && (!browserPath || r.URL.Path == BrowserOAuthCallbackPath) {
+		writeSessionError(w, ErrSessionNotFound)
 		return
 	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		writeSessionError(w, ErrInvalidSessionRequest)
 		return
 	}
-	if h.servesBrowserPath(r.URL.Path) {
+	if browserPath {
 		h.serveBrowser(w, r)
 		return
 	}
@@ -198,7 +224,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, err)
 		return
 	}
-	if revision && h.revisions == nil {
+	if revision && h.revisions == nil || h.browserOnly && !revision {
 		writeSessionError(w, ErrSessionNotFound)
 		return
 	}
@@ -213,11 +239,11 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if query.Has("error") {
 		if login, ok := h.kaname.(kanameBrowserLogin); ok && query.Get("error") == "login_required" {
-			h.restartBrowserLogin(r.Context(), w, id, login, attempt)
+			h.restartBrowserLogin(r.Context(), w, login, attempt)
 			return
 		}
 		h.sessions.failOAuth(r.Context(), attempt)
-		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		clearCLIOAuthCookie(w, attempt)
 		if query.Get("error") == "insufficient_user_authentication" {
 			if revision {
 				http.Error(w, "Raise your authentication level in Kaname and reopen the Iori page.", http.StatusUnauthorized)
@@ -232,7 +258,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	grant, err := h.kaname.Exchange(r.Context(), query.Get("code"), attempt.Verifier, attempt.ACR)
 	if err != nil {
 		h.sessions.failOAuth(r.Context(), attempt)
-		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		clearCLIOAuthCookie(w, attempt)
 		failure := backendError(err)
 		if errors.Is(failure, ErrSessionUnavailable) {
 			if revision {
@@ -249,7 +275,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		AccessToken: grant.AccessToken, Identity: sessionIdentity(grant.Identity), ExpiresAt: grant.Identity.ExpiresAt,
 	}); err != nil {
 		h.sessions.failOAuth(r.Context(), attempt)
-		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		clearCLIOAuthCookie(w, attempt)
 		writeSessionError(w, err)
 		return
 	}
@@ -260,10 +286,10 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	redirectWithoutBody(w, sessionsPath+"/"+id)
 }
 
-func (h *Handler) restartBrowserLogin(ctx context.Context, w http.ResponseWriter, id string, login kanameBrowserLogin, attempt OAuthAttempt) {
+func (h *Handler) restartBrowserLogin(ctx context.Context, w http.ResponseWriter, login kanameBrowserLogin, attempt OAuthAttempt) {
 	browser, err := h.sessions.retryOAuth(ctx, attempt)
 	if err != nil {
-		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		clearCLIOAuthCookie(w, attempt)
 		writeSessionError(w, err)
 		return
 	}
@@ -278,6 +304,12 @@ func (h *Handler) restartBrowserLogin(ctx context.Context, w http.ResponseWriter
 		return
 	}
 	redirectWithoutBody(w, location)
+}
+
+func clearCLIOAuthCookie(w http.ResponseWriter, attempt OAuthAttempt) {
+	if attempt.revisionURL == "" {
+		writeBrowserCookie(w, attempt.SessionID, "", time.Unix(1, 0), -1)
+	}
 }
 
 func (h *Handler) approve(w http.ResponseWriter, r *http.Request, id string) {

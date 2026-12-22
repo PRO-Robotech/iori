@@ -122,7 +122,7 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	start("Kaname model", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
 		return kindidentity.ReconcileKanameModel(ctx, origin)
 	})
-	// First enrollment can make three sequential Kaname calls. It has its
+	// Initial client enrollments use sequential Kaname calls. It has its
 	// own deadline and must not delay any other reconciliation loop.
 	start("Gateway OAuth clients", baoAuditPeriod, 4*time.Minute, func(ctx context.Context) error {
 		return apiconfig.ReconcileGatewayOAuth(ctx, origin)

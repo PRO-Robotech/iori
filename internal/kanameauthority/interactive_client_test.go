@@ -23,6 +23,7 @@ import (
 	"time"
 
 	operationpb "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -44,6 +45,57 @@ const (
 )
 
 var testEnrollmentSecret = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+func TestInteractiveClientBrowserEnrollmentProfile(t *testing.T) {
+	const browserCallback = "https://iori-console.prt-iori.svc.cluster.local/console/oauth/callback"
+	const cliCallback = "https://portal.test/cli/v1/oauth/callback"
+	const browserName = "iori-gateway-browser"
+	const browserAudience = "https://iori-api.prt-iori.svc.cluster.local"
+	for _, tc := range []struct {
+		name, client, purpose, callback, audience string
+		valid                                     bool
+	}{
+		{"browser", browserName, "browser", browserCallback, browserAudience, true},
+		{"browser name swap", "iori-cli-primary", "browser", browserCallback, browserAudience, false},
+		{"browser purpose swap", browserName, "primary", browserCallback, browserAudience, false},
+		{"browser callback swap", browserName, "browser", cliCallback, browserAudience, false},
+		{"browser origin swap", browserName, "browser", "https://portal.test" + cliportal.BrowserOAuthCallbackPath, browserAudience, false},
+		{"browser callback query", browserName, "browser", browserCallback + "?x=1", browserAudience, false},
+		{"browser audience swap", browserName, "browser", browserCallback, testEnrollmentAudience, false},
+		{"primary", "iori-cli-primary", "primary", cliCallback, testEnrollmentAudience, true},
+		{"primary with browser callback", "iori-cli-primary", "primary", browserCallback, browserAudience, false},
+		{"operator", "iori-portal-test", "", cliCallback, testEnrollmentAudience, true},
+		{"operator with browser callback", "iori-portal-test", "", browserCallback, browserAudience, false},
+		{"operator with reserved name", browserName, "", cliCallback, testEnrollmentAudience, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			labels := map[string]string{"iori-attempt": "test-attempt"}
+			if tc.purpose != "" {
+				labels["iori-enrollment-purpose"] = tc.purpose
+			}
+			spec := InteractiveClientSpec{Name: tc.client, RedirectURI: tc.callback, Audience: tc.audience, Labels: labels}
+			if err := spec.validate(); (err == nil) != tc.valid {
+				t.Fatalf("unexpected profile validation result: %v", err)
+			}
+		})
+	}
+
+	spec := InteractiveClientSpec{Name: browserName, RedirectURI: browserCallback, Audience: browserAudience,
+		Labels: map[string]string{"iori-enrollment-purpose": "browser"}}
+	client := &iamv1.InteractiveClient{
+		Id: testEnrollmentID, ClientId: testEnrollmentOAuthID, Name: browserName, Labels: spec.Labels,
+		RedirectUris: []string{browserCallback}, Audiences: []string{browserAudience},
+		GrantTypes: []string{"authorization_code", "refresh_token"}, Status: iamv1.InteractiveClient_ACTIVE,
+		TokenEndpointAuthMethod: "client_secret_basic",
+	}
+	if !spec.matches(client, testEnrollmentID, testEnrollmentOAuthID) {
+		t.Fatal("confidential browser readback was rejected")
+	}
+	client.TokenEndpointAuthMethod = "none"
+	if spec.matches(client, testEnrollmentID, testEnrollmentOAuthID) {
+		t.Fatal("public browser readback was accepted")
+	}
+}
 
 func TestBootstrapMetadataCarriesExactPrincipal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

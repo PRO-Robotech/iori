@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
@@ -194,6 +195,84 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	})
 }
 
+func TestOpenBaoGatewayBrowserFoundation(t *testing.T) {
+	const (
+		name     = "iori-gateway-browser-reader"
+		kv       = "platform-secrets/"
+		session  = "prt-iori/gateway-browser-session/v1"
+		oauth    = "prt-iori/cli-oauth/browser/v1/"
+		policies = "sys/policies/acl/"
+	)
+	_, anchors := kindPKIProfileFixture(t, unifiedKindPKIProfile)
+	plan := func(origin string) map[string]baoRequest {
+		t.Helper()
+		t.Setenv(cliportal.BrowserOriginEnv, origin)
+		requests, err := foundationPlan(anchors["root.crt"], unifiedKindPKIProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byPath := make(map[string]baoRequest, len(requests))
+		for _, request := range requests {
+			if _, seen := byPath[request.Path]; seen {
+				t.Fatalf("duplicate foundation request for %s", request.Path)
+			}
+			byPath[request.Path] = request
+		}
+		return byPath
+	}
+	audit := func() []baoAuditRole { return baoFoundationAuditRoles(unifiedKindPKIProfile, false) }
+
+	baseline := plan("")
+	baselineAudit := audit()
+	for _, origin := range []string{"true", cliportal.KindBrowserOrigin + "/", "https://other.prt-iori.svc.cluster.local"} {
+		if got := plan(origin); !reflect.DeepEqual(got, baseline) || !slices.Equal(audit(), baselineAudit) {
+			t.Fatalf("unexpected origin %q changed the foundation", origin)
+		}
+	}
+	enabled := plan(cliportal.KindBrowserOrigin)
+	browserRolePath := "auth/k8s-kind/role/" + name
+	checkFoundationRole(t, []baoRequest{enabled[policies+name], enabled[browserRolePath]}, name, "prt-iori", "kacho-iori-gateway",
+		map[string]string{kv + "data/" + session: foundationRead, kv + "data/" + oauth + "credentials": foundationRead})
+	if len(enabled) != len(baseline)+2 {
+		t.Errorf("enabled foundation has %d requests, expected %d", len(enabled), len(baseline)+2)
+	}
+	addedGrants := map[string]map[string]string{
+		policies + "openbao-platform-controller": {
+			browserRolePath:            foundationRead,
+			kv + "metadata/" + session: foundationRead,
+		},
+		policies + "openbao-platform-key-writer": {
+			kv + "data/" + session: foundationCreate,
+		},
+		policies + "openbao-platform-oauth": {
+			kv + "data/" + oauth + "claim":           foundationCreateRead,
+			kv + "metadata/" + oauth + "claim":       foundationRead,
+			kv + "data/" + oauth + "credentials":     foundationCreate,
+			kv + "metadata/" + oauth + "credentials": foundationRead,
+		},
+	}
+	for path, original := range baseline {
+		got := enabled[path]
+		if additions, ok := addedGrants[path]; ok {
+			expected := readFoundationPolicy(t, original)
+			maps.Copy(expected, additions)
+			checkFoundationPolicy(t, got, strings.TrimPrefix(path, policies), expected)
+		} else if !reflect.DeepEqual(got, original) {
+			t.Errorf("enabling the browser changed existing request %s", path)
+		}
+	}
+	wantAudit := baoAuditRole{
+		role:     FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: "kacho-iori-gateway"},
+		audience: "iori://kind/" + name,
+		ttl:      FoundationTokenTTLSeconds,
+	}
+	gotAudit := audit()
+	if slices.Contains(baselineAudit, wantAudit) || !slices.Contains(gotAudit, wantAudit) ||
+		!slices.Equal(slices.DeleteFunc(gotAudit, func(row baoAuditRole) bool { return row == wantAudit }), baselineAudit) {
+		t.Fatal("enabling the browser must add exactly its fixed reader to the foundation audit")
+	}
+}
+
 func TestIoriBaseFoundationOmitsDeferredGrants(t *testing.T) {
 	_, anchors := kindPKIProfileFixture(t, unifiedKindPKIProfile)
 	base, err := foundationPlan(anchors["root.crt"], unifiedKindPKIProfile)
@@ -271,26 +350,31 @@ func checkFoundationPolicy(t *testing.T, request baoRequest, name string, allowe
 	if request.Path != policyPath {
 		t.Fatalf("got policy path %q, want %q", request.Path, policyPath)
 	}
+	if rules := readFoundationPolicy(t, request); !maps.Equal(rules, allowed) {
+		t.Errorf("got %s ACL %v, want %v", policyPath, rules, allowed)
+	}
+}
+
+func readFoundationPolicy(t *testing.T, request baoRequest) map[string]string {
+	t.Helper()
 	var payload map[string]string
 	if err := json.Unmarshal(request.Data, &payload); err != nil || len(payload) != 1 || payload["policy"] == "" {
-		t.Fatalf("invalid %s payload: %s", policyPath, request.Data)
+		t.Fatalf("invalid %s payload: %s", request.Path, request.Data)
 	}
 
 	rules := make(map[string]string)
 	for _, line := range strings.Split(strings.TrimSuffix(payload["policy"], "\n"), "\n") {
 		match := foundationTestACLRule.FindStringSubmatch(line)
 		if len(match) != 3 {
-			t.Fatalf("unexpected %s ACL rule %q", policyPath, line)
+			t.Fatalf("unexpected %s ACL rule %q", request.Path, line)
 		}
 		path, capabilities := match[1], match[2]
 		if _, exists := rules[path]; exists {
-			t.Fatalf("duplicate %s ACL path %s", policyPath, path)
+			t.Fatalf("duplicate %s ACL path %s", request.Path, path)
 		}
 		rules[path] = capabilities
 	}
-	if !maps.Equal(rules, allowed) {
-		t.Errorf("got %s ACL %v, want %v", policyPath, rules, allowed)
-	}
+	return rules
 }
 
 func checkFoundationRoleConfig(t *testing.T, request baoRequest, name, namespace, serviceAccount string) {

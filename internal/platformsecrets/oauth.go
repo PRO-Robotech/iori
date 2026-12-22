@@ -32,10 +32,11 @@ const (
 	OAuthPrimary      OAuthEnrollmentPurpose = "primary"
 	OAuthRegistration OAuthEnrollmentPurpose = "registration"
 	OAuthVault        OAuthEnrollmentPurpose = "vault"
+	OAuthBrowser      OAuthEnrollmentPurpose = kanameauthority.BrowserEnrollmentPurpose
 )
 
 func (p OAuthEnrollmentPurpose) Valid() bool {
-	return p == OAuthPrimary || p == OAuthRegistration || p == OAuthVault
+	return p == OAuthPrimary || p == OAuthRegistration || p == OAuthVault || p == OAuthBrowser
 }
 
 var (
@@ -172,7 +173,7 @@ func (w *OAuthEnrollmentWriter) ConfirmCredentials(ctx context.Context) error {
 }
 
 func OpenOAuthEnrollmentStore(purpose OAuthEnrollmentPurpose, socket string) (*OAuthEnrollmentStore, error) {
-	if !purpose.Valid() || socket != OAuthEnrollmentAgentSocket {
+	if !purpose.Valid() || purpose == OAuthBrowser || socket != OAuthEnrollmentAgentSocket {
 		return nil, errors.New("invalid OAuth enrollment Agent configuration")
 	}
 	return &OAuthEnrollmentStore{agent: newAgentStore(socket), prefix: "prt-iori/cli-oauth/" + string(purpose) + "/v1/"}, nil

@@ -59,6 +59,9 @@ var (
 const (
 	interactiveCreateTimeout   = 20 * time.Second
 	interactiveReadbackTimeout = 20 * time.Second
+
+	EnrollmentPurposeLabel   = "iori-enrollment-purpose"
+	BrowserEnrollmentPurpose = "browser"
 )
 
 type interactiveClientFailureStage string
@@ -355,10 +358,22 @@ func (c *InteractiveClientProvisioner) read(actor context.Context, id string, ti
 }
 
 func (s InteractiveClientSpec) validate() error {
+	if len(s.RedirectURI) > 512 || !validEnrollmentAudience(s.Audience) ||
+		corevalidate.Name("name", s.Name) != nil || len(s.Labels) == 0 || corevalidate.Labels("labels", s.Labels) != nil {
+		return errInteractiveClientSpec
+	}
+	purpose := s.Labels[EnrollmentPurposeLabel]
+	if s.Name == cliportal.KindBrowserClientName || purpose == BrowserEnrollmentPurpose {
+		if s.Name != cliportal.KindBrowserClientName || purpose != BrowserEnrollmentPurpose ||
+			s.RedirectURI != cliportal.KindBrowserOrigin+cliportal.BrowserOAuthCallbackPath ||
+			s.Audience != cliportal.KindBrowserAudience {
+			return errInteractiveClientSpec
+		}
+		return nil
+	}
 	origin, ok := strings.CutSuffix(s.RedirectURI, cliportal.KanameOAuthCallbackPath)
 	canonical, err := ioriclient.NormalizeOrigin(origin)
-	if !ok || err != nil || canonical != origin || len(s.RedirectURI) > 512 || !validEnrollmentAudience(s.Audience) ||
-		corevalidate.Name("name", s.Name) != nil || len(s.Labels) == 0 || corevalidate.Labels("labels", s.Labels) != nil {
+	if !ok || err != nil || canonical != origin {
 		return errInteractiveClientSpec
 	}
 	return nil
