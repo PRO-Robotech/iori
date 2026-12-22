@@ -142,9 +142,12 @@
     }
 
     function display(view, started) {
-        const focus = document.activeElement?.getAttribute("href");
-        const activeSignal = document.activeElement?.id === "signal";
-        const opened = [...results.querySelectorAll("details[open]")].map(entry => entry.dataset.event || "samples");
+        const active = document.activeElement;
+        const focus = active?.getAttribute("href");
+        const activeSignal = active?.id === "signal";
+        const detailKey = entry => entry.dataset.event || "samples";
+        const activeSummary = active?.tagName === "SUMMARY" ? detailKey(active.parentElement) : null;
+        const opened = new Set([...results.querySelectorAll("details[open]")].map(detailKey));
         clear("");
         const bounded = (revision && view.result === "ready") || (orderStatus && view.phase !== "Unknown");
         const until = started + (revision ? view.freshForMs : view.freshForMillis);
@@ -162,9 +165,13 @@
             expiry = setTimeout(() => clear(waiting), Math.max(0, Math.floor(until - performance.now())));
         }
         results.hidden = false;
-        if (opened.length) {
+        if (opened.size || activeSummary) {
             for (const entry of results.querySelectorAll("details")) {
-                if (opened.includes(entry.dataset.event || "samples")) entry.open = true;
+                const key = detailKey(entry);
+                if (opened.has(key)) entry.open = true;
+                if (key === activeSummary && document.activeElement === document.body) {
+                    entry.querySelector("summary").focus({preventScroll: true});
+                }
             }
         }
         if (activeSignal) byId("signal")?.focus({preventScroll: true});

@@ -13,6 +13,7 @@ assert.match(pin, /^[A-Za-z0-9+/]{43}=$/);
 async function check(browser, name, width, height) {
     const context = await browser.newContext({ viewport: {width, height}, locale: "ru-RU" });
     const page = await context.newPage();
+    await page.clock.install();
     const errors = [];
     let logins = 0;
     let catalogs = 0;
@@ -108,7 +109,17 @@ async function check(browser, name, width, height) {
     const exact = text => page.getByText(text, {exact: true}).waitFor();
     await section("События");
     await exact("ReportStatus");
-    await page.locator("#results summary").first().click();
+    const eventHeading = page.locator("#results summary").first();
+    await eventHeading.press("Space");
+    await exact("Пользователь");
+    const oldHeading = await eventHeading.elementHandle();
+    await page.clock.fastForward(31000);
+    await page.waitForFunction(el => !el.isConnected, oldHeading);
+    await oldHeading.dispose();
+    assert.ok(await eventHeading.evaluate(el => el === document.activeElement && el.parentElement.open));
+    await page.keyboard.press("Space");
+    assert.ok(await eventHeading.evaluate(el => !el.parentElement.open));
+    await page.keyboard.press("Space");
     await exact("Пользователь");
     await inspect("events");
     await page.locator("#next").click();
@@ -148,6 +159,27 @@ async function check(browser, name, width, height) {
     await exact("PostgreSQLReady");
     await exact("PostgreSQL готова");
     await inspect("database-status");
+
+    // Hold the next real read in flight beyond the verified observation's
+    // lifetime. The page must drop Ready without waiting for a reply.
+    const statusURL = origin + "/console/environments/ien-00000000000000001/databases/primary/status/catalog";
+    let releaseStatus;
+    const held = new Promise(resolve => { releaseStatus = resolve; });
+    await page.route(statusURL, async route => {
+        await held;
+        await route.continue();
+    }, {times: 1});
+    try {
+        const pending = page.waitForRequest(statusURL);
+        await page.clock.fastForward(30000);
+        await pending;
+        assert.equal(await page.locator("#results").isHidden(), true);
+        assert.equal(await page.locator("#results").textContent(), "");
+        assert.equal(await page.locator("#notice").getAttribute("data-state"), null);
+    } finally {
+        releaseStatus();
+    }
+    await exact("PostgreSQLReady");
     await section("Метрики");
     await page.getByRole("heading", {name: "Размер базы"}).waitFor();
     assert.equal(await page.locator("#signal option").count(), 7);

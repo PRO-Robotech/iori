@@ -281,6 +281,37 @@ func TestConsoleStatisticsDatabaseStatus(t *testing.T) {
 			assertStatsJSON(t, view, want+"}")
 		})
 	}
+	for _, tc := range []struct{ phase, reason, action string }{
+		{dborderstatus.Pending, dborderstatus.WaitingForPostgreSQL, "Wait"},
+		{dborderstatus.Failed, dborderstatus.ProvisioningFailed, "ContactOperator"},
+		{dborderstatus.Unknown, dborderstatus.AssignmentUnavailable, "CheckAssignment"},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			observation := status
+			observation.Phase, observation.Reason, observation.NextAction = tc.phase, tc.reason, tc.action
+			if tc.phase == dborderstatus.Unknown {
+				observation.ObservedAt, observation.FreshUntil = nil, nil
+			}
+			raw, err := json.Marshal(observation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler, ctx := statsFixture(t,
+				statsExchange{uri: statsEnvPath, body: statsDatabaseCatalog()},
+				statsExchange{uri: statsEnvPath + "/databaseRequests/primary/status", body: string(raw)})
+			view, _, err := handler.statistics(ctx, portalroute.Route{ID: statsEnv, Scope: "database-status", Database: "primary"}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := view.(databaseStatusDisplay)
+			fresh := tc.phase != dborderstatus.Unknown
+			if got.Phase != tc.phase || got.Reason != tc.reason || got.NextAction != tc.action ||
+				(got.ObservedAt != nil) != fresh || (got.FreshUntil != nil) != fresh ||
+				(got.FreshForMillis > 0) != fresh || got.FreshForMillis > 10000 {
+				t.Fatalf("unexpected public state for %s: %+v", tc.phase, got)
+			}
+		})
+	}
 	// Even when the upstream clock leads ours, transit consumes its freshness budget.
 	expired := projectDatabaseStatus(status, now.Add(-time.Minute), 10*time.Second)
 	if expired.Phase != dborderstatus.Unknown || expired.FreshForMillis != 0 || expired.FreshUntil != nil || expired.ObservedAt != nil {
