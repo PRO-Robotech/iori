@@ -654,17 +654,23 @@ class HelmAssetInventoryTest(unittest.TestCase):
         v77 = v77_inputs()[KIND_RUNBOOK]
         v80 = v80_inputs()[KIND_RUNBOOK]
         v81 = v81_inputs()[KIND_RUNBOOK]
+        v82 = v82_inputs()[KIND_RUNBOOK]
         components["iori-notes"] = {"digest": "sha256:" + "e" * 64}
         plans = (
             (range(61, 73), archived), (range(73, 75), previous), (range(75, 77), v76),
-            ((77,), v77), (range(78, 81), v80), ((81,), v81), ((82, 83), current),
+            ((77,), v77), (range(78, 81), v80), ((81,), v81), ((82,), v82), ((83,), current),
         )
+        # The v83 acceptance preflight changed without modifying the v82 install commands.
+        pins = HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"]
+        self.assertEqual(pins[82], pins[83])
+        self.assertNotIn(b"--scenario platform-images", v82)
+        self.assertIn(b"--scenario platform-images", current)
         for versions, expected in plans:
             for version in versions:
                 with self.subTest(version=version):
                     self._assert_installation_plan(expected.decode("utf-8"), components, version)
-                    for _, other in plans:
-                        if other != expected:
+                    for others, other in plans:
+                        if pins[others[0]] != pins[version]:
                             with self.assertRaisesRegex(ValueError, "unexpected Kind Helm install plan digest"):
                                 HELM_INVENTORY["kind_runbook"](other.decode("utf-8"), REVISION, components, version)
 
