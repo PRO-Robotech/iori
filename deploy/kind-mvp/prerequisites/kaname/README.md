@@ -4,7 +4,7 @@
 
 ## Артефакт чарта
 
-Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.28.tgz` дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. [Упаковщик родительских чартов](../../../../scripts/release_namespace_charts.py)
+Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.29.tgz` дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. [Упаковщик родительских чартов](../../../../scripts/release_namespace_charts.py)
 
 Сборщик применяет шесть патчей подключения и заключительный [патч нативной публикации](patches/native-publication.patch). Он заменяет временные стадии подготовки модели на конечные команды Kaname. [Список и порядок патчей](assemble-chart.py) закреплены вместе с [профилем сборки](../kaname-runtime/native-runtime.json).
 
@@ -92,7 +92,7 @@ Mailpit хранит письма синтетических пользоват�
 ## Нативная публикация в iori-kaname
 
 Для нового родительского чарта собирайте дочерний архив с флагом
-`--native-publication`. Он даёт `kaname-installation-0.1.28.tgz`. Родитель
+`--native-publication`. Он даёт `kaname-installation-0.1.29.tgz`. Родитель
 берёт из него чарт `kaname` и `PROVENANCE`. Образ собирается тем же флагом
 в `scripts/build-kind-kaname-oci.py`. [Пины исходных патчей](../kaname-runtime/native-runtime.json) · [Digest образа](../kaname-runtime/native-oci.digest)
 

@@ -77,7 +77,7 @@ def assemble(repository, output, *, native_publication=False):
         for item in ("Chart.yaml", "values.yaml"):
             shutil.copy2(HERE / item, installation / item)
         if native_publication:
-            chart["version"] = "0.1.28"
+            chart["version"] = "0.1.29"
             chart["description"] = "Pinned Kaname dependency for native publication"
             (installation / "Chart.yaml").write_text(yaml.safe_dump(chart, sort_keys=False))
         # Keep the standalone chart reproducible as the parent installation guide evolves.

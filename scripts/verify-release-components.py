@@ -150,7 +150,7 @@ IMAGES = {
     76: (*V32_IMAGES, "iori-admin"),
     77: (*V32_IMAGES, "iori-admin"),
     78: (*(image for image in V32_IMAGES if image != "iori-vault-role-owner"), "iori-admin", NOTES),
-    **dict.fromkeys((79, 80, 81), (*(image for image in V32_IMAGES
+    **dict.fromkeys((79, 80, 81, 82), (*(image for image in V32_IMAGES
                                    if image not in {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER}),
                                  "iori-admin", NOTES)),
 }
@@ -218,6 +218,7 @@ NATIVE_COMPONENTS = {
     79: ("iori", "iori-launch", "iori-runtime-guard"),
     80: ("iori", "iori-launch", "iori-runtime-guard"),
     81: ("iori", "iori-launch", "iori-runtime-guard"),
+    82: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",

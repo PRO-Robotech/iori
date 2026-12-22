@@ -56,7 +56,7 @@ RETIRED_INSTALL_JOBS = (
     "iori-kind-key-projection", "iori-kind-identity", "iori-kind-admission-client", "iori-api-oauth-",
     "openbao-authorization-controller", "iori-launch-publisher",
 )
-KANAME_NATIVE_DIGEST = "sha256:f0bcf783536b2341bf84f116ceeec3a90764fb4fc7a74b19bd1c637632a34b23"
+KANAME_NATIVE_DIGEST = "sha256:dc246440f776b47af1e48e4185c613d7963247f09217a9a6a42a6ed434fd2635"
 OPENBAO_AGENT_DIGEST = "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
