@@ -77,6 +77,9 @@ jobs:
           done
 
           cmp -- "$work/first.tar.gz" "$work/second.tar.gz"
+          IORI_CLI_BIN="$work/first/bin/iori" go test -mod=readonly -count=1 -race -v \
+            -run '^TestCompiledCLILoginThroughPortal$' ./internal/cliportal | tee "$work/portal-test.log"
+          grep -q '^--- PASS: TestCompiledCLILoginThroughPortal ' "$work/portal-test.log"
           artifact_name="iori-components-linux-amd64-$revision-attempt-$GITHUB_RUN_ATTEMPT"
           archive_dir=$(mktemp -d "$RUNNER_TEMP/iori-components.XXXXXXXX")
           archive="$archive_dir/$artifact_name.tar.gz"

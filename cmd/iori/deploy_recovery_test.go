@@ -114,6 +114,12 @@ func TestApplyUpdateResumesAfterLostResponse(t *testing.T) {
 			}
 			wantResume := prefix + "resume --intent-file " + shownIntent + " --wait" + profile
 			apply := []string{"apply", "env/" + getTestEnv, "-f", specPath, "--if-revision", "7", "--wait", "--intent-file", shownIntent}
+			resume := []string{"resume", "--intent-file", shownIntent, "--wait"}
+			if !tc.attached {
+				t.Setenv("IORI_PROFILE", "unused")
+				apply = append(apply, "--profile", "fixture")
+				resume = append(resume, "--profile", "fixture")
+			}
 			var out, diag bytes.Buffer
 			if code := execute(ctx, apply, &out, &diag); code != 10 || out.Len() != 0 ||
 				!strings.Contains(diag.String(), wantResume) || writes.Load() != 1 {
@@ -122,7 +128,8 @@ func TestApplyUpdateResumesAfterLostResponse(t *testing.T) {
 			mu.Lock()
 			candidate, savedKey := opID, originalKey
 			mu.Unlock()
-			if !strings.Contains(diag.String(), "operation get --id "+candidate) {
+			lookupCommand := "  " + prefix + "operation get --id " + candidate + profile + "\n"
+			if !strings.Contains(diag.String(), lookupCommand) {
 				t.Fatalf("first apply did not give the candidate lookup command, stderr %q", &diag)
 			}
 			diag.Reset()
@@ -155,11 +162,12 @@ func TestApplyUpdateResumesAfterLostResponse(t *testing.T) {
 				}
 				t.Chdir(dir)
 			}
-			resume := []string{"resume", "--intent-file", shownIntent, "--wait"}
+			statusCommand := "  " + prefix + "status --env " + getTestEnv + " --revision 8" + profile + "\n"
 			out.Reset()
 			diag.Reset()
 			if code := execute(ctx, resume, &out, &diag); code != 0 || writes.Load() != 2 || statusReads.Load() != 1 ||
-				!strings.Contains(out.String(), candidate) || !strings.Contains(out.String(), `"result":"ready"`) {
+				!strings.Contains(out.String(), candidate) || !strings.Contains(out.String(), `"result":"ready"`) ||
+				!strings.Contains(diag.String(), lookupCommand+statusCommand) {
 				t.Fatalf("resume exit %d, stdout %q, stderr %q", code, &out, &diag)
 			}
 		})
@@ -167,44 +175,74 @@ func TestApplyUpdateResumesAfterLostResponse(t *testing.T) {
 }
 
 func TestApplyUpdateConflictsOnlyShowSafeRecovery(t *testing.T) {
-	dir := protectedFixtureDir(t)
-	specPath := filepath.Join(dir, "notes-update.json")
-	intentPath := filepath.Join(dir, "notes-update.intent.json")
-	writeFixture(t, specPath, []byte(updateSpec))
-	var current, writes atomic.Int32
-	current.Store(updateBase)
-	configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.RequestURI() {
-		case "GET " + describeTestPath:
-			fmt.Fprint(w, applyUpdateEnvironment(current.Load()))
-		case "POST " + describeTestPath + ":replaceSpec":
-			writes.Add(1)
-			w.WriteHeader(http.StatusConflict)
-			fmt.Fprint(w, `{"code":10,"message":"a competing write won","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",
-				"reason":"SPEC_CONFLICT","domain":"iori.kacho.cloud"}]}`)
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
-			w.WriteHeader(http.StatusBadRequest)
-		}
-	})
-	args := []string{"apply", "env/" + getTestEnv, "-f", specPath, "--if-revision", "7", "--wait", "--intent-file", intentPath}
-	check := func(wantCode int, wantHint string, args []string) {
-		t.Helper()
-		var out, diag bytes.Buffer
-		if code := run(t.Context(), args, &out, &diag); code != wantCode || out.Len() != 0 ||
-			!strings.Contains(diag.String(), wantHint) || strings.Contains(diag.String(), "resume --intent-file") {
-			t.Fatalf("exit %d, expected %d with %q, stdout %q, stderr %q", code, wantCode, wantHint, &out, &diag)
-		}
-	}
 	revisionHint := "iori spec export env/" + getTestEnv + " --profile fixture"
-	current.Store(updateBase + 1)
-	check(6, revisionHint, args)
-	current.Store(updateBase)
-	check(6, revisionHint, args)
-	check(6, revisionHint, []string{"resume", "--intent-file", intentPath, "--wait"})
-	check(2, revisionHint, args)
-	if writes.Load() != 1 {
-		t.Fatalf("conflict checks sent %d writes, expected one original attempt", writes.Load())
+	assignmentHint := "iori get assignment --env env/" + getTestEnv + " --profile fixture"
+	operationHint := "iori operation get --id IOR_ID --profile fixture"
+	for _, tc := range []struct {
+		reason string
+		hint   string
+	}{
+		{"SPEC_CONFLICT", revisionHint},
+		{"ASSIGNMENT_CONFLICT", assignmentHint},
+		{"IDEMPOTENCY_CONFLICT", operationHint},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			dir := protectedFixtureDir(t)
+			specPath := filepath.Join(dir, "notes-update.json")
+			intentPath := filepath.Join(dir, "notes-update.intent.json")
+			writeFixture(t, specPath, []byte(updateSpec))
+			var current, writes atomic.Int32
+			current.Store(updateBase)
+			configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.RequestURI() {
+				case "GET " + describeTestPath:
+					fmt.Fprint(w, applyUpdateEnvironment(current.Load()))
+				case "POST " + describeTestPath + ":replaceSpec":
+					writes.Add(1)
+					w.WriteHeader(http.StatusConflict)
+					fmt.Fprintf(w, `{"code":10,"message":"a competing write won","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",
+				"reason":%q,"domain":"iori.kacho.cloud"}]}`, tc.reason)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			})
+			args := []string{"apply", "env/" + getTestEnv, "-f", specPath, "--if-revision", "7", "--wait", "--intent-file", intentPath}
+			check := func(wantCode int, wantHint string, args []string) {
+				t.Helper()
+				var out, diag bytes.Buffer
+				code := run(t.Context(), args, &out, &diag)
+				if code != wantCode || out.Len() != 0 || !strings.Contains(diag.String(), wantHint) {
+					t.Fatalf("exit %d, expected %d with %q, stdout %q, stderr %q", code, wantCode, wantHint, &out, &diag)
+				}
+				for _, hint := range []string{revisionHint, assignmentHint, operationHint, "resume --intent-file"} {
+					if hint != wantHint && strings.Contains(diag.String(), hint) {
+						t.Fatalf("unsafe guidance %q for %s, stderr %q", hint, tc.reason, &diag)
+					}
+				}
+			}
+			current.Store(updateBase + 1)
+			check(6, revisionHint, args)
+			current.Store(updateBase)
+			check(6, tc.hint, args)
+			check(6, tc.hint, []string{"resume", "--intent-file", intentPath, "--wait"})
+			check(2, tc.hint, args)
+			current.Store(updateBase + 1)
+			check(6, tc.hint, args)
+			if tc.reason == "SPEC_CONFLICT" {
+				raw, err := os.ReadFile(intentPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFixture(t, intentPath, bytes.ReplaceAll(raw, []byte("SPEC_CONFLICT"), []byte("FUTURE_CONFLICT")))
+				check(6, "Iori could not verify the saved intent", args)
+				current.Store(updateBase)
+				check(2, "Iori could not verify the saved intent", args)
+			}
+			if writes.Load() != 1 {
+				t.Fatalf("conflict checks sent %d writes, expected one original attempt", writes.Load())
+			}
+		})
 	}
 }
 

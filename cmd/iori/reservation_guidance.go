@@ -78,13 +78,31 @@ func revisionRecoveryInteractive(ctx context.Context, stderr io.Writer) bool {
 	return false
 }
 
+type revisionRecoveryProfileKey struct{}
+
+func withRevisionRecoveryProfile(ctx context.Context, cmd command) context.Context {
+	if cmd.inConsole {
+		return ctx
+	}
+	return context.WithValue(ctx, revisionRecoveryProfileKey{}, cmd.profile)
+}
+
+func revisionRecoveryCommand(ctx context.Context, args string) string {
+	profile, _ := ctx.Value(revisionRecoveryProfileKey{}).(string)
+	if profile == "" {
+		return args
+	}
+	return "iori " + args + " --profile " + profile
+}
+
 func reportRevisionCandidateGuidance(ctx context.Context, stderr io.Writer, operationID string) error {
 	if !revisionRecoveryInteractive(ctx, stderr) || !ids.IsValid(operationID, "ior") {
 		return nil
 	}
-	if _, err := fmt.Fprintf(stderr, "Iori is about to send the write. Save this operation ID to check the outcome after reconnecting as the same user.\n"+
-		"  operation get --id %s\n"+
-		"A missing operation leaves the outcome unknown while the request may still be running.\n", operationID); err != nil {
+	if _, err := fmt.Fprintf(stderr, "Iori is about to send the write. Save this operation ID to check the outcome after reconnecting with the same sign-in and active account.\n"+
+		"  %s\n"+
+		"A missing operation leaves the outcome unknown while the request may still be running.\n",
+		revisionRecoveryCommand(ctx, "operation get --id "+operationID)); err != nil {
 		return errors.New("cannot report the Iori operation ID before sending the write")
 	}
 	return nil
@@ -95,8 +113,9 @@ func reportRevisionReceiptGuidance(ctx context.Context, stderr io.Writer, operat
 	if !revisionRecoveryInteractive(ctx, stderr) || !reportSavedRevision(stderr, operationID, environmentID, revision) {
 		return
 	}
-	fmt.Fprintf(stderr, "If the console disconnects, sign in again as the same user and run these commands.\n"+
-		"  operation get --id %s\n  status --env %s --revision %d\n", operationID, environmentID, revision)
+	fmt.Fprintf(stderr, "If the connection is interrupted, use the original sign-in and active account to run these commands.\n"+
+		"  %s\n  %s\n", revisionRecoveryCommand(ctx, "operation get --id "+operationID),
+		revisionRecoveryCommand(ctx, fmt.Sprintf("status --env %s --revision %d", environmentID, revision)))
 }
 
 func reportSavedRevision(stderr io.Writer, operationID, environmentID string, revision int64) bool {

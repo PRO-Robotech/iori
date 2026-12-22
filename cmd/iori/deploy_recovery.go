@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -30,8 +31,12 @@ func reportSavedDeployRecovery(ctx context.Context, session profileSession, cmd 
 	lookup, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	journal, err := cliintent.Open(lookup, cmd.intentFile)
-	if err != nil {
+	if errors.Is(err, cliintent.ErrNotFound) {
 		return false
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "Iori could not verify the saved intent. Keep the file for diagnosis.")
+		return true
 	}
 	defer journal.Close()
 	record := journal.Record()
@@ -47,33 +52,35 @@ func reportSavedDeployRecovery(ctx context.Context, session profileSession, cmd 
 		return false
 	}
 	if record.Attempt != nil && record.Attempt.Conflict != "" {
-		reportDeployRevisionCheck(cmd, target.EnvironmentID, stderr)
+		reportDeployConflict(ctx, stderr, target.EnvironmentID, record.Attempt.Conflict)
 	} else {
-		reportDeployResume(ctx, cmd, journal.Path(), stderr)
+		reportDeployResume(ctx, journal.Path(), stderr)
 	}
 	return true
 }
 
-func reportDeployResume(ctx context.Context, cmd command, path string, stderr io.Writer) {
-	prefix, profile := deployGuidanceCommand(cmd)
+func reportDeployResume(ctx context.Context, path string, stderr io.Writer) {
 	argument := guidanceFile(ctx, path)
+	recover := revisionRecoveryCommand(ctx, "resume --intent-file "+argument+" --wait")
 	if argument == "PATH" {
-		fmt.Fprintf(stderr, "To recover the write, use %sresume --intent-file PATH --wait%s with the original intent path, sign-in and active account.\n",
-			prefix, profile)
+		fmt.Fprintf(stderr, "To recover the write, use %s with the original intent path, sign-in and active account.\n", recover)
 		return
 	}
-	fmt.Fprintf(stderr, "Recover the saved write with its original revision, sign-in and active account.\n  %sresume --intent-file %s --wait%s\n",
-		prefix, argument, profile)
+	fmt.Fprintf(stderr, "Recover the saved write with its original revision, sign-in and active account.\n  %s\n", recover)
 }
 
-func reportDeployRevisionCheck(cmd command, envID string, stderr io.Writer) {
-	prefix, profile := deployGuidanceCommand(cmd)
-	fmt.Fprintf(stderr, "Check the current declaration and revision before editing again.\n  %sspec export env/%s%s\n", prefix, envID, profile)
-}
-
-func deployGuidanceCommand(cmd command) (prefix, profile string) {
-	if cmd.inConsole {
-		return "", ""
+func reportDeployConflict(ctx context.Context, stderr io.Writer, envID, reason string) {
+	switch reason {
+	case "SPEC_CONFLICT":
+		fmt.Fprintf(stderr, "Check the current declaration and revision before editing again.\n  %s\n",
+			revisionRecoveryCommand(ctx, "spec export env/"+envID))
+	case "ASSIGNMENT_CONFLICT":
+		fmt.Fprintf(stderr, "Check the current controller assignment for this environment.\n  %s\n",
+			revisionRecoveryCommand(ctx, "get assignment --env env/"+envID))
+	case "IDEMPOTENCY_CONFLICT":
+		fmt.Fprintf(stderr, "Iori found a different request for this intent. Keep the saved intent. If you recorded an operation ID, inspect it with %s.\n",
+			revisionRecoveryCommand(ctx, "operation get --id IOR_ID"))
+	default:
+		fmt.Fprintln(stderr, "The saved intent has a conflict. Keep the file for diagnosis.")
 	}
-	return "iori ", " --profile " + cmd.profile
 }

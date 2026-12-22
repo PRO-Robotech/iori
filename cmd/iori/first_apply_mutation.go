@@ -23,6 +23,7 @@ import (
 func executeFirstApply(ctx context.Context, session profileSession, catalog *projectCatalog, plan firstApplyPlan,
 	cmd command, stdout, stderr io.Writer,
 ) int {
+	ctx = withRevisionRecoveryProfile(ctx, cmd)
 	action := "apply"
 	if plan.source.Copy != nil {
 		action = "copy"

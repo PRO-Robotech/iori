@@ -29,6 +29,7 @@ var (
 	errUnsupportedKind    = errors.New("this Iori intent kind is unsupported by resume")
 	errSavedConflict      = errors.New("Iori intent has a recorded terminal conflict")
 	errDeployIntentExists = errors.New("Iori intent file already exists")
+	errDeployBaseChanged  = errors.New("the environment no longer has the revision required by --if-revision")
 )
 
 type mutationResult struct {
@@ -39,6 +40,7 @@ type mutationResult struct {
 	meta                ioriclient.ResponseMeta
 	waitCondition       cliwait.Condition
 	conflictEnvironment string
+	conflictReason      string
 }
 
 func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -57,6 +59,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		return code
 	}
 	defer session.client.CloseIdleConnections()
+	ctx = withRevisionRecoveryProfile(ctx, cmd)
 
 	var result mutationResult
 	switch cmd.name {
@@ -84,7 +87,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		writeRequestError(stderr, result.meta, err)
 	}
 	if result.conflictEnvironment != "" && (cmd.name == "resume" || cmd.name == "deploy" && cmd.baseRevision > 0) {
-		reportDeployRevisionCheck(cmd, result.conflictEnvironment, stderr)
+		reportDeployConflict(ctx, stderr, result.conflictEnvironment, result.conflictReason)
 	}
 	if result.vaultReceipt != nil {
 		return writeVaultResult(stdout, stderr, result, code)
@@ -162,9 +165,9 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 		}
 		if cmd.baseRevision > 0 && view.GetCurrent().GetRevision() != cmd.baseRevision {
 			if !reportSavedDeployRecovery(ctx, session, cmd, address, spec, stderr) {
-				reportDeployRevisionCheck(cmd, address.GetEnvironmentId(), stderr)
+				reportDeployConflict(ctx, stderr, address.GetEnvironmentId(), "SPEC_CONFLICT")
 			}
-			return result, errCopyBaseChanged
+			return result, errDeployBaseChanged
 		}
 		precondition = view.GetWritePrecondition()
 	}
@@ -179,7 +182,7 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 	}
 	defer journal.Close()
 	if cmd.baseRevision > 0 && revisionRecoveryInteractive(ctx, stderr) {
-		reportDeployResume(ctx, cmd, journal.Path(), stderr)
+		reportDeployResume(ctx, journal.Path(), stderr)
 	}
 	return applyIntent(ctx, session, journal, input, stderr)
 }
@@ -261,8 +264,9 @@ func resumeSpecIntent(ctx context.Context, session profileSession, journal *clii
 	}
 	if record.Attempt != nil && record.Attempt.Conflict != "" {
 		result.meta.RequestID = record.Attempt.RequestID
-		if record.Kind == cliintent.Deploy && record.Attempt.Conflict == "SPEC_CONFLICT" {
+		if record.Kind == cliintent.Deploy {
 			result.conflictEnvironment = record.Target.EnvironmentID
+			result.conflictReason = record.Attempt.Conflict
 		}
 		return result, fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
 	}
@@ -324,8 +328,9 @@ func applyIntent(ctx context.Context, session profileSession, journal *cliintent
 		observeFailedAttempt(journal, meta, err, stderr)
 		result := mutationResult{meta: meta}
 		var remote *ioriclient.APIError
-		if intent.Kind == cliintent.Deploy && errors.As(err, &remote) && remote.Reason == "SPEC_CONFLICT" {
+		if intent.Kind == cliintent.Deploy && errors.As(err, &remote) && intent.AllowsConflict(remote.Reason) {
 			result.conflictEnvironment = address.GetEnvironmentId()
+			result.conflictReason = remote.Reason
 		}
 		return result, err
 	}
@@ -400,7 +405,7 @@ func mutationExitCode(err error) int {
 	case errors.Is(err, cliintent.ErrIdentityMismatch):
 		return 3
 	case errors.Is(err, errSavedConflict), errors.Is(err, errWorkloadStateBase), errors.Is(err, errCopyConflict),
-		errors.Is(err, errCopyBaseChanged), errors.Is(err, errFirstApplyConflict):
+		errors.Is(err, errCopyBaseChanged), errors.Is(err, errDeployBaseChanged), errors.Is(err, errFirstApplyConflict):
 		return 6
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
 		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan), errors.Is(err, errWorkloadState), errors.Is(err, errCopyInput),
