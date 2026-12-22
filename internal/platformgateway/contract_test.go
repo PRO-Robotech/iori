@@ -17,6 +17,7 @@ import (
 	httpannotations "google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -138,6 +139,144 @@ func TestIoriRoutesFollowProtobufHTTPBindings(t *testing.T) {
 	}
 }
 
+func TestKanamePublishedRoutes(t *testing.T) {
+	remaining := make(map[string]routeRule)
+	for _, group := range []routeGroup{kanameLogin, kanameIssuer, kanameCatalog} {
+		for _, rule := range group.rules {
+			if _, exists := remaining[rule.name]; exists {
+				t.Errorf("duplicate Kaname route %q", rule.name)
+			}
+			remaining[rule.name] = rule
+		}
+	}
+
+	examples := strings.NewReplacer(
+		"{account_id}", "acc00000000000000001",
+		"{service_account_id}", routeTestSA,
+		"{access_binding_id}", routeTestBinding,
+		"{operation_id}", routeTestKanameOp,
+		"{project_id}", projectGrantsTestID,
+		"{source_id}", databaseTestSource,
+		"{environment_id}", routeTestEnvironment,
+	)
+	patterns := strings.NewReplacer(
+		"{account_id}", "acc"+resourceIDSuffix,
+		"{service_account_id}", "sva"+resourceIDSuffix,
+		"{access_binding_id}", "acb"+resourceIDSuffix,
+		"{operation_id}", "iop"+resourceIDSuffix,
+		"{project_id}", "prj"+resourceIDSuffix,
+		"{source_id}", "db-[0-9a-f]{64}",
+		"{environment_id}", "ien-"+resourceIDSuffix,
+	)
+	assertPublished := func(t *testing.T, method, template, name string, backend Backend) {
+		t.Helper()
+		path := examples.Replace(template)
+		if strings.ContainsAny(path, "{}") {
+			t.Errorf("%s %s has an unsupported path template for %s", method, template, name)
+			return
+		}
+		wantPath, wantPattern := template, ""
+		if path != template {
+			wantPath, wantPattern = "", "^"+patterns.Replace(template)+"$"
+		}
+
+		rule, ok := remaining[name]
+		delete(remaining, name)
+		actualPattern := ""
+		if rule.pattern != nil {
+			actualPattern = rule.pattern.String()
+		}
+		if !ok || rule.method != method || rule.path != wantPath || actualPattern != wantPattern {
+			t.Errorf("Kaname route %s has method %q, path %q, pattern %q; want %q, %q, %q from %s",
+				name, rule.method, rule.path, actualPattern, method, wantPath, wantPattern, template)
+		}
+
+		assertMatchedRoute(t, routeTestHosts.Kaname, method, path, Route{Backend: backend, Protected: backend == Catalog, Name: name})
+		assertUnmatchedRoute(t, routeTestHosts.Primary, method, path)
+		assertUnmatchedRoute(t, routeTestHosts.Registration, method, path)
+		assertUnmatchedRoute(t, routeTestHosts.Vault, method, path)
+	}
+
+	// The Gateway publishes this subset of the pinned native Kaname bindings.
+	// The team-member projection keeps MembershipService.List's HTTP binding.
+	for _, entry := range []struct {
+		rpc   protoreflect.FullName
+		route string
+	}{
+		{rpc: "kaname.cloud.iam.v1.AuthorizeService.WhoAmI"},
+		{rpc: "kaname.cloud.iam.v1.ProjectService.List", route: "KanameCatalog_ListProjects"},
+		{rpc: "kaname.cloud.iam.v1.ProjectService.Create"},
+		{rpc: "kaname.cloud.iam.v1.AccountService.Create"},
+		{rpc: "kaname.cloud.iam.v1.MembershipService.List", route: teamMemberRoute},
+		{rpc: "kaname.cloud.iam.v1.MembershipService.Create"},
+		{rpc: "kaname.cloud.iam.v1.ChildRegistrationService.Register"},
+		{rpc: "kaname.cloud.iam.v1.ServiceAccountService.Create"},
+		{rpc: "kaname.cloud.iam.v1.ServiceAccountService.Get"},
+		{rpc: "kaname.cloud.iam.v1.SAKeyService.List"},
+		{rpc: "kaname.cloud.iam.v1.SAKeyService.Issue"},
+		{rpc: "corelib.operation.OperationService.Get"},
+		{rpc: "kaname.cloud.iam.v1.AccessBindingService.Get"},
+		{rpc: "kaname.cloud.iam.v1.AccessBindingService.Create"},
+		{rpc: "kaname.cloud.iam.v1.AccessBindingService.Revoke"},
+	} {
+		t.Run(string(entry.rpc), func(t *testing.T) {
+			descriptor, err := protoregistry.GlobalFiles.FindDescriptorByName(entry.rpc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			method, ok := descriptor.(protoreflect.MethodDescriptor)
+			if !ok || !proto.HasExtension(method.Options(), httpannotations.E_Http) {
+				t.Fatalf("%s has no google.api.http annotation", entry.rpc)
+			}
+			binding := proto.GetExtension(method.Options(), httpannotations.E_Http).(*httpannotations.HttpRule)
+			if len(binding.GetAdditionalBindings()) != 0 {
+				t.Fatalf("%s defines additional HTTP bindings", entry.rpc)
+			}
+			verb, path := httpBinding(t, binding)
+			name := entry.route
+			if name == "" {
+				name = string(method.Parent().Name()) + "_" + string(method.Name())
+			}
+			assertPublished(t, verb, path, name, Catalog)
+		})
+	}
+
+	for _, entry := range []struct {
+		method, path, name string
+		backend            Backend
+	}{
+		// Kaname's browser login uses dedicated HTTP handlers.
+		{http.MethodGet, "/iam/v1/auth/csrf", "KanameLogin_CSRF", Login},
+		{http.MethodPost, "/iam/v1/auth/register", "KanameLogin_Register", Login},
+		{http.MethodPost, "/iam/v1/auth/login", "KanameLogin_Login", Login},
+		{http.MethodPost, "/iam/v1/auth/verify-email", "KanameLogin_VerifyEmail", Login},
+		{http.MethodPost, "/iam/v1/auth/verify-email/confirm", "KanameLogin_ConfirmEmail", Login},
+		{http.MethodPost, "/iam/v1/auth/recovery", "KanameLogin_Recovery", Login},
+		{http.MethodPost, "/iam/v1/auth/recovery/complete", "KanameLogin_CompleteRecovery", Login},
+		{http.MethodPost, "/iam/v1/auth/logout", "KanameLogin_Logout", Login},
+		{http.MethodGet, "/iam/v1/auth/second-factor", "KanameLogin_GetSecondFactor", Login},
+		{http.MethodPost, "/iam/v1/auth/second-factor/enroll", "KanameLogin_EnrollSecondFactor", Login},
+		{http.MethodPost, "/iam/v1/auth/second-factor/confirm", "KanameLogin_ConfirmSecondFactor", Login},
+		{http.MethodPost, "/iam/v1/auth/step-up", "KanameLogin_StepUp", Login},
+
+		// OAuth endpoints use the issuer's HTTP contracts.
+		{http.MethodGet, "/.well-known/oauth-authorization-server", "KanameIssuer_Discovery", Issuer},
+		{http.MethodGet, "/iam/v1/authorize", "KanameIssuer_Authorize", Issuer},
+		{http.MethodPost, "/iam/v1/token", "KanameIssuer_Token", Issuer},
+
+		// The project grants projection uses the upstream ListByScope RPC.
+		// The other two extensions have Iori-specific registration contracts.
+		{http.MethodGet, "/iam/v1/projects/{project_id}/ioriGrants", projectGrantsRoute, Catalog},
+		{http.MethodGet, "/iam/v1/childRegistrations/iori/database/{source_id}", databaseRegistrationRoute, Catalog},
+		{http.MethodPost, "/iam/v1/childRegistrations/iori/environments/{environment_id}:withdraw", environmentWithdrawalRoute, Catalog},
+	} {
+		assertPublished(t, entry.method, entry.path, entry.name, entry.backend)
+	}
+	for name := range remaining {
+		t.Errorf("Kaname route %q is outside the public contract inventory", name)
+	}
+}
+
 func TestProjectCreateFollowsKanameProtobufContract(t *testing.T) {
 	method := iamv1.File_kaname_cloud_iam_v1_project_service_proto.Services().ByName("ProjectService").Methods().ByName("Create")
 	if method.Input() != (&iamv1.CreateProjectRequest{}).ProtoReflect().Descriptor() ||
@@ -146,13 +285,11 @@ func TestProjectCreateFollowsKanameProtobufContract(t *testing.T) {
 	}
 	options := method.Options()
 	binding, _ := proto.GetExtension(options, httpannotations.E_Http).(*httpannotations.HttpRule)
-	if binding.GetPost() != "/iam/v1/projects" || binding.GetBody() != "*" || len(binding.GetAdditionalBindings()) != 0 {
-		t.Fatalf("unexpected Kaname project create HTTP binding: %v", binding)
+	if binding.GetBody() != "*" {
+		t.Fatalf("unexpected Kaname project create HTTP body mapping: %v", binding)
 	}
-	const routeName = "ProjectService_Create"
-	assertMatchedRoute(t, routeTestHosts.Kaname, http.MethodPost, binding.GetPost(), Route{Backend: Catalog, Protected: true, Name: routeName})
 	scope, _ := proto.GetExtension(options, authzv1.E_ScopeExtractor).(*authzv1.ScopeExtractor)
-	rule := catalogPermissions[routeName]
+	rule := catalogPermissions["ProjectService_Create"]
 	if rule.source != bodyParent || rule.kind != scope.GetObjectType() || scope.GetFromRequestField() != "account_id" ||
 		scope.GetObjectTypeFromRequestField() != "" || rule.relation != proto.GetExtension(options, authzv1.E_RequiredRelation) ||
 		strconv.Itoa(rule.level) != proto.GetExtension(options, authzv1.E_RequiredAcrMin) {

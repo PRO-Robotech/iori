@@ -92,6 +92,11 @@ func newHTTPBridge(t *testing.T, api string, backend *bridgeBackend) httpBridge 
 	}
 	t.Cleanup(handler.CloseIdleConnections)
 	server.Config.Handler = handler
+	return startHTTPBridge(t, server, api, backend)
+}
+
+func startHTTPBridge(t *testing.T, server *httptest.Server, api string, backend *bridgeBackend) httpBridge {
+	t.Helper()
 	server.StartTLS()
 	client := server.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

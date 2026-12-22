@@ -58,54 +58,6 @@ func TestRevisionPortalRoutesOnPrimaryHost(t *testing.T) {
 	}
 }
 
-func TestKanamePublishedRoutes(t *testing.T) {
-	for _, test := range []struct {
-		method, path, name string
-		backend            Backend
-	}{
-		{http.MethodGet, "/iam/v1/auth/csrf", "KanameLogin_CSRF", Login},
-		{http.MethodPost, "/iam/v1/auth/register", "KanameLogin_Register", Login},
-		{http.MethodPost, "/iam/v1/auth/login", "KanameLogin_Login", Login},
-		{http.MethodPost, "/iam/v1/auth/verify-email", "KanameLogin_VerifyEmail", Login},
-		{http.MethodPost, "/iam/v1/auth/verify-email/confirm", "KanameLogin_ConfirmEmail", Login},
-		{http.MethodPost, "/iam/v1/auth/recovery", "KanameLogin_Recovery", Login},
-		{http.MethodPost, "/iam/v1/auth/recovery/complete", "KanameLogin_CompleteRecovery", Login},
-		{http.MethodPost, "/iam/v1/auth/logout", "KanameLogin_Logout", Login},
-		{http.MethodGet, "/iam/v1/auth/second-factor", "KanameLogin_GetSecondFactor", Login},
-		{http.MethodPost, "/iam/v1/auth/second-factor/enroll", "KanameLogin_EnrollSecondFactor", Login},
-		{http.MethodPost, "/iam/v1/auth/second-factor/confirm", "KanameLogin_ConfirmSecondFactor", Login},
-		{http.MethodPost, "/iam/v1/auth/step-up", "KanameLogin_StepUp", Login},
-
-		{http.MethodGet, "/.well-known/oauth-authorization-server", "KanameIssuer_Discovery", Issuer},
-		{http.MethodGet, "/iam/v1/authorize?client_id=synthetic", "KanameIssuer_Authorize", Issuer},
-		{http.MethodPost, "/iam/v1/token", "KanameIssuer_Token", Issuer},
-
-		{http.MethodGet, "/iam/v1/me", "AuthorizeService_WhoAmI", Catalog},
-		{http.MethodGet, "/iam/v1/projects", "KanameCatalog_ListProjects", Catalog},
-		{http.MethodGet, projectGrantsTestPath, projectGrantsRoute, Catalog},
-		{http.MethodPost, "/iam/v1/projects", "ProjectService_Create", Catalog},
-		{http.MethodPost, "/iam/v1/accounts", "AccountService_Create", Catalog},
-		{http.MethodGet, "/iam/v1/accounts/acc00000000000000001/memberships", teamMemberRoute, Catalog},
-		{http.MethodPost, "/iam/v1/memberships", "MembershipService_Create", Catalog},
-		{http.MethodPost, "/iam/v1/childRegistrations:register", "ChildRegistrationService_Register", Catalog},
-		{http.MethodPost, environmentWithdrawalPrefix + routeTestEnvironment + ":withdraw", environmentWithdrawalRoute, Catalog},
-		{http.MethodPost, "/iam/v1/serviceAccounts", "ServiceAccountService_Create", Catalog},
-		{http.MethodGet, "/iam/v1/serviceAccounts/" + routeTestSA, "ServiceAccountService_Get", Catalog},
-		{http.MethodGet, "/iam/v1/serviceAccounts/" + routeTestSA + "/keys", "SAKeyService_List", Catalog},
-		{http.MethodPost, "/iam/v1/serviceAccounts/" + routeTestSA + "/keys", "SAKeyService_Issue", Catalog},
-		{http.MethodGet, "/operations/" + routeTestKanameOp, "OperationService_Get", Catalog},
-		{http.MethodGet, "/iam/v1/accessBindings/" + routeTestBinding, "AccessBindingService_Get", Catalog},
-		{http.MethodPost, "/iam/v1/accessBindings", "AccessBindingService_Create", Catalog},
-		{http.MethodPost, "/iam/v1/accessBindings/" + routeTestBinding + ":revoke", "AccessBindingService_Revoke", Catalog},
-	} {
-		want := Route{Backend: test.backend, Protected: test.backend == Catalog, Name: test.name}
-		assertMatchedRoute(t, routeTestHosts.Kaname, test.method, test.path, want)
-		assertUnmatchedRoute(t, routeTestHosts.Primary, test.method, test.path)
-		assertUnmatchedRoute(t, routeTestHosts.Registration, test.method, test.path)
-		assertUnmatchedRoute(t, routeTestHosts.Vault, test.method, test.path)
-	}
-}
-
 func TestUnpublishedRoutes(t *testing.T) {
 	primary, registration, vault, kaname := routeTestHosts.Primary, routeTestHosts.Registration, routeTestHosts.Vault, routeTestHosts.Kaname
 	app := "/iori/v1/applications/" + routeTestApplication
@@ -186,6 +138,9 @@ func TestUnpublishedRoutes(t *testing.T) {
 		{kaname, http.MethodGet, "/operations/" + routeTestIoriOp},
 		{kaname, http.MethodPost, "/operations/" + routeTestKanameOp + ":cancel"},
 		{kaname, http.MethodPost, "/internal/tokens/introspect"},
+		{kaname, http.MethodPost, "/iam/v1/authorize:check"},
+		{kaname, http.MethodPost, "/iam/v1/internal/iam:check"},
+		{kaname, http.MethodGet, "/iam/v1/internal/operations"},
 		{kaname, http.MethodPost, "/cli/v1/sessions"},
 		{kaname, http.MethodGet, "/iori/v1/applications"},
 	} {

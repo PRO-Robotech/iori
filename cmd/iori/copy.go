@@ -207,7 +207,7 @@ func runCopy(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 		}
 	}
 	if report.Phase != "" {
-		if writeCopyReport(stdout, cmd, report) != nil {
+		if writeCopyReport(ctx, stdout, cmd, report) != nil {
 			fmt.Fprintln(stderr, "cannot write the Iori copy result")
 			return 1
 		}
@@ -383,7 +383,7 @@ func saveCopySpec(path string, declaration *ioriv1.ApplicationSpec) error {
 	return nil
 }
 
-func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
+func writeCopyReport(ctx context.Context, out io.Writer, cmd command, report copyReport) error {
 	switch cmd.output {
 	case "json":
 		return json.NewEncoder(out).Encode(report)
@@ -423,13 +423,17 @@ func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
 			report.SourceRevision, report.Destination.EnvironmentID, connections)
 		fmt.Fprintln(&result, "See help copy for image, command and dependency choices.")
 	case "prepared":
+		file := guidanceFile(ctx, cmd.outFile)
+		if file == "PATH" {
+			fmt.Fprintln(&result, "Replace PATH with the file you just saved with --out-file.")
+		}
 		base := "--if-empty"
 		if report.DestinationBaseRevision > 0 {
 			base = fmt.Sprintf("--if-revision %d", report.DestinationBaseRevision)
 		}
 		switch {
 		case report.DatabaseMigration:
-			fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s\n", report.Destination.EnvironmentID, base)
+			fmt.Fprintf(&result, "  deploy --env env/%s --spec %s %s\n", report.Destination.EnvironmentID, file, base)
 			if report.DestinationBaseRevision == 0 {
 				fmt.Fprintln(&result, "Save the migration Job before its first controller assignment.")
 				fmt.Fprintf(&result, "  env assign --env env/%s --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --expected-spec-revision 1\n", report.Destination.EnvironmentID)
@@ -437,12 +441,12 @@ func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
 			fmt.Fprintln(&result, "After assignment is active, ask the database owner to review and approve the new migration target.")
 			fmt.Fprintf(&result, "  database migration preview --env env/%s\n", report.Destination.EnvironmentID)
 		case report.saveJobBeforeAssignment:
-			fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s\n", report.Destination.EnvironmentID, base)
+			fmt.Fprintf(&result, "  deploy --env env/%s --spec %s %s\n", report.Destination.EnvironmentID, file, base)
 			fmt.Fprintln(&result, "Save the Job, then request the first controller assignment.")
 			fmt.Fprintf(&result, "  env assign --env env/%s --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --expected-spec-revision 1\n", report.Destination.EnvironmentID)
 			fmt.Fprintf(&result, "  status env/%s --revision 1 --watch\n", report.Destination.EnvironmentID)
 		default:
-			fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s --wait\n", report.Destination.EnvironmentID, base)
+			fmt.Fprintf(&result, "  deploy --env env/%s --spec %s %s --wait\n", report.Destination.EnvironmentID, file, base)
 		}
 	}
 	for _, component := range report.Components {

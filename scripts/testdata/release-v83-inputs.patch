@@ -231,6 +231,27 @@ index a94d092cf44af57834672751e9e500fb270f92af..2c1a1f9ca4526a5c9c9987c9cd4b406c
 
      def test_native_cnpg_ingress_requires_the_exact_webhook_exclusion(self):
          with self.assertRaises(acceptance.AcceptanceFailure):
+diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
+index bf58d44c8297476c9a01c2be9a27896d325daf1c..593462ae0c1008dcff104bb4a2933ff8244e0754 100644
+--- a/docs/deployment/cli.md
++++ b/docs/deployment/cli.md
+@@ -1163,7 +1163,15 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
+    get revisions --env env/ENV_ID -o wide
+    ```
+
+-   В новой ревизии ожидайте `markerMatched` со значением `true`, те же `noteId` и `noteRef`. При конфликте ревизий заново прочитайте `spec export` и сверьте чужие изменения. Если оборвалась связь после отправки команды, повторите ту же операцию с тем же файлом намерения.
++   Сохраните ID операции, который консоль показывает перед отправкой `apply`. Если вывод прервался и журнал доступен в исходном сеансе, продолжите сохранённое намерение под тем же пользователем и Account. Сохраните `notes-update.json` до получения квитанции. CLI использует исходную декларацию, если квитанция ещё не записана в журнал.
++
++   ```console
++   resume --intent-file notes-update.intent.json --wait
++   ```
++
++   Если сеанс admin завершился, войдите в той же установке под тем же пользователем и Account. Выполните `operation get --id IOR_ID` с сохранённым ID. Возьмите `N` из квитанции для `status --env ENV_ID --revision N`. Если операция ещё не найдена, исход записи неизвестен. Пока запрос может выполняться, повторяйте чтение операции.
++
++   Если исходная запись получила конфликт ревизий, прочитайте текущую декларацию через `spec export env/ENV_ID`, сверьте изменения и подготовьте обновление на основе этой ревизии. Для нового запроса укажите её номер в `--if-revision` и выберите новый файл намерения. В принятой ревизии ожидайте `markerMatched` со значением `true`, те же `noteId` и `noteRef`.
+
+ 8. Верните первую версию приложения. Подставьте записанную на шаге 6 ревизию с работающим web-компонентом. Первая ревизия заказа без приложения для этого не подходит.
+
 diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
 index f86ae64f256f76079a259469e13f2a4f81e4be35..d9f87fbada3921ce8f7c9c137175cfd96e0ab0ef 100644
 --- a/docs/deployment/openbao-bootstrap-calls.md

@@ -150,6 +150,7 @@ Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
 	intentFile, preconditionFile, fromEnv, parentID, resourceID              string
+	inConsole                                                                bool
 	resourceName                                                             string
 	vaultID, vaultName, valuesFile, outFile, getHelpTopic                    string
 	reservation                                                              ioriclient.ReservationWrite
@@ -241,6 +242,7 @@ func runStandardCommand(ctx context.Context, args []string, mode helpMode, stdou
 	if mode == localHelp && isSelfServiceCommand(cmd.name) {
 		return runLocalSelfService(ctx, cmd, os.Stdin, stdout, stderr)
 	}
+	cmd.inConsole = mode != localHelp
 	return runParsedCommand(ctx, cmd, stdout, stderr)
 }
 

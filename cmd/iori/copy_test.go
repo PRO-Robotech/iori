@@ -343,7 +343,7 @@ func TestCopyCLIAdminKeepsFilesInTheSession(t *testing.T) {
 }
 
 func TestCopyCLIRecoveryGuidanceUsesTheDestinationAndOriginalRevision(t *testing.T) {
-	cmd := command{output: "table"}
+	cmd := command{output: "table", outFile: "copied.json"}
 	report := copyReport{
 		Source: cliintent.Target{EnvironmentID: copySourceEnv}, SourceRevision: 5,
 		Destination: cliintent.Target{EnvironmentID: reservationEnv}, ReservationOperationID: ids.NewID("ior"),
@@ -351,21 +351,21 @@ func TestCopyCLIRecoveryGuidanceUsesTheDestinationAndOriginalRevision(t *testing
 	for phase, want := range map[string]string{
 		"reserved":   "Grant access for this destination reservation, then run resume --operation " + report.ReservationOperationID,
 		"registered": "copy env/" + copySourceEnv + " --revision 5 --into env/" + reservationEnv + " --out-file PATH",
-		"prepared":   "deploy --env env/" + reservationEnv + " --spec PATH --if-empty --wait",
+		"prepared":   "deploy --env env/" + reservationEnv + " --spec copied.json --if-empty --wait",
 	} {
 		report.Phase = phase
 		var out bytes.Buffer
-		if err := writeCopyReport(&out, cmd, report); err != nil || !strings.Contains(out.String(), want) {
+		if err := writeCopyReport(t.Context(), &out, cmd, report); err != nil || !strings.Contains(out.String(), want) {
 			t.Errorf("missing exact %s continuation: %v", phase, err)
 		}
 	}
 	report.saveJobBeforeAssignment = true
 	report.Phase = "prepared"
 	var out bytes.Buffer
-	if err := writeCopyReport(&out, cmd, report); err != nil {
+	if err := writeCopyReport(t.Context(), &out, cmd, report); err != nil {
 		t.Fatal(err)
 	}
-	deploy := strings.Index(out.String(), "deploy --env env/"+reservationEnv+" --spec PATH --if-empty\n")
+	deploy := strings.Index(out.String(), "deploy --env env/"+reservationEnv+" --spec copied.json --if-empty\n")
 	assign := strings.Index(out.String(), "env assign --env env/"+reservationEnv+" --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --expected-spec-revision 1")
 	watch := strings.Index(out.String(), "status env/"+reservationEnv+" --revision 1 --watch")
 	if deploy < 0 || assign <= deploy || watch <= assign {
@@ -508,5 +508,48 @@ func TestCopyCLIMigrationValidatesOnlyTheExplicitDestination(t *testing.T) {
 	defer mu.Unlock()
 	if validations != 2 {
 		t.Fatalf("validated %d declarations, want two identical valid preparations", validations)
+	}
+}
+
+func TestCopyPreparedDeployUsesSavedFileAndCorrectBase(t *testing.T) {
+	root := t.TempDir()
+	session := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
+	for _, tc := range []struct {
+		name, path, file string
+		ctx              context.Context
+		migration, job   bool
+		base             int64
+		flags            string
+	}{
+		{"attached", filepath.Join(root, "my-copy.json"), "my-copy.json", session, false, false, 0, "--if-empty --wait"},
+		{"relative", "out/копия.json", "out/копия.json", t.Context(), false, false, 8, "--if-revision 8 --wait"},
+		{"migration", filepath.Join(root, "migration.json"), "migration.json", session, true, false, 3, "--if-revision 3"},
+		{"job", "first.json", "first.json", session, false, true, 0, "--if-empty"},
+		{"outside session", "/other/copied.json", "PATH", session, false, false, 0, "--if-empty --wait"},
+		{"control byte", "draft\nnext", "PATH", t.Context(), false, false, 0, "--if-empty --wait"},
+		{"not one argument", "user file.json", "PATH", t.Context(), false, false, 0, "--if-empty --wait"},
+		{"expansion", "$HOME/file.json", "PATH", t.Context(), false, false, 0, "--if-empty --wait"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := command{outFile: tc.path, output: "table"}
+			report := copyReport{Phase: "prepared", Destination: cliintent.Target{EnvironmentID: reservationEnv}, DestinationBaseRevision: tc.base,
+				DatabaseMigration: tc.migration, saveJobBeforeAssignment: tc.job}
+			var out bytes.Buffer
+			if err := writeCopyReport(tc.ctx, &out, cmd, report); err != nil {
+				t.Fatal(err)
+			}
+			want := "  deploy --env env/" + reservationEnv + " --spec " + tc.file + " " + tc.flags + "\n"
+			if !strings.Contains(out.String(), want) || strings.Contains(out.String(), root) ||
+				(tc.file == "PATH" && strings.Contains(out.String(), tc.path)) {
+				t.Fatalf("unexpected continuation %q", out.String())
+			}
+			for _, format := range []string{"json", "name"} {
+				cmd.output = format
+				out.Reset()
+				if err := writeCopyReport(tc.ctx, &out, cmd, report); err != nil || strings.Contains(out.String(), tc.path) || strings.Contains(out.String(), "deploy --env") {
+					t.Fatal("command or local filename reached machine output")
+				}
+			}
+		})
 	}
 }

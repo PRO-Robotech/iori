@@ -481,5 +481,6 @@ func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr 
 		cmd.login.callbackPort = adminTunnelCallback
 		return runAuthLogin(ctx, cmd, stdout, stderr)
 	}
+	cmd.inConsole = true
 	return runParsedCommand(ctx, cmd, stdout, stderr)
 }

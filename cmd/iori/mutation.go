@@ -24,19 +24,21 @@ import (
 )
 
 var (
-	errPrecondition    = errors.New("invalid Iori write precondition file or target")
-	errResumeSource    = errors.New("cannot reconstruct the original Iori declaration")
-	errUnsupportedKind = errors.New("this Iori intent kind is unsupported by resume")
-	errSavedConflict   = errors.New("Iori intent has a recorded terminal conflict")
+	errPrecondition       = errors.New("invalid Iori write precondition file or target")
+	errResumeSource       = errors.New("cannot reconstruct the original Iori declaration")
+	errUnsupportedKind    = errors.New("this Iori intent kind is unsupported by resume")
+	errSavedConflict      = errors.New("Iori intent has a recorded terminal conflict")
+	errDeployIntentExists = errors.New("Iori intent file already exists")
 )
 
 type mutationResult struct {
-	operation     *operation.Operation
-	receipt       *ioriv1.ReplaceSpecReceipt
-	vaultReceipt  *ioriv1.VaultItemMutationReceipt
-	reservation   *cliintent.Receipt
-	meta          ioriclient.ResponseMeta
-	waitCondition cliwait.Condition
+	operation           *operation.Operation
+	receipt             *ioriv1.ReplaceSpecReceipt
+	vaultReceipt        *ioriv1.VaultItemMutationReceipt
+	reservation         *cliintent.Receipt
+	meta                ioriclient.ResponseMeta
+	waitCondition       cliwait.Condition
+	conflictEnvironment string
 }
 
 func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -80,6 +82,9 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	code = mutationExitCode(err)
 	if err != nil {
 		writeRequestError(stderr, result.meta, err)
+	}
+	if result.conflictEnvironment != "" && (cmd.name == "resume" || cmd.name == "deploy" && cmd.baseRevision > 0) {
+		reportDeployRevisionCheck(cmd, result.conflictEnvironment, stderr)
 	}
 	if result.vaultReceipt != nil {
 		return writeVaultResult(stdout, stderr, result, code)
@@ -151,21 +156,31 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 		if cmd.ifEmpty && view.GetSpecState() != "absent" {
 			return result, errCopyConflict
 		}
-		if cmd.baseRevision > 0 && view.GetCurrent().GetRevision() != cmd.baseRevision {
-			return result, errCopyBaseChanged
-		}
 		address = &ioriv1.EnvironmentAddress{
 			AccountId: environment.GetAccountId(), ProjectId: environment.GetProjectId(),
 			ApplicationId: environment.GetApplicationId(), EnvironmentId: environment.GetId(),
+		}
+		if cmd.baseRevision > 0 && view.GetCurrent().GetRevision() != cmd.baseRevision {
+			if !reportSavedDeployRecovery(ctx, session, cmd, address, spec, stderr) {
+				reportDeployRevisionCheck(cmd, address.GetEnvironmentId(), stderr)
+			}
+			return result, errCopyBaseChanged
 		}
 		precondition = view.GetWritePrecondition()
 	}
 	input := &ioriv1.ReplaceSpecInput{WritePrecondition: precondition, Spec: spec}
 	journal, err := createSpecIntent(ctx, session, cmd.intentFile, cliintent.Deploy, address, input, source)
 	if err != nil {
+		if cmd.baseRevision > 0 && errors.Is(err, cliintent.ErrExists) {
+			reportSavedDeployRecovery(ctx, session, cmd, address, spec, stderr)
+			return result, errDeployIntentExists
+		}
 		return result, err
 	}
 	defer journal.Close()
+	if cmd.baseRevision > 0 && revisionRecoveryInteractive(ctx, stderr) {
+		reportDeployResume(ctx, cmd, journal.Path(), stderr)
+	}
 	return applyIntent(ctx, session, journal, input, stderr)
 }
 
@@ -246,6 +261,9 @@ func resumeSpecIntent(ctx context.Context, session profileSession, journal *clii
 	}
 	if record.Attempt != nil && record.Attempt.Conflict != "" {
 		result.meta.RequestID = record.Attempt.RequestID
+		if record.Kind == cliintent.Deploy && record.Attempt.Conflict == "SPEC_CONFLICT" {
+			result.conflictEnvironment = record.Target.EnvironmentID
+		}
 		return result, fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
 	}
 	var err error
@@ -304,7 +322,12 @@ func applyIntent(ctx context.Context, session profileSession, journal *cliintent
 	op, meta, err := session.client.ReplaceSpec(ctx, address, input, intent.IdempotencyKey)
 	if err != nil {
 		observeFailedAttempt(journal, meta, err, stderr)
-		return mutationResult{meta: meta}, err
+		result := mutationResult{meta: meta}
+		var remote *ioriclient.APIError
+		if intent.Kind == cliintent.Deploy && errors.As(err, &remote) && remote.Reason == "SPEC_CONFLICT" {
+			result.conflictEnvironment = address.GetEnvironmentId()
+		}
+		return result, err
 	}
 	receipt, err := ioriclient.DecodeReplaceSpecReceipt(op, address)
 	if err != nil {
@@ -381,6 +404,7 @@ func mutationExitCode(err error) int {
 		return 6
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
 		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan), errors.Is(err, errWorkloadState), errors.Is(err, errCopyInput),
+		errors.Is(err, errDeployIntentExists),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
 		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
 		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait),

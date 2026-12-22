@@ -9,9 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
-	"unicode"
 
 	"github.com/PRO-Robotech/corelib/ids"
 
@@ -56,14 +53,7 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 		fmt.Fprintln(stderr, "Resolve the reported error before continuing.")
 	}
 
-	path := journal.Path()
-	if workspace := adminTunnelWorkspace(ctx); workspace != "" && filepath.Dir(path) == workspace {
-		path = filepath.Base(path)
-	}
-	if strings.IndexFunc(path, unicode.IsSpace) >= 0 {
-		path = "PATH"
-	}
-	fmt.Fprintf(stderr, "In this session, use resume --intent-file %s\n", path)
+	fmt.Fprintf(stderr, "In this session, use resume --intent-file %s\n", guidanceFile(ctx, journal.Path()))
 	fmt.Fprintln(stderr, "If credentials expire, sign in again with the original user and the same primary and registration OAuth clients.")
 	if receipt != nil && ids.IsValid(receipt.OperationID, "ior") {
 		if failure != nil && failure.stage == "workload" {

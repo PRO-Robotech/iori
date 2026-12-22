@@ -227,10 +227,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "Copy the printed apply command to confirm the two environment grants, register the environment and wait for revision 1. For a single ordinary Job in schema 1, the command saves revision 1 before assigning the controller. Repeat the same command in this session to recover an interrupted request.")
 		}
 		fmt.Fprintln(stdout, "To replace a declaration in an existing environment, use env/ENV_ID or --env ENV_ID and exactly one of -f, --filename or --spec.")
-		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
+		fmt.Fprintln(stdout, "Validate the spec before deployment. After an interruption, continue the saved write with resume --intent-file PATH --wait and the original sign-in.")
 		fmt.Fprintln(stdout, "Use --if-empty for the first revision in an environment. If another write wins, recover the original intent or use a different destination.")
 		fmt.Fprintln(stdout, "Use --if-revision N to require the exact existing base before sending a change.")
-		fmt.Fprintln(stdout, "Use spec export env/ENV_ID to read the complete current declaration and revision before editing.")
+		fmt.Fprintln(stdout, "If the original write reports a revision conflict, use spec export env/ENV_ID to read the current declaration and revision before editing again.")
+		fmt.Fprintln(stdout, "Save the operation ID printed before the write. If the intent file is unavailable, sign in again with the original profile and account, then run operation get --id IOR_ID.")
 	case "spec export":
 		fmt.Fprintln(stdout, "Read the complete current declaration as JSON for apply. Use env/ENV_ID, env ENV_ID or --env ENV_ID.")
 		fmt.Fprintln(stdout, "Use --revision N for a specific historical declaration. Use --out-file FILE to save the JSON to a private file.")
@@ -328,6 +329,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Use --timeout 0 for one check. The default timeout is 10m. An unavailable owner reader keeps PostgreSQL readiness unconfirmed.")
 	case "operation", "operation get":
 		fmt.Fprintln(stdout, "Read the receipt for a completed Iori operation. Use -o table to see its target and revision. Check a saved revision with status --env ENV_ID --revision N.")
+		fmt.Fprintln(stdout, "After a disconnect use the original Iori installation and sign-in. A missing operation leaves the outcome unknown while the write may still be running.")
 	case "status":
 		fmt.Fprintln(stdout, "Use env/ENV_ID, env ENV_ID, --env ENV_ID or --env env/ENV_ID to select the target.")
 		showEnvReferenceHelp(stdout, inside)
@@ -346,9 +348,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		}
 	case "resume":
 		fmt.Fprintln(stdout, "Use the original intent file for a saved request. For an App or Env reservation, save the reservation receipt's .operation.id.")
+		fmt.Fprintln(stdout, "For an interrupted declaration write, use resume --intent-file PATH --wait with the original profile and account. It keeps the original target and write precondition.")
 		if inside {
 			fmt.Fprintln(stdout, "Reattaching starts a new session with a fresh workspace.")
 		}
+		fmt.Fprintln(stdout, "If the declaration intent file is gone, read the saved operation ID with operation get --id IOR_ID.")
 		fmt.Fprintln(stdout, "After reconnecting, sign in with the original user and the same primary and registration OAuth clients.")
 		commandPrefix := "iori "
 		if inside {

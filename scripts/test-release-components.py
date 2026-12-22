@@ -360,7 +360,7 @@ V78_PLATFORM_ADDITIONS = (
 def v83_inputs():
     # Restore the changed site assets from 7ac09f64 before applying the v82 delta.
     previous = archived_inputs(83, {})
-    return checked_inputs(previous, "c104fe44d5dcab2a55b50f144c09e9678cc2187b1164a99ff0772b277ccc26ad")
+    return checked_inputs(previous, "0bf37465c13d5adcfc1e757c8c0618aa3d75c9fb667fdea620afc3b45f6a80c5")
 
 
 @cache
