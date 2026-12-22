@@ -7,9 +7,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 )
 
 type authorizationOutcome uint8
@@ -36,6 +38,7 @@ type authorizationTarget struct {
 	route, host, method, path, requestID   string
 	queryDigest                            [sha256.Size]byte
 	registrationClaim, workloadGrantLookup bool
+	metrics                                metrics.Query
 }
 
 // resource is the object checked by Kaname. A route can name a child in its
@@ -57,14 +60,25 @@ func authorizationTargetFor(ctx context.Context, route Route, r *http.Request) a
 		backend: route.Backend, route: route.Name, host: r.Host, method: r.Method, path: r.URL.Path,
 		requestID: access.TraceIDFromContext(ctx), queryDigest: sha256.Sum256([]byte(r.URL.RawQuery)),
 		registrationClaim: route.registrationClaim, workloadGrantLookup: route.workloadGrant != nil,
+		metrics: route.metrics,
 	}
 }
 
 func (a Authorization) confirmed() (confirmedAuthorization, bool) {
+	now := time.Now()
 	if a.outcome != permissionConfirmed || a.target.requestID == "" || a.grant.subjectID == "" ||
 		a.grant.clientID == "" || a.grant.resource == "" || a.grant.action == "" ||
-		a.grant.level < 1 || !time.Now().Before(a.grant.expiresAt) {
+		a.grant.level < 1 || !now.Before(a.grant.expiresAt) {
 		return confirmedAuthorization{}, false
+	}
+	if a.target.route == applicationMetricsRoute {
+		rule := primaryPermissions[applicationMetricsRoute]
+		env, ok := strings.CutPrefix(a.grant.resource, rule.kind+":")
+		if !ok || !parentEnvironment.MatchString(env) || a.grant.action != rule.relation ||
+			a.target.backend != Iori || a.target.method != http.MethodGet ||
+			a.target.path != environments+"/"+env+"/metrics" || !a.target.metrics.Valid(now) {
+			return confirmedAuthorization{}, false
+		}
 	}
 	return confirmedAuthorization{target: a.target, grant: a.grant}, true
 }
@@ -77,8 +91,10 @@ func (a Authorization) admits(target authorizationTarget) bool {
 	case permissionConfirmed:
 		_, ok := a.confirmed()
 		return ok
-	case visibilityOnly, decisionDeferred:
+	case visibilityOnly:
 		return true
+	case decisionDeferred:
+		return target.route != applicationMetricsRoute
 	default:
 		return false
 	}

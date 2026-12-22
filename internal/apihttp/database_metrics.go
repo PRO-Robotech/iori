@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/httpquery"
 )
 
 const databaseMetricsOperation = "DatabaseMetrics_Read"
@@ -44,7 +45,7 @@ func parseDatabaseMetricsQuery(raw string) (contract.PublicWindow, bool) {
 	if err != nil || len(v) != 2 {
 		return contract.PublicWindow{}, false
 	}
-	start, startOK := positiveQueryInteger(v["start"])
-	end, endOK := positiveQueryInteger(v["end"])
+	start, startOK := httpquery.SinglePositiveInt64(v["start"])
+	end, endOK := httpquery.SinglePositiveInt64(v["end"])
 	return contract.PublicWindow{Start: start, End: end}, startOK && endOK
 }

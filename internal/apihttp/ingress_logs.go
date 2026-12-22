@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/httpquery"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 )
 
@@ -48,8 +49,8 @@ func parseIngressLogsQuery(raw string) (ingresslogs.Query, bool) {
 }
 
 func parseLogWindow(params url.Values) (ingresslogs.Query, bool) {
-	start, startOK := positiveQueryInteger(params["start"])
-	end, endOK := positiveQueryInteger(params["end"])
-	limit, limitOK := positiveQueryInteger(params["limit"])
+	start, startOK := httpquery.SinglePositiveInt64(params["start"])
+	end, endOK := httpquery.SinglePositiveInt64(params["end"])
+	limit, limitOK := httpquery.SinglePositiveInt64(params["limit"])
 	return ingresslogs.Query{Start: start, End: end, Limit: limit}, startOK && endOK && limitOK
 }

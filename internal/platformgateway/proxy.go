@@ -22,6 +22,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
 	"github.com/google/uuid"
@@ -229,10 +230,23 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayFailure(w, Route{}, ErrNotFound)
 		return
 	}
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		writeGatewayFailure(w, route, ErrInvalidRequest)
-		return
+	var query url.Values
+	if route.Name == applicationMetricsRoute {
+		// Only the path selects the environment. The bounded public query
+		// contains a signal and window, never a tenant or backend selector.
+		q, ok := metrics.ParseQuery(r.URL.RawQuery)
+		if !ok || !q.Valid(time.Now()) {
+			writeGatewayFailure(w, route, ErrInvalidRequest)
+			return
+		}
+		route.metrics = q
+	} else {
+		var err error
+		query, err = url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			writeGatewayFailure(w, route, ErrInvalidRequest)
+			return
+		}
 	}
 
 	if route.Name == registrationRecoveryRoute {
@@ -247,6 +261,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	headers, err := gatewayHeaders(route, r)
 	if err != nil {
 		writeGatewayFailure(w, route, err)
+		return
+	}
+	if route.Name == applicationMetricsRoute && !emptyRequestBody(r, headers) {
+		writeGatewayFailure(w, route, ErrInvalidRequest)
 		return
 	}
 	if route.Name == teamMemberRoute && !validTeamMemberRequest(r, headers) {
@@ -277,6 +295,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	forward := r.WithContext(context.WithValue(r.Context(), requestRouteKey{}, route))
 	forward.Header = headers
 	forward.Trailer = nil
+	if route.Name == applicationMetricsRoute {
+		forward.Body, forward.GetBody = http.NoBody, nil
+	}
 	if route.Protected {
 		ctx := access.WithTraceID(forward.Context(), rand.Text())
 		target := authorizationTargetFor(ctx, route, forward)
@@ -286,6 +307,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !admission.admits(target) || forward.URL == nil || target != authorizationTargetFor(ctx, route, forward) {
+			writeGatewayFailure(w, route, ErrForbidden)
+			return
+		}
+		if route.Name == applicationMetricsRoute && (forward.Body != http.NoBody || forward.GetBody != nil ||
+			!emptyRequestBody(forward, forward.Header)) {
 			writeGatewayFailure(w, route, ErrForbidden)
 			return
 		}
@@ -300,6 +326,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upstream.ServeHTTP(w, forward)
+}
+
+// A bodyless HTTP/2 request can still carry a reader at EOF. Inspect one
+// byte even when the declared length is zero and reject read failures.
+func emptyRequestBody(r *http.Request, headers http.Header) bool {
+	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(headers.Values("Content-Encoding")) != 0 {
+		return false
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	var firstByte [1]byte
+	_, err := io.ReadFull(r.Body, firstByte[:])
+	return err == io.EOF
 }
 
 // CloseIdleConnections releases the private connections held between requests.

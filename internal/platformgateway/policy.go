@@ -32,6 +32,12 @@ type Policy struct {
 	primary, catalog access.Authority
 }
 
+// NewPolicy binds the two independent Kaname audiences used by the gateway.
+// Each route fails closed if its own authority is unavailable.
+func NewPolicy(primary, catalog access.Authority) *Policy {
+	return &Policy{primary: primary, catalog: catalog}
+}
+
 type scopeSource uint8
 
 const (
@@ -80,7 +86,7 @@ var primaryPermissions = map[string]permission{
 	"EnvironmentService_ListSpecRevisions":        envPermission("v_readspechistory"),
 	"EnvironmentService_GetSpecRevision":          envPermission("v_readspechistory"),
 	"EnvironmentService_GetRevisionStatus":        envPermission("v_readrevisionstatus"),
-	"ApplicationMetrics_Read":                     envPermission("v_readrevisionstatus"),
+	applicationMetricsRoute:                       envPermission("v_readrevisionstatus"),
 	"DatabaseMetrics_Read":                        envPermission("v_readrevisionstatus"),
 	"WorkloadUsage_Read":                          envPermission("v_readrevisionstatus"),
 	"IngressLogs_Read":                            envPermission("v_readingresslogs"),

@@ -5,7 +5,6 @@ package platformgateway
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -24,9 +23,6 @@ var teamMembershipID = regexp.MustCompile("^mbr-" + resourceIDSuffix + "$")
 // The public surface supports a single exact recipient. Require the canonical
 // request produced by the CLI, including the second row as a duplicate guard.
 func validTeamMemberRequest(r *http.Request, h http.Header) bool {
-	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(h.Values("Content-Encoding")) != 0 {
-		return false
-	}
 	if origin := h.Values("Origin"); len(origin) > 0 && (len(origin) != 1 || origin[0] != "https://"+r.Host) {
 		return false
 	}
@@ -34,12 +30,7 @@ func validTeamMemberRequest(r *http.Request, h http.Header) bool {
 	if !ids.IsValid(user, "usr") || r.URL.RawQuery != (url.Values{"filter": {`userId="` + user + `"`}, "pageSize": {"2"}}).Encode() {
 		return false
 	}
-	if r.Body == nil || r.Body == http.NoBody {
-		return true
-	}
-	var b [1]byte
-	_, err := io.ReadFull(r.Body, b[:])
-	return err == io.EOF
+	return emptyRequestBody(r, h)
 }
 
 func teamMemberUserID(u *url.URL) string {

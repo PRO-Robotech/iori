@@ -4,7 +4,6 @@
 package platformgateway
 
 import (
-	"io"
 	"net/http"
 	"net/url"
 
@@ -14,7 +13,7 @@ import (
 // Match has already checked the source ID in the path. These six query
 // parameters complete the coordinates that Kaname checks against the caller.
 func validDatabaseRegistrationRequest(r *http.Request, query url.Values, headers http.Header) bool {
-	if len(query) != 6 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(headers.Values("Content-Encoding")) != 0 {
+	if len(query) != 6 {
 		return false
 	}
 	for _, coordinate := range [...]struct{ key, prefix string }{
@@ -30,10 +29,5 @@ func validDatabaseRegistrationRequest(r *http.Request, query url.Values, headers
 		len(environment) != 1 || !parentEnvironment.MatchString(environment[0]) {
 		return false
 	}
-	if r.Body == nil || r.Body == http.NoBody {
-		return true
-	}
-	var firstByte [1]byte
-	_, err := io.ReadFull(r.Body, firstByte[:])
-	return err == io.EOF
+	return emptyRequestBody(r, headers)
 }

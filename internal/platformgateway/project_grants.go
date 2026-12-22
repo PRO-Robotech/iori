@@ -41,17 +41,7 @@ const (
 
 func validProjectGrantsRequest(r *http.Request, headers http.Header) bool {
 	origin := headers.Values("Origin")
-	if len(headers.Values("Content-Encoding")) != 0 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 ||
-		len(origin) != 1 || origin[0] != "https://"+r.Host {
-		return false
-	}
-	if r.Body == nil || r.Body == http.NoBody {
-		return true
-	}
-	// A bodyless HTTP/2 request can carry a reader at EOF.
-	var firstByte [1]byte
-	_, err := io.ReadFull(r.Body, firstByte[:])
-	return err == io.EOF
+	return len(origin) == 1 && origin[0] == "https://"+r.Host && emptyRequestBody(r, headers)
 }
 
 var errMultipleWorkloadGrants = errors.New("multiple matching workload grants")

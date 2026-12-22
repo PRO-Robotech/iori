@@ -117,7 +117,7 @@ func runGateway(ctx context.Context, material gatewayMaterial) error {
 	gateway, err := New(Hosts{
 		Primary: ioriKindHost, Registration: "iori-registration-login.prt-iori.svc.cluster.local",
 		Vault: "iori-vault-portal.prt-iori.svc.cluster.local", Kaname: kanameKindHost + ":9096",
-	}, upstreams, &Policy{primary: primaryAuthority, catalog: catalogAuthority})
+	}, upstreams, NewPolicy(primaryAuthority, catalogAuthority))
 	if err != nil {
 		return err
 	}

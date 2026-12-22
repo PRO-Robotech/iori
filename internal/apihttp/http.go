@@ -26,6 +26,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/httpquery"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
@@ -600,8 +601,8 @@ func validateRevision(value string) error {
 }
 
 func positiveDecimal(value string) bool {
-	number, err := strconv.ParseInt(value, 10, 64)
-	return err == nil && number > 0 && strconv.FormatInt(number, 10) == value
+	_, ok := httpquery.PositiveInt64(value)
+	return ok
 }
 
 func readBody(w http.ResponseWriter, r *http.Request, shape protoreflect.MessageDescriptor) ([]byte, error) {

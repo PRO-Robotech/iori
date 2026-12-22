@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
@@ -32,6 +33,7 @@ type Route struct {
 
 	registrationClaim bool
 	workloadGrant     *ioriclient.WorkloadGrantLookup
+	metrics           metrics.Query
 }
 
 // Match selects an allowlisted route by its public authority, method and path.
@@ -88,8 +90,9 @@ func matchGroups(r *http.Request, groups ...routeGroup) (Route, bool) {
 }
 
 const (
-	resourceIDSuffix = `[0-9a-hjkmnp-tv-z]{17}`
-	positiveRevision = `[1-9][0-9]{0,18}`
+	applicationMetricsRoute = "ApplicationMetrics_Read"
+	resourceIDSuffix        = `[0-9a-hjkmnp-tv-z]{17}`
+	positiveRevision        = `[1-9][0-9]{0,18}`
 	// The last character has four data bits and two zero padding bits.
 	loginSessionToken = `[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]`
 
@@ -146,7 +149,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodGet, environment+"/specRevisions", "EnvironmentService_ListSpecRevisions"),
 	pattern(http.MethodGet, environment+"/specRevisions/"+positiveRevision, "EnvironmentService_GetSpecRevision"),
 	pattern(http.MethodGet, environment+"/status", "EnvironmentService_GetRevisionStatus"),
-	pattern(http.MethodGet, environment+"/metrics", "ApplicationMetrics_Read"),
+	pattern(http.MethodGet, environment+"/metrics", applicationMetricsRoute),
 	pattern(http.MethodGet, environment+"/resources", "WorkloadUsage_Read"),
 	pattern(http.MethodGet, environment+"/ingressLogs", "IngressLogs_Read"),
 	pattern(http.MethodGet, environment+"/buildLogs", "BuildLogs_Read"),
