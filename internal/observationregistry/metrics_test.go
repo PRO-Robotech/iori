@@ -71,6 +71,32 @@ func TestResolveMetricsRequiresTwoMatchingObservationsAndPinsTheQuery(t *testing
 	}
 }
 
+func TestResolveMetricsAtSeparatesQueryTimeFromObservationFreshness(t *testing.T) {
+	binding := fixtureBinding(1)
+	observed := observeMetrics(t, observeMetrics(t, New(), binding, 0), binding, 20)
+	start := metricsEpoch.Unix() + 1
+	issued := metricsEpoch.Add(25 * time.Second)
+	local := issued.Add(-2 * time.Second)
+	assertMetricsError(t, observed, binding, 1, 25, 23, ErrInvalid)
+	resolve := func(end int64, now time.Time) (MetricsScope, error) {
+		return observed.ResolveMetricsAt(binding.InstallationID, binding.ClusterID, binding.Address.EnvironmentID,
+			start, end, issued, now)
+	}
+	want := resolvedMetrics(t, observed, binding, 1, 25, 25)
+	got, err := resolve(issued.Unix(), local)
+	if err != nil || got.Version != want.Version || !slices.Equal(got.Covered, want.Covered) || !got.ValidUntil.Equal(want.ValidUntil) {
+		t.Fatalf("clock skew changed the resolved range: got %+v, want %+v, err %v", got, want, err)
+	}
+	if _, err := resolve(issued.Unix()+1, local); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("end later than issuance: %v", err)
+	}
+	for _, now := range []time.Time{metricsEpoch.Add(19 * time.Second), want.ValidUntil} {
+		if _, err := resolve(issued.Unix(), now); !errors.Is(err, ErrStale) {
+			t.Fatalf("local clock %v failed to reject stale observation: %v", now, err)
+		}
+	}
+}
+
 func TestResolveMetricsKeepsVerifiedHistoryThroughDowntimeAndReplacement(t *testing.T) {
 	old := fixtureBinding(1)
 	t0 := metricsEpoch.Unix()

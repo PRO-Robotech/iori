@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	registry "github.com/PRO-Robotech/iori/internal/observationregistry/contract"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -32,7 +33,12 @@ type RouteWindow struct {
 // The caller must establish ownership for every window in the supplied scope.
 func (c *Client) ReadBound(ctx context.Context, address store.Address, query Query, tenant registry.Tenant, windows []RouteWindow) ([]Sample, error) {
 	if c == nil || c.transport == nil || c.victoria == nil || c.victoria.resolve != nil || ctx == nil || ctx.Err() != nil ||
-		!observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) || !validVictoriaLogsAddress(address) {
+		!validVictoriaLogsAddress(address) {
+		return nil, ErrUnavailable
+	}
+	now := time.Now()
+	if _, verified := metricsgrant.VerifiedQueryTime(ctx, address.EnvironmentID, query, now); !verified &&
+		!observabilityhttp.ValidReadWindow(now, query.End, query.Valid) {
 		return nil, ErrUnavailable
 	}
 	ordered, ok := orderedRouteWindows(query, windows)

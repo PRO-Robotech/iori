@@ -51,9 +51,16 @@ type metricsRouteRef struct {
 // Proof freshness gates the entire scope, including historical windows. Only
 // intersections with the requested [start, end) can be selected in VictoriaLogs.
 func (r *Registry) ResolveMetrics(installationID, clusterID, environmentID string, start, end int64, now time.Time) (MetricsScope, error) {
+	return r.ResolveMetricsAt(installationID, clusterID, environmentID, start, end, now, now)
+}
+
+// ResolveMetricsAt takes a separate reference time for a Gateway-authorized
+// range. The caller validates queryAt against the proof for this exact query.
+// Registry freshness and retirement observations still use the local clock.
+func (r *Registry) ResolveMetricsAt(installationID, clusterID, environmentID string, start, end int64, queryAt, now time.Time) (MetricsScope, error) {
 	at := now.UnixMilli()
 	if !r.initialized() || !jwsv1.ValidID(installationID) || !jwsv1.ValidID(clusterID) || !jwsv1.ValidEnvironmentID(environmentID) ||
-		start <= 0 || end <= start || end > now.Unix() || at <= 0 || at > metricsTimeLimit {
+		start <= 0 || end <= start || end > queryAt.Unix() || at <= 0 || at > metricsTimeLimit {
 		return MetricsScope{}, ErrInvalid
 	}
 	address, refs, err := r.data.metricsEnvironment(installationID, clusterID, environmentID)

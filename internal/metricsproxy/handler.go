@@ -119,7 +119,7 @@ func (h *handler) read(ctx context.Context, proof string) ([]byte, int) {
 	if err != nil || ctx.Err() != nil {
 		return nil, http.StatusServiceUnavailable
 	}
-	claims, ok := metricsgrant.Verify(proof, h.cfg.Trust, key, time.Now())
+	ctx, claims, ok := metricsgrant.VerifyQuery(ctx, proof, h.cfg.Trust, key, time.Now())
 	if !ok {
 		return nil, http.StatusForbidden
 	}
@@ -182,8 +182,10 @@ func (s Scope) matches(c metricsgrant.Claims, now time.Time) bool {
 	return s.Target == c.Target && !c.ExpiresAt().After(s.ValidUntil) && s.validWindow(c.Query, now)
 }
 
+// The caller validates q against the query reference time before checking the
+// projection and its freshness against the local clock.
 func (s Scope) validWindow(q appmetrics.Query, now time.Time) bool {
-	if !q.Valid(now) || s.Tenant.AccountID == 0 || s.Tenant.ProjectID == 0 || !now.Before(s.ValidUntil) ||
+	if s.Tenant.AccountID == 0 || s.Tenant.ProjectID == 0 || !now.Before(s.ValidUntil) ||
 		len(s.Windows) == 0 || len(s.Windows) > 64 || len(s.Covered) == 0 || len(s.Covered) > 64 {
 		return false
 	}

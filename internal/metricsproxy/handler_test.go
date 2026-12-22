@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
@@ -134,6 +135,51 @@ func expectProxyStatus(t *testing.T, h http.Handler, r *http.Request, want int) 
 		t.Fatalf("Proxy status=%d body=%q headers=%v, want status=%d", w.Code, w.Body, w.Header(), want)
 	}
 	return w
+}
+
+func TestProxyKeepsVerifiedGatewayQueryTimeThroughTheRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newProxyFixture(t)
+		issued := time.Now().Add(2 * metricsgrant.ClockSkew)
+		f.claims.IssuedMS = issued.UnixMilli()
+		f.claims.ExpiresMS = issued.Add(metricsgrant.Lifetime).UnixMilli()
+		f.claims.Query.End = issued.Unix()
+		f.scope.Windows[0].End = f.claims.Query.End
+		f.scope.Covered[0].End = f.claims.Query.End
+		cfg := f.config(t)
+		resolve := cfg.Resolve
+		var resolutions, reads int
+		cfg.Resolve = func(ctx context.Context, env string, query appmetrics.Query) (Scope, error) {
+			resolutions++
+			if got, ok := metricsgrant.VerifiedQueryTime(ctx, env, query, time.Now()); !ok || !got.Equal(issued) {
+				t.Fatal("projection did not receive the verified Gateway time")
+			}
+			return resolve(ctx, env, query)
+		}
+		cfg.Attempts = proxyAttempts(func(_ context.Context, _, _ string, expires time.Time) (bool, error) {
+			if !expires.Equal(f.claims.ExpiresAt()) {
+				t.Fatal("replay ledger received a changed expiration")
+			}
+			return true, nil
+		})
+		cfg.Reader = proxyReader(func(ctx context.Context, address store.Address, query appmetrics.Query, _ registry.Tenant, _ []appmetrics.RouteWindow) ([]appmetrics.Sample, error) {
+			reads++
+			if got, ok := metricsgrant.VerifiedQueryTime(ctx, address.EnvironmentID, query, time.Now()); !ok || !got.Equal(issued) || query.Valid(time.Now()) {
+				t.Fatal("backend did not receive the exact query with its verified Gateway time")
+			}
+			return []appmetrics.Sample{}, nil
+		})
+		api := verifiedProxyPeer(t, metricsgrant.APICaller)
+		proof := signMetricsProof(t, f.private, f.claims)
+		h := newMetricsHandler(t, cfg)
+		expectProxyStatus(t, h, proxyRequest(t, proof, api), http.StatusOK)
+		bad := f.claims
+		bad.Query.End++
+		expectProxyStatus(t, h, proxyRequest(t, signMetricsProof(t, f.private, bad), api), http.StatusForbidden)
+		if reads != 1 || resolutions != 3 {
+			t.Fatalf("Proxy performed %d backend reads and %d projection resolutions", reads, resolutions)
+		}
+	})
 }
 
 func TestProxyRequiresVerifiedAPIClientAndProofOnlyPOST(t *testing.T) {

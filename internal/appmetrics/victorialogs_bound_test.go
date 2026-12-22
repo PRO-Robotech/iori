@@ -5,17 +5,80 @@ package appmetrics
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	registry "github.com/PRO-Robotech/iori/internal/observationregistry/contract"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+func TestReadBoundUsesOnlyVerifiedGatewayQueryTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, roots := victoriaStatsProxyTestCredentials(t, observabilityhttp.VictoriaStatsProxyClientURI, nil)
+		cfg.RootCAs = roots
+		var loads atomic.Int32
+		client, err := NewBoundVictoriaLogs("iori-kind", func() (*tls.Config, error) {
+			if loads.Add(1) > 1 {
+				return nil, errors.New("stop the backend exchange before dialing")
+			}
+			return cfg, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		issued := now.Add(2 * metricsgrant.ClockSkew)
+		query := Query{Metric: RequestRate, Start: issued.Unix() - 120, End: issued.Unix(), Step: 30}
+		windows := []RouteWindow{{Digest: strings.Repeat("a", 64), Start: query.Start, End: query.End}}
+		tenant := registry.Tenant{AccountID: 17, ProjectID: 31}
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trust := metricsgrant.Trust{Origin: "https://iori.example.test", ClusterID: "iori-kind", InstallationID: "instance-1"}
+		claims := metricsgrant.Claims{Origin: trust.Origin, ClusterID: trust.ClusterID, InstallationID: trust.InstallationID,
+			Audience: metricsgrant.Audience, RequestID: "ABCDEFGHIJKLMNOPQRSTUVWXYZ", Subject: "user:fixture", ClientID: "test", Level: 1,
+			Method: http.MethodGet, Path: "/iori/v1/environments/" + address.EnvironmentID + "/metrics", Action: metricsgrant.Action,
+			Target: metricsgrant.Target{AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+				EnvironmentID: address.EnvironmentID, Version: strings.Repeat("b", 64)},
+			Query: query, QueryDigest: strings.Repeat("c", 64), IssuedMS: issued.UnixMilli(), ExpiresMS: issued.Add(metricsgrant.Lifetime).UnixMilli()}
+		proof, err := jwsv1.Sign(private, metricsgrant.Type, metricsgrant.KeyID(public), claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, _, ok := metricsgrant.VerifyQuery(t.Context(), proof, trust, public, now)
+		if !ok {
+			t.Fatal("fixture proof rejected")
+		}
+		changed := query
+		changed.Metric = HTTP5xxRate
+		for _, tc := range []struct {
+			ctx   context.Context
+			query Query
+			loads int32
+		}{
+			{t.Context(), query, 1},
+			{ctx, changed, 1},
+			{ctx, query, 2},
+		} {
+			if _, err := client.ReadBound(tc.ctx, address, tc.query, tenant, windows); err != ErrUnavailable || loads.Load() != tc.loads {
+				t.Fatalf("read %v, credential loads %d, want %d", err, loads.Load(), tc.loads)
+			}
+		}
+	})
+}
 
 func TestReadBoundRejectsInvalidArgumentsBeforeLoadingCredentials(t *testing.T) {
 	tlsConfig, roots := victoriaStatsProxyTestCredentials(t, observabilityhttp.VictoriaStatsProxyClientURI, nil)

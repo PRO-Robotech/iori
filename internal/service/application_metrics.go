@@ -12,6 +12,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
+	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -44,7 +45,7 @@ func (s *Service) ReadApplicationMetrics(ctx context.Context, environmentID stri
 	if err != nil {
 		return appmetrics.Series{}, err
 	}
-	if !query.Valid(time.Now()) {
+	if !query.Valid(metricsgrant.RelayedQueryTime(ctx, environmentID, query, time.Now())) {
 		return appmetrics.Series{}, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST",
 			"invalid application metrics signal or time range", "fix_input", false)
 	}

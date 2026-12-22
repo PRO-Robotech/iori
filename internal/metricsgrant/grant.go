@@ -91,6 +91,12 @@ type Claims struct {
 
 func (c Claims) ExpiresAt() time.Time { return time.UnixMilli(c.ExpiresMS) }
 
+func (c Claims) validLifetime(now time.Time) bool {
+	return c.IssuedMS > 0 && c.IssuedMS <= now.Add(2*ClockSkew).UnixMilli() &&
+		c.IssuedMS < c.ExpiresMS && now.UnixMilli() < c.ExpiresMS &&
+		c.ExpiresMS <= jwsv1.MaxSafeEpoch && c.ExpiresMS-c.IssuedMS <= Lifetime.Milliseconds()
+}
+
 // Valid checks the exact operation and trusted installation. A valid signature
 // and a fresh independent target lookup are separate mandatory Proxy checks.
 func (c Claims) Valid(t Trust, now time.Time) bool {
@@ -100,9 +106,7 @@ func (c Claims) Valid(t Trust, now time.Time) bool {
 		jwsv1.ValidID(c.ClientID) && (c.ActorAccount == "" || jwsv1.ValidID(c.ActorAccount)) && c.Level > 0 &&
 		c.Method == http.MethodGet && c.Action == Action && c.Target.Valid() &&
 		c.Path == "/iori/v1/environments/"+c.Target.EnvironmentID+"/metrics" &&
-		c.IssuedMS > 0 && c.IssuedMS <= now.Add(2*ClockSkew).UnixMilli() &&
-		c.IssuedMS < c.ExpiresMS && now.UnixMilli() < c.ExpiresMS &&
-		c.ExpiresMS <= jwsv1.MaxSafeEpoch && c.ExpiresMS-c.IssuedMS <= Lifetime.Milliseconds() &&
+		c.validLifetime(now) &&
 		c.Query.Valid(time.UnixMilli(c.IssuedMS)) && digest.MatchString(c.QueryDigest)
 }
 

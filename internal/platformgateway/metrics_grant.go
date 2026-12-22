@@ -31,7 +31,7 @@ type MetricsAdmission struct {
 // delegated authorizer or an unauthenticated API listener on this path.
 func NewWithMetricsProof(hosts Hosts, upstreams map[Backend]Upstream, policy *Policy, admission MetricsAdmission) (*Gateway, error) {
 	api := upstreams[Iori].TLS
-	if policy == nil || policy.primary == nil || !admission.Trust.Valid() || admission.Trust.Origin != "https://"+hosts.Primary ||
+	if policy == nil || (policy.primary == nil && policy.rotating == nil) || !admission.Trust.Valid() || admission.Trust.Origin != "https://"+hosts.Primary ||
 		admission.Target == nil || admission.SigningKey == nil || api == nil || api.MinVersion != tls.VersionTLS13 ||
 		(len(api.Certificates) == 0 && api.GetClientCertificate == nil) {
 		return nil, errors.New("metrics proof requires an installed signer, projection, Kaname and a mutual TLS API")
@@ -49,7 +49,7 @@ func NewWithMetricsProof(hosts Hosts, upstreams map[Backend]Upstream, policy *Po
 		transport.TLSClientConfig.VerifyConnection = func(s tls.ConnectionState) error {
 			// Go verifies the chain and DNS name before this callback, but
 			// sets HandshakeComplete only after the callback returns.
-			if !ownerhttp.VerifiedChainAt(s, time.Now()) || !ownerhttp.MatchesPeerURI(s.PeerCertificates[0], metricsgrant.APIIdentity) {
+			if !ownerhttp.SystemChainAt(s, time.Now()) || !ownerhttp.MatchesPeerURI(s.PeerCertificates[0], metricsgrant.APIIdentity) {
 				return ErrUnavailable
 			}
 			return nil

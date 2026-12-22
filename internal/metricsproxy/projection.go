@@ -20,14 +20,22 @@ type ProjectedScope struct {
 }
 
 func (p ProjectedScope) Resolve(ctx context.Context, env string, q appmetrics.Query) (Scope, error) {
-	if ctx == nil || ctx.Err() != nil || !p.Trust.Valid() || p.Registry == nil || !q.Valid(time.Now()) {
+	if ctx == nil || ctx.Err() != nil || !p.Trust.Valid() || p.Registry == nil {
+		return Scope{}, appmetrics.ErrUnavailable
+	}
+	now := time.Now()
+	queryAt := now
+	if issued, ok := metricsgrant.VerifiedQueryTime(ctx, env, q, now); ok {
+		queryAt = issued
+	}
+	if !q.Valid(queryAt) {
 		return Scope{}, appmetrics.ErrUnavailable
 	}
 	r, err := p.Registry.Read()
 	if err != nil || ctx.Err() != nil {
 		return Scope{}, appmetrics.ErrUnavailable
 	}
-	s, err := r.ResolveMetrics(p.Trust.InstallationID, p.Trust.ClusterID, env, q.Start, q.End, time.Now())
+	s, err := r.ResolveMetricsAt(p.Trust.InstallationID, p.Trust.ClusterID, env, q.Start, q.End, queryAt, time.Now())
 	if err != nil || ctx.Err() != nil {
 		return Scope{}, appmetrics.ErrUnavailable
 	}

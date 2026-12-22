@@ -96,17 +96,11 @@ func Run(ctx context.Context) error {
 }
 
 func runGateway(ctx context.Context, material gatewayMaterial) error {
-	primary, catalog := material.kanameConfigs()
-	primaryAuthority, err := access.NewKaname(primary)
+	policy, closePolicy, err := material.runtimePolicy()
 	if err != nil {
-		return errors.New("could not configure Iori gateway authorization")
+		return err
 	}
-	defer primaryAuthority.Close()
-	catalogAuthority, err := access.NewCatalogAuthority(catalog)
-	if err != nil {
-		return errors.New("could not configure Kaname catalog authorization")
-	}
-	defer catalogAuthority.Close()
+	defer closePolicy()
 
 	upstreams := material.upstreams()
 	kaname := upstreams[Catalog]
@@ -117,7 +111,7 @@ func runGateway(ctx context.Context, material gatewayMaterial) error {
 	gateway, err := material.newRuntimeGateway(Hosts{
 		Primary: ioriKindHost, Registration: "iori-registration-login.prt-iori.svc.cluster.local",
 		Vault: "iori-vault-portal.prt-iori.svc.cluster.local", Kaname: kanameKindHost + ":9096",
-	}, upstreams, NewPolicy(primaryAuthority, catalogAuthority))
+	}, upstreams, policy)
 	if err != nil {
 		return err
 	}
@@ -283,7 +277,7 @@ func (m gatewayMaterial) upstreams() map[Backend]Upstream {
 func loadGatewayMaterial(directory string) (gatewayMaterial, error) {
 	material := gatewayMaterial{directory: directory}
 	err := withGatewayGeneration(directory, func(projection, generation *os.Root) error {
-		trust, err := loadGatewayTrust(projection, generation)
+		trust, err := loadGatewayTrust(projection, generation, parseGatewayCA)
 		if err != nil {
 			return err
 		}
@@ -307,7 +301,7 @@ func loadGatewayMaterial(directory string) (gatewayMaterial, error) {
 func (m gatewayMaterial) identities() (gatewayIdentities, error) {
 	var identities gatewayIdentities
 	err := withGatewayGeneration(m.directory, func(projection, generation *os.Root) error {
-		trust, err := loadGatewayTrust(projection, generation)
+		trust, err := loadGatewayTrust(projection, generation, parseGatewayCA)
 		if err != nil {
 			return err
 		}
@@ -405,7 +399,7 @@ func gatewayClientID(projection, generation *os.Root, name string) (string, erro
 	return id, nil
 }
 
-func loadGatewayTrust(projection, generation *os.Root) (gatewayTrust, error) {
+func loadGatewayTrust(projection, generation *os.Root, parse func([]byte) (*x509.CertPool, error)) (gatewayTrust, error) {
 	var trust gatewayTrust
 	for _, file := range []struct {
 		name string
@@ -418,7 +412,7 @@ func loadGatewayTrust(projection, generation *os.Root) (gatewayTrust, error) {
 		if err != nil {
 			return gatewayTrust{}, errors.New("could not read platform gateway CA bundle")
 		}
-		*file.pool, err = parseGatewayCA(raw)
+		*file.pool, err = parse(raw)
 		if err != nil {
 			return gatewayTrust{}, err
 		}

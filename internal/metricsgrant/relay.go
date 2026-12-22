@@ -28,7 +28,7 @@ type relay struct {
 // ClientPeer requires a completed mTLS exchange, including a single expected
 // URI and the client-only purpose. A shared CA by itself does not identify a service.
 func ClientPeer(state *tls.ConnectionState, expected string, now time.Time) bool {
-	if state == nil || state.Version != tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, now) {
+	if state == nil || !state.HandshakeComplete || state.Version != tls.VersionTLS13 || !ownerhttp.SystemChainAt(*state, now) {
 		return false
 	}
 	return clientPurpose(state.PeerCertificates[0], expected)
@@ -37,7 +37,7 @@ func ClientPeer(state *tls.ConnectionState, expected string, now time.Time) bool
 // VerifiedClient also works inside VerifyConnection, before the handshake
 // completes. It always requires a verified chain from the TLS implementation.
 func VerifiedClient(state tls.ConnectionState, expected string) bool {
-	return state.Version == tls.VersionTLS13 && ownerhttp.VerifiedChainAt(state, time.Now()) &&
+	return state.Version == tls.VersionTLS13 && ownerhttp.SystemChainAt(state, time.Now()) &&
 		clientPurpose(state.PeerCertificates[0], expected)
 }
 
@@ -87,4 +87,18 @@ func Forward(ctx context.Context, t Trust, query contract.Query, now time.Time) 
 		return "", Claims{}, false
 	}
 	return p.raw, p.claims, true
+}
+
+// RelayedQueryTime uses the issuing Gateway's time for range validation only.
+// Relay has already bound the proof to the authenticated Gateway and request.
+func RelayedQueryTime(ctx context.Context, env string, query contract.Query, now time.Time) time.Time {
+	if ctx == nil || ctx.Err() != nil {
+		return now
+	}
+	p, ok := ctx.Value(relayKey{}).(relay)
+	if ok && p.claims.Path == "/iori/v1/environments/"+env+"/metrics" &&
+		p.claims.Target.EnvironmentID == env && p.claims.Query == query && p.claims.validLifetime(now) {
+		return time.UnixMilli(p.claims.IssuedMS)
+	}
+	return now
 }

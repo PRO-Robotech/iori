@@ -8,9 +8,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"math/big"
@@ -19,21 +21,98 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/metricsproxy"
 	"github.com/PRO-Robotech/iori/internal/observationregistry/contract"
 	"github.com/PRO-Robotech/iori/internal/platformgateway"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+func TestApplicationMetricsUsesAuthenticatedGatewayQueryTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		roots, issue := metricsTestIdentities(t)
+		gateway := issue(metricsgrant.GatewayCaller, x509.ExtKeyUsageClientAuth)
+		leaf, err := x509.ParseCertificate(gateway.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		chains, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true,
+			PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: chains}
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trust := metricsgrant.Trust{InstallationID: "instance-1", ClusterID: "iori-kind", Origin: "https://iori.example.test"}
+		for _, tc := range []struct {
+			name   string
+			peer   *tls.ConnectionState
+			proof  bool
+			lead   time.Duration
+			status int
+		}{
+			{"one second", peer, true, time.Second, http.StatusOK},
+			{"two seconds", peer, true, 2 * time.Second, http.StatusOK},
+			{"beyond allowed skew", peer, true, 2*time.Second + time.Millisecond, http.StatusBadRequest},
+			{"ordinary request", peer, false, 2 * time.Second, http.StatusBadRequest},
+			{"untrusted proof header", nil, true, 2 * time.Second, http.StatusForbidden},
+		} {
+			issued := now.Add(tc.lead)
+			q := appmetrics.Query{Metric: appmetrics.RequestRate, Start: issued.Unix() - 300, End: issued.Unix(), Step: 30}
+			rawQuery := url.Values{"metric": {q.Metric}, "start": {strconv.FormatInt(q.Start, 10)},
+				"end": {strconv.FormatInt(q.End, 10)}, "step": {strconv.FormatInt(q.Step, 10)}}.Encode()
+			path := "/iori/v1/environments/" + metricsAddress.EnvironmentID + "/metrics"
+			r := httptest.NewRequest(http.MethodGet, trust.Origin+path+"?"+rawQuery, nil)
+			r.TLS = tc.peer
+			r.Header.Set("Authorization", "Bearer verified-metrics-bearer")
+			if tc.proof {
+				digest := sha256.Sum256([]byte(rawQuery))
+				claims := metricsgrant.Claims{Origin: trust.Origin, Audience: metricsgrant.Audience,
+					InstallationID: trust.InstallationID, ClusterID: trust.ClusterID, RequestID: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+					Subject: "user:usr-00000000000000005", ClientID: "portal", Level: 2,
+					Method: http.MethodGet, Path: path, Action: metricsgrant.Action, Query: q, QueryDigest: hex.EncodeToString(digest[:]),
+					Target: metricsgrant.Target{AccountID: metricsAddress.AccountID, ProjectID: metricsAddress.ProjectID,
+						ApplicationID: metricsAddress.ApplicationID, EnvironmentID: metricsAddress.EnvironmentID, Version: strings.Repeat("a", 64)},
+					IssuedMS: issued.UnixMilli(), ExpiresMS: issued.Add(metricsgrant.Lifetime).UnixMilli()}
+				proof, err := jwsv1.Sign(private, metricsgrant.Type, metricsgrant.KeyID(public), claims)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Set(metricsgrant.Header, proof)
+			}
+			iam := &metricsAuthorization{t: t, audience: trust.Origin, initial: true}
+			reads := 0
+			edge := metricsTestEdge(t, iam, &metricsRepository{address: metricsAddress}, func(ctx context.Context, addr store.Address, query appmetrics.Query) ([]appmetrics.Sample, error) {
+				reads++
+				if _, _, ok := metricsgrant.Forward(ctx, trust, query, time.Now()); !ok || addr != metricsAddress || query != q {
+					t.Fatalf("%s did not preserve the signed request for Proxy forwarding", tc.name)
+				}
+				return []appmetrics.Sample{}, nil
+			})
+			w := httptest.NewRecorder()
+			edge.ServeHTTP(w, r)
+			if w.Code != tc.status || (reads == 1) != (tc.status == http.StatusOK) {
+				t.Fatalf("%s: HTTP %d, backend reads %d, body %s", tc.name, w.Code, reads, w.Body)
+			}
+		}
+	})
+}
 
 // The SDK, Gateway, API, service and two private Proxy listeners use the real
 // wire protocol. IAM, registration, the route registry, the shared ledger

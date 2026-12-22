@@ -20,16 +20,28 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
+const (
+	metricsInstallationEnv = "IORI_GATEWAY_METRICS_INSTALLATION_ID"
+	metricsClusterEnv      = "IORI_GATEWAY_METRICS_CLUSTER_ID"
+	metricsRegistryEnv     = "IORI_GATEWAY_METRICS_REGISTRY_UID"
+)
+
+func protectedMetricsEnabled() bool {
+	for _, name := range []string{metricsInstallationEnv, metricsClusterEnv, metricsRegistryEnv} {
+		if _, ok := os.LookupEnv(name); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // An incomplete protected profile must never select the legacy path.
 func (m gatewayMaterial) newRuntimeGateway(hosts Hosts, upstreams map[Backend]Upstream, policy *Policy) (*Gateway, error) {
-	installation, setInstallation := os.LookupEnv("IORI_GATEWAY_METRICS_INSTALLATION_ID")
-	cluster, setCluster := os.LookupEnv("IORI_GATEWAY_METRICS_CLUSTER_ID")
-	registryUID, setRegistry := os.LookupEnv("IORI_GATEWAY_METRICS_REGISTRY_UID")
-	if !setInstallation && !setCluster && !setRegistry {
+	if !protectedMetricsEnabled() {
 		return New(hosts, upstreams, policy)
 	}
-	trust := metricsgrant.Trust{InstallationID: installation, ClusterID: cluster, Origin: "https://" + hosts.Primary}
-	registry, err := observationregistry.NewProjectedMetrics(kubeobserve.UID(registryUID))
+	trust := metricsgrant.Trust{InstallationID: os.Getenv(metricsInstallationEnv), ClusterID: os.Getenv(metricsClusterEnv), Origin: "https://" + hosts.Primary}
+	registry, err := observationregistry.NewProjectedMetrics(kubeobserve.UID(os.Getenv(metricsRegistryEnv)))
 	if err != nil || !trust.Valid() {
 		return nil, gatewayMaterialError
 	}
@@ -60,6 +72,14 @@ func (m gatewayMaterial) newRuntimeGateway(hosts Hosts, upstreams map[Backend]Up
 	for _, transport := range []*http.Transport{exchange.reads, exchange.writes} {
 		transport.DialTLSContext = m.metricsDialer(transport.TLSClientConfig)
 	}
+	for _, backend := range []Backend{Login, Issuer, Catalog} {
+		exchange := g.upstreams[backend].transport
+		for _, transport := range []*http.Transport{exchange.reads, exchange.writes} {
+			// Each protected exchange authenticates the peer against the current projection.
+			transport.DisableKeepAlives = true
+			transport.DialTLSContext = m.kanameDialer(transport.TLSClientConfig, backend == Login)
+		}
+	}
 	return g, nil
 }
 
@@ -73,25 +93,7 @@ func (m gatewayMaterial) metricsDialer(base *tls.Config) func(context.Context, s
 		}
 		cfg := base.Clone()
 		cfg.RootCAs = roots
-		cfg.NextProtos = []string{"http/1.1"}
-		requested := false
-		cfg.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			if info.SupportsCertificate(&client) != nil {
-				return nil, gatewayMaterialError
-			}
-			requested = true
-			return &client, nil
-		}
-		dialer := tls.Dialer{Config: cfg}
-		conn, err := dialer.DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		if !requested {
-			_ = conn.Close()
-			return nil, gatewayMaterialError
-		}
-		return conn, nil
+		return dialGatewayTLS(ctx, network, address, cfg, &client)
 	}
 }
 
