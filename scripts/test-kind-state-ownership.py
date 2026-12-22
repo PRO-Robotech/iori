@@ -10,6 +10,7 @@ workloads, credentials and RBAC before container or admission execution.
 
 from collections import defaultdict
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -52,6 +53,28 @@ KUBE_AUDIENCE = {"", "https://kubernetes.default.svc", "https://kubernetes.defau
 KUBE_TOKEN_MOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 BUILTIN_READERS = {"system:auth-delegator", "system:service-account-issuer-discovery", "system:discovery", "view"}
 SOURCE = re.compile(r"^# Source: (.+)$", re.MULTILINE)
+ACL_ACCOUNT = "iori-vault-projection-reconcile"
+ACL_FEDERATION = ACL_ACCOUNT + "-federation"
+ACL_AUDIENCE = "https://kaname.prt-kaname.svc.cluster.local:9096"
+ACL_DEPLOYMENT = "iori-acl-controller"
+ACL_CONTAINER = "iori-vault-projection-owner"
+ACL_MATERIAL = "/run/iori/vault-projection-reconcile"
+ZOT_ORIGIN = "https://zot.prt-zot.svc.cluster.local:5000"
+INFRA_CONTAINER = "iori-infrastructure-controller"
+DATABASE_TOKEN_ROLE = "iori-database-v2-data-token"
+DATABASE_TOKEN_GUARD = "openbao-database-data-token.iori.pro-robotech.io"
+CNPG_FENCE = "iori-cnpg-writer-fence"
+CNPG_CANARY = CNPG_FENCE + "-canary"
+CNPG_CANARY_RULE = {"apiGroups": [""], "resources": ["configmaps"],
+                    "resourceNames": [CNPG_CANARY], "verbs": ["get", "patch"]}
+CNPG_CANARY_READ_RULES = [
+    {"apiGroups": [""], "resources": ["configmaps"],
+     "resourceNames": ["iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public", "iori-cnpg-qualification-clients"],
+     "verbs": ["get"]},
+    {"apiGroups": [""], "resources": ["serviceaccounts"], "resourceNames": ["iori-cnpg-qualification-capture"], "verbs": ["get"]},
+    {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles", "rolebindings"],
+     "resourceNames": ["iori-cnpg-native-writer"], "verbs": ["get"]},
+]
 CONTROLLERS = {
     ("prt-openbao", "openbao-platform-controller", "controller", "openbao-platform-controller"),
     ("prt-openbao", "iori-managed-https-issuer-owner", "issuer", "managed-https-issuer"),
@@ -291,16 +314,87 @@ def upstream_dry_run(doc, pod, stage, container, writes):
             and writes == {"create cert-manager.io/certificaterequests"})
 
 
-def cnpg_fence_canary_is_sealed(docs, doc, pod, permissions):
-    name = "iori-cnpg-writer-fence"
-    canary = name + "-canary"
-    if ((doc.domain, doc.namespace, doc.kind, doc.name) != ("iori", "prt-iori", "Deployment", "iori-api")
-            or pod.get("serviceAccountName") != "iori-api"
-            or [(binding.namespace, rule) for binding, rule in permissions if write_rules(rule)] != [
-                ("prt-cnpg", {"apiGroups": [""], "resources": ["configmaps"],
-                             "resourceNames": [canary], "verbs": ["get", "patch"]}),
-            ]):
+def enforced_admission_policy(docs, domain, name, policy, actions):
+    for kind, spec in (("ValidatingAdmissionPolicy", policy),
+                       ("ValidatingAdmissionPolicyBinding", {"policyName": name, "validationActions": actions})):
+        matches = [doc for doc in docs if (doc.kind, doc.name) == (kind, name)]
+        if len(matches) != 1:
+            return False
+        doc, = matches
+        if (doc.domain != domain or doc.vendor or doc.hook or doc.data.get("apiVersion") != "admissionregistration.k8s.io/v1"
+                or doc.data.get("spec") != spec):
+            return False
+    return True
+
+
+def exclusive_iori_role_grant(docs, access, namespace, name, account, rule, *, read_rules=()):
+    roles = [doc for doc in docs if doc.key == ("Role", namespace, name)]
+    related = [binding for binding in access.bindings if binding.key == ("RoleBinding", namespace, name)
+               or (binding.namespace == namespace and binding.data["roleRef"]["kind"] == "Role"
+                   and binding.data["roleRef"]["name"] == name)]
+    if len(roles) != 1 or len(related) != 1:
+        return None
+    role, = roles
+    binding, = related
+    rules = role.data.get("rules", [])
+    if (binding.key != ("RoleBinding", namespace, name)
+            or any(doc.domain != "iori" or doc.vendor or doc.hook or doc.data.get("apiVersion") != "rbac.authorization.k8s.io/v1"
+                   for doc in (role, binding))
+            or binding.data["roleRef"] != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}
+            or binding.data.get("subjects") != [{"kind": "ServiceAccount", "namespace": "prt-iori", "name": account}]
+            or rules != [rule, *read_rules]):
+        return None
+    return binding, rule
+
+
+def token_request_rule(account):
+    return {"apiGroups": [""], "resources": [TOKEN_REQUEST], "resourceNames": [account], "verbs": ["create"]}
+
+
+def token_request_is_guarded(docs, account):
+    pod_identity = (
+        "'authentication.kubernetes.io/pod-name' in request.userInfo.extra && "
+        "request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [object.spec.boundObjectRef.name] && "
+        "'authentication.kubernetes.io/pod-uid' in request.userInfo.extra && "
+        "request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.boundObjectRef.uid]"
+    )
+    pod_binding = "object.spec.boundObjectRef.apiVersion == 'v1' && object.spec.boundObjectRef.kind == 'Pod' && "
+    target = {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": [TOKEN_REQUEST]}
+    subject = f"system:serviceaccount:prt-iori:{account}"
+    if account == ACL_ACCOUNT:
+        return enforced_admission_policy(docs, "iori", ACL_FEDERATION, {
+            "failurePolicy": "Fail", "matchConstraints": {"resourceRules": [target]},
+            "matchConditions": [{"name": "controller", "expression": f'request.userInfo.username == "{subject}"'}],
+            "validations": [
+                {"expression": f'request.namespace == "prt-iori" && request.name == "{account}" && '
+                 f'object.spec.audiences == ["{ACL_AUDIENCE}"] && object.spec.expirationSeconds == 600',
+                 "message": "Controller federation requires its own ServiceAccount and one short-lived issuer assertion"},
+                {"expression": "has(object.spec.boundObjectRef) && " + pod_binding + pod_identity,
+                 "message": "Controller federation can bind an assertion only to its own authenticated Pod"},
+            ],
+        }, ["Deny"])
+    if account != "iori-api":
         return False
+    return enforced_admission_policy(docs, "openbao", DATABASE_TOKEN_GUARD, {
+        "failurePolicy": "Fail", "matchConstraints": {"matchPolicy": "Exact", "resourceRules": [target | {"scope": "Namespaced"}]},
+        "matchConditions": [{"name": "database-data-reader", "expression": f"request.userInfo.username == '{subject}'"}],
+        "validations": [{
+            "expression": (
+                "request.namespace == 'prt-iori' && request.name == 'iori-api' && "
+                "has(object.spec.expirationSeconds) && object.spec.expirationSeconds == 600 && "
+                "(!has(object.spec.attestations) || size(object.spec.attestations) == 0) && "
+                "has(object.spec.audiences) && size(object.spec.audiences) == 1 && "
+                "object.spec.audiences[0].matches('^iori://kind/iori-database-data-read/[a-f0-9]{64}$') && "
+                "has(object.spec.boundObjectRef) && object.spec.boundObjectRef != null && "
+                + pod_binding + "has(request.userInfo.extra) && " + pod_identity
+            ),
+            "reason": "Forbidden",
+            "message": "Database data access requires a source-specific audience and the infrastructure controller's own Pod.",
+        }],
+    }, ["Deny"])
+
+
+def cnpg_fence_canary_is_sealed(docs):
     expected = json.loads((FIXTURE["SOURCE"] / "deploy/iori/files/kind/cnpg-writer-fence-policy.json").read_text())
     constraints = expected["matchConstraints"]
     deny_canary_update = (
@@ -311,16 +405,13 @@ def cnpg_fence_canary_is_sealed(docs, doc, pod, permissions):
             or constraints.get("matchPolicy") != "Exact" or constraints.get("excludeResourceRules")
             or constraints.get("namespaceSelector") or constraints.get("objectSelector")
             or {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
-                "resourceNames": [canary], "resources": ["configmaps"], "scope": "Namespaced"} not in constraints["resourceRules"]
+                "resourceNames": [CNPG_CANARY], "resources": ["configmaps"], "scope": "Namespaced"} not in constraints["resourceRules"]
             or not any(validation.get("expression") == deny_canary_update for validation in expected["validations"])):
         return False
-    for kind, expected_spec in (("ValidatingAdmissionPolicy", expected),
-                                ("ValidatingAdmissionPolicyBinding", {"policyName": name, "validationActions": ["Audit", "Deny"]})):
-        specs = [item.data.get("spec") for item in docs if (item.domain, item.kind, item.name) == ("iori", kind, name)]
-        if specs != [expected_spec]:
-            return False
+    if not enforced_admission_policy(docs, "iori", CNPG_FENCE, expected, ["Audit", "Deny"]):
+        return False
     records = [item.data for item in docs if (item.domain, item.namespace, item.kind, item.name) ==
-               ("iori", "prt-cnpg", "ConfigMap", canary)]
+               ("iori", "prt-cnpg", "ConfigMap", CNPG_CANARY)]
     return len(records) == 1 and records[0].get("immutable") is True and records[0].get("data") == {"purpose": "writer-fence-canary"}
 
 
@@ -355,6 +446,118 @@ def unsafe_host_mount(doc, container, volume, mount):
 TOKEN_REVIEW_ONLY = {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
 
 
+def iori_controller_account(doc, pod, stage, container):
+    if (doc.domain != "iori" or doc.namespace != "prt-iori" or doc.kind != "Deployment" or doc.vendor or doc.hook
+            or stage != "containers" or container.get("command") or pod.get("shareProcessNamespace") or pod.get("hostPID")):
+        return None
+    account = pod.get("serviceAccountName")
+    owner = (doc.name, account, container["name"])
+    args = container.get("args")
+    if (owner == ("iori-api", "iori-api", INFRA_CONTAINER)
+            and args == ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"]):
+        return account
+    if owner == (ACL_DEPLOYMENT, ACL_ACCOUNT, ACL_CONTAINER) and args == [
+        "--mode", "reconcile", "--config", ACL_MATERIAL + "/config.json",
+        "--interval", "30s", "--readiness-file", "/var/run/iori/acl-controller-ops/reconcile.ready",
+    ]:
+        return account
+    return None
+
+
+def projected_tokens(pod):
+    return [(volume["name"], source["serviceAccountToken"]) for volume in pod.get("volumes", [])
+            for source in volume.get("projected", {}).get("sources", []) if "serviceAccountToken" in source]
+
+
+def projected_token(path, audience=""):
+    token = {"path": path, "expirationSeconds": 600}
+    return token | {"audience": audience} if audience else token
+
+
+def vault_projection_tokens(mode):
+    return [projected_token(f"{purpose}.jwt", f"vault://prt-iori/iori-projection-{mode}-{purpose}")
+            for purpose in ("metadata", "profile")]
+
+
+def acl_registry_configuration(access, namespace, volumes):
+    configs = [access.configs[namespace].get(source["configMap"]["name"], {}).get("config.json")
+               for volume in volumes if volume["name"] == "material"
+               for source in volume.get("projected", {}).get("sources", []) if "configMap" in source
+               and {"key": "config.json", "path": "config.json"} in source["configMap"].get("items", [])]
+    if len(configs) != 1 or configs[0] is None:
+        return False
+    try:
+        registry = json.loads(configs[0])["nativeWorkloads"]["registry"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    return registry == {"origin": ZOT_ORIGIN, "caFile": ACL_MATERIAL + "/zot-ca.crt",
+                        "bearerTokenFile": ACL_MATERIAL + "/zot-registry-token"}
+
+
+def controller_token_projections(doc, pod, container, access, account):
+    if pod.get("automountServiceAccountToken") is not False:
+        return False
+    volumes = pod.get("volumes", [])
+    volume_names = {volume["name"] for volume in volumes}
+    mounts = container.get("volumeMounts", [])
+    mounted = {mount["name"] for mount in mounts}
+    projected = projected_tokens(pod)
+    actual = [(name, token) for name, token in projected if name in mounted]
+    if account == ACL_ACCOUNT:
+        if not acl_registry_configuration(access, doc.namespace, volumes):
+            return False
+        expected = {
+            "kubernetes": ("/var/run/iori/kubernetes", [projected_token("token", "https://kubernetes.default.svc.cluster.local")]),
+            "material": (ACL_MATERIAL, vault_projection_tokens("reconcile")
+                         + [projected_token("zot-registry-token", ZOT_ORIGIN + "/registry-read")]),
+        }
+    else:
+        expected = {}
+        if "cnpg-writer-fence" in volume_names:
+            expected["cnpg-writer-fence"] = ("/var/run/iori/cnpg-writer-fence", [projected_token("token")])
+            expected["infrastructure-control-input"] = ("/var/run/iori/control-input", [
+                projected_token("data-probe-token", "iori://kind/iori-database-data-probe"),
+                projected_token("binding-probe-token", "iori://kind/iori-database-binding-probe"),
+            ])
+        elif "observations" in volume_names:
+            expected["observations"] = ("/var/run/iori/observations", [projected_token("token")])
+        if "vault-projection-proof" in volume_names:
+            expected["vault-projection-proof"] = ("/run/iori/vault-projection-proof", vault_projection_tokens("proof"))
+    expected_tokens = [(name, token) for name, (_, tokens) in expected.items() for token in tokens]
+    if len(actual) != len(expected_tokens) or any(actual.count(token) != 1 for token in expected_tokens):
+        return False
+    for name, (path, _) in expected.items():
+        if ([mount for mount in mounts if mount["name"] == name] != [{"name": name, "mountPath": path, "readOnly": True}]
+                or sum(volume["name"] == name for volume in volumes) != 1):
+            return False
+    # Preserve checks for long-lived tokens from Secrets, volumes and environment.
+    without_projected_tokens = pod | {"volumes": [
+        volume | {"projected": volume["projected"] | {"sources": [
+            source for source in volume["projected"]["sources"] if "serviceAccountToken" not in source
+        ]}} if volume["name"] in expected else volume for volume in volumes
+    ]}
+    return not access.credentials(doc, without_projected_tokens, container)
+
+
+def scoped_iori_grants(docs, access, account):
+    if account == ACL_ACCOUNT:
+        grant = exclusive_iori_role_grant(docs, access, "prt-iori", ACL_FEDERATION, account, token_request_rule(account))
+        if grant and token_request_is_guarded(docs, account) and list(
+            access.permissions("prt-iori", account, include_builtin_readers=True)
+        ) == [grant]:
+            return [grant]
+        return []
+    grants = []
+    token = exclusive_iori_role_grant(docs, access, "prt-iori", DATABASE_TOKEN_ROLE, account, token_request_rule(account))
+    if token and token_request_is_guarded(docs, account):
+        grants.append(token)
+    canary = exclusive_iori_role_grant(docs, access, "prt-cnpg", CNPG_FENCE, account, CNPG_CANARY_RULE,
+                                     read_rules=CNPG_CANARY_READ_RULES)
+    if canary and cnpg_fence_canary_is_sealed(docs):
+        grants.append(canary)
+    return grants
+
+
 def proxy_token_projection(doc, pod, container, access):
     mounts = [mount for mount in container.get("volumeMounts", []) if mount["name"] == "workload-delivery"]
     if pod.get("automountServiceAccountToken") is not False or mounts != [
@@ -379,8 +582,6 @@ def proxy_token_projection(doc, pod, container, access):
 
 
 def product_kubernetes_identity(doc, pod, stage, container, access):
-    # The API shares its service account with the controller. Check the
-    # container that can actually read the credentials, including init stages.
     if (stage != "containers" or doc.kind != "Deployment" or doc.hook
             or doc.namespace != "prt-iori" or pod.get("serviceAccountName") != doc.name
             or container.get("command")):
@@ -389,8 +590,6 @@ def product_kubernetes_identity(doc, pod, stage, container, access):
     owner = (doc.name, container["name"])
     if owner == ("iori-controller", "iori-controller"):
         return lasting_owner(doc, pod, stage, container)
-    if owner == ("iori-api", "iori-infrastructure-controller"):
-        return args == ["infrastructure-controller", "--config", "/var/run/iori/control-input/config.json"]
     if owner != ("iori-proxy", "iori-proxy"):
         return False
     permissions = [rule for _, rule in access.permissions(doc.namespace, doc.name, include_builtin_readers=True)]
@@ -410,11 +609,8 @@ def ownership_violations(docs):
         volumes = {v["name"]: v for v in pod.get("volumes", [])}
         account = pod.get("serviceAccountName", "default")
         permissions = list(access.permissions(doc.namespace, account))
-        writes = set().union(*(write_rules(rule) for _, rule in permissions))
-        # The role grants a patch of one ConfigMap. The exact Fail/Deny policy
-        # prohibits every persisted UPDATE and DELETE on it for this actor.
-        if writes and cnpg_fence_canary_is_sealed(docs, doc, pod, permissions):
-            writes = set()
+        all_writes = set().union(*(write_rules(rule) for _, rule in permissions))
+        protected = doc.key in {("Deployment", "prt-iori", "iori-api"), ("Deployment", "prt-iori", ACL_DEPLOYMENT)}
         for stage in ("initContainers", "containers", "ephemeralContainers"):
             for container in pod.get(stage, []):
                 name = f"{doc.location} {stage}/{container['name']}"
@@ -432,11 +628,35 @@ def ownership_violations(docs):
                     if unsafe_host_mount(doc, container, volumes.get(mount["name"], {}), mount):
                         violations.append(f"{name} mounts Kubernetes host credentials or a runtime socket through {mount['name']}")
                 credential = access.credentials(doc, pod, container)
-                if (credential and doc.namespace in {"prt-iori", "prt-kaname"}
+                controller = iori_controller_account(doc, pod, stage, container)
+                grants = []
+                approved = False
+                if controller:
+                    approved = controller_token_projections(doc, pod, container, access, controller)
+                    if approved:
+                        grants = scoped_iori_grants(docs, access, controller)
+                        approved = controller != ACL_ACCOUNT or bool(grants)
+                    if not approved:
+                        violations.append(f"{name} has unapproved infrastructure access or an invalid token projection")
+                elif protected:
+                    mounted = {mount["name"] for mount in container.get("volumeMounts", [])}
+                    tokens = [(volume, token) for volume, token in projected_tokens(pod) if volume in mounted]
+                    agent_token = ("openbao-identity", projected_token("token", "iori://kind/iori-reader"))
+                    if ((doc.name, stage, container["name"]) == ("iori-api", "initContainers", "openbao-agent")
+                            and tokens == [agent_token]):
+                        tokens = []
+                    if tokens:
+                        violations.append(f"{name} receives a service account projection outside the controller")
+                if (credential and not approved and doc.namespace in {"prt-iori", "prt-kaname"}
                         and not product_kubernetes_identity(doc, pod, stage, container, access)):
                     violations.append(f"{name} receives Kubernetes credentials for application startup or unapproved infrastructure access")
                 if doc.namespace == "prt-iori" and doc.name == "iori-gateway" and stage != "containers":
                     violations.append(f"{name} runs a gateway bootstrap container")
+                # The two TokenRequests are constrained by admission. The
+                # canary policy prevents every persisted patch of the ConfigMap.
+                writes = all_writes
+                if grants:
+                    writes = set().union(*(write_rules(rule) for binding, rule in permissions if (binding, rule) not in grants))
                 if (credential and writes and not lasting_owner(doc, pod, stage, container)
                         and not upstream_dry_run(doc, pod, stage, container, writes)):
                     violations.append(f"{name} has write or token issuance access through {account}: {', '.join(sorted(writes))}")
@@ -444,7 +664,7 @@ def ownership_violations(docs):
                     command = event.get("exec", {}).get("command", [])
                     if violation := startup_command_violation(command):
                         violations.append(f"{name} {event_name} has a {violation}")
-                    if credential and writes:
+                    if credential and all_writes:
                         violations.append(f"{name} {event_name} has write or token issuance access through {account}")
     return violations
 
@@ -700,8 +920,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                     docs = list(self.render_releases(native))
                 self.assertEqual({doc.domain for doc in docs}, RELEASES)
                 self.assertFalse(violations := ownership_violations(docs), "\n" + "\n".join(violations))
+                self.assert_fixed_slot_kube_projection(docs, "cnpg-writer-fence" if native else "observations")
                 if native:
-                    self.assert_fixed_slot_kube_projection(docs, "cnpg-writer-fence")
                     config, = [doc for doc in docs if doc.key == ("ConfigMap", "prt-iori", "iori-api-config")]
                     evidence = json.loads(config.data["data"]["config.json"])["platform"]["evidence"]
                     self.assertEqual(evidence["kubernetesReadback"], entries)
@@ -719,6 +939,15 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 if native:
                     self.assert_cnpg_canary_ownership(docs)
                 access = RenderedKubernetesAccess(docs)
+                self.assertEqual([binding.name for binding, _ in scoped_iori_grants(docs, access, ACL_ACCOUNT)], [ACL_FEDERATION])
+                self.assertCountEqual([binding.name for binding, _ in scoped_iori_grants(docs, access, "iori-api")],
+                                      [DATABASE_TOKEN_ROLE, CNPG_FENCE] if native else [])
+                if native:
+                    self.assert_guarded_token_ownership(docs, "iori-api", INFRA_CONTAINER, "cnpg-writer-fence",
+                                                        DATABASE_TOKEN_ROLE, DATABASE_TOKEN_GUARD)
+                else:
+                    self.assert_guarded_token_ownership(docs, ACL_DEPLOYMENT, ACL_CONTAINER, "kubernetes",
+                                                        ACL_FEDERATION, ACL_FEDERATION)
                 self.assert_proxy_kubernetes_access(docs, access)
                 self.assert_trust_bundle_access(access, native)
                 token_rules = [(binding.namespace, rule) for binding, rule in access.permissions("prt-openbao", "openbao-platform-controller")
@@ -728,6 +957,86 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 expected = [("prt-openbao", {"apiGroups": [""], "resources": [TOKEN_REQUEST],
                                              "resourceNames": ["openbao-platform-controller"], "verbs": ["create"]})] if native else []
                 self.assertEqual(token_rules, expected)
+
+    def assert_guarded_token_ownership(self, docs, deployment_name, controller, token_volume, role_name, guard_name):
+        def changed(doc, **fields):
+            updated = replace(doc, data=doc.data | fields)
+            return [updated if candidate is doc else candidate for candidate in docs]
+
+        def reject(label, altered, container=controller):
+            with self.subTest(token_guard=guard_name, change=label):
+                violations = ownership_violations(altered)
+                self.assertTrue(any(f"/{container} " in reason for reason in violations), violations)
+
+        deployment, = [doc for doc in docs if doc.key == ("Deployment", "prt-iori", deployment_name)]
+        role, = [doc for doc in docs if doc.key == ("Role", "prt-iori", role_name)]
+        binding, = [doc for doc in docs if doc.key == ("RoleBinding", "prt-iori", role_name)]
+        rule, = role.data["rules"]
+        for label, rules in (
+            ("any service account", [{key: value for key, value in rule.items() if key != "resourceNames"}]),
+            ("another service account", [rule | {"resourceNames": [*rule["resourceNames"], "iori-proxy"]}]),
+            ("another resource", [rule | {"resources": [TOKEN_REQUEST, "secrets"]}]),
+            ("read access", [rule, {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]),
+        ):
+            reject(label, changed(role, rules=rules))
+        app = {"kind": "ServiceAccount", "namespace": "prt-iori", "name": "unrelated"}
+        subjects = binding.data["subjects"]
+        reject("another recipient", changed(binding, subjects=[*subjects, app]))
+        reject("service account group", changed(binding, subjects=[{"kind": "Group", "name": "system:serviceaccounts:prt-iori"}]))
+        alias = replace(binding, data=binding.data | {"metadata": {"name": "extra-token-recipient"}, "subjects": [app]})
+        reject("second binding to the same role", [*docs, alias])
+
+        policy, = [doc for doc in docs if (doc.kind, doc.name) == ("ValidatingAdmissionPolicy", guard_name)]
+        enforcement, = [doc for doc in docs if (doc.kind, doc.name) == ("ValidatingAdmissionPolicyBinding", guard_name)]
+        reject("missing policy", [doc for doc in docs if doc is not policy])
+        reject("missing enforcement", [doc for doc in docs if doc is not enforcement])
+        reject("audit without deny", changed(enforcement, spec=enforcement.data["spec"] | {"validationActions": ["Audit"]}))
+        spec = policy.data["spec"]
+        reject("failure policy ignore", changed(policy, spec=spec | {"failurePolicy": "Ignore"}))
+        for label, original, weakened in (
+            ("token lifetime", "expirationSeconds == 600", "expirationSeconds <= 3600"),
+            ("Pod UID binding", "authentication.kubernetes.io/pod-uid", "authentication.kubernetes.io/node-uid"),
+            ("token audience", "object.spec.audiences", "object.spec.alternateAudiences"),
+        ):
+            validations = [validation | {"expression": validation["expression"].replace(original, weakened)}
+                           for validation in spec["validations"]]
+            self.assertNotEqual(validations, spec["validations"])
+            reject(label, changed(policy, spec=spec | {"validations": validations}))
+
+        for label in ("automount", "extra Kubernetes token", "extra OpenBao token", "app recipient", "init recipient",
+                      "shared process namespace", "lifecycle"):
+            spec = deepcopy(deployment.data["spec"])
+            pod = spec["template"]["spec"]
+            container, = [item for item in pod["containers"] if item["name"] == controller]
+            mount, = [item for item in container["volumeMounts"] if item["name"] == token_volume]
+            volume, = [item for item in pod["volumes"] if item["name"] == token_volume]
+            target = controller
+            if label == "automount":
+                pod["automountServiceAccountToken"] = True
+            elif label.startswith("extra"):
+                audience = "vault://prt-iori/extra" if label == "extra OpenBao token" else ""
+                volume["projected"]["sources"].append({"serviceAccountToken": projected_token("extra", audience)})
+            elif label in {"app recipient", "init recipient"}:
+                stage = "containers" if label == "app recipient" else "initContainers"
+                recipient = next((item for item in pod.get(stage, []) if item["name"] in {"iori-api", "iori-migrate"}), None)
+                if recipient is None:
+                    recipient = {"name": "unrelated", "image": container["image"]}
+                    pod.setdefault(stage, []).append(recipient)
+                recipient.setdefault("volumeMounts", []).append(mount)
+                target = recipient["name"]
+            elif label == "shared process namespace":
+                pod["shareProcessNamespace"] = True
+            else:
+                container["lifecycle"] = {"postStart": {"exec": {"command": ["/iori", "reconcile"]}}}
+            reject(label, changed(deployment, spec=spec), target)
+
+        if role_name == ACL_FEDERATION:
+            material, = [doc for doc in docs if doc.kind == "ConfigMap" and doc.namespace == "prt-iori"
+                         and doc.name.startswith(ACL_ACCOUNT + "-material-")]
+            config = json.loads(material.data["data"]["config.json"])
+            del config["nativeWorkloads"]["registry"]
+            reject("Zot token without registry configuration",
+                   changed(material, data=material.data["data"] | {"config.json": json.dumps(config)}))
 
     def assert_trust_bundle_access(self, access, native):
         inventory = self.database_inventory if native else self.inventory

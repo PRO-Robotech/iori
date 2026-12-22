@@ -102,9 +102,8 @@ func validateKindAnchors(data map[string]string, now time.Time, profile kindPKIP
 	return nil
 }
 
-// The Vault issuer for the working listener consumes the public leaf and
-// intermediate from cert-manager's tls.crt. Including the shared root here
-// would broaden trust to the other platform CAs.
+// Ordinary Vault issuers trust the dedicated serving issuer. Only renewal
+// uses the self-signed server certificate, with a distinct non-CA key.
 func verifyOpenBaoTransportAnchors(now time.Time, read func(string) ([]byte, error)) error {
 	rootPEM, rootErr := read("root.crt")
 	issuerPEM, issuerErr := read("openbao-server.issuer.crt")
@@ -120,16 +119,12 @@ func verifyOpenBaoTransportAnchors(now time.Time, read func(string) ([]byte, err
 	if err != nil {
 		return err
 	}
-	bootstrapPEM, bootstrapErr := read("openbao-bootstrap-ca.crt")
-	renewalPEM, renewalErr := read("openbao-renewal.ca.crt")
-	if bootstrapErr != nil || renewalErr != nil || !bytes.Equal(bytes.TrimSpace(bootstrapPEM), bytes.TrimSpace(renewalPEM)) {
-		return errors.New("OpenBao renewal does not use its published bootstrap trust")
+	bootstrapPEM, err := read(bootstrapPublicFile)
+	if err != nil {
+		return errors.New("missing OpenBao renewal server pin")
 	}
-	bootstrap, err := x509.ParseCertificate(decodeKindPKIPEM(string(bootstrapPEM), "CERTIFICATE"))
-	if err != nil || !bootstrap.BasicConstraintsValid || !bootstrap.IsCA ||
-		bootstrap.KeyUsage&x509.KeyUsageCertSign == 0 || bootstrap.CheckSignatureFrom(bootstrap) != nil ||
-		bootstrap.Subject.CommonName != "openbao-ca" || now.Before(bootstrap.NotBefore) || !now.Before(bootstrap.NotAfter) ||
-		bytes.Equal(bootstrap.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
+	bootstrap, err := OpenBaoBootstrapCertificate(bootstrapPEM, now)
+	if err != nil || bytes.Equal(bootstrap.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
 		bytes.Equal(bootstrap.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) {
 		return errors.New("OpenBao renewal does not have independent valid bootstrap trust")
 	}
@@ -140,6 +135,9 @@ func verifyOpenBaoTransportAnchors(now time.Time, read func(string) ([]byte, err
 	leaf, err := OpenBaoServingCertificate(chain, issuerPEM, rootPEM, now)
 	if err != nil {
 		return err
+	}
+	if bytes.Equal(bootstrap.RawSubjectPublicKeyInfo, leaf.RawSubjectPublicKeyInfo) {
+		return errors.New("working and bootstrap OpenBao listeners must have distinct keys")
 	}
 	canonicalChain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
 	canonicalChain = append(canonicalChain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Raw})...)

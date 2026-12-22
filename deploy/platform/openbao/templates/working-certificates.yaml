@@ -3,7 +3,7 @@
 {{- $openbaoDNS := list "openbao" "openbao.prt-openbao.svc" "openbao.prt-openbao.svc.cluster.local" -}}
 {{- $roles := list
   (dict "name" "openbao-server" "secret" "tls-openbao-server" "authority" "openbao-server"
-    "port" 8215 "trustSecret" "openbao-tls" "trustKey" "ca.crt" "dns" $openbaoDNS "rotation" "Never")
+    "port" 8215 "trustSecret" "openbao-tls" "trustKey" "tls.crt" "dns" $openbaoDNS "rotation" "Never")
   (dict "name" "openbao-platform-to-kaname-postgres-client"
     "secret" "tls-openbao-platform-to-kaname-postgres-client" "authority" "kaname-postgres"
     "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"

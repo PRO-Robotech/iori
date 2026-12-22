@@ -6,6 +6,7 @@ package kindidentity
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -14,10 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const (
-	platformBootstrapDir = "/var/run/iori/openbao-bootstrap"
-	platformBootstrapCA  = platformBootstrapDir + "/ca.crt"
-)
+const platformBootstrapDir = "/var/run/iori/openbao-bootstrap"
 
 // ReconcileOpenBaoBootstrap owns initialisation and the first public PKI
 // publication. A controller restart checks the original storage and replays
@@ -42,16 +40,6 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 	}
 	defer api.client.CloseIdleConnections()
 
-	// Confirm the cert-manager object and the mounted public pair before
-	// allowing the first sys/init. No bootstrap Job or Secret GET is needed.
-	now := time.Now()
-	leaf, err := verifyBootstrapTLS(platformBootstrapDir, now)
-	if err != nil {
-		return err
-	}
-	if err := api.verifyBootstrapCertificate(ctx, leaf, now); err != nil {
-		return err
-	}
 	source, err := api.readPublicTrust(ctx, trustManagerPublicMap)
 	if err != nil {
 		return err
@@ -59,20 +47,33 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 	if err := requireTrustManagerProfile(source, profile); err != nil {
 		return err
 	}
-	var installedRoot string
+	var installedIssuer string
 	if source.Immutable {
 		if err := validateTrustManagerPKI(source, profile); err != nil {
 			return err
 		}
-		installedRoot = source.Data["root.crt"]
+		installedIssuer = source.Data["openbao-server.ca.crt"]
 	} else if len(source.Data) != 0 || source.Metadata.Annotations[trustManagerPKIUID] != "" ||
 		source.Metadata.Annotations[trustManagerPKIDigest] != "" {
 		return errors.New("unexpected contents in the reserved OpenBao public CA catalogue")
 	}
+	// Before sys/init the mounted leaf and its approved request are
+	// mandatory. A commissioned store can outlive the cert-manager SA or
+	// its old request. If that proof is unavailable, authorize only the
+	// working chain from the sealed catalogue, never the bootstrap pin.
+	leaf, proof, err := api.currentBootstrapPin(ctx, platformBootstrapDir+"/"+bootstrapPublicFile, time.Now())
+	if err != nil && installedIssuer == "" {
+		return err
+	}
 	if err := api.reconcilePlatformTrustBundles(ctx, profile); err != nil {
 		return err
 	}
-	bao, err := openBootstrapListener(platformLoginOrigin, platformBootstrapCA, installedRoot)
+	if leaf != nil {
+		if err := proof.confirm(ctx, api); err != nil {
+			return err
+		}
+	}
+	bao, err := openBootstrapListener(platformLoginOrigin, leaf, installedIssuer)
 	if err != nil {
 		return err
 	}
@@ -88,6 +89,9 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 	err = bao.start(ctx, api, func() (initialSetup, error) {
 		if source.Immutable {
 			return nil, errors.New("refusing to initialize storage behind an existing OpenBao public CA catalogue")
+		}
+		if err := proof.confirm(ctx, api); err != nil {
+			return nil, err
 		}
 		return platformInitialSetup(bao, api, profile, nativeJobs, metrics)
 	})
@@ -108,21 +112,79 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 	return api.publishPlatformLogin(ctx, pki, profile)
 }
 
-func openBootstrapListener(origin, caFile, installedRoot string) (baoClient, error) {
-	ca, err := readProjected(caFile)
+func (api *kubernetesAPI) currentBootstrapPin(ctx context.Context, path string, now time.Time) (*x509.Certificate, certificatePublicationProof, error) {
+	leaf, err := readBootstrapLeaf(path, now)
 	if err != nil {
-		return baoClient{}, errors.New("missing OpenBao bootstrap TLS trust root")
+		return nil, certificatePublicationProof{}, err
 	}
-	if installedRoot != "" {
-		ca = append(append(ca, '\n'), installedRoot...)
+	proof, err := api.verifyBootstrapCertificate(ctx, leaf, now)
+	if err != nil {
+		return nil, certificatePublicationProof{}, err
+	}
+	return leaf, proof, nil
+}
+
+func readBootstrapLeaf(path string, now time.Time) (*x509.Certificate, error) {
+	raw, err := readProjected(path)
+	if err != nil {
+		return nil, errors.New("missing projected OpenBao bootstrap server certificate")
+	}
+	return OpenBaoBootstrapCertificate(raw, now)
+}
+
+// The local restart hook and fresh bootstrap pin only the projected server.
+// A commissioned installation may already serve its working chain on :8200.
+// In that case trust only the sealed serving issuer for this second path.
+func openBootstrapListener(origin string, leaf *x509.Certificate, installedIssuer string) (baoClient, error) {
+	roots := x509.NewCertPool()
+	var issuer *x509.Certificate
+	if installedIssuer != "" {
+		if origin != platformLoginOrigin {
+			return baoClient{}, errors.New("OpenBao loopback requires the exact bootstrap certificate")
+		}
+		var err error
+		issuer, err = trustedKindCA(installedIssuer, "Iori Kind openbao-server CA", kindPKICATTL, 0, time.Now())
+		if err != nil {
+			return baoClient{}, err
+		}
+		roots.AddCert(issuer)
+	}
+	if leaf != nil {
+		roots.AddCert(leaf)
+	} else if issuer == nil {
+		return baoClient{}, errors.New("OpenBao bootstrap requires a verified certificate")
+	}
+	bao := openBaoListener(origin, roots)
+	transport := bao.http.Transport.(*http.Transport)
+	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		peers := state.PeerCertificates
+		if leaf != nil && len(peers) == 1 && peers[0].Equal(leaf) {
+			return nil
+		}
+		if issuer != nil && len(peers) == 2 && peers[1].Equal(issuer) && peers[0].CheckSignatureFrom(issuer) == nil {
+			return nil
+		}
+		return errors.New("unexpected OpenBao bootstrap TLS peer")
+	}
+	return bao, nil
+}
+
+func openPlatformListener() (baoClient, error) {
+	ca, err := readProjected(foundationRoleWriterCAFile)
+	if err != nil {
+		return baoClient{}, errors.New("missing OpenBao platform TLS trust root")
 	}
 	roots, err := openBaoCARoots(ca, time.Now())
 	if err != nil {
 		return baoClient{}, err
 	}
+	return openBaoListener(platformLoginOrigin, roots), nil
+}
+
+func openBaoListener(origin string, roots *x509.CertPool) baoClient {
 	client := newAPIClient(roots, OpenBaoServerName)
 	client.Timeout = 20 * time.Second
-	return baoClient{origin, client}, nil
+	return baoClient{origin, client}
 }
 
 // Establish a fresh TLS connection at most twice. The HTTP transport receives

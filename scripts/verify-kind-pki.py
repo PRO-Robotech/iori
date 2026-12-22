@@ -6,7 +6,7 @@
 import argparse
 import base64
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import http.client
 import json
@@ -25,8 +25,10 @@ from contextlib import contextmanager
 from urllib.parse import urlencode
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID, SignatureAlgorithmOID
 
 
 KIND = runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/iori/tests/accept_openbao_kind.py"))
@@ -43,8 +45,7 @@ SAN_FIELDS = (
     ("dnsNames", x509.DNSName), ("uris", x509.UniformResourceIdentifier),
     ("ipAddresses", x509.IPAddress), ("emailAddresses", x509.RFC822Name),
 )
-BOOTSTRAP = ("prt-openbao", "tls-openbao-bootstrap-ca")
-INITIAL_SERVER = ("prt-openbao", "tls-openbao-bootstrap-server")
+INITIAL_SERVER = ("prt-openbao", KIND["OPENBAO_BOOTSTRAP_CERTIFICATE"])
 TRUST_MANAGER = "trust-manager"
 TRUST_NAMESPACE = "prt-trust-manager"
 TRUST_SOURCE = "openbao-trust-source"
@@ -109,7 +110,7 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 47, "server": 23, "peer": 3, "signer": 13, "ca": 1}
+DATABASE_CERTIFICATE_ROLES = {"client": 47, "server": 23, "peer": 3, "signer": 13}
 NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=48, signer=14)
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
@@ -432,35 +433,66 @@ def verify_openbao_serving_ca(read, objects, public):
 def verify_issuer_connections(issuers, data):
     endpoint = "https://openbao.prt-openbao.svc.cluster.local"
     transport = base64.b64encode(data["openbao-server.ca.crt"].encode("ascii")).decode("ascii")
-    local = {
-        (MANAGED_ISSUER_NAMESPACE, "iori-kind-selfsigned"): {"selfSigned": {}},
-        (MANAGED_ISSUER_NAMESPACE, "iori-kind-openbao-ca"): {"ca": {"secretName": "iori-kind-openbao-ca"}},
-    }
+    bootstrap_issuer = (MANAGED_ISSUER_NAMESPACE, KIND["OPENBAO_BOOTSTRAP_ISSUER"])
     count = 0
     for address, issuer in sorted(issuers.items()):
         namespace, name = address
         spec = issuer["spec"]
-        if address in local:
-            require(spec == local[address], f"{namespace}/{name}: unexpected bootstrap Issuer")
+        if address == bootstrap_issuer:
+            require(spec == {"selfSigned": {}}, f"{namespace}/{name}: unexpected bootstrap Issuer")
             continue
-        # Only the OpenBao server renews over the bootstrap listener. Public
-        # CA references are local to prt-openbao. Other namespaces pin the PEM.
+        # Only the OpenBao server renews over the bootstrap listener and pins its TLS leaf.
+        # The other Vault Issuers use the OpenBao serving CA.
         trust = {"caBundle": transport}
-        port = 8200
+        server = f"{endpoint}:8200"
         if namespace == MANAGED_ISSUER_NAMESPACE:
-            serving = name == "bao-openbao-server"
-            port = 8215 if serving else 8200
-            secret = "openbao-tls" if serving else OPENBAO_SERVING_CA
-            trust = {"caBundleSecretRef": {"name": secret, "key": "ca.crt"}}
+            trust = {"caBundleSecretRef": {"name": OPENBAO_SERVING_CA, "key": "ca.crt"}}
+            if name == "bao-openbao-server":
+                server = KIND["OPENBAO_BOOTSTRAP_URL"]
+                trust = {"caBundleSecretRef": KIND["OPENBAO_BOOTSTRAP_TRUST"]}
         vault = spec.get("vault", {})
         auth = {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name, "serviceAccountRef": {"name": name}}}
         # The profile digest binds path and certificate subjects, including
         # on-demand database issuers that have no current Certificate.
         require(set(spec) == {"vault"} and "path" in vault and
-                vault == {"path": vault["path"], "server": f"{endpoint}:{port}", "auth": auth, **trust},
+                vault == {"path": vault["path"], "server": server, "auth": auth, **trust},
                 f"{namespace}/{name}: unexpected Vault Issuer transport or identity")
         count += 1
-    print(f"PASS {count} system Vault Issuer endpoints, CA bindings and Kubernetes identities")
+    print(f"PASS {count} system Vault Issuer endpoints, TLS trust bindings and Kubernetes identities")
+
+
+def bootstrap_server_certificate(pem):
+    name = INITIAL_SERVER[1]
+    leaf = single_pem_certificate(pem, name)
+    key = leaf.public_key()
+    require(isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1),
+            f"{name}: expected an ECDSA P-256 key")
+    expected_use = x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                                 data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                                 crl_sign=False, encipher_only=False, decipher_only=False)
+    constraints = extension(leaf, x509.BasicConstraints)
+    require(leaf.signature_algorithm_oid == SignatureAlgorithmOID.ECDSA_WITH_SHA256,
+            f"{name}: expected an ECDSA SHA-256 signature")
+    require(timedelta(0) < leaf.not_valid_after_utc - leaf.not_valid_before_utc <= timedelta(hours=2160),
+            f"{name}: bootstrap lifetime must be at most 90 days")
+    require(not any(ext.critical and isinstance(ext.value, x509.UnrecognizedExtension) for ext in leaf.extensions),
+            f"{name}: unrecognized critical extension")
+    require(constraints is not None and not constraints.ca and extension(leaf, x509.KeyUsage) == expected_use and
+            extension(leaf, x509.ExtendedKeyUsage) == x509.ExtendedKeyUsage([EKU.SERVER_AUTH]),
+            f"{name}: expected a non-CA certificate for TLS servers")
+    try:
+        leaf.verify_directly_issued_by(leaf)
+    except (InvalidSignature, ValueError) as error:
+        raise KIND["AcceptanceFailure"](f"{name}: expected a self-signed certificate") from error
+    return leaf
+
+
+def verify_openbao_bootstrap_secret(kube, leaf):
+    trust = KIND["OPENBAO_BOOTSTRAP_TRUST"]
+    pem = output(*kube, "get", "secret", trust["name"], "-n", INITIAL_SERVER[0],
+                 "-o", r"jsonpath={.data.tls\.crt}", timeout=40)
+    require(base64.b64decode(pem, validate=True) == leaf.public_bytes(Encoding.PEM),
+            f"{INITIAL_SERVER[0]}/{trust['name']}: {trust['key']} differs from the issued bootstrap certificate")
 
 
 def verify(objects, requests, public, managed=None):
@@ -479,11 +511,17 @@ def verify(objects, requests, public, managed=None):
     leaves, authorities, key_set, count = {}, {}, {public_key(root)}, Counter()
     for (ns, name), cert in sorted(certs.items()):
         spec = cert["spec"]
+        bootstrap = (ns, name) == INITIAL_SERVER
         req = signed[cert["metadata"]["uid"], int(cert["status"]["revision"])]
         require(req["metadata"]["namespace"] == ns and req["spec"]["issuerRef"]["name"] == spec["issuerRef"]["name"],
                 "certificate request belongs to another issuer")
         csr = x509.load_pem_x509_csr(base64.b64decode(req["spec"]["request"], validate=True))
-        leaf = x509.load_pem_x509_certificates(base64.b64decode(req["status"]["certificate"], validate=True))[0]
+        pem = base64.b64decode(req["status"]["certificate"], validate=True)
+        if bootstrap:
+            require(req["spec"]["issuerRef"] == spec["issuerRef"], "unexpected OpenBao bootstrap request Issuer")
+            leaf = bootstrap_server_certificate(pem)
+        else:
+            leaf = x509.load_pem_x509_certificates(pem)[0]
         require(csr.is_signature_valid and public_key(csr) == public_key(leaf), "invalid CSR or key mismatch")
         require(leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc, "leaf is outside validity period")
         check_names(csr, spec)
@@ -495,7 +533,7 @@ def verify(objects, requests, public, managed=None):
         require(name.endswith("-" + role), "certificate name conflicts with actual key usage")
         leaves[ns, name] = leaf
         count[role] += 1
-        if (ns, name) not in (BOOTSTRAP, INITIAL_SERVER):
+        if not bootstrap:
             vault = issuers[ns, spec["issuerRef"]["name"]]["spec"]["vault"]
             mount, operation, subject = vault["path"].split("/")
             require(mount.startswith("pki-") and operation == "sign" and
@@ -506,13 +544,11 @@ def verify(objects, requests, public, managed=None):
             leaf.verify_directly_issued_by(issuer)
             authorities[mount] = public_key(issuer)
         print(ns, name, role, spec["secretName"])
-    current_ca(leaves[BOOTSTRAP], leaves[BOOTSTRAP], now)
-    leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 23 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
     require(count == NATIVE_JOB_CERTIFICATE_ROLES, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
-          f"{len(leaves) - 2} OpenBao leaves and 2 bootstrap certificates")
+          f"{len(leaves) - 1} OpenBao leaves and 1 self-signed bootstrap server")
     return leaves, root
 
 
@@ -626,14 +662,14 @@ def verify_trust_manager_webhook(kube, read, objects, requests, public, leaves):
     print("PASS trust-manager Ready Issuer and Certificate, validating webhook CA and live Service TLS")
 
 
-def probe(kube, leaves, root, ns, name, remote, path, status):
+def probe(kube, root, leaf, ns, name, remote, path, status):
     context = ssl.create_default_context(cadata=root.public_bytes(Encoding.PEM).decode("ascii"))
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     dns = f"{name}.{ns}.svc.cluster.local"
     with KIND["port_forward"](kube, ns, "svc/" + name, remote) as port:
         with socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
                 context.wrap_socket(tcp, server_hostname=dns) as conn:
-            require(conn.getpeercert(binary_form=True) == leaves[ns, f"tls-{name}-server"].public_bytes(Encoding.DER),
+            require(conn.getpeercert(binary_form=True) == leaf.public_bytes(Encoding.DER),
                     "service presented a different certificate")
             conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii"))
             response = http.client.HTTPResponse(conn)
@@ -644,7 +680,7 @@ def probe(kube, leaves, root, ns, name, remote, path, status):
             if name == "openbao":
                 health = json.loads(response.read(65536))
                 require(health["initialized"] and not health["sealed"] and not health["standby"], "OpenBao not active")
-            print("PASS", dns, conn.version(), path, status)
+            print("PASS", f"{dns}:{remote}", conn.version(), path, status)
 
 
 def ready_pod_names(read, component, expected):
@@ -1015,11 +1051,15 @@ def main():
         print(f"PASS {len(managed)} managed HTTPS Issuer and Certificate bindings")
     else:
         leaves, root = verify(objects, requests, public)
+    KIND["verify_openbao_bootstrap_ca_absent"](kube)
+    bootstrap = leaves[INITIAL_SERVER]
+    verify_openbao_bootstrap_secret(kube, bootstrap)
     verify_openbao_serving_ca(read, objects, public)
     verify_trust_manager_webhook(kube, read, objects, requests, public, leaves)
-    probe(kube, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
+    probe(kube, root, leaves["prt-openbao", "tls-openbao-server"], "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
+    probe(kube, bootstrap, bootstrap, "prt-openbao", "openbao", 8215, "/v1/sys/health", 200)
     for path, status in (("/readyz", 200), ("/v2/_catalog", 401), ("/v2/", 401)):
-        probe(kube, leaves, root, "prt-zot", "zot", 5000, path, status)
+        probe(kube, root, leaves["prt-zot", "tls-zot-server"], "prt-zot", "zot", 5000, path, status)
     verify_iori_listeners(kube, read, leaves, root)
     verify_native_admission_bundles(read, root)
     verify_managed_issuer_client(read, leaves)

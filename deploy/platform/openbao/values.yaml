@@ -118,6 +118,9 @@ openbao:
         secret:
           secretName: openbao-tls
           defaultMode: 288
+          items:
+            - {key: tls.crt, path: tls.crt}
+            - {key: tls.key, path: tls.key}
       - name: openbao-issued
         secret:
           secretName: tls-openbao-server

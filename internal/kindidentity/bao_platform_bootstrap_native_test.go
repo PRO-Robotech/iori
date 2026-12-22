@@ -6,6 +6,10 @@ package kindidentity
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -25,16 +29,18 @@ func TestOpenBaoPlatformBootstrapOnPersistentStorage(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	bao, start := persistentOpenBaoFixture(t, ctx, binary)
-	defer bao.http.CloseIdleConnections()
-	stop := start()
+	dir := t.TempDir()
+	start := persistentOpenBaoFixture(t, ctx, binary, dir)
+	certFile := filepath.Join(dir, "tls.crt")
+	bao, stop := start()
+	defer func() { bao.http.CloseIdleConnections() }()
 	defer func() { stop() }()
 
 	f, _, kube := newShamirFixture(t)
 	f.mu.Lock()
 	f.nativeStorage = &bao
 	f.mu.Unlock()
-	if err := bao.restore(ctx, t.TempDir()); err != nil {
+	if err := postStartWithProjection(ctx, bao.origin, certFile, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	var firstRoot string
@@ -64,14 +70,33 @@ func TestOpenBaoPlatformBootstrapOnPersistentStorage(t *testing.T) {
 	firstRoot = ""
 	stop()
 	bao.http.CloseIdleConnections()
-	stop = start()
+	old := bao
+	renewed, shutdown := start()
+	stop = shutdown
+	f.mu.Lock()
+	bao = renewed
+	f.mu.Unlock()
 	unrequested := unusedBootstrap(t)
 	if err := bao.start(ctx, kube, unrequested); err == nil || !strings.Contains(err.Error(), "waiting for the local OpenBao restart hook") {
 		t.Fatal("remote controller did not defer existing-storage unseal to the local hook")
 	}
 	f.checkUnsealState(t, []string{"GET", "PATCH", "GET", "GET"}, true)
+	// The new client has reached the same live storage. The old leaf alone
+	// must no longer authenticate this endpoint, even with identical DNS.
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, old.origin+"/v1/sys/seal-status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := old.http.Do(request)
+	if response != nil {
+		response.Body.Close()
+	}
+	var verification *tls.CertificateVerificationError
+	if !errors.As(err, &verification) {
+		t.Fatalf("expected TLS rejection of an obsolete bootstrap pin after restart, got %v", err)
+	}
 	kubernetesRequests := f.kubernetesRequestCount()
-	if err := bao.restore(ctx, projection); err != nil {
+	if err := postStartWithProjection(ctx, bao.origin, certFile, projection); err != nil {
 		t.Fatal(err)
 	}
 	if f.kubernetesRequestCount() != kubernetesRequests {
@@ -96,9 +121,8 @@ func TestOpenBaoPlatformBootstrapOnPersistentStorage(t *testing.T) {
 	}
 }
 
-func persistentOpenBaoFixture(t *testing.T, ctx context.Context, binary string) (baoClient, func() func()) {
+func persistentOpenBaoFixture(t *testing.T, ctx context.Context, binary, dir string) func() (baoClient, func()) {
 	t.Helper()
-	dir := t.TempDir()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -106,11 +130,48 @@ func persistentOpenBaoFixture(t *testing.T, ctx context.Context, binary string) 
 	address := listener.Addr().String()
 	_ = listener.Close()
 	config := filepath.Join(dir, "server.hcl")
-	hcl := fmt.Sprintf("disable_mlock = true\napi_addr = \"http://%s\"\nstorage \"pebbledb\" {\n path = %q\n}\nlistener \"tcp\" {\n address = %q\n tls_disable = true\n}\n", address, filepath.Join(dir, "storage"), address)
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	hcl := fmt.Sprintf(`disable_mlock = true
+api_addr = "https://%s"
+storage "pebbledb" {
+  path = %q
+}
+listener "tcp" {
+  address = %q
+  tls_cert_file = %q
+  tls_key_file = %q
+  tls_min_version = "tls12"
+}
+`, address, filepath.Join(dir, "storage"), address, certFile, keyFile)
 	if err := os.WriteFile(config, []byte(hcl), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return baoClient{"http://" + address, &http.Client{Timeout: time.Second, Transport: &http.Transport{}}}, func() func() {
+	return func() (baoClient, func()) {
+		t.Helper()
+		key := kindPKITestKey(t)
+		now := time.Now()
+		issued := bootstrapTestLeaf(t, key, now, nil)
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(der)
+		encoded := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+		defer clear(encoded)
+		if err := os.WriteFile(certFile, []byte(kindPKIPublicPEM(issued)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyFile, encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+		pin, err := readBootstrapLeaf(certFile, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := openBootstrapListener("https://"+address, pin, "")
+		if err != nil {
+			t.Fatal(err)
+		}
 		serverCtx, shutdown := context.WithCancel(ctx)
 		cmd := exec.CommandContext(serverCtx, binary, "server", "-config="+config)
 		cmd.Dir = dir
@@ -119,7 +180,7 @@ func persistentOpenBaoFixture(t *testing.T, ctx context.Context, binary string) 
 			shutdown()
 			t.Fatal(err)
 		}
-		return func() {
+		return client, func() {
 			if cmd.Process.Signal(os.Interrupt) != nil {
 				shutdown()
 			}

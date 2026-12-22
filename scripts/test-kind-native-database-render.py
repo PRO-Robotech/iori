@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import NamedTemporaryFile
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -589,7 +590,12 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             "capture.json": capture["data"]["capture.json"], "capture-cnpg.json": capture["data"]["cnpg.json"],
             "proxy-cnpg.json": proxy["cnpg.json"], "capture.ed25519": controller_material["capture.ed25519"], **public,
         }.items():
-            (directory / name).write_text(data)
+            # The production reader refuses group-writable material. A fresh
+            # 0600 inode also prevents a previous fixture's mode leaking in.
+            with NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False) as output:
+                output.write(data)
+            Path(output.name).replace(directory / name)
+            self.assertEqual((directory / name).stat().st_mode & 0o777, 0o600)
         # Load the exact guard and controller configuration through production
         # decoders on every render, even outside the extended PostgreSQL suite.
         result = subprocess.run([

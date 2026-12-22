@@ -29,10 +29,8 @@ func TestOpenBaoServingTLSHandoff(t *testing.T) {
 	active := filepath.Join(t.TempDir(), "tls.pem")
 	root, rootKey := tlsFixtureCA(t, "Iori Kind Root CA", 1, 1, now.Add(-time.Hour), 365*24*time.Hour, nil, nil)
 	issuer, issuerKey := tlsFixtureCA(t, "Iori Kind openbao-server CA", 2, 0, now.Add(-30*time.Minute), 90*24*time.Hour, root, rootKey)
-	bootstrapCA, bootstrapCAKey := tlsFixtureCA(t, "Independent fixture bootstrap CA", 3, 0, now.Add(-time.Hour), 48*time.Hour, nil, nil)
 	bootstrapKey, servingKey := tlsFixtureKey(t), tlsFixtureKey(t)
-	bootLeaf := tlsFixtureLeaf(t, 4, now.Add(-time.Minute), bootstrapCA, bootstrapCAKey, bootstrapKey)
-	tlsFixtureWrite(t, bootstrap, "ca.crt", certPEM(bootstrapCA))
+	bootLeaf := tlsFixtureBootstrapLeaf(t, 4, now.Add(-time.Minute), bootstrapKey)
 	tlsFixtureWrite(t, bootstrap, "tls.crt", certPEM(bootLeaf))
 	tlsFixtureWrite(t, bootstrap, "tls.key", keyPEM(t, bootstrapKey))
 	tlsFixtureWrite(t, trust, rootFile, certPEM(root))
@@ -99,6 +97,48 @@ func TestOpenBaoServingTLSHandoff(t *testing.T) {
 	assertActiveLeaf(t, restarted, bootLeaf)
 }
 
+func TestBootstrapRotationBeforeCommissioningAndNoWorkingDowngrade(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	bootstrap, issued, trust := t.TempDir(), t.TempDir(), t.TempDir()
+	active := filepath.Join(t.TempDir(), "tls.pem")
+	firstKey, nextKey := tlsFixtureKey(t), tlsFixtureKey(t)
+	first := tlsFixtureBootstrapLeaf(t, 10, now.Add(-time.Minute), firstKey)
+	tlsFixtureWrite(t, bootstrap, "tls.crt", certPEM(first))
+	tlsFixtureWrite(t, bootstrap, "tls.key", keyPEM(t, firstKey))
+	if err := prepare(bootstrap, issued, trust, active, now); err != nil {
+		t.Fatal(err)
+	}
+	assertActiveLeaf(t, active, first)
+	next := tlsFixtureBootstrapLeaf(t, 11, now.Add(-time.Minute), nextKey)
+	tlsFixtureWrite(t, bootstrap, "tls.crt", certPEM(next))
+	if err := refreshActive(bootstrap, issued, trust, active, now); err == nil {
+		t.Fatal("staged a mixed bootstrap projection")
+	}
+	assertActiveLeaf(t, active, first)
+	tlsFixtureWrite(t, bootstrap, "tls.key", keyPEM(t, nextKey))
+	if err := refreshActive(bootstrap, issued, trust, active, now); err != nil {
+		t.Fatal(err)
+	}
+	assertActiveLeaf(t, active, next)
+	root, rootKey := tlsFixtureCA(t, "Iori Kind Root CA", 12, 1, now.Add(-time.Hour), 365*24*time.Hour, nil, nil)
+	issuer, issuerKey := tlsFixtureCA(t, "Iori Kind openbao-server CA", 13, 0, now.Add(-30*time.Minute), 90*24*time.Hour, root, rootKey)
+	tlsFixtureWrite(t, trust, rootFile, certPEM(root))
+	tlsFixtureWrite(t, trust, issuerFile, certPEM(issuer))
+	workingKey := tlsFixtureKey(t)
+	working := tlsFixtureLeaf(t, 14, now.Add(-time.Minute), issuer, issuerKey, workingKey)
+	tlsFixtureWrite(t, issued, "tls.crt", certPEM(working))
+	tlsFixtureWrite(t, issued, "tls.key", keyPEM(t, workingKey))
+	if err := refreshActive(bootstrap, issued, trust, active, now); err != nil {
+		t.Fatal(err)
+	}
+	assertActiveLeaf(t, active, working)
+	tlsFixtureWrite(t, issued, "tls.key", keyPEM(t, nextKey))
+	if err := refreshActive(bootstrap, issued, trust, active, now); err == nil {
+		t.Fatal("working TLS failure was hidden by a bootstrap downgrade")
+	}
+	assertActiveLeaf(t, active, working)
+}
+
 func tlsFixtureKey(t *testing.T) *ecdsa.PrivateKey {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -131,6 +171,21 @@ func tlsFixtureLeaf(t *testing.T, serial int64, start time.Time, parent *x509.Ce
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	return tlsFixtureCert(t, template, parent, signer, key)
+}
+
+func tlsFixtureBootstrapLeaf(t *testing.T, serial int64, start time.Time, key *ecdsa.PrivateKey) *x509.Certificate {
+	t.Helper()
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: kindidentity.OpenBaoServerName},
+		NotBefore:             start,
+		NotAfter:              start.Add(24 * time.Hour),
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"openbao", "openbao.prt-openbao.svc", kindidentity.OpenBaoServerName},
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	return tlsFixtureCert(t, template, template, key, key)
 }
 
 func tlsFixtureCert(t *testing.T, template, parent *x509.Certificate, signer, key *ecdsa.PrivateKey) *x509.Certificate {

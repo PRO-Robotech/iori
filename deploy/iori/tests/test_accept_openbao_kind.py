@@ -51,16 +51,19 @@ def installed_profile():
                 usages.append("client auth")
             vault = {"path": f"pki-{cert['authority']}/sign/{role}", "auth": {"kubernetes": {
                 "mountPath": "/v1/auth/k8s-kind", "role": issuer, "serviceAccountRef": {"name": issuer}}}}
+            if (ns, role) == ("prt-openbao", "openbao-server"):
+                vault.update(server="https://openbao.prt-openbao.svc.cluster.local:8215",
+                             caBundleSecretRef={"name": "openbao-tls", "key": "tls.crt"})
             names = {k: cert[k] for k in ("commonName", "dnsNames", "ipAddresses", "uris") if k in cert}
             target = "prt-openbao" if ns == "prt-iori" and role in ("iori-oauth-mint", "kaname-internal") else ns
             add(target, issuer, {"vault": vault}, name, secretName=secret, usages=usages, **names)
     listener = bootstrap["prt-openbao"]["listeners"]["openbao"]
-    add("prt-openbao", "iori-kind-selfsigned", {"selfSigned": {}}, "tls-openbao-bootstrap-ca",
-        commonName="openbao-ca", isCA=True, secretName="iori-kind-openbao-ca",
-        usages=["cert sign", "crl sign", "server auth"])
-    add("prt-openbao", "iori-kind-" + listener["issuer"], {"ca": {"secretName": "iori-kind-openbao-ca"}},
+    add("prt-openbao", "iori-kind-selfsigned", {"selfSigned": {}},
         "tls-openbao-bootstrap-server", commonName=listener["commonName"], dnsNames=listener["dns"],
-        secretName=listener["secretName"], usages=["digital signature", "server auth"])
+        secretName=listener["secretName"], usages=["digital signature", "server auth"],
+        duration="2160h", renewBefore="360h",
+        privateKey={"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256, "rotationPolicy": "Always"})
+    items[-1]["spec"]["issuerRef"].update(kind="Issuer", group="cert-manager.io")
     dns = "trust-manager.prt-trust-manager.svc"
     add("prt-trust-manager", "trust-manager", {"selfSigned": {}}, "trust-manager",
         commonName=dns, dnsNames=[dns], secretName="trust-manager-tls", privateKey={"rotationPolicy": "Always"},
@@ -383,10 +386,10 @@ class CertificateInventoryTest(unittest.TestCase):
     def setUp(self):
         self.items = installed_profile()
 
-    def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
+    def test_system_inventory_has_only_the_expected_openbao_certificates(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 58)
+        self.assertEqual(len(leaves), 57)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 27)
         self.assertTrue({obj["metadata"]["name"] for obj in leaves}.isdisjoint(acceptance.VAULT_PROJECTION_RETIRED_SECRETS))
         publisher, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-application-publisher-client"]
@@ -396,7 +399,7 @@ class CertificateInventoryTest(unittest.TestCase):
         self.assertFalse(any(obj["metadata"]["name"] in {"tls-application-publisher-server",
                                                         "tls-iori-api-to-application-publisher-client"} for obj in leaves))
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 10)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 7)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 6)
         reader, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-openbao-platform-to-kaname-postgres-client"]
         self.assertEqual(reader["metadata"]["namespace"], "prt-openbao")
         self.assertEqual(reader["spec"]["commonName"], "kaname_publication_reader")
@@ -408,6 +411,67 @@ class CertificateInventoryTest(unittest.TestCase):
         self.assertEqual(leaf["spec"]["usages"], ["digital signature", "client auth"])
         self.assertNotIn("dnsNames", leaf["spec"])
         self.assertEqual(leaf["spec"]["uris"], ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"])
+
+    def test_bootstrap_server_requires_the_pinned_identity_key_and_renewal_policy(self):
+        leaf, = [obj for obj in self.items if obj["metadata"]["name"] == "tls-openbao-bootstrap-server"]
+        spec = leaf["spec"]
+        for changes in (
+            {"issuerRef": {**spec["issuerRef"], "name": "iori-kind-openbao-ca"}},
+            {"issuerRef": {**spec["issuerRef"], "kind": "ClusterIssuer"}},
+            {"secretName": "other-tls"},
+            {"commonName": "openbao.foreign.svc.cluster.local"},
+            {"dnsNames": [*spec["dnsNames"], "foreign.svc"]},
+            {"dnsNames": [*spec["dnsNames"][:-1], spec["dnsNames"][0]]},
+            {"otherNames": [{"oid": "1.2.3.4", "utf8Value": "foreign"}]},
+            {"usages": [*spec["usages"], "client auth"]},
+            {"isCA": True},
+            {"duration": "8760h"},
+            {"renewBefore": "720h"},
+            {"renewBeforePercentage": 90},
+            *({"privateKey": {**spec["privateKey"], field: value}}
+              for field, value in (("algorithm", "RSA"), ("encoding", "PKCS1"), ("size", 384),
+                                   ("rotationPolicy", "Never"))),
+        ):
+            with self.subTest(changes=changes), patch.dict(spec, changes), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(self.items)
+
+    def test_rejects_an_extra_bootstrap_ca_or_an_alternate_trust_reference(self):
+        issuer, = [obj for obj in self.items if obj["metadata"]["name"] == "iori-kind-selfsigned"]
+        vault_issuer, = [obj for obj in self.items if obj["metadata"]["name"] == "bao-openbao-server"]
+        with patch.dict(issuer["spec"], {"ca": {"secretName": "another-ca"}}), \
+                self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected OpenBao bootstrap Issuer"):
+            acceptance.verify_installed_certificates(self.items)
+
+        retired = deepcopy(issuer)
+        retired["metadata"]["name"] = "iori-kind-openbao-ca"
+        retired["spec"] = {"ca": {"secretName": "iori-kind-openbao-ca"}}
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "issuer inventory"):
+            acceptance.verify_installed_certificates([*self.items, retired])
+        ca = deepcopy(issuer)
+        ca["metadata"]["name"] = "tls-openbao-bootstrap-ca"
+        ca.update(kind="Certificate", spec={"isCA": True})
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected certificate authority"):
+            acceptance.verify_installed_certificates([*self.items, retired, ca])
+
+        for changes in (
+            {"caBundleSecretRef": {"name": "openbao-tls", "key": "ca.crt"}},
+            {"caBundleSecretRef": {"name": "another-tls", "key": "tls.crt"}},
+            {"caBundle": "Zm9yZWlnbg=="},
+            {"server": "https://openbao.prt-openbao.svc.cluster.local:8200"},
+        ):
+            with self.subTest(changes=changes), patch.dict(vault_issuer["spec"]["vault"], changes), \
+                    self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected OpenBao bootstrap Vault trust"):
+                acceptance.verify_installed_certificates(self.items)
+
+    def test_the_retired_bootstrap_ca_secret_must_be_absent(self):
+        kube = ("kubectl", "--context", "kind-example")
+        with patch.object(acceptance, "output", return_value=b"") as read:
+            acceptance.verify_openbao_bootstrap_ca_absent(kube)
+        read.assert_called_once_with(*kube, "get", "secret", "iori-kind-openbao-ca", "-n", "prt-openbao",
+                                     "--ignore-not-found", "-o", "name")
+        with patch.object(acceptance, "output", return_value=b"secret/iori-kind-openbao-ca\n"), \
+                self.assertRaisesRegex(acceptance.AcceptanceFailure, "retired bootstrap CA Secret"):
+            acceptance.verify_openbao_bootstrap_ca_absent(kube)
 
     def test_withdrawal_signers_belong_to_the_two_distinct_authorities(self):
         system = acceptance.verify_installed_certificates(self.items)
@@ -7108,7 +7172,7 @@ class AcceptanceInputTest(unittest.TestCase):
         checks = Mock()
         checks.admin.return_value = ("a" * 40, "sha256:" + "b" * 64)
         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
-                                     b'{"items":[]}',
+                                     b'{"items":[]}', b"",
                                      *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
         checks.forward.side_effect = [nullcontext(port) for port in (1234, acceptance.CALLBACK_PORT, 443, 9096)]
         with (
@@ -7136,6 +7200,8 @@ class AcceptanceInputTest(unittest.TestCase):
             call.carrier(runner.read_kube, Path("/fixture")),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([], database=True),
+            call.output(*kubectl, "get", "secret", "iori-kind-openbao-ca", "-n", "prt-openbao",
+                        "--ignore-not-found", "-o", "name"),
             call.public_gateway(runner),
             call.admission(runner),
             call.issuer_admission(runner),

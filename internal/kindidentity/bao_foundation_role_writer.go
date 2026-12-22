@@ -21,7 +21,7 @@ type foundationRoleCreator func(context.Context, string, map[string]string) erro
 func newPlatformFoundationRoleWriter(profile kindPKIProfile) foundationRoleCreator {
 	return platformFoundationRoleWriter(profile, foundationRoleWriterTokenFile,
 		os.Getenv("IORI_CONTROLLER_POD_NAME"), os.Getenv("IORI_CONTROLLER_POD_UID"), func() (baoClient, error) {
-			return openBootstrapListener(platformLoginOrigin, foundationRoleWriterCAFile, "")
+			return openPlatformListener()
 		})
 }
 

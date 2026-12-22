@@ -7,17 +7,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
-	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 )
 
 const (
 	bootstrapCertificateName = "tls-openbao-bootstrap-server"
 	bootstrapCertificatePath = "/apis/cert-manager.io/v1/namespaces/prt-openbao/certificates/" + bootstrapCertificateName
+	bootstrapPublicFile      = "bootstrap-server.crt"
 )
 
 var bootstrapDNS = []string{"openbao", "openbao.prt-openbao.svc", OpenBaoServerName}
@@ -30,22 +31,6 @@ func (f projectedFiles) wipe() {
 	}
 }
 
-func readCertificate(dir, role string, now time.Time) (*x509.Certificate, error) {
-	raw, err := readProjected(filepath.Join(dir, role+".crt"))
-	if err != nil {
-		return nil, fmt.Errorf("missing %s certificate", role)
-	}
-	block, rest := pem.Decode(raw)
-	if !bytes.HasPrefix(raw, []byte("-----BEGIN CERTIFICATE-----")) || block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, fmt.Errorf("invalid %s certificate encoding", role)
-	}
-	c, err := x509.ParseCertificate(block.Bytes)
-	if err != nil || now.Before(c.NotBefore) || !now.Before(c.NotAfter) {
-		return nil, fmt.Errorf("invalid or expired %s certificate", role)
-	}
-	return c, nil
-}
-
 type projectionSecret struct {
 	APIVersion string         `json:"apiVersion"`
 	Kind       string         `json:"kind"`
@@ -55,95 +40,95 @@ type projectionSecret struct {
 	Data       projectedFiles `json:"data,omitempty"`
 }
 
-type bootstrapCertificate struct {
-	APIVersion string `json:"apiVersion"`
-	Kind       string `json:"kind"`
-	Metadata   struct {
-		configMetadata
-		Generation int64 `json:"generation"`
-	} `json:"metadata"`
-	Spec struct {
-		SecretName string   `json:"secretName"`
-		CommonName string   `json:"commonName"`
-		DNSNames   []string `json:"dnsNames"`
-		IsCA       bool     `json:"isCA"`
-		Usages     []string `json:"usages"`
-		IssuerRef  struct {
-			Name  string `json:"name"`
-			Group string `json:"group"`
-			Kind  string `json:"kind"`
-		} `json:"issuerRef"`
-	} `json:"spec"`
-	Status struct {
-		NotBefore  time.Time `json:"notBefore"`
-		NotAfter   time.Time `json:"notAfter"`
-		Conditions []struct {
-			Type               string `json:"type"`
-			Status             string `json:"status"`
-			ObservedGeneration int64  `json:"observedGeneration"`
-		} `json:"conditions"`
-	} `json:"status"`
-}
-
-func (api *kubernetesAPI) verifyBootstrapCertificate(ctx context.Context, leaf *x509.Certificate, now time.Time) error {
-	var cert bootstrapCertificate
-	if err := api.get(ctx, bootstrapCertificatePath, &cert); err != nil {
-		return err
-	}
-	m, spec := cert.Metadata, cert.Spec
-	if cert.APIVersion != "cert-manager.io/v1" || cert.Kind != "Certificate" ||
-		m.Name != bootstrapCertificateName || m.Namespace != openBaoNamespace ||
-		m.UID == "" || m.ResourceVersion == "" || m.Generation < 1 || m.DeletionTimestamp != nil ||
-		len(m.OwnerReferences) != 0 || m.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
-		m.Annotations["meta.helm.sh/release-name"] != "openbao" || m.Annotations["meta.helm.sh/release-namespace"] != openBaoNamespace ||
-		spec.SecretName != "openbao-tls" || spec.CommonName != OpenBaoServerName || spec.IsCA ||
-		!slices.Equal(sortedCopy(spec.DNSNames), sortedCopy(bootstrapDNS)) ||
-		!slices.Equal(sortedCopy(spec.Usages), []string{"digital signature", "server auth"}) ||
-		spec.IssuerRef.Name != "iori-kind-openbao-ca" || spec.IssuerRef.Kind != "Issuer" || spec.IssuerRef.Group != "cert-manager.io" {
-		return errors.New("unexpected OpenBao bootstrap Certificate identity or profile")
-	}
-	for _, condition := range cert.Status.Conditions {
-		if condition.Type == "Ready" && condition.Status == "True" && condition.ObservedGeneration == m.Generation &&
-			!now.Before(cert.Status.NotBefore) && now.Before(cert.Status.NotAfter) &&
-			cert.Status.NotBefore.Equal(leaf.NotBefore) && cert.Status.NotAfter.Equal(leaf.NotAfter) {
-			return nil
-		}
-	}
-	return errors.New("OpenBao bootstrap Certificate is not Ready at its current generation for the mounted leaf")
-}
-
 func sortedCopy(values []string) []string {
 	result := slices.Clone(values)
 	slices.Sort(result)
 	return result
 }
 
-func verifyBootstrapTLS(dir string, now time.Time) (*x509.Certificate, error) {
-	ca, err := readCertificate(dir, "bootstrap-issuer", now)
+// OpenBaoBootstrapCertificate accepts a single self-signed server leaf from
+// the cert-manager projection. Only that exact certificate can be a TLS pin.
+// It has no signing authority and never enters the system trust catalogue.
+func OpenBaoBootstrapCertificate(raw []byte, now time.Time) (*x509.Certificate, error) {
+	invalid := errors.New("invalid OpenBao bootstrap server certificate")
+	block, rest := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+		len(rest) != 0 || !bytes.Equal(raw, pem.EncodeToMemory(block)) {
+		return nil, invalid
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || cert.IsCA || !cert.BasicConstraintsValid ||
+		cert.SignatureAlgorithm != x509.ECDSAWithSHA256 || !kindPKIP256(cert.PublicKey) ||
+		cert.KeyUsage != x509.KeyUsageDigitalSignature || !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) ||
+		len(cert.UnknownExtKeyUsage) != 0 || len(cert.UnhandledCriticalExtensions) != 0 ||
+		!kindPKISubject(cert.RawSubject, OpenBaoServerName) || !bytes.Equal(cert.RawIssuer, cert.RawSubject) ||
+		!exactKindSANs(cert, kindPKIRole{dns: bootstrapDNS}) ||
+		now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) || cert.NotAfter.Sub(cert.NotBefore) > 2160*time.Hour ||
+		cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) != nil {
+		return nil, invalid
+	}
+	return cert, nil
+}
+
+// Match the mounted public leaf to the current issued revision. A second
+// self-signed server with identical names and timestamps must not pass.
+func (api *kubernetesAPI) verifyBootstrapCertificate(ctx context.Context, leaf *x509.Certificate, now time.Time) (certificatePublicationProof, error) {
+	var empty certificatePublicationProof
+	resource := certificatePublicationResource{bootstrapCertificatePath, "Certificate", bootstrapCertificateName, openBaoNamespace}
+	cert, err := api.readPublicationCertificateObject(ctx, resource)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
-	if !ca.IsCA || ca.Subject.CommonName != "openbao-ca" || ca.CheckSignatureFrom(ca) != nil ||
-		ca.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return nil, errors.New("invalid OpenBao bootstrap authority")
-	}
-	server, err := readCertificate(dir, "bootstrap-server", now)
-	if err != nil {
-		return nil, err
-	}
-	if server.IsCA || !slices.Contains(server.ExtKeyUsage, x509.ExtKeyUsageServerAuth) ||
-		bytes.Equal(server.RawSubjectPublicKeyInfo, ca.RawSubjectPublicKeyInfo) {
-		return nil, errors.New("invalid OpenBao bootstrap server certificate")
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	for _, name := range bootstrapDNS {
-		chains, err := server.Verify(x509.VerifyOptions{
-			Roots: roots, CurrentTime: now, DNSName: name, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		})
-		if err != nil || len(chains) != 1 || len(chains[0]) != 2 {
-			return nil, errors.New("OpenBao listener certificate does not match the bootstrap authority and service names")
+	var spec struct {
+		SecretName, CommonName, Duration, RenewBefore string
+		DNSNames, Usages                              []string
+		IsCA                                          bool
+		IssuerRef                                     certificatePublicationIssuer
+		PrivateKey                                    struct {
+			Algorithm, Encoding, RotationPolicy string
+			Size                                int
 		}
 	}
-	return server, nil
+	issuer := certificatePublicationIssuer{Name: "iori-kind-selfsigned", Kind: "Issuer", Group: "cert-manager.io"}
+	m := cert.Metadata
+	if m.Generation < 1 || len(m.OwnerReferences) != 0 || m.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
+		m.Annotations[releaseOwner] != "openbao" || m.Annotations["meta.helm.sh/release-namespace"] != openBaoNamespace ||
+		json.Unmarshal(cert.Spec, &spec) != nil || spec.SecretName != "openbao-tls" || spec.CommonName != OpenBaoServerName || spec.IsCA ||
+		spec.IssuerRef != issuer || (spec.Duration != "2160h" && spec.Duration != "2160h0m0s") ||
+		(spec.RenewBefore != "360h" && spec.RenewBefore != "360h0m0s") ||
+		spec.PrivateKey.Algorithm != "ECDSA" || spec.PrivateKey.Size != 256 || spec.PrivateKey.Encoding != "PKCS8" ||
+		spec.PrivateKey.RotationPolicy != "Always" || !slices.Equal(sortedCopy(spec.DNSNames), bootstrapDNS) ||
+		!slices.Equal(sortedCopy(spec.Usages), []string{"digital signature", "server auth"}) {
+		return empty, errors.New("unexpected OpenBao bootstrap Certificate ownership or profile")
+	}
+	var status struct {
+		Revision            int64
+		NotBefore, NotAfter time.Time
+		Conditions          []certificatePublicationCondition
+	}
+	if json.Unmarshal(cert.Status, &status) != nil || status.Revision < 1 || !readyPublicationCertificate(status.Conditions, m.Generation) ||
+		now.Before(status.NotBefore) || !now.Before(status.NotAfter) ||
+		!status.NotBefore.Equal(leaf.NotBefore) || !status.NotAfter.Equal(leaf.NotAfter) {
+		return empty, errors.New("OpenBao bootstrap Certificate is not ready for the projected revision")
+	}
+	writer, err := readDatabasePhysicalServiceAccount(ctx, *api, certificatePublicationWriterNamespace, certificatePublicationWriter)
+	if err != nil {
+		return empty, err
+	}
+	revision := strconv.FormatInt(status.Revision, 10)
+	name := bootstrapCertificateName + "-" + revision
+	request := certificatePublicationResource{"/apis/" + certificatePublicationAPIVersion + "/namespaces/" + openBaoNamespace + "/certificaterequests/" + name, "CertificateRequest", name, openBaoNamespace}
+	child, err := api.readPublicationCertificateObject(ctx, request)
+	if err != nil {
+		return empty, err
+	}
+	role := kindPKIRole{commonName: OpenBaoServerName, dns: bootstrapDNS}
+	issued, err := verifyPublicationCertificateRequest(child, m, revision, issuer, writer, status.NotAfter, role)
+	if err != nil {
+		return empty, err
+	}
+	if !bytes.Equal(issued, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})) {
+		return empty, errors.New("OpenBao bootstrap certificate differs from the approved cert-manager revision")
+	}
+	return certificatePublicationProof{cert: resource, request: request, certStamp: cert.stamp(), requestStamp: child.stamp()}, nil
 }

@@ -232,7 +232,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
-            "prt-iori": 45, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
+            "prt-iori": 45, "prt-kaname": 10, "prt-openbao": 9, "prt-cnpg": 9,
             "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 3, "prt-oci-publish": 3, "prt-zot": 1,
         })
         identity = "tls-iori-database-reference-to-kaname-client"

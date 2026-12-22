@@ -24,7 +24,7 @@ func openPlatformKubernetesSession(ctx context.Context, role FoundationRole, tok
 	if err != nil {
 		return platformKubernetesSession{}, nil, errors.New("OpenBao platform controller Pod token is unavailable")
 	}
-	bao, err := openBootstrapListener(platformLoginOrigin, foundationRoleWriterCAFile, "")
+	bao, err := openPlatformListener()
 	if err != nil {
 		return platformKubernetesSession{}, nil, err
 	}

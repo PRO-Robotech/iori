@@ -156,13 +156,23 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         docs = self.render()
         bootstrap = docs["Certificate", "tls-openbao-bootstrap-server"]["spec"]
         self.assertEqual(bootstrap["secretName"], "openbao-tls")
-        self.assertEqual(bootstrap["issuerRef"]["name"], "iori-kind-openbao-ca")
-        self.assertEqual(docs["Issuer", "iori-kind-openbao-ca"]["spec"]["ca"]["secretName"], "iori-kind-openbao-ca")
+        self.assertNotIn(("Certificate", "tls-openbao-bootstrap-ca"), docs)
+        self.assertNotIn(("Issuer", "iori-kind-openbao-ca"), docs)
+        self.assertNotIn(("Secret", "iori-kind-openbao-ca"), docs)
+        self.assertFalse(any(spec["spec"].get("isCA") for (kind, _), spec in docs.items() if kind == "Certificate"))
+        self.assertEqual(bootstrap["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": "iori-kind-selfsigned"})
+        self.assertEqual(docs["Issuer", "iori-kind-selfsigned"]["spec"], {"selfSigned": {}})
+        self.assertEqual(bootstrap["commonName"], "openbao.prt-openbao.svc.cluster.local")
+        self.assertEqual(bootstrap["dnsNames"], ["openbao", "openbao.prt-openbao.svc", bootstrap["commonName"]])
+        self.assertEqual(bootstrap["usages"], ["digital signature", "server auth"])
+        self.assertEqual(bootstrap["privateKey"], {"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256, "rotationPolicy": "Always"})
+        self.assertEqual((bootstrap["isCA"], bootstrap["duration"], bootstrap["renewBefore"]), (False, "2160h", "360h"))
         stateful_set = docs["StatefulSet", "openbao"]["spec"]
         self.assertEqual(stateful_set["updateStrategy"]["type"], "RollingUpdate")
         pod = stateful_set["template"]["spec"]
         mounts = {volume["name"]: volume for volume in pod["volumes"]}
         self.assertEqual(mounts["mvp-tls"]["secret"]["secretName"], bootstrap["secretName"])
+        self.assertEqual(mounts["mvp-tls"]["secret"]["items"], [{"key": key, "path": key} for key in ("tls.crt", "tls.key")])
         self.assertTrue(mounts["openbao-issued"]["secret"]["optional"])
         self.assertEqual(mounts["openbao-pki"]["projected"]["sources"], [
             {"configMap": {"name": "trust-openbao-root", "optional": True,
@@ -182,7 +192,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         })
         self.assertEqual(set(server["lifecycle"]["preStop"]), {"sleep"})
         for name, role, authority, port, trust in [
-            ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
+            ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "tls.crt")),
             ("tls-iori-managed-https-issuer-client", "managed-https-issuer-client", "controller-client", 8200, ("openbao-serving-ca", "ca.crt")),
         ]:
             identity = f"bao-{role}"
@@ -783,9 +793,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             self.assertTrue(volumes["openbao-trust"]["configMap"]["optional"])
             self.assertTrue(all(projection["configMap"]["optional"] for projection in volumes["consumer-ca"]["projected"]["sources"]))
             self.assertEqual(volumes["openbao-bootstrap"]["projected"]["sources"], [
-                {"secret": {"name": "openbao-tls", "items": [{"key": "ca.crt", "path": "ca.crt"},
-                                                                {"key": "tls.crt", "path": "bootstrap-server.crt"}]}},
-                {"secret": {"name": "iori-kind-openbao-ca", "optional": True, "items": [{"key": "tls.crt", "path": "bootstrap-issuer.crt"}]}},
+                {"secret": {"name": "openbao-tls", "items": [{"key": "tls.crt", "path": "bootstrap-server.crt"}]}},
                 {"secret": {"name": "openbao-serving-ca", "optional": True, "items": [{"key": "ca.crt", "path": "serving-issuer.crt"}]}},
             ])
             self.assertTrue(all("role-writer-auth" not in {mount["name"] for mount in agent["volumeMounts"]} for agent in agents))

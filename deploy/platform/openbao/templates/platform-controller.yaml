@@ -389,11 +389,7 @@ spec:
             sources:
               - secret:
                   name: openbao-tls
-                  items: [{key: ca.crt, path: ca.crt}, {key: tls.crt, path: bootstrap-server.crt}]
-              - secret:
-                  name: iori-kind-openbao-ca
-                  optional: true
-                  items: [{key: tls.crt, path: bootstrap-issuer.crt}]
+                  items: [{key: tls.crt, path: bootstrap-server.crt}]
               - secret:
                   name: openbao-serving-ca
                   optional: true

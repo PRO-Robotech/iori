@@ -1,0 +1,1041 @@
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index 539763c82379aca8d1e1b70a043ccbbdefe94b08..1c287715acedd7572739adcd525b1b01526551d4 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -1578,11 +1578,11 @@ def web_probe_metrics(receipt, env, start, end, after):
+
+ # Pin the public names, peers and signing roles. The local test derives this
+ # digest from both packaged inventories. Installed acceptance needs no YAML parser.
+-CERTIFICATE_BINDINGS_SHA256 = "ee75b036286df3ae3e302eac67aa3e14c6117cc36720564f2539e70d9c5a956c"
++CERTIFICATE_BINDINGS_SHA256 = "96d28082ad1663d038b78ee816736fae843db247496e2a37bf72301a5f5a05c2"
+
+
+-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "554b582eb73db1b77482ac8debd2ce2e062e6a7bee620d8cd7cddb8bb9c99742"
+-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "18c96c9654ce39fa6ac4f6adb356924040e75de2197bee83fd09f48204d0e6a8"
++DATABASE_CERTIFICATE_BINDINGS_SHA256 = "ed3a05de874cbb011eb6d324fbcf0fc3641d35b8196fc73f870c04593de47df0"
++NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "84a507c087053637f040e82b1636524373194862750b411a0a6243174f265fe8"
+ TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
+ TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
+                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
+@@ -3692,15 +3692,43 @@ def verify_trust_manager_identity(pair):
+                     "unexpected trust-manager webhook certificate profile")
+
+
++OPENBAO_BOOTSTRAP_ISSUER = "iori-kind-selfsigned"
++OPENBAO_BOOTSTRAP_CERTIFICATE = "tls-openbao-bootstrap-server"
++OPENBAO_BOOTSTRAP_TRUST = {"name": "openbao-tls", "key": "tls.crt"}
++OPENBAO_BOOTSTRAP_URL = "https://openbao.prt-openbao.svc.cluster.local:8215"
++
++
++def verify_openbao_bootstrap_ca_absent(kube):
++    retired = output(*kube, "get", "secret", "iori-kind-openbao-ca", "-n", "prt-openbao",
++                     "--ignore-not-found", "-o", "name")
++    require(not retired.strip(), "prt-openbao still has the retired bootstrap CA Secret")
++
++
++def verify_openbao_bootstrap_profile(spec):
++    expected_dns = ["openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"]
++    require(spec.get("secretName") == OPENBAO_BOOTSTRAP_TRUST["name"]
++            and spec.get("issuerRef") == {"name": OPENBAO_BOOTSTRAP_ISSUER, "kind": "Issuer", "group": "cert-manager.io"}
++            and spec.get("commonName") == expected_dns[-1]
++            and sorted(spec.get("dnsNames", ())) == expected_dns
++            and sorted(spec.get("usages", ())) == ["digital signature", "server auth"]
++            and spec.get("duration") in ("2160h", "2160h0m0s")
++            and spec.get("renewBefore") in ("360h", "360h0m0s")
++            and spec.get("privateKey") == {"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256,
++                                           "rotationPolicy": "Always"}
++            and not any(spec.get(key) for key in ("isCA", "ipAddresses", "uris", "emailAddresses", "otherNames",
++                                                  "subject", "literalSubject", "renewBeforePercentage")),
++            "unexpected OpenBao bootstrap server certificate profile")
++
++
+ def verify_installed_certificates(items, managed=None, *, database=False, native_jobs=True):
+-    counts = {"prt-iori": 27, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
++    counts = {"prt-iori": 27, "prt-kaname": 10, "prt-openbao": 6, "prt-envoy": 4,
+               "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 3, "prt-kyverno": 2}
+     if database:
+-        counts.update({"prt-iori": 45, "prt-cnpg": 9, "prt-openbao": 10})
++        counts.update({"prt-iori": 45, "prt-cnpg": 9, "prt-openbao": 9})
+     unbound = {TENANT_DATABASE_ISSUER} if database else set()
+     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
+     if database and native_jobs:
+-        counts.update({"prt-iori": 46, "prt-openbao": 11})
++        counts.update({"prt-iori": 46, "prt-openbao": 10})
+         unbound.update(("prt-cnpg", name) for name in TENANT_DATABASE_CLIENTS.values())
+         expected_digest = NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256
+     total = sum(counts.values())
+@@ -3722,9 +3750,19 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
+                     for c in obj.get("status", {}).get("conditions", [])),
+                 f"{ns}/{name} has no current Ready condition")
+         if obj["kind"] == "Issuer":
++            if (ns, name) == ("prt-openbao", OPENBAO_BOOTSTRAP_ISSUER):
++                require(spec == {"selfSigned": {}}, "unexpected OpenBao bootstrap Issuer")
++            if (ns, name) == ("prt-openbao", "bao-openbao-server"):
++                vault = spec.get("vault", {})
++                require(vault.get("server") == OPENBAO_BOOTSTRAP_URL
++                        and vault.get("caBundleSecretRef") == OPENBAO_BOOTSTRAP_TRUST and "caBundle" not in vault,
++                        "unexpected OpenBao bootstrap Vault trust")
+             issuers.add((ns, name))
+             continue
+         require(obj["kind"] == "Certificate", "unexpected PKI resource")
++        require(not spec.get("isCA"), "unexpected certificate authority")
++        if (ns, name) == ("prt-openbao", OPENBAO_BOOTSTRAP_CERTIFICATE):
++            verify_openbao_bootstrap_profile(spec)
+         if ns == "prt-iori":
+             require(spec["secretName"] == name, f"{ns}/{name} does not own its namesake Secret")
+         counts[ns] -= 1
+@@ -3744,9 +3782,6 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
+         usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
+         role = {frozenset(): "signer", frozenset({"server auth"}): "server",
+                 frozenset({"client auth"}): "client", frozenset({"client auth", "server auth"}): "peer"}[frozenset(usage)]
+-        if spec.get("isCA"):
+-            require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
+-            role = "ca"
+         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
+     verify_trust_manager_identity(trust_manager)
+     require(not any(counts.values()) and len(leaves) == len(outputs) == len(references) == total
+@@ -4482,6 +4517,7 @@ class Acceptance:
+             verify_installed_certificates(certificates, managed, database=True)
+         else:
+             verify_installed_certificates(certificates, database=True)
++        verify_openbao_bootstrap_ca_absent(self.kubectl)
+
+     def register_through_mailbox(self, attach):
+         self.phase("register a fresh user through admin")
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index 2c1a1f9ca4526a5c9c9987c9cd4b406c2ef2c5a0..480cdbcfef2358824bf0d2c0b0b7b91080f59435 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -51,16 +51,19 @@ def installed_profile():
+                 usages.append("client auth")
+             vault = {"path": f"pki-{cert['authority']}/sign/{role}", "auth": {"kubernetes": {
+                 "mountPath": "/v1/auth/k8s-kind", "role": issuer, "serviceAccountRef": {"name": issuer}}}}
++            if (ns, role) == ("prt-openbao", "openbao-server"):
++                vault.update(server="https://openbao.prt-openbao.svc.cluster.local:8215",
++                             caBundleSecretRef={"name": "openbao-tls", "key": "tls.crt"})
+             names = {k: cert[k] for k in ("commonName", "dnsNames", "ipAddresses", "uris") if k in cert}
+             target = "prt-openbao" if ns == "prt-iori" and role in ("iori-oauth-mint", "kaname-internal") else ns
+             add(target, issuer, {"vault": vault}, name, secretName=secret, usages=usages, **names)
+     listener = bootstrap["prt-openbao"]["listeners"]["openbao"]
+-    add("prt-openbao", "iori-kind-selfsigned", {"selfSigned": {}}, "tls-openbao-bootstrap-ca",
+-        commonName="openbao-ca", isCA=True, secretName="iori-kind-openbao-ca",
+-        usages=["cert sign", "crl sign", "server auth"])
+-    add("prt-openbao", "iori-kind-" + listener["issuer"], {"ca": {"secretName": "iori-kind-openbao-ca"}},
++    add("prt-openbao", "iori-kind-selfsigned", {"selfSigned": {}},
+         "tls-openbao-bootstrap-server", commonName=listener["commonName"], dnsNames=listener["dns"],
+-        secretName=listener["secretName"], usages=["digital signature", "server auth"])
++        secretName=listener["secretName"], usages=["digital signature", "server auth"],
++        duration="2160h", renewBefore="360h",
++        privateKey={"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256, "rotationPolicy": "Always"})
++    items[-1]["spec"]["issuerRef"].update(kind="Issuer", group="cert-manager.io")
+     dns = "trust-manager.prt-trust-manager.svc"
+     add("prt-trust-manager", "trust-manager", {"selfSigned": {}}, "trust-manager",
+         commonName=dns, dnsNames=[dns], secretName="trust-manager-tls", privateKey={"rotationPolicy": "Always"},
+@@ -383,10 +386,10 @@ class CertificateInventoryTest(unittest.TestCase):
+     def setUp(self):
+         self.items = installed_profile()
+
+-    def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
++    def test_system_inventory_has_only_the_expected_openbao_certificates(self):
+         system = acceptance.verify_installed_certificates(self.items)
+         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
+-        self.assertEqual(len(leaves), 58)
++        self.assertEqual(len(leaves), 57)
+         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 27)
+         self.assertTrue({obj["metadata"]["name"] for obj in leaves}.isdisjoint(acceptance.VAULT_PROJECTION_RETIRED_SECRETS))
+         publisher, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-application-publisher-client"]
+@@ -396,7 +399,7 @@ class CertificateInventoryTest(unittest.TestCase):
+         self.assertFalse(any(obj["metadata"]["name"] in {"tls-application-publisher-server",
+                                                         "tls-iori-api-to-application-publisher-client"} for obj in leaves))
+         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 10)
+-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 7)
++        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 6)
+         reader, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-openbao-platform-to-kaname-postgres-client"]
+         self.assertEqual(reader["metadata"]["namespace"], "prt-openbao")
+         self.assertEqual(reader["spec"]["commonName"], "kaname_publication_reader")
+@@ -409,6 +412,67 @@ class CertificateInventoryTest(unittest.TestCase):
+         self.assertNotIn("dnsNames", leaf["spec"])
+         self.assertEqual(leaf["spec"]["uris"], ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"])
+
++    def test_bootstrap_server_requires_the_pinned_identity_key_and_renewal_policy(self):
++        leaf, = [obj for obj in self.items if obj["metadata"]["name"] == "tls-openbao-bootstrap-server"]
++        spec = leaf["spec"]
++        for changes in (
++            {"issuerRef": {**spec["issuerRef"], "name": "iori-kind-openbao-ca"}},
++            {"issuerRef": {**spec["issuerRef"], "kind": "ClusterIssuer"}},
++            {"secretName": "other-tls"},
++            {"commonName": "openbao.foreign.svc.cluster.local"},
++            {"dnsNames": [*spec["dnsNames"], "foreign.svc"]},
++            {"dnsNames": [*spec["dnsNames"][:-1], spec["dnsNames"][0]]},
++            {"otherNames": [{"oid": "1.2.3.4", "utf8Value": "foreign"}]},
++            {"usages": [*spec["usages"], "client auth"]},
++            {"isCA": True},
++            {"duration": "8760h"},
++            {"renewBefore": "720h"},
++            {"renewBeforePercentage": 90},
++            *({"privateKey": {**spec["privateKey"], field: value}}
++              for field, value in (("algorithm", "RSA"), ("encoding", "PKCS1"), ("size", 384),
++                                   ("rotationPolicy", "Never"))),
++        ):
++            with self.subTest(changes=changes), patch.dict(spec, changes), self.assertRaises(acceptance.AcceptanceFailure):
++                acceptance.verify_installed_certificates(self.items)
++
++    def test_rejects_an_extra_bootstrap_ca_or_an_alternate_trust_reference(self):
++        issuer, = [obj for obj in self.items if obj["metadata"]["name"] == "iori-kind-selfsigned"]
++        vault_issuer, = [obj for obj in self.items if obj["metadata"]["name"] == "bao-openbao-server"]
++        with patch.dict(issuer["spec"], {"ca": {"secretName": "another-ca"}}), \
++                self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected OpenBao bootstrap Issuer"):
++            acceptance.verify_installed_certificates(self.items)
++
++        retired = deepcopy(issuer)
++        retired["metadata"]["name"] = "iori-kind-openbao-ca"
++        retired["spec"] = {"ca": {"secretName": "iori-kind-openbao-ca"}}
++        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "issuer inventory"):
++            acceptance.verify_installed_certificates([*self.items, retired])
++        ca = deepcopy(issuer)
++        ca["metadata"]["name"] = "tls-openbao-bootstrap-ca"
++        ca.update(kind="Certificate", spec={"isCA": True})
++        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected certificate authority"):
++            acceptance.verify_installed_certificates([*self.items, retired, ca])
++
++        for changes in (
++            {"caBundleSecretRef": {"name": "openbao-tls", "key": "ca.crt"}},
++            {"caBundleSecretRef": {"name": "another-tls", "key": "tls.crt"}},
++            {"caBundle": "Zm9yZWlnbg=="},
++            {"server": "https://openbao.prt-openbao.svc.cluster.local:8200"},
++        ):
++            with self.subTest(changes=changes), patch.dict(vault_issuer["spec"]["vault"], changes), \
++                    self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected OpenBao bootstrap Vault trust"):
++                acceptance.verify_installed_certificates(self.items)
++
++    def test_the_retired_bootstrap_ca_secret_must_be_absent(self):
++        kube = ("kubectl", "--context", "kind-example")
++        with patch.object(acceptance, "output", return_value=b"") as read:
++            acceptance.verify_openbao_bootstrap_ca_absent(kube)
++        read.assert_called_once_with(*kube, "get", "secret", "iori-kind-openbao-ca", "-n", "prt-openbao",
++                                     "--ignore-not-found", "-o", "name")
++        with patch.object(acceptance, "output", return_value=b"secret/iori-kind-openbao-ca\n"), \
++                self.assertRaisesRegex(acceptance.AcceptanceFailure, "retired bootstrap CA Secret"):
++            acceptance.verify_openbao_bootstrap_ca_absent(kube)
++
+     def test_withdrawal_signers_belong_to_the_two_distinct_authorities(self):
+         system = acceptance.verify_installed_certificates(self.items)
+         expected = {
+@@ -7108,7 +7172,7 @@ class AcceptanceInputTest(unittest.TestCase):
+         checks = Mock()
+         checks.admin.return_value = ("a" * 40, "sha256:" + "b" * 64)
+         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
+-                                     b'{"items":[]}',
++                                     b'{"items":[]}', b"",
+                                      *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
+         checks.forward.side_effect = [nullcontext(port) for port in (1234, acceptance.CALLBACK_PORT, 443, 9096)]
+         with (
+@@ -7136,6 +7200,8 @@ class AcceptanceInputTest(unittest.TestCase):
+             call.carrier(runner.read_kube, Path("/fixture")),
+             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
+             call.certificates([], database=True),
++            call.output(*kubectl, "get", "secret", "iori-kind-openbao-ca", "-n", "prt-openbao",
++                        "--ignore-not-found", "-o", "name"),
+             call.public_gateway(runner),
+             call.admission(runner),
+             call.issuer_admission(runner),
+diff --git a/deploy/platform/openbao/templates/bootstrap-certificates.yaml b/deploy/platform/openbao/templates/bootstrap-certificates.yaml
+index 0aa5671a2abb1012b9845fb4f0bdeb375f93214b..b0af45a7f990be9cd5ba0be4eca8af98118a2dc7 100644
+--- a/deploy/platform/openbao/templates/bootstrap-certificates.yaml
++++ b/deploy/platform/openbao/templates/bootstrap-certificates.yaml
+@@ -1,4 +1,3 @@
+-{{- $namespace := .Release.Namespace -}}
+ {{- if hasKey .Values "operatorSPIFFE" -}}
+   {{- fail "operatorSPIFFE is not an OpenBao listener setting" -}}
+ {{- end -}}
+@@ -6,59 +5,36 @@ apiVersion: cert-manager.io/v1
+ kind: Issuer
+ metadata:
+   name: iori-kind-selfsigned
+-  namespace: {{ $namespace }}
++  namespace: {{ .Release.Namespace }}
+ spec:
+   selfSigned: {}
+ ---
+-{{ include "iori.platform.openbao.bootstrapCertificate" (dict "root" . "role" "openbao-ca" "certificateName" "tls-openbao-bootstrap-ca" "issuer" "selfsigned" "isCA" true
+-    "usages" (list "cert sign" "crl sign" "server auth") "secretName" "iori-kind-openbao-ca") }}
+----
+-apiVersion: cert-manager.io/v1
+-kind: Issuer
+-metadata:
+-  name: iori-kind-openbao-ca
+-  namespace: {{ $namespace }}
+-spec:
+-  ca:
+-    secretName: iori-kind-openbao-ca
+----
+-{{ include "iori.platform.openbao.bootstrapCertificate" (dict "root" . "role" "openbao" "certificateName" "tls-openbao-bootstrap-server" "issuer" "openbao-ca"
+-    "usages" (list "digital signature" "server auth") "dns" (list "openbao" "openbao.prt-openbao.svc" "openbao.prt-openbao.svc.cluster.local")
+-    "secretName" "openbao-tls" "commonName" "openbao.prt-openbao.svc.cluster.local") }}
+-
+-{{- define "iori.platform.openbao.bootstrapCertificate" -}}
++# Only the public leaf is pinned for bootstrap and isolated renewal.
++# This key cannot sign certificates and is never a trust-manager source.
+ apiVersion: cert-manager.io/v1
+ kind: Certificate
+ metadata:
+-  name: {{ .certificateName }}
+-  namespace: {{ .root.Release.Namespace }}
++  name: tls-openbao-bootstrap-server
++  namespace: {{ .Release.Namespace }}
+ spec:
+-  secretName: {{ .secretName | default (printf "iori-kind-%s" .role) }}
++  secretName: openbao-tls
+   secretTemplate:
+     annotations:
+-      iori.pro-robotech.io/certificate-release: {{ .root.Release.Name }}
+-      iori.pro-robotech.io/certificate-namespace: {{ .root.Release.Namespace }}
+-      iori.pro-robotech.io/certificate-role: {{ .role }}
++      iori.pro-robotech.io/certificate-release: {{ .Release.Name }}
++      iori.pro-robotech.io/certificate-namespace: {{ .Release.Namespace }}
++      iori.pro-robotech.io/certificate-role: openbao
+   issuerRef:
+     group: cert-manager.io
+     kind: Issuer
+-    name: iori-kind-{{ .issuer }}
+-  commonName: {{ .commonName | default .role | quote }}
+-  {{- if .isCA }}
+-  isCA: true
+-  duration: 8760h
+-  renewBefore: 720h
+-  {{- else }}
++    name: iori-kind-selfsigned
++  commonName: openbao.prt-openbao.svc.cluster.local
++  isCA: false
+   duration: 2160h
+   renewBefore: 360h
+-  {{- end }}
+   privateKey:
+     algorithm: ECDSA
+     encoding: PKCS8
+     size: 256
+-    rotationPolicy: Never
+-  usages: {{ .usages | toJson }}
+-  {{- with .dns }}
+-  dnsNames: {{ . | toJson }}
+-  {{- end }}
+-{{- end -}}
++    rotationPolicy: Always
++  usages: ["digital signature", "server auth"]
++  dnsNames: [openbao, openbao.prt-openbao.svc, openbao.prt-openbao.svc.cluster.local]
+diff --git a/deploy/platform/openbao/templates/platform-controller.yaml b/deploy/platform/openbao/templates/platform-controller.yaml
+index 1a899d595a8e9132a00a04d151b76e4eb9eb503d..3e50f7172d56e58bf1a28034340df25cac8c4e31 100644
+--- a/deploy/platform/openbao/templates/platform-controller.yaml
++++ b/deploy/platform/openbao/templates/platform-controller.yaml
+@@ -389,11 +389,7 @@ spec:
+             sources:
+               - secret:
+                   name: openbao-tls
+-                  items: [{key: ca.crt, path: ca.crt}, {key: tls.crt, path: bootstrap-server.crt}]
+-              - secret:
+-                  name: iori-kind-openbao-ca
+-                  optional: true
+-                  items: [{key: tls.crt, path: bootstrap-issuer.crt}]
++                  items: [{key: tls.crt, path: bootstrap-server.crt}]
+               - secret:
+                   name: openbao-serving-ca
+                   optional: true
+diff --git a/deploy/platform/openbao/templates/working-certificates.yaml b/deploy/platform/openbao/templates/working-certificates.yaml
+index 1122fc787465c70934c03a4f660016800b517b55..1e01f2ffb43219fd9488621b6173e87932254690 100644
+--- a/deploy/platform/openbao/templates/working-certificates.yaml
++++ b/deploy/platform/openbao/templates/working-certificates.yaml
+@@ -3,7 +3,7 @@
+ {{- $openbaoDNS := list "openbao" "openbao.prt-openbao.svc" "openbao.prt-openbao.svc.cluster.local" -}}
+ {{- $roles := list
+   (dict "name" "openbao-server" "secret" "tls-openbao-server" "authority" "openbao-server"
+-    "port" 8215 "trustSecret" "openbao-tls" "trustKey" "ca.crt" "dns" $openbaoDNS "rotation" "Never")
++    "port" 8215 "trustSecret" "openbao-tls" "trustKey" "tls.crt" "dns" $openbaoDNS "rotation" "Never")
+   (dict "name" "openbao-platform-to-kaname-postgres-client"
+     "secret" "tls-openbao-platform-to-kaname-postgres-client" "authority" "kaname-postgres"
+     "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
+diff --git a/deploy/platform/openbao/tests/bootstrap.py b/deploy/platform/openbao/tests/bootstrap.py
+index 22b811ed86f9213703f66492ec7112a8574c58f9..b7811bc68b7e52276916cee24d3a1482bc1b67dd 100644
+--- a/deploy/platform/openbao/tests/bootstrap.py
++++ b/deploy/platform/openbao/tests/bootstrap.py
+@@ -156,13 +156,23 @@ class OpenBaoBootstrapTest(unittest.TestCase):
+         docs = self.render()
+         bootstrap = docs["Certificate", "tls-openbao-bootstrap-server"]["spec"]
+         self.assertEqual(bootstrap["secretName"], "openbao-tls")
+-        self.assertEqual(bootstrap["issuerRef"]["name"], "iori-kind-openbao-ca")
+-        self.assertEqual(docs["Issuer", "iori-kind-openbao-ca"]["spec"]["ca"]["secretName"], "iori-kind-openbao-ca")
++        self.assertNotIn(("Certificate", "tls-openbao-bootstrap-ca"), docs)
++        self.assertNotIn(("Issuer", "iori-kind-openbao-ca"), docs)
++        self.assertNotIn(("Secret", "iori-kind-openbao-ca"), docs)
++        self.assertFalse(any(spec["spec"].get("isCA") for (kind, _), spec in docs.items() if kind == "Certificate"))
++        self.assertEqual(bootstrap["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": "iori-kind-selfsigned"})
++        self.assertEqual(docs["Issuer", "iori-kind-selfsigned"]["spec"], {"selfSigned": {}})
++        self.assertEqual(bootstrap["commonName"], "openbao.prt-openbao.svc.cluster.local")
++        self.assertEqual(bootstrap["dnsNames"], ["openbao", "openbao.prt-openbao.svc", bootstrap["commonName"]])
++        self.assertEqual(bootstrap["usages"], ["digital signature", "server auth"])
++        self.assertEqual(bootstrap["privateKey"], {"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256, "rotationPolicy": "Always"})
++        self.assertEqual((bootstrap["isCA"], bootstrap["duration"], bootstrap["renewBefore"]), (False, "2160h", "360h"))
+         stateful_set = docs["StatefulSet", "openbao"]["spec"]
+         self.assertEqual(stateful_set["updateStrategy"]["type"], "RollingUpdate")
+         pod = stateful_set["template"]["spec"]
+         mounts = {volume["name"]: volume for volume in pod["volumes"]}
+         self.assertEqual(mounts["mvp-tls"]["secret"]["secretName"], bootstrap["secretName"])
++        self.assertEqual(mounts["mvp-tls"]["secret"]["items"], [{"key": key, "path": key} for key in ("tls.crt", "tls.key")])
+         self.assertTrue(mounts["openbao-issued"]["secret"]["optional"])
+         self.assertEqual(mounts["openbao-pki"]["projected"]["sources"], [
+             {"configMap": {"name": "trust-openbao-root", "optional": True,
+@@ -182,7 +192,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
+         })
+         self.assertEqual(set(server["lifecycle"]["preStop"]), {"sleep"})
+         for name, role, authority, port, trust in [
+-            ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
++            ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "tls.crt")),
+             ("tls-iori-managed-https-issuer-client", "managed-https-issuer-client", "controller-client", 8200, ("openbao-serving-ca", "ca.crt")),
+         ]:
+             identity = f"bao-{role}"
+@@ -783,9 +793,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
+             self.assertTrue(volumes["openbao-trust"]["configMap"]["optional"])
+             self.assertTrue(all(projection["configMap"]["optional"] for projection in volumes["consumer-ca"]["projected"]["sources"]))
+             self.assertEqual(volumes["openbao-bootstrap"]["projected"]["sources"], [
+-                {"secret": {"name": "openbao-tls", "items": [{"key": "ca.crt", "path": "ca.crt"},
+-                                                                {"key": "tls.crt", "path": "bootstrap-server.crt"}]}},
+-                {"secret": {"name": "iori-kind-openbao-ca", "optional": True, "items": [{"key": "tls.crt", "path": "bootstrap-issuer.crt"}]}},
++                {"secret": {"name": "openbao-tls", "items": [{"key": "tls.crt", "path": "bootstrap-server.crt"}]}},
+                 {"secret": {"name": "openbao-serving-ca", "optional": True, "items": [{"key": "ca.crt", "path": "serving-issuer.crt"}]}},
+             ])
+             self.assertTrue(all("role-writer-auth" not in {mount["name"] for mount in agent["volumeMounts"]} for agent in agents))
+diff --git a/deploy/platform/openbao/values.yaml b/deploy/platform/openbao/values.yaml
+index 8f854b0eb054894fd7a8f77e0c4412295f0d17d5..7bc997c6a86ea562d2e18593ed4795db31338fa7 100644
+--- a/deploy/platform/openbao/values.yaml
++++ b/deploy/platform/openbao/values.yaml
+@@ -118,6 +118,9 @@ openbao:
+         secret:
+           secretName: openbao-tls
+           defaultMode: 288
++          items:
++            - {key: tls.crt, path: tls.crt}
++            - {key: tls.key, path: tls.key}
+       - name: openbao-issued
+         secret:
+           secretName: tls-openbao-server
+diff --git a/docs/deployment/kind-certificates.md b/docs/deployment/kind-certificates.md
+index de1205f376782cf3e5e11ad9aad5f741e22d3cd7..e6305c11507d5f2dfadfe23ae604a60e3e9ee409 100644
+--- a/docs/deployment/kind-certificates.md
++++ b/docs/deployment/kind-certificates.md
+@@ -1,25 +1,25 @@
+ # Сертификаты Iori и служб Kind
+
+-Чарты [установки Kind](openbao-kind.md) объявляют **65 системных Certificate** с профилем `iori-base` и **94** с профилем `iori-database` без native Jobs до первого заказа пользовательской базы. Оба профиля включают системные PostgreSQL Iori и Kaname. В `iori-database` дополнительный Issuer в `prt-cnpg` предназначен для будущих сертификатов PostgreSQL, поэтому ожидается 95 Issuer. Вместе с native Jobs профиль миграций добавляет ещё два сертификата и четыре Issuer, всего 96 и 99 соответственно. Пара вебхука trust-manager учитывается отдельно. Числа описывают состав чартов и ожидания проверки. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Выбор ролей Iori и CNPG](../../deploy/platform/shared/templates/certificates.yaml)
++В профиле поставки v85 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
+
+ | Namespace | `iori-base` | `iori-database` |
+ |---|---:|---:|
+-| `prt-iori` | 34 | 52 |
++| `prt-iori` | 27 | 45 |
+ | `prt-kaname` | 10 | 10 |
+ | `prt-cnpg` | 1 | 9 |
+-| `prt-openbao` | 7 | 10 |
++| `prt-openbao` | 6 | 9 |
+ | `prt-envoy` | 4 | 4 |
+ | `prt-kyverno` | 2 | 2 |
+ | `prt-observability` | 3 | 3 |
+ | `prt-oci-publish` | 3 | 3 |
+ | `prt-zot` | 1 | 1 |
+-| **Итого** | **65** | **94** |
++| **Итого** | **57** | **86** |
+
+-В `iori-database` ожидаются 54 клиентских сертификата, 23 серверных, 3 с обоими назначениями, 13 для подписи и один начальный CA. Для 92 рабочих сертификатов используются 24 промежуточных CA OpenBao. Загрузочный CA и серверный сертификат поднимают OpenBao до выпуска рабочих пар. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
++Для `iori-database` без native Jobs предусмотрены 47 клиентских сертификатов, 23 серверных, 3 с обоими назначениями и 13 для подписи. В число серверных входит самоподписанный сертификат первого запуска OpenBao. Остальные 85 сертификатов выпускает OpenBao. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
+
+ При включённом заказе баз `iori-controller` использует три раздельных ключа PostgreSQL. Писатель фиксирует состояние заказа. С `tls-iori-database-reader-to-postgres-client` контроллер проверяет метаданные под именем и OID читателя назначенного окружения. С `tls-iori-database-lease-manager-to-postgres-client` он вызывает только `activate_publication` в схеме аренды. Подписывать аренду может отдельный `iori-openbao-binding-lease`. У двух новых клиентов общий издатель PostgreSQL, дополнительные корни и Bundle не нужны.
+
+-Каталог доверия `iori-database` распространяется через 29 Bundle в 73 целевые ConfigMap. Все 29 проекций доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
++Каталог доверия `iori-database` распространяется через 28 Bundle в 71 целевую ConfigMap. Все 28 проекций доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
+
+ В профиле базы только API Iori получает ключ `tls-iori-cnpg-operator-fence-signer` в `prt-iori`. Сборщик подтверждений CNPG запрашивает его подпись по отдельному маршруту на порту `11443`. Контроллер OpenBao запрашивает через этот же API список назначений и подтверждает актуальность пары ролей PostgreSQL. Клиенты предъявляют разные сертификаты. URI и отпечаток открытого ключа проверяются для каждого назначения. [Проверка полномочий CNPG](cnpg-writer-fence.md)
+
+@@ -59,7 +59,7 @@
+
+ | Материал | Кто создаёт и хранит | Кто получает и как проверяет |
+ |---|---|---|
+-| Первичный TLS OpenBao | cert-manager создаёт `tls-openbao-bootstrap-ca` и `tls-openbao-bootstrap-server` до инициализации OpenBao | Контроллер платформы проверяет загрузочную цепочку и имя сервера. Для рабочего слушателя cert-manager выпускает `tls-openbao-server`. [Первичная инициализация](openbao-bootstrap-calls.md#первичная-инициализация-и-повторный-запуск) |
++| Первичный TLS OpenBao | cert-manager выпускает `tls-openbao-bootstrap-server` без полномочий CA | Контроллер сверяет открытый сертификат с текущим одобренным запросом. Для рабочего слушателя cert-manager выпускает `tls-openbao-server` через отдельный [порт продления](openbao-bootstrap-calls.md#первичная-инициализация-и-повторный-запуск) |
+ | Доли Shamir | Контроллер платформы резервирует `openbao-shamir`, вызывает `sys/init`, сохраняет пять долей и после отзыва root-токена публикует привязку к хранилищу | Kubelet монтирует три доли и открытый `cluster-id`. Хук `postStart` снимает печать через локальный OpenBao и сверяет идентификатор. [Повторный запуск](openbao-bootstrap-calls.md#первичная-инициализация-и-повторный-запуск) |
+ | Базовые политики и роли | Контроллер платформы включает обязательный CAS для KV v2, создаёт PKI, политики и Kubernetes Auth, затем отзывает начальный токен | Постоянный цикл сверяет установленную конфигурацию с каталогом. [Контроллер OpenBao](../../cmd/iori-adapter/bao_controller.go) |
+ | Рабочие пары X.509 | cert-manager генерирует пару для Certificate. Issuer направляет запрос на подпись в OpenBao PKI. У Kaname и Iori один рабочий корень, промежуточные центры ограничивают области выдачи | Закрытый ключ попадает в Secret, указанный в `spec.secretName`. Получатель монтирует только нужные пары. Для проверки цепочки другому компоненту достаточно открытого CA. [Как работает выдача](https://cert-manager.io/docs/configuration/vault/) и [жизненный цикл Certificate](https://cert-manager.io/docs/usage/certificate/) |
+@@ -93,15 +93,10 @@ Iori API получает декларацию из базы, сверяет т
+
+ ## Получатели базового профиля в prt-iori
+
+-Всего 24 клиентских, 5 серверных и 5 для подписи. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` — конечный init-контейнер каждого Pod API. Он монтирует отдельную пару для миграции PostgreSQL. Закрытые ключи TLS и подписи основного контейнера API проецируются отдельно. [Шаблон API](../../deploy/iori/templates/api.yaml)
++Всего 17 клиентских, 5 серверных и 5 для подписи. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` — конечный init-контейнер каждого Pod API. Он монтирует отдельную пару для миграции PostgreSQL. Закрытые ключи TLS и подписи основного контейнера API проецируются отдельно. [Шаблон API](../../deploy/iori/templates/api.yaml)
+
+ | Certificate и Secret | Роль | Потребители |
+ |---|---|---|
+-| `tls-iori-acl-controller-to-api-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+-| `tls-iori-acl-controller-to-openbao-metadata-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+-| `tls-iori-acl-controller-to-openbao-profile-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+-| `tls-iori-acl-controller-to-postgres-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+-| `tls-iori-acl-controller-to-proxy-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+ | `tls-iori-api-route-signer` | Подпись | `iori-api/iori-api` |
+ | `tls-iori-api-server` | Сервер | `iori-api/iori-api` |
+ | `tls-iori-api-to-kaname-client` | Клиент | `iori-api/iori-api` |
+@@ -124,8 +119,6 @@ Iori API получает декларацию из базы, сверяет т
+ | `tls-iori-proxy-server` | Сервер | `iori-proxy/iori-proxy` |
+ | `tls-iori-proxy-to-api-client` | Клиент | `iori-proxy/iori-proxy` |
+ | `tls-iori-proxy-to-kaname-client` | Клиент | `iori-proxy/iori-proxy` |
+-| `tls-iori-infrastructure-controller-to-openbao-metadata-client` | Клиент | `iori-api/iori-infrastructure-controller` |
+-| `tls-iori-infrastructure-controller-to-openbao-profile-client` | Клиент | `iori-api/iori-infrastructure-controller` |
+ | `tls-iori-proxy-to-postgres-client` | Клиент | `iori-proxy/iori-proxy` |
+ | `tls-iori-proxy-vault-projection-signer` | Подпись | `iori-proxy/iori-proxy` |
+ | `tls-iori-registration-to-kaname-client` | Клиент | `iori-api/iori-api` |
+@@ -140,7 +133,7 @@ Iori API получает декларацию из базы, сверяет т
+
+ ## Остальные службы базового профиля
+
+-Среди 65 системных сертификатов базового профиля 34 клиентских, 18 серверных, 3 с обоими назначениями, 9 для подписи и 1 CA. Для 63 рабочих сертификатов цепочки сходятся к единому корню OpenBao через 23 промежуточных CA. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
++Базовый профиль содержит 27 клиентских сертификатов, 18 серверных, 3 с обоими назначениями и 9 для подписи. Из них 56 выпускаются через PKI OpenBao. Сертификат первичного запуска в `prt-openbao` самоподписанный, его право выпуска отключено.
+
+ Таблица перечисляет выходные Secret для проверки потребителей за пределами `prt-iori`.
+
+@@ -163,7 +156,8 @@ Iori API получает декларацию из базы, сверяет т
+ | `prt-kaname` | `tls-kaname-to-postgres-runtime-client` | Клиент | `tls-kaname-postgres-runtime` |
+ | `prt-kyverno` | `tls-kyverno-admission-server` | Сервер | `iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair` |
+ | `prt-kyverno` | `tls-kyverno-cleanup-server` | Сервер | `kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair` |
+-| `prt-observability` | `tls-iori-observability-query-server` | Сервер | совпадает |
++| `prt-observability` | `tls-victoria-logs-server` | Сервер | совпадает |
++| `prt-observability` | `tls-victoria-metrics-server` | Сервер | совпадает |
+ | `prt-observability` | `tls-victoria-operator-webhook-server` | Сервер | `iori-victoria-operator-validation` |
+ | `prt-oci-publish` | `tls-application-publisher-client` | Клиент канала импорта | совпадает |
+ | `prt-oci-publish` | `tls-iori-application-publisher-signer` | Подпись | `tls-application-publisher` |
+@@ -171,7 +165,6 @@ Iori API получает декларацию из базы, сверяет т
+ | `prt-openbao` | `tls-iori-managed-https-issuer-client` | Клиент | совпадает |
+ | `prt-openbao` | `tls-iori-bootstrap-to-kaname-client` | Клиент регистрации OAuth | совпадает |
+ | `prt-openbao` | `tls-iori-oauth-bootstrap-to-kaname-client` | Клиент выпуска токена для OAuth | совпадает |
+-| `prt-openbao` | `tls-openbao-bootstrap-ca` | Удостоверяющий центр | `iori-kind-openbao-ca` |
+ | `prt-openbao` | `tls-openbao-bootstrap-server` | Сервер | `openbao-tls` |
+ | `prt-openbao` | `tls-openbao-platform-to-kaname-postgres-client` | Клиент чтения публичной квитанции модели Kaname | совпадает |
+ | `prt-openbao` | `tls-openbao-server` | Сервер | совпадает |
+diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
+index d9f87fbada3921ce8f7c9c137175cfd96e0ab0ef..c276fecf9f52da766a25ba6fbaad4149c68e3542 100644
+--- a/docs/deployment/openbao-bootstrap-calls.md
++++ b/docs/deployment/openbao-bootstrap-calls.md
+@@ -47,7 +47,13 @@ Helm резервирует две ConfigMap для начального сос
+
+ ### Первичная инициализация и повторный запуск
+
+-[Контроллер платформы](../../internal/kindidentity/bao_platform_bootstrap.go) до первого вызова `sys/init` проверяет сертификат cert-manager, загрузочный CA, статус OpenBao и исходную ConfigMap каталога доверия. Он обращается к `openbao.prt-openbao.svc.cluster.local:8200`. Для работающего хранилища требуется исходная завершённая запись Shamir. Подмена хранилища под уже опубликованным CA останавливает инициализацию.
++[Контроллер платформы](../../internal/kindidentity/bao_platform_bootstrap.go) до первого вызова `sys/init` проверяет текущую выдачу cert-manager, статус OpenBao и исходную ConfigMap каталога доверия. Он обращается к `openbao.prt-openbao.svc.cluster.local:8200`. Для работающего хранилища требуется исходная завершённая запись Shamir. Подмена хранилища под уже опубликованным CA останавливает инициализацию.
++
++В профиле v85 [чарт](../../deploy/platform/openbao/templates/bootstrap-certificates.yaml) создаёт `Issuer/iori-kind-selfsigned` и один `Certificate/tls-openbao-bootstrap-server`. Закрытый ключ ECDSA P-256 меняется при каждом продлении. Сертификат действует 90 дней, продление начинается за 15 дней. Его назначения ограничены цифровой подписью и серверной аутентификацией. Он не может подписывать другие сертификаты и не попадает в системный Bundle.
++
++В контроллер монтируется только публичный `openbao-tls/tls.crt`. [Проверка](../../internal/kindidentity/projection.go) требует один самоподписанный сертификат с закреплённым CN и тремя DNS-именами. Контроллер читает `Certificate`, текущий `CertificateRequest` и UID ServiceAccount cert-manager, сверяет владельца, поколение, ревизию, результат одобрения, подпись запроса и точное совпадение выданного сертификата. Перед записью он повторно сверяет UID и версии обоих ресурсов. При первом запуске TLS-клиент принимает только проверенный сертификат. После инициализации порт 8200 может предъявить рабочую цепочку от закреплённого издателя `openbao-server`. Если при пересоздании ServiceAccount cert-manager прежний запрос больше нельзя подтвердить, контроллер доверяет только рабочей цепочке из проверенного неизменяемого каталога. При его наличии повторная инициализация хранилища запрещена.
++
++Для продления рабочего сертификата `bao-openbao-server` использует `caBundleSecretRef` с ключом `tls.crt` того же Secret. [Слушатель на порту 8215](../../internal/kindbaotls/renew.go) открывает отдельное TLS-соединение с `127.0.0.1:8216` для каждого запроса. Допустимы только проверка здоровья, вход под выделенной ролью и подпись для `openbao-server`. При частичной смене проекции или несовпадении сертификата на локальном порту обмен останавливается до синхронизации. При каждом запуске локальный хук проверяет тот же сертификат на порту 8216 и повторно читает проекцию после ответа на запрос статуса. При несовпадении он повторяет только проверку статуса, без передачи долей. Если за четыре минуты слушатель и проекция не согласуются, хук завершается с ошибкой и kubelet перезапускает контейнер. Хук не обращается к Kubernetes API.
+
+ До публикации корня при тайм-ауте соединения контроллер один раз заново устанавливает проверенное TLS-соединение. Общий предел HTTP-запроса остаётся 20 секунд. Если сертификат недействителен, контроллер прекращает попытку. Отправленный `sys/init` не повторяется. Корневой токен существует только в памяти контроллера и отзывается после настройки, в том числе при ошибке.
+
+@@ -61,13 +67,13 @@ Helm резервирует две ConfigMap для начального сос
+ | Контроллер | Kubernetes GET и PATCH `prt-trust-manager/openbao-trust-source` | Запечатывает открытый каталог доверия и проверяет владельца при повторном чтении. |
+ | Контроллер | `POST /v1/auth/token/revoke-self` | Отзывает начальный root-токен. В Kubernetes он не сохраняется. |
+ | Контроллер | Kubernetes GET и PATCH `openbao-shamir` и `openbao-unseal-state` | После отзыва root-токена переводит запись в `ready` и закрепляет UID исходного Secret и `cluster-id` в неизменяемой ConfigMap. При потере ответа перечитывает объект. |
+-| Локальный `postStart` | Только `GET /v1/sys/seal-status` и `PUT /v1/sys/unseal` на `127.0.0.1:8216` | При наличии `cluster-id` [распечатывает исходное хранилище](../../internal/kindidentity/shamir.go) тремя смонтированными долями и сверяет идентификатор. Без него сразу возвращает управление. |
++| Локальный `postStart` | Только `GET /v1/sys/seal-status` и `PUT /v1/sys/unseal` на `127.0.0.1:8216` | При наличии `cluster-id` [распечатывает исходное хранилище](../../internal/kindidentity/shamir.go) тремя смонтированными долями и сверяет идентификатор. Без него завершает работу после проверки локального TLS без отправки долей. |
+
+ Том `/var/run/iori/openbao-unseal` доступен только основному контейнеру, только для чтения. Ключи `share-1`, `share-2` и `share-3` поступают из исходного Secret без копирования в другой объект. Пустой том допускается для первого старта. Пока хранилище запечатано, HTTPS-проверка `/v1/sys/health` возвращает 503. Если после перезапуска kubelet ещё не доставил проекцию, [startupProbe](https://kubernetes.io/docs/concepts/workloads/pods/probes/) повторит запуск после 60 неуспешных попыток с интервалом 5 секунд. Контроллер может восстановить публикацию по готовому Secret до снятия печати. Серверный ServiceAccount сохраняет `create tokenreviews` для Kubernetes Auth. Отдельный токен хука и право сервера читать исходный Secret отсутствуют.
+
+ Восстановление требует сохранности исходного Secret и данных OpenBao. Потеря требуемых долей или неоднозначная незавершённая инициализация требует разбора. Контроллер не создаёт новое хранилище поверх старого. Наличие порогового числа долей в одном Secret означает, что доступ на его чтение даёт возможность распечатать хранилище. Доступ к этому объекту и резервным копиям Kubernetes нужно защищать как доступ к ключам распечатывания.
+
+-Источником служит `prt-trust-manager/openbao-trust-source`. В `iori-base` каталог содержит 28 полей `data`, в `iori-database` — 29. В обоих профилях он включает `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go) · [Правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml) · [Квитанция JWT](../../internal/kindidentity/bao_login_public.go)
++Источником служит `prt-trust-manager/openbao-trust-source`. В `iori-base` каталог содержит 27 полей `data`, в `iori-database` — 28. В обоих профилях он включает `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go) · [Правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml) · [Квитанция JWT](../../internal/kindidentity/bao_login_public.go)
+
+ Для каждого CA OpenBao подготавливает один блок PEM с переносами LF между строками. Сразу после `-----END CERTIFICATE-----` данные заканчиваются. Это формат, который trust-manager 0.26.0 выдаёт для одиночного CA. До публикации и первой настройки JWT используется одинаковое представление. Контроллер проверяет SHA-256 точных байтов и цепочку каждого сертификата. Дополнительный перевод строки, повторный PEM-блок или несовпадение дайджеста останавливают выдачу публичных CA потребителям. При действительной ошибке формата исправьте исходную поставку и повторите установку на чистом стенде. Правка ConfigMap вручную нарушит проверку.
+
+@@ -85,7 +91,7 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
+
+ Готовый Bundle распространяет trust-manager. Приложения используют смонтированные CA. Для диагностики проверьте `Synced`, UID владельца и ключи целевых ConfigMap. [Создание Bundle и сверка владельца](../../internal/kindidentity/platform_trust_bundles.go) · [Правила создания](../../deploy/platform/openbao/templates/trust-bundle-guard.yaml)
+
+-В `iori-base` ожидаются 28 Bundle, 67 целевых ConfigMap и 26 разных открытых ключей. В `iori-database` ожидаются 29 Bundle, 73 целевые ConfigMap и 27 ключей. Две проекции якорей PostgreSQL используют ключи соответствующих промежуточных CA. Каждый клиент получает CA, предусмотренные его ролью. [Состав каталога](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
++В `iori-base` ожидаются 27 Bundle, 65 целевых ConfigMap и 25 разных открытых ключей. В `iori-database` ожидаются 28 Bundle, 71 целевая ConfigMap и 26 ключей. Две проекции якорей PostgreSQL используют ключи соответствующих промежуточных CA. Каждый клиент получает CA, предусмотренные его ролью. [Состав каталога](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
+
+ Для установки с пользовательскими заказами PostgreSQL последовательность Kind согласует `certificateProfile=iori-database` в trust-manager, OpenBao и Iori. Она также задаёт `openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database` и включает `openBaoBindingLease` в Iori. Расхождение профилей останавливает установку. Для заказа пользовательской базы требуется полномочный обработчик заказа. [Параметры первой установки](openbao-kind.md#последовательность-установки)
+
+@@ -95,7 +101,7 @@ ServiceAccount trust-manager читает ConfigMap, Namespace и Bundle, обн
+
+ ### Пять публичных CA Secret для cert-manager, PostgreSQL и Kyverno
+
+-CloudNativePG и вебхуки Kyverno ожидают доверенный CA в Secret. Доставку выполняет `openbao-platform-controller`. Он читает центральные проекции, 28 в `iori-base` или 29 в `iori-database`, и сверяет общий SHA-256 с `openbao-iori-jwt-bootstrap` до проверки цепочек и публикации целей. Для PostgreSQL контроллер сверяет, что самоподписанный якорь имеет тот же ключ, что и соответствующий издатель под корнем OpenBao. Для двух вебхуков Kyverno он проверяет раздельные CA. [Проекции Deployment](../../deploy/platform/openbao/templates/platform-controller.yaml) · [Проверка и публикация CA](../../internal/kindidentity/consumer_ca.go)
++CloudNativePG и вебхуки Kyverno ожидают доверенный CA в Secret. Доставку выполняет `openbao-platform-controller`. Он читает центральные проекции, 27 в `iori-base` или 28 в `iori-database`, и сверяет общий SHA-256 с `openbao-iori-jwt-bootstrap` до проверки цепочек и публикации целей. Для PostgreSQL контроллер сверяет, что самоподписанный якорь имеет тот же ключ, что и соответствующий издатель под корнем OpenBao. Для двух вебхуков Kyverno он проверяет раздельные CA. [Проекции Deployment](../../deploy/platform/openbao/templates/platform-controller.yaml) · [Проверка и публикация CA](../../internal/kindidentity/consumer_ca.go)
+
+ | Namespace | Имя Secret | Поле `data` |
+ |---|---|---|
+diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
+index a6216c92ca089ce05e513fff79983a8251a03446..c6b8124bb29bd632dc9e466e27995b93855e515d 100644
+--- a/docs/deployment/openbao-kind.md
++++ b/docs/deployment/openbao-kind.md
+@@ -10,9 +10,13 @@
+
+ <a id="профиль-v82-и-граница-проверки"></a>
+
+-## Профиль v84 и граница проверки
++<a id="профиль-v84-и-граница-проверки"></a>
+
+-В v84 контроллер Iori проверяет новые запросы cert-manager при выдаче и продлении автоматического HTTPS. Для проверки служит существующий TLS-сервер контроллера. Число релизов и порядок установки сохранены. Приёмка регистрации вебхука и проверка реальной выдачи на приложении выполняются отдельно.
++## Профиль v85 и граница проверки
++
++В v85 первый запуск OpenBao использует один самоподписанный серверный сертификат без права выпуска. Контроллер проверяет его по текущему одобренному запросу cert-manager до инициализации хранилища. Отдельный загрузочный CA, его Issuer и Secret исключены. Рабочая PKI пока использует промежуточные CA. [Проверка при первом запуске и после смены ключа](openbao-bootstrap-calls.md#первичная-инициализация-и-повторный-запуск)
++
++Начиная с v84 контроллер Iori проверяет новые запросы cert-manager при выдаче и продлении автоматического HTTPS. Для проверки служит существующий TLS-сервер контроллера. Число релизов и порядок установки сохранены. Приёмка регистрации вебхука и проверка реальной выдачи на приложении выполняются отдельно.
+
+ Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. CNPG управляет ролями Kaname через `DatabaseRole` и правами на базу через `Database`. При запуске сервер сверяет определения функций с установленной версией схемы. Kaname публикует отдельную привязку федеративного аккаунта для ACL. Журнал ACL доступен через Iori API, чтение профиля и метаданных OpenBao использует Kubernetes Auth.
+
+@@ -196,10 +200,10 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
+
+ ### Откуда компоненты получают доверенные CA
+
+-1. cert-manager поднимает TLS вебхука trust-manager и начального слушателя OpenBao. Оба механизма запуска работают до создания PKI платформы. Их сертификаты не входят в доверенные CA приложений.
++1. cert-manager выпускает отдельные самоподписанные серверные сертификаты вебхука trust-manager и начального слушателя OpenBao. У обоих отсутствует право выпуска других сертификатов. Оба механизма запуска работают до создания PKI платформы. Их сертификаты не входят в доверенные CA приложений.
+ 2. При первом запуске OpenBao создаёт единый корень и ключи выпуска. В `prt-trust-manager/openbao-trust-source` контроллер платформы сохраняет открытые сертификаты, UID этой ConfigMap и SHA-256 её содержимого. Запись разрешена в пустой резерв с проверкой UID и версии. При следующих запусках контроллер сверяет уже опубликованные данные. Подписывающие ключи PKI платформы остаются в OpenBao.
+-3. В профиле `iori-database` trust-manager распределяет 29 полей каталога через 29 `Bundle` в 73 целевые ConfigMap. Каталог содержит один корень, 26 промежуточных CA и два самоподписанных якоря PostgreSQL. Из промежуточных CA 24 обслуживают системные сертификаты, `d5-binding-client` предназначен для клиентов подтверждённых заказов, а `operator-client` задаёт доверие для обслуживания. В каталоге 27 разных открытых ключей. Якоря повторно используют ключи соответствующих CA. Для PostgreSQL Kaname сохраняется Bundle `bao-certificates-trust` с ключом `kaname-postgres.ca.crt` в `prt-kaname` и `prt-openbao`. Полный набор проекций находится в `prt-openbao`, а локальные копии получают только потребители. [Распределение доверия по профилям](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
+-4. В самом релизе OpenBao первый Vault Issuer работает через начальный TLS на порту 8215. Для `bao-managed-https-issuer-client` контроллер платформы после сверки каталога устанавливает новое TLS-соединение с OpenBao на порту 8200, доверяя только `trust-openbao-server`. Он публикует тот же публичный CA в `prt-openbao/openbao-serving-ca` только после успешной проверки `GET /v1/sys/health`. cert-manager наблюдает за именованным `caBundleSecretRef`. Поэтому создание Secret становится сигналом повторить проверку Issuer с уже действующей цепочкой. В последующих релизах родительский чарт берёт `caBundle` из проверенного результата `trust-openbao-server`. cert-manager получает короткоживущий токен нужного ServiceAccount и выпускает сертификат через именованную роль PKI в OpenBao. Вебхукам Kubernetes доверие доставляет cainjector по аннотации.
++3. В профиле `iori-database` trust-manager распределяет 28 полей каталога через 28 `Bundle` в 71 целевую ConfigMap. Каталог содержит один корень, 25 промежуточных CA и два самоподписанных якоря PostgreSQL. Из промежуточных CA 23 обслуживают системные сертификаты, `d5-binding-client` предназначен для клиентов подтверждённых заказов, а `operator-client` задаёт доверие для обслуживания. В каталоге 26 разных открытых ключей. Якоря повторно используют ключи соответствующих CA. Для PostgreSQL Kaname сохраняется Bundle `bao-certificates-trust` с ключом `kaname-postgres.ca.crt` в `prt-kaname` и `prt-openbao`. Полный набор проекций находится в `prt-openbao`, а локальные копии получают только потребители. [Распределение доверия по профилям](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
++4. В самом релизе OpenBao Vault Issuer `bao-openbao-server` обращается к порту 8215. Поле `caBundleSecretRef` указывает на единственный открытый сертификат `tls.crt` в Secret `openbao-tls`. Только этот контур продления и локальный хук сохраняют начальный TLS после перехода порта 8200 на рабочий сертификат. Для `bao-managed-https-issuer-client` контроллер платформы после сверки каталога устанавливает новое TLS-соединение с OpenBao на порту 8200, доверяя только `trust-openbao-server`. Он публикует тот же публичный CA в `prt-openbao/openbao-serving-ca` только после успешной проверки `GET /v1/sys/health`. cert-manager наблюдает за именованным `caBundleSecretRef`. Поэтому создание Secret становится сигналом повторить проверку Issuer с уже действующей цепочкой. В последующих релизах родительский чарт берёт `caBundle` из проверенного результата `trust-openbao-server`. cert-manager получает короткоживущий токен нужного ServiceAccount и выпускает сертификат через именованную роль PKI в OpenBao. Вебхукам Kubernetes доверие доставляет cainjector по аннотации.
+ 5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
+
+ При недоступности Bundle проверьте `Synced`, UID владельца целевой ConfigMap и `status.conditions` у Issuer. При расхождении отпечатков контроллер снимает готовность, существующие CA не перезаписываются. Текущая схема не предусматривает автоматическую смену корня или замещение утраченного ключа выпуска. Перевыпуск рабочих сертификатов обслуживает cert-manager.
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index a2ae0e46061620aecd8fbc204a09a46f58db9cab..7d7a839279133a475844c3cd71160026bb6cda0a 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -143,7 +143,7 @@ RENDERABLE_IMAGES = {
+     76: V32_IMAGES | {"iori-admin"},
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
+-    **dict.fromkeys(range(79, 85), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
++    **dict.fromkeys(range(79, 86), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
+                     | {"iori-admin", "iori-notes"}),
+ }
+ V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+@@ -213,6 +213,7 @@ NATIVE_COMPONENTS = {
+     82: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     83: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     84: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    85: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532
+ PORTAL_MOUNT = "/var/run/iori/portal"
+diff --git a/scripts/test-verify-kind-pki.py b/scripts/test-verify-kind-pki.py
+index 8159950b94f52120793c6f99b34de55982e0b76c..d2806058b7712b9830ac6ff72e15d1188494fd66 100644
+--- a/scripts/test-verify-kind-pki.py
++++ b/scripts/test-verify-kind-pki.py
+@@ -22,7 +22,7 @@ from cryptography import x509
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from cryptography.hazmat.primitives.serialization import Encoding
+-from cryptography.x509.oid import NameOID
++from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+ SPEC = importlib.util.spec_from_file_location("verify_kind_pki", Path(__file__).with_name("verify-kind-pki.py"))
+ PKI = importlib.util.module_from_spec(SPEC)
+@@ -421,7 +421,7 @@ class NativeAdmissionBundleTest(unittest.TestCase):
+         ])
+         verify.assert_called_once_with(configurations, "root-pem", native_cnpg_ingress=True)
+         verify_cnpg.assert_called_once_with(read, "root-pem")
+-        self.assertIn("all 9 Iori admission routes and verified for CNPG", log.getvalue())
++        self.assertIn("all 10 Iori admission routes and verified for CNPG", log.getvalue())
+
+
+ def helm_resource(kind, api_version, name, namespace, release, release_namespace):
+@@ -704,12 +704,11 @@ class IssuerConnectionTest(unittest.TestCase):
+         self.data = {"openbao-server.ca.crt": "test-public-chain"}
+         self.issuers = {
+             ("prt-openbao", "iori-kind-selfsigned"): {"spec": {"selfSigned": {}}},
+-            ("prt-openbao", "iori-kind-openbao-ca"): {"spec": {"ca": {"secretName": "iori-kind-openbao-ca"}}},
+         }
+         self.vaults = {}
+-        for namespace, name, port, secret in (
+-            ("prt-openbao", "bao-openbao-server", 8215, "openbao-tls"),
+-            ("prt-openbao", "bao-managed-https-issuer-client", 8200, "openbao-serving-ca"),
++        for namespace, name, port, trust in (
++            ("prt-openbao", "bao-openbao-server", 8215, ("openbao-tls", "tls.crt")),
++            ("prt-openbao", "bao-managed-https-issuer-client", 8200, ("openbao-serving-ca", "ca.crt")),
+             ("prt-cnpg", "bao-iori-cnpg-tenant-server", 8200, None),
+         ):
+             vault = {
+@@ -718,8 +717,8 @@ class IssuerConnectionTest(unittest.TestCase):
+                 "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name,
+                                         "serviceAccountRef": {"name": name}}},
+             }
+-            if secret:
+-                vault["caBundleSecretRef"] = {"name": secret, "key": "ca.crt"}
++            if trust:
++                vault["caBundleSecretRef"] = {"name": trust[0], "key": trust[1]}
+             else:
+                 vault["caBundle"] = base64.b64encode(b"test-public-chain").decode()
+             self.issuers[namespace, name] = {"spec": {"vault": vault}}
+@@ -741,6 +740,9 @@ class IssuerConnectionTest(unittest.TestCase):
+             (tenant, "auth", local["auth"]),
+             (tenant, "clientKeySecretRef", {"name": "other", "key": "tls.key"}),
+             (server, "caBundleSecretRef", local["caBundleSecretRef"]),
++            (server, "caBundleSecretRef", {"name": "openbao-tls", "key": "ca.crt"}),
++            (server, "caBundle", tenant["caBundle"]),
++            (server, "server", local["server"]),
+             (local, "caBundleSecretRef", server["caBundleSecretRef"]),
+             (local, "server", server["server"]),
+             (local, "caBundle", tenant["caBundle"]),
+@@ -750,10 +752,77 @@ class IssuerConnectionTest(unittest.TestCase):
+                     PKI.verify_issuer_connections(self.issuers, self.data)
+
+     def test_rejects_changed_bootstrap_signer(self):
+-        spec = self.issuers["prt-openbao", "iori-kind-openbao-ca"]["spec"]
+-        spec["ca"]["secretName"] = "other"
+-        with self.assertRaisesRegex(FAILURE, "unexpected bootstrap Issuer"):
++        issuer = self.issuers["prt-openbao", "iori-kind-selfsigned"]
++        legacy = {"spec": {"ca": {"secretName": "iori-kind-openbao-ca"}}}
++        with mock.patch.dict(issuer, legacy), self.assertRaisesRegex(FAILURE, "unexpected bootstrap Issuer"):
+             PKI.verify_issuer_connections(self.issuers, self.data)
++        self.issuers["prt-openbao", "iori-kind-openbao-ca"] = legacy
++        with self.assertRaisesRegex(FAILURE, "unexpected Vault Issuer"):
++            PKI.verify_issuer_connections(self.issuers, self.data)
++
++
++class OpenBaoBootstrapServerTest(unittest.TestCase):
++    def setUp(self):
++        self.key = ec.generate_private_key(ec.SECP256R1())
++        self.foreign_key = ec.generate_private_key(ec.SECP256R1())
++        self.name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "openbao.prt-openbao.svc.cluster.local")])
++        self.leaf = self.issue()
++
++    def issue(self, *, key=None, signer=None, issuer=None, ca=False, extra_usage=None, key_cert_sign=False,
++              algorithm=None, lifetime=timedelta(days=90), constraints=True, unknown_critical=False):
++        key = key or self.key
++        now = datetime.now(timezone.utc)
++        usages = [ExtendedKeyUsageOID.SERVER_AUTH]
++        if extra_usage is not None:
++            usages.append(extra_usage)
++        start = now - timedelta(minutes=2)
++        cert = (x509.CertificateBuilder()
++                .subject_name(self.name).issuer_name(issuer or self.name).public_key(key.public_key())
++                .serial_number(x509.random_serial_number())
++                .not_valid_before(start).not_valid_after(start + lifetime)
++                .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
++                                             data_encipherment=False, key_agreement=False, key_cert_sign=key_cert_sign,
++                                             crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
++                .add_extension(x509.ExtendedKeyUsage(usages), critical=False))
++        if constraints:
++            cert = cert.add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
++        if unknown_critical:
++            cert = cert.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.2.3.4.5"), b"test"),
++                                      critical=True)
++        return cert.sign(signer or key, algorithm or hashes.SHA256())
++
++    def test_certificate_requires_a_self_signed_p256_server_without_ca_permissions(self):
++        pem = self.leaf.public_bytes(Encoding.PEM)
++        self.assertEqual(PKI.bootstrap_server_certificate(pem), self.leaf)
++        foreign_ca = certificate(self.foreign_key, "foreign CA")
++        for leaf, failure in (
++            (self.issue(ca=True, key_cert_sign=True), "non-CA certificate"),
++            (self.issue(constraints=False), "non-CA certificate"),
++            (self.issue(algorithm=hashes.SHA384()), "ECDSA SHA-256"),
++            (self.issue(lifetime=timedelta(days=90, seconds=1)), "at most 90 days"),
++            (self.issue(unknown_critical=True), "unrecognized critical extension"),
++            (self.issue(key_cert_sign=True), "non-CA certificate"),
++            (self.issue(extra_usage=ExtendedKeyUsageOID.CLIENT_AUTH), "non-CA certificate"),
++            (self.issue(key=ec.generate_private_key(ec.SECP384R1())), "P-256"),
++            (self.issue(signer=self.foreign_key), "self-signed certificate"),
++            (self.issue(signer=self.foreign_key, issuer=foreign_ca.subject), "self-signed certificate"),
++        ):
++            with self.subTest(failure=failure), self.assertRaisesRegex(FAILURE, failure):
++                PKI.bootstrap_server_certificate(leaf.public_bytes(Encoding.PEM))
++        with self.assertRaisesRegex(FAILURE, "one canonical PEM certificate"):
++            PKI.bootstrap_server_certificate(pem + foreign_ca.public_bytes(Encoding.PEM))
++
++    def test_tls_secret_must_contain_exactly_the_issued_certificate(self):
++        pem = self.leaf.public_bytes(Encoding.PEM)
++        different = self.issue(key=self.foreign_key).public_bytes(Encoding.PEM)
++        with mock.patch.object(PKI, "output", return_value=base64.b64encode(pem)) as read:
++            PKI.verify_openbao_bootstrap_secret(KUBE, self.leaf)
++        read.assert_called_once_with(*KUBE, "get", "secret", "openbao-tls", "-n", "prt-openbao",
++                                     "-o", r"jsonpath={.data.tls\.crt}", timeout=40)
++        for contents in (b"", different, pem + different):
++            with self.subTest(pem=contents), mock.patch.object(PKI, "output", return_value=base64.b64encode(contents)), \
++                    self.assertRaisesRegex(FAILURE, "tls.crt differs from the issued bootstrap certificate"):
++                PKI.verify_openbao_bootstrap_secret(KUBE, self.leaf)
+
+
+ class OpenBaoServingCATest(unittest.TestCase):
+@@ -1116,12 +1185,17 @@ class CNPGMetricsTest(unittest.TestCase):
+
+ class MainTest(unittest.TestCase):
+     def test_default_run_keeps_public_certificate_and_service_checks(self):
+-        leaves, root = object(), object()
++        bootstrap, openbao, zot, root = object(), object(), object(), object()
++        leaves = {("prt-openbao", "tls-openbao-bootstrap-server"): bootstrap,
++                  ("prt-openbao", "tls-openbao-server"): openbao, ("prt-zot", "tls-zot-server"): zot}
++        retired_secret = mock.Mock()
+         with (
+             mock.patch.object(PKI.sys, "argv", ["verify-kind-pki.py", "--context", "kind-example"]),
+             mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}',
+                                                          json.dumps({"items": [pod("api-a")]}).encode()]) as output,
+             mock.patch.object(PKI, "verify_trust_distribution", return_value={}) as distribution,
++            mock.patch.dict(PKI.KIND, {"verify_openbao_bootstrap_ca_absent": retired_secret}),
++            mock.patch.object(PKI, "verify_openbao_bootstrap_secret") as bootstrap_secret,
+             mock.patch.object(PKI, "verify_openbao_serving_ca") as serving_ca,
+             mock.patch.object(PKI, "verify_trust_manager_webhook") as webhook,
+             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
+@@ -1137,13 +1211,16 @@ class MainTest(unittest.TestCase):
+
+         verify.assert_called_once_with([], [], {})
+         distribution.assert_called_once_with(mock.ANY)
++        retired_secret.assert_called_once_with(KUBE)
++        bootstrap_secret.assert_called_once_with(KUBE, bootstrap)
+         serving_ca.assert_called_once_with(mock.ANY, [], {})
+         webhook.assert_called_once_with(KUBE, mock.ANY, [], [], {}, leaves)
+         self.assertEqual(services.call_args_list, [
+-            mock.call(KUBE, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200),
+-            mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/readyz", 200),
+-            mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/v2/_catalog", 401),
+-            mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/v2/", 401),
++            mock.call(KUBE, root, openbao, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200),
++            mock.call(KUBE, bootstrap, bootstrap, "prt-openbao", "openbao", 8215, "/v1/sys/health", 200),
++            mock.call(KUBE, root, zot, "prt-zot", "zot", 5000, "/readyz", 200),
++            mock.call(KUBE, root, zot, "prt-zot", "zot", 5000, "/v2/_catalog", 401),
++            mock.call(KUBE, root, zot, "prt-zot", "zot", 5000, "/v2/", 401),
+         ])
+         listeners.assert_called_once_with(KUBE, mock.ANY, leaves, root)
+         admission.assert_called_once_with(mock.ANY, root)
+@@ -1160,7 +1237,9 @@ class MainTest(unittest.TestCase):
+     def test_passes_explicit_managed_route_bindings_to_the_system_verifier(self):
+         target = "/".join(("acc" + "1" * 17, "prj" + "2" * 17, "iap-" + "3" * 17, "ien-" + "4" * 17))
+         managed = {("account", "route"): object()}
+-        leaves, root = {}, object()
++        root = object()
++        leaves = {("prt-openbao", "tls-openbao-bootstrap-server"): object(),
++                  ("prt-openbao", "tls-openbao-server"): object(), ("prt-zot", "tls-zot-server"): object()}
+         argv = ["verify-kind-pki.py", "--context", "kind-example", "--managed-https-route", target]
+         with (
+             mock.patch.object(PKI.sys, "argv", argv),
+@@ -1168,8 +1247,10 @@ class MainTest(unittest.TestCase):
+             mock.patch.object(PKI, "verify_trust_distribution", return_value={}),
+             mock.patch.object(PKI, "verify_openbao_serving_ca") as serving_ca,
+             mock.patch.object(PKI, "verify_trust_manager_webhook"),
+-            mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed)}),
++            mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed),
++                                      "verify_openbao_bootstrap_ca_absent": mock.Mock()}),
+             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
++            mock.patch.object(PKI, "verify_openbao_bootstrap_secret"),
+             mock.patch.object(PKI, "probe"),
+             mock.patch.object(PKI, "verify_iori_listeners"),
+             mock.patch.object(PKI, "verify_native_admission_bundles"),
+diff --git a/scripts/verify-kind-pki.py b/scripts/verify-kind-pki.py
+index 918953c6be8515a492e3d8cce7309a15838ff762..0e86098e028fc92b9c7fa606f6d573effb075dcd 100644
+--- a/scripts/verify-kind-pki.py
++++ b/scripts/verify-kind-pki.py
+@@ -6,7 +6,7 @@
+ import argparse
+ import base64
+ from collections import Counter
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from hashlib import sha256
+ import http.client
+ import json
+@@ -25,8 +25,10 @@ from contextlib import contextmanager
+ from urllib.parse import urlencode
+
+ from cryptography import x509
++from cryptography.exceptions import InvalidSignature
++from cryptography.hazmat.primitives.asymmetric import ec
+ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+-from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID
++from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID, SignatureAlgorithmOID
+
+
+ KIND = runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/iori/tests/accept_openbao_kind.py"))
+@@ -43,8 +45,7 @@ SAN_FIELDS = (
+     ("dnsNames", x509.DNSName), ("uris", x509.UniformResourceIdentifier),
+     ("ipAddresses", x509.IPAddress), ("emailAddresses", x509.RFC822Name),
+ )
+-BOOTSTRAP = ("prt-openbao", "tls-openbao-bootstrap-ca")
+-INITIAL_SERVER = ("prt-openbao", "tls-openbao-bootstrap-server")
++INITIAL_SERVER = ("prt-openbao", KIND["OPENBAO_BOOTSTRAP_CERTIFICATE"])
+ TRUST_MANAGER = "trust-manager"
+ TRUST_NAMESPACE = "prt-trust-manager"
+ TRUST_SOURCE = "openbao-trust-source"
+@@ -109,7 +110,7 @@ IORI_LISTENERS = (
+         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
+     )),
+ )
+-DATABASE_CERTIFICATE_ROLES = {"client": 47, "server": 23, "peer": 3, "signer": 13, "ca": 1}
++DATABASE_CERTIFICATE_ROLES = {"client": 47, "server": 23, "peer": 3, "signer": 13}
+ NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=48, signer=14)
+ POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
+
+@@ -432,35 +433,66 @@ def verify_openbao_serving_ca(read, objects, public):
+ def verify_issuer_connections(issuers, data):
+     endpoint = "https://openbao.prt-openbao.svc.cluster.local"
+     transport = base64.b64encode(data["openbao-server.ca.crt"].encode("ascii")).decode("ascii")
+-    local = {
+-        (MANAGED_ISSUER_NAMESPACE, "iori-kind-selfsigned"): {"selfSigned": {}},
+-        (MANAGED_ISSUER_NAMESPACE, "iori-kind-openbao-ca"): {"ca": {"secretName": "iori-kind-openbao-ca"}},
+-    }
++    bootstrap_issuer = (MANAGED_ISSUER_NAMESPACE, KIND["OPENBAO_BOOTSTRAP_ISSUER"])
+     count = 0
+     for address, issuer in sorted(issuers.items()):
+         namespace, name = address
+         spec = issuer["spec"]
+-        if address in local:
+-            require(spec == local[address], f"{namespace}/{name}: unexpected bootstrap Issuer")
++        if address == bootstrap_issuer:
++            require(spec == {"selfSigned": {}}, f"{namespace}/{name}: unexpected bootstrap Issuer")
+             continue
+-        # Only the OpenBao server renews over the bootstrap listener. Public
+-        # CA references are local to prt-openbao. Other namespaces pin the PEM.
++        # Only the OpenBao server renews over the bootstrap listener and pins its TLS leaf.
++        # The other Vault Issuers use the OpenBao serving CA.
+         trust = {"caBundle": transport}
+-        port = 8200
++        server = f"{endpoint}:8200"
+         if namespace == MANAGED_ISSUER_NAMESPACE:
+-            serving = name == "bao-openbao-server"
+-            port = 8215 if serving else 8200
+-            secret = "openbao-tls" if serving else OPENBAO_SERVING_CA
+-            trust = {"caBundleSecretRef": {"name": secret, "key": "ca.crt"}}
++            trust = {"caBundleSecretRef": {"name": OPENBAO_SERVING_CA, "key": "ca.crt"}}
++            if name == "bao-openbao-server":
++                server = KIND["OPENBAO_BOOTSTRAP_URL"]
++                trust = {"caBundleSecretRef": KIND["OPENBAO_BOOTSTRAP_TRUST"]}
+         vault = spec.get("vault", {})
+         auth = {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name, "serviceAccountRef": {"name": name}}}
+         # The profile digest binds path and certificate subjects, including
+         # on-demand database issuers that have no current Certificate.
+         require(set(spec) == {"vault"} and "path" in vault and
+-                vault == {"path": vault["path"], "server": f"{endpoint}:{port}", "auth": auth, **trust},
++                vault == {"path": vault["path"], "server": server, "auth": auth, **trust},
+                 f"{namespace}/{name}: unexpected Vault Issuer transport or identity")
+         count += 1
+-    print(f"PASS {count} system Vault Issuer endpoints, CA bindings and Kubernetes identities")
++    print(f"PASS {count} system Vault Issuer endpoints, TLS trust bindings and Kubernetes identities")
++
++
++def bootstrap_server_certificate(pem):
++    name = INITIAL_SERVER[1]
++    leaf = single_pem_certificate(pem, name)
++    key = leaf.public_key()
++    require(isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1),
++            f"{name}: expected an ECDSA P-256 key")
++    expected_use = x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
++                                 data_encipherment=False, key_agreement=False, key_cert_sign=False,
++                                 crl_sign=False, encipher_only=False, decipher_only=False)
++    constraints = extension(leaf, x509.BasicConstraints)
++    require(leaf.signature_algorithm_oid == SignatureAlgorithmOID.ECDSA_WITH_SHA256,
++            f"{name}: expected an ECDSA SHA-256 signature")
++    require(timedelta(0) < leaf.not_valid_after_utc - leaf.not_valid_before_utc <= timedelta(hours=2160),
++            f"{name}: bootstrap lifetime must be at most 90 days")
++    require(not any(ext.critical and isinstance(ext.value, x509.UnrecognizedExtension) for ext in leaf.extensions),
++            f"{name}: unrecognized critical extension")
++    require(constraints is not None and not constraints.ca and extension(leaf, x509.KeyUsage) == expected_use and
++            extension(leaf, x509.ExtendedKeyUsage) == x509.ExtendedKeyUsage([EKU.SERVER_AUTH]),
++            f"{name}: expected a non-CA certificate for TLS servers")
++    try:
++        leaf.verify_directly_issued_by(leaf)
++    except (InvalidSignature, ValueError) as error:
++        raise KIND["AcceptanceFailure"](f"{name}: expected a self-signed certificate") from error
++    return leaf
++
++
++def verify_openbao_bootstrap_secret(kube, leaf):
++    trust = KIND["OPENBAO_BOOTSTRAP_TRUST"]
++    pem = output(*kube, "get", "secret", trust["name"], "-n", INITIAL_SERVER[0],
++                 "-o", r"jsonpath={.data.tls\.crt}", timeout=40)
++    require(base64.b64decode(pem, validate=True) == leaf.public_bytes(Encoding.PEM),
++            f"{INITIAL_SERVER[0]}/{trust['name']}: {trust['key']} differs from the issued bootstrap certificate")
+
+
+ def verify(objects, requests, public, managed=None):
+@@ -479,11 +511,17 @@ def verify(objects, requests, public, managed=None):
+     leaves, authorities, key_set, count = {}, {}, {public_key(root)}, Counter()
+     for (ns, name), cert in sorted(certs.items()):
+         spec = cert["spec"]
++        bootstrap = (ns, name) == INITIAL_SERVER
+         req = signed[cert["metadata"]["uid"], int(cert["status"]["revision"])]
+         require(req["metadata"]["namespace"] == ns and req["spec"]["issuerRef"]["name"] == spec["issuerRef"]["name"],
+                 "certificate request belongs to another issuer")
+         csr = x509.load_pem_x509_csr(base64.b64decode(req["spec"]["request"], validate=True))
+-        leaf = x509.load_pem_x509_certificates(base64.b64decode(req["status"]["certificate"], validate=True))[0]
++        pem = base64.b64decode(req["status"]["certificate"], validate=True)
++        if bootstrap:
++            require(req["spec"]["issuerRef"] == spec["issuerRef"], "unexpected OpenBao bootstrap request Issuer")
++            leaf = bootstrap_server_certificate(pem)
++        else:
++            leaf = x509.load_pem_x509_certificates(pem)[0]
+         require(csr.is_signature_valid and public_key(csr) == public_key(leaf), "invalid CSR or key mismatch")
+         require(leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc, "leaf is outside validity period")
+         check_names(csr, spec)
+@@ -495,7 +533,7 @@ def verify(objects, requests, public, managed=None):
+         require(name.endswith("-" + role), "certificate name conflicts with actual key usage")
+         leaves[ns, name] = leaf
+         count[role] += 1
+-        if (ns, name) not in (BOOTSTRAP, INITIAL_SERVER):
++        if not bootstrap:
+             vault = issuers[ns, spec["issuerRef"]["name"]]["spec"]["vault"]
+             mount, operation, subject = vault["path"].split("/")
+             require(mount.startswith("pki-") and operation == "sign" and
+@@ -506,13 +544,11 @@ def verify(objects, requests, public, managed=None):
+             leaf.verify_directly_issued_by(issuer)
+             authorities[mount] = public_key(issuer)
+         print(ns, name, role, spec["secretName"])
+-    current_ca(leaves[BOOTSTRAP], leaves[BOOTSTRAP], now)
+-    leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
+     require(len(authorities) == len(set(authorities.values())) == 23 and
+             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
+     require(count == NATIVE_JOB_CERTIFICATE_ROLES, "unexpected certificate roles")
+     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
+-          f"{len(leaves) - 2} OpenBao leaves and 2 bootstrap certificates")
++          f"{len(leaves) - 1} OpenBao leaves and 1 self-signed bootstrap server")
+     return leaves, root
+
+
+@@ -626,14 +662,14 @@ def verify_trust_manager_webhook(kube, read, objects, requests, public, leaves):
+     print("PASS trust-manager Ready Issuer and Certificate, validating webhook CA and live Service TLS")
+
+
+-def probe(kube, leaves, root, ns, name, remote, path, status):
++def probe(kube, root, leaf, ns, name, remote, path, status):
+     context = ssl.create_default_context(cadata=root.public_bytes(Encoding.PEM).decode("ascii"))
+     context.minimum_version = ssl.TLSVersion.TLSv1_3
+     dns = f"{name}.{ns}.svc.cluster.local"
+     with KIND["port_forward"](kube, ns, "svc/" + name, remote) as port:
+         with socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+                 context.wrap_socket(tcp, server_hostname=dns) as conn:
+-            require(conn.getpeercert(binary_form=True) == leaves[ns, f"tls-{name}-server"].public_bytes(Encoding.DER),
++            require(conn.getpeercert(binary_form=True) == leaf.public_bytes(Encoding.DER),
+                     "service presented a different certificate")
+             conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii"))
+             response = http.client.HTTPResponse(conn)
+@@ -644,7 +680,7 @@ def probe(kube, leaves, root, ns, name, remote, path, status):
+             if name == "openbao":
+                 health = json.loads(response.read(65536))
+                 require(health["initialized"] and not health["sealed"] and not health["standby"], "OpenBao not active")
+-            print("PASS", dns, conn.version(), path, status)
++            print("PASS", f"{dns}:{remote}", conn.version(), path, status)
+
+
+ def ready_pod_names(read, component, expected):
+@@ -1015,11 +1051,15 @@ def main():
+         print(f"PASS {len(managed)} managed HTTPS Issuer and Certificate bindings")
+     else:
+         leaves, root = verify(objects, requests, public)
++    KIND["verify_openbao_bootstrap_ca_absent"](kube)
++    bootstrap = leaves[INITIAL_SERVER]
++    verify_openbao_bootstrap_secret(kube, bootstrap)
+     verify_openbao_serving_ca(read, objects, public)
+     verify_trust_manager_webhook(kube, read, objects, requests, public, leaves)
+-    probe(kube, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
++    probe(kube, root, leaves["prt-openbao", "tls-openbao-server"], "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
++    probe(kube, bootstrap, bootstrap, "prt-openbao", "openbao", 8215, "/v1/sys/health", 200)
+     for path, status in (("/readyz", 200), ("/v2/_catalog", 401), ("/v2/", 401)):
+-        probe(kube, leaves, root, "prt-zot", "zot", 5000, path, status)
++        probe(kube, root, leaves["prt-zot", "tls-zot-server"], "prt-zot", "zot", 5000, path, status)
+     verify_iori_listeners(kube, read, leaves, root)
+     verify_native_admission_bundles(read, root)
+     verify_managed_issuer_client(read, leaves)

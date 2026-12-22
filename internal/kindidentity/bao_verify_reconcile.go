@@ -157,8 +157,7 @@ func (api *kubernetesAPI) reconcileCertificatePublication(ctx context.Context, g
 			return err
 		}
 		for file, projection := range map[string]string{
-			"openbao-bootstrap-ca.crt": "bootstrap-issuer.crt",
-			"openbao-renewal.ca.crt":   "ca.crt",
+			bootstrapPublicFile:        bootstrapPublicFile,
 			"openbao-transport.ca.crt": "serving-issuer.crt",
 		} {
 			public, err := readBootstrap(projection)

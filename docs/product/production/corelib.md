@@ -112,3 +112,9 @@ GOWORK=off go test -race -p 2 -count=1 -mod=readonly -timeout 5m \
 ### Допуск CertificateRequest
 
 Для v84 проверены исходники закреплённого `corelib v1.16.3`. Существующие `ids.IsValid` и `validate/nameform` проверяют формат идентификатора аккаунта и имени файла квитанции. Разбор PKCS#10 и проверку подписи выполняет стандартный `crypto/x509`. Сверка полного профиля с шаблоном закреплённого cert-manager относится к [конкретному сертификату Iori](../../../internal/kubeobserve/managed_https_request_profile.go). Условия автоматического HTTPS и базового режима политики теперь [общие для Iori API и контроллера](../../../internal/managedroute/authority.go). Контракта для назначения Iori и его квитанции в corelib нет.
+
+### Проверка первого соединения OpenBao
+
+Для v85 в закреплённом `corelib v1.16.3` проверены `grpcclient.TLSClientCreds` и `internal/tlsutil.LoadCAPool`. Первый собирает настройки gRPC с однократной загрузкой файлов. Второй загружает набор CA и доступен только внутри corelib. На портах 8215 и 8216 OpenBao требуется сверить один конкретный конечный сертификат на каждом новом соединении с учётом смены проекции.
+
+[Контроллер](../../../internal/kindidentity/projection.go) повторно использует проверку выпуска `verifyPublicationCertificateRequest` и сверку версий объектов `certificatePublicationProof.confirm`. [Локальный хук](../../../internal/kindidentity/shamir.go) и [слушатель продления](../../../internal/kindbaotls/renew.go) разбирают сертификат через одну функцию `OpenBaoBootstrapCertificate`. Имена, профиль выпуска и правила смены доверия зависят от установки Iori. В corelib они не переносились.

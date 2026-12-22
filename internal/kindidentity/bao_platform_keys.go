@@ -44,7 +44,7 @@ func ReconcileOpenBaoPlatformKeys(ctx context.Context, kubernetesOrigin string) 
 	defer cancel()
 	read := platformsecrets.NewHTTPStore(auditor.bao.http, auditor.bao.origin, auditor.token)
 	put := newPlatformKeyWriter(platformKeyWriterTokenFile, os.Getenv("IORI_CONTROLLER_POD_NAME"), os.Getenv("IORI_CONTROLLER_POD_UID"), func() (baoClient, error) {
-		return openBootstrapListener(platformLoginOrigin, foundationRoleWriterCAFile, "")
+		return openPlatformListener()
 	})
 	var problems []error
 	for _, consumer := range FoundationConsumers() {

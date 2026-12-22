@@ -571,7 +571,7 @@ func TestUnifiedOpenBaoTrustUsesOnlyTheServingIssuer(t *testing.T) {
 	rootKey, issuerKey, bootstrapKey, leafKey := kindPKITestKey(t), kindPKITestKey(t), kindPKITestKey(t), kindPKITestKey(t)
 	root := kindPKITestCA(t, kindPKIRootName, 1, 1, now, kindPKIRootTTL, rootKey, nil, rootKey)
 	issuer := kindPKITestCA(t, "Iori Kind openbao-server CA", 2, 0, now, kindPKICATTL, issuerKey, root, rootKey)
-	bootstrap := kindPKITestCA(t, "openbao-ca", 3, 1, now, kindPKIRootTTL, bootstrapKey, nil, bootstrapKey)
+	bootstrap := bootstrapTestLeaf(t, bootstrapKey, now, nil)
 	role := kindPKIRoles[0]
 	for _, candidate := range kindPKIRoles {
 		if candidate.name == "openbao-server" {
@@ -600,7 +600,7 @@ func TestUnifiedOpenBaoTrustUsesOnlyTheServingIssuer(t *testing.T) {
 	chain := kindPKIPublicPEM(first) + issuerPEM
 	files := map[string]string{
 		"root.crt": rootPEM, "openbao-server.issuer.crt": issuerPEM,
-		"openbao-transport.ca.crt": issuerPEM, "openbao-bootstrap-ca.crt": bootstrapPEM, "openbao-renewal.ca.crt": bootstrapPEM,
+		"openbao-transport.ca.crt": issuerPEM, bootstrapPublicFile: bootstrapPEM,
 		"openbao-server.crt": chain,
 	}
 	check := func(files map[string]string) error {
@@ -616,8 +616,9 @@ func TestUnifiedOpenBaoTrustUsesOnlyTheServingIssuer(t *testing.T) {
 		{"openbao-server.crt", kindPKIPublicPEM(first)},
 		{"openbao-server.crt", kindPKIPublicPEM(first) + bootstrapPEM},
 		{"openbao-transport.ca.crt", rootPEM},
-		{"openbao-renewal.ca.crt", issuerPEM},
-		{"openbao-bootstrap-ca.crt", ""},
+		{bootstrapPublicFile, issuerPEM},
+		{bootstrapPublicFile, kindPKIPublicPEM(bootstrapTestLeaf(t, leafKey, now, nil))},
+		{bootstrapPublicFile, ""},
 	} {
 		bad := maps.Clone(files)
 		bad[tc.key] = tc.value
@@ -625,7 +626,7 @@ func TestUnifiedOpenBaoTrustUsesOnlyTheServingIssuer(t *testing.T) {
 			t.Fatalf("accepted widened or missing transport trust in %s", tc.key)
 		}
 	}
-	files["openbao-renewal.ca.crt"], files["openbao-bootstrap-ca.crt"] = issuerPEM, issuerPEM
+	files[bootstrapPublicFile] = kindPKIPublicPEM(bootstrapTestLeaf(t, rootKey, now, nil))
 	if err := check(files); err == nil {
 		t.Fatal("accepted working trust on the independent bootstrap listener")
 	}

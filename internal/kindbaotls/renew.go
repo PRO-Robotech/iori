@@ -9,14 +9,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
@@ -34,20 +31,14 @@ const (
 func Maintain(ctx context.Context, diagnostics io.Writer) error {
 	server := &http.Server{
 		Addr:              renewAddress,
-		Handler:           renewalHandler(renewalTransport{caFile: filepath.Join(bootstrapDirectory, "ca.crt")}),
+		Handler:           renewalHandler(renewalTransport{bootstrap: bootstrapDirectory}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      25 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0),
-		TLSConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-				pair, err := tls.LoadX509KeyPair(filepath.Join(bootstrapDirectory, "tls.crt"), filepath.Join(bootstrapDirectory, "tls.key"))
-				return &pair, err
-			},
-		},
+		TLSConfig:         renewalTLSConfig(bootstrapDirectory),
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -62,54 +53,58 @@ func Maintain(ctx context.Context, diagnostics io.Writer) error {
 	return nil
 }
 
+func renewalTLSConfig(bootstrap string) *tls.Config {
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS12,
+		SessionTicketsDisabled: true,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return readBootstrapPair(bootstrap)
+		},
+	}
+}
+
+func readBootstrapPair(directory string) (*tls.Certificate, error) {
+	cert, key, err := readPair(directory)
+	defer clear(key)
+	if err != nil {
+		return nil, err
+	}
+	return bootstrapPair(cert, key, time.Now())
+}
+
 type renewalTransport struct {
-	caFile string
+	bootstrap string
 }
 
 func (t renewalTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	roots, err := renewalCAPool(t.caFile)
+	pair, err := readBootstrapPair(t.bootstrap)
 	if err != nil {
 		if request.Body != nil {
 			_ = request.Body.Close()
 		}
 		return nil, err
 	}
-	// Each request must authenticate against the current projection, including
-	// when the upstream keeps a previously authenticated connection open.
+	pin := pair.Leaf
+	roots := x509.NewCertPool()
+	roots.AddCert(pin)
+	// Each request authenticates a fresh TLS connection against the current
+	// projected leaf. The ordinary TLS verification still checks its validity
+	// and DNS name. The connection check also requires the exact peer leaf.
 	transport := &http.Transport{
-		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: kindidentity.OpenBaoServerName},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    roots,
+			ServerName: kindidentity.OpenBaoServerName,
+			VerifyConnection: func(connection tls.ConnectionState) error {
+				if len(connection.PeerCertificates) != 1 || !pin.Equal(connection.PeerCertificates[0]) {
+					return errors.New("OpenBao bootstrap listener presented a different certificate")
+				}
+				return nil
+			},
+		},
 		DisableKeepAlives: true,
 	}
 	return transport.RoundTrip(request)
-}
-
-func renewalCAPool(path string) (*x509.CertPool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, errors.New("OpenBao bootstrap CA is unavailable")
-	}
-	invalid := errors.New("OpenBao bootstrap TLS projection has an invalid CA bundle")
-	data = bytes.TrimSpace(data)
-	if len(data) == 0 {
-		return nil, invalid
-	}
-	pool := x509.NewCertPool()
-	for len(data) != 0 {
-		block, rest := pem.Decode(data)
-		// pem.Decode can skip invalid data before a valid certificate.
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
-			!bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) ||
-			bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
-			return nil, invalid
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil || !cert.BasicConstraintsValid || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
-			return nil, invalid
-		}
-		pool.AddCert(cert)
-		data = bytes.TrimSpace(rest)
-	}
-	return pool, nil
 }
 
 func refreshLoop(ctx context.Context, diagnostics io.Writer) {
@@ -117,7 +112,7 @@ func refreshLoop(ctx context.Context, diagnostics io.Writer) {
 	defer ticker.Stop()
 	last := ""
 	for {
-		err := refreshServing(issuedDirectory, trustDirectory, activeBundle, time.Now())
+		err := refreshActive(bootstrapDirectory, issuedDirectory, trustDirectory, activeBundle, time.Now())
 		message := ""
 		if err != nil {
 			message = err.Error()

@@ -38,9 +38,18 @@ class KindOAuthReconciliationTests(certificate_tests.KindCertificatePublicationT
         self.assertFalse(gateway["automountServiceAccountToken"])
         main, = gateway["containers"]
         self.assertEqual(main["args"], ["public-gateway"])
-        projected, = gateway["volumes"]
-        self.assertEqual(projected["name"], "gateway")
-        sources = projected["projected"]["sources"]
+        self.assertCountEqual(main["volumeMounts"], [
+            {"name": "gateway", "mountPath": "/var/run/iori/gateway", "readOnly": True},
+            {"name": "metrics-registry", "mountPath": "/etc/iori/observations", "readOnly": True},
+        ])
+        self.assertCountEqual([v["name"] for v in gateway["volumes"]], ["gateway", "metrics-registry"])
+        volumes = {v["name"]: v for v in gateway["volumes"]}
+        self.assertEqual(volumes["metrics-registry"], {
+            "name": "metrics-registry",
+            "configMap": {"name": "iori-metrics-registry", "defaultMode": 0o440,
+                          "items": [{"key": "registry.json", "path": "registry.json"}]},
+        })
+        sources = volumes["gateway"]["projected"]["sources"]
         self.assertTrue(all("serviceAccountToken" not in source for source in sources))
         self.assertCountEqual([source["configMap"] for source in sources
                                if source.get("configMap", {}).get("name") in RECEIPTS], [

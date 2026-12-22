@@ -3535,7 +3535,13 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(vault["caBundleSecretRef"], {"name": serving_ca, "key": "ca.crt"})
         self.assertNotIn("caBundle", vault)
         bootstrap = docs["Issuer", "bao-openbao-server"]["spec"]["vault"]
-        self.assertEqual(bootstrap["caBundleSecretRef"], {"name": "openbao-tls", "key": "ca.crt"})
+        self.assertEqual(bootstrap["caBundleSecretRef"], {"name": "openbao-tls", "key": "tls.crt"})
+        self.assertNotIn(("Issuer", "iori-kind-openbao-ca"), docs)
+        self.assertNotIn(("Certificate", "tls-openbao-bootstrap-ca"), docs)
+        initial = docs["Certificate", "tls-openbao-bootstrap-server"]["spec"]
+        self.assertEqual(initial["issuerRef"]["name"], "iori-kind-selfsigned")
+        self.assertFalse(initial["isCA"])
+        self.assertEqual(initial["privateKey"]["rotationPolicy"], "Always")
 
         bootstrap_sources = next(v for v in controller["volumes"] if v["name"] == "openbao-bootstrap")["projected"]["sources"]
         self.assertIn({"secret": {"name": serving_ca, "optional": True,

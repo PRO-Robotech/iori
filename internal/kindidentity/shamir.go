@@ -85,12 +85,40 @@ func requireTrustManagerProfile(source publishedConfigMap, profile kindPKIProfil
 // OpenBaoPostStart consumes the kubelet projection and contacts only the
 // loopback listener. The controller owns all Kubernetes reads and writes.
 func OpenBaoPostStart(ctx context.Context) error {
-	bao, err := openBootstrapListener(OpenBaoBootstrapOrigin, "/etc/iory-tls/ca.crt", "")
-	if err != nil {
-		return err
+	return postStartWithProjection(ctx, OpenBaoBootstrapOrigin, "/etc/iory-tls/tls.crt", unsealDirectory)
+}
+
+// OpenBao loads the TLS pair before its file watcher records the first
+// digest. Confirm the projected leaf after the listener has answered, even
+// on a fresh store. If rotation raced startup, retry only the unauthenticated
+// status read. A persistently stale listener fails the bounded postStart hook
+// so kubelet can restart it. A share submission is never replayed here.
+func postStartWithProjection(ctx context.Context, origin, certFile, dir string) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		leaf, err := readBootstrapLeaf(certFile, time.Now())
+		if err != nil {
+			return err
+		}
+		bao, err := openBootstrapListener(origin, leaf, "")
+		if err != nil {
+			return err
+		}
+		if _, err := bao.status(ctx); err == nil {
+			current, err := readBootstrapLeaf(certFile, time.Now())
+			if err == nil && current.Equal(leaf) {
+				defer bao.http.CloseIdleConnections()
+				return bao.restore(ctx, dir)
+			}
+		}
+		bao.http.CloseIdleConnections()
+		select {
+		case <-ctx.Done():
+			return errors.New("OpenBao local TLS listener did not converge to the projected certificate")
+		case <-ticker.C:
+		}
 	}
-	defer bao.http.CloseIdleConnections()
-	return bao.restore(ctx, unsealDirectory)
 }
 
 func (b baoClient) waitSealStatus(ctx context.Context) (baoStatus, error) {

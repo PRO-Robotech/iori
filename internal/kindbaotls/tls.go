@@ -7,7 +7,6 @@ package kindbaotls
 import (
 	"bytes"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -28,7 +27,7 @@ const (
 )
 
 // Prepare selects a working pair before the official OpenBao container starts.
-// On a fresh install or an expired leaf, the separately issued bootstrap pair
+// On a fresh install or an expired leaf, the self-signed bootstrap pair
 // allows OpenBao to start so cert-manager can obtain a working pair.
 func Prepare() error {
 	return prepare(bootstrapDirectory, issuedDirectory, trustDirectory, activeBundle, time.Now())
@@ -38,31 +37,59 @@ func prepare(bootstrap, issued, trust, active string, now time.Time) error {
 	if err := refreshServing(issued, trust, active, now); err == nil {
 		return nil
 	}
+	return stageBootstrap(bootstrap, active, now)
+}
+
+// Refresh the bootstrap pair if cert-manager rotates it before OpenBao has
+// issued the working certificate. Once serving has switched, a stale or
+// incomplete working projection must never roll the listener back.
+func refreshActive(bootstrap, issued, trust, active string, now time.Time) error {
+	err := refreshServing(issued, trust, active, now)
+	if err == nil {
+		return nil
+	}
+	current, readErr := os.ReadFile(active)
+	defer clear(current)
+	if readErr != nil {
+		return err
+	}
+	// Classify only the previously staged pair, even if its leaf just
+	// expired. The replacement always undergoes the full current-time check.
+	pair, pairErr := tls.X509KeyPair(current, current)
+	if pairErr != nil || len(pair.Certificate) != 1 || pair.Leaf == nil {
+		return err
+	}
+	leaf := pair.Leaf
+	if !bytes.Equal(leaf.RawSubject, leaf.RawIssuer) ||
+		leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) != nil {
+		return err
+	}
+	return stageBootstrap(bootstrap, active, now)
+}
+
+func stageBootstrap(bootstrap, active string, now time.Time) error {
 	cert, key, err := readPair(bootstrap)
 	defer clear(key)
 	if err != nil {
 		return err
 	}
-	ca, err := os.ReadFile(filepath.Join(bootstrap, "ca.crt"))
-	if err != nil {
-		return errors.New("OpenBao bootstrap CA is unavailable")
-	}
-	pool, err := certificatePool(ca)
-	if err != nil {
+	if _, err := bootstrapPair(cert, key, now); err != nil {
 		return err
+	}
+	return stageBundle(active, cert, key)
+}
+
+func bootstrapPair(cert, key []byte, now time.Time) (*tls.Certificate, error) {
+	leaf, err := kindidentity.OpenBaoBootstrapCertificate(cert, now)
+	if err != nil {
+		return nil, err
 	}
 	pair, err := tls.X509KeyPair(cert, key)
 	if err != nil {
-		return errors.New("OpenBao bootstrap certificate and key do not match")
+		return nil, errors.New("OpenBao bootstrap certificate and key do not match")
 	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return errors.New("OpenBao bootstrap certificate is invalid")
-	}
-	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: kindidentity.OpenBaoServerName, Roots: pool, CurrentTime: now}); err != nil {
-		return errors.New("OpenBao bootstrap certificate failed verification")
-	}
-	return stageBundle(active, cert, key)
+	pair.Leaf = leaf
+	return &pair, nil
 }
 
 func refreshServing(issued, trust, active string, now time.Time) error {
@@ -107,14 +134,6 @@ func readTrust(directory string) ([]byte, []byte, error) {
 		return nil, nil, errors.New("OpenBao serving trust is unavailable")
 	}
 	return root, issuer, nil
-}
-
-func certificatePool(pemData []byte) (*x509.CertPool, error) {
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemData) {
-		return nil, errors.New("OpenBao TLS trust is invalid")
-	}
-	return pool, nil
 }
 
 // Both OpenBao TLS paths refer to one atomically replaced file. A concurrent

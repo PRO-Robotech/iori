@@ -1578,11 +1578,11 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "ee75b036286df3ae3e302eac67aa3e14c6117cc36720564f2539e70d9c5a956c"
+CERTIFICATE_BINDINGS_SHA256 = "96d28082ad1663d038b78ee816736fae843db247496e2a37bf72301a5f5a05c2"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "554b582eb73db1b77482ac8debd2ce2e062e6a7bee620d8cd7cddb8bb9c99742"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "18c96c9654ce39fa6ac4f6adb356924040e75de2197bee83fd09f48204d0e6a8"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "ed3a05de874cbb011eb6d324fbcf0fc3641d35b8196fc73f870c04593de47df0"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "84a507c087053637f040e82b1636524373194862750b411a0a6243174f265fe8"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -3692,15 +3692,43 @@ def verify_trust_manager_identity(pair):
                     "unexpected trust-manager webhook certificate profile")
 
 
+OPENBAO_BOOTSTRAP_ISSUER = "iori-kind-selfsigned"
+OPENBAO_BOOTSTRAP_CERTIFICATE = "tls-openbao-bootstrap-server"
+OPENBAO_BOOTSTRAP_TRUST = {"name": "openbao-tls", "key": "tls.crt"}
+OPENBAO_BOOTSTRAP_URL = "https://openbao.prt-openbao.svc.cluster.local:8215"
+
+
+def verify_openbao_bootstrap_ca_absent(kube):
+    retired = output(*kube, "get", "secret", "iori-kind-openbao-ca", "-n", "prt-openbao",
+                     "--ignore-not-found", "-o", "name")
+    require(not retired.strip(), "prt-openbao still has the retired bootstrap CA Secret")
+
+
+def verify_openbao_bootstrap_profile(spec):
+    expected_dns = ["openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"]
+    require(spec.get("secretName") == OPENBAO_BOOTSTRAP_TRUST["name"]
+            and spec.get("issuerRef") == {"name": OPENBAO_BOOTSTRAP_ISSUER, "kind": "Issuer", "group": "cert-manager.io"}
+            and spec.get("commonName") == expected_dns[-1]
+            and sorted(spec.get("dnsNames", ())) == expected_dns
+            and sorted(spec.get("usages", ())) == ["digital signature", "server auth"]
+            and spec.get("duration") in ("2160h", "2160h0m0s")
+            and spec.get("renewBefore") in ("360h", "360h0m0s")
+            and spec.get("privateKey") == {"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256,
+                                           "rotationPolicy": "Always"}
+            and not any(spec.get(key) for key in ("isCA", "ipAddresses", "uris", "emailAddresses", "otherNames",
+                                                  "subject", "literalSubject", "renewBeforePercentage")),
+            "unexpected OpenBao bootstrap server certificate profile")
+
+
 def verify_installed_certificates(items, managed=None, *, database=False, native_jobs=True):
-    counts = {"prt-iori": 27, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
+    counts = {"prt-iori": 27, "prt-kaname": 10, "prt-openbao": 6, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 3, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 45, "prt-cnpg": 9, "prt-openbao": 10})
+        counts.update({"prt-iori": 45, "prt-cnpg": 9, "prt-openbao": 9})
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
     if database and native_jobs:
-        counts.update({"prt-iori": 46, "prt-openbao": 11})
+        counts.update({"prt-iori": 46, "prt-openbao": 10})
         unbound.update(("prt-cnpg", name) for name in TENANT_DATABASE_CLIENTS.values())
         expected_digest = NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256
     total = sum(counts.values())
@@ -3722,9 +3750,19 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
                     for c in obj.get("status", {}).get("conditions", [])),
                 f"{ns}/{name} has no current Ready condition")
         if obj["kind"] == "Issuer":
+            if (ns, name) == ("prt-openbao", OPENBAO_BOOTSTRAP_ISSUER):
+                require(spec == {"selfSigned": {}}, "unexpected OpenBao bootstrap Issuer")
+            if (ns, name) == ("prt-openbao", "bao-openbao-server"):
+                vault = spec.get("vault", {})
+                require(vault.get("server") == OPENBAO_BOOTSTRAP_URL
+                        and vault.get("caBundleSecretRef") == OPENBAO_BOOTSTRAP_TRUST and "caBundle" not in vault,
+                        "unexpected OpenBao bootstrap Vault trust")
             issuers.add((ns, name))
             continue
         require(obj["kind"] == "Certificate", "unexpected PKI resource")
+        require(not spec.get("isCA"), "unexpected certificate authority")
+        if (ns, name) == ("prt-openbao", OPENBAO_BOOTSTRAP_CERTIFICATE):
+            verify_openbao_bootstrap_profile(spec)
         if ns == "prt-iori":
             require(spec["secretName"] == name, f"{ns}/{name} does not own its namesake Secret")
         counts[ns] -= 1
@@ -3744,9 +3782,6 @@ def verify_installed_certificates(items, managed=None, *, database=False, native
         usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
         role = {frozenset(): "signer", frozenset({"server auth"}): "server",
                 frozenset({"client auth"}): "client", frozenset({"client auth", "server auth"}): "peer"}[frozenset(usage)]
-        if spec.get("isCA"):
-            require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
-            role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
     verify_trust_manager_identity(trust_manager)
     require(not any(counts.values()) and len(leaves) == len(outputs) == len(references) == total
@@ -4482,6 +4517,7 @@ class Acceptance:
             verify_installed_certificates(certificates, managed, database=True)
         else:
             verify_installed_certificates(certificates, database=True)
+        verify_openbao_bootstrap_ca_absent(self.kubectl)
 
     def register_through_mailbox(self, attach):
         self.phase("register a fresh user through admin")

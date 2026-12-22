@@ -22,7 +22,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 SPEC = importlib.util.spec_from_file_location("verify_kind_pki", Path(__file__).with_name("verify-kind-pki.py"))
 PKI = importlib.util.module_from_spec(SPEC)
@@ -421,7 +421,7 @@ class NativeAdmissionBundleTest(unittest.TestCase):
         ])
         verify.assert_called_once_with(configurations, "root-pem", native_cnpg_ingress=True)
         verify_cnpg.assert_called_once_with(read, "root-pem")
-        self.assertIn("all 9 Iori admission routes and verified for CNPG", log.getvalue())
+        self.assertIn("all 10 Iori admission routes and verified for CNPG", log.getvalue())
 
 
 def helm_resource(kind, api_version, name, namespace, release, release_namespace):
@@ -704,12 +704,11 @@ class IssuerConnectionTest(unittest.TestCase):
         self.data = {"openbao-server.ca.crt": "test-public-chain"}
         self.issuers = {
             ("prt-openbao", "iori-kind-selfsigned"): {"spec": {"selfSigned": {}}},
-            ("prt-openbao", "iori-kind-openbao-ca"): {"spec": {"ca": {"secretName": "iori-kind-openbao-ca"}}},
         }
         self.vaults = {}
-        for namespace, name, port, secret in (
-            ("prt-openbao", "bao-openbao-server", 8215, "openbao-tls"),
-            ("prt-openbao", "bao-managed-https-issuer-client", 8200, "openbao-serving-ca"),
+        for namespace, name, port, trust in (
+            ("prt-openbao", "bao-openbao-server", 8215, ("openbao-tls", "tls.crt")),
+            ("prt-openbao", "bao-managed-https-issuer-client", 8200, ("openbao-serving-ca", "ca.crt")),
             ("prt-cnpg", "bao-iori-cnpg-tenant-server", 8200, None),
         ):
             vault = {
@@ -718,8 +717,8 @@ class IssuerConnectionTest(unittest.TestCase):
                 "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": name,
                                         "serviceAccountRef": {"name": name}}},
             }
-            if secret:
-                vault["caBundleSecretRef"] = {"name": secret, "key": "ca.crt"}
+            if trust:
+                vault["caBundleSecretRef"] = {"name": trust[0], "key": trust[1]}
             else:
                 vault["caBundle"] = base64.b64encode(b"test-public-chain").decode()
             self.issuers[namespace, name] = {"spec": {"vault": vault}}
@@ -741,6 +740,9 @@ class IssuerConnectionTest(unittest.TestCase):
             (tenant, "auth", local["auth"]),
             (tenant, "clientKeySecretRef", {"name": "other", "key": "tls.key"}),
             (server, "caBundleSecretRef", local["caBundleSecretRef"]),
+            (server, "caBundleSecretRef", {"name": "openbao-tls", "key": "ca.crt"}),
+            (server, "caBundle", tenant["caBundle"]),
+            (server, "server", local["server"]),
             (local, "caBundleSecretRef", server["caBundleSecretRef"]),
             (local, "server", server["server"]),
             (local, "caBundle", tenant["caBundle"]),
@@ -750,10 +752,77 @@ class IssuerConnectionTest(unittest.TestCase):
                     PKI.verify_issuer_connections(self.issuers, self.data)
 
     def test_rejects_changed_bootstrap_signer(self):
-        spec = self.issuers["prt-openbao", "iori-kind-openbao-ca"]["spec"]
-        spec["ca"]["secretName"] = "other"
-        with self.assertRaisesRegex(FAILURE, "unexpected bootstrap Issuer"):
+        issuer = self.issuers["prt-openbao", "iori-kind-selfsigned"]
+        legacy = {"spec": {"ca": {"secretName": "iori-kind-openbao-ca"}}}
+        with mock.patch.dict(issuer, legacy), self.assertRaisesRegex(FAILURE, "unexpected bootstrap Issuer"):
             PKI.verify_issuer_connections(self.issuers, self.data)
+        self.issuers["prt-openbao", "iori-kind-openbao-ca"] = legacy
+        with self.assertRaisesRegex(FAILURE, "unexpected Vault Issuer"):
+            PKI.verify_issuer_connections(self.issuers, self.data)
+
+
+class OpenBaoBootstrapServerTest(unittest.TestCase):
+    def setUp(self):
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.foreign_key = ec.generate_private_key(ec.SECP256R1())
+        self.name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "openbao.prt-openbao.svc.cluster.local")])
+        self.leaf = self.issue()
+
+    def issue(self, *, key=None, signer=None, issuer=None, ca=False, extra_usage=None, key_cert_sign=False,
+              algorithm=None, lifetime=timedelta(days=90), constraints=True, unknown_critical=False):
+        key = key or self.key
+        now = datetime.now(timezone.utc)
+        usages = [ExtendedKeyUsageOID.SERVER_AUTH]
+        if extra_usage is not None:
+            usages.append(extra_usage)
+        start = now - timedelta(minutes=2)
+        cert = (x509.CertificateBuilder()
+                .subject_name(self.name).issuer_name(issuer or self.name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(start).not_valid_after(start + lifetime)
+                .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                                             data_encipherment=False, key_agreement=False, key_cert_sign=key_cert_sign,
+                                             crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+                .add_extension(x509.ExtendedKeyUsage(usages), critical=False))
+        if constraints:
+            cert = cert.add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+        if unknown_critical:
+            cert = cert.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.2.3.4.5"), b"test"),
+                                      critical=True)
+        return cert.sign(signer or key, algorithm or hashes.SHA256())
+
+    def test_certificate_requires_a_self_signed_p256_server_without_ca_permissions(self):
+        pem = self.leaf.public_bytes(Encoding.PEM)
+        self.assertEqual(PKI.bootstrap_server_certificate(pem), self.leaf)
+        foreign_ca = certificate(self.foreign_key, "foreign CA")
+        for leaf, failure in (
+            (self.issue(ca=True, key_cert_sign=True), "non-CA certificate"),
+            (self.issue(constraints=False), "non-CA certificate"),
+            (self.issue(algorithm=hashes.SHA384()), "ECDSA SHA-256"),
+            (self.issue(lifetime=timedelta(days=90, seconds=1)), "at most 90 days"),
+            (self.issue(unknown_critical=True), "unrecognized critical extension"),
+            (self.issue(key_cert_sign=True), "non-CA certificate"),
+            (self.issue(extra_usage=ExtendedKeyUsageOID.CLIENT_AUTH), "non-CA certificate"),
+            (self.issue(key=ec.generate_private_key(ec.SECP384R1())), "P-256"),
+            (self.issue(signer=self.foreign_key), "self-signed certificate"),
+            (self.issue(signer=self.foreign_key, issuer=foreign_ca.subject), "self-signed certificate"),
+        ):
+            with self.subTest(failure=failure), self.assertRaisesRegex(FAILURE, failure):
+                PKI.bootstrap_server_certificate(leaf.public_bytes(Encoding.PEM))
+        with self.assertRaisesRegex(FAILURE, "one canonical PEM certificate"):
+            PKI.bootstrap_server_certificate(pem + foreign_ca.public_bytes(Encoding.PEM))
+
+    def test_tls_secret_must_contain_exactly_the_issued_certificate(self):
+        pem = self.leaf.public_bytes(Encoding.PEM)
+        different = self.issue(key=self.foreign_key).public_bytes(Encoding.PEM)
+        with mock.patch.object(PKI, "output", return_value=base64.b64encode(pem)) as read:
+            PKI.verify_openbao_bootstrap_secret(KUBE, self.leaf)
+        read.assert_called_once_with(*KUBE, "get", "secret", "openbao-tls", "-n", "prt-openbao",
+                                     "-o", r"jsonpath={.data.tls\.crt}", timeout=40)
+        for contents in (b"", different, pem + different):
+            with self.subTest(pem=contents), mock.patch.object(PKI, "output", return_value=base64.b64encode(contents)), \
+                    self.assertRaisesRegex(FAILURE, "tls.crt differs from the issued bootstrap certificate"):
+                PKI.verify_openbao_bootstrap_secret(KUBE, self.leaf)
 
 
 class OpenBaoServingCATest(unittest.TestCase):
@@ -1116,12 +1185,17 @@ class CNPGMetricsTest(unittest.TestCase):
 
 class MainTest(unittest.TestCase):
     def test_default_run_keeps_public_certificate_and_service_checks(self):
-        leaves, root = object(), object()
+        bootstrap, openbao, zot, root = object(), object(), object(), object()
+        leaves = {("prt-openbao", "tls-openbao-bootstrap-server"): bootstrap,
+                  ("prt-openbao", "tls-openbao-server"): openbao, ("prt-zot", "tls-zot-server"): zot}
+        retired_secret = mock.Mock()
         with (
             mock.patch.object(PKI.sys, "argv", ["verify-kind-pki.py", "--context", "kind-example"]),
             mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}',
                                                          json.dumps({"items": [pod("api-a")]}).encode()]) as output,
             mock.patch.object(PKI, "verify_trust_distribution", return_value={}) as distribution,
+            mock.patch.dict(PKI.KIND, {"verify_openbao_bootstrap_ca_absent": retired_secret}),
+            mock.patch.object(PKI, "verify_openbao_bootstrap_secret") as bootstrap_secret,
             mock.patch.object(PKI, "verify_openbao_serving_ca") as serving_ca,
             mock.patch.object(PKI, "verify_trust_manager_webhook") as webhook,
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
@@ -1137,13 +1211,16 @@ class MainTest(unittest.TestCase):
 
         verify.assert_called_once_with([], [], {})
         distribution.assert_called_once_with(mock.ANY)
+        retired_secret.assert_called_once_with(KUBE)
+        bootstrap_secret.assert_called_once_with(KUBE, bootstrap)
         serving_ca.assert_called_once_with(mock.ANY, [], {})
         webhook.assert_called_once_with(KUBE, mock.ANY, [], [], {}, leaves)
         self.assertEqual(services.call_args_list, [
-            mock.call(KUBE, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200),
-            mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/readyz", 200),
-            mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/v2/_catalog", 401),
-            mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/v2/", 401),
+            mock.call(KUBE, root, openbao, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200),
+            mock.call(KUBE, bootstrap, bootstrap, "prt-openbao", "openbao", 8215, "/v1/sys/health", 200),
+            mock.call(KUBE, root, zot, "prt-zot", "zot", 5000, "/readyz", 200),
+            mock.call(KUBE, root, zot, "prt-zot", "zot", 5000, "/v2/_catalog", 401),
+            mock.call(KUBE, root, zot, "prt-zot", "zot", 5000, "/v2/", 401),
         ])
         listeners.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         admission.assert_called_once_with(mock.ANY, root)
@@ -1160,7 +1237,9 @@ class MainTest(unittest.TestCase):
     def test_passes_explicit_managed_route_bindings_to_the_system_verifier(self):
         target = "/".join(("acc" + "1" * 17, "prj" + "2" * 17, "iap-" + "3" * 17, "ien-" + "4" * 17))
         managed = {("account", "route"): object()}
-        leaves, root = {}, object()
+        root = object()
+        leaves = {("prt-openbao", "tls-openbao-bootstrap-server"): object(),
+                  ("prt-openbao", "tls-openbao-server"): object(), ("prt-zot", "tls-zot-server"): object()}
         argv = ["verify-kind-pki.py", "--context", "kind-example", "--managed-https-route", target]
         with (
             mock.patch.object(PKI.sys, "argv", argv),
@@ -1168,8 +1247,10 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_trust_distribution", return_value={}),
             mock.patch.object(PKI, "verify_openbao_serving_ca") as serving_ca,
             mock.patch.object(PKI, "verify_trust_manager_webhook"),
-            mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed)}),
+            mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed),
+                                      "verify_openbao_bootstrap_ca_absent": mock.Mock()}),
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
+            mock.patch.object(PKI, "verify_openbao_bootstrap_secret"),
             mock.patch.object(PKI, "probe"),
             mock.patch.object(PKI, "verify_iori_listeners"),
             mock.patch.object(PKI, "verify_native_admission_bundles"),
