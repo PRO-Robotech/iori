@@ -64,6 +64,9 @@ type KanameConfig struct {
 	PortalClientID   string
 	TLSConfig        *tls.Config
 	Timeout          time.Duration
+	// ReadTLS reloads the installed system trust and client credentials together.
+	// Endpoints and certificate verification policy remain fixed for the client.
+	ReadTLS func() (KanameTLSMaterial, error)
 
 	// RequireDirectAudience accepts tokens for Audience alone and rejects act
 	// claims. NewDirectKaname enables it for the credential relay.
@@ -78,8 +81,7 @@ type KanameConfig struct {
 	VaultExchange         VaultExchangeTransport
 }
 
-// Kaname asks the pinned Kaname issuer and IAM authority for fresh decisions.
-type Kaname struct {
+type kanameProfile struct {
 	introspectionURL      string
 	issuer                string
 	audience              string
@@ -88,12 +90,19 @@ type Kaname struct {
 	portalClientID        string
 	serviceAccountClients map[string]string
 	timeout               time.Duration
-	introspection         *http.Client
-	connection            *grpc.ClientConn
-	revocationConnection  *grpc.ClientConn
-	iam                   iamv1.InternalIAMServiceClient
-	revocations           iamv1.InternalSessionRevocationsServiceClient
 	vaultExchange         VaultExchangeTransport
+}
+
+// Kaname asks the pinned Kaname issuer and IAM authority for fresh decisions.
+type Kaname struct {
+	kanameProfile
+	introspection        *http.Client
+	connection           *grpc.ClientConn
+	revocationConnection *grpc.ClientConn
+	iam                  iamv1.InternalIAMServiceClient
+	revocations          iamv1.InternalSessionRevocationsServiceClient
+	rotation             *kanameRotation
+	generation           *kanameGeneration
 }
 
 type actorVerification struct {
@@ -111,6 +120,13 @@ var _ Authority = (*Kaname)(nil)
 // NewKaname configures direct mTLS clients. The calls themselves determine
 // whether the installed caller certificates and profiles have been admitted.
 func NewKaname(cfg KanameConfig) (*Kaname, error) {
+	if cfg.ReadTLS != nil {
+		return newRotatingKaname(cfg)
+	}
+	return newKaname(cfg, nil)
+}
+
+func newKaname(cfg KanameConfig, generation *kanameGeneration) (*Kaname, error) {
 	endpoint, err := url.Parse(cfg.IntrospectionURL)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" ||
 		endpoint.User != nil || endpoint.EscapedPath() != introspectionPath ||
@@ -149,7 +165,7 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 	}
 	clientTLS := cfg.TLSConfig.Clone()
 	clientTLS.MinVersion = max(clientTLS.MinVersion, tls.VersionTLS12)
-	connection, err := dialAuthority(cfg.IAMAddress, clientTLS)
+	connection, err := dialAuthority(cfg.IAMAddress, clientTLS, generation)
 	if err != nil {
 		return nil, fmt.Errorf("configure Kaname IAM connection: %w", err)
 	}
@@ -160,35 +176,36 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		revocationTLS := cfg.RevocationTLSConfig.Clone()
 		revocationTLS.RootCAs = revocationTLS.RootCAs.Clone()
 		revocationTLS.MinVersion = max(revocationTLS.MinVersion, tls.VersionTLS12)
-		revocationConnection, err = dialAuthority(cfg.RevocationAddress, revocationTLS)
+		revocationConnection, err = dialAuthority(cfg.RevocationAddress, revocationTLS, generation)
 		if err != nil {
 			_ = connection.Close()
 			return nil, fmt.Errorf("configure Kaname session revocation connection: %w", err)
 		}
 		revocationClient = iamv1.NewInternalSessionRevocationsServiceClient(revocationConnection)
 	}
+	introspectionTransport := &http.Transport{
+		TLSClientConfig:   clientTLS.Clone(),
+		ForceAttemptHTTP2: true,
+		IdleConnTimeout:   90 * time.Second,
+	}
+	if generation != nil {
+		introspectionTransport.DialTLSContext = generation.dialHTTP(introspectionTransport, cfg.Timeout)
+	}
 	return &Kaname{
-		introspectionURL:      endpoint.String(),
-		issuer:                cfg.Issuer,
-		audience:              cfg.Audience,
-		excludedAudience:      cfg.ExcludedAudience,
-		requireDirectAudience: cfg.RequireDirectAudience,
-		portalClientID:        cfg.PortalClientID,
-		serviceAccountClients: clients,
-		timeout:               cfg.Timeout,
+		kanameProfile: kanameProfile{
+			introspectionURL: endpoint.String(), issuer: cfg.Issuer, audience: cfg.Audience, excludedAudience: cfg.ExcludedAudience,
+			requireDirectAudience: cfg.RequireDirectAudience, portalClientID: cfg.PortalClientID, serviceAccountClients: clients,
+			timeout: cfg.Timeout, vaultExchange: cfg.VaultExchange,
+		},
 		introspection: &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig:   clientTLS.Clone(),
-				ForceAttemptHTTP2: true,
-				IdleConnTimeout:   90 * time.Second,
-			},
+			Transport:     introspectionTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		connection:           connection,
 		revocationConnection: revocationConnection,
 		iam:                  iamv1.NewInternalIAMServiceClient(connection),
 		revocations:          revocationClient,
-		vaultExchange:        cfg.VaultExchange,
+		generation:           generation,
 	}, nil
 }
 
@@ -204,15 +221,22 @@ func verifiedClientTLS(config *tls.Config) bool {
 		(len(config.Certificates) != 0 || config.GetClientCertificate != nil)
 }
 
-func dialAuthority(address string, config *tls.Config) (*grpc.ClientConn, error) {
+func dialAuthority(address string, config *tls.Config, generation *kanameGeneration) (*grpc.ClientConn, error) {
+	transport := credentials.NewTLS(config)
+	if generation != nil {
+		transport = newKanameMutualTLS(config, generation.valid)
+	}
 	return grpc.NewClient("passthrough:///"+address,
-		grpc.WithTransportCredentials(credentials.NewTLS(config)), grpc.WithNoProxy(),
+		grpc.WithTransportCredentials(transport), grpc.WithNoProxy(),
 		grpc.WithDisableRetry(), grpc.WithDisableServiceConfig(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxAuthorityReply)),
 	)
 }
 
 func (k *Kaname) Close() error {
+	if k.rotation != nil {
+		return k.rotation.close()
+	}
 	k.introspection.CloseIdleConnections()
 	if k.revocationConnection != nil {
 		return errors.Join(k.connection.Close(), k.revocationConnection.Close())
@@ -244,6 +268,13 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 	actor, jti, err := k.candidate(bearer)
 	if err != nil {
 		return Actor{}, err
+	}
+	if k.rotation != nil {
+		current, err := k.rotation.load()
+		if err != nil {
+			return Actor{}, apierror.DependencyFor(apierror.SourceKaname, ErrUnavailable)
+		}
+		k = current.client
 	}
 	requestContext := ctx
 	// Keep the exact credential confined to a request-bound capability. The
@@ -289,6 +320,11 @@ func (k *Kaname) revalidate(ctx context.Context, bearer, jti string) error {
 }
 
 func (k *Kaname) introspect(ctx context.Context, bearer string) error {
+	ctx, cancel := k.bindTransport(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return ErrUnavailable
+	}
 	form := url.Values{"token": {bearer}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, k.introspectionURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -305,7 +341,7 @@ func (k *Kaname) introspect(ctx context.Context, bearer string) error {
 		return fmt.Errorf("%w: Kaname token introspection HTTP %d", ErrUnavailable, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthorityReply+1))
-	if err != nil || len(body) > maxAuthorityReply || ctx.Err() != nil {
+	if err != nil || len(body) > maxAuthorityReply || ctx.Err() != nil || !k.transportValid() {
 		return fmt.Errorf("%w: read Kaname token introspection reply", ErrUnavailable)
 	}
 	fields, err := decodeObject(body)
@@ -320,8 +356,13 @@ func (k *Kaname) introspect(ctx context.Context, bearer string) error {
 }
 
 func (k *Kaname) checkSessionRevocation(ctx context.Context, jti string) error {
+	ctx, cancel := k.bindTransport(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return ErrUnavailable
+	}
 	reply, err := k.revocations.IsRevoked(metadata.NewOutgoingContext(ctx, nil), &iamv1.IsRevokedRequest{TokenJti: jti})
-	if err != nil || reply == nil || ctx.Err() != nil {
+	if err != nil || reply == nil || ctx.Err() != nil || !k.transportValid() {
 		return fmt.Errorf("%w: Kaname session revocation check (%s)", ErrUnavailable, status.Code(err))
 	}
 	if reply.GetRevoked() {
@@ -453,6 +494,8 @@ func (k *Kaname) withOriginalCredential(ctx context.Context, actor Actor, digest
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	ctx, releaseTransport := verification.authority.bindTransport(ctx)
+	defer releaseTransport()
 	stop := context.AfterFunc(verification.request, cancel)
 	defer stop()
 	admission, finishAdmission := context.WithTimeout(ctx, k.timeout)
@@ -490,8 +533,13 @@ func (v *actorVerification) exchangeContextError(ctx context.Context) error {
 	if !time.Now().Before(v.actor.ExpiresAt) {
 		return ErrUnauthenticated
 	}
-	if v.request.Err() != nil || ctx.Err() != nil {
+	if v.request.Err() != nil || ctx.Err() != nil || !v.authority.transportValid() {
 		return ErrUnavailable
+	}
+	if generation := v.authority.generation; generation != nil {
+		if current, err := generation.rotation.load(); err != nil || current != generation {
+			return ErrUnavailable
+		}
 	}
 	return nil
 }
@@ -555,7 +603,7 @@ func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, rel
 	if err := verification.check(ctx); err != nil {
 		return false, err
 	}
-	allowed, err := k.checkIAM(ctx, subjectID, object, relation)
+	allowed, err := verification.authority.checkIAM(ctx, subjectID, object, relation)
 	if err != nil {
 		return false, err
 	}
@@ -566,6 +614,11 @@ func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, rel
 }
 
 func (k *Kaname) checkIAM(ctx context.Context, subjectID, object, relation string) (bool, error) {
+	ctx, cancel := k.bindTransport(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return false, ErrUnavailable
+	}
 	traceID := TraceIDFromContext(ctx)
 	if !canonicalID.MatchString(traceID) {
 		traceID = rand.Text()
@@ -577,7 +630,7 @@ func (k *Kaname) checkIAM(ctx context.Context, subjectID, object, relation strin
 		TraceId:     traceID,
 		Consistency: iamv1.CheckRequest_HIGHER_CONSISTENCY,
 	})
-	if err != nil || reply == nil || ctx.Err() != nil {
+	if err != nil || reply == nil || ctx.Err() != nil || !k.transportValid() {
 		return false, apierror.DependencyFor(apierror.SourceKaname,
 			fmt.Errorf("%w: Kaname permission check (%s)", ErrUnavailable, status.Code(err)))
 	}
@@ -589,8 +642,22 @@ func (k *Kaname) verificationFor(actor Actor) (*actorVerification, error) {
 	actor.verification = nil
 	// Private mTLS admission sets this field independently of Kaname.
 	actor.InstallationController = false
-	if k == nil || verification == nil || verification.authority != k || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
+	if k == nil || verification == nil || verification.authority == nil || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
 		return nil, ErrUnauthenticated
+	}
+	if k.rotation != nil {
+		if generation := verification.authority.generation; generation == nil || generation.rotation != k.rotation {
+			return nil, ErrUnauthenticated
+		}
+		current, err := k.rotation.load()
+		if err != nil || current.client != verification.authority {
+			return nil, apierror.DependencyFor(apierror.SourceKaname, ErrUnavailable)
+		}
+	} else if verification.authority != k {
+		return nil, ErrUnauthenticated
+	}
+	if !verification.authority.transportValid() {
+		return nil, apierror.DependencyFor(apierror.SourceKaname, ErrUnavailable)
 	}
 	return verification, nil
 }

@@ -46,18 +46,21 @@ var (
 	hostname      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$`)
 )
 
-// Peer identifies a host:port endpoint, its exact server SPIFFE URI and one
-// static client key pair with explicit server CA roots.
+// Peer identifies a host:port endpoint, its exact server SPIFFE URI and a
+// client identity with explicit server CA roots.
 type Peer struct {
 	Address string
 	TLS     *tls.Config
 	PeerURI string
+	// ReadTLS loads current system trust and the pinned client identity for
+	// scoped authority calls. Its deadline bounds the verified client chain.
+	ReadTLS func() (*tls.Config, time.Time, error)
 }
 
 // RegistrationClient owns the connection for CheckRegistration.
 type RegistrationClient struct {
 	contract registrationContract
-	conn     *grpc.ClientConn
+	conn     authorityConnection
 }
 
 // Clients owns the registration and laboratory Vault exchange connections.
@@ -87,17 +90,9 @@ func OpenRegistration(descriptor []byte, registration Peer) (*RegistrationClient
 	if err != nil {
 		return nil, err
 	}
-	registrationTLS, expiry, err := pinnedTLS(registration)
+	conn, err := scopedConnection(registration)
 	if err != nil {
 		return nil, err
-	}
-	return newRegistrationClient(registration.Address, newMutualTLS(registrationTLS, expiry), contract)
-}
-
-func newRegistrationClient(address string, transport mutualTLS, contract registrationContract) (*RegistrationClient, error) {
-	conn, err := ownerConn(address, transport)
-	if err != nil {
-		return nil, errPeer
 	}
 	return &RegistrationClient{contract: contract, conn: conn}, nil
 }
@@ -140,10 +135,11 @@ func Open(descriptor []byte, registration, exchange Peer, issuerMethod string) (
 	if reader.URIs[0].String() == issuer.URIs[0].String() || bytes.Equal(reader.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) {
 		return nil, errIdentities
 	}
-	registrationClient, err := newRegistrationClient(registration.Address, newMutualTLS(registrationTLS, registrationExpiry), contract)
+	registrationConn, err := ownerConn(registration.Address, newMutualTLS(registrationTLS, registrationExpiry))
 	if err != nil {
-		return nil, err
+		return nil, errPeer
 	}
+	registrationClient := &RegistrationClient{contract: contract, conn: registrationConn}
 	exchangeConn, err := ownerConn(exchange.Address, newMutualTLS(exchangeTLS, exchangeExpiry))
 	if err != nil {
 		_ = registrationClient.Close()
@@ -164,7 +160,7 @@ func pinnedTLS(peer Peer) (*tls.Config, time.Time, error) {
 		return nil, time.Time{}, errPeer
 	}
 	source := peer.TLS
-	if source == nil || source.InsecureSkipVerify || source.RootCAs == nil || source.RootCAs.Equal(x509.NewCertPool()) ||
+	if peer.ReadTLS != nil || source == nil || source.InsecureSkipVerify || source.RootCAs == nil || source.RootCAs.Equal(x509.NewCertPool()) ||
 		len(source.Certificates) != 1 || source.GetClientCertificate != nil || source.ServerName != "" && source.ServerName != host ||
 		source.Time != nil || source.KeyLogWriter != nil || source.ClientSessionCache != nil || source.VerifyConnection != nil ||
 		source.VerifyPeerCertificate != nil || source.EncryptedClientHelloRejectionVerify != nil {
@@ -239,7 +235,7 @@ func ownerConn(address string, transport mutualTLS) (*grpc.ClientConn, error) {
 	)
 }
 
-func invokeOwner(ctx context.Context, connection *grpc.ClientConn, method protoreflect.MethodDescriptor, request *dynamicpb.Message) (*dynamicpb.Message, codes.Code) {
+func invokeOwner(ctx context.Context, connection authorityConnection, method protoreflect.MethodDescriptor, request *dynamicpb.Message) (*dynamicpb.Message, codes.Code) {
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), callTimeout)
 	defer cancel()
 	reply := dynamicpb.NewMessage(method.Output())

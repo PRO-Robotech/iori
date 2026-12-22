@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	maxKanameDescriptorSize = 1 << 20
-	laboratoryVaultIssuer   = "kaname.cloud.iam.v1.InternalIAMService.ExchangeVaultGrant"
+	kindKanameRegistrationURI = "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"
+	maxKanameDescriptorSize   = 1 << 20
+	laboratoryVaultIssuer     = "kaname.cloud.iam.v1.InternalIAMService.ExchangeVaultGrant"
 )
 
 var (
@@ -90,10 +92,7 @@ func (c KanameAuthorities) openRegistration(effectTLS *tls.Config, admission ...
 // loadRegistration returns the exact key material checked for identity reuse.
 // A caller may compare additional local identities before opening the client.
 func (c KanameAuthorities) loadRegistration(effectTLS *tls.Config, admission ...access.KanameConfig) ([]byte, kanameauthority.Peer, error) {
-	if c.VaultExchange != (KanameScopedPeer{}) || c.VaultIssuerMethod != "" {
-		return nil, kanameauthority.Peer{}, errors.New("protected Vault OAuth requires registration-only Kaname authorities")
-	}
-	descriptor, err := c.descriptor()
+	descriptor, err := c.registrationDescriptor()
 	if err != nil {
 		return nil, kanameauthority.Peer{}, err
 	}
@@ -112,6 +111,108 @@ func (c KanameAuthorities) loadRegistration(effectTLS *tls.Config, admission ...
 		}
 	}
 	return descriptor, registration, nil
+}
+
+func (c Config) loadInstalledRegistration(effect *kanameauthority.Peer, admission []access.KanameConfig) ([]byte, kanameauthority.Peer, error) {
+	profile := c.Runtime.KanameAuthorities
+	if !c.protectedMetricsKaname() {
+		return profile.loadRegistration(effect.TLS, admission...)
+	}
+	descriptor, err := profile.registrationDescriptor()
+	if err != nil {
+		return nil, kanameauthority.Peer{}, err
+	}
+	registration := kanameauthority.Peer{Address: profile.Registration.Address, PeerURI: profile.Registration.PeerURI}
+	if err := c.rotateKanameAuthorityPeers(&registration, effect, admission); err != nil {
+		return nil, kanameauthority.Peer{}, err
+	}
+	return descriptor, registration, nil
+}
+
+// rotateKanameAuthorityPeers retains the installed role boundaries when
+// material changes. Both readers check current admission and authority keys
+// before a connection can be reused.
+func (c Config) rotateKanameAuthorityPeers(registration, effect *kanameauthority.Peer, admission []access.KanameConfig) error {
+	hasEffect := effect.Address != ""
+	if registration.PeerURI != kindKanameServerURI ||
+		(hasEffect && (c.VaultProjectionAuthority == nil || effect.PeerURI != kindKanameServerURI)) {
+		return errors.New("Kaname authorities require the installed server identity")
+	}
+	registrationFiles := c.Runtime.KanameAuthorities.Registration.TLS
+	effectPeer := *effect
+	var effectFiles MTLS
+	if hasEffect {
+		effectFiles = c.VaultProjectionAuthority.Kaname.TLS
+	}
+	type transport struct {
+		config   *tls.Config
+		deadline time.Time
+	}
+	read := func() (registration, effect transport, err error) {
+		now := time.Now()
+		registration.config, registration.deadline, err = loadSystemKanameTLS(registrationFiles, kindKanameRegistrationURI, now)
+		if err != nil {
+			return transport{}, transport{}, err
+		}
+		registrationLeaf := registration.config.Certificates[0].Leaf
+		if hasEffect {
+			effect.config, effect.deadline, err = loadSystemKanameTLS(effectFiles, kindKanameAPIEdgeURI, now)
+			if err != nil {
+				return transport{}, transport{}, err
+			}
+			if reusesKanameIdentity(effect.config.Certificates, registrationLeaf, kindKanameRegistrationURI) {
+				return transport{}, transport{}, errors.New("Kaname registration and Vault projection IAM require separate client identities")
+			}
+		}
+		if err := checkRotatedKanameAuthorityIdentities(registrationLeaf, effectPeer, effect.config, admission); err != nil {
+			return transport{}, transport{}, err
+		}
+		return registration, effect, nil
+	}
+	registration.TLS = nil
+	registration.ReadTLS = func() (*tls.Config, time.Time, error) {
+		current, _, err := read()
+		return current.config, current.deadline, err
+	}
+	if hasEffect {
+		effect.TLS = nil
+		effect.ReadTLS = func() (*tls.Config, time.Time, error) {
+			_, current, err := read()
+			return current.config, current.deadline, err
+		}
+	}
+	return nil
+}
+
+func checkRotatedKanameAuthorityIdentities(registration *x509.Certificate, peer kanameauthority.Peer, effect *tls.Config, admission []access.KanameConfig) error {
+	peer.TLS = effect
+	for _, profile := range admission {
+		if profile.ReadTLS != nil {
+			current, err := profile.ReadTLS()
+			if err != nil {
+				return err
+			}
+			profile.TLSConfig, profile.RevocationTLSConfig = current.Primary, current.Revocation
+		}
+		for _, trust := range []*tls.Config{profile.TLSConfig, profile.RevocationTLSConfig} {
+			if trust != nil && reusesKanameIdentity(trust.Certificates, registration, kindKanameRegistrationURI) {
+				return errors.New("Kaname registration requires an identity separate from API admission")
+			}
+		}
+		if effect != nil {
+			if err := checkEffectAdmissionIdentity(peer, effect.Certificates[0].Leaf, kindKanameAPIEdgeURI, profile); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c KanameAuthorities) registrationDescriptor() ([]byte, error) {
+	if c.VaultExchange != (KanameScopedPeer{}) || c.VaultIssuerMethod != "" {
+		return nil, errors.New("protected Vault OAuth requires registration-only Kaname authorities")
+	}
+	return c.descriptor()
 }
 
 func (c KanameAuthorities) descriptor() ([]byte, error) {

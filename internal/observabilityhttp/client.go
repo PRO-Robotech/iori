@@ -21,6 +21,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/observationregistry/contract"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -155,24 +156,15 @@ func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer, verify func
 		}
 		// The dialer verifies the chain and derives the TLS server name from the
 		// fixed HTTPS endpoint. The TLS profile carries no session cache.
-		requested := false
 		if proxyStats {
-			certificate := config.Certificates[0]
-			config.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				if err := request.SupportsCertificate(&certificate); err != nil {
-					return nil, err
-				}
-				requested = true
-				return &certificate, nil
+			conn, err := ownerhttp.DialMutualTLS(ctx, network, address, dialer, config, nil)
+			if err != nil {
+				return nil, ErrUnavailable
 			}
+			return conn, nil
 		}
 		secure := tls.Dialer{NetDialer: dialer, Config: config}
-		connection, err := secure.DialContext(ctx, network, address)
-		if err == nil && proxyStats && !requested {
-			_ = connection.Close()
-			return nil, ErrUnavailable
-		}
-		return connection, err
+		return secure.DialContext(ctx, network, address)
 	}
 }
 

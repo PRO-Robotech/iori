@@ -23,8 +23,7 @@ import (
 // EffectReader uses Kaname's current generic IAM Check on a dedicated
 // mutually authenticated connection.
 type EffectReader struct {
-	conn *grpc.ClientConn
-	iam  iamv1.InternalIAMServiceClient
+	conn authorityConnection
 }
 
 // OpenEffectReader opens a permission-only client with its own connection.
@@ -33,15 +32,11 @@ func OpenEffectReader(peer Peer) (*EffectReader, error) {
 	if os.Getenv("GRPC_BINARY_LOG_FILTER") != "" || grpc.EnableTracing {
 		return nil, errLogging
 	}
-	trust, expiry, err := pinnedTLS(peer)
+	conn, err := scopedConnection(peer)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := ownerConn(peer.Address, newMutualTLS(trust, expiry))
-	if err != nil {
-		return nil, errPeer
-	}
-	return &EffectReader{conn: conn, iam: iamv1.NewInternalIAMServiceClient(conn)}, nil
+	return &EffectReader{conn: conn}, nil
 }
 
 func (c *EffectReader) Close() error {
@@ -75,14 +70,16 @@ func (c *EffectReader) CheckDatabaseMigrationSubject(ctx context.Context, subjec
 }
 
 func (c *EffectReader) checkSubject(ctx context.Context, subject, object, relation string) (bool, error) {
-	if c == nil || c.iam == nil || ctx == nil || ctx.Err() != nil {
+	if c == nil || c.conn == nil || ctx == nil || ctx.Err() != nil {
 		return false, access.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), callTimeout)
 	defer cancel()
-	reply, err := c.iam.Check(ctx, &iamv1.CheckRequest{SubjectId: subject, Object: object, Relation: relation,
-		TraceId: rand.Text(), Consistency: iamv1.CheckRequest_HIGHER_CONSISTENCY})
-	if err != nil || reply == nil || ctx.Err() != nil {
+	request := &iamv1.CheckRequest{SubjectId: subject, Object: object, Relation: relation,
+		TraceId: rand.Text(), Consistency: iamv1.CheckRequest_HIGHER_CONSISTENCY}
+	reply := new(iamv1.CheckResponse)
+	err := c.conn.Invoke(ctx, iamv1.InternalIAMService_Check_FullMethodName, request, reply, grpc.StaticMethod())
+	if err != nil || ctx.Err() != nil {
 		return false, access.ErrUnavailable
 	}
 	return reply.GetAllowed(), nil

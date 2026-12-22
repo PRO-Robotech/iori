@@ -4,9 +4,11 @@
 package apihttp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -33,10 +35,23 @@ func (e *edge) serveApplicationMetrics(w http.ResponseWriter, r *http.Request, a
 		writeError(w, apierror.Forbidden())
 		return
 	}
+	deadline := metricsgrant.RelayDeadline(ctx)
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	series, err := e.observability.ReadApplicationMetrics(ctx, environmentID, query)
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	if !deadline.IsZero() {
+		now := time.Now()
+		if ctx.Err() != nil || !now.Before(deadline) || !metricsgrant.ClientPeer(r.TLS, metricsgrant.GatewayCaller, now) {
+			writeError(w, apierror.Dependency())
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(series)

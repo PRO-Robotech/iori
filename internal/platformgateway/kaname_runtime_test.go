@@ -34,17 +34,7 @@ func TestProtectedGatewayRotatesKanameTLSAndRejectsStaleConnections(t *testing.T
 	t.Setenv(metricsClusterEnv, "iori-kind")
 	t.Setenv(metricsRegistryEnv, "ed7daf76-3f52-48bf-ac9f-25f17d072f53")
 
-	policy, closePolicy, err := material.runtimePolicy()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closePolicy()
-	rotating := policy.rotating
-	if rotating == nil {
-		t.Fatal("protected runtime selected the legacy authorization transport")
-	}
-	rotating.close()
-	primary, catalog := &rotating.primary, &rotating.catalog
+	primary, catalog := material.kanameConfigs()
 	primaryToken := gatewayKanameToken(t, primary.Audience, primary.PortalClientID, "usr-primary", "acc-primary")
 	catalogToken := gatewayKanameToken(t, catalog.Audience, catalog.PortalClientID, "usr-catalog", "acc-catalog")
 	var installed atomic.Pointer[gatewayKanameServerTLS]
@@ -85,6 +75,11 @@ func TestProtectedGatewayRotatesKanameTLSAndRejectsStaleConnections(t *testing.T
 	catalog.IAMAddress = primary.IAMAddress
 	primary.IntrospectionURL = server.URL + "/internal/tokens/introspect"
 	catalog.IntrospectionURL = primary.IntrospectionURL
+	policy, closePolicy, err := material.kanamePolicy(primary, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closePolicy()
 	gateway, err := material.newRuntimeGateway(routeTestHosts, material.upstreams(), policy)
 	if err != nil {
 		t.Fatal(err)

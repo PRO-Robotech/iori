@@ -45,13 +45,18 @@ func (s *Service) ReadApplicationMetrics(ctx context.Context, environmentID stri
 	if err != nil {
 		return appmetrics.Series{}, err
 	}
-	if !query.Valid(metricsgrant.RelayedQueryTime(ctx, environmentID, query, time.Now())) {
+	visibilityOnly := metricsgrant.VisibilityOnly(ctx)
+	if !visibilityOnly && !query.Valid(metricsgrant.RelayedQueryTime(ctx, environmentID, query, time.Now())) {
 		return appmetrics.Series{}, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST",
 			"invalid application metrics signal or time range", "fix_input", false)
 	}
 	address, err := s.authorizedReadEnvironment(ctx, caller, environmentID, readRevisionStatus)
 	if err != nil {
 		return appmetrics.Series{}, err
+	}
+	if visibilityOnly {
+		// The Gateway sent this request only to resolve Iori's visibility status.
+		return appmetrics.Series{}, apierror.Forbidden()
 	}
 	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return appmetrics.Series{}, err

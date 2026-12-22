@@ -37,6 +37,13 @@ func (k *Kaname) CheckQueuedImageImport(ctx context.Context, subject, tokenID, a
 		!time.Now().Before(expires) {
 		return false, ErrUnauthenticated
 	}
+	if k.rotation != nil {
+		current, err := k.rotation.load()
+		if err != nil {
+			return false, ErrUnavailable
+		}
+		return current.client.CheckQueuedImageImport(ctx, subject, tokenID, applicationID, expires)
+	}
 	ctx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
 	if err := k.checkSessionRevocation(ctx, tokenID); err != nil {

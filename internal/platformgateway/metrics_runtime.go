@@ -113,13 +113,13 @@ func (m gatewayMaterial) metricsCredentials() (tls.Certificate, ed25519.PrivateK
 			return gatewayMaterialError
 		}
 		now := time.Now()
-		cert, err := readGatewayIdentity(projection, generation, gatewayIdentityProfile{
+		cert, _, err := readGatewayIdentity(projection, generation, gatewayIdentityProfile{
 			file: "api", san: metricsgrant.GatewayCaller, tag: 6, usage: x509.ExtKeyUsageClientAuth,
 		}, roots, now)
 		if err != nil {
 			return gatewayMaterialError
 		}
-		proof, err := readGatewayIdentity(projection, generation, gatewayIdentityProfile{
+		proof, _, err := readGatewayIdentity(projection, generation, gatewayIdentityProfile{
 			file: "gateway-proof", san: metricsgrant.SigningIdentity, tag: 6, usage: x509.ExtKeyUsageCodeSigning,
 		}, roots, now)
 		if err != nil {

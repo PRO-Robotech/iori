@@ -5,6 +5,7 @@ package ioriclient
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"net/http"
@@ -52,13 +53,26 @@ func (expected NativeWorkloadEnrollment) valid() bool {
 }
 
 func NewWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
+	return newWorkloadEnrollmentVerifier(origin, roots, timeout, nil)
+}
+
+// NewWorkloadEnrollmentVerifierWithTLS adds the installed Kaname server check
+// to standard HTTPS verification with the supplied explicit roots.
+func NewWorkloadEnrollmentVerifierWithTLS(origin string, config *tls.Config, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
+	if config == nil || config.InsecureSkipVerify || config.VerifyConnection == nil {
+		return nil, inputError("native Kaname enrollment requires verified TLS and its installed peer check")
+	}
+	return newWorkloadEnrollmentVerifier(origin, config.RootCAs, timeout, config.VerifyConnection)
+}
+
+func newWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout time.Duration, verify func(tls.ConnectionState) error) (*WorkloadEnrollmentVerifier, error) {
 	pinnedOrigin, err := parseOrigin(origin)
 	if err != nil || pinnedOrigin.String() != origin || roots == nil || roots.Equal(x509.NewCertPool()) || timeout <= 0 {
 		return nil, inputError("native Kaname enrollment verification requires a pinned HTTPS origin, CA and timeout")
 	}
-	return &WorkloadEnrollmentVerifier{
-		origin: pinnedOrigin, transport: newTransport(roots.Clone(), true), timeout: timeout,
-	}, nil
+	transport := newTransport(roots.Clone(), true)
+	transport.TLSClientConfig.VerifyConnection = verify
+	return &WorkloadEnrollmentVerifier{origin: pinnedOrigin, transport: transport, timeout: timeout}, nil
 }
 
 func (c *WorkloadEnrollmentVerifier) Close() { c.transport.CloseIdleConnections() }

@@ -130,27 +130,18 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, err
 	}
-	var effectReader *kanameauthority.EffectReader
-	if projection != nil {
-		effectReader, err = kanameauthority.OpenEffectReader(effectPeer)
-		if err != nil {
-			return nil, nil, fmt.Errorf("configure Vault projection IAM: %w", err)
-		}
-		projection.Subjects = effectReader
-		loaded.VaultProjectionAuthority = projection
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, effectReader.Close())
-		}
-	}()
 	var closeKaname func() error
 	if profile := config.Runtime.KanameAuthorities; profile != nil {
 		if owners != (InstalledAuthorities{}) {
 			return nil, nil, errors.New("configure Kaname authorities from exactly one source")
 		}
 		if protected := loaded.Vault.Protected; protected != nil {
-			client, err := profile.openRegistration(effectPeer.TLS, loaded.PublicKaname, loaded.PrivateKaname, protected.Admission)
+			admission := []access.KanameConfig{loaded.PublicKaname, loaded.PrivateKaname, protected.Admission}
+			descriptor, registration, err := config.loadInstalledRegistration(&effectPeer, admission)
+			if err != nil {
+				return nil, nil, fmt.Errorf("configure native Kaname registration: %w", err)
+			}
+			client, err := kanameauthority.OpenRegistration(descriptor, registration)
 			if err != nil {
 				return nil, nil, fmt.Errorf("configure native Kaname registration: %w", err)
 			}
@@ -170,6 +161,20 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	defer func() {
 		if err != nil && closeKaname != nil {
 			err = errors.Join(err, closeKaname())
+		}
+	}()
+	var effectReader *kanameauthority.EffectReader
+	if projection != nil {
+		effectReader, err = kanameauthority.OpenEffectReader(effectPeer)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Vault projection IAM: %w", err)
+		}
+		projection.Subjects = effectReader
+		loaded.VaultProjectionAuthority = projection
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, effectReader.Close())
 		}
 	}()
 	wal, err := config.LoadWAL()

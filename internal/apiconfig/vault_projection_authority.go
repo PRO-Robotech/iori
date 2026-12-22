@@ -6,9 +6,11 @@ package apiconfig
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
@@ -96,7 +98,7 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 	if reusesKanameIdentity(otherServers, leaf, uri) && !installedAPIServer(leaf, otherServers) {
 		return nil, kanameauthority.Peer{}, errors.New("Vault projection authority requires a separate server identity")
 	}
-	peer, effectLeaf, effectURI, err := profile.Kaname.load()
+	peer, effectLeaf, effectURI, err := c.loadVaultProjectionKaname(profile.Kaname)
 	if err != nil {
 		return nil, kanameauthority.Peer{}, fmt.Errorf("load Vault projection IAM TLS: %w", err)
 	}
@@ -107,12 +109,8 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 	for _, admission := range []access.KanameConfig{
 		loaded.PublicKaname, loaded.PrivateKaname, loaded.Vault.Protected.Admission,
 	} {
-		if trust := admission.TLSConfig; trust != nil && reusesKanameIdentity(trust.Certificates, effectLeaf, effectURI) &&
-			!sharesKindKanameAPIEdge(peer, effectURI, admission) {
-			return nil, kanameauthority.Peer{}, errors.New("Vault projection IAM identity must be separate from OAuth admission")
-		}
-		if trust := admission.RevocationTLSConfig; trust != nil && reusesKanameIdentity(trust.Certificates, effectLeaf, effectURI) {
-			return nil, kanameauthority.Peer{}, errors.New("Vault projection IAM identity must be separate from a dedicated revocation channel")
+		if err := checkEffectAdmissionIdentity(peer, effectLeaf, effectURI, admission); err != nil {
+			return nil, kanameauthority.Peer{}, err
 		}
 	}
 	var native *apiruntime.NativeWorkloadProjectionConfig
@@ -179,6 +177,29 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 		PublishedEnrollments: profile.PublishedEnrollments, ProjectEnrollments: profile.ProjectEnrollments,
 		WorkloadEnrollments: profile.WorkloadEnrollments, HumanProjection: human,
 	}}, peer, nil
+}
+
+func (c Config) loadVaultProjectionKaname(profile KanameScopedPeer) (kanameauthority.Peer, *x509.Certificate, string, error) {
+	if !c.protectedMetricsKaname() {
+		return profile.load()
+	}
+	trust, _, err := loadSystemKanameTLS(profile.TLS, kindKanameAPIEdgeURI, time.Now())
+	if err != nil {
+		return kanameauthority.Peer{}, nil, "", err
+	}
+	return kanameauthority.Peer{Address: profile.Address, PeerURI: profile.PeerURI, TLS: trust},
+		trust.Certificates[0].Leaf, kindKanameAPIEdgeURI, nil
+}
+
+func checkEffectAdmissionIdentity(peer kanameauthority.Peer, leaf *x509.Certificate, uri string, admission access.KanameConfig) error {
+	if trust := admission.TLSConfig; trust != nil && reusesKanameIdentity(trust.Certificates, leaf, uri) &&
+		!sharesKindKanameAPIEdge(peer, uri, admission) {
+		return errors.New("Vault projection IAM identity must be separate from OAuth admission")
+	}
+	if trust := admission.RevocationTLSConfig; trust != nil && reusesKanameIdentity(trust.Certificates, leaf, uri) {
+		return errors.New("Vault projection IAM identity must be separate from a dedicated revocation channel")
+	}
+	return nil
 }
 
 // Allow the projected Kind API leaf to authenticate both connections to the same Kaname.

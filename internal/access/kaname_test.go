@@ -846,7 +846,7 @@ func TestKanameDirectAudienceProfile(t *testing.T) {
 
 func TestKanameServiceAccountRequiresExactClientBinding(t *testing.T) {
 	jwt := testJWT(t, serviceAccountClaims())
-	authority := &Kaname{issuer: testIssuer, audience: testAudience, portalClientID: "portal"}
+	authority := &Kaname{kanameProfile: kanameProfile{issuer: testIssuer, audience: testAudience, portalClientID: "portal"}}
 	if _, _, err := authority.candidate(jwt); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("unconfigured service account = %v", err)
 	}

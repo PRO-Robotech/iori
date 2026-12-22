@@ -20,6 +20,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
@@ -48,10 +49,9 @@ func newOpenBaoClient(load func() (*tls.Config, error), serverPin [sha256.Size]b
 			len(local.Certificates) != 1 || len(local.Certificates[0].Certificate) == 0 || local.Certificates[0].PrivateKey == nil {
 			return nil, ErrUnavailable
 		}
-		identity := local.Certificates[0]
-		requested := false
 		config := &tls.Config{
 			RootCAs: local.RootCAs.Clone(), MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
+			Certificates: local.Certificates,
 			VerifyConnection: func(state tls.ConnectionState) error {
 				if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0].IsCA ||
 					sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != serverPin {
@@ -59,21 +59,9 @@ func newOpenBaoClient(load func() (*tls.Config, error), serverPin [sha256.Size]b
 				}
 				return nil
 			},
-			GetClientCertificate: func(req *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				if err := req.SupportsCertificate(&identity); err != nil {
-					return nil, ErrUnavailable
-				}
-				requested = true
-				return &identity, nil
-			},
 		}
-		dialer := &tls.Dialer{Config: config}
-		conn, err := dialer.DialContext(ctx, network, address)
+		conn, err := ownerhttp.DialMutualTLS(ctx, network, address, nil, config, nil)
 		if err != nil {
-			return nil, ErrUnavailable
-		}
-		if !requested {
-			_ = conn.Close()
 			return nil, ErrUnavailable
 		}
 		return conn, nil

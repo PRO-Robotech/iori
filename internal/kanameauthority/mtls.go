@@ -11,12 +11,15 @@ import (
 	"time"
 
 	"google.golang.org/grpc/credentials"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 type mutualTLS struct {
 	credentials.TransportCredentials
 	config       *tls.Config
 	clientExpiry time.Time
+	generation   *authorityGeneration
 }
 
 func newMutualTLS(config *tls.Config, clientExpiry time.Time) mutualTLS {
@@ -24,19 +27,31 @@ func newMutualTLS(config *tls.Config, clientExpiry time.Time) mutualTLS {
 }
 
 func (m mutualTLS) Clone() credentials.TransportCredentials {
-	return newMutualTLS(m.config.Clone(), m.clientExpiry)
+	clone := newMutualTLS(m.config.Clone(), m.clientExpiry)
+	clone.generation = m.generation
+	return clone
 }
 
 func (m mutualTLS) ClientHandshake(ctx context.Context, _ string, raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	config := m.config.Clone()
-	certificate := &config.Certificates[0]
-	clientCertificateRequested := false
-	config.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		if request.SupportsCertificate(certificate) != nil {
-			return nil, errTLS
+	var peerDeadline time.Time
+	config, clientCertificateRequested, err := ownerhttp.MutualTLSClientConfig(m.config, func() bool {
+		return m.generation == nil || (m.generation.valid() && time.Now().Before(peerDeadline))
+	})
+	if err != nil {
+		return nil, nil, errTLS
+	}
+	if m.generation != nil {
+		verify := config.VerifyConnection
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			if err := verify(state); err != nil {
+				return err
+			}
+			peerDeadline = ownerhttp.SystemChainDeadline(state, time.Now())
+			if !m.generation.valid() || peerDeadline.IsZero() {
+				return errTLS
+			}
+			return nil
 		}
-		clientCertificateRequested = true
-		return certificate, nil
 	}
 	conn, auth, err := credentials.NewTLS(config).ClientHandshake(ctx, config.ServerName, raw)
 	if err != nil {
@@ -45,12 +60,18 @@ func (m mutualTLS) ClientHandshake(ctx context.Context, _ string, raw net.Conn) 
 	verified, ok := auth.(credentials.TLSInfo)
 	// A server may complete TLS without requesting any client certificate.
 	// Give gRPC a transport only after the bound client certificate was sent.
-	if !clientCertificateRequested || !ok {
+	if !clientCertificateRequested() || !ok {
 		_ = conn.Close()
 		return nil, nil, errTLS
 	}
 	expiresAt := m.clientExpiry
-	if peerExpiry := verifiedChainExpiry(verified.State.VerifiedChains); peerExpiry.Before(expiresAt) {
+	if m.generation != nil {
+		m.generation.deadline.Shorten(peerDeadline)
+		expiresAt = m.generation.deadline.Time()
+		if m.generation.retired.Load() {
+			expiresAt = time.Time{}
+		}
+	} else if peerExpiry := verifiedChainExpiry(verified.State.VerifiedChains); peerExpiry.Before(expiresAt) {
 		expiresAt = peerExpiry
 	}
 	if !time.Now().Before(expiresAt) {

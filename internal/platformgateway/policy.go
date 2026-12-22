@@ -30,7 +30,6 @@ import (
 // The two channels use different exact audiences and interactive client IDs.
 type Policy struct {
 	primary, catalog access.Authority
-	rotating         *rotatingKanamePolicy
 }
 
 // NewPolicy binds the two independent Kaname audiences used by the gateway.
@@ -147,9 +146,6 @@ var (
 func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
 	if p == nil || r == nil || r.URL == nil || !route.Protected {
 		return Authorization{}, ErrForbidden
-	}
-	if p.rotating != nil {
-		return p.rotating.authorize(ctx, route, r)
 	}
 	var authority access.Authority
 	var rule permission

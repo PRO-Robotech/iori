@@ -281,7 +281,7 @@ func loadGatewayMaterial(directory string) (gatewayMaterial, error) {
 		if err != nil {
 			return err
 		}
-		if _, err := loadGatewayIdentities(projection, generation, trust, time.Now()); err != nil {
+		if _, _, err := loadGatewayIdentities(projection, generation, trust, time.Now()); err != nil {
 			return err
 		}
 		primary, primaryErr := gatewayClientID(projection, generation, "primary.id")
@@ -305,7 +305,7 @@ func (m gatewayMaterial) identities() (gatewayIdentities, error) {
 		if err != nil {
 			return err
 		}
-		identities, err = loadGatewayIdentities(projection, generation, trust, time.Now())
+		identities, _, err = loadGatewayIdentities(projection, generation, trust, time.Now())
 		return err
 	})
 	return identities, err
@@ -443,50 +443,54 @@ func parseGatewayCA(raw []byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-func loadGatewayIdentities(projection, generation *os.Root, trust gatewayTrust, now time.Time) (gatewayIdentities, error) {
+func loadGatewayIdentities(projection, generation *os.Root, trust gatewayTrust, now time.Time) (gatewayIdentities, [][]*x509.Certificate, error) {
 	roots := [...]*x509.CertPool{trust.backend, trust.login, trust.iam}
 	var pairs gatewayIdentities
+	var iamChains [][]*x509.Certificate
 	for index, profile := range gatewayIdentityProfiles {
-		pair, err := readGatewayIdentity(projection, generation, profile, roots[index], now)
+		pair, chains, err := readGatewayIdentity(projection, generation, profile, roots[index], now)
 		if err != nil {
-			return gatewayIdentities{}, err
+			return gatewayIdentities{}, nil, err
 		}
 		for _, other := range pairs[:index] {
 			if bytes.Equal(pair.Leaf.RawSubjectPublicKeyInfo, other.Leaf.RawSubjectPublicKeyInfo) {
-				return gatewayIdentities{}, errors.New("platform gateway TLS roles require separate keys")
+				return gatewayIdentities{}, nil, errors.New("platform gateway TLS roles require separate keys")
 			}
 		}
 		pairs[index] = pair
+		if index == int(iamIdentity) {
+			iamChains = chains
+		}
 	}
-	return pairs, nil
+	return pairs, iamChains, nil
 }
 
-func readGatewayIdentity(projection, generation *os.Root, profile gatewayIdentityProfile, roots *x509.CertPool, now time.Time) (tls.Certificate, error) {
+func readGatewayIdentity(projection, generation *os.Root, profile gatewayIdentityProfile, roots *x509.CertPool, now time.Time) (tls.Certificate, [][]*x509.Certificate, error) {
 	raw, err := readGatewayFile(projection, generation, profile.file+".crt", false, 128<<10)
 	if err != nil {
-		return tls.Certificate{}, gatewayMaterialError
+		return tls.Certificate{}, nil, gatewayMaterialError
 	}
 	key, err := readGatewayFile(projection, generation, profile.file+".key", true, 64<<10)
 	if err != nil {
-		return tls.Certificate{}, gatewayMaterialError
+		return tls.Certificate{}, nil, gatewayMaterialError
 	}
 	defer clear(key)
 	pair, err := tls.X509KeyPair(raw, key)
 	if err != nil || len(pair.Certificate) == 0 {
-		return tls.Certificate{}, gatewayMaterialError
+		return tls.Certificate{}, nil, gatewayMaterialError
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
 		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != profile.usage || len(leaf.UnknownExtKeyUsage) != 0 ||
 		!matchesGatewaySAN(leaf, profile) || !now.Before(leaf.NotAfter) {
-		return tls.Certificate{}, gatewayMaterialError
+		return tls.Certificate{}, nil, gatewayMaterialError
 	}
 	intermediates := x509.NewCertPool()
 	last := leaf
 	for _, der := range pair.Certificate[1:] {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil || last.CheckSignatureFrom(cert) != nil {
-			return tls.Certificate{}, gatewayMaterialError
+			return tls.Certificate{}, nil, gatewayMaterialError
 		}
 		intermediates.AddCert(cert)
 		last = cert
@@ -498,13 +502,14 @@ func readGatewayIdentity(projection, generation *os.Root, profile gatewayIdentit
 		options.DNSName = profile.san
 	}
 	if roots == nil {
-		return tls.Certificate{}, gatewayMaterialError
+		return tls.Certificate{}, nil, gatewayMaterialError
 	}
-	if _, err := leaf.Verify(options); err != nil {
-		return tls.Certificate{}, gatewayMaterialError
+	chains, err := leaf.Verify(options)
+	if err != nil {
+		return tls.Certificate{}, nil, gatewayMaterialError
 	}
 	pair.Leaf = leaf
-	return pair, nil
+	return pair, chains, nil
 }
 
 func matchesGatewaySAN(leaf *x509.Certificate, profile gatewayIdentityProfile) bool {

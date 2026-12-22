@@ -147,6 +147,42 @@ func readProjectedKeyPair(certPath, keyPath string) (certificate, key []byte, er
 	return certificate, key, err
 }
 
+func readProjectedKanameTLS(paths [3]kanameTLSFile) ([3][]byte, error) {
+	var raw [3][]byte
+	directory := filepath.Dir(paths[0].path)
+	var names [3]string
+	for i, file := range paths {
+		if filepath.Dir(file.path) != directory {
+			return raw, trustedfile.ErrUnsafe
+		}
+		names[i] = filepath.Base(file.path)
+	}
+	mount, err := openProjectedMount(directory)
+	if err != nil {
+		return raw, err
+	}
+	defer mount.close()
+	for range 3 {
+		generation := readLink(mount.fd, "..data")
+		err = mount.withGeneration(names[:], 1, func(dir int) error {
+			for i, file := range paths {
+				contents, err := readProjectedFile(dir, names[i], file.limit, file.secret, nil)
+				if err != nil {
+					return err
+				}
+				raw[i] = contents
+			}
+			return nil
+		})
+		if readLink(mount.fd, "..data") == generation {
+			return raw, err
+		}
+		clear(raw[2])
+		raw = [3][]byte{}
+	}
+	return raw, trustedfile.ErrUnsafe
+}
+
 func readProjectedFile(dir int, name string, limit int, secret bool, tokenMode func(unix.Stat_t) bool) ([]byte, error) {
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {

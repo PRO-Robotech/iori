@@ -6,8 +6,10 @@ package apiruntime
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -22,6 +24,18 @@ type WorkloadEnrollment struct {
 	RegistrationClientID string
 	KanameRESTOrigin     string
 	KanameRESTRoots      *x509.CertPool
+	KanameRESTReadTLS    func() (*tls.Config, error)
+}
+
+func (c *WorkloadEnrollment) openVerifier(timeout time.Duration) (*ioriclient.WorkloadEnrollmentVerifier, error) {
+	if read := c.KanameRESTReadTLS; read != nil {
+		config, err := read()
+		if err != nil {
+			return nil, err
+		}
+		return ioriclient.NewWorkloadEnrollmentVerifierWithTLS(c.KanameRESTOrigin, config, timeout)
+	}
+	return ioriclient.NewWorkloadEnrollmentVerifier(c.KanameRESTOrigin, c.KanameRESTRoots, timeout)
 }
 
 func (c *WorkloadEnrollment) open(primary access.KanameConfig) (service.WorkloadEnrollmentConfig, func() error, error) {
@@ -37,9 +51,22 @@ func (c *WorkloadEnrollment) open(primary access.KanameConfig) (service.Workload
 	if err != nil {
 		return service.WorkloadEnrollmentConfig{}, nil, err
 	}
-	verifier, err := ioriclient.NewWorkloadEnrollmentVerifier(c.KanameRESTOrigin, c.KanameRESTRoots, primary.Timeout)
+	verifier, err := c.openVerifier(primary.Timeout)
 	if err != nil {
 		return service.WorkloadEnrollmentConfig{}, nil, errors.Join(err, authority.Close())
+	}
+	currentVerifier := func() (*ioriclient.WorkloadEnrollmentVerifier, func(), error) {
+		return verifier, func() {}, nil
+	}
+	if c.KanameRESTReadTLS != nil {
+		verifier.Close()
+		currentVerifier = func() (*ioriclient.WorkloadEnrollmentVerifier, func(), error) {
+			current, err := c.openVerifier(primary.Timeout)
+			if err != nil {
+				return nil, nil, err
+			}
+			return current, current.Close, nil
+		}
 	}
 	closeClients := func() error {
 		verifier.Close()
@@ -55,6 +82,11 @@ func (c *WorkloadEnrollment) open(primary access.KanameConfig) (service.Workload
 			var observation ioriv1.RegistrationWorkloadObservation
 			err := authority.WithOriginalCredential(ctx, actor, sha256.Sum256([]byte(bearer)), func(context.Context) error { return nil },
 				func(ctx context.Context, original []byte) error {
+					verifier, closeVerifier, err := currentVerifier()
+					if err != nil {
+						return err
+					}
+					defer closeVerifier()
 					if !query.Issuance {
 						var account ioriclient.WorkloadServiceAccountTicket
 						var err error
@@ -89,7 +121,12 @@ func (c *WorkloadEnrollment) open(primary access.KanameConfig) (service.Workload
 		Verify: func(ctx context.Context, enrollment store.WorkloadEnrollment, actor access.Actor, bearer string) error {
 			return authority.WithOriginalCredential(ctx, actor, sha256.Sum256([]byte(bearer)), func(context.Context) error { return nil },
 				func(ctx context.Context, original []byte) error {
-					err := verifier.VerifyWorkloadEnrollment(ctx, ioriclient.NativeWorkloadEnrollment{
+					verifier, closeVerifier, err := currentVerifier()
+					if err != nil {
+						return err
+					}
+					defer closeVerifier()
+					err = verifier.VerifyWorkloadEnrollment(ctx, ioriclient.NativeWorkloadEnrollment{
 						AccountID: enrollment.Address.AccountID, ApplicationID: enrollment.Address.ApplicationID,
 						ServiceAccountID: enrollment.ServiceAccountID, ServiceAccountOperationID: enrollment.ServiceAccountOperationID,
 						ClientID: enrollment.ClientID, OperationID: enrollment.KanameOperationID,

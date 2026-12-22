@@ -67,7 +67,9 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !metricsgrant.ClientPeer(r.TLS, metricsgrant.APICaller, time.Now()) {
+	now := time.Now()
+	until := metricsgrant.ClientDeadline(r.TLS, metricsgrant.APICaller, now)
+	if until.IsZero() {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -86,7 +88,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), serverBudget)
+	if budget := now.Add(serverBudget); budget.Before(until) {
+		until = budget
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), until)
 	defer cancel()
 	raw, err := io.ReadAll(r.Body)
 	var input request
@@ -97,6 +102,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reply, status := h.read(ctx, input.Proof)
 	if status != http.StatusOK {
 		w.WriteHeader(status)
+		return
+	}
+	// A backend may ignore cancellation. Never send its result past the
+	// cutoff of the authenticated API connection, even on a reused socket.
+	now = time.Now()
+	if ctx.Err() != nil || !now.Before(until) || !metricsgrant.ClientPeer(r.TLS, metricsgrant.APICaller, now) {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

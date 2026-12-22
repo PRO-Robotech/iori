@@ -534,6 +534,53 @@ func TestProxyRejectsInvalidBackendSamples(t *testing.T) {
 	})
 }
 
+func TestProxyStopsAtAPIPeerCutoffEvenWithLiveProof(t *testing.T) {
+	for _, stage := range []string{"consume", "backend"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newProxyFixture(t)
+				proof := signMetricsProof(t, f.private, f.claims)
+				now := time.Now()
+				cutoff := now.Add(time.Second)
+				api := proxyPeer(t, metricsgrant.APICaller, x509.ExtKeyUsageClientAuth, now.Add(-time.Hour), cutoff)
+				cfg := f.config(t)
+				late := func(ctx context.Context) {
+					t.Helper()
+					if until, ok := ctx.Deadline(); !ok || !until.Equal(cutoff) {
+						t.Fatalf("operation did not inherit peer cutoff: %v", until)
+					}
+					<-ctx.Done()
+					if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !time.Now().Before(f.claims.ExpiresAt()) {
+						t.Fatal("peer expiry did not cancel an otherwise authorized operation")
+					}
+				}
+				consumed, reads := 0, 0
+				cfg.Attempts = proxyAttempts(func(ctx context.Context, _, _ string, expires time.Time) (bool, error) {
+					consumed++
+					if !expires.Equal(f.claims.ExpiresAt()) {
+						t.Fatal("cutoff shortened global replay retention")
+					}
+					if stage == "consume" {
+						late(ctx)
+					}
+					return true, nil
+				})
+				cfg.Reader = proxyReader(func(ctx context.Context, _ store.Address, q appmetrics.Query, _ registry.Tenant, _ []appmetrics.RouteWindow) ([]appmetrics.Sample, error) {
+					reads++
+					late(ctx)
+					return []appmetrics.Sample{{Timestamp: q.Start + q.Step, Value: 1}}, nil
+				})
+				handler := newMetricsHandler(t, cfg)
+				expectProxyStatus(t, handler, proxyRequest(t, proof, api), http.StatusServiceUnavailable)
+				expectProxyStatus(t, handler, proxyRequest(t, proof, api), http.StatusForbidden)
+				if consumed != 1 || (reads == 1) != (stage == "backend") || reads > 1 {
+					t.Fatalf("attempts %d, backend reads %d", consumed, reads)
+				}
+			})
+		})
+	}
+}
+
 func TestProxyDropsBackendResultOnProofExpiry(t *testing.T) {
 	f := newProxyFixture(t)
 	f.claims.ExpiresMS = time.Now().Add(1500 * time.Millisecond).UnixMilli()

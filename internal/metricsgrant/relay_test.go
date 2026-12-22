@@ -5,11 +5,14 @@ package metricsgrant_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -84,6 +87,29 @@ func TestRelayBindsTheOriginalAuthenticatedRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelayStopsAtScheduledGatewayCutoffBeforeProofExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newGrantFixture(t, time.Now())
+		r := relayRequest(t, f, signGrant(t, f, f.claims))
+		root := r.TLS.VerifiedChains[0][1]
+		until := f.now.Add(time.Second).UTC()
+		policy := fmt.Sprintf(`{"from":"%s","next":"%x","previous":"%x","until":"%s"}`,
+			f.now.Add(-time.Minute).UTC().Format(time.RFC3339Nano), sha256.Sum256([]byte("next version")),
+			sha256.Sum256(root.Raw), until.Format(time.RFC3339Nano))
+		t.Setenv("IORI_SYSTEM_CA_ROTATION", policy)
+		ctx, ok := metricsgrant.Relay(t.Context(), r, actorForGrant(f), f.claims.Query)
+		if !ok || !metricsgrant.RelayDeadline(ctx).Equal(until) || !until.Before(f.claims.ExpiresAt()) {
+			t.Fatal("the Gateway trust cutoff did not bound the relay")
+		}
+		if _, _, ok := metricsgrant.Forward(ctx, f.trust, f.claims.Query, until.Add(-time.Nanosecond)); !ok {
+			t.Fatal("authorization ended before the cutoff")
+		}
+		if _, _, ok := metricsgrant.Forward(ctx, f.trust, f.claims.Query, until); ok {
+			t.Fatal("forwarded a live proof after the Gateway cutoff")
+		}
+	})
 }
 
 func TestForwardIsLimitedToTheRelayedContextTrustQueryAndLifetime(t *testing.T) {

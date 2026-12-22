@@ -153,7 +153,7 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 	loaded.MetadataKey = vaultgrant.SigningKey{Issuer: v.MetadataKey.Issuer, KeyID: v.MetadataKey.KeyID, Key: metadataKey}
 	loaded.RoleKey = vaultgrant.RoleKey{Issuer: v.RoleKey.Issuer, KeyID: v.RoleKey.KeyID, Key: roleKey}
 	if p := loaded.Protected; p != nil {
-		p.Admission, err = v.Protected.Kaname.load(c.Runtime.KanameIssuer)
+		p.Admission, err = c.loadKanameAdmission(v.Protected.Kaname)
 		if err != nil {
 			clear(metadataKey)
 			return apiruntime.VaultConfig{}, fmt.Errorf("load protected Vault admission: %w", err)

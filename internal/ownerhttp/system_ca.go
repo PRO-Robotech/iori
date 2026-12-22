@@ -124,12 +124,21 @@ func SystemChainAt(state tls.ConnectionState, now time.Time) bool {
 // certificate expiry or the scheduled retirement of its signing key.
 // A zero deadline means that the channel is already ineligible.
 func SystemChainDeadline(state tls.ConnectionState, now time.Time) time.Time {
-	rotation, err := systemRotation()
-	if err != nil || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
+	if len(state.PeerCertificates) == 0 {
 		return time.Time{}
 	}
-	for _, chain := range state.VerifiedChains {
-		if len(chain) == 0 || chain[0] == nil || !chain[0].Equal(state.PeerCertificates[0]) || !CertificateChainValidAt(chain, now) {
+	return SystemIdentityDeadline(state.PeerCertificates[0], state.VerifiedChains, now)
+}
+
+// SystemIdentityDeadline applies the same lifetime limit to a local identity
+// after x509.Verify and to the remote peer of a verified channel.
+func SystemIdentityDeadline(leaf *x509.Certificate, chains [][]*x509.Certificate, now time.Time) time.Time {
+	rotation, err := systemRotation()
+	if err != nil || leaf == nil {
+		return time.Time{}
+	}
+	for _, chain := range chains {
+		if len(chain) == 0 || chain[0] == nil || !chain[0].Equal(leaf) || !CertificateChainValidAt(chain, now) {
 			continue
 		}
 		deadline := chain[0].NotAfter

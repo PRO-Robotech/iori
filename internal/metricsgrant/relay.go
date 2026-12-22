@@ -19,19 +19,37 @@ import (
 )
 
 type relayKey struct{}
+type visibilityKey struct{}
+
+// VisibilityOnly identifies a lookup sent by the authenticated Gateway without
+// a read proof. The API may resolve the canonical denial but cannot read data.
+func VisibilityOnly(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(visibilityKey{}) == true
+}
 
 type relay struct {
-	raw    string
-	claims Claims
+	raw      string
+	claims   Claims
+	deadline time.Time
 }
 
 // ClientPeer requires a completed mTLS exchange, including a single expected
 // URI and the client-only purpose. A shared CA by itself does not identify a service.
 func ClientPeer(state *tls.ConnectionState, expected string, now time.Time) bool {
-	if state == nil || !state.HandshakeComplete || state.Version != tls.VersionTLS13 || !ownerhttp.SystemChainAt(*state, now) {
-		return false
+	return !ClientDeadline(state, expected, now).IsZero()
+}
+
+// ClientDeadline returns the authenticated channel's trust cutoff. A zero
+// result forbids the operation, including reuse of an old TLS connection.
+func ClientDeadline(state *tls.ConnectionState, expected string, now time.Time) time.Time {
+	if state == nil || !state.HandshakeComplete || state.Version != tls.VersionTLS13 {
+		return time.Time{}
 	}
-	return clientPurpose(state.PeerCertificates[0], expected)
+	expiry := ownerhttp.SystemChainDeadline(*state, now)
+	if expiry.IsZero() || !clientPurpose(state.PeerCertificates[0], expected) {
+		return time.Time{}
+	}
+	return expiry
 }
 
 // VerifiedClient also works inside VerifyConnection, before the handshake
@@ -57,10 +75,14 @@ func Relay(ctx context.Context, r *http.Request, actor access.Actor, query contr
 	if len(values) == 0 {
 		// A visibility-only lookup still has to reach the canonical 403/404
 		// check. The private reader cannot dispatch without a proof.
+		if ClientPeer(r.TLS, GatewayCaller, time.Now()) {
+			ctx = context.WithValue(ctx, visibilityKey{}, true)
+		}
 		return ctx, true
 	}
 	now := time.Now()
-	if len(values) != 1 || !ClientPeer(r.TLS, GatewayCaller, now) || actor.InstallationController ||
+	deadline := ClientDeadline(r.TLS, GatewayCaller, now)
+	if len(values) != 1 || deadline.IsZero() || actor.InstallationController ||
 		actor.DirectAudience == "" || actor.DirectAudience != "https://"+r.Host {
 		return ctx, false
 	}
@@ -73,7 +95,19 @@ func Relay(ctx context.Context, r *http.Request, actor access.Actor, query contr
 		c.Method != r.Method || c.Path != r.URL.Path {
 		return ctx, false
 	}
-	return context.WithValue(ctx, relayKey{}, relay{raw: values[0], claims: c}), true
+	if c.ExpiresAt().Before(deadline) {
+		deadline = c.ExpiresAt()
+	}
+	return context.WithValue(ctx, relayKey{}, relay{raw: values[0], claims: c, deadline: deadline}), true
+}
+
+// RelayDeadline only shortens the request budget. It grants no authority.
+func RelayDeadline(ctx context.Context) time.Time {
+	if ctx == nil {
+		return time.Time{}
+	}
+	p, _ := ctx.Value(relayKey{}).(relay)
+	return p.deadline
 }
 
 // Forward selects only an already matched call, with the API's own installation
@@ -83,7 +117,7 @@ func Forward(ctx context.Context, t Trust, query contract.Query, now time.Time) 
 		return "", Claims{}, false
 	}
 	p, ok := ctx.Value(relayKey{}).(relay)
-	if !ok || p.claims.Query != query || !p.claims.Valid(t, now) {
+	if !ok || !now.Before(p.deadline) || p.claims.Query != query || !p.claims.Valid(t, now) {
 		return "", Claims{}, false
 	}
 	return p.raw, p.claims, true

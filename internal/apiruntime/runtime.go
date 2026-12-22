@@ -208,6 +208,12 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if cfg.OpenDurableCLILogin != nil && cfg.Listeners.PublicLogin != nil {
 		return nil, errors.New("configure one public CLI login source")
 	}
+	if cfg.Listeners.GatewayIdentity != nil && (cfg.PublicKaname.ReadTLS == nil ||
+		(!cfg.EmptyControllerCatalog && cfg.PrivateKaname.ReadTLS == nil) ||
+		(cfg.Vault.Protected != nil && cfg.Vault.Protected.Admission.ReadTLS == nil) ||
+		(cfg.WorkloadEnrollment != nil && cfg.WorkloadEnrollment.KanameRESTReadTLS == nil)) {
+		return nil, errors.New("protected gateway requires current Kaname TLS material")
+	}
 	// A token presented on one listener cannot also be issued for the other.
 	cfg.PublicKaname.ExcludedAudience = cfg.PrivateKaname.Audience
 	cfg.PublicKaname.VaultExchange = authorities.Vault.Exchange

@@ -14,6 +14,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -61,18 +62,33 @@ func TestApplicationMetricsUsesAuthenticatedGatewayQueryTime(t *testing.T) {
 		}
 		trust := metricsgrant.Trust{InstallationID: "instance-1", ClusterID: "iori-kind", Origin: "https://iori.example.test"}
 		for _, tc := range []struct {
-			name   string
-			peer   *tls.ConnectionState
-			proof  bool
-			lead   time.Duration
-			status int
+			name             string
+			peer             *tls.ConnectionState
+			proof            bool
+			lead             time.Duration
+			allowed, visible bool
+			waitForCutoff    bool
+			status, checks   int
 		}{
-			{"one second", peer, true, time.Second, http.StatusOK},
-			{"two seconds", peer, true, 2 * time.Second, http.StatusOK},
-			{"beyond allowed skew", peer, true, 2*time.Second + time.Millisecond, http.StatusBadRequest},
-			{"ordinary request", peer, false, 2 * time.Second, http.StatusBadRequest},
-			{"untrusted proof header", nil, true, 2 * time.Second, http.StatusForbidden},
+			{name: "one second", peer: peer, proof: true, lead: time.Second, allowed: true, status: http.StatusOK, checks: 2},
+			{name: "two seconds", peer: peer, proof: true, lead: 2 * time.Second, allowed: true, status: http.StatusOK, checks: 2},
+			{name: "beyond allowed skew", peer: peer, proof: true, lead: 2*time.Second + time.Millisecond, allowed: true, status: http.StatusBadRequest},
+			{name: "ordinary request", lead: time.Second, visible: true, status: http.StatusBadRequest},
+			{name: "untrusted proof header", proof: true, lead: 2 * time.Second, allowed: true, status: http.StatusForbidden},
+			{name: "Gateway visibility with clock skew", peer: peer, lead: time.Second, visible: true, status: http.StatusForbidden, checks: 2},
+			{name: "environment hidden after Gateway lookup", peer: peer, lead: time.Second, status: http.StatusNotFound, checks: 2},
+			{name: "API access granted after Gateway lookup", peer: peer, allowed: true, status: http.StatusForbidden, checks: 1},
+			{name: "API access granted with a future end", peer: peer, lead: time.Second, allowed: true, status: http.StatusForbidden, checks: 1},
+			// A canceled read exits before rechecking access, without another IAM call.
+			{name: "Gateway trust ends with the read outstanding", peer: peer, proof: true, allowed: true, waitForCutoff: true, status: http.StatusServiceUnavailable, checks: 1},
 		} {
+			cutoff := now.Add(time.Second).UTC()
+			if tc.waitForCutoff {
+				policy := fmt.Sprintf(`{"from":"%s","next":"%x","previous":"%x","until":"%s"}`,
+					now.Add(-time.Minute).UTC().Format(time.RFC3339Nano), sha256.Sum256([]byte("new system key")),
+					sha256.Sum256(chains[0][1].Raw), cutoff.Format(time.RFC3339Nano))
+				t.Setenv("IORI_SYSTEM_CA_ROTATION", policy)
+			}
 			issued := now.Add(tc.lead)
 			q := appmetrics.Query{Metric: appmetrics.RequestRate, Start: issued.Unix() - 300, End: issued.Unix(), Step: 30}
 			rawQuery := url.Values{"metric": {q.Metric}, "start": {strconv.FormatInt(q.Start, 10)},
@@ -96,19 +112,33 @@ func TestApplicationMetricsUsesAuthenticatedGatewayQueryTime(t *testing.T) {
 				}
 				r.Header.Set(metricsgrant.Header, proof)
 			}
-			iam := &metricsAuthorization{t: t, audience: trust.Origin, initial: true}
+			iam := &metricsAuthorization{t: t, audience: trust.Origin, initial: tc.allowed, visible: tc.visible}
 			reads := 0
 			edge := metricsTestEdge(t, iam, &metricsRepository{address: metricsAddress}, func(ctx context.Context, addr store.Address, query appmetrics.Query) ([]appmetrics.Sample, error) {
 				reads++
 				if _, _, ok := metricsgrant.Forward(ctx, trust, query, time.Now()); !ok || addr != metricsAddress || query != q {
 					t.Fatalf("%s did not preserve the signed request for Proxy forwarding", tc.name)
 				}
+				if tc.waitForCutoff {
+					if until, ok := ctx.Deadline(); !ok || !until.Equal(cutoff) {
+						t.Fatalf("wrong relay deadline: %v", until)
+					}
+					<-ctx.Done()
+					return []appmetrics.Sample{{Timestamp: q.Start, Value: 42}}, nil
+				}
 				return []appmetrics.Sample{}, nil
 			})
 			w := httptest.NewRecorder()
 			edge.ServeHTTP(w, r)
-			if w.Code != tc.status || (reads == 1) != (tc.status == http.StatusOK) {
-				t.Fatalf("%s: HTTP %d, backend reads %d, body %s", tc.name, w.Code, reads, w.Body)
+			wantReads := 0
+			if tc.status == http.StatusOK || tc.waitForCutoff {
+				wantReads = 1
+			}
+			if tc.waitForCutoff && strings.Contains(w.Body.String(), "samples") {
+				t.Fatal("exposed late metrics to a retired Gateway")
+			}
+			if w.Code != tc.status || len(iam.checks) != tc.checks || reads != wantReads {
+				t.Fatalf("%s: HTTP %d, IAM checks %v, backend reads %d, body %s", tc.name, w.Code, iam.checks, reads, w.Body)
 			}
 		}
 	})

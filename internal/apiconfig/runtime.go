@@ -367,7 +367,7 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 	if err := runtime.loadPublicPortalClientID(); err != nil {
 		return apiruntime.Config{}, err
 	}
-	if result.PublicKaname, err = runtime.PublicKaname.load(runtime.KanameIssuer); err != nil {
+	if result.PublicKaname, err = c.loadKanameAdmission(runtime.PublicKaname); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("load runtime.publicKaname: %w", err)
 	}
 	if c.Maintenance != nil {
@@ -376,7 +376,7 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 		}
 	}
 	if !runtime.EmptyControllerCatalog {
-		if result.PrivateKaname, err = runtime.PrivateKaname.load(runtime.KanameIssuer); err != nil {
+		if result.PrivateKaname, err = c.loadKanameAdmission(runtime.PrivateKaname); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.privateKaname: %w", err)
 		}
 		if result.Controllers == nil {
@@ -417,6 +417,10 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 	if runtime.WorkloadEnrollment != nil {
 		if result.WorkloadEnrollment, err = runtime.WorkloadEnrollment.load(c.CLILogin); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("configure workload enrollment: %w", err)
+		}
+		if c.protectedMetricsKaname() {
+			file := runtime.WorkloadEnrollment.KanameRESTCAFile
+			result.WorkloadEnrollment.KanameRESTReadTLS = func() (*tls.Config, error) { return loadKanameRESTTLS(file) }
 		}
 	}
 	if !runtime.EmptyControllerCatalog {

@@ -73,28 +73,32 @@ func metricsServingIdentity(files HTTPSListener, caFile, uri string) metricsgran
 }
 
 func metricsIdentity(pair *tls.Certificate, roots *x509.CertPool, uri string, usage x509.ExtKeyUsage) bool {
+	return len(systemIdentityChain(pair, roots, uri, usage, time.Now())) == 2
+}
+
+func systemIdentityChain(pair *tls.Certificate, roots *x509.CertPool, uri string, usage x509.ExtKeyUsage, now time.Time) []*x509.Certificate {
 	if pair == nil || len(pair.Certificate) == 0 || roots == nil {
-		return false
+		return nil
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil || !ownerhttp.MatchesPeerURI(leaf, uri) || leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 ||
-		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != usage || len(leaf.UnknownExtKeyUsage) != 0 || !time.Now().Before(leaf.NotAfter) {
-		return false
+		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != usage || len(leaf.UnknownExtKeyUsage) != 0 || !now.Before(leaf.NotAfter) {
+		return nil
 	}
 	if usage == x509.ExtKeyUsageClientAuth && (leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
 		!ownerhttp.MatchesOnlyURI(leaf, uri)) {
-		return false
+		return nil
 	}
-	chains, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{usage}})
+	chains, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{usage}, CurrentTime: now})
 	if err != nil || len(chains) != 1 || len(chains[0]) != 2 {
-		return false
+		return nil
 	}
 	root := chains[0][1]
 	if !root.IsCA || root.CheckSignatureFrom(root) != nil {
-		return false
+		return nil
 	}
 	pair.Leaf = leaf
-	return true
+	return chains[0]
 }
 
 func (p metricsProxyEndpoint) reader(trust metricsgrant.Trust) (service.ApplicationMetricsReader, error) {
