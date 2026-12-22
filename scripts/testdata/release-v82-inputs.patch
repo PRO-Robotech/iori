@@ -1,3 +1,88 @@
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index dd82e7efd4f8b71020c070b85f4b448e2d55b0fc..cf00e5d22b3e549be19d06d003b42ca3445c893c 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -1540,11 +1540,23 @@ def web_probe_metrics(receipt, env, start, end, after):
+             "top did not report both series for the requested environment")
+     positive_requests, zero_errors = set(), set()
++    series_fields = {"metric", "start", "end", "step", "samples"}
+     for metric, entry in zip(("request-rate", "http-5xx-rate"), series):
+-        require(isinstance(entry, dict) and set(entry) == {"metric", "start", "end", "step", "samples"}
++        require(isinstance(entry, dict) and set(entry) in (series_fields, series_fields | {"coverage"})
+                 and entry["metric"] == metric
+                 and all(type(entry[key]) is int and entry[key] == expected for key, expected in (
+                     ("start", start), ("end", end), ("step", WEB_OBSERVATION_STEP)))
+                 and isinstance(entry["samples"], list), "top changed the requested metric or time grid")
+-        previous = start - 1
++        coverage = entry.get("coverage")
++        if "coverage" in entry:
++            require(isinstance(coverage, list) and 1 <= len(coverage) <= 64, "invalid top coverage")
++            previous = start - 1
++            for interval in coverage:
++                require(isinstance(interval, dict) and set(interval) == {"start", "end"}
++                        and type(interval["start"]) is int and type(interval["end"]) is int
++                        and previous < interval["start"] < interval["end"] <= end
++                        and (interval["start"] - start) % WEB_OBSERVATION_STEP == 0
++                        and (interval["end"] - start) % WEB_OBSERVATION_STEP == 0, "invalid top coverage interval")
++                previous = interval["end"]
++        previous = start if coverage is not None else start - 1
+         for sample in entry["samples"]:
+             require(isinstance(sample, dict) and set(sample) == {"timestamp", "value"}, "invalid top sample")
+@@ -1553,4 +1565,7 @@ def web_probe_metrics(receipt, env, start, end, after):
+                     and type(value) in (int, float) and 0 <= value <= sys.float_info.max,
+                     "top returned an invalid sample on the requested time grid")
++            if coverage is not None:
++                require(any(interval["start"] <= when - WEB_OBSERVATION_STEP and when <= interval["end"]
++                            for interval in coverage), "top returned a sample outside confirmed coverage")
+             previous = when
+             if when > after:
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index 56c413e51617f1b32cbb5086d0134328c660ced4..fe725f15bc94880e9d73a1d2473305c1116deba8 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -4151,4 +4151,20 @@ class WebObservationTest(unittest.TestCase):
+                 acceptance.web_probe_metrics(response, self.env, self.start, end, self.start)
+
++    def test_metrics_accept_partial_coverage_and_reject_unconfirmed_samples(self):
++        step = acceptance.WEB_OBSERVATION_STEP
++        end = self.start + 3 * step
++        result = self.metrics(end, [(2 * step, 0.25)], [(2 * step, 0)])
++        coverage = [{"start": self.start + step, "end": self.start + 2 * step}]
++        for series in result["series"]:
++            series["coverage"] = deepcopy(coverage)
++        self.assertTrue(acceptance.web_probe_metrics(result, self.env, self.start, end, self.start))
++        for invalid in (None, [], [{"start": self.start + 2 * step, "end": end}],
++                        coverage + [{"start": self.start + 2 * step, "end": end}],
++                        [{"start": self.start + 1, "end": self.start + 2 * step}]):
++            response = deepcopy(result)
++            response["series"][0]["coverage"] = invalid
++            with self.subTest(coverage=invalid), self.assertRaises(acceptance.AcceptanceFailure):
++                acceptance.web_probe_metrics(response, self.env, self.start, end, self.start)
++
+     def verify_probe(self, frames, *, expected_error=None, probe_body=None):
+         runner, console, connection = acceptance.Acceptance(), Mock(), Mock()
+diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
+index 5f123330eb3c693c3755fb63d73bd44175e39aba..bf58d44c8297476c9a01c2be9a27896d325daf1c 100644
+--- a/docs/deployment/cli.md
++++ b/docs/deployment/cli.md
+@@ -1518,9 +1518,15 @@ top env/ENV_ID --since 5m --step 15s -o wide
+ ```
+
+-Обычная таблица показывает последние значения `request-rate` и `http-5xx-rate` в секунду, время каждого измерения в UTC и число точек. Сервер считает скорость за скользящие пять минут. `--since` задаёт глубину истории, `--step` задаёт расстояние между точками. По умолчанию запрашиваются последние 15 минут с шагом в минуту. Для окна короче минуты шаг по умолчанию равен длине окна. Вместо `--since` можно указать обе границы `--start` и `--end` в целых секундах Unix. Выбирайте от 15 секунд до суток за последние семь дней и шаг от 15 секунд до часа в пределах окна. Для каждой серии допускается до 1441 точки.
++Обычная таблица показывает последние значения `request-rate` и `http-5xx-rate` в секунду, время каждого измерения в UTC и число точек. В профиле с журналом Envoy сервер делит число запросов за полный интервал на его длительность в секундах. Точка с отметкой 12:01:00 и шагом в минуту описывает события с 12:00:00 включительно до 12:01:00 исключительно. В профиле с прямым запросом к VictoriaMetrics используется скользящее окно в пять минут.
++
++`--since` задаёт глубину истории, `--step` задаёт расстояние между точками. По умолчанию запрашиваются последние 15 минут с шагом в минуту. Для окна короче минуты шаг по умолчанию равен длине окна. Вместо `--since` можно указать обе границы `--start` и `--end` в целых секундах Unix. Выбирайте от 15 секунд до суток за последние семь дней и шаг от 15 секунд до часа в пределах окна. Для каждой серии допускается до 1441 точки.
++
++В версии с подтверждением маршрутов `top` и `describe --observability` показывают, за какое время контроллер смог связать маршрут с вашим приложением. Строка `Unconfirmed intervals (UTC)` перечисляет пропуски. Они возможны сразу после публикации или смены маршрута. За эти интервалы нельзя сделать вывод об отсутствии трафика. Сообщение `Coverage unknown` означает, что источник не передал сведения о покрытии.
++
++В JSON поле `coverage` содержит интервалы с включённой левой и исключённой правой границей. Пустой массив `samples` при наличии `coverage` говорит об отсутствии наблюдений только за подтверждённые интервалы. Чтобы повторно проверить пропуск, запросите тот же диапазон с `--start` и `--end`. Если сверка действительно прерывалась, её возобновление не восстанавливает данные за пропущенный период.
+
+ В `-o wide` одна строка соответствует одной отметке времени, прочерк означает отсутствие измерения. Ноль означает измеренную нулевую скорость. Если обе серии пусты, проверьте трафик по адресу приложения и расширьте окно. В JSON сохраняются `environmentId` и обе серии с границами, шагом и массивами `samples`, включая пустые.
+
+-Клиент делает два авторизованных `GET /iori/v1/environments/{id}/metrics` в рамках одного сеанса. Если один запрос завершился ошибкой или ответ не соответствует заданному окну, CLI возвращает ошибку без частичной выдачи. При отказе в доступе проверьте выбранный профиль и право чтения состояния окружения. При недоступности источника проверьте подключение VictoriaMetrics и сбор событий маршрута в установке.
++Клиент делает два авторизованных `GET /iori/v1/environments/{id}/metrics` в рамках одного сеанса. Если один запрос завершился ошибкой или ответ не соответствует заданному окну, CLI возвращает ошибку без частичной выдачи. При отказе в доступе проверьте выбранный профиль и право чтения состояния окружения. Если источник недоступен, передайте оператору ID окружения и границы запроса в UTC. В профиле Envoy оператор проверяет подтверждение маршрута контроллером и поступление записей через Vector в VictoriaLogs.
+
+ ### CPU и память компонентов
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
 index 0f4d0051e4de5f3a130c27ca1fd8676a50e66a51..a1b9b6191ed924e82af5678875ce5d01fcc03ccd 100644
 --- a/docs/deployment/openbao-kind.md
@@ -38,6 +123,57 @@ index 78d13fbd56b6c30ac7c15f79a14deae74e70ef95..88b0880e539b2f3fadc84b4e87d5955f
 +
  ## D6. Назначение и подтверждение
 
+diff --git a/docs/product/production/openapi-v1.yaml b/docs/product/production/openapi-v1.yaml
+index b3e524f5606b05ee0a60e4ac086139910b26c0a9..45edaa91e2cb4423fb5db2cf2621b79b769b8666 100644
+--- a/docs/product/production/openapi-v1.yaml
++++ b/docs/product/production/openapi-v1.yaml
+@@ -1127,5 +1127,11 @@ paths:
+       operationId: ApplicationMetrics_Read
+       summary: Прочитать агрегированные HTTP-метрики приложения в окружении
+-      description: Доступно при настроенном приватном соединении с VictoriaMetrics. Для запроса требуется readRevisionStatus на точном зарегистрированном окружении. Iori получает четыре идентификатора из подтверждённого адреса окружения и проверяет доступ повторно перед ответом. Временной диапазон задаётся в секундах Unix UTC. Начало должно предшествовать концу, находиться в пределах последних семи суток, а диапазон ограничен 24 часами и 1441 точкой. Пустой ряд означает отсутствие наблюдений.
++      description: >-
++        Доступно при настроенном приватном источнике статистики. Для запроса требуется readRevisionStatus
++        на точном зарегистрированном окружении. Iori получает область из подтверждённого адреса окружения
++        и проверяет доступ повторно перед ответом. Временной диапазон задаётся в секундах Unix UTC.
++        Начало должно предшествовать концу, находиться в пределах последних семи суток, а диапазон ограничен
++        24 часами и 1441 точкой. Пустой массив samples означает отсутствие наблюдений в подтверждённых интервалах,
++        если источник передал coverage. При отсутствии coverage покрытие неизвестно.
+       x-iori-http-only: true
+       x-kaname-action: readRevisionStatus
+@@ -1138,5 +1144,5 @@ paths:
+         in: query
+         required: true
+-        description: Запросы в секунду по совпавшему HTTPRoute или только его ответы 5xx. Скорость вычисляется за пять минут.
++        description: Запросы в секунду по HTTPRoute или только его ответы 5xx. Источник с подтверждённым покрытием вычисляет скорость для каждого полного интервала длиной step.
+         schema:
+           type: string
+@@ -1177,4 +1183,5 @@ paths:
+                     type: array
+                     maxItems: 1441
++                    description: При наличии coverage отметка времени каждой точки совпадает с правой границей её полного интервала измерения.
+                     items:
+                       type: object
+@@ -1184,4 +1191,20 @@ paths:
+                         timestamp: {type: integer, format: int64}
+                         value: {type: number, minimum: 0}
++                  coverage:
++                    type: array
++                    minItems: 1
++                    maxItems: 64
++                    description: >-
++                      Подтверждённые полуоткрытые интервалы [start, end) на сетке запроса. Они содержат только полные
++                      шаги, упорядочены по возрастанию, не пересекаются и объединены при смежности. Пропуски
++                      обозначают неподтверждённые интервалы и не дают значения скорости. Отсутствие поля означает
++                      неизвестное покрытие.
++                    items:
++                      type: object
++                      additionalProperties: false
++                      required: [start, end]
++                      properties:
++                        start: {type: integer, format: int64, minimum: 1}
++                        end: {type: integer, format: int64, minimum: 1}
+         '400':
+           $ref: '#/components/responses/Status400'
 diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
 index aa1faf45e65374a4e8beaf2addc395334082db78..e1fc9790621c7aba598a670435f114b962c0bc0e 100644
 --- a/scripts/render-release-components.py
