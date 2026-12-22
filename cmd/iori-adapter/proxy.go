@@ -27,6 +27,8 @@ const workloadDeliveryMode = "workload-delivery"
 
 func proxyMode(mode string) proxyOpenListener {
 	switch mode {
+	case apiconfig.ProxyApplicationMetricsMode:
+		return proxyOpener(apiconfig.OpenApplicationMetrics)
 	case "registry":
 		return proxyOpener(openRegistry)
 	case "openbao-user":
@@ -102,7 +104,7 @@ func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server)
 	}
 	config := server.TLSConfig
 	if len(config.Certificates) == 0 {
-		if (profile.Mode != "vault-projection-proof" && profile.Mode != "postgres-wal") || config.GetCertificate == nil || config.GetConfigForClient != nil ||
+		if (profile.Mode != "vault-projection-proof" && profile.Mode != "postgres-wal" && profile.Mode != apiconfig.ProxyApplicationMetricsMode) || config.GetCertificate == nil || config.GetConfigForClient != nil ||
 			config.MinVersion != tls.VersionTLS13 || !config.SessionTicketsDisabled {
 			return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
 		}
@@ -110,6 +112,11 @@ func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server)
 		if err != nil || cert == nil || cert.Leaf == nil || cert.PrivateKey == nil || len(cert.Certificate) == 0 {
 			return fmt.Errorf("proxy listener %q requires its projected server certificate", profile.Name)
 		}
+	}
+	if profile.Mode == apiconfig.ProxyApplicationMetricsMode &&
+		(len(config.Certificates) != 0 || config.MinVersion != tls.VersionTLS13 || config.VerifyConnection == nil ||
+			config.GetCertificate == nil || !config.SessionTicketsDisabled || config.GetConfigForClient != nil) {
+		return fmt.Errorf("proxy listener %q requires a rotating TLS 1.3 identity and a pinned API client", profile.Name)
 	}
 	if profile.Mode == workloadDeliveryMode {
 		// This mode uses the delivery owner's bound Pod tokens at /v1/prepare.

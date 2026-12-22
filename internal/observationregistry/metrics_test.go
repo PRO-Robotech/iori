@@ -1,0 +1,310 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package observationregistry
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+)
+
+var metricsEpoch = time.Unix(1_800_000_000, 0)
+
+func TestResolveMetricsRequiresTwoMatchingObservationsAndPinsTheQuery(t *testing.T) {
+	binding := fixtureBinding(1)
+	start := metricsEpoch.Unix()
+	legacy, tenant := publish(t, New(), binding)
+	assertMetricsError(t, legacy, binding, 0, 19, 20, ErrStale)
+	first, err := legacy.recordMetricObservation(binding.Digest, metricsEpoch.Add(100*time.Millisecond).UnixMilli(),
+		metricsEpoch.Add(200*time.Millisecond).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMetricsError(t, first, binding, 0, 19, 20, ErrStale)
+	if next := observeMetrics(t, first, binding, 1); next != first {
+		t.Fatal("observation within the refresh interval changed the snapshot")
+	}
+
+	observed := roundTrip(t, observeMetrics(t, first, binding, 20))
+	result := resolvedMetrics(t, observed, binding, 0, 25, 25)
+	want := MetricWindow{Digest: binding.Digest, Start: start + 1, End: start + 20}
+	if result.Address != binding.Address || result.Tenant != tenant || !validDigest(result.Version) ||
+		!slices.Equal(result.Windows, []MetricWindow{want}) ||
+		!slices.Equal(result.Covered, []MetricInterval{{Start: want.Start, End: want.End}}) ||
+		!result.ValidUntil.Equal(metricsEpoch.Add(140*time.Second)) {
+		t.Fatalf("unexpected confirmed scope: %+v", result)
+	}
+	if route, ok := lookup(observed, binding); !ok || route.Tenant != tenant {
+		t.Fatalf("Vector binding changed: %+v, available=%v", route, ok)
+	}
+
+	pinned := resolvedMetrics(t, observed, binding, 1, 19, 25)
+	refreshed := observeMetrics(t, observed, binding, 36)
+	current := resolvedMetrics(t, refreshed, binding, 1, 19, 36)
+	if current.Version != pinned.Version || !current.ValidUntil.After(pinned.ValidUntil) {
+		t.Fatalf("unchanged window or refreshed expiry lost: before %+v, after %+v", pinned, current)
+	}
+	if different := resolvedMetrics(t, refreshed, binding, 0, 19, 36); different.Version == current.Version {
+		t.Fatal("version failed to pin the original requested bounds")
+	}
+	assertMetricsError(t, observed, binding, 1, 19, 140, ErrStale)
+	assertMetricsError(t, observed, binding, 1, 19, 19, ErrStale)
+
+	updated := binding
+	updated.GatewayGeneration++
+	updated.Revision.Revision++
+	legacyUpdate, err := refreshed.mergeVerified(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMetricsError(t, legacyUpdate, updated, 1, 19, 37, ErrStale)
+	observedUpdate := observeMetrics(t, legacyUpdate, updated, 40)
+	if updatedScope := resolvedMetrics(t, observedUpdate, binding, 1, 19, 40); updatedScope.Version == current.Version {
+		t.Fatal("version failed to pin a newly confirmed revision")
+	}
+}
+
+func TestResolveMetricsKeepsVerifiedHistoryThroughDowntimeAndReplacement(t *testing.T) {
+	old := fixtureBinding(1)
+	t0 := metricsEpoch.Unix()
+	live := observeMetrics(t, observeMetrics(t, New(), old, 0), old, 20)
+	resumed := observeMetrics(t, live, old, 150)
+	assertMetricsError(t, resumed, old, 30, 149, 150, ErrStale)
+	resumed = observeMetrics(t, resumed, old, 170)
+	newRoute := replacementFixture(old, 900)
+	newRoute.DeploymentUID = fixtureUID(901)
+	replacement := observeMetrics(t, resumed, newRoute, 175)
+	if _, ok := lookup(replacement, old); ok {
+		t.Fatal("superseded route still active for ingestion")
+	}
+	assertMetricsError(t, replacement, old, 30, 149, 175, ErrStale)
+	replacement = roundTrip(t, observeMetrics(t, replacement, newRoute, 195))
+	result := resolvedMetrics(t, replacement, old, 5, 200, 200)
+	want := []MetricWindow{
+		{Digest: old.Digest, Start: t0 + 5, End: t0 + 20},
+		{Digest: old.Digest, Start: t0 + 150, End: t0 + 170},
+		{Digest: newRoute.Digest, Start: t0 + 175, End: t0 + 195},
+	}
+	if !slices.Equal(result.Windows, want) || !slices.Equal(result.Covered, []MetricInterval{
+		{Start: want[0].Start, End: want[0].End}, {Start: want[1].Start, End: want[1].End}, {Start: want[2].Start, End: want[2].End},
+	}) {
+		t.Fatalf("unexpected history or coverage: %+v", result)
+	}
+	old.Revision.Revision = newRoute.Revision.Revision + 1
+	if _, err := replacement.mergeVerified(old); !errors.Is(err, ErrStale) {
+		t.Fatalf("retired digest replay: %v", err)
+	}
+	rollback := replacementFixture(newRoute, 903)
+	rollback.DeploymentUID = old.DeploymentUID
+	candidate, err := replacement.mergeVerified(rollback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := metricsEpoch.Add(220 * time.Second).UnixMilli()
+	if next, err := candidate.recordMetricObservation(rollback.Digest, at, at); next != nil || !errors.Is(err, ErrStale) {
+		t.Fatalf("reused older Deployment UID: %v", err)
+	}
+}
+
+func TestMetricsCoverageRequiresEveryKnownComponent(t *testing.T) {
+	left := fixtureBinding(1)
+	right := inAccount(fixtureBinding(2), left)
+	right.Address, right.ComponentID = left.Address, "worker"
+	base := metricsEpoch.Unix()
+	registry := observeMetrics(t, New(), left, 0)
+	registry = observeMetrics(t, registry, right, 10)
+	registry = observeMetrics(t, registry, right, 30)
+	registry = observeMetrics(t, registry, left, 40)
+	result := resolvedMetrics(t, registry, left, 5, 39, 40)
+	if result.ValidUntil.Unix() != base+150 || !slices.Equal(result.Covered, []MetricInterval{{Start: base + 10, End: base + 30}}) ||
+		len(result.Windows) != 2 {
+		t.Fatalf("unexpected environment coverage: %+v", result)
+	}
+	assertMetricsError(t, registry, left, 5, 39, 150, ErrStale)
+	legacy := inAccount(fixtureBinding(3), left)
+	legacy.Address, legacy.ComponentID = left.Address, "admin"
+	legacyRegistry, _ := publish(t, registry, legacy)
+	assertMetricsError(t, legacyRegistry, left, 5, 39, 40, ErrStale)
+	otherAccount := fixtureBinding(4)
+	otherAccount.Address.EnvironmentID = left.Address.EnvironmentID
+	ambiguous, _ := publish(t, registry, otherAccount)
+	assertMetricsError(t, ambiguous, left, 5, 39, 40, ErrConflict)
+
+	local, err := registry.Revoke(right.Digest, right.HTTPRoute.UID, right.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result = resolvedMetrics(t, local, left, 5, 39, 40)
+	if len(result.Windows) != 1 || result.Windows[0].Digest != left.Digest || len(result.Covered) != 0 {
+		t.Fatalf("unconfirmed retirement created coverage: %+v", result)
+	}
+
+	store := &metricsStore{t: t, current: local}
+	confirm := func(context.Context) error { return nil }
+	clock := func() time.Time { return metricsEpoch.Add(45*time.Second + time.Millisecond) }
+	for range 2 {
+		if err := revokeMetrics(t.Context(), store, right.Digest, right.HTTPRoute.UID, right.Revision, confirm, clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.writes != 1 {
+		t.Fatalf("verified retirement wrote %d snapshots", store.writes)
+	}
+	registry = observeMetrics(t, store.current, left, 60)
+	result = resolvedMetrics(t, registry, left, 5, 50, 60)
+	if len(result.Windows) != 1 || result.Windows[0].Digest != left.Digest ||
+		!slices.Equal(result.Covered, []MetricInterval{{Start: base + 46, End: base + 50}}) {
+		t.Fatalf("verified retirement did not bound coverage: %+v", result)
+	}
+}
+
+func TestProjectionAndDecodeRejectChangedMetricsEvidence(t *testing.T) {
+	binding := fixtureBinding(1)
+	first := observeMetrics(t, New(), binding, 0)
+	second := observeMetrics(t, first, binding, 20)
+	third := observeMetrics(t, second, binding, 40)
+	retired, err := third.Revoke(binding.Digest, binding.HTTPRoute.UID, binding.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected, swap := fixtureProjection(t)
+	for _, step := range []struct {
+		state *Registry
+		want  error
+	}{
+		{state: third}, {state: second, want: ErrStale}, {state: first, want: ErrStale},
+		{state: retired}, {state: third, want: ErrStale},
+	} {
+		swap(encode(t, step.state), 0444)
+		if _, err := projected.Read(); !errors.Is(err, step.want) {
+			t.Fatalf("projection returned %v, want %v", err, step.want)
+		}
+	}
+	assertMetricsError(t, retired, binding, 5, 15, 42, ErrStale)
+
+	raw := string(encode(t, third))
+	for _, input := range []string{
+		strings.Replace(raw, `"windows":[`, `"extra":false,"windows":[`, 1),
+		strings.Replace(raw, `"windows":[`, `"windows":[],"windows":[`, 1),
+		strings.Replace(raw, `"since":1800000000`, `"since":1800000100`, 1),
+		strings.Replace(raw, `"end":1800000040`, `"end":1800000041`, 1),
+	} {
+		if input == raw {
+			t.Fatal("no malformed registry generated")
+		}
+		if next, err := Decode([]byte(input)); next != nil || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("malformed metrics metadata allowed: %v", err)
+		}
+	}
+}
+
+func TestResolveMetricsRejectsMoreThan64Windows(t *testing.T) {
+	binding := fixtureBinding(2)
+	registry := New()
+	for i := range 65 {
+		at := int64(i) * 180
+		registry = observeMetrics(t, registry, binding, at)
+		registry = observeMetrics(t, registry, binding, at+20)
+	}
+	if got := resolvedMetrics(t, registry, binding, 180, 64*180+20, 64*180+30); len(got.Windows) != 64 {
+		t.Fatalf("resolver allowed %d windows, want 64", len(got.Windows))
+	}
+	assertMetricsError(t, registry, binding, 0, 64*180+20, 64*180+20, ErrTooLarge)
+}
+
+func TestPublishMetricsReconfirmsAfterCASConflict(t *testing.T) {
+	binding := fixtureBinding(1)
+	record := storedRegistry(t, New(), "first")
+	confirmed, writes := 0, 0
+	store := registryStoreFixture{
+		read: func(context.Context) (kubeobserve.ObservationRegistryRecord, error) { return record, nil },
+		cas: func(_ context.Context, before kubeobserve.ObservationRegistryRecord, after string) error {
+			writes++
+			if confirmed != writes || !matchesStoredRegistry(before, record) {
+				t.Fatal("write before current verification")
+			}
+			if _, err := Decode([]byte(after)); err != nil {
+				t.Fatal(err)
+			}
+			record.ResourceVersion = "second"
+			return kubeobserve.ErrObservationRegistryConflict
+		},
+	}
+	denied := errors.New("route changed during CAS retry")
+	confirm := func(context.Context) error {
+		confirmed++
+		if confirmed > 1 {
+			return denied
+		}
+		return nil
+	}
+	if err := publishMetrics(t.Context(), store, binding, confirm, func() time.Time { return metricsEpoch }); !errors.Is(err, denied) || writes != 1 {
+		t.Fatalf("publish after unsuccessful retry confirmation: writes %d, error %v", writes, err)
+	}
+	if recorded, err := Decode([]byte(record.JSON)); err != nil || len(recorded.data.MetricRoutes) != 0 {
+		t.Fatalf("failed confirmation changed the registry: %v", err)
+	}
+}
+
+func observeMetrics(t *testing.T, registry *Registry, binding kubeobserve.ManagedHTTPSAccessLogBinding, at int64) *Registry {
+	t.Helper()
+	store := &metricsStore{t: t, current: registry}
+	err := publishMetrics(t.Context(), store, binding, func(context.Context) error { return nil },
+		func() time.Time { return metricsEpoch.Add(time.Duration(at) * time.Second) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store.current
+}
+
+type metricsStore struct {
+	t       *testing.T
+	current *Registry
+	writes  int
+}
+
+func (s *metricsStore) Read(context.Context) (kubeobserve.ObservationRegistryRecord, error) {
+	return storedRegistry(s.t, s.current, kubeobserve.ResourceVersion(strconv.Itoa(s.writes))), nil
+}
+
+func (s *metricsStore) CompareAndSwap(_ context.Context, before kubeobserve.ObservationRegistryRecord, after string) error {
+	current, _ := s.Read(context.Background())
+	if !matchesStoredRegistry(before, current) {
+		return kubeobserve.ErrObservationRegistryConflict
+	}
+	next, err := Decode([]byte(after))
+	if err != nil {
+		return err
+	}
+	s.writes++
+	s.current = next
+	return nil
+}
+
+func resolvedMetrics(t *testing.T, registry *Registry, binding kubeobserve.ManagedHTTPSAccessLogBinding, start, end, at int64) MetricsScope {
+	t.Helper()
+	base := metricsEpoch.Unix()
+	result, err := registry.ResolveMetrics(binding.InstallationID, binding.ClusterID, binding.Address.EnvironmentID,
+		base+start, base+end, time.Unix(base+at, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func assertMetricsError(t *testing.T, registry *Registry, binding kubeobserve.ManagedHTTPSAccessLogBinding, start, end, at int64, want error) {
+	t.Helper()
+	base := metricsEpoch.Unix()
+	result, err := registry.ResolveMetrics(binding.InstallationID, binding.ClusterID, binding.Address.EnvironmentID,
+		base+start, base+end, time.Unix(base+at, 0))
+	if !errors.Is(err, want) || result.Version != "" || len(result.Windows) != 0 {
+		t.Fatalf("expected %v, got %+v and %v", want, result, err)
+	}
+}

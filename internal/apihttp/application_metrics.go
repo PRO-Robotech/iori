@@ -10,15 +10,17 @@ import (
 
 	"google.golang.org/grpc/codes"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 )
 
 const applicationMetricsOperation = "ApplicationMetrics_Read"
 
 var applicationMetricsPath = regexp.MustCompile(`^/iori/v1/environments/([^/:]+)/metrics$`)
 
-func (e *edge) serveApplicationMetrics(w http.ResponseWriter, r *http.Request) {
+func (e *edge) serveApplicationMetrics(w http.ResponseWriter, r *http.Request, actor access.Actor) {
 	query, ok := contract.ParseQuery(r.URL.RawQuery)
 	if !ok {
 		writeError(w, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST",
@@ -26,7 +28,12 @@ func (e *edge) serveApplicationMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	environmentID := applicationMetricsPath.FindStringSubmatch(r.URL.Path)[1]
-	series, err := e.observability.ReadApplicationMetrics(r.Context(), environmentID, query)
+	ctx, ok := metricsgrant.Relay(r.Context(), r, actor, query)
+	if !ok {
+		writeError(w, apierror.Forbidden())
+		return
+	}
+	series, err := e.observability.ReadApplicationMetrics(ctx, environmentID, query)
 	if err != nil {
 		writeError(w, err)
 		return

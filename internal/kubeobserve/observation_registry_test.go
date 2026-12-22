@@ -184,6 +184,91 @@ func TestObservationRegistryConfigMapRejectsDuplicateJSON(t *testing.T) {
 	}
 }
 
+func TestMetricsRegistryClientChecksHelmOwnerAndExactCASIdentity(t *testing.T) {
+	const release, payload = "iori-site", `{"version":1,"tenants":{},"routes":{},"revoked":{}}` + "\n"
+	const token = "metrics-registry-fixture"
+	for _, test := range []struct {
+		name         string
+		foreignOwner bool
+		replacement  bool
+		conflict     string
+		want         error
+	}{
+		{name: "expected owner and placement"},
+		{name: "foreign Helm release", foreignOwner: true, want: ErrInvalidResponse},
+		{name: "replacement in write response", replacement: true, want: ErrInvalidResponse},
+		{name: "destination conflict", conflict: MetricsRegistryName, want: ErrObservationRegistryConflict},
+		{name: "source conflict", conflict: ObservationRegistryName, want: ErrInvalidResponse},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			roots, _, _ := managedHTTPSLeaf(t, "kube.registry.test")
+			client, err := NewMetricsRegistryClient(RouteReferenceReaderConfig{
+				Origin: "https://kube.registry.test", RootCAs: roots, Timeout: time.Second,
+				Credentials: func(context.Context) (string, error) { return token, nil },
+			}, release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			gets, puts := 0, 0
+			client.client.Transport = managedHTTPSTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Scheme != "https" || req.URL.Host != "kube.registry.test" || req.URL.EscapedPath() != metricsRegistryPath ||
+					req.URL.RawQuery != "" || req.Header.Get("Authorization") != "Bearer "+token {
+					t.Fatalf("request sent outside the installed metrics ConfigMap: %s", req.URL)
+				}
+				switch req.Method {
+				case http.MethodGet:
+					gets++
+					response := observationMapFixture("before", observationEmptyFixture)
+					meta := response["metadata"].(map[string]any)
+					meta["namespace"], meta["name"] = MetricsRegistryNamespace, MetricsRegistryName
+					owner := release
+					if test.foreignOwner {
+						owner = "foreign-helm"
+					}
+					meta["annotations"] = map[string]any{"meta.helm.sh/release-name": owner, "meta.helm.sh/release-namespace": MetricsRegistryNamespace}
+					return observationResponse(t, http.StatusOK, response), nil
+				case http.MethodPut:
+					puts++
+					var submitted map[string]any
+					if err := json.NewDecoder(req.Body).Decode(&submitted); err != nil {
+						t.Fatal(err)
+					}
+					meta := submitted["metadata"].(map[string]any)
+					if meta["uid"] != routeReferenceTestUID(995) || meta["resourceVersion"] != "before" ||
+						submitted["data"].(map[string]any)[ObservationRegistryKey] != payload {
+						t.Fatal("CAS did not carry the exact read UID, resourceVersion and submitted data")
+					}
+					if test.conflict != "" {
+						return observationResponse(t, http.StatusConflict, observationStatusFixture(test.conflict)), nil
+					}
+					meta["resourceVersion"] = "after"
+					if test.replacement {
+						meta["uid"] = routeReferenceTestUID(996)
+					}
+					return observationResponse(t, http.StatusOK, submitted), nil
+				default:
+					t.Fatalf("unexpected method %s", req.Method)
+					return nil, ErrUnavailable
+				}
+			})
+			before, err := client.Read(t.Context())
+			if test.foreignOwner {
+				if !errors.Is(err, test.want) || gets != 1 || puts != 0 {
+					t.Fatalf("foreign owner accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || before.UID != UID(routeReferenceTestUID(995)) {
+				t.Fatalf("installed destination UID missing: %+v, %v", before, err)
+			}
+			if err := client.CompareAndSwap(t.Context(), before, payload); !errors.Is(err, test.want) || gets != 1 || puts != 1 {
+				t.Fatalf("destination CAS returned %v, want %v, gets/puts %d/%d", err, test.want, gets, puts)
+			}
+		})
+	}
+}
+
 func observationClientFixture(t *testing.T, respond func(*http.Request) (*http.Response, error)) *ObservationRegistryClient {
 	t.Helper()
 	roots, _, _ := managedHTTPSLeaf(t, "kube.registry.test")

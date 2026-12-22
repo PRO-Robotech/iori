@@ -1,0 +1,90 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package metricsgrant
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"net/http"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+type relayKey struct{}
+
+type relay struct {
+	raw    string
+	claims Claims
+}
+
+// ClientPeer requires a completed mTLS exchange, including a single expected
+// URI and the client-only purpose. A shared CA by itself does not identify a service.
+func ClientPeer(state *tls.ConnectionState, expected string, now time.Time) bool {
+	if state == nil || state.Version != tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, now) {
+		return false
+	}
+	return clientPurpose(state.PeerCertificates[0], expected)
+}
+
+// VerifiedClient also works inside VerifyConnection, before the handshake
+// completes. It always requires a verified chain from the TLS implementation.
+func VerifiedClient(state tls.ConnectionState, expected string) bool {
+	return state.Version == tls.VersionTLS13 && ownerhttp.VerifiedChainAt(state, time.Now()) &&
+		clientPurpose(state.PeerCertificates[0], expected)
+}
+
+func clientPurpose(leaf *x509.Certificate, expected string) bool {
+	return len(leaf.ExtKeyUsage) == 1 && leaf.ExtKeyUsage[0] == x509.ExtKeyUsageClientAuth &&
+		len(leaf.UnknownExtKeyUsage) == 0 && leaf.KeyUsage == x509.KeyUsageDigitalSignature &&
+		ownerhttp.MatchesOnlyURI(leaf, expected)
+}
+
+// Relay attaches an opaque proof to the API's authenticated request. The API
+// never uses these unverified claims for authorization or tenant selection.
+func Relay(ctx context.Context, r *http.Request, actor access.Actor, query contract.Query) (context.Context, bool) {
+	if ctx == nil || ctx.Err() != nil || r == nil || r.URL == nil {
+		return ctx, false
+	}
+	values := r.Header.Values(Header)
+	if len(values) == 0 {
+		// A visibility-only lookup still has to reach the canonical 403/404
+		// check. The private reader cannot dispatch without a proof.
+		return ctx, true
+	}
+	now := time.Now()
+	if len(values) != 1 || !ClientPeer(r.TLS, GatewayCaller, now) || actor.InstallationController ||
+		actor.DirectAudience == "" || actor.DirectAudience != "https://"+r.Host {
+		return ctx, false
+	}
+	var c Claims
+	_, ok := jwsv1.Decode(values[0], Type, &c)
+	sum := sha256.Sum256([]byte(r.URL.RawQuery))
+	if !ok || c.Subject != actor.SubjectID || c.ClientID != actor.ClientID || c.ActorAccount != actor.AccountID ||
+		c.Level != actor.Level || c.Origin != actor.DirectAudience || c.ExpiresAt().After(actor.ExpiresAt) ||
+		!now.Before(c.ExpiresAt()) || c.Query != query || c.QueryDigest != hex.EncodeToString(sum[:]) ||
+		c.Method != r.Method || c.Path != r.URL.Path {
+		return ctx, false
+	}
+	return context.WithValue(ctx, relayKey{}, relay{raw: values[0], claims: c}), true
+}
+
+// Forward selects only an already matched call, with the API's own installation
+// and registration. The Proxy must still verify the signature and projection.
+func Forward(ctx context.Context, t Trust, query contract.Query, now time.Time) (string, Claims, bool) {
+	if ctx == nil || ctx.Err() != nil {
+		return "", Claims{}, false
+	}
+	p, ok := ctx.Value(relayKey{}).(relay)
+	if !ok || p.claims.Query != query || !p.claims.Valid(t, now) {
+		return "", Claims{}, false
+	}
+	return p.raw, p.claims, true
+}

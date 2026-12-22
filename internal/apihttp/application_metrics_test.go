@@ -43,6 +43,8 @@ var metricsAddress = store.Address{
 
 type metricsAuthorization struct {
 	t             *testing.T
+	audience      string
+	account       string
 	checks        []string
 	initial       bool
 	visible       bool
@@ -58,7 +60,7 @@ func (a *metricsAuthorization) Authenticate(_ context.Context, token string) (ac
 		a.t.Fatalf("Kaname received the wrong test bearer: %q", token)
 	}
 	return access.Actor{SubjectID: "user:usr-00000000000000005", ClientID: "portal", Level: 2,
-		ExpiresAt: time.Now().Add(time.Hour)}, nil
+		DirectAudience: a.audience, AccountID: a.account, ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
 func (a *metricsAuthorization) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {

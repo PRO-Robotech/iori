@@ -13,6 +13,10 @@ func ReconcileBaoFoundation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	metrics, err := configuredMetricsRegistry()
+	if err != nil {
+		return err
+	}
 	auditor, closeAudit, err := openPlatformAudit(ctx)
 	if err != nil {
 		return err
@@ -27,5 +31,10 @@ func ReconcileBaoFoundation(ctx context.Context) error {
 			return err
 		}
 	}
-	return auditBaoFoundation(ctx, auditor, newPlatformFoundationRoleWriter(profile), profile)
+	if err := auditBaoFoundation(ctx, auditor, newPlatformFoundationRoleWriter(profile), profile); err != nil {
+		return err
+	}
+	read, cancel := context.WithTimeout(ctx, baoAuditTimeout)
+	defer cancel()
+	return metrics.audit(read, auditor)
 }

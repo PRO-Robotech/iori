@@ -84,6 +84,7 @@ type baoAuditRole struct {
 	role           FoundationRole
 	audience       string
 	ttl            int
+	tokenType      string
 	createIfAbsent bool
 }
 
@@ -117,6 +118,10 @@ func baoFoundationAuditRoles(profile kindPKIProfile, nativeJobs bool) []baoAudit
 // the role response even when the writes omitted them.
 func (expected baoAuditRole) differentFields(data map[string]any) []string {
 	ttl := json.Number(strconv.Itoa(expected.ttl))
+	tokenType := expected.tokenType
+	if tokenType == "" {
+		tokenType = FoundationTokenType
+	}
 	boundCIDRs, hasBoundCIDRs := data["token_bound_cidrs"].([]any)
 	var fields []string
 	for _, field := range []struct {
@@ -132,7 +137,7 @@ func (expected baoAuditRole) differentFields(data map[string]any) []string {
 		{"token_no_default_policy", data["token_no_default_policy"] == true},
 		{"token_ttl", data["token_ttl"] == ttl},
 		{"token_max_ttl", data["token_max_ttl"] == ttl},
-		{"token_type", data["token_type"] == FoundationTokenType},
+		{"token_type", data["token_type"] == tokenType},
 		{"token_bound_cidrs", hasBoundCIDRs && len(boundCIDRs) == 0},
 		{"token_explicit_max_ttl", data["token_explicit_max_ttl"] == json.Number("0")},
 		{"token_period", data["token_period"] == json.Number("0")},

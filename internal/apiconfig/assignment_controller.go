@@ -437,6 +437,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		run = checks.gate(func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
 			return controller.RunInstallation(ctx, cfg.PollInterval.Value(), emit, observe)
 		}, cfg.PollInterval.Value())
+		run = workload.managedHTTPS().withMetricsMirror(run, managedHTTPSMetricsSyncInterval)
 	}
 	started = true
 	return &AssignmentControllerRuntime{

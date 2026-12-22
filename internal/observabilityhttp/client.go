@@ -66,6 +66,10 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
+	return newClient(cfg, false)
+}
+
+func newClient(cfg Config, proxyStats bool) (*Client, error) {
 	parsed, err := url.Parse(cfg.URL)
 	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Opaque != "" || parsed.RawPath != "" ||
 		strings.ContainsAny(cfg.URL, "?#\\%") || path.Clean(parsed.Path) != parsed.Path ||
@@ -84,10 +88,13 @@ func New(cfg Config) (*Client, error) {
 			return nil, err
 		}
 	}
-	// Never send an API client key to a Victoria endpoint. Require an
-	// explicit CA and only permit server-only TLS on the installed routes.
+	// Preserve the CA-only transport for the existing direct Victoria readers.
 	direct := cfg.URL == VictoriaLogsURL || cfg.URL == VictoriaStatsURL || cfg.URL == VictoriaExportURL
-	verified, err := verifiedClientTLS(credentials, direct)
+	verify := func(config *tls.Config) (*tls.Config, error) { return verifiedClientTLS(config, direct) }
+	if proxyStats {
+		verify = verifiedProxyStatsTLS
+	}
+	verified, err := verify(credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +113,7 @@ func New(cfg Config) (*Client, error) {
 		// A previously authenticated connection would hide a broken or revoked
 		// projection. Each private read opens a connection using the current files.
 		transport.DisableKeepAlives = true
-		transport.DialTLSContext = reloadTLS(cfg.LoadTLS, dialer, direct)
+		transport.DialTLSContext = reloadTLS(cfg.LoadTLS, dialer, verify, proxyStats)
 	}
 	return &Client{
 		endpoint: origin + parsed.EscapedPath(), replyType: cfg.ReplyType, maxReplyBytes: cfg.MaxReplyBytes,
@@ -133,7 +140,7 @@ func verifiedClientTLS(creds *tls.Config, direct bool) (*tls.Config, error) {
 	return out, nil
 }
 
-func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer, direct bool) func(context.Context, string, string) (net.Conn, error) {
+func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer, verify func(*tls.Config) (*tls.Config, error), proxyStats bool) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		// A custom TLS dial must enforce its own handshake deadline.
 		ctx, cancel := context.WithTimeout(ctx, queryTimeout)
@@ -142,14 +149,30 @@ func reloadTLS(load func() (*tls.Config, error), dialer *net.Dialer, direct bool
 		if err != nil {
 			return nil, err
 		}
-		config, err := verifiedClientTLS(credentials, direct)
+		config, err := verify(credentials)
 		if err != nil {
 			return nil, err
 		}
 		// The dialer verifies the chain and derives the TLS server name from the
 		// fixed HTTPS endpoint. The TLS profile carries no session cache.
+		requested := false
+		if proxyStats {
+			certificate := config.Certificates[0]
+			config.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				if err := request.SupportsCertificate(&certificate); err != nil {
+					return nil, err
+				}
+				requested = true
+				return &certificate, nil
+			}
+		}
 		secure := tls.Dialer{NetDialer: dialer, Config: config}
-		return secure.DialContext(ctx, network, address)
+		connection, err := secure.DialContext(ctx, network, address)
+		if err == nil && proxyStats && !requested {
+			_ = connection.Close()
+			return nil, ErrUnavailable
+		}
+		return connection, err
 	}
 }
 

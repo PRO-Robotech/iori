@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
+	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -45,14 +46,17 @@ type assignmentManagedHTTPS struct {
 
 type assignmentObservationRegistry struct {
 	ConfigMapUID string `json:"configMapUid"`
+	ReleaseName  string `json:"releaseName,omitempty"`
 }
 
 type assignmentManagedHTTPSRuntime struct {
-	guard     *nativeadmission.ManagedHTTPSAdmission
-	writer    *kubeobserve.ManagedHTTPSWriter
-	observer  *kubeobserve.ManagedHTTPSObserver
-	authority *managedHTTPSAuthority
-	registry  *kubeobserve.ObservationRegistryClient
+	guard           *nativeadmission.ManagedHTTPSAdmission
+	writer          *kubeobserve.ManagedHTTPSWriter
+	observer        *kubeobserve.ManagedHTTPSObserver
+	authority       *managedHTTPSAuthority
+	registry        *kubeobserve.ObservationRegistryClient
+	metricsRegistry *kubeobserve.ObservationRegistryClient
+	metricsMirror   *observationregistry.MetricsMirror
 }
 
 func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Context, cfg assignmentControllerConfig,
@@ -128,17 +132,13 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 		_ = observer.Close()
 		return nil, err
 	}
-	var registry *kubeobserve.ObservationRegistryClient
-	if config.ObservationRegistry != nil {
-		reader.Credentials = w.effectCredential
-		registry, err = kubeobserve.NewObservationRegistryClient(reader, kubeobserve.UID(config.ObservationRegistry.ConfigMapUID))
-		if err != nil {
-			_ = writer.Close()
-			_ = observer.Close()
-			return nil, err
-		}
+	runtime := &assignmentManagedHTTPSRuntime{guard: guard, writer: writer, observer: observer, authority: authority}
+	reader.Credentials = w.effectCredential
+	if err := runtime.openObservationRegistry(reader, config.ObservationRegistry); err != nil {
+		runtime.close()
+		return nil, err
 	}
-	return &assignmentManagedHTTPSRuntime{guard: guard, writer: writer, observer: observer, authority: authority, registry: registry}, nil
+	return runtime, nil
 }
 
 func (w *loadedAssignmentInstallationWorkload) managedHTTPSWriter(ctx context.Context, identity *kubeobserve.ProfileIdentityReader) (kubeobserve.PreparedWorkloadCreateActor, error) {
@@ -163,6 +163,9 @@ func (w *loadedAssignmentInstallationWorkload) managedHTTPSWriter(ctx context.Co
 func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobserve.ManagedHTTPSProfile, error) {
 	if c.ObservationRegistry != nil && !managedHTTPSUID(c.ObservationRegistry.ConfigMapUID) {
 		return kubeobserve.ManagedHTTPSProfile{}, errors.New("observation registry requires the exact installed ConfigMap UID")
+	}
+	if registry := c.ObservationRegistry; registry != nil && registry.ReleaseName != "" && !managedHTTPSDNS(registry.ReleaseName, false) {
+		return kubeobserve.ManagedHTTPSProfile{}, errors.New("metrics registry requires the installed Helm release name")
 	}
 	// Select one source of creation evidence explicitly. A missing or broken
 	// audit mount must never downgrade an in-flight audited create.
@@ -225,6 +228,7 @@ func managedHTTPSDNS(value string, domain bool) bool {
 }
 
 func (r *assignmentManagedHTTPSRuntime) close() {
+	_ = r.metricsRegistry.Close()
 	_ = r.registry.Close()
 	_ = r.writer.Close()
 	_ = r.observer.Close()

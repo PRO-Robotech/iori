@@ -326,6 +326,16 @@ func ValidPeerURI(raw string) bool {
 
 // MatchesPeerURI checks an already verified peer leaf for the single exact URI SAN.
 func MatchesPeerURI(cert *x509.Certificate, want string) bool {
+	return matchesPeerURI(cert, want, false)
+}
+
+// MatchesOnlyURI requires this URI to be the sole GeneralName, including
+// SAN types that x509.Certificate does not expose as parsed fields.
+func MatchesOnlyURI(cert *x509.Certificate, want string) bool {
+	return matchesPeerURI(cert, want, true)
+}
+
+func matchesPeerURI(cert *x509.Certificate, want string, exclusive bool) bool {
 	if cert == nil || cert.IsCA || cert.KeyUsage&(x509.KeyUsageCertSign|x509.KeyUsageCRLSign) != 0 || len(cert.URIs) != 1 {
 		return false
 	}
@@ -336,7 +346,7 @@ func MatchesPeerURI(cert *x509.Certificate, want string) bool {
 		}
 		var names []asn1.RawValue
 		rest, err := asn1.Unmarshal(extension.Value, &names)
-		if err != nil || len(rest) != 0 {
+		if err != nil || len(rest) != 0 || (exclusive && len(names) != 1) {
 			return false
 		}
 		for _, name := range names {

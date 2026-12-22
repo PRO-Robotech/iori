@@ -114,7 +114,7 @@ func runGateway(ctx context.Context, material gatewayMaterial) error {
 		ReaderID: os.Getenv("IORI_GATEWAY_READER_ID"), ControllerID: os.Getenv("IORI_GATEWAY_CONTROLLER_ID"),
 	}
 	upstreams[Catalog] = kaname
-	gateway, err := New(Hosts{
+	gateway, err := material.newRuntimeGateway(Hosts{
 		Primary: ioriKindHost, Registration: "iori-registration-login.prt-iori.svc.cluster.local",
 		Vault: "iori-vault-portal.prt-iori.svc.cluster.local", Kaname: kanameKindHost + ":9096",
 	}, upstreams, NewPolicy(primaryAuthority, catalogAuthority))

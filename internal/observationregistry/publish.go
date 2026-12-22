@@ -33,7 +33,23 @@ func Publish(ctx context.Context, store Store, binding kubeobserve.ManagedHTTPSA
 }
 
 func publishRegistry(ctx context.Context, store Store, merge func(*Registry) (*Registry, error), confirm func(context.Context) error) error {
-	if ctx == nil || store == nil || confirm == nil {
+	if confirm == nil {
+		return ErrInvalid
+	}
+	return updateRegistry(ctx, store, func(_ kubeobserve.ObservationRegistryRecord, registry *Registry) (*Registry, error) {
+		if !registry.writable() {
+			return nil, ErrInvalid
+		}
+		next, err := merge(registry)
+		if err != nil {
+			return nil, err
+		}
+		return next, confirmObservation(ctx, confirm)
+	})
+}
+
+func updateRegistry(ctx context.Context, store Store, prepare func(kubeobserve.ObservationRegistryRecord, *Registry) (*Registry, error)) error {
+	if ctx == nil || store == nil {
 		return ErrInvalid
 	}
 	var uid kubeobserve.UID
@@ -61,18 +77,18 @@ func publishRegistry(ctx context.Context, store Store, merge func(*Registry) (*R
 		if err != nil {
 			return err
 		}
-		next, err := merge(registry)
+		next, err := prepare(record, registry)
 		if err != nil {
 			return err
 		}
 		if next == registry {
-			return confirmObservation(ctx, confirm)
+			return ctx.Err()
 		}
 		data, err := next.Encode()
 		if err != nil {
 			return err
 		}
-		if err := confirmObservation(ctx, confirm); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err = store.CompareAndSwap(ctx, record, string(data))
@@ -106,7 +122,7 @@ func (r *Registry) mergeVerified(binding kubeobserve.ManagedHTTPSAccessLogBindin
 			return nil, ErrStale
 		}
 		// The validated snapshot has at most one active binding for this scope.
-		retired, err := r.Revoke(digest, current.RouteUID, kubeobserve.ManagedHTTPSRevision(current.Revision))
+		retired, err := r.retireRoute(digest, current.RouteUID, kubeobserve.ManagedHTTPSRevision(current.Revision), false)
 		if err != nil {
 			return nil, err
 		}

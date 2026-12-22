@@ -24,6 +24,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
 	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
@@ -61,6 +62,7 @@ type Gateway struct {
 	hosts     Hosts
 	upstreams map[Backend]*upstreamProxy
 	authorize Authorizer
+	metrics   *MetricsAdmission
 }
 
 type upstreamProxy struct {
@@ -181,6 +183,7 @@ func newUpstreamProxy(upstream Upstream, backend Backend) (*upstreamProxy, error
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del(metricsgrant.Header)
 			if resp.StatusCode == http.StatusSwitchingProtocols {
 				return ErrUnavailable
 			}
@@ -314,6 +317,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			!emptyRequestBody(forward, forward.Header)) {
 			writeGatewayFailure(w, route, ErrForbidden)
 			return
+		}
+		if route.Name == applicationMetricsRoute && g.metrics != nil {
+			forward.Header.Del(metricsgrant.Header)
+			if exact, ok := admission.confirmed(); ok {
+				proof, err := g.metrics.issue(ctx, exact)
+				if err != nil {
+					writeGatewayFailure(w, route, err)
+					return
+				}
+				forward.Header.Set(metricsgrant.Header, proof)
+			} else if admission.outcome != visibilityOnly {
+				writeGatewayFailure(w, route, ErrForbidden)
+				return
+			}
 		}
 	}
 	upstream := g.upstreams[route.Backend]

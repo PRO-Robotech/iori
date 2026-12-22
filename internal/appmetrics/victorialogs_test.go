@@ -27,7 +27,7 @@ func victoriaQuery(metric string) Query {
 func TestVictoriaLogsFormUsesOnlyExactIngressScopeAndCompleteBuckets(t *testing.T) {
 	query := victoriaQuery(HTTP5xxRate)
 	end := query.Start + 90
-	form := victoriaLogsForm("iori-kind", address, query, end)
+	form := victoriaLogsForm("iori-kind", address, query, end, nil)
 	want := fmt.Sprintf(`_time:[%s, %s) {source="envoy_access",cluster_id="iori-kind",account_id=%q,project_id=%q,application_id=%q,environment_id=%q} | stats count() as iori_requests, count() if (status:~"^5[0-9]{2}$") as iori_http_5xx`,
 		time.Unix(query.Start, 0).UTC().Format(time.RFC3339), time.Unix(end, 0).UTC().Format(time.RFC3339),
 		address.AccountID, address.ProjectID, address.ApplicationID, address.EnvironmentID)
@@ -36,7 +36,7 @@ func TestVictoriaLogsFormUsesOnlyExactIngressScopeAndCompleteBuckets(t *testing.
 		t.Fatalf("unexpected scope or window: %v", form)
 	}
 	query.Metric = RequestRate
-	if expression := victoriaLogsForm("iori-kind", address, query, end).Get("query"); !strings.HasSuffix(expression, "| stats count() as iori_requests") {
+	if expression := victoriaLogsForm("iori-kind", address, query, end, nil).Get("query"); !strings.HasSuffix(expression, "| stats count() as iori_requests") {
 		t.Fatalf("request rate must count all statuses: %q", expression)
 	}
 }

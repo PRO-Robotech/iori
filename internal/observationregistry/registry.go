@@ -57,12 +57,16 @@ type Registry struct {
 }
 
 type document struct {
-	Version      int                           `json:"version"`
-	Tenants      map[string]reservation        `json:"tenants"`
-	Routes       map[string]routeRecord        `json:"routes"`
-	Revoked      map[string]routeStamp         `json:"revoked"`
-	Workloads    map[string]WorkloadBinding    `json:"workloads,omitempty"`
-	DatabaseLogs map[string]DatabaseLogBinding `json:"database_logs,omitempty"`
+	Version              int                           `json:"version"`
+	Tenants              map[string]reservation        `json:"tenants"`
+	Routes               map[string]routeRecord        `json:"routes"`
+	Revoked              map[string]routeStamp         `json:"revoked"`
+	Workloads            map[string]WorkloadBinding    `json:"workloads,omitempty"`
+	DatabaseLogs         map[string]DatabaseLogBinding `json:"database_logs,omitempty"`
+	MetricRoutes         map[string]metricRoute        `json:"metric_routes,omitempty"`
+	MetricRevoked        map[string]int64              `json:"metric_revoked,omitempty"`
+	MetricDestinationUID kubeobserve.UID               `json:"metric_destination_uid,omitempty"`
+	MetricProjection     *metricProjection             `json:"metric_projection,omitempty"`
 }
 
 // New returns the empty v1 snapshot for initial enrollment.
@@ -125,6 +129,10 @@ func (r *Registry) initialized() bool {
 	return r != nil && r.data.Version == Version
 }
 
+func (r *Registry) writable() bool {
+	return r.initialized() && r.data.MetricProjection == nil
+}
+
 func checked(data document) (*Registry, error) {
 	if err := data.validate(); err != nil {
 		return nil, err
@@ -149,7 +157,13 @@ func (d document) validate() error {
 	if err := d.validateDatabaseLogs(); err != nil {
 		return err
 	}
-	return d.validateRoutes()
+	if err := d.validateRoutes(); err != nil {
+		return err
+	}
+	if err := d.validateMetricRoutes(); err != nil {
+		return err
+	}
+	return d.validateProjection()
 }
 
 // TenantForVerified proposes a durable tenant for an authorized binding. It
@@ -222,7 +236,7 @@ func (r *Registry) Upsert(binding kubeobserve.ManagedHTTPSAccessLogBinding, tena
 }
 
 func (r *Registry) checkObservation(digest string, route routeRecord) error {
-	if !r.initialized() || !validDigest(digest) || !route.valid() {
+	if !r.writable() || !validDigest(digest) || !route.valid() {
 		return ErrInvalid
 	}
 	if _, revoked := r.data.Revoked[digest]; revoked {
@@ -242,21 +256,33 @@ func (r *Registry) checkObservation(digest string, route routeRecord) error {
 // Revoke retires the exact active HTTPRoute UID and assignment version. The
 // tombstone denies replay, and a repeat of that same retirement is idempotent.
 func (r *Registry) Revoke(digest, routeUID string, version kubeobserve.ManagedHTTPSRevision) (*Registry, error) {
-	if !r.initialized() || !validDigest(digest) || !validUID(routeUID) || !revision(version).valid() {
+	return r.retireRoute(digest, routeUID, version, true)
+}
+
+func (r *Registry) retireRoute(digest, routeUID string, version kubeobserve.ManagedHTTPSRevision, withdraw bool) (*Registry, error) {
+	if !r.writable() || !validDigest(digest) || !validUID(routeUID) || !revision(version).valid() {
 		return nil, ErrInvalid
 	}
-	if retired, ok := r.data.Revoked[digest]; ok && retired.matches(routeUID, version) {
-		return r, nil
-	}
-	active, ok := r.data.Routes[digest]
-	if !ok || !active.matches(routeUID, version) {
-		return nil, ErrStale
-	}
 	next := r.data
-	next.Routes = maps.Clone(next.Routes)
-	delete(next.Routes, digest)
-	next.Revoked = maps.Clone(next.Revoked)
-	next.Revoked[digest] = active.routeStamp
+	if retired, ok := next.Revoked[digest]; !ok || !retired.matches(routeUID, version) {
+		active, ok := next.Routes[digest]
+		if !ok || !active.matches(routeUID, version) {
+			return nil, ErrStale
+		}
+		next.Routes = maps.Clone(next.Routes)
+		delete(next.Routes, digest)
+		next.Revoked = maps.Clone(next.Revoked)
+		next.Revoked[digest] = active.routeStamp
+	} else {
+		_, marked := next.MetricRevoked[digest]
+		_, observed := next.MetricRoutes[digest]
+		if !withdraw || marked || !observed {
+			return r, nil
+		}
+	}
+	if _, observed := next.MetricRoutes[digest]; withdraw && observed {
+		next.setMetricRevoked(digest, 0)
+	}
 	return checked(next)
 }
 

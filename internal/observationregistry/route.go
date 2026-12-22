@@ -4,7 +4,6 @@
 package observationregistry
 
 import (
-	"cmp"
 	"fmt"
 	"math"
 	"regexp"
@@ -26,6 +25,12 @@ type routeScope struct {
 	ApplicationID  string `json:"application_id"`
 	EnvironmentID  string `json:"environment_id"`
 	ComponentID    string `json:"component_id"`
+}
+
+func (s routeScope) address() kubeobserve.RouteReferenceAddress {
+	return kubeobserve.RouteReferenceAddress{
+		AccountID: s.AccountID, ProjectID: s.ProjectID, ApplicationID: s.ApplicationID, EnvironmentID: s.EnvironmentID,
+	}
 }
 
 type routeOwner struct {
@@ -104,9 +109,7 @@ func recordFor(binding kubeobserve.ManagedHTTPSAccessLogBinding) routeRecord {
 func (r routeRecord) binding(digest string) kubeobserve.ManagedHTTPSAccessLogBinding {
 	return kubeobserve.ManagedHTTPSAccessLogBinding{
 		Digest: digest, InstallationID: r.InstallationID, ClusterID: r.ClusterID, ComponentID: r.ComponentID,
-		Address: kubeobserve.RouteReferenceAddress{
-			AccountID: r.AccountID, ProjectID: r.ProjectID, ApplicationID: r.ApplicationID, EnvironmentID: r.EnvironmentID,
-		},
+		Address:      r.address(),
 		NamespaceUID: r.NamespaceUID, DeploymentUID: r.DeploymentUID,
 		Gateway:           kubeobserve.RouteReferenceObject{Namespace: r.GatewayNamespace, Name: r.GatewayName, UID: r.GatewayUID},
 		HTTPRoute:         kubeobserve.RouteReferenceObject{Namespace: r.RouteNamespace, Name: r.RouteName, UID: r.RouteUID},
@@ -194,6 +197,14 @@ func (d document) validateRoutes() error {
 		}
 		namespaces[route.AccountID] = route.NamespaceUID
 	}
+	for _, observed := range d.MetricRoutes {
+		route := observed.Binding
+		namespace := objectName{kind: "Namespace", name: route.AccountID}
+		deployment := objectName{kind: "Deployment", namespace: route.RouteNamespace, name: route.RouteName}
+		if !history.bindUID(route.NamespaceUID, namespace) || !history.bindUID(route.DeploymentUID, deployment) {
+			return fmt.Errorf("%w: reused observed workload identity", ErrConflict)
+		}
+	}
 	for _, items := range history.lifetimes {
 		if err := validateLifetimeOrder(items); err != nil {
 			return err
@@ -245,7 +256,7 @@ func validateLifetimeOrder(items []lifetime) error {
 		return nil
 	}
 	slices.SortFunc(items, func(a, b lifetime) int {
-		return cmp.Or(cmp.Compare(a.Revision.Generation, b.Revision.Generation), cmp.Compare(a.Revision.Revision, b.Revision.Revision))
+		return compareRevision(a.Revision, b.Revision)
 	})
 	previous := items[0]
 	gateways := map[string]struct{}{previous.GatewayUID: {}}

@@ -63,7 +63,7 @@ func (c Config) LoadServer() (apiserver.Config, error) {
 	if err != nil {
 		return apiserver.Config{}, fmt.Errorf("load controller client trust: %w", err)
 	}
-	return apiserver.Config{
+	server := apiserver.Config{
 		PublicAddress:      c.Public.Address,
 		PrivateAddress:     c.Private.Address,
 		OpsAddress:         c.Ops.Address,
@@ -71,7 +71,13 @@ func (c Config) LoadServer() (apiserver.Config, error) {
 		PrivateCertificate: private,
 		ControllerRoots:    roots,
 		ShutdownTimeout:    c.ShutdownTimeout.Value(),
-	}, nil
+	}
+	if v := c.Runtime.Victoria; v != nil && v.MetricsProxy != nil {
+		if err := v.MetricsProxy.gateway(&server, c.Public); err != nil {
+			return apiserver.Config{}, err
+		}
+	}
+	return server, nil
 }
 
 // LoadDatabase parses the file-backed runtime DSN and requires every configured

@@ -395,6 +395,11 @@ func effectTestDatabase(t *testing.T, directory, dbname, login, runtimeRole stri
 
 func effectTestCertificate(t *testing.T, directory, caFile, caKey, name, rawURI string, usage x509.ExtKeyUsage, serial int64, dnsNames ...string) MTLS {
 	t.Helper()
+	return testServiceIdentity(t, directory, caFile, caKey, name, rawURI, usage, serial, []net.IP{net.ParseIP("127.0.0.1")}, dnsNames...)
+}
+
+func testServiceIdentity(t *testing.T, directory, caFile, caKey, name, rawURI string, usage x509.ExtKeyUsage, serial int64, ips []net.IP, dnsNames ...string) MTLS {
+	t.Helper()
 	ca, err := tls.LoadX509KeyPair(caFile, caKey)
 	if err != nil {
 		t.Fatal(err)
@@ -410,7 +415,7 @@ func effectTestCertificate(t *testing.T, directory, caFile, caKey, name, rawURI 
 	now := time.Now()
 	template := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
-		URIs: []*url.URL{uri}, DNSNames: dnsNames, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		URIs: []*url.URL{uri}, DNSNames: dnsNames, IPAddresses: ips}
 	der, err := x509.CreateCertificate(rand.Reader, template, ca.Leaf, public, ca.PrivateKey)
 	if err != nil {
 		t.Fatal(err)

@@ -32,6 +32,10 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 	if err != nil {
 		return err
 	}
+	metrics, err := configuredMetricsRegistry()
+	if err != nil {
+		return err
+	}
 	api, err := openPlatformAPIOrigin(kubernetesOrigin)
 	if err != nil {
 		return err
@@ -85,7 +89,7 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 		if source.Immutable {
 			return nil, errors.New("refusing to initialize storage behind an existing OpenBao public CA catalogue")
 		}
-		return platformInitialSetup(bao, api, profile, nativeJobs)
+		return platformInitialSetup(bao, api, profile, nativeJobs, metrics)
 	})
 	if err != nil {
 		return err
@@ -135,12 +139,12 @@ func bootstrapTLSDial(dial func(context.Context, string, string) (net.Conn, erro
 	}
 }
 
-func platformInitialSetup(bao baoClient, api *kubernetesAPI, profile kindPKIProfile, nativeJobs bool) (initialSetup, error) {
+func platformInitialSetup(bao baoClient, api *kubernetesAPI, profile kindPKIProfile, nativeJobs bool, metrics *baoMetricsRegistry) (initialSetup, error) {
 	kubernetesCA, err := readProjected(caPath)
 	if err != nil {
 		return nil, errors.New("missing Kubernetes trust for OpenBao")
 	}
-	plan, err := installationFoundationPlan(string(kubernetesCA), profile, nativeJobs)
+	plan, err := installationFoundationPlanWithMetrics(string(kubernetesCA), profile, nativeJobs, metrics)
 	if err != nil {
 		return nil, err
 	}
@@ -151,6 +155,11 @@ func platformInitialSetup(bao baoClient, api *kubernetesAPI, profile kindPKIProf
 	return func(ctx context.Context, token string) error {
 		if err := bao.configure(ctx, plan, token); err != nil {
 			return err
+		}
+		if metrics != nil {
+			if err := metrics.initialize(ctx, bao, token); err != nil {
+				return err
+			}
 		}
 		if nativeJobs {
 			if _, err := bao.initializeNativeJobSigning(ctx, token); err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -24,13 +25,14 @@ import (
 const observationMount = "/var/run/iori/observations/"
 
 type victoriaConfig struct {
-	ClusterID   string `json:"clusterId"`
-	CAFile      string `json:"caFile"`
-	RegistryUID string `json:"configMapUid"`
-	Database    bool   `json:"database,omitempty"`
+	ClusterID    string                `json:"clusterId"`
+	CAFile       string                `json:"caFile"`
+	RegistryUID  string                `json:"configMapUid"`
+	Database     bool                  `json:"database,omitempty"`
+	MetricsProxy *metricsProxyEndpoint `json:"metricsProxy,omitempty"`
 }
 
-func (v victoriaConfig) load(result *apiruntime.Config, tasks *controlpull.Queue) error {
+func (v victoriaConfig) load(result *apiruntime.Config, tasks *controlpull.Queue, installationID, audience string) error {
 	if !jwsv1.ValidID(v.ClusterID) || (v.Database && result.DatabaseOrderStatus == nil) {
 		return errors.New("invalid Victoria cluster, registry or order profile")
 	}
@@ -46,7 +48,13 @@ func (v victoriaConfig) load(result *apiruntime.Config, tasks *controlpull.Queue
 		}
 		return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, nil
 	}
-	if result.ApplicationMetrics, err = appmetrics.NewVictoriaLogs(observabilityhttp.VictoriaStatsURL, v.ClusterID, loadTLS, resolve); err != nil {
+	if v.MetricsProxy != nil {
+		trust := metricsgrant.Trust{InstallationID: installationID, ClusterID: v.ClusterID, Origin: audience}
+		result.ApplicationMetrics, err = v.MetricsProxy.reader(trust)
+	} else {
+		result.ApplicationMetrics, err = appmetrics.NewVictoriaLogs(observabilityhttp.VictoriaStatsURL, v.ClusterID, loadTLS, resolve)
+	}
+	if err != nil {
 		return err
 	}
 	if result.IngressLogs, err = ingresslogs.NewVictoriaLogs(v.ClusterID, loadTLS, resolve, false); err != nil {

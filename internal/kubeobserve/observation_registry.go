@@ -21,8 +21,11 @@ const (
 	ObservationRegistryNamespace = "prt-observability"
 	ObservationRegistryName      = "iori-observation-registry"
 	ObservationRegistryKey       = "registry.json"
+	MetricsRegistryNamespace     = "prt-iori"
+	MetricsRegistryName          = "iori-metrics-registry"
 
 	observationRegistryPath = "/api/v1/namespaces/" + ObservationRegistryNamespace + "/configmaps/" + ObservationRegistryName
+	metricsRegistryPath     = "/api/v1/namespaces/" + MetricsRegistryNamespace + "/configmaps/" + MetricsRegistryName
 	// The API encodes the registry JSON as a string inside the ConfigMap JSON.
 	maxObservationConfigMapBytes = 2 << 20
 )
@@ -45,6 +48,11 @@ type ObservationRegistryClient struct {
 	credentials CredentialProvider
 	timeout     time.Duration
 	uid         UID
+	placement   observationRegistryPlacement
+}
+
+type observationRegistryPlacement struct {
+	name, namespace, release string
 }
 
 // NewObservationRegistryClient pins the UID of the Helm-created registry at
@@ -54,13 +62,31 @@ func NewObservationRegistryClient(kube RouteReferenceReaderConfig, uid UID) (*Ob
 	if !routeReferenceUID(string(uid)) {
 		return nil, ErrInvalidConfig
 	}
+	return newObservationRegistryClient(kube, uid, observationRegistryPath, observationRegistryPlacement{
+		name: ObservationRegistryName, namespace: ObservationRegistryNamespace,
+	})
+}
+
+// NewMetricsRegistryClient selects the exact Helm-owned metrics ConfigMap in
+// prt-iori. The controller verifies the installed UID on the first GET and
+// durably pins it in the primary registry before the first projection write.
+func NewMetricsRegistryClient(kube RouteReferenceReaderConfig, releaseName string) (*ObservationRegistryClient, error) {
+	if !dnsSubdomain(releaseName) {
+		return nil, ErrInvalidConfig
+	}
+	return newObservationRegistryClient(kube, "", metricsRegistryPath, observationRegistryPlacement{
+		name: MetricsRegistryName, namespace: MetricsRegistryNamespace, release: releaseName,
+	})
+}
+
+func newObservationRegistryClient(kube RouteReferenceReaderConfig, uid UID, path string, placement observationRegistryPlacement) (*ObservationRegistryClient, error) {
 	endpoint, client, err := newPinnedKubernetesClient(kube.Origin, kube.RootCAs, kube.Credentials, kube.Timeout)
 	if err != nil {
 		return nil, err
 	}
-	endpoint.Path = observationRegistryPath
+	endpoint.Path = path
 	return &ObservationRegistryClient{
-		endpoint: endpoint, client: client, credentials: kube.Credentials, timeout: kube.Timeout, uid: uid,
+		endpoint: endpoint, client: client, credentials: kube.Credentials, timeout: kube.Timeout, uid: uid, placement: placement,
 	}, nil
 }
 
@@ -86,7 +112,7 @@ func (c *ObservationRegistryClient) Read(ctx context.Context) (ObservationRegist
 	if err != nil {
 		return ObservationRegistryRecord{}, err
 	}
-	record, err := decodeObservationRegistryRecord(raw, c.uid)
+	record, err := c.placement.decode(raw, c.uid)
 	if ctx.Err() != nil {
 		return ObservationRegistryRecord{}, unavailable(ctx)
 	}
@@ -97,10 +123,11 @@ func (c *ObservationRegistryClient) Read(ctx context.Context) (ObservationRegist
 // resourceVersion and metadata of the previous read. The update response
 // must confirm the same UID, the submitted data and a new resourceVersion.
 func (c *ObservationRegistryClient) CompareAndSwap(ctx context.Context, before ObservationRegistryRecord, registryJSON string) error {
-	if ctx == nil || c == nil || c.client == nil || before.UID != c.uid || registryJSON == "" {
+	if ctx == nil || c == nil || c.client == nil || (c.uid != "" && before.UID != c.uid) ||
+		!routeReferenceUID(string(before.UID)) || registryJSON == "" {
 		return ErrInvalidConfig
 	}
-	beforeMeta, err := observationRegistryMetadata(before.object["metadata"], c.uid)
+	beforeMeta, err := c.placement.metadata(before.object["metadata"], before.UID)
 	if err != nil || beforeMeta.version != before.ResourceVersion {
 		return ErrInvalidConfig
 	}
@@ -157,13 +184,13 @@ func (c *ObservationRegistryClient) CompareAndSwap(ctx context.Context, before O
 		return ErrLimit
 	}
 	if resp.StatusCode == http.StatusConflict {
-		return observationRegistryConflict(raw)
+		return c.placement.conflict(raw)
 	}
-	after, err := decodeObservationRegistryRecord(raw, c.uid)
+	after, err := c.placement.decode(raw, before.UID)
 	if err != nil || after.ResourceVersion == before.ResourceVersion || after.JSON != registryJSON {
 		return ErrInvalidResponse
 	}
-	afterMeta, err := observationRegistryMetadata(after.object["metadata"], c.uid)
+	afterMeta, err := c.placement.metadata(after.object["metadata"], before.UID)
 	if err != nil || !maps.Equal(afterMeta.labels, beforeMeta.labels) || !maps.Equal(afterMeta.annotations, beforeMeta.annotations) {
 		return ErrInvalidResponse
 	}
@@ -173,7 +200,7 @@ func (c *ObservationRegistryClient) CompareAndSwap(ctx context.Context, before O
 	return nil
 }
 
-func decodeObservationRegistryRecord(raw []byte, uid UID) (ObservationRegistryRecord, error) {
+func (p observationRegistryPlacement) decode(raw []byte, uid UID) (ObservationRegistryRecord, error) {
 	if _, err := nativecreate.DecodeObject(raw); err != nil {
 		return ObservationRegistryRecord{}, ErrInvalidResponse
 	}
@@ -200,39 +227,41 @@ func decodeObservationRegistryRecord(raw []byte, uid UID) (ObservationRegistryRe
 		len(binaryData) != 0 || len(data) != 1 || data[ObservationRegistryKey] == "" {
 		return ObservationRegistryRecord{}, ErrInvalidResponse
 	}
-	state, err := observationRegistryMetadata(object["metadata"], uid)
+	state, err := p.metadata(object["metadata"], uid)
 	if err != nil {
 		return ObservationRegistryRecord{}, err
 	}
-	return ObservationRegistryRecord{UID: uid, ResourceVersion: state.version, JSON: data[ObservationRegistryKey], object: object}, nil
+	return ObservationRegistryRecord{UID: state.uid, ResourceVersion: state.version, JSON: data[ObservationRegistryKey], object: object}, nil
 }
 
 type observationConfigMapMetadata struct {
+	uid         UID
 	version     ResourceVersion
 	labels      map[string]string
 	annotations map[string]string
 }
 
-func observationRegistryMetadata(raw json.RawMessage, uid UID) (observationConfigMapMetadata, error) {
+func (p observationRegistryPlacement) metadata(raw json.RawMessage, uid UID) (observationConfigMapMetadata, error) {
 	var state observationConfigMapMetadata
 	var name, namespace string
-	var actualUID UID
 	var deleting *time.Time
 	var owners []json.RawMessage
 	if readObject(raw, map[string]any{
-		"name": &name, "namespace": &namespace, "uid": &actualUID, "resourceVersion": &state.version,
+		"name": &name, "namespace": &namespace, "uid": &state.uid, "resourceVersion": &state.version,
 		"deletionTimestamp": &deleting, "labels": &state.labels, "annotations": &state.annotations, "ownerReferences": &owners,
-	}) != nil || name != ObservationRegistryName || namespace != ObservationRegistryNamespace || actualUID != uid ||
+	}) != nil || name != p.name || namespace != p.namespace || !routeReferenceUID(string(state.uid)) ||
+		(uid != "" && state.uid != uid) ||
 		!validVersion(state.version) || deleting != nil || len(owners) != 0 ||
 		state.labels["app.kubernetes.io/managed-by"] != "Helm" ||
 		!dnsSubdomain(state.annotations["meta.helm.sh/release-name"]) ||
-		state.annotations["meta.helm.sh/release-namespace"] != ObservationRegistryNamespace {
+		(p.release != "" && state.annotations["meta.helm.sh/release-name"] != p.release) ||
+		state.annotations["meta.helm.sh/release-namespace"] != p.namespace {
 		return observationConfigMapMetadata{}, ErrInvalidResponse
 	}
 	return state, nil
 }
 
-func observationRegistryConflict(raw []byte) error {
+func (p observationRegistryPlacement) conflict(raw []byte) error {
 	var apiVersion, kind, status, reason string
 	var code int
 	var details json.RawMessage
@@ -244,7 +273,7 @@ func observationRegistryConflict(raw []byte) error {
 		"apiVersion": &apiVersion, "kind": &kind, "status": &status, "reason": &reason, "code": &code, "details": &details,
 	}) != nil || apiVersion != "v1" || kind != "Status" || status != "Failure" || reason != "Conflict" ||
 		code != http.StatusConflict || readObject(details, map[string]any{"name": &name, "kind": &resource, "group": &group}) != nil ||
-		name != ObservationRegistryName || resource != "configmaps" || group != "" {
+		name != p.name || resource != "configmaps" || group != "" {
 		return ErrInvalidResponse
 	}
 	return ErrObservationRegistryConflict

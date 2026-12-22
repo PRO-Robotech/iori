@@ -216,6 +216,10 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 }
 
 func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nativeJobSigning bool) ([]baoRequest, error) {
+	return installationFoundationPlanWithMetrics(kubernetesCA, profile, nativeJobSigning, nil)
+}
+
+func installationFoundationPlanWithMetrics(kubernetesCA string, profile kindPKIProfile, nativeJobSigning bool, metrics *baoMetricsRegistry) ([]baoRequest, error) {
 	if _, err := openBaoCARoots([]byte(kubernetesCA), time.Now()); err != nil {
 		return nil, fmt.Errorf("invalid Kubernetes trust for OpenBao: %w", err)
 	}
@@ -234,7 +238,7 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 		{FoundationKVConfigPath, map[string]bool{"cas_required": true}},
 	}
 
-	auditRules := []foundationACLRule{{path: FoundationKVConfigPath}}
+	auditRules := append([]foundationACLRule{{path: FoundationKVConfigPath}}, metrics.auditRules()...)
 	var keyWriterRules []foundationACLRule
 	for _, consumer := range FoundationConsumers() {
 		for _, key := range consumer.Keys {
@@ -384,7 +388,11 @@ func foundationRolePolicyWrite(role FoundationRole, rules []foundationACLRule) f
 }
 
 func foundationAuthRoleWrite(role FoundationRole) foundationWrite {
-	return foundationWrite{role.Path(), foundationRoleConfig{
+	return foundationWrite{role.Path(), foundationAuthRoleConfig(role)}
+}
+
+func foundationAuthRoleConfig(role FoundationRole) foundationRoleConfig {
+	return foundationRoleConfig{
 		Names:                []string{role.ServiceAccount},
 		Namespaces:           []string{role.Namespace},
 		Audience:             role.Audience(),
@@ -394,7 +402,7 @@ func foundationAuthRoleWrite(role FoundationRole) foundationWrite {
 		TokenTTL:             FoundationTokenTTLSeconds,
 		TokenMaxTTL:          FoundationTokenTTLSeconds,
 		TokenType:            FoundationTokenType,
-	}}
+	}
 }
 
 // OpenBao checks ACL parameters before the auth backend converts singleton

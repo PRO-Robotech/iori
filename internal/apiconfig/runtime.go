@@ -294,7 +294,7 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 		if runtime.ApplicationMetrics != nil || runtime.WorkloadUsage != nil || runtime.IngressLogs != nil || runtime.WorkloadLogs != nil {
 			return apiruntime.Config{}, errors.New("runtime.victoria requires exclusive native readers")
 		}
-		if err := runtime.Victoria.load(&result, tasks); err != nil {
+		if err := runtime.Victoria.load(&result, tasks, c.InstallationID, runtime.PublicKaname.Audience); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.victoria: %w", err)
 		}
 	}

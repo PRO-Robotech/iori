@@ -26,12 +26,18 @@ func CertificateChainValidAt(chain []*x509.Certificate, now time.Time) bool {
 // PeerValidAt checks whether the presented TLS leaf still has a time-valid
 // chain among the paths verified by the completed handshake.
 func PeerValidAt(state tls.ConnectionState, now time.Time) bool {
-	if !state.HandshakeComplete || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
+	return state.HandshakeComplete && VerifiedChainAt(state, now)
+}
+
+// VerifiedChainAt also supports tls.Config.VerifyConnection, which runs
+// after chain verification and before HandshakeComplete is set.
+func VerifiedChainAt(state tls.ConnectionState, now time.Time) bool {
+	if len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
 		return false
 	}
 	leaf := state.PeerCertificates[0]
 	for _, chain := range state.VerifiedChains {
-		if len(chain) != 0 && leaf.Equal(chain[0]) && CertificateChainValidAt(chain, now) {
+		if len(chain) != 0 && chain[0] != nil && leaf.Equal(chain[0]) && CertificateChainValidAt(chain, now) {
 			return true
 		}
 	}

@@ -232,7 +232,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req := r.WithContext(service.WithAttempt(authorized, actor, requestID, "", store.PublicAudience))
 		switch rpc {
 		case applicationMetricsOperation:
-			e.serveApplicationMetrics(w, req)
+			e.serveApplicationMetrics(w, req, actor)
 		case workloadUsageOperation:
 			e.serveWorkloadUsage(w, req)
 		case ingressLogsOperation:
