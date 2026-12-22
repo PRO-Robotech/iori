@@ -1196,6 +1196,12 @@ class ReleaseComponentsFixture(unittest.TestCase):
         )
         build_info = self.bundle / f"evidence/{name}.go-version-m.txt"
         build_info.write_text("fixture build info\n", encoding="ascii")
+        # Restored OCI files are created after the builder's write_checksums
+        # has normalized the original bundle. Match its modes for this image.
+        build_info.chmod(0o644)
+        layout = self.bundle / component["path"]
+        for path in [layout, *layout.rglob("*")]:
+            path.chmod(0o755 if path.is_dir() else 0o644)
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
