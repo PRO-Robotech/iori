@@ -123,6 +123,12 @@ func (s *routeIssuerState) bind(ctx context.Context, api kubernetesAPI, objects 
 		return nil
 	}
 	if s.receipt.Binding != "" {
+		// Kubernetes GC cannot retire OpenBao roles. Once the signing
+		// authority was recorded, only a confirmed retirement of the old
+		// binding permits the same name to serve a new application SA.
+		if !s.receipt.Retired && (s.receipt.Retiring || s.receipt.Authority.valid()) {
+			return errors.New("previous managed HTTPS signing authority has not retired")
+		}
 		// A replacement workload can reuse the deterministic name only after
 		// garbage collection removes every old object. Pending lost writes
 		// remain fenced by their unique attempt and Deployment owner UID.

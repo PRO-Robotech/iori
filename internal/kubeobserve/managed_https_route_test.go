@@ -85,7 +85,8 @@ func TestManagedHTTPSRouteStableNamesAndScopedResources(t *testing.T) {
 	if ns != target.Address.AccountID || name != "bao-"+route.name || sign != ManagedHTTPSVaultPKIMount+"/sign/"+ns+"-"+route.name {
 		t.Fatalf("unexpected representation of route-scoped issuer: %s %s %s", ns, name, sign)
 	}
-	if issuer := route.IssuerPlan(); issuer.ServiceAccount != route.name || issuer.Deployment != target.Deployment ||
+	appSA := RouteReferenceObject{Namespace: ns, Name: target.Address.ApplicationID, UID: string(target.ServiceAccountUID)}
+	if issuer := route.IssuerPlan(); issuer.ServiceAccount != route.name || issuer.ApplicationServiceAccount != appSA || issuer.Deployment != target.Deployment ||
 		issuer.CertificateRequester != profile.CertificateRequester || issuer.HostSuffix != "prt-envoy.svc.cluster.local" {
 		t.Fatalf("issuer plan lost the exact route identities: %+v", issuer)
 	}

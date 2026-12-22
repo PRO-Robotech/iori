@@ -307,6 +307,76 @@ func TestManagedHTTPSIssuerOwnerResolvesLostCreateAndRejectsReplacement(t *testi
 	}
 }
 
+func TestManagedHTTPSIssuerOwnerBindsWorkloadServiceAccountLifetime(t *testing.T) {
+	check := func(context.Context) error { return nil }
+	enrolled := func(t *testing.T) (*routeIssuerFixture, *kubeobserve.ManagedHTTPSRoute, string) {
+		t.Helper()
+		f := newRouteIssuerFixture(t)
+		initial, err := f.owner.Ensure(t.Context(), f.route, check)
+		if err != nil || initial == "" {
+			t.Fatalf("enroll managed issuer, uid=%q error=%v", initial, err)
+		}
+		target := f.route.IssuerTarget()
+		target.ServiceAccountUID = kubeobserve.UID(kindPKITestID(99))
+		replacement, err := kubeobserve.PlanManagedHTTPSRoute(f.route.IssuerProfile(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, replacement, initial
+	}
+
+	t.Run("existing issuer", func(t *testing.T) {
+		f, replacement, initial := enrolled(t)
+		kubeWrites, baoWrites := f.kubeWrites, f.baoWrites
+		if uid, err := f.owner.Ensure(t.Context(), replacement, check); err == nil || uid != "" {
+			t.Errorf("replacement workload ServiceAccount accepted the existing issuer, uid=%q error=%v", uid, err)
+		}
+		if uid, err := f.owner.Ensure(t.Context(), f.route, check); err != nil || uid != initial {
+			t.Errorf("original workload ServiceAccount failed to replay its issuer, uid=%q error=%v", uid, err)
+		}
+		if err := f.owner.RetireAssigned(t.Context(), replacement, initial, check); err == nil {
+			t.Error("replacement workload ServiceAccount retired the existing issuer")
+		}
+		if f.kubeWrites != kubeWrites || f.baoWrites != baoWrites || len(f.kubeDeletes) != 0 || len(f.baoDeletes) != 0 {
+			t.Errorf("Kubernetes or OpenBao changed during rejection or replay, kube writes=%d deletes=%v Bao writes=%d deletes=%v",
+				f.kubeWrites-kubeWrites, f.kubeDeletes, f.baoWrites-baoWrites, f.baoDeletes)
+		}
+	})
+
+	t.Run("collected Kubernetes objects", func(t *testing.T) {
+		f, replacement, initial := enrolled(t)
+		plan := f.route.IssuerPlan()
+		for _, object := range routeIssuerObjects(plan, f.owner.vaultCA) {
+			delete(f.kube, object.path())
+		}
+		authRole := managedHTTPSAuthRolePrefix + plan.Name
+		pkiRole := managedHTTPSPKIRolePrefix + plan.Namespace + "-" + plan.ServiceAccount
+		if f.bao[authRole] == nil || f.bao[pkiRole] == nil {
+			t.Fatal("expected both OpenBao roles to survive Kubernetes garbage collection")
+		}
+		kubeWrites, baoWrites := f.kubeWrites, f.baoWrites
+		if uid, err := f.owner.Ensure(t.Context(), replacement, check); err == nil || uid != "" {
+			t.Errorf("replacement workload ServiceAccount obtained an issuer before retirement, uid=%q error=%v", uid, err)
+		}
+		if f.kubeWrites != kubeWrites || f.baoWrites != baoWrites || len(f.kubeDeletes) != 0 || len(f.baoDeletes) != 0 {
+			t.Fatalf("Kubernetes or OpenBao changed before confirmed retirement, kube writes=%d deletes=%v Bao writes=%d deletes=%v",
+				f.kubeWrites-kubeWrites, f.kubeDeletes, f.baoWrites-baoWrites, f.baoDeletes)
+		}
+		if err := f.owner.RetireAssigned(t.Context(), f.route, initial, check); err != nil {
+			t.Fatal(err)
+		}
+		if f.bao[authRole] != nil || f.bao[pkiRole] != nil || len(f.kubeDeletes) != 0 {
+			t.Fatal("retirement did not revoke the original OpenBao roles after Kubernetes garbage collection")
+		}
+		if uid, err := f.owner.Ensure(t.Context(), replacement, check); err != nil || uid == "" || uid == initial {
+			t.Fatalf("enroll replacement after confirmed retirement, uid=%q error=%v", uid, err)
+		}
+		if f.bao[authRole] == nil || f.bao[pkiRole] == nil {
+			t.Fatal("replacement enrollment did not provision both OpenBao roles")
+		}
+	})
+}
+
 func TestManagedHTTPSIssuerOwnerRejectsUnownedAndDriftedResources(t *testing.T) {
 	t.Run("foreign service account", func(t *testing.T) {
 		f := newRouteIssuerFixture(t)

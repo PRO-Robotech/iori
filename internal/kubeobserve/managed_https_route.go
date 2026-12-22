@@ -137,7 +137,10 @@ type ManagedHTTPSIssuerPlan struct {
 	Namespace, Name, ServiceAccount, SignPath string
 	Hostname, HostSuffix, VaultOrigin         string
 	Deployment                                workloadfence.Object
-	CertificateRequester                      RouteReferenceObject
+	// The application SA is independent of both the signing credential
+	// and cert-manager. Its UID stays in the owner's durable receipt.
+	ApplicationServiceAccount RouteReferenceObject
+	CertificateRequester      RouteReferenceObject
 }
 
 func (p *ManagedHTTPSRoute) IssuerPlan() ManagedHTTPSIssuerPlan {
@@ -148,7 +151,11 @@ func (p *ManagedHTTPSRoute) IssuerPlan() ManagedHTTPSIssuerPlan {
 	return ManagedHTTPSIssuerPlan{
 		Namespace: namespace, Name: name, ServiceAccount: p.name, SignPath: signPath,
 		Hostname: p.hostname, HostSuffix: strings.TrimPrefix(p.hostname, p.name+"."), VaultOrigin: p.profile.VaultOrigin,
-		Deployment: p.target.Deployment, CertificateRequester: p.profile.CertificateRequester,
+		Deployment: p.target.Deployment,
+		ApplicationServiceAccount: RouteReferenceObject{
+			Namespace: namespace, Name: p.target.Address.ApplicationID, UID: string(p.target.ServiceAccountUID),
+		},
+		CertificateRequester: p.profile.CertificateRequester,
 	}
 }
 
