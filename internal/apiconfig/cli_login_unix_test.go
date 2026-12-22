@@ -7,6 +7,8 @@ package apiconfig
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +45,6 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 	const primaryAudience = "https://iori.test"
 	const vaultAudience = "https://openbao.test:8200"
 	dir := protectedFixtureDir(t)
-	cert, _ := writeInstallationCertificate(t, dir)
 	pki := createKanamePKI(t, 312)
 	newProfile := func(origin, audience, name, id string) CLILoginProfile {
 		return CLILoginProfile{Origin: origin, AllowedACRs: []string{"1", "2"}, Kaname: PortalKaname{
@@ -59,7 +60,7 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 	vault := newProfile("https://vault-login.test", vaultAudience, "vault", vaultID)
 	registration := newProfile("https://registration-login.test", issuer, "registration", registrationID)
 	registration.AllowedACRs = []string{"2", "3"}
-	base := CLILoginConfig{Primary: primary, Vault: &vault, RevisionAPICAFile: cert}
+	base := CLILoginConfig{Primary: primary, Vault: &vault, ConsoleEnabled: true}
 	loaded := apiruntime.Config{
 		PublicKaname: access.KanameConfig{Issuer: issuer, Audience: primaryAudience, PortalClientID: primaryID},
 		Vault: apiruntime.VaultConfig{Protected: &apiruntime.ProtectedVaultConfig{
@@ -108,17 +109,54 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 		}
 	})
 	sameSecretDifferentFile := writeFile(t, dir, "copied.secret", []byte("synthetic-primary-secret\r\n"), 0600)
-	t.Run("installation with native registration login", func(t *testing.T) {
-		cfg := base
-		cfg.Registration = &registration
-		login, closeLogin, err := cfg.open(loaded)
-		if err != nil || login == nil || closeLogin == nil {
-			t.Fatalf("could not open registration CLI login: %v", err)
-		}
-		if err := closeLogin(); err != nil {
-			t.Fatal(err)
-		}
-	})
+	for _, test := range []struct {
+		name    string
+		console bool
+		status  int
+	}{
+		{"embedded console", true, http.StatusOK},
+		{"login only", false, http.StatusNoContent},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := base
+			cfg.ConsoleEnabled = test.console
+			cfg.Registration = &registration
+			login, closeLogin, err := cfg.open(loaded)
+			if err != nil || login == nil || closeLogin == nil {
+				t.Fatalf("could not open primary, Vault and registration CLI login: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := closeLogin(); err != nil {
+					t.Error(err)
+				}
+			})
+			api := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			bound, err := login.WithLocalReads(func(origin string) (http.RoundTripper, error) {
+				if !test.console || origin != primary.Origin {
+					t.Fatalf("unexpected dispatcher binding for %q", origin)
+				}
+				// These browser routes do not perform authenticated API reads.
+				return struct{ http.RoundTripper }{}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := bound.Mount(api, nil)
+			for _, origin := range []struct {
+				url    string
+				status int
+			}{{primary.Origin, test.status}, {vault.Origin, http.StatusNotFound}, {registration.Origin, http.StatusNotFound}} {
+				for _, path := range []string{"/console", "/assets/revision.js"} {
+					request := httptest.NewRequest(http.MethodGet, origin.url+path, nil)
+					response := httptest.NewRecorder()
+					handler.ServeHTTP(response, request)
+					if response.Code != origin.status {
+						t.Errorf("GET %s%s returned %d, want %d", origin.url, path, response.Code, origin.status)
+					}
+				}
+			}
+		})
+	}
 	for _, test := range []struct {
 		name   string
 		mutate func(*CLILoginConfig, *apiruntime.Config)

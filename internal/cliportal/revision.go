@@ -7,26 +7,23 @@ import (
 	"context"
 	_ "embed"
 	"errors"
-	"html/template"
 	"io"
 	"net"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cliportal/portalroute"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
 const (
 	revisionCookie     = "__Host-iori-revision"
-	revisionViewHeader = "X-Iori-Revision-View"
-	revisionScriptPath = "/assets/revision.js"
+	revisionViewHeader = portalroute.ViewHeader
+	revisionScriptPath = portalroute.RevisionScriptPath
 )
-
-var revisionPath = regexp.MustCompile(`^/environments/(ien-[0-9a-hjkmnp-tv-z]{17})/revisions/([1-9][0-9]{0,18})(/status)?$`)
 
 //go:embed revision.js
 var revisionScript string
@@ -41,44 +38,51 @@ func revisionRecipient(ctx context.Context) (ioriclient.Credential, error) {
 	return value, nil
 }
 
-func (h *Handler) serveRevision(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) servesBrowserPath(path string) bool {
+	return h.revisions != nil && (path == revisionScriptPath || path == portalroute.ScriptPath || path == portalroute.StylePath ||
+		strings.HasPrefix(path, "/environments/") || h.embeddedReads && (path == "/console" || strings.HasPrefix(path, "/console/")))
+}
+
+func (h *Handler) serveBrowser(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	if r.URL.Path == revisionScriptPath && r.Method == http.MethodGet {
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		_, _ = io.WriteString(w, revisionScript)
-		return
-	}
-	parts := revisionPath.FindStringSubmatch(r.URL.Path)
-	if parts == nil {
+	route, ok := portalroute.Match(r.Method, r.URL.Path)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	revision, err := strconv.ParseInt(parts[2], 10, 64)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	path := strings.TrimSuffix(r.URL.Path, parts[3])
 	browser := revisionBrowserID(r)
-	switch {
-	case r.Method == http.MethodGet && parts[3] != "":
-		h.readRevision(w, r, browser, path, parts[1], revision)
-	case r.Method == http.MethodGet:
+	switch route.Name {
+	case portalroute.Script, portalroute.RevisionScript:
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		if route.Name == portalroute.Script {
+			_, _ = io.WriteString(w, consoleScript)
+		} else {
+			_, _ = io.WriteString(w, revisionScript)
+		}
+	case portalroute.Style:
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		_, _ = io.WriteString(w, consoleStyle)
+	case portalroute.Catalog, portalroute.Status:
+		h.readBrowser(w, r, browser, route)
+	case portalroute.View, portalroute.RevisionView:
 		if browser == "" {
 			browser = newSessionToken()
 			http.SetCookie(w, &http.Cookie{Name: revisionCookie, Value: browser, Path: "/",
 				Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 		}
-		proof, err := h.sessions.viewRevision(r.Context(), browser, path)
+		proof, err := h.sessions.viewRevision(r.Context(), browser, route.Page)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-		_ = revisionPage.Execute(w, proof)
-	case r.Method == http.MethodPost && parts[3] == "":
-		h.startRevisionSignIn(w, r, browser, path)
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		_ = consolePage.Execute(w, struct {
+			View, Scope string
+			Embedded    bool
+		}{proof, route.Scope, h.embeddedReads})
+	case portalroute.SignIn, portalroute.RevisionSignIn:
+		h.startRevisionSignIn(w, r, browser, route.Page)
 	default:
 		http.NotFound(w, r)
 	}
@@ -118,7 +122,8 @@ func revisionBrowserID(r *http.Request) string {
 	return ""
 }
 
-func (h *Handler) readRevision(w http.ResponseWriter, r *http.Request, browser, path, environment string, revision int64) {
+func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser string, route portalroute.Route) {
+	path := route.Page
 	proofs := r.Header.Values(revisionViewHeader)
 	if len(proofs) != 1 || !isSessionToken(proofs[0]) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -143,14 +148,30 @@ func (h *Handler) readRevision(w http.ResponseWriter, r *http.Request, browser, 
 	ctx := context.WithValue(r.Context(), revisionRecipientKey{}, ioriclient.Credential{
 		Bearer: credential.AccessToken, SubjectID: identity.SubjectID, ClientID: identity.ClientID,
 	})
-	result, err := cliwait.ReadReady(ctx, h.revisions, environment, revision)
-	if result.Status == nil {
+	var view any
+	var meta ioriclient.ResponseMeta
+	if route.Name == portalroute.Catalog {
+		values := r.Header.Values(portalroute.CursorHeader)
+		if len(values) > 1 || len(values) == 1 && !ioriclient.ValidPageToken(values[0]) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		view, meta, err = h.catalog(ctx, route, r.Header.Get(portalroute.CursorHeader))
+	} else {
+		result, readErr := cliwait.ReadReady(ctx, h.revisions, route.ID, route.Revision)
+		meta, err = result.Meta, readErr
+		// A terminal or waiting revision is a valid view, even when it is not ready.
+		if result.Status != nil {
+			view, err = revisionStatusView(result), nil
+		}
+	}
+	if err != nil {
 		status := revisionErrorStatus(err)
-		if status == http.StatusUnauthorized && result.Meta.Challenge.Kind == ioriclient.ChallengeInvalidToken {
+		if status == http.StatusUnauthorized && meta.Challenge.Kind == ioriclient.ChallengeInvalidToken {
 			h.sessions.closeRevisionSession(r.Context(), browser, path, proof)
 		}
-		if (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) && result.Meta.RetryAfter > 0 {
-			w.Header().Set("Retry-After", strconv.FormatInt(int64(result.Meta.RetryAfter/time.Second), 10))
+		if (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) && meta.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(meta.RetryAfter/time.Second), 10))
 		}
 		w.WriteHeader(status)
 		return
@@ -159,7 +180,7 @@ func (h *Handler) readRevision(w http.ResponseWriter, r *http.Request, browser, 
 		w.WriteHeader(revisionSessionErrorStatus(err))
 		return
 	}
-	writeSessionJSON(w, http.StatusOK, revisionStatusView(result))
+	writeSessionJSON(w, http.StatusOK, view)
 }
 
 func revisionSessionErrorStatus(err error) int {
@@ -198,6 +219,7 @@ type revisionDisplay struct {
 	EvaluatedAt     string               `json:"evaluatedAt"`
 	State           string               `json:"state"`
 	Result          string               `json:"result"`
+	NextAction      string               `json:"nextAction"`
 	FreshForMS      int64                `json:"freshForMs,omitempty"`
 	Diagnostics     []revisionDiagnostic `json:"diagnostics,omitempty"`
 }
@@ -210,10 +232,11 @@ func revisionStatusView(result cliwait.Result) revisionDisplay {
 		Revision: strconv.FormatInt(status.GetRevision(), 10), DesiredRevision: strconv.FormatInt(status.GetDesiredRevision(), 10),
 		Generation:  strconv.FormatInt(status.GetCurrentAssignmentGeneration(), 10),
 		EvaluatedAt: status.GetEvaluatedAt().AsTime().Format(time.RFC3339Nano), State: status.GetState(), Result: status.GetResult(),
+		NextAction: status.GetNextAction(),
 	}
 	if view.Result == "ready" {
 		if !time.Now().Before(result.FreshUntil) {
-			view.State, view.Result = "stale", "wait"
+			view.State, view.Result, view.NextAction = "stale", "wait", "wait"
 			return view
 		}
 		view.FreshForMS = status.GetFreshUntil().AsTime().Sub(status.GetEvaluatedAt().AsTime()).Milliseconds()
@@ -227,12 +250,3 @@ func revisionStatusView(result cliwait.Result) revisionDisplay {
 	}
 	return view
 }
-
-var revisionPage = template.Must(template.New("revision").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Iori revision status</title></head>
-<body><main data-view="{{.}}"><h1>Revision status</h1>
-<p role="status" id="notice">{{if .}}Checking revision status…{{else}}Sign in to see deployment status.{{end}}</p>
-<dl id="revision-details" hidden></dl><ul id="revision-diagnostics" aria-label="Diagnostics" hidden></ul>
-<form method="post"><button type="submit">{{if .}}Sign in again{{else}}Sign in{{end}}</button></form>
-<script src="` + revisionScriptPath + `" defer></script></main></body></html>`))

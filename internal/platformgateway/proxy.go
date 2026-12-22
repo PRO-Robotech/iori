@@ -23,6 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/cliportal/portalroute"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
@@ -77,7 +78,7 @@ type requestRouteKey struct{}
 const (
 	clientIPHeader     = "X-Iori-Gateway-Client-Ip"
 	forwardedForHeader = "X-Forwarded-For"
-	revisionViewHeader = "X-Iori-Revision-View"
+	revisionViewHeader = portalroute.ViewHeader
 	idempotencyHeader  = "Idempotency-Key"
 
 	dialTimeout = 5 * time.Second
@@ -303,14 +304,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if route.Protected {
 		ctx := access.WithTraceID(forward.Context(), rand.Text())
-		target := authorizationTargetFor(ctx, route, forward)
-		admission, err := g.authorize.Authorize(ctx, route, forward)
+		admission, err := authorizeRequest(ctx, g.authorize, route, forward)
 		if err != nil {
 			writeGatewayFailure(w, route, err)
-			return
-		}
-		if !admission.admits(target) || forward.URL == nil || target != authorizationTargetFor(ctx, route, forward) {
-			writeGatewayFailure(w, route, ErrForbidden)
 			return
 		}
 		if route.Name == applicationMetricsRoute && (forward.Body != http.NoBody || forward.GetBody != nil ||
@@ -402,8 +398,11 @@ func gatewayHeaders(route Route, r *http.Request) (http.Header, error) {
 	if allowsBrowserCookies(route) {
 		copyHeaders(out, input, "Cookie")
 	}
-	if route.Name == "RevisionPortal_Status" {
+	if route.Name == portalroute.Status || route.Name == portalroute.Catalog {
 		copyHeaders(out, input, revisionViewHeader)
+	}
+	if route.Name == portalroute.Catalog {
+		copyHeaders(out, input, portalroute.CursorHeader)
 	}
 	if route.Backend == Iori && route.Protected {
 		copyIoriHeaders(out, input, route, r.URL.RawQuery)
@@ -506,7 +505,8 @@ func allowsBrowserCookies(route Route) bool {
 	}
 	switch route.Name {
 	case "CLILogin_ViewSession", "CLILogin_ApproveSession", "CLILogin_OAuthCallback",
-		"RevisionPortal_View", "RevisionPortal_StartSignIn", "RevisionPortal_Status", "KanameIssuer_Authorize":
+		portalroute.RevisionView, portalroute.RevisionSignIn, portalroute.Status, "KanameIssuer_Authorize",
+		portalroute.View, portalroute.SignIn, portalroute.Catalog:
 		return true
 	}
 	return false

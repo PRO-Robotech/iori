@@ -239,12 +239,16 @@ func TestAttachedAdminConsoleOnlyAllowsAuditListWithInstalledProfile(t *testing.
 	root := protectedFixtureDir(t)
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
 	input := strings.NewReader("iori get --help\niori get projects --profile another\naudit list --help\naudit list --env " + auditTestEnv +
-		" --profile another\naudit delete --env " + auditTestEnv + "\nexit\n")
+		" --profile another\nevents --env " + auditTestEnv + " --profile another\n" +
+		"create app --project " + reservationProject + " --profile another\n" +
+		"create env --app " + reservationApp + " --intent-file /outside-session\n" +
+		"audit delete --env " + auditTestEnv + "\nexit\n")
 	var output, diagnostics bytes.Buffer
 	code := adminSession(ctx, root, profile{}, input, &output, &diagnostics)
 	if code != 2 || !strings.Contains(output.String(), "get projects") || strings.Contains(output.String(), "iori get") ||
 		!strings.Contains(output.String(), "audit list --env ID") || strings.Contains(output.String(), "iori audit list") ||
-		strings.Count(diagnostics.String(), "The attached console uses the installed Iori profile.") != 2 ||
+		strings.Count(diagnostics.String(), "The attached console uses the installed Iori profile.") != 4 ||
+		!strings.Contains(diagnostics.String(), "The attached console uses files in the current session only.") ||
 		!strings.Contains(diagnostics.String(), "Use audit list --env ID.") {
 		t.Fatalf("unexpected audit console result %d, stdout %q, stderr %q", code, &output, &diagnostics)
 	}
@@ -287,6 +291,8 @@ func TestAdminConsoleGetResourceHelp(t *testing.T) {
 			{"help get revisions", "get revision/N --env ENV_ID"},
 			{"get assignment -h", "get assignment/ENV_ID"},
 			{"iori get environments -h", "get envs --app APP_ID"},
+			{"iori events --help", "events --for env/ENV_ID"},
+			{"help events", "events --for env/ENV_ID"},
 		} {
 			var out, diag bytes.Buffer
 			code := adminSession(ctx, filepath.Join(root, "private"), profile{}, strings.NewReader(tc.line+"\nexit\n"), &out, &diag)

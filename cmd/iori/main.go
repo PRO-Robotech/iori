@@ -32,6 +32,13 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+const (
+	appCreatePlanUsage = " --name NAME --env-name NAME (--plan | --confirm-grant PLAN)" + profileSelectionUsage + " [--timeout 10m] [-o table|json]"
+	appCreateUsage     = " --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]"
+	envCreateUsage     = " --app ID [--name NAME] [--intent-file PATH] [--reserve-only]"
+	eventsUsage        = " (--for env/ENV_ID | --env ENV_ID) [--page-size N] [--page-token TOKEN] [-o table|wide|json]"
+)
+
 const usage = `Usage:
   iori completion bash
   iori version [--client] [-o table|json]
@@ -59,7 +66,8 @@ const usage = `Usage:
   iori get assignment --env ENV_ID [-o table|wide|name|json]
   iori get revisions --env ENV_ID [-o table|wide|name|json]
   iori get revision N --env ENV_ID [-o table|wide|name|json]
-  iori get events (--for env/ENV_ID | --env ENV_ID) [--page-size N] [--page-token TOKEN] [-o table|wide|json]
+  iori events` + eventsUsage + `
+  iori get events` + eventsUsage + `
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
   iori account create --name NAME [--intent-file PATH] [-o table|json]
@@ -76,10 +84,13 @@ const usage = `Usage:
   iori project status --operation OPERATION_ID` + profileSelectionUsage + ` [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
-  iori app create --name NAME --env-name NAME (--plan | --confirm-grant PLAN)` + profileSelectionUsage + ` [--timeout 10m] [-o table|json]
-  iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
+  iori create app` + appCreatePlanUsage + `
+  iori create app` + appCreateUsage + `
+  iori app create` + appCreatePlanUsage + `
+  iori app create` + appCreateUsage + `
   iori image import [--app app/NAME|app/APP_ID] (--source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST | --example notes)` + profileSelectionUsage + `
-  iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
+  iori create env` + envCreateUsage + `
+  iori env create` + envCreateUsage + `
   iori delete env/ENV_ID --app app/APP_ID --if-revision N --confirm env/ENV_ID [-o table|name|json]
   iori copy env/SOURCE --revision N --to app/DEST --name NAME (--plan | --confirm-grant PLAN) [--reuse-image] [--copy-command] [--connections FILE] [--timeout 10m] [-o table|json]
   iori copy env/SOURCE --revision N --to app/DEST --name NAME [--intent-file PATH] [--reserve-only] [-o table|name|json]
@@ -431,6 +442,17 @@ func singleStringFlag(flags *commandFlags, name string, dst *string) {
 	})
 }
 
+func canonicalCreationCommand(name string) string {
+	switch name {
+	case "create app":
+		return "app create"
+	case "create env":
+		return "env create"
+	default:
+		return name
+	}
+}
+
 func parseCommand(args []string) (command, error) {
 	var cmd command
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
@@ -440,7 +462,7 @@ func parseCommand(args []string) (command, error) {
 	args = args[1:]
 	var parent string
 	switch cmd.name {
-	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "context", "image":
+	case "account", "member", "grant", "project", "app", "env", "create", "spec", "audit", "operation", "secret", "config", "auth", "profile", "context", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -453,7 +475,7 @@ func parseCommand(args []string) (command, error) {
 		profile = "default"
 	}
 	switch cmd.name {
-	case "get", "describe":
+	case "get", "describe", "events":
 		return parseGet(args, profile, cmd.name)
 	case "logs":
 		return parseLogsCommand(args, profile)
@@ -463,6 +485,7 @@ func parseCommand(args []string) (command, error) {
 		return parseDatabaseMigration(args, profile)
 	}
 	flags := newCommandFlags(cmd.name)
+	cmd.name = canonicalCreationCommand(cmd.name)
 	// An explicit target keeps apply and deploy on the same ReplaceSpec path.
 	isApply := cmd.name == "apply"
 	if isApply {

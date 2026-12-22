@@ -1,4 +1,5 @@
 cliLogin:
+  consoleEnabled: true
   primary:
     allowedAcrs:
     - '2'
@@ -35,7 +36,6 @@ cliLogin:
       timeout: 3s
       useIssuerJwks: true
     origin: https://iori-registration-login.prt-iori.svc.cluster.local
-  revisionApiCaFile: /var/run/iori/api/public-gateway-ca.crt
   vault:
     allowedAcrs:
     - '2'

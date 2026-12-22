@@ -23,6 +23,9 @@ type CatalogPage struct {
 // ValidCatalogName recognizes the names used in exact Iori catalog filters.
 func ValidCatalogName(name string) bool { return nameform.OK(name) }
 
+// ValidPageToken checks the wire format shared by catalogs and revision history.
+func ValidPageToken(token string) bool { return tokenValid(token) }
+
 // GetApplication reads an application by its exact ID.
 func (c *Client) GetApplication(ctx context.Context, id string) (*ioriv1.Application, ResponseMeta, error) {
 	if !applicationID.MatchString(id) {

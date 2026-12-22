@@ -1,5 +1,7 @@
 # CLI Iori
 
+Проверить состояние по тем же ID можно в [браузерной консоли](browser.md). Команды `create app`, `create env` и `events` используют те же обработчики, что `app create`, `env create` и `get events`. Выданную команду подтверждения плана можно выполнить без изменений.
+
 Укажите в `IORI_BUNDLE` абсолютный путь к проверенному распакованному пакету той же версии, что установлена на площадке. На компьютере клиента начните со справки поставляемого CLI.
 
 ```sh
@@ -17,7 +19,7 @@ export PATH="$IORI_BUNDLE/bin:$PATH"
 source <(iori completion bash)
 ```
 
-Введите `iori get dat` и нажмите Tab. Bash дополнит строку до `iori get databases `. В приглашении `iori>` после `iori admin attach console` подсказки уже включены. Наберите `get dat` и нажмите Tab. Если есть несколько вариантов, например после `get app`, консоль покажет `app` и `apps`. Для выполнения команды нажмите Enter.
+Введите `iori get dat` и нажмите Tab. Bash дополнит строку до `iori get databases `. Также можно дополнить `iori create a` до `iori create app ` или `iori events --fo` до `iori events --for `. В приглашении `iori>` после `iori admin attach console` подсказки уже включены. Наберите `get dat` и нажмите Tab. Если есть несколько вариантов, например после `get app`, консоль покажет `app` и `apps`. Для выполнения команды нажмите Enter.
 
 Подсказки используют только встроенные названия команд и ресурсов. Они работают без обращения к API, чтения профиля и перечисления ваших приложений. Ввод пароля, кода подтверждения и содержимого файла через `put` остаётся приватным. В интерактивной консоли доступны команды `workload` и `web`. Для регистрации, подтверждения почты и восстановления доступа подсказки доступны в локальном терминале через `iori admin attach auth`.
 
@@ -62,7 +64,7 @@ source <(iori completion bash)
    get envs
    ```
 
-   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `app create --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста) · [Notes с PostgreSQL](#notes-с-postgresql-из-консоли-admin)
+   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `create app --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста) · [Notes с PostgreSQL](#notes-с-postgresql-из-консоли-admin)
 
 3. Прочитайте состояние, журналы и события. После выбора приложения вместо `env/ENV_ID` в командах чтения ниже можно указать `env/ENV_NAME`. `help`, `get --help` и `help top` работают в той же консоли. [Обращение к окружению по имени](#обращение-к-окружению-по-имени)
 
@@ -72,7 +74,7 @@ source <(iori completion bash)
    | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
    | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
    | HTTP, журналы и ресурсы | `describe env/ENV_ID --observability --resources`, `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide` |
-   | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
+   | Действия в окружении | `events --for env/ENV_ID -o wide` показывает аудит Iori |
    | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID`, `top database/SOURCE_ID --env env/ENV_ID` |
    | Согласование миграции PostgreSQL | `database migration preview --env env/JOB_ENV_ID`, затем ручное подтверждение выбранного отпечатка. [Проверка цели и подтверждение](#подтверждение-миграции-postgresql) |
 
@@ -168,7 +170,7 @@ export IORI_TOKEN_FILE=/path/to/kaname-access-token
 
 Используйте подтверждённое окружение и разрешённую неизменяемую ссылку на OCI-образ в `spec.json`. `deploy` выводит квитанцию записи Iori и сообщает путь журнала в stderr. В интерактивном режиме сохраните предложенную перед запросом команду `operation get --id IOR_ID`, чтобы прочитать квитанцию после потери ответа, даже если файл намерения недоступен. Для раннего локального среза ожидание готовности проверяется с тестовым источником статуса. [Проверка локального API](platform.md#локальная-проверка-dl01)
 
-Команда `"$IORI_BUNDLE/bin/iori" app create --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует приложение и его первое окружение. Команда `"$IORI_BUNDLE/bin/iori" env create --app "$APPLICATION_ID" --name production` добавляет окружение у подтверждённого приложения. Если опустить имя, Iori предложит имя на основе ID.
+Команда `"$IORI_BUNDLE/bin/iori" create app --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует приложение и его первое окружение. Команда `"$IORI_BUNDLE/bin/iori" create env --app "$APPLICATION_ID" --name production` добавляет окружение у подтверждённого приложения. Если опустить имя, Iori предложит имя на основе ID. Формы `app create` и `env create` выполняют те же операции с теми же флагами. В консоли admin используйте `help create` или `create app --help`.
 
 При настроенном регистрационном профиле CLI сохраняет намерение, резервирует ID в Iori, регистрирует ресурсы в Kaname и подтверждает их в Iori. Для нового приложения с настроенной федерацией CLI также подключает его сервисную учётную запись. При успешном завершении вы получаете итоговую квитанцию подтверждения окружения. Без регистрационного профиля команда завершается квитанцией резервирования. В настроенном профиле `--reserve-only` позволяет остановиться после резервирования, выдать права на точные ID и продолжить через `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH`. Подробности приведены в [первом сценарии через admin](#первый-project-app-и-environment) и в [описании восстановления](#намерение-и-восстановление-квитанции).
 
@@ -1252,12 +1254,12 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
 promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID --spec target.yaml --wait --intent-file promote.intent.json
 ```
 
-Для просмотра событий аудита окружения используйте основной вход пользователя с правом `readAudit` на этом Env. `get events` показывает время, действие, результат и принятую операцию. Широкий формат добавляет идентификаторы запроса и события, клиента, субъекта и поколение назначения. JSON использует тот же ответ, что `audit list`. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
+Для просмотра событий аудита окружения используйте основной вход пользователя с правом `readAudit` на этом Env. Команды `events` и `get events` показывают время, действие, результат и принятую операцию. Справка доступна через `events --help`. Широкий формат добавляет идентификаторы запроса и события, клиента, субъекта и поколение назначения. JSON использует тот же ответ, что `audit list`. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
 
 ```text
-get events --for env/ENVIRONMENT_ID -o wide
-get events --env env/ENVIRONMENT_ID --page-size 20 -o json
-get events --env env/ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN -o json
+events --for env/ENVIRONMENT_ID -o wide
+events --env env/ENVIRONMENT_ID --page-size 20 -o json
+events --env env/ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN -o json
 ```
 
 Закончив работу, введите `exit`. Консоль удаляет временный профиль, удостоверения, переданные файлы и журналы этой сессии. Сохраните нужные публичные ID и номера ревизий заранее. Оператор завершает локальный канал callback. Браузерную сессию завершайте в Kaname по правилам площадки.

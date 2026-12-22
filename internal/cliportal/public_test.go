@@ -78,7 +78,8 @@ func TestPublicCLILoginIsolation(t *testing.T) {
 	}
 	request(http.MethodGet, primaryOrigin+"/iori/v1/applications", "", nil, http.StatusNoContent)
 	request(http.MethodGet, primaryOrigin+revisionScriptPath, "", nil, http.StatusOK)
-	for _, path := range []string{"/iori/v1/applications", "/operations/test", revisionScriptPath,
+	request(http.MethodGet, primaryOrigin+"/console", "", nil, http.StatusNotFound)
+	for _, path := range []string{"/iori/v1/applications", "/operations/test", revisionScriptPath, "/console", "/assets/console.js", "/assets/console.css",
 		"/environments/ien-00000000000000000/revisions/1", "/cli/v10/sessions", "/cli/v1/unknown"} {
 		request(http.MethodGet, vaultOrigin+path, "", nil, http.StatusNotFound)
 		request(http.MethodGet, registrationOrigin+path, "", nil, http.StatusNotFound)

@@ -1,0 +1,112 @@
+/* Copyright (c) PRO-Robotech
+ * SPDX-License-Identifier: Apache-2.0 */
+:root {
+    color-scheme: light;
+    --ink: #162a30;
+    --muted: #516670;
+    --stroke: #d5e0e2;
+    --link: #00665f;
+    --paper: #fff;
+    font: 16px/1.55 system-ui, sans-serif;
+    background: #f4f7f8;
+    color: var(--ink);
+}
+* { box-sizing: border-box }
+[hidden], :empty#notice { display: none !important }
+body, h1, h2, p, ul, dl { margin: 0 }
+a { color: var(--link); text-decoration: none; font-weight: 600 }
+a:hover { text-decoration: underline; text-underline-offset: 3px }
+a:focus-visible, input:focus-visible, button:focus-visible, select:focus-visible {
+    outline: 3px solid #1183bf;
+    outline-offset: 3px;
+}
+button, input, select {
+    font: inherit;
+    color: inherit;
+    border-radius: 7px;
+    border: 1px solid #bccbcf;
+    background: var(--paper);
+    padding: 9px 14px;
+    min-height: 44px;
+}
+button { font-size: .9rem; font-weight: 600; cursor: pointer }
+button:hover:not(:disabled) { border-color: var(--link); color: var(--link) }
+button:disabled { opacity: .55; cursor: default }
+button.primary { background: var(--link); color: white; border-color: var(--link) }
+button.primary:hover:not(:disabled) { background: #004e49; color: white }
+button.primary span { margin-inline-start: 8px }
+header { background: var(--paper); border-bottom: 1px solid var(--stroke) }
+.wrap { width: min(1050px, 90%); margin-inline: auto }
+.bar, nav, .heading, .brand, .fields, .pager { display: flex; align-items: center; gap: 12px }
+.bar { min-height: 78px; gap: 22px }
+.brand { font-size: 1.55rem; letter-spacing: -.04em; font-weight: 750; gap: 8px; color: var(--ink) }
+.brand svg { color: var(--link) }
+.brand:hover { text-decoration: none }
+.product { border-left: 1px solid var(--stroke); padding-inline-start: 22px; font-size: .95rem }
+#signin, #refresh { margin-left: auto }
+.content { padding: 32px 0 70px }
+nav { flex-wrap: wrap; gap: 6px; font-size: .9rem; margin-bottom: 26px }
+nav a + a::before { content: ""; display: inline-block; height: .8em; border-left: 1px solid #84959b; margin: 0 10px 0 4px; transform: skew(-19deg) }
+h1 { font-size: clamp(1.7rem, 4vw, 2.1rem); line-height: 1.2; letter-spacing: -.035em }
+h2 { font-size: 1.25rem; margin: 30px 0 12px }
+p, time, dt, #number, .product { color: var(--muted) }
+code, time, #parent { font-size: .875rem; font-variant-numeric: tabular-nums }
+code, strong, dd, li, td { overflow-wrap: anywhere }
+#parent, #notice { margin-top: 14px }
+#notice[data-state] { font-weight: 650; color: var(--ink) }
+#notice[data-state="ready"] { color: var(--link) }
+#notice[data-state="attempt_failed"] { color: #ad361a }
+.entry, table, dl, li, #results > p {
+    border: 1px solid var(--stroke);
+    border-radius: 12px;
+    background: var(--paper);
+}
+.entry { max-width: 850px; padding: clamp(20px,4.5vw,44px); margin: 32px auto 0 }
+.entry > p { margin: 10px 0 28px }
+label { display: block; margin-bottom: 9px; font-size: .9rem; font-weight: 650 }
+input { min-width: 0; flex: 1 }
+#hint { margin-top: 12px; font-size: .88rem }
+main[data-scope=""] nav { display: none }
+main[data-scope=""] #notice { text-align: center }
+#results { margin-top: 24px }
+#results > p { padding: 32px }
+table { border-collapse: separate; border-spacing: 0; width: 100%; overflow: hidden; text-align: left }
+th, td { padding: 15px 22px }
+th { background: #eaf0f2; font-size: .83rem; font-weight: 600; color: #445c63 }
+td { border-top: 1px solid #e0e8ea }
+tr { position: relative }
+td:first-child { width: 43% }
+td:first-child a::after { content: ""; position: absolute; inset: 0 }
+td:first-child code { display: block; color: var(--muted); margin-top: 3px }
+td:last-child { width: 2em; text-align: end; font-size: 1.15rem; color: var(--link) }
+tbody tr:hover, tbody tr:focus-within { background: #f2faf8 }
+.confirmed, .pending { display: inline-flex; align-items: center; gap: 7px; font-size: .86rem; color: var(--link) }
+.pending { color: #8c550a }
+.confirmed::before, .pending::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
+.pager { justify-content: end; margin-top: 18px; font-size: .9rem }
+dl { display: grid; grid-template-columns: 1fr 2fr; padding: 12px 24px; margin-bottom: 16px }
+dt, dd { padding-block: 9px; margin: 0 }
+dt { padding-right: 14px }
+dd { font-weight: 550; min-width: 0 }
+ul { padding: 0; list-style: none }
+li { border-inline-start: 4px solid #bc6529; padding: 16px 22px; margin-top: 10px }
+li p { margin-top: 4px }
+@media (max-width: 760px) {
+    .product, thead { display: none }
+    .bar { min-height: 68px; gap: 10px }
+    .content { padding-top: 22px }
+    .fields { align-items: stretch; flex-direction: column }
+    .entry { margin: 0 }
+    .heading, .pager { flex-wrap: wrap; row-gap: 8px }
+    .heading h1 { font-size: 1.5rem }
+    button { padding-inline: 10px }
+    table, tbody, tr, td { display: block }
+    tr { padding: 14px 38px 14px 16px }
+    tr + tr { border-top: 1px solid var(--stroke) }
+    td, td:first-child { width: auto; border: 0; padding: 1px 0 }
+    td:last-child { position: absolute; right: 15px; top: calc(50% - .8em); pointer-events: none }
+    dl { grid-template-columns: 1fr; padding: 14px 18px }
+    dt { padding: 4px 0 0; font-size: .88rem }
+    dd { padding: 2px 0 8px }
+    .pager { justify-content: space-between; gap: 6px }
+}

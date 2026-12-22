@@ -15,7 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-const adminConsoleVerbs = "version help --help -h exit put get describe wait top account member grant auth context app env copy delete spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit database"
+const adminConsoleVerbs = "version help --help -h exit put get events describe wait top account member grant auth context app env create copy delete spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit database"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export render update delete import grant probe resume read confirm-registration --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions events database databases db secret secrets config configs"
 
@@ -42,7 +42,11 @@ func adminConsoleVisiblePrefix(line []byte) int {
 			if !adminConsoleWord(word, "iori "+adminConsoleVerbs, partial) {
 				return offset
 			}
-			if word != "iori" {
+			switch word {
+			case "iori":
+			case "events":
+				verb, resource = "get", "events"
+			default:
 				verb = word
 			}
 		case value != "":
@@ -128,6 +132,14 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 			}
 			grantBindingSeen = true
+		case verb == "create" || verb == "help" && resource == "create":
+			if !adminConsoleWord(word, "app env", partial) {
+				return offset
+			}
+			// Reuse the creation display rules for the same flags and values.
+			if word == "app" || word == "env" {
+				verb, resource = word, "create"
+			}
 		case verb == "web" && resource == "":
 			if !adminConsoleWord(word, "check", partial) {
 				return offset

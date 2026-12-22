@@ -1,0 +1,264 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+(() => {
+    "use strict";
+    const byId = id => document.getElementById(id);
+    const {view: proof, scope, embedded} = document.querySelector("main[data-view]").dataset;
+    const revision = scope === "revisions";
+    const id = location.pathname.split("/").pop();
+    const notice = byId("notice");
+    const results = byId("results");
+    const parent = byId("parent");
+    const crumbs = byId("crumbs");
+    const refresh = byId("refresh");
+    const pager = byId("pager");
+    const signIn = byId("signin");
+    const button = signIn.querySelector("button");
+    const waiting = revision ? "Проверяем состояние ревизии…" : "Загружаем список…";
+    const unavailable = "Сервис временно недоступен. Повторите запрос позже.";
+    const signedOut = "Войдите через Kaname, чтобы увидеть данные.";
+    const pages = [""];
+    let next = "";
+    let generation = 0;
+    let pageVersion = 0;
+    let request;
+    let nextPoll;
+    let expiry;
+    let retries = 0;
+    let signingIn = false;
+
+    function node(tag, text) {
+        const element = document.createElement(tag);
+        if (text !== undefined) element.textContent = text;
+        return element;
+    }
+    function link(text, path) {
+        const element = node("a", text);
+        element.href = path;
+        return element;
+    }
+    const dates = new Intl.DateTimeFormat("ru", {dateStyle: "medium", timeStyle: "medium"});
+    function time(value) {
+        const stamp = node("time", dates.format(new Date(value)));
+        stamp.dateTime = value;
+        stamp.title = value;
+        return stamp;
+    }
+
+    function clear(message) {
+        clearTimeout(expiry);
+        results.replaceChildren();
+        if (embedded === "true") crumbs.replaceChildren(link("Обзор", "/console"));
+        results.hidden = pager.hidden = true;
+        if (parent) {
+            parent.replaceChildren();
+            parent.hidden = true;
+        }
+        next = "";
+        delete notice.dataset.state;
+        notice.textContent = message;
+    }
+    function stop(message) {
+        generation++;
+        request?.abort();
+        clearTimeout(nextPoll);
+        clear(message);
+    }
+    function start() {
+        stop(!scope ? "" : signingIn || !proof ? signedOut : waiting);
+        if (scope && !document.hidden && !signingIn && proof) {
+            retries = 0;
+            void read(generation);
+        }
+    }
+    function reset(message) {
+        pages.splice(1);
+        stop(message);
+    }
+
+    function catalog(view) {
+        const history = scope === "environments";
+        const project = scope === "projects";
+        const heading = project ? "Приложение" : history ? "Ревизия" : "Окружение";
+        if (!project && view.projectId) crumbs.append(link("Приложения", "/console/projects/" + view.projectId));
+        const labels = {projects: "Проект", applications: "Приложение", environments: "Окружение"};
+        parent.append(labels[scope] + " ", node("code", id));
+        if (view.accountId) parent.append(" · Аккаунт ", node("code", view.accountId));
+        parent.hidden = false;
+        if (view.items.length) {
+            const table = node("table");
+            const head = table.createTHead().insertRow();
+            for (const label of [heading, ...(history ? [] : ["Регистрация"]), "Создано", ""]) {
+                const cell = node("th", label);
+                cell.scope = "col";
+                head.append(cell);
+            }
+            const body = table.createTBody();
+            for (const row of view.items) {
+                const tr = body.insertRow();
+                const target = history ? "/environments/" + id + "/revisions/" + row.id
+                    : "/console/" + (project ? "applications/" : "environments/") + row.id;
+                const title = link(history ? "№" + row.id : row.name, target);
+                const first = tr.insertCell();
+                first.append(title);
+                if (!history) {
+                    first.append(node("code", row.id));
+                    const confirmed = row.registration === "confirmed";
+                    const badge = node("span", confirmed ? "Подтверждено" : "Ожидает подтверждения");
+                    badge.className = confirmed ? "confirmed" : "pending";
+                    tr.insertCell().append(badge);
+                }
+                tr.insertCell().append(time(row.createdAt));
+                const arrow = tr.insertCell();
+                arrow.setAttribute("aria-hidden", "true");
+                arrow.textContent = "→";
+            }
+            results.append(table);
+        } else {
+            results.append(node("p", "На этой странице нет доступных записей."));
+        }
+        next = view.next || "";
+        if (next && pages.includes(next)) throw new Error("invalid page sequence");
+        byId("previous").disabled = pages.length === 1;
+        byId("next").disabled = !next;
+        byId("number").textContent = "Страница " + pages.length;
+        pager.hidden = !next && pages.length === 1;
+    }
+
+    function display(view, started) {
+        const focus = document.activeElement?.getAttribute("href");
+        clear("");
+        if (revision) {
+            const ready = view.result === "ready";
+            const until = started + view.freshForMs;
+            if (ready && !(performance.now() < until)) return clear(waiting);
+            revisionReport(view, {results, crumbs, node, link, time, notice});
+            if (ready) {
+                if (!(performance.now() < until)) return clear(waiting);
+                expiry = setTimeout(() => clear(waiting), Math.max(0, Math.floor(until - performance.now())));
+            }
+        } else {
+            catalog(view);
+        }
+        results.hidden = false;
+        if (focus && document.activeElement === document.body) {
+            [...document.links].find(a => a.getAttribute("href") === focus)?.focus({preventScroll: true});
+        }
+    }
+
+    function retry(version, retryAfter) {
+        clear(unavailable);
+        if (retries < 5) {
+            const delay = Math.min(30000, 2000 * 2 ** retries++ * (1 + Math.random() / 4));
+            nextPoll = setTimeout(() => void read(version), Math.max(delay, retryAfter || 0));
+        }
+    }
+
+    async function read(version) {
+        if (version !== generation) return;
+        request = new AbortController();
+        const started = performance.now();
+        const headers = {"X-Iori-Revision-View": proof};
+        if (!revision && pages.length > 1) headers["X-Iori-Page-Token"] = pages.at(-1);
+        try {
+            const response = await fetch(location.pathname + (revision ? "/status" : "/catalog"), {
+                credentials: "same-origin", cache: "no-store", redirect: "error", headers,
+                signal: AbortSignal.any([request.signal, AbortSignal.timeout(20000)]),
+            });
+            if (version !== generation) return;
+            if (response.status === 401) return changeSession();
+            if (response.status === 403 || response.status === 404) return reset("Ресурс недоступен. Проверьте идентификатор и права.");
+            if (!response.ok) return retry(version, Number(response.headers.get("Retry-After")) * 1000);
+            const view = await response.json();
+            if (version !== generation) return;
+            display(view, started);
+            retries = 0;
+            nextPoll = setTimeout(() => void read(version), revision ? 2000 : 30000);
+        } catch {
+            if (version === generation) retry(version, 0);
+        }
+    }
+
+    if (!scope) {
+        const kind = byId("kind");
+        const resource = byId("resource");
+        const types = {
+            projects: ["ID проекта", /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/],
+            applications: ["iap-…", /^iap-[0-9a-hjkmnp-tv-z]{17}$/],
+            environments: ["ien-…", /^ien-[0-9a-hjkmnp-tv-z]{17}$/],
+        };
+        kind.addEventListener("change", () => {
+            resource.placeholder = types[kind.value][0];
+            resource.setCustomValidity("");
+            resource.focus();
+        });
+        resource.addEventListener("input", () => resource.setCustomValidity(""));
+        byId("open").addEventListener("submit", event => {
+            event.preventDefault();
+            const value = resource.value.trim();
+            const name = {project: "projects", app: "applications", env: "environments"};
+            const match = /^(project|app|env)\/(.+)$/.exec(value);
+            const key = match ? name[match[1]] : kind.value;
+            const target = match ? match[2] : value;
+            if (!types[key][1].test(target)) {
+                resource.setCustomValidity("Проверьте тип ресурса и его идентификатор.");
+                return resource.reportValidity();
+            }
+            location.assign("/console/" + key + "/" + target);
+        });
+    } else {
+        refresh.hidden = !proof;
+        refresh.addEventListener("click", () => { pages.splice(1); start(); });
+        byId("previous").addEventListener("click", () => {
+            if (pages.length > 1) { pages.pop(); start(); }
+        });
+        byId("next").addEventListener("click", () => {
+            if (next) { pages.push(next); start(); }
+        });
+    }
+
+    const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("iori-revision-session") : null;
+    function changeSession() {
+        signingIn = true;
+        reset(signedOut);
+        button.textContent = "Войти через Kaname";
+        if (refresh) refresh.hidden = true;
+        if (!scope) byId("resource").value = "";
+    }
+    channel?.addEventListener("message", changeSession);
+    signIn.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (button.disabled) return;
+        button.disabled = true;
+        changeSession();
+        const version = pageVersion;
+        channel?.postMessage("sign-in");
+        notice.textContent = "Открываем Kaname…";
+        try {
+            // A same-origin CORS POST supplies Origin despite no-referrer.
+            const response = await fetch(location.pathname, {
+                method: "POST", mode: "cors", credentials: "same-origin", cache: "no-store",
+                redirect: "error", signal: AbortSignal.timeout(20000),
+            });
+            if (!response.ok) throw new Error("sign-in rejected");
+            const {authorizationUrl} = await response.json();
+            const target = new URL(authorizationUrl);
+            if (target.protocol !== "https:") throw new Error("invalid authorization URL");
+            if (version === pageVersion) location.assign(target.href);
+        } catch {
+            if (version === pageVersion) clear("Войти не удалось. Повторите попытку.");
+        } finally {
+            button.disabled = false;
+        }
+    });
+    document.addEventListener("visibilitychange", start);
+    window.addEventListener("pagehide", () => {
+        pageVersion++;
+        reset(waiting);
+    });
+    window.addEventListener("pageshow", event => { if (event.persisted) start(); });
+    window.addEventListener("offline", () => stop(unavailable));
+    window.addEventListener("online", start);
+    start();
+})();

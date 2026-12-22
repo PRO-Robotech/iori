@@ -28,7 +28,7 @@ func NewPublicLogin(primary *Handler, additional ...*Handler) (*PublicLogin, err
 			continue
 		}
 		if !isCanonicalHTTPSOrigin(handler.origin) || handler.origin == primary.origin ||
-			handler.revisions != nil || login.loginOnly[handler.origin] != nil {
+			handler.revisions != nil || handler.embeddedReads || login.loginOnly[handler.origin] != nil {
 			return nil, errors.New("CLI sign-in requires distinct HTTPS origins for login-only handlers")
 		}
 		login.loginOnly[handler.origin] = handler
@@ -43,7 +43,7 @@ func (c *PublicLogin) Mount(api http.Handler, accepting func() bool) http.Handle
 		var login *Handler
 		switch {
 		case origin == c.primary.origin:
-			if !signIn && !c.primary.servesRevisionPath(r.URL.Path) {
+			if !signIn && !c.primary.servesBrowserPath(r.URL.Path) {
 				api.ServeHTTP(w, r)
 				return
 			}

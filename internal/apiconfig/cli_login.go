@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"slices"
@@ -23,11 +22,11 @@ import (
 // CLILoginConfig enables CLI sign-in on the existing public API listener.
 // The primary origin is also the only origin serving Iori resource APIs.
 type CLILoginConfig struct {
-	Primary           CLILoginProfile   `json:"primary"`
-	Vault             *CLILoginProfile  `json:"vault,omitempty"`
-	Registration      *CLILoginProfile  `json:"registration,omitempty"`
-	RevisionAPICAFile string            `json:"revisionApiCaFile,omitempty"`
-	Postgres          *CLILoginPostgres `json:"postgres,omitempty"`
+	Primary        CLILoginProfile   `json:"primary"`
+	Vault          *CLILoginProfile  `json:"vault,omitempty"`
+	Registration   *CLILoginProfile  `json:"registration,omitempty"`
+	ConsoleEnabled bool              `json:"consoleEnabled,omitempty"`
+	Postgres       *CLILoginPostgres `json:"postgres,omitempty"`
 }
 
 type CLILoginPostgres struct {
@@ -45,6 +44,8 @@ func (c CLILoginConfig) open(runtime apiruntime.Config) (_ *cliportal.PublicLogi
 }
 
 type cliSessionFactory func(cliportal.SessionConfig, PortalKaname, string) (*cliportal.SessionStore, error)
+
+type cliHandlerFactory func(string, *cliportal.SessionStore, cliportal.Backend) (*cliportal.Handler, error)
 
 func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSessionFactory) (_ *cliportal.PublicLogin, _ func() error, err error) {
 	if (c.Postgres == nil) != (create == nil) {
@@ -78,17 +79,14 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 		}
 		defer clear(registrationClient.secret)
 	}
-	var revisionRoots *x509.CertPool
-	if c.RevisionAPICAFile != "" {
-		revisionRoots, err = LoadRoots(c.RevisionAPICAFile)
-		if err != nil {
-			return nil, nil, errors.New("could not load trusted Iori API CA for revision links")
-		}
+	newPrimary := cliportal.NewLoginHandler
+	if c.ConsoleEnabled {
+		newPrimary = cliportal.NewEmbeddedHandler
 	}
 	// loadRuntime enables the public admission material reader for the
 	// protected metrics runtime, which uses the single system CA.
 	trust := portalTLSProfile{systemCA: runtime.PublicKaname.ReadTLS != nil}
-	primary, closePrimary, err := c.Primary.open(c.Primary.Origin, primaryClient, trust, revisionRoots != nil, revisionRoots, create)
+	primary, closePrimary, err := c.Primary.open(c.Primary.Origin, primaryClient, trust, newPrimary, create)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open primary CLI login: %w", err)
 	}
@@ -112,13 +110,13 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 		}
 	}()
 	if c.Vault != nil {
-		vault, closeVault, err = c.Vault.open(c.Primary.Origin, vaultClient, trust, false, nil, create)
+		vault, closeVault, err = c.Vault.open(c.Primary.Origin, vaultClient, trust, cliportal.NewLoginHandler, create)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Vault CLI login: %w", err)
 		}
 	}
 	if c.Registration != nil {
-		registration, closeRegistration, err = c.Registration.open(c.Primary.Origin, registrationClient, trust, false, nil, create)
+		registration, closeRegistration, err = c.Registration.open(c.Primary.Origin, registrationClient, trust, cliportal.NewLoginHandler, create)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Kaname registration CLI login: %w", err)
 		}
@@ -178,7 +176,7 @@ func (c CLILoginConfig) loadVaultClient(runtime apiruntime.Config, primary porta
 	return client, nil
 }
 
-func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, trust portalTLSProfile, revisions bool, revisionRoots *x509.CertPool, create cliSessionFactory) (*cliportal.Handler, func() error, error) {
+func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, trust portalTLSProfile, newHandler cliHandlerFactory, create cliSessionFactory) (*cliportal.Handler, func() error, error) {
 	config := cliportal.SessionConfig{
 		PortalOrigin: p.Origin, APIOrigins: []string{apiOrigin}, AllowedACRs: p.AllowedACRs,
 	}
@@ -196,12 +194,7 @@ func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, trust 
 	if err != nil {
 		return nil, nil, err
 	}
-	var handler *cliportal.Handler
-	if revisions {
-		handler, err = cliportal.NewHandler(p.Origin, sessions, backend, apiOrigin, revisionRoots)
-	} else {
-		handler, err = cliportal.NewLoginHandler(p.Origin, sessions, backend)
-	}
+	handler, err := newHandler(p.Origin, sessions, backend)
 	if err != nil {
 		return nil, nil, errors.Join(err, backend.Close())
 	}

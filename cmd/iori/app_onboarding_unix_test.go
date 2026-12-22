@@ -92,7 +92,7 @@ func TestAppOnboardingThroughAttachedAdmin(t *testing.T) {
 	}
 	const choose = "context use --project project/" + adminProjectFixtureID + "\n"
 	const base = "app create --name api --env-name staging "
-	const preview = base + "--plan -o json\n"
+	const preview = "create app --name api --env-name staging --plan -o json\n"
 	const importImage = "image import --source " + fixtureImportSource + "\n"
 	var confirm, selectApp, apply string
 	script := firstApplyScript{steps: []func() string{
@@ -113,14 +113,14 @@ func TestAppOnboardingThroughAttachedAdmin(t *testing.T) {
 			}
 			confirm = planned.Confirm + "\n"
 			assertOutput("iori.image_publisher", "")
-			return strings.Replace(confirm, "staging", "other", 1)
+			return strings.NewReplacer("staging", "other", "app create", "create app").Replace(confirm)
 		},
 		func() string {
 			assertOutput("", "confirmation differs")
 			if count("grant") != 0 || count("reserve") != 0 {
 				t.Fatal("a changed name used an old confirmation")
 			}
-			return confirm
+			return strings.Replace(confirm, "app create", "create app", 1)
 		},
 		func() string {
 			assertOutput("", "project owner or administrator")

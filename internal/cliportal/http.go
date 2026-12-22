@@ -25,10 +25,11 @@ const (
 )
 
 type Handler struct {
-	origin    string
-	sessions  *SessionStore
-	kaname    Backend
-	revisions *ioriclient.Client
+	origin        string
+	sessions      *SessionStore
+	kaname        Backend
+	revisions     *ioriclient.Client
+	embeddedReads bool
 }
 
 type kanameBrowserLogin interface {
@@ -98,8 +99,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, ErrInvalidSessionRequest)
 		return
 	}
-	if h.servesRevisionPath(r.URL.Path) {
-		h.serveRevision(w, r)
+	if h.servesBrowserPath(r.URL.Path) {
+		h.serveBrowser(w, r)
 		return
 	}
 	if r.URL.Path == sessionsPath && r.Method == http.MethodPost {
@@ -133,10 +134,6 @@ func requestHTTPSOrigin(r *http.Request) string {
 		return ""
 	}
 	return origin
-}
-
-func (h *Handler) servesRevisionPath(path string) bool {
-	return h.revisions != nil && (path == revisionScriptPath || strings.HasPrefix(path, "/environments/"))
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
@@ -223,7 +220,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		if query.Get("error") == "insufficient_user_authentication" {
 			if revision {
-				http.Error(w, "Raise your authentication level in Kaname and reopen the revision link.", http.StatusUnauthorized)
+				http.Error(w, "Raise your authentication level in Kaname and reopen the Iori page.", http.StatusUnauthorized)
 				return
 			}
 			http.Error(w, "Raise your authentication level in Kaname and start a new Iori CLI sign-in.", http.StatusUnauthorized)
@@ -239,7 +236,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		failure := backendError(err)
 		if errors.Is(failure, ErrSessionUnavailable) {
 			if revision {
-				http.Error(w, "Sign-in authority unavailable. Reopen the revision link to try again.", http.StatusServiceUnavailable)
+				http.Error(w, "Sign-in authority unavailable. Reopen the Iori page to try again.", http.StatusServiceUnavailable)
 				return
 			}
 			http.Error(w, "CLI sign-in authority unavailable. Stop the waiting CLI command and run iori auth login again with the same options.", http.StatusServiceUnavailable)

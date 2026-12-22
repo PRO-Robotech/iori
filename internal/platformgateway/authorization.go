@@ -64,6 +64,20 @@ func authorizationTargetFor(ctx context.Context, route Route, r *http.Request) a
 	}
 }
 
+// Both the network gateway and the embedded console bind the decision to
+// the exact request that will reach the public handler.
+func authorizeRequest(ctx context.Context, policy Authorizer, route Route, r *http.Request) (Authorization, error) {
+	target := authorizationTargetFor(ctx, route, r)
+	admission, err := policy.Authorize(ctx, route, r)
+	if err != nil {
+		return Authorization{}, err
+	}
+	if !admission.admits(target) || r.URL == nil || target != authorizationTargetFor(ctx, route, r) {
+		return Authorization{}, ErrForbidden
+	}
+	return admission, nil
+}
+
 func (a Authorization) confirmed() (confirmedAuthorization, bool) {
 	now := time.Now()
 	if a.outcome != permissionConfirmed || a.target.requestID == "" || a.grant.subjectID == "" ||

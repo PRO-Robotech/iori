@@ -390,3 +390,75 @@ func sessionPostgresCluster(t *testing.T) (*pgxpool.Pool, func(name, role string
 	}
 	return cluster, open
 }
+
+func TestPostgresConsoleBoundToViewerAcrossReplicas(t *testing.T) {
+	_, first, second := sessionPostgresFixture(t)
+	wal := &cliSessionFixtureWAL{}
+	replica := func(pool *pgxpool.Pool) *SessionStore {
+		t.Helper()
+		sessions, err := NewPostgresSessionStore(pool, wal, SessionConfig{
+			PortalOrigin: revisionTestOrigin, APIOrigins: []string{revisionTestOrigin}, AllowedACRs: []string{"1"},
+		}, PostgresSessionBinding{
+			InstallationID: "test-iori", Issuer: "https://kaname.test", Audience: "iori", ClientID: "portal",
+		}, "v1", map[string][]byte{"v1": bytes.Repeat([]byte{7}, 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sessions
+	}
+	ctx := t.Context()
+	browser := newSessionToken()
+	const project = "/console/projects/prj-test"
+	const application = "/console/applications/iap-00000000000000001"
+	a, b := replica(first), replica(second)
+	login := func(subject string) {
+		t.Helper()
+		state, err := a.startRevisionSession(ctx, project, "192.0.2.1", browser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := b.claimOAuth(ctx, state.OAuthState, browser)
+		if err != nil || attempt.revisionURL != project {
+			t.Fatal("the other replica lost the console return path", err)
+		}
+		identity := SessionIdentity{SubjectID: "user:" + subject, ClientID: "portal", Audience: "iori", AccountID: "acc-test", ACR: "1"}
+		if err := b.authenticate(ctx, attempt, SessionCredential{
+			AccessToken: "synthetic-console-" + subject, Identity: identity, ExpiresAt: time.Now().Add(time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	login("qa")
+	proof, err := a.viewRevision(ctx, browser, project)
+	if err != nil || proof == "" {
+		t.Fatal("no catalog proof after login", err)
+	}
+	restarted := replica(first)
+	if _, err := restarted.readRevisionCredential(ctx, browser, application, proof); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatal("project proof was valid on an application")
+	}
+	appProof, err := restarted.viewRevision(ctx, browser, application)
+	if err != nil || appProof == "" {
+		t.Fatal("no application proof", err)
+	}
+	if credential, err := b.readRevisionCredential(ctx, browser, application, appProof); err != nil || credential.Identity.SubjectID != "user:qa" {
+		t.Fatal("viewer did not survive restart", err)
+	}
+	wal.denied.Store(true)
+	if _, err := a.readRevisionCredential(ctx, browser, application, appProof); !errors.Is(err, ErrSessionUnavailable) {
+		t.Fatal("read remained available without its database contract", err)
+	}
+	wal.denied.Store(false)
+	login("other")
+	if _, err := restarted.readRevisionCredential(ctx, browser, project, proof); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatal("prior proof survived a change of viewer", err)
+	}
+	restarted.closeRevisionSession(ctx, browser, application, appProof)
+	current, err := b.viewRevision(ctx, browser, project)
+	if err != nil || current == "" {
+		t.Fatal("a stale tab dropped the new session", err)
+	}
+	if credential, err := a.readRevisionCredential(ctx, browser, project, current); err != nil || credential.Identity.SubjectID != "user:other" {
+		t.Fatal("fresh proof did not bind the new viewer", err)
+	}
+}

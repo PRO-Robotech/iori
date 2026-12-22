@@ -25,6 +25,36 @@ const (
 	reservationEnv     = "ien-0123456789abcdefg"
 )
 
+func TestCreateHelpAndInvalidArguments(t *testing.T) {
+	for _, tc := range []struct{ line, usage string }{
+		{"create --help", "create app --name"},
+		{"help create", "create env --app"},
+		{"create app -h", "create app --name"},
+		{"help create app", "create app --project"},
+		{"create env --help", "create env --app"},
+	} {
+		var out, diag bytes.Buffer
+		if code := run(t.Context(), strings.Fields(tc.line), &out, &diag); code != 0 ||
+			diag.Len() != 0 || !strings.Contains(out.String(), "iori "+tc.usage) {
+			t.Errorf("%q exited %d, stdout %q, stderr %q", tc.line, code, &out, &diag)
+		}
+	}
+	for _, line := range []string{
+		"create role hidden-value", "create project --name hidden-value",
+		"create app --project project/ --name hidden-value",
+		"create env --app app/ --name hidden-value",
+		"create env --app app/" + reservationApp + " --confirm-grant hidden-value",
+		"create app --name api --env-name staging --confirm-grant hidden-value",
+		"create app --project " + reservationProject + " --plan",
+	} {
+		var out, diag bytes.Buffer
+		if code := run(t.Context(), strings.Fields(line), &out, &diag); code != 2 ||
+			out.Len() != 0 || diag.Len() == 0 || strings.Contains(diag.String(), "hidden-value") {
+			t.Errorf("%q exited %d, stdout %q, stderr %q", line, code, &out, &diag)
+		}
+	}
+}
+
 func TestRegistrationCLIReservesAndResumes(t *testing.T) {
 	for _, tc := range []struct {
 		kind, path, body string
@@ -41,6 +71,14 @@ func TestRegistrationCLIReservesAndResumes(t *testing.T) {
 		{
 			"app", "/iori/v1/applications", `{"projectId":"` + reservationProject + `"}`,
 			[]string{"app", "create", "--project", reservationProject},
+		},
+		{
+			"app", "/iori/v1/applications", `{"initialEnvironmentName":"prod","name":"web","projectId":"` + reservationProject + `"}`,
+			[]string{"create", "app", "--project", "project/" + reservationProject, "--name", "web", "--env-name", "prod"},
+		},
+		{
+			"env", "/iori/v1/environments", `{"applicationId":"` + reservationApp + `","name":"staging"}`,
+			[]string{"create", "env", "--app", "app/" + reservationApp, "--name", "staging"},
 		},
 	} {
 		t.Run(strings.Join(tc.args, "_"), func(t *testing.T) {

@@ -96,7 +96,13 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	}
 	defer clear(client.secret)
 	profile := CLILoginProfile{Origin: cfg.Origin, AllowedACRs: cfg.AllowedACRs, Kaname: cfg.Kaname}
-	handler, closePortal, err := profile.open(cfg.APIOrigin, client, portalTLSProfile{oauthPeer: portalOAuthGateway}, !cfg.LoginOnly, apiRoots, nil)
+	newHandler := cliportal.NewLoginHandler
+	if !cfg.LoginOnly {
+		newHandler = func(origin string, sessions *cliportal.SessionStore, backend cliportal.Backend) (*cliportal.Handler, error) {
+			return cliportal.NewHandler(origin, sessions, backend, cfg.APIOrigin, apiRoots)
+		}
+	}
+	handler, closePortal, err := profile.open(cfg.APIOrigin, client, portalTLSProfile{oauthPeer: portalOAuthGateway}, newHandler, nil)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -332,6 +332,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(listener["address"], ":11443")
         self.assertEqual(docs["Service", "iori-api-projection"]["spec"]["ports"], [
             {"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"},
+            {"name": "acl-projection", "port": 11444, "targetPort": "acl-projection", "protocol": "TCP"},
         ])
         server = docs["Certificate", "tls-iori-api-server"]["spec"]
         self.assertIn("iori-api-projection.prt-iori.svc.cluster.local", server["dnsNames"])
@@ -350,6 +351,10 @@ class BaoInstallTests(CNPGMutualTLS):
                       "app.kubernetes.io/instance": entry["podInstance"],
                   }}} for entry in (readback, plan, scoped_profile)]
         self.assertCountEqual(projection["from"], base_projection["from"] + peers)
+        acl_ingress, = [rule for rule in ingress if rule["ports"] == [{"port": 11444, "protocol": "TCP"}]]
+        acl_labels = docs["Deployment", "iori-acl-controller"]["spec"]["selector"]["matchLabels"]
+        self.assertEqual(acl_labels["app.kubernetes.io/name"], "iori-acl-controller")
+        self.assertEqual(acl_ingress["from"], [{"podSelector": {"matchLabels": acl_labels}}])
 
         api_pod = pod(docs, "Deployment", "iori-api")
         volumes = {volume["name"]: volume for volume in api_pod["volumes"]}
@@ -1085,12 +1090,17 @@ class BaoInstallTests(CNPGMutualTLS):
             "ports": [{"port": 8025, "protocol": "TCP"}],
         })
         rendered = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertIs(rendered["cliLogin"]["consoleEnabled"], True)
+        self.assertNotIn("revisionApiCaFile", rendered["cliLogin"])
         self.assertEqual(rendered["runtime"]["workloadEnrollment"]["clusterId"], "iori-kind")
         login = rendered["cliLogin"]["registration"]["kaname"]
         self.assertEqual(login["clientIdFile"], "/var/run/iori/api-oauth-registration/client-id")
         self.assertEqual(login["enrollmentReceipt"], "/var/run/iori/api-oauth-registration-receipt/client-id")
-        self.assertEqual([c["name"] for c in pod(docs, "Deployment", "iori-api")["initContainers"]],
-                         ["openbao-agent", "iori-migrate"])
+        api = pod(docs, "Deployment", "iori-api")
+        self.assertEqual([c["name"] for c in api["initContainers"]], ["openbao-agent", "iori-migrate"])
+        api_material_sources = volumes(api)["material"]["projected"]["sources"]
+        self.assertNotIn("trust-public-gateway", [source.get("configMap", {}).get("name")
+                                                  for source in api_material_sources])
         self.assertNotIn(("BackendTLSPolicy", "iori-registration-login"), docs)
         self.assertFalse(any("registration" in name and kind in {"Deployment", "StatefulSet", "Pod"} for kind, name in docs))
         self.assertFalse(any(kind == "Gateway" and name != "internal-gw" for kind, name in docs))
@@ -1234,8 +1244,17 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertIn({"configMap": {"name": "trust-openbao-root",
                                      "items": [{"key": "ca.crt", "path": "managed-https-route-ca.crt"}]}},
                       volumes(assignment)["material"]["projected"]["sources"])
-        self.assertEqual(sum(len(docs[kind, NATIVE_SERVICE]["webhooks"]) for kind in
-                             ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")), 6)
+        # This profile has managed HTTPS and no native Job signing. Check each
+        # path so a missing CertificateRequest guard cannot be hidden by a duplicate.
+        expected = [(name, "/validate/" + name) for name in (
+            "native-create", "native-update", "managed-https-create", "managed-https-request",
+            "native-material-create",
+        )] + [("native-pod", "/validate")]
+        for kind, endpoints in (("ValidatingWebhookConfiguration", expected),
+                                ("MutatingWebhookConfiguration", [("native-pod", "/mutate")])):
+            actual = [(hook["name"], hook["clientConfig"]["service"]["path"])
+                      for hook in docs[kind, NATIVE_SERVICE]["webhooks"]]
+            self.assertCountEqual(actual, [(name + ".iori.pro-robotech.io", path) for name, path in endpoints])
         embedded = account["owners"][0]["embeddedWorkload"]
         api_profile = json.loads(public_api["data"]["config.json"])["vaultProjectionAuthority"]["nativeWorkloads"]
         self.assertEqual(embedded["localPlan"]["preparation"]["profileDigest"], api_profile["profileDigest"])

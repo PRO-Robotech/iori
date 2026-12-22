@@ -11,7 +11,10 @@ import (
 )
 
 const contextSelectionFlags = "--account --app --project"
-const appCreationFlags = "--confirm-grant --env-name --name --plan --project --reserve-only --timeout"
+const appCreationFlags = "--confirm-grant --env-name --intent-file --name --output --plan --project --reserve-only --timeout -o"
+const envCreationFlags = "--app --intent-file --name --output --reserve-only -o"
+const eventFlags = "--env --for --output --page-size --page-token -o"
+const creationSwitches = "--plan --reserve-only"
 const imageImportFlags = "--app --example --source"
 const notesRenderStages = "application migration order"
 const notesRenderFlags = "--config --config-version --database-env --image --out-file --output --secret --secret-version --stage -o"
@@ -24,7 +27,7 @@ const adminWebCheckFlags = "--component --env --expect-marker --note-ref --notes
 // The local shell and the attached console share the application vocabulary.
 func completionWords(attached bool) map[string]string {
 	words := map[string]string{
-		"":          "account app apply audit auth config context copy database delete deploy describe env get grant help image logs member operation project promote resume rollback secret spec start status stop top version wait",
+		"":          "account app apply audit auth config context copy create database delete deploy describe env events get grant help image logs member operation project promote resume rollback secret spec start status stop top version wait",
 		"account":   "create status",
 		"app":       "create list",
 		"audit":     "list",
@@ -32,6 +35,7 @@ func completionWords(attached bool) map[string]string {
 		"config":    "confirm-registration create delete get list update",
 		"context":   "clear current use",
 		"copy":      "app env",
+		"create":    "app env",
 		"database":  "migration",
 		"describe":  "app database env",
 		"env":       "assign create list",
@@ -79,7 +83,9 @@ func consoleCompletion(line string) (string, string) {
 	prefix = strings.TrimLeft(prefix, " \t")
 	words := completionWords(true)[verb]
 	subcommand, tail, hasTail := strings.Cut(prefix, " ")
-	if hasTail {
+	if verb == "events" {
+		words, prefix = resourceFlagCompletion(prefix, eventFlags, "")
+	} else if hasTail {
 		prefix = strings.TrimLeft(tail, " \t")
 		switch verb + " " + subcommand {
 		case "web check":
@@ -94,8 +100,14 @@ func consoleCompletion(line string) (string, string) {
 			}
 		case "context use":
 			words = contextSelectionFlags
-		case "app create":
-			words = appCreationFlags
+		case "app create", "create app":
+			words, prefix = resourceFlagCompletion(prefix, appCreationFlags, creationSwitches)
+		case "env create", "create env":
+			words, prefix = resourceFlagCompletion(prefix, envCreationFlags, creationSwitches)
+		case "get events":
+			words, prefix = resourceFlagCompletion(prefix, eventFlags, "")
+		case "help create":
+			words = "app env"
 		case "database migration":
 			words = databaseMigrationActions
 			if action, tail, found := strings.Cut(prefix, " "); found {
@@ -151,6 +163,32 @@ func consoleCompletion(line string) (string, string) {
 	return "", strings.Join(matches, "  ")
 }
 
+func resourceFlagCompletion(tail, flags, switches string) (string, string) {
+	fields := strings.Fields(tail)
+	if len(fields) == 0 || strings.HasSuffix(tail, " ") || strings.HasSuffix(tail, "\t") {
+		fields = append(fields, "")
+	}
+	prefix := fields[len(fields)-1]
+	known := strings.Fields(flags)
+	boolean := strings.Fields(switches)
+	var needsValue bool
+	for _, word := range fields[:len(fields)-1] {
+		if needsValue {
+			needsValue = false
+			continue
+		}
+		name, _, inline := strings.Cut(word, "=")
+		if !slices.Contains(known, name) {
+			return "", prefix
+		}
+		needsValue = !inline && !slices.Contains(boolean, name)
+	}
+	if needsValue {
+		return "", prefix
+	}
+	return flags, prefix
+}
+
 func notesRenderCompletion(tail string) (string, string) {
 	fields := strings.Fields(tail)
 	if len(fields) == 0 || strings.HasSuffix(tail, " ") || strings.HasSuffix(tail, "\t") {
@@ -204,9 +242,29 @@ func runCompletion(args []string, stdout, stderr io.Writer) int {
 	var script strings.Builder
 	script.WriteString(`# Bash completion for Iori
 _iori_complete() {
-    local cur="${COMP_WORDS[COMP_CWORD]}" word choices='' previous='' i
+    local cur="${COMP_WORDS[COMP_CWORD]}" word choices='' previous='' flags='' switches='' start=0 i
     COMPREPLY=()
-    if (( COMP_CWORD >= 5 )) && [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* ]]; then
+    case "${COMP_WORDS[1]-}:${COMP_WORDS[2]-}" in
+        events:*) flags='` + eventFlags + ` --profile'; start=2 ;;
+        get:events) flags='` + eventFlags + ` --profile'; start=3 ;;
+        app:create|create:app) flags='` + appCreationFlags + ` --profile'; switches='` + creationSwitches + `'; start=3 ;;
+        env:create|create:env) flags='` + envCreationFlags + ` --profile'; switches='--reserve-only'; start=3 ;;
+    esac
+    if (( start > 0 && COMP_CWORD >= start )); then
+        for (( i = start; i < COMP_CWORD; i++ )); do
+            word="${COMP_WORDS[i]}"
+            if [[ -n $previous ]]; then
+                previous=''
+            elif [[ " $flags " != *" ${word%%=*} "* ]]; then
+                return 0
+            elif [[ $word != *=* && " $switches " != *" $word "* ]]; then
+                previous="$word"
+            fi
+        done
+        if [[ -z $previous ]]; then
+            choices="$flags"
+        fi
+    elif (( COMP_CWORD >= 5 )) && [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render && ${COMP_WORDS[3]} == notes && ${COMP_WORDS[4]} == env/* ]]; then
         for (( i = 5; i < COMP_CWORD; i++ )); do
             word="${COMP_WORDS[i]}"
             if [[ -n $previous ]]; then
@@ -232,8 +290,8 @@ _iori_complete() {
 	script.WriteString(`           esac ;;
         3) if [[ ${COMP_WORDS[1]} == context && ${COMP_WORDS[2]} == use ]]; then
                choices='` + contextSelectionFlags + `'
-           elif [[ ${COMP_WORDS[1]} == app && ${COMP_WORDS[2]} == create ]]; then
-               choices='` + appCreationFlags + `'
+           elif [[ ${COMP_WORDS[1]} == help && ${COMP_WORDS[2]} == create ]]; then
+               choices='` + words["create"] + `'
            elif [[ ${COMP_WORDS[1]} == database && ${COMP_WORDS[2]} == migration ]]; then
                choices='` + databaseMigrationActions + `'
            elif [[ ${COMP_WORDS[1]} == image && ${COMP_WORDS[2]} == import ]]; then

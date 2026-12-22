@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/cliportal/portalroute"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
@@ -43,7 +44,13 @@ func Match(hosts Hosts, r *http.Request) (Route, bool) {
 	}
 	switch r.Host {
 	case hosts.Primary:
-		return matchGroups(r, ioriAPI, cliLogin, revisionPortal)
+		if page, ok := portalroute.Match(r.Method, r.URL.Path); ok {
+			if r.URL.ForceQuery || r.URL.RawQuery != "" {
+				return Route{}, false
+			}
+			return Route{Backend: Iori, Name: page.Name}, true
+		}
+		return matchGroups(r, ioriAPI, cliLogin)
 	case hosts.Registration, hosts.Vault:
 		return matchGroups(r, cliLogin)
 	case hosts.Kaname:
@@ -109,7 +116,6 @@ const (
 
 	cliSessions = "/cli/v1/sessions"
 	cliSession  = cliSessions + "/" + loginSessionToken
-	revision    = "/environments/ien-" + resourceIDSuffix + "/revisions/" + positiveRevision
 
 	kanameAuth      = "/iam/v1/auth/"
 	serviceAccounts = "/iam/v1/serviceAccounts"
@@ -186,14 +192,6 @@ var cliLogin = routeGroup{backend: Iori, rules: []routeRule{
 	pattern(http.MethodPost, cliSession+":approve", "CLILogin_ApproveSession"),
 	pattern(http.MethodPost, cliSession+":redeem", "CLILogin_RedeemSession"),
 	exact(http.MethodGet, "/cli/v1/oauth/callback", "CLILogin_OAuthCallback"),
-}}
-
-// The revision portal performs its own browser ceremony on the primary host.
-var revisionPortal = routeGroup{backend: Iori, rules: []routeRule{
-	exact(http.MethodGet, "/assets/revision.js", "RevisionPortal_Script"),
-	pattern(http.MethodGet, revision, "RevisionPortal_View"),
-	pattern(http.MethodPost, revision, "RevisionPortal_StartSignIn"),
-	pattern(http.MethodGet, revision+"/status", "RevisionPortal_Status"),
 }}
 
 // Static pages and scripts in auth-edge.yaml are served inline by Envoy.

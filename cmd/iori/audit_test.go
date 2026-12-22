@@ -169,11 +169,22 @@ func TestGetEventsUsesTheExistingAuditPageAndOutput(t *testing.T) {
 		}
 	}
 	eventJSON, hints := read(append(scoped, "-o", "json")...)
+	for _, tc := range []struct{ format, output string }{
+		{"table", table},
+		{"wide", wide},
+		{"json", eventJSON},
+	} {
+		oldOutput, oldDiagnostics := read(append(scoped, "-o", tc.format)...)
+		newOutput, newDiagnostics := read(append(scoped[1:], "-o", tc.format)...)
+		if newOutput != tc.output || newOutput != oldOutput || newDiagnostics != oldDiagnostics {
+			t.Fatalf("events changed %s output or diagnostics", tc.format)
+		}
+	}
 	auditJSON, auditHints := read("audit", "list", "--env", auditTestEnv, "--page-size", "1")
 	if eventJSON != auditJSON || hints != "" || auditHints != "" || !strings.Contains(eventJSON, cursor) {
 		t.Fatal("get events changed the existing audit JSON response and pagination")
 	}
-	empty, hints := read("get", "events", "--env", auditTestEnv, "--page-size", "1", "--page-token", cursor, "-o", "json")
+	empty, hints := read("events", "--env", auditTestEnv, "--page-size", "1", "--page-token", cursor, "-o", "json")
 	if empty != "{\"auditEvents\":[]}\n" || hints != "" {
 		t.Fatalf("unexpected final audit page %q with hints %q", empty, hints)
 	}
@@ -197,28 +208,41 @@ func TestGetEventsRequiresOneEnvironmentAndPreservesAccessDenials(t *testing.T) 
 		"get events --env " + auditTestEnv + " --watch", "get apps --for env/" + auditTestEnv,
 		"describe env/" + auditTestEnv + " --for env/" + auditTestEnv,
 	} {
-		var out, diag bytes.Buffer
-		if exit := run(t.Context(), strings.Fields(invalid), &out, &diag); exit != 2 || out.Len() != 0 ||
-			diag.Len() == 0 || calls.Load() != 0 {
-			t.Fatalf("invalid get events arguments reached a request, exit=%d", exit)
+		forms := []string{invalid}
+		if alias, ok := strings.CutPrefix(invalid, "get events"); ok {
+			forms = append(forms, "events"+alias)
+		}
+		for _, form := range forms {
+			var out, diag bytes.Buffer
+			if exit := run(t.Context(), strings.Fields(form), &out, &diag); exit != 2 || out.Len() != 0 ||
+				diag.Len() == 0 || calls.Load() != 0 {
+				t.Fatalf("invalid command %q reached a request, exit=%d", form, exit)
+			}
 		}
 	}
-	var out, diag bytes.Buffer
-	if exit := run(t.Context(), []string{"get", "events", "--for", "env/" + auditTestEnv}, &out, &diag); exit != 4 ||
-		out.Len() != 0 || !strings.Contains(diag.String(), "FORBIDDEN_ACTION") ||
-		strings.Contains(diag.String(), "private audit refusal") || calls.Load() != 1 {
-		t.Fatal("get events did not preserve the server's audit access denial")
+	for _, verb := range []string{"get events", "events"} {
+		var out, diag bytes.Buffer
+		if exit := run(t.Context(), strings.Fields(verb+" --for env/"+auditTestEnv), &out, &diag); exit != 4 ||
+			out.Len() != 0 || !strings.Contains(diag.String(), "FORBIDDEN_ACTION") ||
+			strings.Contains(diag.String(), "private audit refusal") {
+			t.Fatalf("%s did not preserve the server's audit access denial", verb)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("wanted two denied reads, got %d requests", calls.Load())
 	}
 }
 
 func TestGetEventsHelpInBothModes(t *testing.T) {
 	for _, mode := range []helpMode{localHelp, attachedConsoleHelp} {
-		var out, diag bytes.Buffer
-		if exit := runStandardCommand(t.Context(), []string{"get", "events", "--help"}, mode, &out, &diag); exit != 0 ||
-			diag.Len() != 0 || !strings.Contains(out.String(), "get events --for env/ENV_ID -o wide") ||
-			!strings.Contains(out.String(), "--page-token TOKEN") || !strings.Contains(out.String(), "readAudit") ||
-			strings.Contains(out.String(), "-o name") || strings.Contains(out.String(), "iori get events") != (mode == localHelp) {
-			t.Fatalf("incorrect event help in mode %v, stdout=%q stderr=%q", mode, &out, &diag)
+		for _, line := range []string{"get events --help", "events --help", "events -h"} {
+			var out, diag bytes.Buffer
+			if exit := runStandardCommand(t.Context(), strings.Fields(line), mode, &out, &diag); exit != 0 ||
+				diag.Len() != 0 || !strings.Contains(out.String(), "get events --for env/ENV_ID -o wide") ||
+				!strings.Contains(out.String(), "--page-token TOKEN") || !strings.Contains(out.String(), "readAudit") ||
+				strings.Contains(out.String(), "-o name") || strings.Contains(out.String(), "iori events") != (mode == localHelp) {
+				t.Fatalf("incorrect %q in mode %v, stdout=%q stderr=%q", line, mode, &out, &diag)
+			}
 		}
 	}
 }

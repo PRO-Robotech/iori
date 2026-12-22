@@ -245,7 +245,7 @@ func TestRevisionLinkReadsWithCurrentRecipientAccess(t *testing.T) {
 	}
 	preview := firstPage.Body.String()
 	unknown := request(qa, http.MethodGet, strings.Replace(revisionTestPath, revisionTestEnv, "ien-00000000000000002", 1), "", http.StatusOK).Body.String()
-	if preview != unknown || !strings.Contains(preview, "Sign in") || calls.Load() != 0 {
+	if preview != unknown || !strings.Contains(preview, "Войти через Kaname") || calls.Load() != 0 {
 		t.Fatal("public preview distinguished existence or made an upstream request")
 	}
 	request(qa, http.MethodGet, revisionTestPath+"?revision=8", "", http.StatusBadRequest)

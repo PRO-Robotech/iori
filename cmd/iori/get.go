@@ -121,6 +121,9 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	singleStringFlag(flags, "for", &eventTarget)
 	catalogFlags(flags, &cmd.catalogPage)
 	argsOnly, err := flags.parseArgs(args, true)
+	if commandName == "events" {
+		argsOnly = append([]string{"events"}, argsOnly...)
+	}
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) && len(argsOnly) > 0 {
 			cmd.getHelpTopic = argsOnly[0]
@@ -187,7 +190,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		}
 		cmd.observability = observation
 	}
-	if eventTarget != "" && (commandName != "get" || kind != "events") {
+	if eventTarget != "" && (commandName == "describe" || kind != "events") {
 		return cmd, flags.argumentError("use --for only with iori get events")
 	}
 	if commandName == "describe" {
@@ -272,7 +275,11 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		return cmd, errors.New(revisionUsage)
 	}
 	if kind == "events" {
-		const eventUsage = "use iori get events --for env/ENV_ID or iori get events --env ENV_ID"
+		eventCommand := "iori get events"
+		if commandName == "events" {
+			eventCommand = "iori events"
+		}
+		eventUsage := "use " + eventCommand + " --for env/ENV_ID or " + eventCommand + " --env ENV_ID"
 		if len(argsOnly) != 1 || suppliedAccount || suppliedProject || suppliedApp || envFlags > 1 ||
 			(eventTarget != "" && suppliedEnv) {
 			return cmd, errors.New(eventUsage)

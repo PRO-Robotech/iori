@@ -83,7 +83,7 @@
   {{- $public = dict "workload.pem" $fed.publicKeyPem -}}
   {{- $trust := .Values.api.materialFiles -}}
   {{- if .Values.api.baoCertificates.enabled -}}
-    {{- $trust = include "iori.apiBaoTrust" . | fromJson -}}
+    {{- $trust = include "iori.baoTrustFiles" (dict "root" . "files" $publicCAs "component" "admin") | fromJson -}}
   {{- end -}}
   {{- range $key := list "public-gateway-ca.crt" "kaname-ca.crt" -}}
     {{- $pem := get $trust $key -}}

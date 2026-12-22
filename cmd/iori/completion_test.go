@@ -86,6 +86,12 @@ func TestConsoleCompletion(t *testing.T) {
 		{"get project/hidden", "", ""}, {"member invite --email=hidden", "", ""},
 		{"context use --ap", "p ", ""}, {"context use --app hidden", "", ""},
 		{"app create --pla", "n ", ""}, {"image import --sou", "rce ", ""},
+		{"cre", "ate ", ""}, {"create a", "pp ", ""}, {"help create e", "nv ", ""},
+		{"create app --name api --pla", "n ", ""}, {"create env --ap", "p ", ""},
+		{"create app --confirm-grant private", "", ""}, {"create env --app ", "", ""},
+		{"even", "ts ", ""}, {"events --fo", "r ", ""}, {"get events --fo", "r ", ""},
+		{"events --for env/staging --page-s", "ize ", ""}, {"events --page-token private", "", ""},
+		{"events --prof", "", ""},
 		{"image import --ex", "ample ", ""}, {"image import --example n", "otes ", ""},
 		{"image import --example other", "", ""},
 		{"image import --source hidden", "", ""},
@@ -145,6 +151,19 @@ check "bash" completion b
 check "attach" admin att
 check "--app" context use --ap
 check "--plan" app create --pla
+check "create" cre
+check "app" create a
+check "env" help create e
+check "--plan" create app --name api --pla
+check "--app" create env --ap
+check "" create app --confirm-grant private
+check "" create env --app ''
+check "events" even
+check "--for" events --fo
+check "--for" get events --fo
+check "--page-size" events --for env/staging --page-s
+check "" events --page-token private
+check "--profile" events --prof
 check "--source" image import --sou
 check "--example" image import --ex
 check "notes" image import --example n

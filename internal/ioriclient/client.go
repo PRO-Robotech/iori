@@ -29,10 +29,12 @@ import (
 const (
 	defaultRequestTimeout    = 15 * time.Second
 	maxRequestBytes          = 256 << 10
-	maxResponseBytes         = 8 << 20
 	maxCABundleBytes         = 1 << 20
 	vaultAuthorizationHeader = wirejson.VaultAuthorizationHeader
 )
+
+// MaxResponseBytes is the SDK's JSON response limit, including for local reads.
+const MaxResponseBytes = 8 << 20
 
 var (
 	bearerToken   = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
@@ -78,8 +80,8 @@ type Client struct {
 	timeout               time.Duration
 	migrationTimeout      time.Duration
 	retryRateLimitedReads bool
-	reads                 *http.Transport
-	writes                *http.Transport
+	reads                 http.RoundTripper
+	writes                http.RoundTripper
 }
 
 // NormalizeOrigin приводит HTTPS origin профиля к единственной форме для сравнения.
@@ -229,8 +231,11 @@ func (c *Client) RequestTimeout() time.Duration {
 
 // CloseIdleConnections освобождает простаивающие соединения при завершении команды.
 func (c *Client) CloseIdleConnections() {
-	c.reads.CloseIdleConnections()
-	c.writes.CloseIdleConnections()
+	for _, exchange := range []http.RoundTripper{c.reads, c.writes} {
+		if transport, ok := exchange.(interface{ CloseIdleConnections() }); ok {
+			transport.CloseIdleConnections()
+		}
+	}
 }
 
 func (c *Client) do(
@@ -345,13 +350,13 @@ func (c *Client) doRequestWithPreference(
 		}
 		return nil, meta, protocolError("Iori returned a redirect")
 	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes+1))
 	if err != nil {
 		meta.Failure = ResponseBodyFailure
 		return nil, meta, transportError(err, mutation)
 	}
 	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if len(raw) > maxResponseBytes || mediaErr != nil || mediaType != "application/json" {
+	if len(raw) > MaxResponseBytes || mediaErr != nil || mediaType != "application/json" {
 		return nil, meta, unexpectedResponse(response.StatusCode, mutation)
 	}
 	if response.StatusCode != http.StatusOK {

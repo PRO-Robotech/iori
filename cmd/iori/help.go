@@ -70,6 +70,9 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			return 0
 		}
 	}
+	if len(args) > 0 && args[0] == "events" {
+		return showGetHelp("events", inside, stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "get" {
 		topic := ""
 		if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
@@ -110,7 +113,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 					prefix += " " + args[2]
 				}
 			}
-		case "profile", "auth", "context", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config":
+		case "profile", "auth", "context", "account", "member", "grant", "project", "app", "env", "create", "spec", "audit", "operation", "image", "secret", "config":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
 			}
@@ -158,6 +161,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		return 2
 	}
 	fmt.Fprintln(stdout, strings.Join(rows, "\n"))
+	prefix = canonicalCreationCommand(prefix)
 	switch prefix {
 	case "member", "member invite", "project create":
 		fmt.Fprintln(stdout, "Use an account ID or the account/ID printed by get accounts -o name.")

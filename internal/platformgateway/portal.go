@@ -1,0 +1,136 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package platformgateway
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+)
+
+// The SDK bounds page tokens to 2048 bytes, leaving room for other parameters.
+const maxPortalReadQueryBytes = 4 << 10
+
+// PortalReadDispatcher admits SDK reads from the embedded portal and calls the
+// public Iori API handler in process.
+type PortalReadDispatcher struct {
+	hosts  Hosts
+	policy *Policy
+	api    http.Handler
+}
+
+func NewPortalReadDispatcher(origin string, authority access.Authority, api http.Handler) (*PortalReadDispatcher, error) {
+	normalized, err := ioriclient.NormalizeOrigin(origin)
+	if err != nil || normalized != origin || authority == nil || api == nil {
+		return nil, errors.New("embedded portal reads require an exact HTTPS origin, public authority and API handler")
+	}
+	return &PortalReadDispatcher{
+		hosts: Hosts{Primary: strings.TrimPrefix(origin, "https://")}, policy: NewPolicy(authority, nil), api: api,
+	}, nil
+}
+
+func (d *PortalReadDispatcher) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r == nil {
+		return nil, ErrInvalidRequest
+	}
+	if r.Body != nil && r.Body != http.NoBody {
+		_ = r.Body.Close()
+		return nil, ErrInvalidRequest
+	}
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	if r.Method != http.MethodGet || r.URL == nil || r.URL.Scheme != "https" ||
+		r.URL.Host != d.hosts.Primary || r.Host != d.hosts.Primary || r.RequestURI != "" ||
+		r.URL.User != nil || r.URL.Opaque != "" || r.URL.RawPath != "" || r.URL.ForceQuery ||
+		r.URL.Fragment != "" || r.URL.RawFragment != "" || len(r.URL.RawQuery) > maxPortalReadQueryBytes ||
+		r.ContentLength != 0 || r.GetBody != nil || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
+		return nil, ErrInvalidRequest
+	}
+
+	uri := &url.URL{Path: r.URL.Path, RawQuery: r.URL.RawQuery}
+	forward := (&http.Request{
+		Method: http.MethodGet, URL: uri, Host: d.hosts.Primary, RequestURI: uri.RequestURI(),
+		Body: http.NoBody, Header: make(http.Header),
+	}).WithContext(r.Context())
+	route, ok := Match(d.hosts, forward)
+	if !ok || route.Backend != Iori || !route.Protected {
+		return nil, ErrNotFound
+	}
+	switch route.Name {
+	case "ApplicationService_List", "EnvironmentService_List", "EnvironmentService_ListSpecRevisions", "EnvironmentService_GetRevisionStatus":
+	default:
+		return nil, ErrNotFound
+	}
+	if _, err := url.ParseQuery(uri.RawQuery); err != nil {
+		return nil, ErrInvalidRequest
+	}
+
+	reply := &portalReadReply{header: make(http.Header)}
+	d.dispatch(reply, route, r, forward)
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	if reply.overflow || reply.code < 200 || reply.code > 599 {
+		return nil, ErrUnavailable
+	}
+	return &http.Response{
+		StatusCode: reply.code, Header: reply.committed, ContentLength: int64(reply.body.Len()),
+		Body: io.NopCloser(bytes.NewReader(reply.body.Bytes())),
+	}, nil
+}
+
+func (d *PortalReadDispatcher) dispatch(w http.ResponseWriter, route Route, original, forward *http.Request) {
+	headers, err := gatewayHeaders(route, original)
+	if err != nil {
+		writeGatewayFailure(w, route, err)
+		return
+	}
+	// The SDK sets both headers from the server-side credential and wire format.
+	copyHeaders(forward.Header, headers, "Accept", "Authorization")
+	ctx := access.WithTraceID(forward.Context(), rand.Text())
+	if _, err := authorizeRequest(ctx, d.policy, route, forward); err != nil {
+		writeGatewayFailure(w, route, err)
+		return
+	}
+	if ctx.Err() == nil {
+		d.api.ServeHTTP(w, forward)
+	}
+}
+
+type portalReadReply struct {
+	header, committed http.Header
+	body              bytes.Buffer
+	code              int
+	overflow          bool
+}
+
+func (w *portalReadReply) Header() http.Header { return w.header }
+
+func (w *portalReadReply) WriteHeader(code int) {
+	if w.code != 0 {
+		return
+	}
+	w.code = code
+	w.committed = make(http.Header)
+	copyHeaders(w.committed, w.header.Clone(), "Cache-Control", "Content-Type", "Retry-After", "WWW-Authenticate", "X-Request-Id")
+}
+
+func (w *portalReadReply) Write(data []byte) (int, error) {
+	if w.code == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overflow || len(data) > ioriclient.MaxResponseBytes-w.body.Len() {
+		w.overflow = true
+		return 0, ErrUnavailable
+	}
+	return w.body.Write(data)
+}

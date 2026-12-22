@@ -30,6 +30,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/metricsgrant"
+	"github.com/PRO-Robotech/iori/internal/platformgateway"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -95,16 +96,23 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("API requires a readiness probe and a metrics handler")
 	}
 	probes := newProbes(deps.CheckReadiness, deps.Metrics)
-	public, err := apihttp.NewObservedWithVaultCredential(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable || cfg.PublicLogin != nil,
+	api, err := apihttp.NewObservedWithVaultCredential(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable || cfg.PublicLogin != nil,
 		probes.accepting.Load, deps.PublicMetrics, deps.VaultCredentials)
 	if err != nil {
 		return nil, errors.New("could not register public API")
 	}
+	public := api
 	if cfg.ImagePipeline != nil {
 		public = cfg.ImagePipeline.Mount(public, probes.accepting.Load)
 	}
 	if cfg.PublicLogin != nil {
-		public = cfg.PublicLogin.Mount(public, probes.accepting.Load)
+		login, err := cfg.PublicLogin.WithLocalReads(func(origin string) (http.RoundTripper, error) {
+			return platformgateway.NewPortalReadDispatcher(origin, deps.PublicAuthority, api)
+		})
+		if err != nil {
+			return nil, err
+		}
+		public = login.Mount(public, probes.accepting.Load)
 	}
 	private, err := openPrivateListener(cfg, deps, probes.accepting.Load)
 	if err != nil {

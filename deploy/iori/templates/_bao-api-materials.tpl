@@ -23,23 +23,29 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "iori.apiBaoTrust" -}}
-{{- $authorities := include "iori.apiBaoAuthorities" . | mustFromJson -}}
-{{- $data := include "iori.baoTrustData" (dict "root" . "keys" (include "iori.caIssuerKeys" $authorities | fromJsonArray)) | mustFromJson -}}
+{{- define "iori.baoTrustFiles" -}}
+{{- $data := include "iori.baoTrustData" (dict "root" .root "keys" (values .files)) | mustFromJson -}}
 {{- $trust := dict -}}
-{{- range $path, $authority := $authorities -}}
-  {{- $key := printf "%s.ca.crt" $authority -}}
+{{- range $path, $key := .files -}}
   {{- $value := get $data $key -}}
   {{- if not (and (kindIs "string" $value) (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $value)) -}}
-    {{- fail (printf "API requires one public issuer certificate in bao-certificates-trust/%s" $key) -}}
+    {{- fail (printf "%s requires one public issuer certificate in bao-certificates-trust/%s" $.component $key) -}}
   {{- end -}}
   {{- $_ := set $trust $path $value -}}
 {{- end -}}
 {{- $trust | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.apiBaoTrust" -}}
+{{- $files := dict -}}
+{{- range $path, $authority := (include "iori.apiBaoAuthorities" . | mustFromJson) -}}
+  {{- $_ := set $files $path (printf "%s.ca.crt" $authority) -}}
+{{- end -}}
+{{- include "iori.baoTrustFiles" (dict "root" . "files" $files "component" "API") -}}
+{{- end -}}
+
 {{- define "iori.apiBaoAuthorities" -}}
-{{- $files := dict "kaname-ca.crt" "kaname-server" "public-gateway-ca.crt" "public-gateway"
+{{- $files := dict "kaname-ca.crt" "kaname-server"
          "backend-servers-ca.crt" "backend-servers" "candidate-client-ca.crt" "candidate-client"
          "controller-client-ca.crt" "controller-client" "maintenance-client-ca.crt" "operator-client"
          "workload-status-ca.crt" "backend-servers" -}}

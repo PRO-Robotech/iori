@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Iori · Приложения</title>
+  <link rel="stylesheet" href="/assets/console.css">
+  {{if eq .Scope "revisions"}}<script src="/assets/revision.js" defer></script>{{end}}
+  <script src="/assets/console.js" defer></script>
+</head>
+<body>
+<main data-view="{{.View}}" data-scope="{{.Scope}}" data-embedded="{{.Embedded}}">
+  <header><div class="wrap bar">
+    <a class="brand" {{if .Embedded}}href="/console" aria-label="Iori, к выбору ресурса"{{end}}>
+      <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><path d="M3 13 16 3l13 10v16h-8V17H11v12H3Z" fill="currentColor"/><path d="M14 20h4v9h-4z" fill="currentColor"/></svg>Iori
+    </a>
+    <span class="product">Консоль приложений</span>
+    <form id="signin" method="post"><button type="submit">{{if .View}}Сменить пользователя{{else}}Войти через Kaname{{end}}</button></form>
+  </div></header>
+  <div class="wrap content">
+    <nav aria-label="Навигация" id="crumbs" {{if not .Embedded}}hidden{{end}}></nav>
+    {{if .Scope}}
+    <div class="heading">
+      <h1>{{if eq .Scope "projects"}}Приложения{{else if eq .Scope "applications"}}Окружения{{else if eq .Scope "environments"}}История ревизий{{else}}Статус ревизии{{end}}</h1>
+      <button id="refresh" type="button" hidden>Обновить</button>
+    </div>
+    <p id="parent" hidden></p>
+    {{else}}
+    <section class="entry">
+      <h1>Открыть ресурс</h1>
+      <p>Начните с проекта или перейдите сразу к нужному приложению или окружению.</p>
+      <form id="open" autocomplete="off">
+        <label for="resource">Идентификатор</label>
+        <div class="fields">
+          <select aria-label="Тип ресурса" id="kind">
+            <option value="projects">Проект</option>
+            <option value="applications">Приложение</option>
+            <option value="environments">Окружение</option>
+          </select>
+          <input type="text" id="resource" required maxlength="140" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hint" placeholder="ID проекта">
+          <button type="submit" class="primary">Открыть <span aria-hidden="true">→</span></button>
+        </div>
+        <p id="hint">ID проекта можно получить у владельца или командой <code>iori get projects</code>.</p>
+      </form>
+    </section>
+    {{end}}
+    <p role="status" id="notice" aria-live="polite"></p>
+    <noscript>Для работы консоли включите JavaScript.</noscript>
+    <section id="results" hidden></section>
+    <div class="pager" id="pager" hidden>
+      <button id="previous" type="button">← Назад</button>
+      <span id="number"></span>
+      <button id="next" type="button">Далее →</button>
+    </div>
+  </div>
+</main>
+</body>
+</html>
