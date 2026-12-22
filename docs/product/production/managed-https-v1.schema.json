@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori v1 · ComponentSpec.managedHttps",
+  "description": "Предлагаемое поле web-компонента. Владелец, ServiceAccount, доступ к имени и несовместимость с route проверяются в контексте декларации. Имя здесь уже нормализовано в ASCII.",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "Частный HTTPS проекта",
+      "required": [
+        "issuer"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "issuer": {
+          "const": "project"
+        }
+      }
+    },
+    {
+      "title": "Публичный HTTPS через Let’s Encrypt",
+      "required": [
+        "issuer",
+        "hostname"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "issuer": {
+          "const": "letsencrypt"
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 253,
+          "pattern": "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+          "not": {
+            "pattern": "[^a-z0-9.-]"
+          }
+        }
+      }
+    }
+  ]
+}
