@@ -1,0 +1,219 @@
+{
+  "scope": "engineering-verification",
+  "date": "2026-12-22",
+  "productionReady": false,
+  "cleanKindAccepted": false,
+  "signedRelease": false,
+  "ownerUsabilityConfirmed": false,
+  "o05Run": false,
+  "source": "e67ff76b5689c4bd5b47fe7eea429c7f3a1635b3",
+  "tree": "586402fdd083bb9a395b1e19ea623ad184abfc62",
+  "publication": "c380779438577e071893f4425f2089ca244e6e6e",
+  "packageVersion": 86,
+  "platform": {
+    "architecture": "amd64",
+    "os": "linux"
+  },
+  "goVersion": "go1.26.12",
+  "archive": {
+    "sha256": "48878d665248a47835ef4815fb2bf9320b2a786198a3c5de5a2ced69f210948d",
+    "bytes": 290027432,
+    "localRebuilds": 2,
+    "components": 18,
+    "hashedFiles": 568,
+    "ociLayouts": 15
+  },
+  "sbom": {
+    "sha256": "570e2344efef10a117f9df492cea59447766b9ca7920a01f96b559821ef45a48",
+    "format": "SPDX",
+    "documents": 18,
+    "localRebuilds": 2
+  },
+  "runbook": {
+    "path": "docs/deployment/openbao-kind-v86.md",
+    "sha256": "1917b2ae53d1b2fd81a2790f0bed01694e28862ed13c192b011300a44422149e",
+    "helmInstallsChecked": 11
+  },
+  "charts": [
+    {
+      "release": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "archive": "iori-cert-manager-0.2.0.tgz",
+      "sha256": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f"
+    },
+    {
+      "release": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "archive": "iori-trust-manager-0.2.0.tgz",
+      "sha256": "f1c8761105499ce91bab5319032f752853fa4114ccb4a5d16da6f8354c5838f2"
+    },
+    {
+      "release": "openbao",
+      "namespace": "prt-openbao",
+      "archive": "iori-openbao-0.2.0.tgz",
+      "sha256": "acded35f98bb74384be0477af6e51ef6eb799034980690d60c05a23aadce661d"
+    },
+    {
+      "release": "cnpg",
+      "namespace": "prt-cnpg",
+      "archive": "iori-cnpg-0.2.0.tgz",
+      "sha256": "e9a9fdb12d18b988511ee0126e27707467cb7bc5f4e61530e9d0ab41f6dc4f5d"
+    },
+    {
+      "release": "zot",
+      "namespace": "prt-zot",
+      "archive": "iori-zot-0.2.0.tgz",
+      "sha256": "7257d45ebfbdc9f1b9e6a601be36facc3365d5abde4101bc06e7cbf67f3d447d"
+    },
+    {
+      "release": "envoy",
+      "namespace": "prt-envoy",
+      "archive": "iori-envoy-0.2.0.tgz",
+      "sha256": "bd628b2f2fdea83c92ed09f8005085c6a1c08bef5ef775116897d45eef35a438"
+    },
+    {
+      "release": "iori-observability",
+      "namespace": "prt-observability",
+      "archive": "iori-observability-0.2.0.tgz",
+      "sha256": "c1d87a6cf30ff3d177b098b2e62faadc5939560120ebaf1ccff65984140726ea"
+    },
+    {
+      "release": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "archive": "iori-kyverno-0.2.0.tgz",
+      "sha256": "20a50c19f7e96b0d6c60abffb590e688e6e767b8264376bbf82df47ad6a08622"
+    },
+    {
+      "release": "kaname",
+      "namespace": "prt-kaname",
+      "archive": "iori-kaname-0.2.0.tgz",
+      "sha256": "d2466bb634c1ff8c846bf10f90292399b1fdd093c98f5597199f2e6a18dafb92"
+    },
+    {
+      "release": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "archive": "iori-oci-publish-0.2.0.tgz",
+      "sha256": "0bcde33ee15789e4fb5b66d9e702634552afe21d4d474787dbe8cf4db7b4c218"
+    },
+    {
+      "release": "iori",
+      "namespace": "prt-iori",
+      "archive": "iori-0.2.0.tgz",
+      "sha256": "76b6a3a1f90c8eb0cd8dc78920559bb4d1ab234235d9c6f988cefd5f12272823"
+    }
+  ],
+  "dockerHubTag": "e67ff76b5689c4bd5b47fe7eea429c7f3a1635b3",
+  "expectedDockerHubDigests": {
+    "iori-adapter": "sha256:b9f5845bfb7e565246bcbef3e78c0c372edb96f284350b2644d96d6f1983a8cc",
+    "iori-admin": "sha256:27035967e99c8b4437f8dd384fbe255f6bb2d62da1b48f96249932bfb6cfc6f9",
+    "iori-api": "sha256:8768ebf595f5db2c05f30b0a325050ee330f1daf9107d401744f4257dd1a536b",
+    "iori-controller": "sha256:0b06b191d0018faa311b61801622db02dd6714d277739a74a08fce9b03ccd43e",
+    "iori-launch-init": "sha256:667744dd8b34aeb389489064897dfd4bcf4b4b5868b7a5d15a2f26c6637632fe",
+    "iori-notes": "sha256:879e0e02107e5107b7620f6db6f1f3de5db51e5fb05c2dfb33de22f6e3ada823",
+    "iori-vault-projection-owner": "sha256:64a362534d5dfcc55e1400d46e5514fe38d95d41422290405dbd50d87f83afb9",
+    "iori-wal-owner": "sha256:aedbcab5bf5a34033b883d6374882d78358a39949e342fb50631b614fbaec288"
+  },
+  "localChecks": {
+    "goRace": {
+      "topLevelPassed": 3681,
+      "topLevelSkipped": 235,
+      "testPackages": 126,
+      "packagesWithoutTests": 21,
+      "supplementalPasses": 223,
+      "pending": 12,
+      "matrix": "go-replays.tsv",
+      "matrixSHA256": "1600061dd744ed8439e956d7fd3b8f46ea82fd66d094cd746091b20c07efa45d",
+      "scope": "The root Go suite used the clean source. Supplemental checks ran on the same revision with local services and rendered profiles. Fixture tests and K3s tests are distinct from Kind acceptance."
+    },
+    "helmNamespaceTests": 67,
+    "releaseToolTests": 434,
+    "kindAcceptanceToolTests": 286,
+    "pkiVerifierTests": 52,
+    "platformTests": 10,
+    "openbaoBootstrapTests": 21,
+    "kanameBuildInputTests": 12,
+    "browserHandlerTests": 11,
+    "publisherOfflineTests": 9,
+    "postgresql": {
+      "versions": [
+        "18.6",
+        "16.16"
+      ],
+      "cnpgMigrationRender": {
+        "unique": 70,
+        "passedInitially": 67,
+        "passedWithDependencies": 3
+      },
+      "replicationTLS": {
+        "accepted": 8,
+        "rejected": 16,
+        "includesSyntheticControl": true
+      },
+      "physicalReplication": {
+        "pairs": 2,
+        "tls": "1.3",
+        "fsync": true,
+        "oldPrimaryStoppedBeforePromotion": true,
+        "pgRewindRejoined": true,
+        "confirmedNewWriteAfterRejoin": true,
+        "timeline": [
+          1,
+          2
+        ],
+        "scriptSHA256": "669312228c818f25c0b85413f4a3bd99d373983bbe96108e2db861b0bbacc570",
+        "logSHA256": "6ff32b3b0adf036c7b9070b078d390eb0f5848c918c627e36454a3009f4a7ea3",
+        "scope": "Local PostgreSQL, chart identity maps, synthetic TLS certificates and explicit promotion. CNPG failover, WALAdmission and PITR remain unverified on the target stand."
+      }
+    },
+    "kanameReader": {
+      "postgresql": "16.16",
+      "steps": 16,
+      "source": "scripts/test-kind-kaname-model.py"
+    },
+    "notes": "The standalone Notes module migrated and exercised HTTP handlers with PostgreSQL. The bundled OCI layout was verified against the independent build. No public HTTPS request to Notes.",
+    "portal": "The packaged CLI used a test IAM backend via the portal. The browser tests exercised JavaScript handlers.",
+    "nativeServices": [
+      "OpenBao 2.7.3",
+      "PostgreSQL 18.6 and 16.16",
+      "VictoriaLogs",
+      "VictoriaMetrics",
+      "Zot 2.1.24 with Cosign 3.1.6",
+      "Envoy",
+      "etcd"
+    ],
+    "certificateProfiles": {
+      "counts": [
+        57,
+        86,
+        88
+      ],
+      "inventory": "certificates.tsv",
+      "sha256": "d266bcaf3956ea3daad69cdc9b085229e829af2ec6d61def701f3eca968af198",
+      "separateTrustManagerWebhook": true
+    },
+    "cliHelp": {
+      "supported": 35,
+      "unknownTopLevel": [
+        "create",
+        "events"
+      ],
+      "workingForms": [
+        "app create",
+        "env create",
+        "get events"
+      ],
+      "matrix": "cli-help.tsv",
+      "sha256": "99937361cff67183a9487ba66999b8ec58ed49f34b2e9f7ac39f3ab9275581dd",
+      "checkedReferences": 37,
+      "distinctCommands": 32,
+      "scope": "Command help and documented flag names only"
+    },
+    "syntheticInputs": "The local Deployment join uses synthetic public metadata. Live workload federation is pending."
+  },
+  "outstanding": [
+    "Clean Kind installation and acceptance, 12 deferred Go tests and end-to-end user journeys",
+    "One system CA and Bundle, controller boundaries, private project PKI and public ACME",
+    "Owner usability review before O05 and peak tests",
+    "Recovery, production attestations, image and release signatures, owner signature and verification"
+  ]
+}

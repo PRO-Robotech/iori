@@ -1,0 +1,38 @@
+flow	argv	flagsInHelp	result
+F01	iori auth register --help	-	pass
+F01	iori auth verify-email --help	-	pass
+F01	iori auth recover --help	-	pass
+F01	iori auth login --help	--acr	pass
+F02	iori get accounts --help	-	pass
+F02	iori get projects --help	-	pass
+F02	iori project create --help	-	pass
+F02	iori context use --help	-	pass
+F03	iori member invite --help	-	pass
+F03	iori get member --help	-	pass
+F03	iori grant create --help	-	pass
+F03	iori get grants --help	-	pass
+F03	iori grant revoke --help	-	pass
+F04	iori auth status --help	-	pass
+F04	iori context current --help	-	pass
+F04	iori get --help	-	pass
+F04	iori get envs --help	-	pass
+F04	iori describe --help	-	pass
+F05	iori app create --help	--name --env-name --plan	pass
+F05	iori get assignment --help	--env	pass
+F06	iori image import --help	--source	pass
+F06	iori spec validate --help	--env --spec	pass
+F07	iori apply --help	-f --if-empty --wait --intent-file	pass
+F07	iori resume --help	--intent-file --wait	pass
+F07	iori operation get --help	--id	pass
+F08	iori get assignment --help	--env	pass
+F08	iori status --help	--revision --watch	pass
+F09	iori status --help	--env --revision	pass
+F09	iori web check --help	--env --component	pass
+F09	iori get revisions --help	--env	pass
+F09	iori logs --help	-	pass
+F10	iori describe --help	-	pass
+F10	iori get events --help	--for	pass
+F10	iori logs --help	-	pass
+F10	iori top --help	-	pass
+F11	iori get revisions --help	--env	pass
+F11	iori rollback --help	--env --to --wait --intent-file	pass

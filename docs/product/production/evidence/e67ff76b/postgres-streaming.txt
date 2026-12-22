@@ -1,0 +1,40 @@
+v86 chart profiles rendered from e67ff76b5689c4bd5b47fe7eea429c7f3a1635b3
+iori-postgres: postgres (PostgreSQL) 18.6 (Ubuntu 18.6-0ubuntu0.26.04.1)
+iori-postgres: psql (PostgreSQL) 18.6 (Ubuntu 18.6-0ubuntu0.26.04.1)
+iori-postgres: pg_basebackup (PostgreSQL) 18.6 (Ubuntu 18.6-0ubuntu0.26.04.1)
+iori-postgres: pg_rewind (PostgreSQL) 18.6 (Ubuntu 18.6-0ubuntu0.26.04.1)
+iori-postgres: rendered pg_ident row cnpg_streaming_replica iori-postgres-replication streaming_replica
+iori-postgres: verify-full with server-leaf rejected (certificate verify failed)
+iori-postgres: verify-full with root accepted and confirmed expected system ID
+iori-postgres: verify-full rejects wrong server name and wrong CA
+iori-postgres: physical backup with TLS verify-full as iori-postgres-rw
+iori-postgres: sender role|app|state|ssl|protocol|DN = streaming_replica|fixture_standby|streaming|t|TLSv1.3|/CN=iori-postgres-replication; receiver=streaming
+iori-postgres: fsync=on before promotion; flushed_lsn=0/3007190; recovery|replayed|row = t|t|committed-before-promotion
+iori-postgres: standby stopped; old primary committed row 99 at flush LSN 0/3007248
+iori-postgres: old primary stopped cleanly before promotion
+iori-postgres: detached standby in recovery with no WAL receiver and no row 99
+iori-postgres: promotion timeline 1 -> 2; recovery=f; fsync=on; 1|committed-before-promotion; 2|committed-after-promotion
+iori-postgres: rewind source SQL role|superuser|ssl|protocol|DN = streaming_replica|f|t|TLSv1.3|/CN=iori-postgres-replication
+iori-postgres: pg_rewind verify-full rejected a wrong source name; servers diverged at WAL location 0/3007190 on timeline 1; rewinding from last common checkpoint at 0/2000080 on timeline 1; 52988/52988 kB (100%) copied
+iori-postgres: rejoin sender=streaming_replica|fixture_rejoined|streaming|t|TLSv1.3|/CN=iori-postgres-replication; receiver=streaming|2; recovery=t; fsync=on; rows=1,2; old-only row removed; flushed_lsn=0/300D080; replayed|row=t|committed-after-rejoin
+iori-postgres: PASS; both postmasters stopped
+kaname-postgres: postgres (PostgreSQL) 16.16 (Debian 16.16-1.pgdg13+1)
+kaname-postgres: psql (PostgreSQL) 16.16 (Debian 16.16-1.pgdg13+1)
+kaname-postgres: pg_basebackup (PostgreSQL) 16.16 (Debian 16.16-1.pgdg13+1)
+kaname-postgres: pg_rewind (PostgreSQL) 16.16 (Debian 16.16-1.pgdg13+1)
+kaname-postgres: rendered pg_ident row cnpg_streaming_replica kaname-postgres-replication streaming_replica
+kaname-postgres: verify-full with server-leaf rejected (certificate verify failed)
+kaname-postgres: verify-full with root accepted and confirmed expected system ID
+kaname-postgres: verify-full rejects wrong server name and wrong CA
+kaname-postgres: physical backup with TLS verify-full as kaname-postgres-rw
+kaname-postgres: sender role|app|state|ssl|protocol|DN = streaming_replica|fixture_standby|streaming|t|TLSv1.3|/CN=kaname-postgres-replication; receiver=streaming
+kaname-postgres: fsync=on before promotion; flushed_lsn=0/3004870; recovery|replayed|row = t|t|committed-before-promotion
+kaname-postgres: standby stopped; old primary committed row 99 at flush LSN 0/3004928
+kaname-postgres: old primary stopped cleanly before promotion
+kaname-postgres: detached standby in recovery with no WAL receiver and no row 99
+kaname-postgres: promotion timeline 1 -> 2; recovery=f; fsync=on; 1|committed-before-promotion; 2|committed-after-promotion
+kaname-postgres: rewind source SQL role|superuser|ssl|protocol|DN = streaming_replica|f|t|TLSv1.3|/CN=kaname-postgres-replication
+kaname-postgres: pg_rewind verify-full rejected a wrong source name; servers diverged at WAL location 0/3004870 on timeline 1; rewinding from last common checkpoint at 0/2000060 on timeline 1; 52977/52977 kB (100%) copied
+kaname-postgres: rejoin sender=streaming_replica|fixture_rejoined|streaming|t|TLSv1.3|/CN=kaname-postgres-replication; receiver=streaming|2; recovery=t; fsync=on; rows=1,2; old-only row removed; flushed_lsn=0/300E980; replayed|row=t|committed-after-rejoin
+kaname-postgres: PASS; both postmasters stopped
+PASS: both PostgreSQL versions TLS streaming, promotion, and rewind with rejoin
