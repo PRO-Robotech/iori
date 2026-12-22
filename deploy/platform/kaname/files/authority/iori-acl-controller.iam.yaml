@@ -1,0 +1,8 @@
+apiVersion: iam/v1
+module: iori-acl-controller-installation
+revision: 1
+seed:
+  serviceAccounts:
+    - account: system
+      name: kacho-iori-acl-controller
+      description: Iori ACL reconciliation identity

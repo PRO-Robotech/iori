@@ -189,18 +189,27 @@ class BaoInstallTests(CNPGMutualTLS):
         selection = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
                      "serviceAccountName": "kacho-iori-controller",
                      "audience": "https://iori-api-private.prt-iori.svc.cluster.local:9443"}
-        federation = json.dumps({
+        acl_selection = {"module": "iori-acl-controller-installation", "accountId": selection["accountId"],
+                         "serviceAccountName": "kacho-iori-acl-controller",
+                         "audience": "https://iori-api-projection.prt-iori.svc.cluster.local:11444"}
+        intent = {
             **selection, "clientId": "soc0123456789abcdefg", "issuer": KUBE_ISSUER,
             "subject": "system:serviceaccount:prt-iori:iori-controller", "keyAlgorithm": "RS256",
             "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n",
             "expiresAt": int((datetime.now(timezone.utc) + timedelta(hours=46)).timestamp()),
+        }
+        federation = json.dumps(intent, indent=2) + "\n"
+        acl_federation = json.dumps({
+            **intent, **acl_selection, "clientId": "soc10000000000000002",
+            "subject": "system:serviceaccount:prt-iori:iori-vault-projection-reconcile",
         }, indent=2) + "\n"
         self.public_map(KANAME_NAMESPACE, "iori-kind-identity", "kaname", {
             "initial-federation.json": federation, "initial-federation.sha256": sha256(federation.encode()).hexdigest(),
+            "acl-initial-federation.json": acl_federation, "acl-initial-federation.sha256": sha256(acl_federation.encode()).hexdigest(),
             "signer.kid": "b" * 43,
         })
         api = {"version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": API_BACKEND,
-               "apiEndpointPort": 6443, "federation": selection}
+               "apiEndpointPort": 6443, "federation": selection, "aclFederation": acl_selection}
         self.public_map(KANAME_NAMESPACE, "iori-kind-identity-config", "kaname", {"config.json": json.dumps(api)})
         self.add_installed_resource("Service", {
             "apiVersion": "v1", "kind": "Service", "metadata": public_metadata("default", "kubernetes"),
@@ -263,7 +272,7 @@ class BaoInstallTests(CNPGMutualTLS):
             self.assertNotIn((kind, GATEWAY_ACCOUNT), docs)
         self.assertEqual(docs["Role", AUTHORIZATION]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"],
-             "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"], "verbs": ["get"]},
+             "resourceNames": ["iori-api-oauth-vault-receipt"], "verbs": ["get"]},
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [PROFILE], "verbs": ["get", "patch"]},
         ])
         self.assertEqual(docs["RoleBinding", AUTHORIZATION]["subjects"], [
@@ -591,12 +600,9 @@ class BaoInstallTests(CNPGMutualTLS):
         controller_material = volumes(api)[proof]["projected"]
         self.assertEqual(controller_material["defaultMode"], 0o440)
         files = self.projected_files(controller_material["sources"])
-        self.assertEqual(set(files), {"config.json", "metadata.crt", "metadata.key", "profile.crt", "profile.key",
-                                      "openbao-ca.crt", "projection-client.ca.crt", "kaname-jwks-ca.crt"})
-        self.assert_tls_aliases(files, metadata, "metadata")
-        self.assert_tls_aliases(files, profile, "profile")
-        for path, bundle in (("openbao-ca.crt", "openbao-server"), ("projection-client.ca.crt", "projection-client"),
-                             ("kaname-jwks-ca.crt", "kaname-server")):
+        self.assertEqual(set(files), {"config.json", "openbao-ca.crt", "kaname-jwks-ca.crt"})
+        self.assert_projection_jwts(controller_material["sources"], "proof")
+        for path, bundle in (("openbao-ca.crt", "openbao-server"), ("kaname-jwks-ca.crt", "kaname-server")):
             self.assertEqual(files[path], ("configMap", f"trust-{bundle}", "ca.crt"))
         controller_config_map = docs["ConfigMap", files["config.json"][1]]
         self.assertTrue(controller_config_map["immutable"])
@@ -610,6 +616,8 @@ class BaoInstallTests(CNPGMutualTLS):
         for volume in proxy["volumes"]:
             sources = [volume, *volume.get("projected", {}).get("sources", [])]
             self.assertTrue({metadata, profile}.isdisjoint(source.get("secret", {}).get("name") for source in sources))
+            self.assertFalse(any(source.get("serviceAccountToken", {}).get("path") in {"metadata.jwt", "profile.jwt"}
+                                 for source in sources))
         for path in ("openbao-ca.crt", "projection-client.ca.crt", "kaname-jwks-ca.crt"):
             self.assertNotIn(path, proxy_files)
         proof_config_map = docs["ConfigMap", proxy_files["config.json"][1]]
@@ -625,10 +633,9 @@ class BaoInstallTests(CNPGMutualTLS):
         })
         self.assertEqual(private["caFile"], f"{mount}/openbao-ca.crt")
         self.assertEqual(private["openBaoReadbackFile"], f"{readback_mount}/profile.json")
-        auth = private["openBaoCertificateAuth"]
-        for role, stem in (("metadata", "metadata"), ("profileRead", "profile")):
-            self.assertEqual(auth[role]["certificateFile"], f"{mount}/{stem}.crt")
-            self.assertEqual(auth[role]["keyFile"], f"{mount}/{stem}.key")
+        self.assertNotIn("openBaoCertificateAuth", private)
+        self.assertEqual(private["openBaoKubernetesAuth"], {"metadataTokenFile": f"{mount}/metadata.jwt",
+                                                            "profileTokenFile": f"{mount}/profile.jwt"})
         self.assertNotIn(readback, volumes(proxy))
         self.assertEqual(volumes(api)[readback]["configMap"], {
             "name": PROFILE, "optional": True, "defaultMode": 0o440,
@@ -820,7 +827,9 @@ class BaoInstallTests(CNPGMutualTLS):
         assignment = pod(docs, "Deployment", "iori-controller")
         self.assert_full_assignment(docs, assignment, public)
         acl = pod(docs, "Deployment", "iori-acl-controller")
-        self.assertIn("tls-iori-acl-controller-to-openbao-metadata-client", secret_sources(acl, "material"))
+        acl_sources = volumes(acl)["material"]["projected"]["sources"]
+        acl_config = json.loads(docs["ConfigMap", acl_sources[0]["configMap"]["name"]]["data"]["config.json"])
+        self.assert_acl_federation(docs, acl, acl_sources, acl_config)
         self.assertEqual(volumes(acl)["openbao-readback"]["configMap"]["name"], PROFILE)
         self.assertFalse(docs["ConfigMap", PROFILE].get("data"))
         self.assertNotIn(("ServiceAccount", CONTROLLER), docs)

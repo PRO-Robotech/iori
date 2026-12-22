@@ -77,7 +77,7 @@
 {{- if eq $namespace "prt-kaname" -}}
   {{- $publications = list "bao-certificates-public" "kaname-server-public" -}}
 {{- else if eq $namespace "prt-iori" -}}
-  {{- $publications = list "iori-certificates-public" "iori-projection-public" -}}
+  {{- $publications = list "iori-certificates-public" -}}
   {{- if not $base -}}
     {{- $publications = append $publications "iori-d5-certificates-public" -}}
   {{- end -}}

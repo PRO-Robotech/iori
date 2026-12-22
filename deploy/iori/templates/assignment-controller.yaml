@@ -1117,7 +1117,7 @@ spec:
                   audience: iori://kind/iori-database-audit
               {{- end }}
               - configMap:
-                  name: openbao-iori-projection-cert-profile
+                  name: openbao-iori-projection-profile
                   optional: true
                   items: [{key: profile.json, path: openbao-profile.json}]
               {{- if not $kubernetesReport }}

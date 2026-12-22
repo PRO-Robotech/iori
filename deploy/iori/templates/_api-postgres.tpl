@@ -109,7 +109,7 @@ data:
 {{- define "iori.baoAdapterDatabase" -}}
 {{- $root := .root -}}
 {{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
-                   "vault-projection-proof" "iori_vault_projection_reader" "vault-projection-reconcile" "iori_vault_projection_runtime"
+                   "vault-projection-proof" "iori_vault_projection_reader"
                    "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime"
                    "job-plan" "iori_job_plan_runtime" "job-issuance" "iori_job_issuance_native_runtime"
                    "job-issuance-reader" "iori_job_issuance_native_reader"
@@ -152,7 +152,6 @@ data:
 {{- $connections := dict
   "route" (dict "role" "vault-route" "mount" "/var/run/iori/vault-route" "path" "route.dsn")
   "projection-proof" (dict "role" "vault-projection-proof" "mount" "/run/iori/vault-projection-proof" "path" "projection.dsn")
-  "projection-reconcile" (dict "role" "vault-projection-reconcile" "mount" "/run/iori/vault-projection-reconcile" "path" "projection.dsn")
   "fence" (dict "role" "workload-fence-reader" "mount" "/var/run/iori/workload-fence-readback" "path" "fence.dsn")
   "guard" (dict "role" "vault-workload-guard" "mount" "/var/run/iori/vault-workload-route" "path" "attempt.dsn")
   "guard-witness" (dict "role" "workload-fence-reader" "mount" "/var/run/iori/vault-workload-route" "path" "witness.dsn" "leaf" "witness-postgres")

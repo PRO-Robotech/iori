@@ -5,6 +5,8 @@
 {{- end -}}
 {{- $selection := dict "module" "iori-controller-installation" "accountId" "acc1a18042d81fb438d6"
                       "serviceAccountName" "kacho-iori-controller" "audience" "https://iori-api-private.prt-iori.svc.cluster.local:9443" -}}
+{{- $acl := dict "module" "iori-acl-controller-installation" "accountId" $selection.accountId
+                "serviceAccountName" "kacho-iori-acl-controller" "audience" "https://iori-api-projection.prt-iori.svc.cluster.local:11444" -}}
 {{- $api := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
 {{- $serviceIP := dig "spec" "clusterIP" "" $api -}}
 {{- $endpointPort := 6443 -}}
@@ -47,7 +49,8 @@
                 (ne $endpointIP $serviceIP) (ne $endpointIP "10.244.0.1")) -}}
   {{- fail "kind-identity requires exactly one Ready IPv4 backend in the default/kubernetes HTTPS EndpointSlice" -}}
 {{- end -}}
-{{- $config := dict "version" 1 "apiServiceIp" $serviceIP "apiEndpointIp" $endpointIP "apiEndpointPort" $endpointPort "federation" $selection -}}
+{{- $config := dict "version" 1 "apiServiceIp" $serviceIP "apiEndpointIp" $endpointIP "apiEndpointPort" $endpointPort
+                    "federation" $selection "aclFederation" $acl -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

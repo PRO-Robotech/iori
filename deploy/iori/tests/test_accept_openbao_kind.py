@@ -349,8 +349,9 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 65)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 34)
+        self.assertEqual(len(leaves), 58)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 27)
+        self.assertTrue({obj["metadata"]["name"] for obj in leaves}.isdisjoint(acceptance.VAULT_PROJECTION_RETIRED_SECRETS))
         publisher, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-application-publisher-client"]
         self.assertEqual(publisher["metadata"]["namespace"], "prt-oci-publish")
         self.assertEqual(publisher["spec"]["usages"], ["digital signature", "client auth"])
@@ -574,12 +575,11 @@ class APIMigrationIsolationTest(unittest.TestCase):
         proof_projection = {"defaultMode": 0o440, "sources": [
             {"configMap": {"name": "iori-controller-vault-projection-proof-material-0123456789abcdef",
                            "items": [{"key": "config.json", "path": "config.json"}]}},
-            *({"secret": {"name": f"tls-iori-infrastructure-controller-to-openbao-{purpose}-client", "items": [
-                {"key": "tls.crt", "path": f"{purpose}.crt"}, {"key": "tls.key", "path": f"{purpose}.key"}]}}
+            *({"serviceAccountToken": {"audience": f"vault://prt-iori/iori-projection-proof-{purpose}",
+                                       "path": f"{purpose}.jwt", "expirationSeconds": 600}}
               for purpose in ("metadata", "profile")),
             *({"configMap": {"name": name, "items": [{"key": "ca.crt", "path": path}]}}
               for name, path in (("trust-openbao-server", "openbao-ca.crt"),
-                                 ("trust-projection-client", "projection-client.ca.crt"),
                                  ("trust-kaname-server", "kaname-jwks-ca.crt"))),
         ]}
         pod = {"metadata": {"uid": "one"}, "spec": {
@@ -603,7 +603,7 @@ class APIMigrationIsolationTest(unittest.TestCase):
                         {"name": "cnpg-writer-fence", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}},
                         {"name": "vault-projection-proof", "projected": proof_projection},
                         {"name": "openbao-readback", "configMap": {
-                            "name": "openbao-iori-projection-cert-profile", "defaultMode": 0o440, "optional": True,
+                            "name": "openbao-iori-projection-profile", "defaultMode": 0o440, "optional": True,
                             "items": [{"key": "profile.json", "path": "profile.json"}]}},
                         {"name": "infrastructure-control-input", "projected": probe_projection}]},
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
@@ -640,7 +640,15 @@ class APIMigrationIsolationTest(unittest.TestCase):
             lambda s: s["initContainers"][-1]["volumeMounts"].append({"name": "kube-api"}),
             lambda s: s["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {"path": "token"}}),
             lambda s: s["volumes"][2]["projected"]["sources"].pop(1),
+            lambda s: s["volumes"][2]["projected"]["sources"][1]["serviceAccountToken"].update(
+                audience="vault://prt-iori/iori-projection-reconcile-metadata"),
+            lambda s: s["volumes"][2]["projected"]["sources"][1]["serviceAccountToken"].update(expirationSeconds=3600),
+            lambda s: s["volumes"][2]["projected"]["sources"][2]["serviceAccountToken"].update(path="metadata.jwt"),
+            lambda s: s["volumes"][2]["projected"]["sources"].append({"configMap": {"name": "foreign", "items": [
+                {"key": "foreign", "path": "profile.jwt"}]}}),
             lambda s: s["volumes"][3]["configMap"].update(optional=False),
+            lambda s: s["volumes"][3]["configMap"].update(name="openbao-iori-projection-cert-profile"),
+            lambda s: s.update(serviceAccountName="iori-proxy"),
             lambda s: s["volumes"].append({"name": "database-clients"}),
             lambda s: s.update(automountServiceAccountToken=True),
         ):
@@ -662,7 +670,9 @@ class APIMigrationIsolationTest(unittest.TestCase):
                                      "app.kubernetes.io/name=iori-proxy,app.kubernetes.io/instance=iori-proxy")
         for volume in ({"name": "openbao-readback"}, {"name": "other", "projected": {"sources": [
             {"secret": {"name": "tls-iori-infrastructure-controller-to-openbao-metadata-client"}},
-        ]}}):
+        ]}}, {"name": "other", "projected": {"sources": [
+            {"serviceAccountToken": {"audience": "vault://prt-iori/iori-projection-proof-metadata", "path": "renamed.jwt"}},
+        ]}}, {"name": "other", "configMap": {"name": "openbao-iori-projection-profile"}}):
             pod["spec"]["volumes"].append(volume)
             with self.assertRaisesRegex(acceptance.AcceptanceFailure, "OpenBao proof materials"):
                 acceptance.verify_proxy_database_probe_isolation(read)
@@ -674,6 +684,112 @@ class APIMigrationIsolationTest(unittest.TestCase):
                     sources.append({"serviceAccountToken": token})
                     acceptance.verify_proxy_database_probe_isolation(read)
                 sources.pop()
+
+
+class OpenBaoProjectionAccessTest(unittest.TestCase):
+    def test_requires_exact_immutable_v3_profile_and_retires_old_maps(self):
+        workloads = {}
+        for mode, account in (("proof", "iori-api"), ("reconcile", "iori-vault-projection-reconcile")):
+            workloads[mode] = {}
+            for field, purpose in (("metadata", "metadata"), ("profileRead", "profile")):
+                name = f"iori-projection-{mode}-{purpose}"
+                workloads[mode][field] = {"role": name, "policy": name, "audience": f"vault://prt-iori/{name}",
+                                           "namespace": "prt-iori", "serviceAccount": account}
+        profile = {"version": 3, "authMount": "k8s-kind", "installationId": "iori-mvp", "serverSpkiSha256": "a" * 64,
+                   "profileDigest": "sha256:" + "b" * 64, "subjects": {}, "jwtMountAccessor": "auth_jwt_00ff0011",
+                   "jwtWorkloadMountAccessor": "auth_jwt_22ee3344", "workloads": workloads,
+                   "humanTokenPolicies": {"installationId": "iori-mvp", "clientId": "oic-" + "1" * 17}}
+        published = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"namespace": "prt-iori",
+                     "name": "openbao-iori-projection-profile", "uid": "923cb73b-6ea7-4c52-8bb8-cbab30527f37",
+                     "resourceVersion": "14", "labels": {"app.kubernetes.io/managed-by": "Helm",
+                                                         "iori.pro-robotech.io/installation-id": "iori-mvp"},
+                     "annotations": {"meta.helm.sh/release-name": "iori", "meta.helm.sh/release-namespace": "prt-iori"}},
+                     "immutable": True, "data": {"profile.json": json.dumps(profile)}}
+        read = Mock(return_value={"items": [published]})
+        acceptance.verify_openbao_projection_profile(read)
+        read.assert_called_once_with("-n", "prt-iori", "get", "configmaps", "openbao-iori-projection-profile",
+                                     "openbao-iori-projection-cert-profile", "iori-projection-public", "--ignore-not-found=true")
+        for reject in (
+            lambda p: p.update(version=2), lambda p: p.update(authMount="iori-projection-cert"),
+            lambda p: p["workloads"]["proof"]["metadata"].update(serviceAccount="iori-proxy"),
+            lambda p: p["workloads"]["reconcile"]["profileRead"].update(audience=workloads["proof"]["profileRead"]["audience"]),
+            lambda p: p["workloads"]["proof"]["profileRead"].update(policy="default"),
+            lambda p: p["workloads"]["proof"]["metadata"].update(entityId="old-certificate"),
+            lambda p: p.update(jwtWorkloadMountAccessor=p["jwtMountAccessor"]),
+            lambda p: p["subjects"].update(alice="user"),
+        ):
+            modified = deepcopy(profile)
+            reject(modified)
+            obj = deepcopy(published)
+            obj["data"]["profile.json"] = json.dumps(modified)
+            read.return_value = {"items": [obj]}
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "v3 role bindings"):
+                acceptance.verify_openbao_projection_profile(read)
+        read.return_value = {"items": [dict(published, immutable=False)]}
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "immutable"):
+            acceptance.verify_openbao_projection_profile(read)
+        for name in ("openbao-iori-projection-cert-profile", "iori-projection-public"):
+            read.return_value = {"items": [published, {"metadata": {"name": name}}]}
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "retired ConfigMaps"):
+                acceptance.verify_openbao_projection_profile(read)
+
+    def test_only_reconciler_uses_its_distinct_role_pair_and_material(self):
+        mount = "/run/iori/vault-projection-reconcile"
+        materials = [
+            {"serviceAccountToken": {"audience": f"vault://prt-iori/iori-projection-reconcile-{purpose}",
+                                     "path": f"{purpose}.jwt", "expirationSeconds": 600}}
+            for purpose in ("metadata", "profile")
+        ] + [
+            {"configMap": {"name": "iori-vault-projection-reconcile-material-0123456789abcdef",
+                           "items": [{"key": "config.json", "path": "config.json"}]}},
+            {"configMap": {"name": "trust-openbao-server", "items": [{"key": "ca.crt", "path": "openbao-ca.crt"}]}},
+            {"configMap": {"name": "trust-kaname-server", "items": [{"key": "ca.crt", "path": "kaname-jwks-ca.crt"}]}},
+        ]
+        labels = {"app.kubernetes.io/name": "iori-acl-controller", "app.kubernetes.io/instance": "iori-acl-controller",
+                  "app.kubernetes.io/component": "vault-projection-reconcile"}
+        reconcile = {"metadata": {"labels": labels}, "spec": {
+            "serviceAccountName": "iori-vault-projection-reconcile", "automountServiceAccountToken": False,
+            "containers": [{"name": "iori-vault-projection-owner", "args": ["--mode", "reconcile", "--config", mount + "/config.json"],
+                            "volumeMounts": [{"name": "material", "mountPath": mount, "readOnly": True},
+                                             {"name": "openbao-readback", "mountPath": "/run/iori/openbao-readback", "readOnly": True}]}],
+            "volumes": [{"name": "material", "projected": {"defaultMode": 0o440, "sources": materials}},
+                        {"name": "openbao-readback", "configMap": {"name": "openbao-iori-projection-profile", "optional": False,
+                         "defaultMode": 0o440, "items": [{"key": "profile.json", "path": "profile.json"}]}}],
+        }}
+        # An independent readback controller consumes the same public profile.
+        reader = {"metadata": {}, "spec": {"volumes": [{"name": "status-input", "projected": {"sources": [
+            {"configMap": {"name": "openbao-iori-projection-profile", "optional": True,
+                           "items": [{"key": "profile.json", "path": "openbao-profile.json"}]}},
+        ]}}]}}
+        read = Mock(return_value={"items": [reader, reconcile]})
+        acceptance.verify_projection_reconcile_isolation(read)
+        for reject in (
+            lambda s: s.update(serviceAccountName="iori-api"),
+            lambda s: s.update(automountServiceAccountToken=True),
+            lambda s: s.update(initContainers=[{"name": "different", "volumeMounts": [{"name": "material"}]}]),
+            lambda s: s["containers"].append({"name": "foreign", "volumeMounts": [{"name": "material"}]}),
+            lambda s: s["containers"][0]["volumeMounts"][0].update(readOnly=False),
+            lambda s: s["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"].update(
+                audience="vault://prt-iori/iori-projection-proof-metadata"),
+            lambda s: s["volumes"][0]["projected"]["sources"].append(
+                {"configMap": {"name": "shadow", "items": [{"key": "foreign", "path": "profile.jwt"}]}}),
+            lambda s: s["volumes"][0]["projected"]["sources"].append(
+                {"configMap": {"name": "shadow", "items": [{"key": "foreign", "path": "openbao-ca.crt"}]}}),
+            lambda s: s["volumes"][0]["projected"]["sources"].append({"secret": {"name": "implicit-all-keys"}}),
+            lambda s: s["volumes"][0]["projected"]["sources"].append(
+                {"secret": {"name": "tls-iori-acl-controller-to-postgres-client"}}),
+            lambda s: s["volumes"][1]["configMap"].update(optional=True),
+        ):
+            wrong = deepcopy(reconcile)
+            reject(wrong["spec"])
+            read.return_value = {"items": [reader, wrong]}
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_projection_reconcile_isolation(read)
+        stranger = deepcopy(reader)
+        stranger["spec"]["volumes"][0]["projected"]["sources"].append(materials[0])
+        read.return_value = {"items": [reconcile, stranger]}
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Pod"):
+            acceptance.verify_projection_reconcile_isolation(read)
 
 
 class PublicGatewayTest(unittest.TestCase):
@@ -6519,7 +6635,8 @@ class AcceptanceInputTest(unittest.TestCase):
                   "subject": "system:serviceaccount:prt-iori:iori-controller", "expiresAt": int(acceptance.time.time()) + 3600,
                   "clientId": "soc" + "a" * 17, "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" +
                   base64.b64encode(spki).decode() + "\n-----END PUBLIC KEY-----\n"}
-        for fault in (None, "job", "digest", "key", "subject", "expiry", "release", "unsealed"):
+        for fault in (None, "job", "digest", "key", "subject", "expiry", "release", "unsealed",
+                      "acl digest", "acl subject", "acl audience", "acl client"):
             with self.subTest(fault=fault):
                 body = dict(intent)
                 if fault == "subject":
@@ -6527,10 +6644,28 @@ class AcceptanceInputTest(unittest.TestCase):
                 if fault == "expiry":
                     body["expiresAt"] = 1
                 raw = json.dumps(body)
+                acl = {
+                    **intent,
+                    "module": "iori-acl-controller-installation",
+                    "serviceAccountName": "kacho-iori-acl-controller",
+                    "subject": "system:serviceaccount:prt-iori:iori-vault-projection-reconcile",
+                    "audience": "https://iori-api-projection.prt-iori.svc.cluster.local:11444",
+                    "clientId": "soc" + "b" * 17,
+                }
+                if fault in ("acl subject", "acl audience"):
+                    field = fault.removeprefix("acl ")
+                    acl[field] = intent[field]
+                elif fault == "acl client":
+                    acl["clientId"] = intent["clientId"]
+                acl_raw = json.dumps(acl)
                 data = {"initial-federation.json": raw, "initial-federation.sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                        "acl-initial-federation.json": acl_raw,
+                        "acl-initial-federation.sha256": hashlib.sha256(acl_raw.encode()).hexdigest(),
                         "signer.kid": base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode()}
                 if fault == "digest":
                     data["initial-federation.sha256"] = "0" * 64
+                if fault == "acl digest":
+                    data["acl-initial-federation.sha256"] = "0" * 64
                 if fault == "key":
                     data["signer.kid"] = "foreign"
                 record = {"kind": "ConfigMap", "metadata": {"name": name, "namespace": namespace, "uid": "uid",

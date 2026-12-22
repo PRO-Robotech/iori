@@ -13,6 +13,8 @@ import (
 
 	coredb "github.com/PRO-Robotech/corelib/db"
 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/config"
+	"github.com/PRO-Robotech/kaname/internal/apps/kaname/moduleseed"
+	"github.com/PRO-Robotech/kaname/internal/manifest"
 	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
@@ -61,6 +63,71 @@ func TestIoriPublishedRoleWriterStartup(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, generation.userLabels, "User.Update must be installed on the active generation")
 	require.NotNil(t, generation.groupCreation, "Group.Create must be installed on the active generation")
+
+	checkIoriInitialFederation(t, ctx, primary, writer, profile, delivery)
+}
+
+func checkIoriInitialFederation(t *testing.T, ctx context.Context, primary, writer *pgxpool.Pool, profile *fullStartupProfile, delivery string) {
+	t.Helper()
+	const issuer = "https://kubernetes.default.svc"
+	want := map[string]struct {
+		account, client, subject, audience string
+	}{
+		"iori-controller-installation": {
+			account: "svaf64f2e840c05dbaf8", client: "soc10000000000000001",
+			subject: "system:serviceaccount:prt-iori:iori-controller", audience: "https://iori-api-private.prt-iori.svc.cluster.local:9443",
+		},
+		"iori-acl-controller-installation": {
+			account: "svad3c477f1b3ffbb975", client: "soc10000000000000002",
+			subject: "system:serviceaccount:prt-iori:iori-vault-projection-reconcile", audience: "https://iori-api-projection.prt-iori.svc.cluster.local:11444",
+		},
+	}
+	cfg := config.AuthNConfig{}
+	cfg.TokenSigning.Issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
+	cfg.ClientToken = config.ClientTokenConfig{Enabled: true, AllowedAudiences: strings.Join([]string{
+		want["iori-controller-installation"].audience, want["iori-acl-controller-installation"].audience,
+	}, ",")}
+	seed, err := prepareSignedModuleSeedExecutor(ctx, kanamepg.New(primary, nil), writer, profile, nil)
+	require.NoError(t, err)
+	seed = seed.WithInitialFederationCheck(initialFederationTokenCheck(cfg))
+	docs, err := manifest.LoadDeliveredDocuments(delivery)
+	require.NoError(t, err)
+	trust := kanamepg.NewTrustedIssuerRepo(primary)
+	seen := make(map[string]bool, len(want))
+	for _, doc := range docs {
+		module := doc.Manifest.Module
+		expected, available := want[module]
+		if !available {
+			continue
+		}
+		plan, err := moduleseed.CompileSignedPlan(ctx, doc)
+		require.NoError(t, err)
+		revision, present := doc.Manifest.Revision()
+		require.True(t, present)
+		first, err := seed.Apply(ctx, plan, kanamepg.ModuleSeedDelivered, &revision)
+		require.NoError(t, err)
+		require.NotNil(t, first.InitialFederation)
+		receipt := first.InitialFederation
+		require.Equal(t, "acc1a18042d81fb438d6", receipt.AccountID)
+		require.Equal(t, expected.account, receipt.ServiceAccountID)
+		require.Equal(t, expected.client, receipt.ClientID)
+		require.Equal(t, issuer, receipt.Issuer)
+		require.Equal(t, expected.subject, receipt.Subject)
+		require.Equal(t, expected.audience, receipt.Audience)
+		require.Equal(t, 900, receipt.MaxTokenTTLSeconds)
+		replayed, err := seed.Apply(ctx, plan, kanamepg.ModuleSeedDelivered, &revision)
+		require.NoError(t, err)
+		require.Equal(t, receipt, replayed.InitialFederation)
+		_, client, err := trust.ResolveTrustedIssuer(ctx, issuer, expected.subject)
+		require.NoError(t, err)
+		require.Equal(t, expected.account, client.OwnerID)
+		require.Equal(t, expected.client, client.ID)
+		require.Equal(t, []string{expected.audience}, client.DeclaredAudiences)
+		require.Equal(t, 15*time.Minute, client.MaxTokenTTL)
+		require.True(t, client.OwnerActive)
+		seen[module] = true
+	}
+	require.Len(t, seen, len(want))
 }
 
 func assertIoriSession(t *testing.T, ctx context.Context, pool *pgxpool.Pool, role string) {

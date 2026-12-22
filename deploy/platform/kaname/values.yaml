@@ -29,7 +29,7 @@ kaname:
     tokenSigning:
       issuer: https://kaname.prt-kaname.svc.cluster.local:9096
     clientToken:
-      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200,https://openbao.prt-openbao.svc.cluster.local:8200/workload
+      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://iori-api-projection.prt-iori.svc.cluster.local:11444,https://openbao.prt-openbao.svc.cluster.local:8200,https://openbao.prt-openbao.svc.cluster.local:8200/workload
       defaultAudience: https://kaname.prt-kaname.svc.cluster.local:9096
     presentedCredential:
       audience: https://kaname.prt-kaname.svc.cluster.local:9096
@@ -113,6 +113,7 @@ kaname:
           - iori.iam.yaml
           - iori-installation.iam.yaml
           - iori-controller.iam.yaml
+          - iori-acl-controller.iam.yaml
 mailbox:
   enabled: true
   image: 172.18.0.1:30555/iori/upstream/ghcr.io/axllent/mailpit:v1.35.1@sha256:c77114b22db59fa1ce39612a85f000fd078fc518d8f75283310b7b08a54ade77

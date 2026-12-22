@@ -208,7 +208,7 @@
 {{- end -}}
 
 {{- define "iori.baoPublicPins" -}}
-{{- $tls := list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" "iori-acl-controller-to-proxy-client" "iori-proxy-internal-client" -}}
+{{- $tls := list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" "iori-proxy-internal-client" -}}
 {{- $signing := list "api-route-proof" "vault-projection-proof-signing" "delivery-proof" "workload-owner" -}}
 {{- if include "iori.useProjectedPins" . -}}
   {{- $pins := dict -}}

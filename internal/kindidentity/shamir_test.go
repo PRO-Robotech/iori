@@ -48,10 +48,7 @@ func TestOpenBaoPlatformInitializesAndPostStartRestores(t *testing.T) {
 			f.mu.Lock()
 			f.loseAcknowledgments = lostAcknowledgments
 			f.mu.Unlock()
-			plan, err := readBootstrapPlan(writeBaoPlan(t, fixtureBaoRequests()))
-			if err != nil {
-				t.Fatal("the fixture bootstrap plan was rejected")
-			}
+			plan := fixtureBaoRequests()
 			if err := bao.restore(t.Context(), t.TempDir()); err != nil {
 				t.Fatal(err)
 			}
@@ -67,8 +64,6 @@ func TestOpenBaoPlatformInitializesAndPostStartRestores(t *testing.T) {
 				switch request.Path {
 				case "sys/auth/iori-kind":
 					want = append(want, "GET sys/mounts/auth/iori-kind")
-				case "sys/auth/iori-projection-cert":
-					want = append(want, "GET sys/mounts/auth/iori-projection-cert")
 				}
 			}
 			want = append(want, "revoke", "patch ready", "read ready")
@@ -910,7 +905,7 @@ func (f *shamirFixture) handleBao(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		isWrite := slices.ContainsFunc(fixtureBaoRequests(), func(step baoRequest) bool { return step.Path == path })
-		isRead := path == "sys/mounts/auth/iori-kind" || path == "sys/mounts/auth/iori-projection-cert"
+		isRead := path == "sys/mounts/auth/iori-kind"
 		if !(isWrite && r.Method == http.MethodPost || isRead && r.Method == http.MethodGet) {
 			f.t.Error("unexpected OpenBao configuration path or method")
 			w.WriteHeader(http.StatusBadRequest)

@@ -33,8 +33,11 @@ func TestKindIdentityPublicationSealsAndConfirmsExactIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, calls := fixture.saved()
-	var intent federationIntent
+	var intent, acl federationIntent
 	if err := json.Unmarshal([]byte(data[intentFile]), &intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(data[aclIntentFile]), &acl); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
@@ -44,8 +47,13 @@ func TestKindIdentityPublicationSealsAndConfirmsExactIntent(t *testing.T) {
 		intent.KeyAlgorithm != "RS256" || !ids.IsValid(intent.ClientID, "soc") ||
 		intent.ExpiresAt < now.Add(45*time.Hour).Unix() || intent.ExpiresAt > now.Add(initialTrust).Unix() ||
 		data[signerKey] != fixture.keys.Keys[0].KeyID || data[intentDigest] != digest([]byte(data[intentFile])) ||
-		len(data) != 3 || calls != 1 {
-		t.Fatal("publication did not seal the exact externally observed signer and approved installation selection")
+		acl.Issuer != intent.Issuer || acl.PublicKeyPEM != intent.PublicKeyPEM || acl.Subject != aclSubject ||
+		acl.Module != cfg.ACLFederation.Module || acl.AccountID != cfg.ACLFederation.AccountID ||
+		acl.ServiceAccountName != cfg.ACLFederation.ServiceAccountName || acl.Audience != cfg.ACLFederation.Audience ||
+		acl.KeyAlgorithm != "RS256" || !ids.IsValid(acl.ClientID, "soc") || acl.ClientID == intent.ClientID ||
+		acl.ExpiresAt != intent.ExpiresAt || data[aclIntentDigest] != digest([]byte(data[aclIntentFile])) ||
+		len(data) != 5 || calls != 1 {
+		t.Fatal("publication did not seal the observed signer and both approved federation selections")
 	}
 	if err := api.publish(t.Context(), cfg); err != nil {
 		t.Fatal(err)
@@ -73,14 +81,50 @@ func TestKindIdentityClientIDBoundaries(t *testing.T) {
 		{"soc0123456789abcdefG", false},
 		{"soc0123456789abcdefg\n", false},
 	} {
-		raw, err := encodeIntent(identity.intent(selection, tc.clientID, now.Add(time.Minute).Unix()))
+		raw, err := encodeIntent(identity.intent(selection, controllerSubject, tc.clientID, now.Add(time.Minute).Unix()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		data := map[string]string{intentFile: string(raw), intentDigest: digest(raw), signerKey: identity.kid}
-		if got := identity.matches(data, selection, now); got != tc.valid {
+		if _, got := identity.matchIntent(raw, digest(raw), selection, controllerSubject, now); got != tc.valid {
 			t.Errorf("installed client ID %q accepted = %t, want %t", tc.clientID, got, tc.valid)
 		}
+	}
+}
+
+func TestKindIdentityRejectsAliasedACLTrust(t *testing.T) {
+	identity := publicIdentity{issuer: kubernetesIssuer, kid: "signer", pem: "kube public key"}
+	cfg, now := fixtureConfig(), time.Now()
+	data, err := identity.initialData(cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var controller, acl federationIntent
+	if err := json.Unmarshal([]byte(data[intentFile]), &controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(data[aclIntentFile]), &acl); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*federationIntent){
+		"shared client":    func(intent *federationIntent) { intent.ClientID = controller.ClientID },
+		"shared subject":   func(intent *federationIntent) { intent.Subject = controller.Subject },
+		"shared audience":  func(intent *federationIntent) { intent.Audience = controller.Audience },
+		"different signer": func(intent *federationIntent) { intent.PublicKeyPEM = "foreign key" },
+		"different expiry": func(intent *federationIntent) { intent.ExpiresAt++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			intent := acl
+			change(&intent)
+			raw, err := encodeIntent(intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected := maps.Clone(data)
+			selected[aclIntentFile], selected[aclIntentDigest] = string(raw), digest(raw)
+			if identity.matches(selected, cfg, now) {
+				t.Fatal("sealed ACL trust accepted a different configuration")
+			}
+		})
 	}
 }
 
@@ -172,7 +216,7 @@ func TestKindIdentityRecoversWithoutReplacingAConcurrentSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, calls := fixture.saved()
-	if calls != 1 || len(data) != 3 {
+	if calls != 1 || len(data) != 5 {
 		t.Fatal("conflicting write was not resolved by reading the first seal")
 	}
 	fixture.mu.Lock()
@@ -198,9 +242,13 @@ func TestKindIdentityRejectsUnexpectedFederationSelection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := fixtureConfig()
-			tc.change(&cfg.Federation)
-			if err := cfg.validate(); err == nil {
-				t.Fatal("unexpected federation selection was accepted")
+			for _, selected := range []*Selection{&cfg.Federation, &cfg.ACLFederation} {
+				original := *selected
+				tc.change(selected)
+				if err := cfg.validate(); err == nil {
+					t.Fatal("unexpected federation selection was accepted")
+				}
+				*selected = original
 			}
 		})
 	}
@@ -265,7 +313,9 @@ func TestPlatformControllerReconcilesKanameFederation(t *testing.T) {
 func fixtureConfig() Config {
 	return Config{Version: 1, APIServiceIP: "10.96.0.1", APIEndpointIP: "172.19.0.2", APIEndpointPort: 6443,
 		Federation: Selection{Module: "iori-controller-installation", AccountID: "acc1a18042d81fb438d6", ServiceAccountName: "kacho-iori-controller",
-			Audience: "https://iori-api-private.prt-iori.svc.cluster.local:9443"}}
+			Audience: "https://iori-api-private.prt-iori.svc.cluster.local:9443"},
+		ACLFederation: Selection{Module: "iori-acl-controller-installation", AccountID: "acc1a18042d81fb438d6",
+			ServiceAccountName: "kacho-iori-acl-controller", Audience: "https://iori-api-projection.prt-iori.svc.cluster.local:11444"}}
 }
 
 type apiFixture struct {

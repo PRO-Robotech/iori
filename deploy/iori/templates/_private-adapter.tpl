@@ -262,15 +262,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- fail "proxy.fence.readers requires one or more exact reader roles" -}}
 {{- end -}}
 {{- $allowed := dict
-    "aclController" (dict "app.kubernetes.io/name" "iori-acl-controller" "app.kubernetes.io/instance" "iori-acl-controller"
-                          "app.kubernetes.io/component" "vault-projection-reconcile")
     "proxy" (include "iori.walOwnerLabels" "iori-proxy" | fromJson)
     "api" (include "iori.walOwnerLabels" "iori-api" | fromJson) -}}
 {{- $readerURIs := list -}}
 {{- $ingressPeers := list -}}
 {{- range $role, $uri := $fence.readers -}}
   {{- if not (hasKey $allowed $role) -}}
-    {{- fail "proxy.fence.readers permits only aclController, proxy or api" -}}
+    {{- fail "proxy.fence.readers permits only proxy or api" -}}
   {{- end -}}
   {{- if not (and (kindIs "string" $uri) (regexMatch $peerPattern $uri) (not (regexMatch `/\.{1,2}(/|$)` $uri))
                   (le (len $uri) 2048) (not (has $uri $readerURIs))) -}}

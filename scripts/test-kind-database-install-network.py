@@ -232,7 +232,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
-            "prt-iori": 52, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
+            "prt-iori": 45, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
             "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 3, "prt-oci-publish": 3, "prt-zot": 1,
         })
         identity = "tls-iori-database-reference-to-kaname-client"
@@ -258,7 +258,8 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                   (x["metadata"]["namespace"], x["metadata"]["name"]) in referenced}
         self.assertNotIn("pki-application-publisher-server", issued)
         self.assertIn("pki-application-publisher-client", issued)
-        self.assertEqual(len(issued), 24)
+        self.assertNotIn("pki-projection-client", issued)
+        self.assertEqual(len(issued), 23)
         for ns, signer in (("prt-iori", "iori-environment-withdrawal-permit"),
                            ("prt-kaname", "kaname-environment-withdrawal-receipt")):
             leaf, = [x for x in system if x["kind"] == "Certificate" and x["spec"].get("commonName") == signer]
@@ -306,6 +307,21 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         proxy_policy = iori["NetworkPolicy", "iori-proxy"]
         controller = iori["Deployment", "iori-controller"]
         controller_policy = iori["NetworkPolicy", "iori-controller"]
+        acl = iori["Deployment", "iori-acl-controller"]
+        acl_policy = iori["NetworkPolicy", "iori-vault-projection-reconcile"]
+        self.assert_path("prt-iori", acl, acl_policy, "prt-iori", api, api_policy,
+                         iori["Service", "iori-api-projection"], 11444)
+        self.assertFalse(permits_pod(api_policy, "ingress", "prt-iori", "prt-iori", labels(acl), 11443, "projection"))
+        for other in (controller, proxy, api):
+            self.assertFalse(permits_pod(api_policy, "ingress", "prt-iori", "prt-iori", labels(other), 11444, "acl-projection"))
+        for target, port in ((labels(api), 11443), (labels(proxy), 10443), (labels(proxy), 14443),
+                             ({"cnpg.io/cluster": "iori-postgres", "cnpg.io/instanceRole": "primary"}, 5432)):
+            self.assertFalse(permits_pod(acl_policy, "egress", "prt-iori", "prt-iori", target, port))
+        for policy in (v for (kind, _), v in iori.items() if kind == "NetworkPolicy"):
+            if selects(policy["spec"]["podSelector"], labels(acl)):
+                for rule in policy["spec"].get("egress", []):
+                    self.assertTrue(rule.get("ports"))
+                    self.assertFalse({p["port"] for p in rule["ports"]} & {5432, 10443, 11443, 14443})
         capture_service = cnpg_docs["Service", "prt-cnpg", CAPTURE]
         self.assert_path("prt-iori", controller, controller_policy, "prt-cnpg", capture, capture_policy, capture_service, 18447)
         self.assertFalse(permits_pod(proxy_policy, "egress", "prt-iori", "prt-cnpg", labels(capture), 18447))

@@ -30,6 +30,7 @@ const (
 // VaultProjectionAuthorityConfig declares the Iori reader used by the external
 // projector identities and explicitly installed Account and Project scopes.
 type VaultProjectionAuthorityConfig struct {
+	ACL                  *apiruntime.ACLFederation                  `json:"aclFederation,omitempty"`
 	ControllerProof      bool                                       `json:"controllerProof,omitempty"`
 	Listen               ControllerListener                         `json:"listen"`
 	CallerURIs           []string                                   `json:"callerUris"`
@@ -172,7 +173,7 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 		}
 		human = &enrollment
 	}
-	return &apiruntime.VaultProjectionAuthorityConfig{Listener: listener, NativeWorkloads: native, Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
+	return &apiruntime.VaultProjectionAuthorityConfig{ACL: profile.ACL, Listener: listener, NativeWorkloads: native, Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
 		CallerURIs: profile.CallerURIs, Projects: profile.Projects, Timeout: profile.Timeout.Value(),
 		ReconcilerURIs: profile.ReconcilerURIs, PendingEnrollments: profile.PendingEnrollments,
 		PublishedEnrollments: profile.PublishedEnrollments, ProjectEnrollments: profile.ProjectEnrollments,

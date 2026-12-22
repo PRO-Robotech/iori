@@ -41,6 +41,7 @@ MIGRATOR_MEMBER = "usr/local/bin/kaname-migrator"
 PRIOR_HEAD = int(OCI["WITHDRAWAL_MIGRATION"].rsplit(b"/", 1)[1].split(b"_", 1)[0])
 OCI_METADATA_LIMIT = 64 << 10
 MANIFESTS = ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml")
+ACL_MANIFEST = "iori-acl-controller.iam.yaml"
 ADMIN = "kaname_probe_admin"
 OWNER = "kaname_migrator"
 RUNTIME_LOGIN = "kaname_runtime"
@@ -428,32 +429,46 @@ def model_arguments(root, database):
     generation.mkdir(parents=True)
     (delivery / "..data").symlink_to(generation.name, target_is_directory=True)
     documents = {}
-    for name in MANIFESTS:
-        data = (IORI / "deploy/kaname" / name).read_bytes()
+    manifests = {name: IORI / "deploy/kaname" / name for name in MANIFESTS}
+    manifests[ACL_MANIFEST] = IORI / "deploy/platform/kaname/files/authority" / ACL_MANIFEST
+    for name, path in manifests.items():
+        data = path.read_bytes()
         documents[name] = data.decode("utf-8")
         (generation / name).write_bytes(data)
         (delivery / name).symlink_to(Path("..data") / name)
     database_file = root / "database.json"
     database_file.write_bytes(go_json(database))
     federation_file = root / "initial-federation.json"
-    federation = go_json({
+    intent = {
         "module": "iori-controller-installation",
         "accountId": "acc1a18042d81fb438d6",
         "serviceAccountName": "kacho-iori-controller",
         "clientId": "soc10000000000000001",
         "issuer": "https://kubernetes.default.svc",
-        "subject": "system:serviceaccount:prt-iori:kacho-iori-controller",
+        "subject": "system:serviceaccount:prt-iori:iori-controller",
         "audience": "https://iori-api-private.prt-iori.svc.cluster.local:9443",
         "keyAlgorithm": "ES256",
         "publicKeyPem": public_pem().decode("ascii"),
         "expiresAt": int(time()) + 3600,
-    })
+    }
+    federation = go_json(intent)
     federation_file.write_bytes(federation)
+    acl_federation_file = root / "acl-initial-federation.json"
+    acl_federation = go_json({
+        **intent,
+        "module": "iori-acl-controller-installation",
+        "serviceAccountName": "kacho-iori-acl-controller",
+        "clientId": "soc10000000000000002",
+        "subject": "system:serviceaccount:prt-iori:iori-vault-projection-reconcile",
+        "audience": "https://iori-api-projection.prt-iori.svc.cluster.local:11444",
+    })
+    acl_federation_file.write_bytes(acl_federation)
     return [
         "--database-pin-file", database_file, "--manifest-dir", delivery,
         "--manifest-sha256", sha256(go_json(documents)).hexdigest(),
         "--bootstrap-pem-sha256", sha256(public_pem()).hexdigest(),
         "--initial-federation-file", federation_file, "--initial-federation-sha256", sha256(federation).hexdigest(),
+        "--acl-initial-federation-file", acl_federation_file, "--acl-initial-federation-sha256", sha256(acl_federation).hexdigest(),
     ]
 
 

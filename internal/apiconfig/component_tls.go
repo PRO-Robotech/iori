@@ -16,8 +16,6 @@ import (
 const (
 	installationAPIServerURI        = "spiffe://iori-kind.local/owners/iori-api"
 	installationProxyInternalURI    = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal"
-	installationACLProxyURI         = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"
-	installationACLAPIURI           = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api"
 	installationProxyAPIURI         = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"
 	installationProjectionOrigin    = "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
 	installationProxyDispatchOrigin = "https://iori-vault-route.prt-iori.svc.cluster.local"
@@ -30,16 +28,13 @@ func installedProxyEndpoint(origin, peer, expected string) bool {
 
 func installedComponentPair(origin, peer, client string) bool {
 	switch client {
-	case installationProxyAPIURI, installationACLAPIURI:
+	case installationProxyAPIURI:
 		return origin == installationProjectionOrigin && peer == installationAPIServerURI
 	case installationProxyInternalURI:
 		return installedProxyEndpoint(origin, peer, installationProxyWALOrigin) ||
 			installedProxyEndpoint(origin, peer, installationProxyPolicyOrigin) ||
 			installedProxyEndpoint(origin, peer, installationProxyFenceOrigin) ||
 			installedProxyEndpoint(origin, peer, installationProxyGuardOrigin)
-	case installationACLProxyURI:
-		return installedProxyEndpoint(origin, peer, installationProxyWALOrigin) ||
-			installedProxyEndpoint(origin, peer, installationProxyFenceOrigin)
 	}
 	return false
 }
@@ -56,7 +51,7 @@ func componentRouteIdentities(peers []string, identities []vaultRouteIdentity, o
 		}
 		uri := leaf.URIs[0].String()
 		switch uri {
-		case installationProxyInternalURI, installationACLProxyURI, installationProxyAPIURI, installationACLAPIURI:
+		case installationProxyInternalURI, installationProxyAPIURI:
 			if !installedComponentPair(owner.Origin, owner.PeerURI, uri) || owner.RootCAs == nil ||
 				!ownerhttp.MatchesPeerURI(leaf, uri) || !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) {
 				return errors.New("component client requires the installed origin, peer and client certificate")
@@ -71,7 +66,6 @@ func componentRouteIdentities(peers []string, identities []vaultRouteIdentity, o
 		return separateVaultRouteIdentities(peers, identities)
 	}
 	_, internal := allowed[installationProxyInternalURI]
-	_, acl := allowed[installationACLProxyURI]
 	seen := make(map[string]bool)
 	unique := make([]vaultRouteIdentity, 0, len(identities))
 	for _, id := range identities {
@@ -99,8 +93,8 @@ func componentRouteIdentities(peers []string, identities []vaultRouteIdentity, o
 	for _, peer := range peers {
 		// The proxy also calls its own listeners. A caller pin is never
 		// substituted for the server certificate or its key.
-		if peer == installationProxyServerURI && (internal || acl) &&
-			(internal && seen[peer] || slices.Contains(uniquePeers, peer)) {
+		if peer == installationProxyServerURI && internal &&
+			(seen[peer] || slices.Contains(uniquePeers, peer)) {
 			continue
 		}
 		if peer == installationProxyInternalURI && internal && seen[peer] && seen[installationProxyServerURI] {

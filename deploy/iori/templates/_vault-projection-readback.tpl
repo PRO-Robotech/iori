@@ -137,12 +137,14 @@
   {{- $pair := dict -}}
   {{- range $use, $suffix := dict "metadata" "metadata" "profileRead" "profile" -}}
     {{- $role := printf "iori-projection-%s-%s" $mode $suffix -}}
-    {{- $_ := set $pair $use (dict "role" $role "policy" $role "commonName" $role) -}}
+    {{- $_ := set $pair $use (dict "role" $role "policy" $role "namespace" "prt-iori"
+         "serviceAccount" (ternary "iori-api" "iori-vault-projection-reconcile" (eq $mode "proof"))
+         "audience" (printf "vault://prt-iori/%s" $role)) -}}
   {{- end -}}
   {{- $_ := set $workloads $mode $pair -}}
 {{- end -}}
-{{- $expected := dict "version" 2 "installationId" .Values.installationId "profileDigest" $login.digests.humanProfileDigest
-      "closedBootstrap" true "authMount" "iori-projection-cert" "humanIdentityLookup" true "humanRoleActivation" true
+{{- $expected := dict "version" 3 "installationId" .Values.installationId "profileDigest" $login.digests.humanProfileDigest
+      "closedBootstrap" true "authMount" "k8s-kind" "humanIdentityLookup" true "humanRoleActivation" true
       "subjects" (dict) "workloads" $workloads -}}
 {{- dict "expected" $expected "subjects" (list) "trust" (dict "openbao-ca.crt" $ca)
          "jwtProfile" $login.jwtProfile "deferredHuman" true | mustToJson -}}

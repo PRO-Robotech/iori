@@ -3,7 +3,7 @@
 {{- $name := "openbao-platform-authorization" -}}
 {{- $namespace := "prt-openbao" -}}
 {{- $ioriNamespace := .Release.Namespace -}}
-{{- $result := "openbao-iori-projection-cert-profile" -}}
+{{- $result := "openbao-iori-projection-profile" -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -24,7 +24,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [{{ $cli.vault.receiptName }}, iori-projection-public]
+    resourceNames: [{{ $cli.vault.receiptName }}]
     verbs: [get]
   - apiGroups: [""]
     resources: [configmaps]

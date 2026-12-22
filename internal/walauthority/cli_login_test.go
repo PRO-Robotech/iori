@@ -210,7 +210,10 @@ func TestContractAdmissionMatchesOnlyEnrolledComponents(t *testing.T) {
 		store.ContractDeploymentAdmission: true, store.ContractWorkloadSnapshot: true,
 		store.ContractJobReceiptWrite: true, store.ContractJobReceiptRead: true, store.ContractJobPlan: true,
 	}
-	for _, role := range []string{"proxy", "leaseSigner", MigrationStageIssuerRole, QualificationCaptureRole, "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "projectionReconciler", "assignmentController", WorkloadPlanCallerRole} {
+	if ValidPinnedCallerRole("projectionReconciler") {
+		t.Fatal("retired ACL controller WAL role is still installable")
+	}
+	for _, role := range []string{"proxy", "leaseSigner", MigrationStageIssuerRole, QualificationCaptureRole, "workloadReadback", "workloadFenceReadback", "projectionProof", "vaultRoute", "vaultWorkloadGuard", "assignmentController", WorkloadPlanCallerRole} {
 		if !ValidPinnedCallerRole(role) {
 			t.Fatal("uninstallable WAL role", role)
 		}

@@ -108,7 +108,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
 		_, epochPin := auditRoles[role.name]
-		if c.Persistent != (epochPin || strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || (role.ed25519 && !role.proofCertificate) || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
+		if c.Persistent != (epochPin || strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || (role.ed25519 && !role.proofCertificate) || role.authority == "proxy-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{
@@ -158,8 +158,8 @@ func TestBaoChartMatchesIoriBaseVerificationRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	names = slices.DeleteFunc(names, func(name string) bool { return name == "iori-oauth-mint" || name == "kaname-internal" })
-	if len(names) != 34 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
-		t.Fatal("the active Iori chart and Go must verify the same 34 sorted certificate roles")
+	if len(names) != 27 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
+		t.Fatal("the active Iori chart and Go must verify the same 27 sorted certificate roles")
 	}
 	checksum := digest([]byte(strings.Join(names, "\n")))
 	if _, err := baoCertificateVerificationRoles("prt-iori", ioriBaseCertificateProfile, checksum); err != nil {

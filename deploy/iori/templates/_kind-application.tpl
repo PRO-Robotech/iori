@@ -100,6 +100,27 @@
      "federation.trustExpiresAt" (dateInZone "2006-01-02T15:04:05Z" $expiry "UTC") -}}
 {{- $network := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity-config" "release" (ternary "kaname" "iori-kind-identity" $unified)) | mustFromJson -}}
 {{- $api := mustFromJson (get $network "config.json") -}}
+{{- if $unified -}}
+  {{- $aclRaw := get $identity "acl-initial-federation.json" -}}
+  {{- $acl := mustFromJson $aclRaw -}}
+  {{- $aclSelection := dict "module" $acl.module "accountId" $acl.accountId "serviceAccountName" $acl.serviceAccountName "audience" $acl.audience -}}
+  {{- if not (and (eq (sha256sum $aclRaw) (get $identity "acl-initial-federation.sha256"))
+                  (eq (len $acl) 10) (deepEqual $aclSelection $api.aclFederation)
+                  (eq $acl.module "iori-acl-controller-installation") (eq $acl.serviceAccountName "kacho-iori-acl-controller")
+                  (eq $acl.accountId $fed.accountId) (eq $acl.issuer $fed.issuer)
+                  (eq $acl.keyAlgorithm $fed.keyAlgorithm) (eq $acl.publicKeyPem $fed.publicKeyPem)
+                  (eq $acl.subject "system:serviceaccount:prt-iori:iori-vault-projection-reconcile")
+                  (eq $acl.audience "https://iori-api-projection.prt-iori.svc.cluster.local:11444")
+                  (regexMatch "^soc[0-9a-hjkmnp-tv-z]{17}$" $acl.clientId) (ne $acl.clientId $fed.clientId)
+                  (eq (int64 $acl.expiresAt) $expiry)) -}}
+    {{- fail "the active Kaname ACL controller identity differs from the Kind OIDC publication" -}}
+  {{- end -}}
+  {{- $aclServiceAccount := "svad3c477f1b3ffbb975" -}}
+  {{- $_ := merge $bindings (dict "aclFederation.accountId" $acl.accountId "aclFederation.clientId" $acl.clientId
+         "aclFederation.serviceAccountId" $aclServiceAccount "aclFederation.subjectId" (printf "service_account:%s" $aclServiceAccount)
+         "aclFederation.serviceAccountClients" (dict $acl.clientId $aclServiceAccount) "aclFederation.maxTokenTtl" "15m"
+         "aclFederation.trustExpiresAt" (dateInZone "2006-01-02T15:04:05Z" $expiry "UTC") "aclFederation.audience" $acl.audience) -}}
+{{- end -}}
 {{- $service := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
 {{- $ip := dig "spec" "clusterIP" "" $service -}}
 {{- $serviceHTTPS := false -}}
@@ -151,8 +172,7 @@
 {{- $_ := set $bindings "network.nativeAdmissionCIDR" "10.244.0.1/32" -}}
 {{- $_ := set $bindings "network.kubernetesOrigin" (printf "https://%s:%d" $api.apiEndpointIp (int $api.apiEndpointPort)) -}}
 {{- $pins := include "iori.baoPublicPins" . | mustFromJson -}}
-{{- range $key, $role := dict "controllerWal" "iori-controller-to-proxy-client" "proxyWal" "iori-proxy-internal-client"
-                              "reconcileWal" "iori-acl-controller-to-proxy-client" -}}
+{{- range $key, $role := dict "controllerWal" "iori-controller-to-proxy-client" "proxyWal" "iori-proxy-internal-client" -}}
   {{- $_ := set $bindings (printf "pins.%s" $key) (get $pins (printf "%s.spki.sha256" $role)) -}}
 {{- end -}}
 {{- range $key, $role := dict "apiRouteProof" "api-route-proof" "workloadDelivery" "delivery-proof"

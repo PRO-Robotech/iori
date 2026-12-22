@@ -17,12 +17,7 @@
 {{- $pod := dict "name" $name "projection" $projection "mount" $profile.mount
     "projectedSources" $sources "resources" $profile.resources "readiness" "/var/run/iori/acl-controller-ops/reconcile.ready" -}}
 {{ printf "\n---\n" -}}
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-automountServiceAccountToken: false
+{{ include "iori.controllerFederationRBAC" (dict "name" $name "namespace" $namespace "audience" "https://kaname.prt-kaname.svc.cluster.local:9096") }}
 ---
 {{ $materialResource | toYaml }}
 ---

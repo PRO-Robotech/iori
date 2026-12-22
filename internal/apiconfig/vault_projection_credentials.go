@@ -37,6 +37,9 @@ type openBaoProjectionCertificateRole struct {
 }
 
 func (v projectionOwnerVault) nativeCredentialFiles() []string {
+	if p := v.OpenBaoKubernetesAuth; p != nil {
+		return []string{p.MetadataTokenFile, p.ProfileTokenFile}
+	}
 	if p := v.OpenBaoCertificateAuth; p != nil {
 		return []string{p.Metadata.KeyFile, p.ProfileRead.KeyFile}
 	}

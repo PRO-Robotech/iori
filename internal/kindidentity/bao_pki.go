@@ -97,7 +97,6 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-postgres-api", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_api", databaseUser: true},
 	{name: "iori-proxy-to-postgres-client", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_proxy", databaseUser: true},
 	{name: "iori-postgres-vault-projection-proof", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_vault_projection_proof", databaseUser: true},
-	{name: "iori-postgres-vault-projection-reconcile", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_vault_projection_reconcile", databaseUser: true},
 	{name: "iori-controller-to-postgres-client", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_controller", databaseUser: true},
 	{name: "iori-postgres-wal-observer", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_wal_observer", databaseUser: true},
 	{name: "iori-postgres-wal-genesis-consumer", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_wal_genesis_consumer", databaseUser: true},
@@ -122,10 +121,6 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "vault-projection-proof-signing", namespace: "prt-iori", authority: "iori-signing", commonName: "vault-projection-proof-signing", ed25519: true},
 	{name: "delivery-proof", namespace: "prt-iori", authority: "iori-signing", commonName: "delivery-proof", ed25519: true},
 	{name: "workload-owner", namespace: "prt-iori", authority: "iori-signing", commonName: "workload-owner", ed25519: true},
-	{name: "iori-projection-proof-metadata", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-proof-metadata"},
-	{name: "iori-projection-proof-profile", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-proof-profile"},
-	{name: "iori-projection-reconcile-metadata", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-reconcile-metadata"},
-	{name: "iori-projection-reconcile-profile", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-reconcile-profile"},
 	{name: "iori-oauth-mint", namespace: "prt-openbao", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
 	{name: "iori-api-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"internal-gw.prt-envoy.svc.cluster.local", "iori-api-private.prt-iori.svc.cluster.local", "iori-api-projection.prt-iori.svc.cluster.local", "iori-api.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api"},
 	{name: "iori-gateway-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-gateway.prt-iori.svc.cluster.local"}},
@@ -149,8 +144,6 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-controller-to-proxy-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy"},
 	{name: "iori-proxy-internal-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal"},
 	{name: "iori-proxy-to-api-client", namespace: "prt-iori", authority: "candidate-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"},
-	{name: "iori-acl-controller-to-api-client", namespace: "prt-iori", authority: "candidate-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api"},
-	{name: "iori-acl-controller-to-proxy-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"},
 }
 
 const (
@@ -164,8 +157,6 @@ var ioriBaseCertificateRoles = [...]string{
 	"api-route-proof",
 	"controller",
 	"delivery-proof",
-	"iori-acl-controller-to-api-client",
-	"iori-acl-controller-to-proxy-client",
 	"iori-api-server",
 	"iori-api-to-kaname-client",
 	"iori-api-to-proxy-client",
@@ -179,13 +170,8 @@ var ioriBaseCertificateRoles = [...]string{
 	"iori-postgres-migrate",
 	"iori-postgres-replication",
 	"iori-postgres-server",
-	"iori-postgres-vault-projection-reconcile",
 	"iori-postgres-wal-genesis-consumer",
 	"iori-postgres-wal-observer",
-	"iori-projection-proof-metadata",
-	"iori-projection-proof-profile",
-	"iori-projection-reconcile-metadata",
-	"iori-projection-reconcile-profile",
 	"iori-proxy-internal-client",
 	"iori-proxy-server",
 	"iori-proxy-to-api-client",
@@ -676,7 +662,7 @@ func (b baoClient) ensureKindIssuerPolicy(ctx context.Context, token, name, poli
 }
 
 func kindCommonNameClient(role kindPKIRole) bool {
-	return role.authority == "projection-client" || role.authority == kindD5BindingClientCA
+	return role.authority == kindD5BindingClientCA
 }
 
 // cert-manager sends CSR names separately. Validate those fields in the ACL

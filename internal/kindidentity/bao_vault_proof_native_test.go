@@ -6,15 +6,18 @@ package kindidentity
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"maps"
-	"math/big"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,12 +46,21 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	issuer, certs, pins := nativeVaultProofCertificates(t)
-	plan, err := projectionPlan(jwt, issuer, unifiedKindPKIProfile)
+	plan, err := projectionPlan(jwt, unifiedKindPKIProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	bearerFiles, credentials := nativeVaultProofKubernetesCredentials(t)
+	reviewer := databaseEnrollmentFixtureJWT(t, "fixture.kubernetes")
+	var reviews atomic.Int64
+	kube := httptest.NewTLSServer(databaseDataProbeTokenReview(credentials, reviewer, &reviews))
+	t.Cleanup(kube.Close)
+	kubeCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kube.Certificate().Raw})
 	write(t, "sys/auth/"+FoundationAuthMount, map[string]string{"type": "kubernetes"})
+	write(t, FoundationKubernetesConfigPath, map[string]any{
+		"kubernetes_host": kube.URL, "kubernetes_ca_cert": string(kubeCA),
+		"token_reviewer_jwt": reviewer, "disable_local_ca_jwt": true, "disable_iss_validation": true,
+	})
 	if err := bao.configure(ctx, plan, root); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +94,7 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	read := func(ctx context.Context, path string) (map[string]any, error) {
 		return bao.readDatabaseEnrollmentRecord(ctx, root, path)
 	}
-	raw, err := verifiedProjectionProfile(ctx, read, issuer, publishedProfile, digest(serverSPKI), readbackClient, pins)
+	raw, err := verifiedProjectionProfile(ctx, read, publishedProfile, digest(serverSPKI), readbackClient)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +104,8 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	}
 
 	const humanID = "usr0123456789abcdefg"
-	write(t, entityPrefix+humanID, map[string]any{"disabled": false})
-	humanEntity, err := read(ctx, entityPrefix+humanID)
+	write(t, "identity/entity/name/"+humanID, map[string]any{"disabled": false})
+	humanEntity, err := read(ctx, "identity/entity/name/"+humanID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +113,7 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	if !entityID.MatchString(id) {
 		t.Fatal("invalid human fixture entity")
 	}
-	write(t, aliasPath, map[string]string{"name": humanID, "canonical_id": id, "mount_accessor": receipt.JWTMountAccessor})
+	write(t, "identity/entity-alias", map[string]string{"name": humanID, "canonical_id": id, "mount_accessor": receipt.JWTMountAccessor})
 
 	jwtConfig, err := platformLoginJWTConfig(kanameCA)
 	if err != nil {
@@ -131,7 +143,7 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	if err := json.Unmarshal(jwt[len(jwt)-1].Data, &workloadRole); err != nil {
 		t.Fatal(err)
 	}
-	var sessions vaultprojection.OpenBaoCertificateSessions
+	var sessions vaultprojection.OpenBaoKubernetesSessions
 	for _, tc := range []struct {
 		name, subject, client, rolePath, version string
 		role                                     map[string]any
@@ -146,21 +158,27 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 			}
 			newNative := func(stage string) *vaultprojection.VaultMetadataClient {
 				t.Helper()
-				role := func(purpose string) vaultprojection.OpenBaoCertificateRole {
+				role := func(purpose string) vaultprojection.OpenBaoKubernetesRole {
 					binding := receipt.Workloads[stage][purpose]
-					return vaultprojection.OpenBaoCertificateRole{Role: binding.Role, Policy: binding.Policy, EntityID: binding.EntityID, Certificate: certs[binding.Role]}
+					return vaultprojection.OpenBaoKubernetesRole{
+						Role: binding.Role, Policy: binding.Policy, Audience: binding.Audience, TokenFile: bearerFiles[binding.Role],
+						ServiceAccountName: binding.ServiceAccount, ServiceAccountNamespace: binding.Namespace,
+					}
 				}
-				certAuth := vaultprojection.OpenBaoCertificateAuth{AuthMount: receipt.AuthMount, ServerSPKISHA256: serverPin,
-					Metadata: role("metadata"), ProfileRead: role("profileRead")}
-				var shared *vaultprojection.OpenBaoCertificateSessions
+				kubeAuth := vaultprojection.OpenBaoKubernetesAuth{
+					AuthMount: receipt.AuthMount, ServerSPKISHA256: serverPin,
+					Metadata: role("metadata"), ProfileRead: role("profileRead"),
+					ReadProjectedToken: func(path string, _ int) ([]byte, error) { return os.ReadFile(path) },
+				}
+				var shared *vaultprojection.OpenBaoKubernetesSessions
 				if stage == "proof" {
 					shared = &sessions
 				}
 				client, err := vaultprojection.NewVaultMetadataClient(vaultprojection.VaultMetadataConfig{
-					CertificateSessions: shared,
-					Endpoint:            endpoint, RootCAs: roots, Timeout: 3 * time.Second, InstallationID: config.InstallationID,
+					KubernetesSessions: shared,
+					Endpoint:           endpoint, RootCAs: roots, Timeout: 3 * time.Second, InstallationID: config.InstallationID,
 					ProfileDigest: profileDigest, OpenBao: &human, OpenBaoWorkload: &workload,
-					WorkloadClients: config.WorkloadClients, CertificateAuth: &certAuth,
+					WorkloadClients: config.WorkloadClients, KubernetesAuth: &kubeAuth,
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -213,33 +231,33 @@ func TestNativeOpenBaoVaultProof(t *testing.T) {
 	}
 }
 
-func nativeVaultProofCertificates(t *testing.T) (string, map[string]tls.Certificate, map[string]string) {
+func nativeVaultProofKubernetesCredentials(t *testing.T) (map[string]string, map[string]databaseDataProbeReviewCredential) {
 	t.Helper()
-	now := time.Now()
-	key := kindPKITestKey(t)
-	issuer := kindPKITestCA(t, "Iori Kind projection-client CA", 1, 0, now, kindPKICATTL, key, nil, key)
-	certs := make(map[string]tls.Certificate, len(projectionAccessors))
-	pins := make(map[string]string, len(projectionAccessors))
-	for i, accessor := range projectionAccessors {
-		name := accessor.name()
-		clientKey := kindPKITestKey(t)
-		leaf := &x509.Certificate{
-			SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: name},
-			NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		}
-		raw, err := x509.CreateCertificate(rand.Reader, leaf, issuer, &clientKey.PublicKey, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert, err := x509.ParseCertificate(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		certs[name] = tls.Certificate{Certificate: [][]byte{raw, issuer.Raw}, PrivateKey: clientKey, Leaf: cert}
-		pins[name+".spki.sha256"] = digest(cert.RawSubjectPublicKeyInfo)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return kindPKIPublicPEM(issuer), certs, pins
+	directory := t.TempDir()
+	now := time.Now()
+	files := make(map[string]string)
+	credentials := make(map[string]databaseDataProbeReviewCredential)
+	for index, access := range projectionAccessors {
+		binding := access.binding()
+		actor := FoundationRole{Name: binding.Role, Namespace: binding.Namespace, ServiceAccount: binding.ServiceAccount}
+		accountUID, podUID := kindPKITestID(100+index/2), kindPKITestID(200+index/2)
+		jwt := databaseOfferFixtureJWT(t, key, now, actor, binding.Audience, func(claims map[string]any) {
+			native := claims["kubernetes.io"].(map[string]any)
+			native["serviceaccount"].(map[string]string)["uid"] = accountUID
+			native["pod"] = map[string]string{"name": actor.ServiceAccount + "-fixture", "uid": podUID}
+		})
+		path := filepath.Join(directory, binding.Role)
+		if err := os.WriteFile(path, []byte(jwt), 0600); err != nil {
+			t.Fatal(err)
+		}
+		files[binding.Role] = path
+		credentials[binding.Audience] = databaseDataProbeReviewCredential{jwt: jwt, role: actor, uid: accountUID}
+	}
+	return files, credentials
 }
 
 type nativeVaultProofFixture struct {

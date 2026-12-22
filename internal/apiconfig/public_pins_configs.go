@@ -108,7 +108,6 @@ func (c *walOwnerConfiguration) installedPublicReferences() publicPinReferences 
 	}
 	roles := [...]struct{ role, serviceAccount, pin string }{
 		{"assignmentController", "iori-controller-to-proxy", publicPinControllerCaller},
-		{"projectionReconciler", "iori-acl-controller-to-proxy", publicPinReconcilerCaller},
 		{"proxy", "iori-proxy-internal", publicPinProxyCaller},
 	}
 	for _, allowed := range roles {

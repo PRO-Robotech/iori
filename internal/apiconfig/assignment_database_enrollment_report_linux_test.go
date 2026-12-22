@@ -54,7 +54,7 @@ func TestAssignmentDatabaseEnrollmentReportReloadsProjection(t *testing.T) {
 		issuer := newProjectionTestCA(t, "D5 enrollment fixture", 20+serial, time.Now(), nil).pem
 		writeFile(t, material, "d5-binding-client.ca.crt", issuer, 0440)
 		pin := sha256.Sum256([]byte(version))
-		_, profile := projectionReadbackV2Fixture("proof", "")
+		_, profile := projectionReadbackV3Fixture("proof")
 		profile.InstallationID = installation
 		profile.ServerSPKISHA256 = hex.EncodeToString(pin[:])
 		clear(profile.Subjects)

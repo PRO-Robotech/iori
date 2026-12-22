@@ -78,7 +78,7 @@
 {{- end }}
 {{- if .vaultProjectionJournalSQL }}
   {{- $roles = append $roles (dict "name" "iori_vault_projection_proof" "inherit" true "inRoles" (list "iori_vault_projection_reader")) }}
-  {{- $roles = append $roles (dict "name" "iori_vault_projection_reconcile" "inherit" true "inRoles" (list "iori_vault_projection_runtime")) }}
+  {{- $roles = append $roles (merge (dict "name" "iori_vault_projection_reconcile" "inherit" true "inRoles" (list "iori_vault_projection_runtime")) $restrictedRole) }}
 {{- end }}
 {{- if hasKey $journals "job-ledger" }}
   {{- $roles = append $roles (merge (dict "name" "iori_job_outcome_reader" "inherit" true "inRoles" (list "iori_job_outcome_read_runtime")) $restrictedRole) }}
@@ -128,6 +128,7 @@
 {{- $directUsers := $certificateUsers }}
 {{- range $component, $client := include "iori.postgresComponentClients" $ | fromJson }}
   {{- $users := list }}
+  {{- $aclJournal := and (eq $component "iori-api") (has "iori_vault_projection_reconcile" $certificateUsers) }}
   {{- range $user := $client.users }}
     {{- if has $user $certificateUsers }}
       {{- $users = append $users $user }}
@@ -135,10 +136,17 @@
       {{- $directUsers = without $directUsers $user }}
     {{- end }}
   {{- end }}
-  {{- if $users }}
+  {{- if or $users $aclJournal }}
     {{- $labels := include "iori.walOwnerLabels" $component | fromJson }}
     {{- $podSelectors = append $podSelectors (dict "name" $component "selector" (dict "matchLabels" $labels)) }}
+  {{- end }}
+  {{- if $users }}
     {{- $componentHBA = append $componentHBA (printf "hostssl iori %s ${podselector:%s} cert map=%s" (join "," $users) $component $client.commonName) }}
+  {{- end }}
+  {{- if $aclJournal }}
+    {{- $componentHBA = append $componentHBA "hostssl iori iori_vault_projection_reconcile ${podselector:iori-api} cert map=iori_projection_api" }}
+    {{- $ident = append $ident "iori_projection_api iori_api iori_vault_projection_reconcile" }}
+    {{- $directUsers = without $directUsers "iori_vault_projection_reconcile" }}
   {{- end }}
 {{- end }}
 {{- if and $orderBootstrap $unified }}

@@ -1,6 +1,6 @@
 {{- define "iori.kaname.authorityDelivery" -}}
 {{- $manifests := dict -}}
-{{- range $file := list "iori.iam.yaml" "iori-installation.iam.yaml" "iori-controller.iam.yaml" -}}
+{{- range $file := list "iori.iam.yaml" "iori-installation.iam.yaml" "iori-controller.iam.yaml" "iori-acl-controller.iam.yaml" -}}
   {{- $path := printf "files/authority/%s" $file -}}
   {{- $_ := set $manifests $file (required (printf "missing Kaname authority manifest %s" $path) ($.Files.Get $path)) -}}
 {{- end -}}
@@ -18,6 +18,11 @@
     configMapKeyRef:
       name: iori-kind-identity
       key: initial-federation.sha256
+- name: ACL_INITIAL_FEDERATION_SHA256
+  valueFrom:
+    configMapKeyRef:
+      name: iori-kind-identity
+      key: acl-initial-federation.sha256
 {{- end -}}
 
 {{- define "kaname-installation.publicationInitContainers" -}}
@@ -43,6 +48,10 @@
     - /etc/kaname/publication-input/initial-federation.json
     - --initial-federation-sha256
     - $(INITIAL_FEDERATION_SHA256)
+    - --acl-initial-federation-file
+    - /etc/kaname/publication-input/acl-initial-federation.json
+    - --acl-initial-federation-sha256
+    - $(ACL_INITIAL_FEDERATION_SHA256)
   env:
     - name: MIGRATOR_DSN
       value: {{ include "kaname-installation.kindPostgresDSN" (list "kaname_migrator" "migrator") | quote }}
@@ -73,7 +82,9 @@
   configMap:
     name: iori-kind-identity
     defaultMode: 0440
-    items: [{key: initial-federation.json, path: initial-federation.json}]
+    items:
+      - {key: initial-federation.json, path: initial-federation.json}
+      - {key: acl-initial-federation.json, path: acl-initial-federation.json}
 - name: publication-state
   projected:
     defaultMode: 0440

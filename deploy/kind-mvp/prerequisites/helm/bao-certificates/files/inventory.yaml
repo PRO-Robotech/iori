@@ -166,30 +166,6 @@ prt-iori:
       commonName: workload-owner
       algorithm: Ed25519
       persistent: true
-    iori-projection-proof-metadata:
-      certificateName: tls-iori-infrastructure-controller-to-openbao-metadata-client
-      authority: projection-client
-      commonName: iori-projection-proof-metadata
-      usage: client auth
-      persistent: true
-    iori-projection-proof-profile:
-      certificateName: tls-iori-infrastructure-controller-to-openbao-profile-client
-      authority: projection-client
-      commonName: iori-projection-proof-profile
-      usage: client auth
-      persistent: true
-    iori-projection-reconcile-metadata:
-      certificateName: tls-iori-acl-controller-to-openbao-metadata-client
-      authority: projection-client
-      commonName: iori-projection-reconcile-metadata
-      usage: client auth
-      persistent: true
-    iori-projection-reconcile-profile:
-      certificateName: tls-iori-acl-controller-to-openbao-profile-client
-      authority: projection-client
-      commonName: iori-projection-reconcile-profile
-      usage: client auth
-      persistent: true
     iori-oauth-mint:
       certificateName: tls-iori-oauth-bootstrap-to-kaname-client
       authority: kaname-internal
@@ -359,19 +335,6 @@ prt-iori:
       usage: client auth
       uris:
         - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api
-    iori-acl-controller-to-api-client:
-      certificateName: tls-iori-acl-controller-to-api-client
-      authority: candidate-client
-      usage: client auth
-      uris:
-        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api
-    iori-acl-controller-to-proxy-client:
-      certificateName: tls-iori-acl-controller-to-proxy-client
-      authority: proxy-client
-      usage: client auth
-      uris:
-        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy
-      persistent: true
     iori-postgres-server:
       certificateName: tls-iori-postgres-server
       authority: iori-postgres
@@ -414,11 +377,6 @@ prt-iori:
       authority: iori-postgres
       usage: client auth
       commonName: iori_vault_projection_proof
-    iori-postgres-vault-projection-reconcile:
-      certificateName: tls-iori-acl-controller-to-postgres-client
-      authority: iori-postgres
-      usage: client auth
-      commonName: iori_vault_projection_reconcile
     iori-controller-to-postgres-client:
       certificateName: tls-iori-controller-to-postgres-client
       authority: iori-postgres

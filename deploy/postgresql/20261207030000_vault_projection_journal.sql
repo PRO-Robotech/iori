@@ -1,7 +1,7 @@
 -- Copyright (c) PRO-Robotech
 -- SPDX-License-Identifier: Apache-2.0
 
--- Apply as the schema owner to the external Vault projection owner's database.
+-- The central Iori API owns the writer connection and all WAL checks.
 -- Provision the restricted writer and reader groups first.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
@@ -65,16 +65,22 @@ AS $begin$
 DECLARE
     head_revision bigint;
     head_state text;
+    head_attempt uuid;
+    head_digest text;
 BEGIN
     PERFORM iori_vault_projection.require_durable_journal(true);
     -- Serialize allocation even before the subject has any revision.
     PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
         pg_catalog.jsonb_build_array(installation, profile, subject)::text, 20261207030000::bigint));
-    SELECT head.revision, head.state INTO head_revision, head_state
+    SELECT head.revision, head.state, head.attempt_id, head.projection_digest
+      INTO head_revision, head_state, head_attempt, head_digest
     FROM iori_vault_projection.revisions AS head
     WHERE head.installation_id = installation AND head.profile_digest = profile AND head.subject_id = subject
     ORDER BY head.revision DESC LIMIT 1;
     IF head_state = 'pending' THEN
+        IF head_attempt = attempt AND head_digest = projection THEN
+            RETURN head_revision;
+        END IF;
         RETURN 0;
     END IF;
     head_revision := COALESCE(head_revision, 0) + 1;
@@ -101,7 +107,20 @@ BEGIN
     WHERE head.installation_id = installation AND head.profile_digest = profile AND head.subject_id = subject
       AND head.projection_digest = projection AND head.attempt_id = attempt AND head.revision = number
       AND head.state = 'pending';
-    RETURN FOUND;
+    IF FOUND THEN
+        RETURN true;
+    END IF;
+    -- A lost acknowledgement is retryable only for the identical terminal
+    -- decision at the current head. Never revive an earlier revision.
+    RETURN EXISTS (
+        SELECT FROM iori_vault_projection.revisions AS h
+        WHERE h.installation_id = installation AND h.profile_digest = profile AND h.subject_id = subject
+          AND h.projection_digest = projection AND h.attempt_id = attempt
+          AND h.revision = number AND h.state = outcome
+          AND NOT EXISTS (SELECT FROM iori_vault_projection.revisions AS newer
+                          WHERE newer.installation_id = installation AND newer.profile_digest = profile
+                            AND newer.subject_id = subject AND newer.revision > number)
+    );
 END
 $finish$;
 

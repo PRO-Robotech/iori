@@ -12,10 +12,10 @@ index 036a1bc71627e2b0889e4ad170238ccf48d17b6c..925e6d2a771e4d3e1a89111bebdd09bd
  	// не будет. Перечень команд читает оператор — значит он тоже поверхность.
 diff --git a/cmd/migrator/model.go b/cmd/migrator/model.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..b258bb8759fc7369762f2c8d4e525cace8a9dbdb
+index 0000000000000000000000000000000000000000..e4a4daa056813d914ddb383b4cb981bcea012b26
 --- /dev/null
 +++ b/cmd/migrator/model.go
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,140 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -47,6 +47,7 @@ index 0000000000000000000000000000000000000000..b258bb8759fc7369762f2c8d4e525cac
 +type modelOptions struct {
 +	databasePinFile, manifestDir, manifestSHA256      string
 +	bootstrapSHA256, federationFile, federationSHA256 string
++	aclFederationFile, aclFederationSHA256            string
 +	installationStateFile                             string
 +}
 +
@@ -83,6 +84,8 @@ index 0000000000000000000000000000000000000000..b258bb8759fc7369762f2c8d4e525cac
 +		flags.StringVar(&selected.bootstrapSHA256, "bootstrap-pem-sha256", "", "SHA-256 of the owner-approved bootstrap public PEM")
 +		flags.StringVar(&selected.federationFile, "initial-federation-file", "", "Absolute path to the optional owner-approved federation JSON")
 +		flags.StringVar(&selected.federationSHA256, "initial-federation-sha256", "", "SHA-256 of the exact owner-approved federation JSON")
++		flags.StringVar(&selected.aclFederationFile, "acl-initial-federation-file", "", "Absolute path to the owner-approved ACL controller federation JSON")
++		flags.StringVar(&selected.aclFederationSHA256, "acl-initial-federation-sha256", "", "SHA-256 of the exact owner-approved ACL controller federation JSON")
 +		root.AddCommand(command)
 +	}
 +	return root
@@ -481,10 +484,10 @@ index 0000000000000000000000000000000000000000..0c00e7af823153f0738430cae231164d
 +}
 diff --git a/cmd/migrator/model_input.go b/cmd/migrator/model_input.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9a9d1342453be1787799a50143eb8a59b65ecf9
+index 0000000000000000000000000000000000000000..34b568277cde5969e5cf9dc589da53744308e41d
 --- /dev/null
 +++ b/cmd/migrator/model_input.go
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,246 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -517,10 +520,11 @@ index 0000000000000000000000000000000000000000..a9a9d1342453be1787799a50143eb8a5
 +}
 +
 +type modelDelivery struct {
-+	Profile          string `json:"profile"`
-+	ManifestSHA256   string `json:"manifestSha256"`
-+	BootstrapSHA256  string `json:"bootstrapPemSha256"`
-+	FederationSHA256 string `json:"initialFederationSha256,omitempty"`
++	Profile             string `json:"profile"`
++	ManifestSHA256      string `json:"manifestSha256"`
++	BootstrapSHA256     string `json:"bootstrapPemSha256"`
++	FederationSHA256    string `json:"initialFederationSha256,omitempty"`
++	ACLFederationSHA256 string `json:"aclInitialFederationSha256,omitempty"`
 +}
 +
 +type modelInput struct {
@@ -528,16 +532,12 @@ index 0000000000000000000000000000000000000000..a9a9d1342453be1787799a50143eb8a5
 +	delivery  modelDelivery
 +	digest    string
 +	documents moduleSeedDocuments
-+	intent    *moduleseed.InitialFederationIntent
++	intents   map[string]*moduleseed.InitialFederationIntent
 +}
 +
 +func (opts modelOptions) readInput() (modelInput, error) {
 +	if !enrollmentSHA256.MatchString(opts.manifestSHA256) || !enrollmentSHA256.MatchString(opts.bootstrapSHA256) {
 +		return modelInput{}, errors.New("model requires lowercase SHA-256 pins for the manifest delivery and bootstrap public PEM")
-+	}
-+	if (opts.federationFile == "") != (opts.federationSHA256 == "") ||
-+		opts.federationSHA256 != "" && !enrollmentSHA256.MatchString(opts.federationSHA256) {
-+		return modelInput{}, errors.New("model requires both the initial federation file and its lowercase SHA-256, or neither")
 +	}
 +	raw, err := readModelFile(opts.databasePinFile, 1024)
 +	if err != nil {
@@ -567,34 +567,88 @@ index 0000000000000000000000000000000000000000..a9a9d1342453be1787799a50143eb8a5
 +		return modelInput{}, err
 +	}
 +
-+	delivery := modelDelivery{modelInstallationProfile, hash, opts.bootstrapSHA256, opts.federationSHA256}
++	intents, err := opts.readFederationIntents(docs)
++	if err != nil {
++		return modelInput{}, err
++	}
++	delivery := modelDelivery{modelInstallationProfile, hash, opts.bootstrapSHA256, opts.federationSHA256, opts.aclFederationSHA256}
 +	encoded, err := json.Marshal(delivery)
 +	if err != nil {
 +		return modelInput{}, err
 +	}
-+	input := modelInput{pin: pin, documents: documents, delivery: delivery,
-+		digest: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded))}
-+	if opts.federationFile == "" {
-+		return input, nil
++	return modelInput{pin: pin, documents: documents, delivery: delivery, intents: intents,
++		digest: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded))}, nil
++}
++
++const modelACLFederationModule = "iori-acl-controller-installation"
++
++func (opts modelOptions) readFederationIntents(docs []manifest.DeliveredDocument) (map[string]*moduleseed.InitialFederationIntent, error) {
++	controller, err := readModelFederation(opts.federationFile, opts.federationSHA256, docs)
++	if err != nil {
++		return nil, err
 +	}
-+	raw, err = readModelFile(opts.federationFile, moduleseed.MaxInitialFederationIntentBytes)
-+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != opts.federationSHA256 {
-+		return modelInput{}, errors.New("initial federation file does not match its SHA-256 pin")
++	acl, err := readModelFederation(opts.aclFederationFile, opts.aclFederationSHA256, docs)
++	if err != nil {
++		return nil, err
++	}
++	intents := make(map[string]*moduleseed.InitialFederationIntent, 2)
++	if controller != nil {
++		if controller.Module == modelACLFederationModule {
++			return nil, errors.New("ACL federation requires its own initial federation input")
++		}
++		intents[controller.Module] = controller
++	}
++	for _, doc := range docs {
++		if doc.Manifest.Module != modelACLFederationModule {
++			continue
++		}
++		if !validModelACLFederation(controller, acl) {
++			return nil, errors.New("the delivered ACL controller requires its distinct owner-approved federation")
++		}
++		intents[acl.Module] = acl
++		return intents, nil
++	}
++	if acl != nil {
++		return nil, errors.New("ACL federation requires its own delivered module")
++	}
++	return intents, nil
++}
++
++func validModelACLFederation(controller, acl *moduleseed.InitialFederationIntent) bool {
++	return controller != nil && acl != nil &&
++		controller.Module == "iori-controller-installation" && acl.Module == modelACLFederationModule &&
++		acl.ServiceAccountName == "kacho-iori-acl-controller" && acl.AccountID == controller.AccountID &&
++		acl.Subject == "system:serviceaccount:prt-iori:iori-vault-projection-reconcile" &&
++		acl.Audience == "https://iori-api-projection.prt-iori.svc.cluster.local:11444" &&
++		acl.Issuer == controller.Issuer && acl.KeyAlgorithm == controller.KeyAlgorithm &&
++		acl.PublicKeyPEM == controller.PublicKeyPEM && acl.ExpiresAt == controller.ExpiresAt &&
++		acl.ClientID != controller.ClientID && acl.Subject != controller.Subject && acl.Audience != controller.Audience
++}
++
++func readModelFederation(file, hash string, docs []manifest.DeliveredDocument) (*moduleseed.InitialFederationIntent, error) {
++	if file == "" && hash == "" {
++		return nil, nil
++	}
++	if file == "" || !enrollmentSHA256.MatchString(hash) {
++		return nil, errors.New("model requires both the initial federation file and its lowercase SHA-256")
++	}
++	raw, err := readModelFile(file, moduleseed.MaxInitialFederationIntentBytes)
++	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != hash {
++		return nil, errors.New("initial federation file does not match its SHA-256 pin")
 +	}
 +	intent, err := moduleseed.ParseInitialFederationIntent(raw)
 +	if err != nil {
-+		return modelInput{}, errors.New("invalid owner-approved initial federation intent")
++		return nil, errors.New("invalid owner-approved initial federation intent")
 +	}
 +	for _, doc := range docs {
 +		if doc.Manifest.Module == intent.Module {
 +			if err := intent.ValidateDelivery(doc.Manifest); err != nil {
-+				return modelInput{}, err
++				return nil, err
 +			}
-+			input.intent = &intent
-+			return input, nil
++			return &intent, nil
 +		}
 +	}
-+	return modelInput{}, errors.New("initial federation requires its own delivered module manifest")
++	return nil, errors.New("initial federation requires its own delivered module manifest")
 +}
 +
 +func modelManifestHash(docs []manifest.DeliveredDocument) (string, error) {
@@ -682,7 +736,7 @@ index 0000000000000000000000000000000000000000..a9a9d1342453be1787799a50143eb8a5
 +}
 diff --git a/cmd/migrator/model_install.go b/cmd/migrator/model_install.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d59b588f3823d5617f9c85c5c1e1543e5cae6f0e
+index 0000000000000000000000000000000000000000..b9f624fb5f267638f69ca2ecb2fc6c15ff15f38c
 --- /dev/null
 +++ b/cmd/migrator/model_install.go
 @@ -0,0 +1,238 @@
@@ -886,7 +940,7 @@ index 0000000000000000000000000000000000000000..d59b588f3823d5617f9c85c5c1e1543e
 +		return modelDatabaseError("stage seed approval for Kaname's embedded manifest", err)
 +	}
 +	for _, doc := range input.documents.delivery {
-+		if err := stageModuleSeedDocument(ctx, repo, encoder, doc, kanamepg.ModuleSeedDelivered, approval, input.intent); err != nil {
++		if err := stageModuleSeedDocument(ctx, repo, encoder, doc, kanamepg.ModuleSeedDelivered, approval, input.intents[doc.Manifest.Module]); err != nil {
 +			return modelDatabaseError("stage seed approval for the delivered manifest", err)
 +		}
 +	}

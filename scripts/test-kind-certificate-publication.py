@@ -48,6 +48,15 @@ class KindCertificatePublicationTests(fixture.NamespaceChartTests):
         iori_values = self.iori_inputs()
         iori = self.render("iori", values=iori_values)
         self.assert_publication(iori, "prt-iori")
+        retired = {"iori-acl-controller-to-api-client", "iori-acl-controller-to-proxy-client",
+                   "iori-postgres-vault-projection-reconcile",
+                   *(f"iori-projection-{mode}-{purpose}" for mode in ("proof", "reconcile")
+                     for purpose in ("metadata", "profile"))}
+        certificate_map = json.loads(iori["ConfigMap", PROFILE]["data"]["certificates.json"])["certificates"]
+        self.assertTrue(retired.isdisjoint(certificate_map))
+        self.assertTrue(all(("Issuer", f"bao-{role}") not in iori for role in retired))
+        self.assertNotIn(("ConfigMap", "iori-projection-public"), iori)
+        self.assertNotIn(("Certificate", "tls-iori-acl-controller-to-postgres-client"), iori)
         kaname = self.render("kaname", values={"kaname": {"image": fixture.applications.KANAME_IMAGE}})
         self.assert_publication(kaname, "prt-kaname")
         publisher = self.render("oci-publish", values={

@@ -10,7 +10,12 @@ import (
 	"time"
 )
 
-const projectionAuth = "iori-projection-cert"
+const (
+	projectionAuth      = FoundationAuthMount
+	projectionNamespace = "prt-iori"
+	projectionTokenTTL  = 30
+	projectionTokenType = "service"
+)
 
 type projectionAccess struct {
 	stage, purpose string
@@ -18,6 +23,27 @@ type projectionAccess struct {
 
 func (a projectionAccess) name() string {
 	return "iori-projection-" + a.stage + "-" + a.purpose
+}
+
+func (a projectionAccess) path() string { return FoundationKubernetesRolePrefix + a.name() }
+
+func (a projectionAccess) binding() projectionReadbackRole {
+	serviceAccount := "iori-api"
+	if a.stage == "reconcile" {
+		serviceAccount = "iori-vault-projection-reconcile"
+	}
+	name := a.name()
+	return projectionReadbackRole{
+		Role: name, Policy: name, Namespace: projectionNamespace, ServiceAccount: serviceAccount,
+		Audience: "vault://" + projectionNamespace + "/" + name,
+	}
+}
+
+func (a projectionAccess) profilePurpose() string {
+	if a.purpose == "profile" {
+		return "profileRead"
+	}
+	return a.purpose
 }
 
 var projectionAccessors = [...]projectionAccess{
@@ -40,11 +66,9 @@ func authorizationControllerRules() []foundationACLRule {
 		{path: "sys/mounts/auth/" + projectionAuth},
 	}
 	for _, binding := range projectionAccessors {
-		name := binding.name()
 		rules = append(rules,
-			foundationACLRule{path: "auth/" + projectionAuth + "/certs/" + name},
-			foundationACLRule{path: "sys/policies/acl/" + name},
-			foundationACLRule{path: entityPrefix + name},
+			foundationACLRule{path: binding.path()},
+			foundationACLRule{path: "sys/policies/acl/" + binding.name()},
 		)
 	}
 	return rules
@@ -60,18 +84,22 @@ func (b baoClient) provisionApplications(ctx context.Context, token string, anch
 	if err != nil {
 		return err
 	}
-	plan, err := projectionPlan(jwt, anchors["projection-client.ca.crt"], profile)
+	plan, err := projectionPlan(jwt, profile)
 	if err != nil {
 		return err
 	}
 	return b.configure(ctx, plan, token)
 }
 
-func projectionPlan(jwt []baoRequest, ca string, profile kindPKIProfile) ([]baoRequest, error) {
-	if len(jwt) != 5 || ca == "" {
+func projectionPlan(jwt []baoRequest, profile kindPKIProfile) ([]baoRequest, error) {
+	if len(jwt) != 5 {
 		return nil, errors.New("incomplete OpenBao login profile")
 	}
-	for i, path := range requestPaths()[1:6] {
+	for i, path := range []string{
+		"sys/auth/" + platformLoginHumanMount, "sys/auth/" + platformLoginWorkloadMount,
+		"auth/" + platformLoginHumanMount + "/config", "auth/" + platformLoginWorkloadMount + "/config",
+		platformWorkloadRolePath,
+	} {
 		if jwt[i].Path != path {
 			return nil, errors.New("unexpected OpenBao JWT configuration order")
 		}
@@ -89,36 +117,34 @@ func projectionPlan(jwt []baoRequest, ca string, profile kindPKIProfile) ([]baoR
 	kv := map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}
 	write("sys/mounts/iori-kv", kv)
 	writes = append(writes, jwt...)
-	certAuth := map[string]any{
-		"type": "cert", "local": false,
-		"config": map[string]any{"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": "30s", "max_lease_ttl": "30s"},
-	}
 	if profile == fullKindPKIProfile {
 		write("sys/mounts/iori-d5-kv", kv)
-		write("sys/auth/iori-d5-cert", certAuth)
+		write("sys/auth/iori-d5-cert", map[string]any{
+			"type": "cert", "local": false,
+			"config": map[string]any{"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": "30s", "max_lease_ttl": "30s"},
+		})
 	}
-	write("sys/auth/"+projectionAuth, certAuth)
-	for _, binding := range projectionAccessors {
-		name := binding.name()
-		purpose := binding.purpose
-		if purpose == "profile" {
-			purpose = "profileRead"
-		}
-		policy, err := json.Marshal(map[string]any{"path": projectionPaths(binding)})
+	for _, access := range projectionAccessors {
+		binding := access.binding()
+		policy, err := json.Marshal(map[string]any{"path": projectionPaths(access)})
 		if err != nil {
 			return nil, errors.New("cannot encode OpenBao authorization policy")
 		}
-		write("sys/policies/acl/"+name, map[string]string{"policy": string(policy)})
-		write("auth/"+projectionAuth+"/certs/"+name, map[string]any{
-			"certificate": ca, "allowed_common_names": []string{name}, "token_policies": []string{name},
-			"token_type": "service", "token_num_uses": 0, "token_no_default_policy": true,
-			"token_ttl": 30, "token_max_ttl": 30, "token_explicit_max_ttl": 30, "token_period": 0,
+		write("sys/policies/acl/"+binding.Policy, map[string]string{"policy": string(policy)})
+		write(access.path(), map[string]any{
+			"bound_service_account_names":      []string{binding.ServiceAccount},
+			"bound_service_account_namespaces": []string{binding.Namespace},
+			"alias_name_source":                FoundationTokenAliasSource,
+			"audience":                         binding.Audience,
+			"token_policies":                   []string{binding.Policy},
+			"token_type":                       projectionTokenType,
+			"token_num_uses":                   0,
+			"token_no_default_policy":          true,
+			"token_ttl":                        projectionTokenTTL,
+			"token_max_ttl":                    projectionTokenTTL,
+			"token_explicit_max_ttl":           projectionTokenTTL,
+			"token_period":                     0,
 		})
-		write(entityPrefix+name, map[string]any{
-			"metadata": map[string]string{"iori_workload": binding.stage, "iori_purpose": purpose},
-			"policies": []string{}, "disabled": false,
-		})
-		write(aliasPath, map[string]string{"name": name, "canonical_id": entityMarker(name), "mount_accessor": certAccessor})
 	}
 	for _, step := range foundationRoleWrites(authorizationControllerRole(), authorizationControllerRules()) {
 		write(step.path, step.data)

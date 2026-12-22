@@ -88,10 +88,10 @@ func TestInstalledProxyRetainsSeparateComponentIdentities(t *testing.T) {
 	}
 }
 
-func TestInstalledACLClientCanShareOnlyTheProxyWALAndFence(t *testing.T) {
+func TestRetiredACLClientCannotShareProxyWALAndFence(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	ca, key := writeTLSFiles(t, dir)
-	pair := effectTestCertificate(t, dir, ca, key, "acl", installationACLProxyURI, x509.ExtKeyUsageClientAuth, 2)
+	pair := effectTestCertificate(t, dir, ca, key, "acl", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy", x509.ExtKeyUsageClientAuth, 2)
 	wal := ReadOwner{Origin: installationProxyWALOrigin, PeerURI: installationProxyServerURI, TLS: pair}
 	fence := wal
 	fence.Origin = installationProxyFenceOrigin + ":443"
@@ -103,15 +103,8 @@ func TestInstalledACLClientCanShareOnlyTheProxyWALAndFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verify := func() error {
-		return componentRouteIdentities([]string{a.PeerURI, b.PeerURI},
-			[]vaultRouteIdentity{{&a.ClientCertificate, x509.ExtKeyUsageClientAuth}, {&b.ClientCertificate, x509.ExtKeyUsageClientAuth}}, a, b)
-	}
-	if err := verify(); err != nil {
-		t.Fatal(err)
-	}
-	b.Origin = installationProxyGuardOrigin
-	if err := verify(); err == nil {
-		t.Fatal("accepted ACL client for the workload guard")
+	identities := []vaultRouteIdentity{{&a.ClientCertificate, x509.ExtKeyUsageClientAuth}, {&b.ClientCertificate, x509.ExtKeyUsageClientAuth}}
+	if err := componentRouteIdentities([]string{a.PeerURI, b.PeerURI}, identities, a, b); err == nil {
+		t.Fatal("retired ACL client still shares direct WAL and fence access")
 	}
 }

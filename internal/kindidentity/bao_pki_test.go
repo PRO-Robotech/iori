@@ -42,10 +42,10 @@ func TestPrepareKindPKI(t *testing.T) {
 		issuerCount  int
 		nativeJobs   bool
 	}{
-		{"iori-base", unifiedKindPKIProfile, 28, 25, false},
-		{"iori-database", databaseKindPKIProfile, 29, 26, false},
-		{"iori-database-with-jobs", databaseKindPKIProfile, 29, 26, true},
-		{"full", fullKindPKIProfile, 31, 28, false},
+		{"iori-base", unifiedKindPKIProfile, 27, 24, false},
+		{"iori-database", databaseKindPKIProfile, 28, 25, false},
+		{"iori-database-with-jobs", databaseKindPKIProfile, 28, 25, true},
+		{"full", fullKindPKIProfile, 30, 27, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			steps, want := kindPKIInstallationFixture(t, tc.profile, tc.nativeJobs)
@@ -337,7 +337,6 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 		{"iori-postgres-api", "prt-iori", "iori-postgres", "iori_api", []string{}, []string{}},
 		{"iori-proxy-to-postgres-client", "prt-iori", "iori-postgres", "iori_proxy", []string{}, []string{}},
 		{"iori-postgres-vault-projection-proof", "prt-iori", "iori-postgres", "iori_vault_projection_proof", []string{}, []string{}},
-		{"iori-postgres-vault-projection-reconcile", "prt-iori", "iori-postgres", "iori_vault_projection_reconcile", []string{}, []string{}},
 		{"iori-controller-to-postgres-client", "prt-iori", "iori-postgres", "iori_controller", []string{}, []string{}},
 		{"iori-postgres-wal-observer", "prt-iori", "iori-postgres", "iori_wal_observer", []string{}, []string{}},
 		{"iori-postgres-wal-genesis-consumer", "prt-iori", "iori-postgres", "iori_wal_genesis_consumer", []string{}, []string{}},
@@ -362,10 +361,6 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 		{"vault-projection-proof-signing", "prt-iori", "iori-signing", "vault-projection-proof-signing", []string{}, []string{}},
 		{"delivery-proof", "prt-iori", "iori-signing", "delivery-proof", []string{}, []string{}},
 		{"workload-owner", "prt-iori", "iori-signing", "workload-owner", []string{}, []string{}},
-		{"iori-projection-proof-metadata", "prt-iori", "projection-client", "iori-projection-proof-metadata", []string{}, []string{}},
-		{"iori-projection-proof-profile", "prt-iori", "projection-client", "iori-projection-proof-profile", []string{}, []string{}},
-		{"iori-projection-reconcile-metadata", "prt-iori", "projection-client", "iori-projection-reconcile-metadata", []string{}, []string{}},
-		{"iori-projection-reconcile-profile", "prt-iori", "projection-client", "iori-projection-reconcile-profile", []string{}, []string{}},
 		{"iori-oauth-mint", "prt-openbao", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"}},
 		{"iori-api-server", "prt-iori", "backend-servers", "", []string{"internal-gw.prt-envoy.svc.cluster.local", "iori-api-private.prt-iori.svc.cluster.local", "iori-api-projection.prt-iori.svc.cluster.local", "iori-api.prt-iori.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-api"}},
 		{"iori-gateway-server", "prt-iori", "backend-servers", "", []string{"iori-gateway.prt-iori.svc.cluster.local"}, []string{}},
@@ -389,8 +384,6 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 		{"iori-controller-to-proxy-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy"}},
 		{"iori-proxy-internal-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal"}},
 		{"iori-proxy-to-api-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"}},
-		{"iori-acl-controller-to-api-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api"}},
-		{"iori-acl-controller-to-proxy-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"}},
 		{"openbao-platform-database-server", "prt-openbao", "backend-servers", "", []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-platform-database"}},
 		{"openbao-platform-database-client", "prt-openbao", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"}},
 		{"openbao-native-audit-server", "prt-openbao", "backend-servers", "", []string{"openbao-native-audit.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-native-audit"}},
@@ -518,7 +511,7 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": len(domains) > 0,
 				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": profile.name == "iori-cnpg-tenant-server" || strings.Contains(profile.cn, "*"),
 				"allow_wildcard_certificates": false, "enforce_hostnames": !dbUser, "allow_ip_sans": profile.name == "zot-server", "allowed_uri_sans": profile.uris,
-				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && (len(profile.uris) != 0 || dbUser || profile.authority == "projection-client" || profile.authority == "d5-binding-client"),
+				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && (len(profile.uris) != 0 || dbUser || profile.authority == "d5-binding-client"),
 				"code_signing_flag": profile.authority == "image-signing", "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
 				"not_before_bound": "forbid", "not_after_bound": "forbid",
 			}, nil),

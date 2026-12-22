@@ -1,14 +1,3 @@
-{{- define "iori.vaultProjectionCallerPeers" -}}
-{{- $peers := list -}}
-{{- range $role, $mode := dict "projectionProof" "proof" "projectionReconciler" "reconcile" -}}
-  {{- if hasKey $.callers $role -}}
-    {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $.root "mode" $mode) | fromJson -}}
-    {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" $labels)) -}}
-  {{- end -}}
-{{- end -}}
-{{- $peers | toJson -}}
-{{- end -}}
-
 {{- define "iori.rejectWALOwnerInlineMaterial" -}}
 {{- $owner := . -}}
 {{- range $field := list "materialFiles" "materialBinaryFiles" -}}
@@ -108,8 +97,7 @@
     "assignmentController" "iori-controller-to-proxy"
     "workloadPlan" "iori-workload-plan-owner"
     "leaseSigner" "iori-openbao-binding-lease"
-    "proxy" "iori-proxy-internal"
-    "projectionReconciler" "iori-acl-controller-to-proxy" -}}
+    "proxy" "iori-proxy-internal" -}}
 {{- $additional := dict -}}
 {{- $unifiedLease := and $unified (.Values.openBaoBindingLease | default dict).enabled -}}
 {{- $d5Roles := include "iori.d5WALRoles" . | fromJson -}}
@@ -177,8 +165,7 @@
     {{- fail "the OpenBao WAL listener requires iori-proxy with the installed API caller and cert-manager projections only" -}}
   {{- end -}}
   {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
-  {{- $leaf := dict "assignmentController" "iori-controller-to-proxy-client" "proxy" "iori-proxy-internal-client"
-                   "projectionReconciler" "iori-acl-controller-to-proxy-client" -}}
+  {{- $leaf := dict "assignmentController" "iori-controller-to-proxy-client" "proxy" "iori-proxy-internal-client" -}}
   {{- range $role, $identity := $additional -}}
     {{- if not (hasKey $d5Roles $role) -}}
       {{- $pin := get $pins (printf "%s.spki.sha256" (get $leaf $role)) -}}
@@ -425,7 +412,6 @@
     "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
     "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" $stage "app.kubernetes.io/instance" $stage))) -}}
 {{- end -}}
-{{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $egress := list -}}
 {{- if not $walController -}}
   {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}

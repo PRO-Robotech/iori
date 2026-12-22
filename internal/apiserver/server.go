@@ -36,6 +36,7 @@ import (
 
 // Config explicitly assigns each listener and its transport credentials.
 type Config struct {
+	ACLController                             *http.Server
 	PublicAddress, PrivateAddress, OpsAddress string
 	PublicCertificate, PrivateCertificate     tls.Certificate
 	ControllerRoots                           *x509.CertPool
@@ -175,6 +176,14 @@ func validateConfig(cfg Config) error {
 	}
 	for _, listener := range cfg.ownerListeners() {
 		trust := listener.server.TLSConfig
+		if listener.server == cfg.ACLController {
+			if listener.server.Handler == nil || listener.server.Addr != ":11444" || trust == nil ||
+				trust.MinVersion < tls.VersionTLS13 || trust.ClientAuth != tls.NoClientCert || trust.ClientCAs != nil ||
+				trust.GetConfigForClient != nil || !validOwnerServerCertificate(trust, true) {
+				return errors.New("ACL API requires a dedicated TLS 1.3 listener and Kaname admission")
+			}
+			continue
+		}
 		if listener.server.Handler == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert ||
 			trust.ClientCAs == nil || trust.ClientCAs.Equal(x509.NewCertPool()) ||
 			!validOwnerServerCertificate(trust, listener.server == cfg.VaultProjectionAuthority) {
@@ -231,6 +240,9 @@ type ownerListener struct {
 
 func (cfg Config) ownerListeners() []ownerListener {
 	var owners []ownerListener
+	if cfg.ACLController != nil {
+		owners = append(owners, ownerListener{"ACL API", cfg.ACLController})
+	}
 	if cfg.Maintenance != nil {
 		owners = append(owners, ownerListener{"maintenance HTTPS", cfg.Maintenance})
 	}

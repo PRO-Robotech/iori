@@ -1,8 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package kindidentity publishes the public verifier for the first Kaname
-// controller credential from the current Kubernetes API.
+// Package kindidentity publishes the public verifier for the initial Kaname
+// controller credentials from the current Kubernetes API.
 package kindidentity
 
 import (
@@ -37,10 +37,13 @@ const (
 	jwksPath          = "/openid/v1/jwks"
 	kubernetesIssuer  = "https://kubernetes.default.svc.cluster.local"
 	controllerSubject = "system:serviceaccount:prt-iori:iori-controller"
+	aclSubject        = "system:serviceaccount:prt-iori:iori-vault-projection-reconcile"
 	maxTrust          = 48 * time.Hour
 	initialTrust      = 46 * time.Hour
 	intentFile        = "initial-federation.json"
 	intentDigest      = "initial-federation.sha256"
+	aclIntentFile     = "acl-initial-federation.json"
+	aclIntentDigest   = "acl-initial-federation.sha256"
 	signerKey         = "signer.kid"
 )
 
@@ -54,6 +57,7 @@ type Config struct {
 	APIEndpointIP   string    `json:"apiEndpointIp"`
 	APIEndpointPort uint16    `json:"apiEndpointPort"`
 	Federation      Selection `json:"federation"`
+	ACLFederation   Selection `json:"aclFederation"`
 }
 
 // Selection is the intended Kaname installation's identity and audience.
@@ -71,15 +75,20 @@ func (c Config) validate() error {
 		service.String() != c.APIServiceIP || endpoint.String() != c.APIEndpointIP || service == endpoint || c.APIEndpointPort == 0 {
 		return errors.New("invalid Kind Kubernetes API Service and single backend pins")
 	}
-	// The Kind Kaname chart accepts this one installation identity.
-	expected := Selection{
+	controller := Selection{
 		Module:             "iori-controller-installation",
 		AccountID:          "acc1a18042d81fb438d6",
 		ServiceAccountName: "kacho-iori-controller",
 		Audience:           "https://iori-api-private.prt-iori.svc.cluster.local:9443",
 	}
-	if c.Federation != expected {
-		return errors.New("Kind federation must match the Kaname installation controller identity and audience")
+	acl := Selection{
+		Module:             "iori-acl-controller-installation",
+		AccountID:          controller.AccountID,
+		ServiceAccountName: "kacho-iori-acl-controller",
+		Audience:           "https://iori-api-projection.prt-iori.svc.cluster.local:11444",
+	}
+	if c.Federation != controller || c.ACLFederation != acl {
+		return errors.New("Kind federation must match the Kaname installation and ACL controller identities and audiences")
 	}
 	return nil
 }
@@ -114,24 +123,45 @@ type publicIdentity struct {
 	issuer, kid, pem string
 }
 
-func (p publicIdentity) intent(selection Selection, id string, expiry int64) federationIntent {
+func (p publicIdentity) intent(selection Selection, subject, id string, expiry int64) federationIntent {
 	return federationIntent{Module: selection.Module, AccountID: selection.AccountID, ServiceAccountName: selection.ServiceAccountName,
-		ClientID: id, Issuer: p.issuer, Subject: controllerSubject, Audience: selection.Audience, KeyAlgorithm: "RS256",
+		ClientID: id, Issuer: p.issuer, Subject: subject, Audience: selection.Audience, KeyAlgorithm: "RS256",
 		PublicKeyPEM: p.pem, ExpiresAt: expiry}
 }
 
-func (p publicIdentity) initialData(selection Selection, now time.Time) (map[string]string, error) {
+func federationClientID() (string, error) {
 	var entropy [11]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
-		return nil, errors.New("could not generate a Kaname client ID")
+		return "", errors.New("could not generate a Kaname client ID")
 	}
-	id := "soc" + idEncoding.EncodeToString(entropy[:])[:17]
-	intent := p.intent(selection, id, now.Add(initialTrust).Unix())
-	raw, err := encodeIntent(intent)
+	return "soc" + idEncoding.EncodeToString(entropy[:])[:17], nil
+}
+
+func (p publicIdentity) initialData(cfg Config, now time.Time) (map[string]string, error) {
+	controller, err := federationClientID()
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{intentFile: string(raw), intentDigest: digest(raw), signerKey: p.kid}, nil
+	acl, err := federationClientID()
+	if err != nil {
+		return nil, err
+	}
+	if controller == acl {
+		return nil, errors.New("installation and ACL controllers require distinct Kaname client IDs")
+	}
+	expiry := now.Add(initialTrust).Unix()
+	rawController, err := encodeIntent(p.intent(cfg.Federation, controllerSubject, controller, expiry))
+	if err != nil {
+		return nil, err
+	}
+	rawACL, err := encodeIntent(p.intent(cfg.ACLFederation, aclSubject, acl, expiry))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		intentFile: string(rawController), intentDigest: digest(rawController), signerKey: p.kid,
+		aclIntentFile: string(rawACL), aclIntentDigest: digest(rawACL),
+	}, nil
 }
 
 func encodeIntent(intent federationIntent) ([]byte, error) {
@@ -147,19 +177,25 @@ func digest(raw []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func (p publicIdentity) matches(data map[string]string, selection Selection, now time.Time) bool {
-	raw := []byte(data[intentFile])
-	if len(data) != 3 || len(raw) == 0 || len(raw) > 16<<10 || digest(raw) != data[intentDigest] || data[signerKey] != p.kid {
+func (p publicIdentity) matches(data map[string]string, cfg Config, now time.Time) bool {
+	if len(data) != 5 || data[signerKey] != p.kid {
 		return false
 	}
+	controller, valid := p.matchIntent([]byte(data[intentFile]), data[intentDigest], cfg.Federation, controllerSubject, now)
+	acl, aclValid := p.matchIntent([]byte(data[aclIntentFile]), data[aclIntentDigest], cfg.ACLFederation, aclSubject, now)
+	return valid && aclValid && controller.ClientID != acl.ClientID && controller.ExpiresAt == acl.ExpiresAt
+}
+
+func (p publicIdentity) matchIntent(raw []byte, hash string, selection Selection, subject string, now time.Time) (federationIntent, bool) {
 	var intent federationIntent
-	if json.Unmarshal(raw, &intent) != nil || !ids.IsValid(intent.ClientID, "soc") ||
+	if len(raw) == 0 || len(raw) > 16<<10 || digest(raw) != hash ||
+		json.Unmarshal(raw, &intent) != nil || !ids.IsValid(intent.ClientID, "soc") ||
 		intent.ExpiresAt <= now.Unix() || intent.ExpiresAt > now.Add(maxTrust).Unix() ||
-		intent != p.intent(selection, intent.ClientID, intent.ExpiresAt) {
-		return false
+		intent != p.intent(selection, subject, intent.ClientID, intent.ExpiresAt) {
+		return federationIntent{}, false
 	}
 	canonical, err := encodeIntent(intent)
-	return err == nil && bytes.Equal(canonical, raw)
+	return intent, err == nil && bytes.Equal(canonical, raw)
 }
 
 type discovery struct {

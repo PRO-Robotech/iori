@@ -22,7 +22,6 @@ const (
 
 	publicPinAPICaller            = "iori-api-to-proxy-client.spki.sha256"
 	publicPinControllerCaller     = "iori-controller-to-proxy-client.spki.sha256"
-	publicPinReconcilerCaller     = "iori-acl-controller-to-proxy-client.spki.sha256"
 	publicPinProxyCaller          = "iori-proxy-internal-client.spki.sha256"
 	publicPinAPIRouteProof        = "api-route-proof.ed25519"
 	publicPinVaultProjectionProof = "vault-projection-proof-signing.ed25519"
@@ -40,7 +39,7 @@ const (
 )
 
 var installedPublicPinNames = [...]string{
-	publicPinAPICaller, publicPinControllerCaller, publicPinReconcilerCaller, publicPinProxyCaller,
+	publicPinAPICaller, publicPinControllerCaller, publicPinProxyCaller,
 	publicPinAPIRouteProof, publicPinVaultProjectionProof, publicPinDeliveryProof, publicPinWorkloadOwner,
 }
 

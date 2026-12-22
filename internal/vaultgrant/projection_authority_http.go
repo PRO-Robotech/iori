@@ -55,6 +55,7 @@ type ProjectionAuthorityHandlerConfig struct {
 }
 
 type projectionAuthorityHandler struct {
+	federatedCaller        string
 	authority              *ProjectionAuthority
 	peers                  map[string]struct{}
 	projects               map[RoleProject]struct{}
@@ -219,10 +220,45 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 	}, nil
 }
 
+// FederatedProjectionPath is the complete set of projection reads for an
+// authenticated ACL reconciler. It has no authority to obtain database credentials.
+func FederatedProjectionPath(path string) bool {
+	switch path {
+	case ProjectionAuthorityPath, HumanProjectionPath, PendingProjectionPath, PublishedProjectionPath,
+		NativeWorkloadCatalogPath, NativeWorkloadHistoryPath, RuntimeBindingPath, WorkloadTargetPath, JobTargetPath:
+		return true
+	}
+	return false
+}
+
+// SplitFederatedProjectionReader moves a single enrolled reconciler off the
+// certificate listener at startup. Only the Kaname-authenticated listener may
+// invoke the returned reader. The two routes share the same scope checks.
+func SplitFederatedProjectionReader(base http.Handler, caller string) (http.Handler, error) {
+	h, ok := base.(*projectionAuthorityHandler)
+	if !ok || caller == "" || h.nativeWorkloads == nil || h.nativeWorkloads.CallerURI != caller ||
+		!h.isHumanReconciler(caller) || h.federatedCaller != "" {
+		return nil, errors.New("federated projection requires the enrolled ACL reconciler")
+	}
+	if _, ok := h.peers[caller]; !ok {
+		return nil, errors.New("missing ACL reader")
+	}
+	delete(h.peers, caller)
+	reader := *h
+	reader.federatedCaller = caller
+	return &reader, nil
+}
+
 func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	peer := h.authenticatedPeer(r.TLS)
+	if h.federatedCaller != "" {
+		if _, ok := r.Context().Deadline(); !ok || !FederatedProjectionPath(r.URL.EscapedPath()) {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+	}
 	if peer == "" || len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-Vault-Token")) != 0 {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
@@ -470,6 +506,12 @@ func (h *projectionAuthorityHandler) writeReply(ctx context.Context, w http.Resp
 }
 
 func (h *projectionAuthorityHandler) authenticatedPeer(state *tls.ConnectionState) string {
+	if h.federatedCaller != "" {
+		if state == nil || state.Version < tls.VersionTLS13 || len(state.PeerCertificates) != 0 {
+			return ""
+		}
+		return h.federatedCaller
+	}
 	if state == nil || state.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, time.Now()) {
 		return ""
 	}

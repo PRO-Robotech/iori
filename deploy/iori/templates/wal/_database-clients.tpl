@@ -22,10 +22,7 @@ true
   {{- $clients = append $clients (include "iori.workloadGuardLabels" . | fromJson) -}}
 {{- end -}}
 {{- $callers := (.Values.walOwner | default dict).allowedCallers | default dict -}}
-{{- range (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $callers) | fromJsonArray) -}}
-  {{- $clients = append $clients .podSelector.matchLabels -}}
-{{- end -}}
-{{- if and (include "iori.vaultProjectionProofInProxy" .) (not (hasKey $callers "projectionProof")) -}}
+{{- if or (include "iori.vaultProjectionProofInProxy" .) (hasKey $callers "projectionProof") -}}
   {{- $clients = append $clients (include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson) -}}
 {{- end -}}
 {{- if and (include "iori.kindUnifiedWALInstallation" .) (.Values.openBaoBindingLease | default dict).enabled -}}

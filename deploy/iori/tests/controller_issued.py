@@ -78,7 +78,7 @@ def install_public_inputs(documents):
            for role in ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")},
         **{role + ".spki.sha256": sha256(role.encode()).hexdigest()
            for role in ("iori-api-to-proxy-client", "iori-controller-to-proxy-client",
-                        "iori-acl-controller-to-proxy-client", "iori-proxy-internal-client")},
+                        "iori-proxy-internal-client")},
     })
     cluster = {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
                "metadata": {"name": "iori-postgres", "namespace": NAMESPACE}, "spec": {

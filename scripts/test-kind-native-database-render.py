@@ -179,7 +179,12 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertNotIn("observations", volumes)
         self.assertEqual({name for name, volume in volumes.items()
                           if any("serviceAccountToken" in s for s in volume.get("projected", {}).get("sources", []))},
-                         {"cnpg-writer-fence", "infrastructure-control-input", "openbao-identity"})
+                         {"cnpg-writer-fence", "infrastructure-control-input", "openbao-identity", "vault-projection-proof"})
+        proof_sources = volumes["vault-projection-proof"]["projected"]["sources"]
+        self.assertCountEqual([source["serviceAccountToken"] for source in proof_sources if "serviceAccountToken" in source], [
+            {"audience": f"vault://prt-iori/iori-projection-proof-{purpose}", "expirationSeconds": 600, "path": f"{purpose}.jwt"}
+            for purpose in ("metadata", "profile")
+        ])
         self.assertEqual(volumes["cnpg-writer-fence"]["projected"]["sources"], [
             {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "kube-ca.crt"}]}},
             {"configMap": {"name": "trust-native-admission-server", "items": [{"key": "ca.crt", "path": "webhook-ca.crt"}]}},
@@ -193,6 +198,32 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         config = json.loads(active["ConfigMap", "iori-api-config"]["data"]["config.json"])
         listener = config["vaultProjectionAuthority"]["listen"]
         self.assertEqual(listener["address"], ":11443")
+        acl_federation = config["vaultProjectionAuthority"]["aclFederation"]
+        self.assertEqual(acl_federation["audience"], "https://iori-api-projection.prt-iori.svc.cluster.local:11444")
+        self.assertEqual(acl_federation["serviceAccountId"], "svad3c477f1b3ffbb975")
+        self.assertEqual(config["vaultProjectionAuthority"]["nativeWorkloads"]["callerUri"],
+                         "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile")
+        service = active["Service", "iori-api-projection"]["spec"]
+        self.assertEqual(service["ports"], [
+            {"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"},
+            {"name": "acl-projection", "port": 11444, "targetPort": "acl-projection", "protocol": "TCP"},
+        ])
+        acl_labels = active["Deployment", "iori-acl-controller"]["spec"]["selector"]["matchLabels"]
+        acl_peer = {"podSelector": {"matchLabels": acl_labels}}
+        ingress = active["NetworkPolicy", "iori-api"]["spec"]["ingress"]
+        self.assertEqual([rule["ports"] for rule in ingress if acl_peer in rule["from"]], [
+            [{"port": 11444, "protocol": "TCP"}],
+        ])
+        self.assertEqual([rule["from"] for rule in ingress if {"port": 11444, "protocol": "TCP"} in rule["ports"]], [[acl_peer]])
+        acl_egress = active["NetworkPolicy", "iori-vault-projection-reconcile"]["spec"]["egress"]
+        self.assertTrue({5432, 10443, 11443, 14443}.isdisjoint(
+            port["port"] for rule in acl_egress for port in rule["ports"]
+        ))
+        postgres = active["Cluster", "iori-postgres"]["spec"]["postgresql"]
+        self.assertEqual([rule for rule in postgres["pg_hba"] if "iori_vault_projection_reconcile" in rule], [
+            "hostssl iori iori_vault_projection_reconcile ${podselector:iori-api} cert map=iori_projection_api",
+        ])
+        self.assertIn("iori_projection_api iori_api iori_vault_projection_reconcile", postgres["pg_ident"])
         server_cert = Path(listener["certificateFile"]).name
         server_tls, = [s["secret"]["name"] for s in volumes["material"]["projected"]["sources"]
                        if {"key": "tls.crt", "path": server_cert} in s.get("secret", {}).get("items", [])]

@@ -105,7 +105,7 @@ func TestWALVerificationActivityCountsOnlyAuthenticatedKindAttempts(t *testing.T
 		const pinnedURI = "spiffe://infra.example/diagnostic-pin"
 		pinned := ca.issue(t, x509.ExtKeyUsageClientAuth, "", pinnedURI)
 		caller := testPinnedWALCaller(t, pinnedURI, pinned)
-		caller.Role = "projectionReconciler"
+		caller.Role = "projectionProof"
 		clientState := func(cert tls.Certificate) *tls.ConnectionState {
 			t.Helper()
 			leaf, err := x509.ParseCertificate(cert.Certificate[0])
@@ -161,8 +161,8 @@ func TestWALVerificationActivityCountsOnlyAuthenticatedKindAttempts(t *testing.T
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
 		want := map[string]struct{ Open, Confirm uint64 }{
-			"primary":              {Open: 2},
-			"projectionReconciler": {Confirm: 2},
+			"primary":         {Open: 2},
+			"projectionProof": {Confirm: 2},
 		}
 		checkActivity := func(want map[string]struct{ Open, Confirm uint64 }) {
 			t.Helper()

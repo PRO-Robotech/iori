@@ -58,7 +58,7 @@ func runPersistentReconciliation(ctx context.Context, path string, interval time
 	}
 	report := func(err error) { fmt.Fprintln(os.Stderr, err) }
 	for ctx.Err() == nil {
-		catalog, human, err := apiconfig.VaultProjectionReconcilePasses(path)
+		catalog, human, err := apiconfig.VaultProjectionReconcilePasses(ctx, path)
 		if err != nil {
 			report(err)
 			if !waitForReconcile(ctx, interval, time.Now(), nil) {
@@ -69,18 +69,7 @@ func runPersistentReconciliation(ctx context.Context, path string, interval time
 		if human == nil {
 			return reconcileLoop(ctx, interval, catalog, report, readiness, nil)
 		}
-		wakeCtx, stop := context.WithCancel(ctx)
-		wakeups := make(chan struct{}, 1)
-		watchDone := make(chan struct{})
-		go func() {
-			defer close(watchDone)
-			apiconfig.WatchVaultProjectionWakeups(wakeCtx, path, wakeups)
-		}()
-		defer func() {
-			stop()
-			<-watchDone
-		}()
-		return reconcileSplit(ctx, interval, catalog, human, report, readiness, wakeups)
+		return reconcileSplit(ctx, interval, catalog, human, report, readiness, nil)
 	}
 	return nil
 }

@@ -103,7 +103,7 @@ func (c *vaultProjectionOwnerConfig) loadControllerProofAudience() error {
 		v.Namespace != "" || v.KVMount != "iori-kv" ||
 		!reflect.DeepEqual(v.OpenBao, &vaultprojection.OpenBaoJWTProfile{Issuer: v.OpenBao.Issuer}) ||
 		!reflect.ValueOf(v.Profile).IsZero() || v.SubjectEntityIDs != nil || v.CAFile != "" ||
-		v.MetadataTokenFile != "" || v.ProfileReadTokenFile != "" || v.OpenBaoCertificateAuth != nil ||
+		v.MetadataTokenFile != "" || v.ProfileReadTokenFile != "" || v.OpenBaoCertificateAuth != nil || v.OpenBaoKubernetesAuth != nil ||
 		v.OpenBaoReadbackFile != "" || v.OpenBaoReadbackSubjects != nil {
 		return vaultprojection.ErrProjectionUnavailable
 	}

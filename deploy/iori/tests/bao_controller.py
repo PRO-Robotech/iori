@@ -38,7 +38,7 @@ class BaoControllerTests(BaoProjectionTests):
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": CONTROLLER, "namespace": OPENBAO_NS}])
         self.assertEqual(docs["Role", ROLE]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
-             "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
+             "resourceNames": ["iori-api-oauth-vault-receipt"]},
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"], "resourceNames": [PROFILE]},
         ])
 
@@ -70,7 +70,7 @@ class BaoControllerTests(BaoProjectionTests):
         self.assertEqual(role["metadata"]["namespace"], IORI_NS)
         self.assertEqual(role["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
-             "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
+             "resourceNames": ["iori-api-oauth-vault-receipt"]},
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],
              "resourceNames": [PROFILE]},
         ])

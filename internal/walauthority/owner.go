@@ -62,7 +62,7 @@ const WorkloadPlanCallerRole = "workloadPlan"
 func ValidPinnedCallerRole(name string) bool {
 	switch name {
 	case "proxy", "assignmentController", WorkloadPlanCallerRole, "leaseSigner", "vaultRoute",
-		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback", "workloadReadback", QualificationCaptureRole, MigrationStageIssuerRole:
+		"vaultWorkloadGuard", "projectionProof", "workloadFenceReadback", "workloadReadback", QualificationCaptureRole, MigrationStageIssuerRole:
 		return true
 	default:
 		return false

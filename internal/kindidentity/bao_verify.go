@@ -175,7 +175,6 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 	}
 	out := make(map[string]map[string]string)
 	pins := make(map[string]string)
-	identities := make(map[string]string)
 	d5Pins := make(map[string]string)
 	seen := make(map[string]bool)
 	for _, role := range roles {
@@ -183,7 +182,7 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 		// database profile is installed. Its existing leaf is the common pin.
 		databasePin := role.d5Pin || (role.name == "iori-proxy-server" && profile != ioriBaseCertificateProfile)
 		qualificationTarget := role.name == "iori-api-server" && profile == ioriDatabaseCertificateProfile
-		if !(role.ed25519 || databasePin || qualificationTarget || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
+		if !(role.ed25519 || databasePin || qualificationTarget || role.authority == "proxy-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
 			continue
 		}
 		cert := leaves[role.name]
@@ -214,8 +213,6 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 			}
 		case databasePin:
 			d5Pins[role.name+".spki.sha256"] = hash
-		case role.authority == "projection-client":
-			identities[role.name+".spki.sha256"] = hash
 		case role.ed25519:
 			pins[role.name+".ed25519"] = base64.RawURLEncoding.EncodeToString(cert.PublicKey.(ed25519.PublicKey))
 		default:
@@ -224,11 +221,10 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 	}
 	if ns == "prt-iori" {
 		operator := pins[databaseOperatorFenceRole+".ed25519"]
-		if !validIoriPins(pins) || !validProjectionPins(identities) {
+		if !validIoriPins(pins) {
 			return nil, errors.New("invalid pin inventory for Iori")
 		}
 		out[ioriPublicMap] = pins
-		out[projectionPublicMap] = identities
 		if profile == ioriBaseCertificateProfile {
 			if len(d5Pins) != 0 {
 				return nil, errors.New("unexpected D5 certificate pins in the Iori base profile")
@@ -255,18 +251,6 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 		}
 	}
 	return out, nil
-}
-
-func validProjectionPins(data map[string]string) bool {
-	seen := make(map[string]bool)
-	for _, a := range projectionAccessors {
-		hash := data[a.name()+".spki.sha256"]
-		if !validSPKIHash(hash) || seen[hash] {
-			return false
-		}
-		seen[hash] = true
-	}
-	return len(seen) == len(data)
 }
 
 func validIoriPins(data map[string]string) bool {

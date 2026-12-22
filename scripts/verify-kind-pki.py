@@ -70,7 +70,7 @@ NAMESPACE_AUTHORITIES = {
         "application-publisher-client backend-servers candidate-client "
         "controller-client d5-binding-client d5-lease-client iori-postgres iori-signing "
         "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
-        "projection-client proxy-client public-gateway zot-server"
+        "proxy-client public-gateway zot-server"
     ),
     "prt-kaname": "iori-signing kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
     "prt-openbao": "cnpg-webhook envoy-control kyverno-admission kyverno-cleanup victoria-webhook",
@@ -91,6 +91,7 @@ IORI_LISTENERS = (
         ("iori-api.prt-iori.svc.cluster.local", 18443),
         ("iori-api-private.prt-iori.svc.cluster.local", 9443),
         ("iori-api-projection.prt-iori.svc.cluster.local", 11443),
+        ("iori-api-projection.prt-iori.svc.cluster.local", 11444),
         ("internal-gw.prt-envoy.svc.cluster.local", 10443),
     )),
     ("iori-proxy", 1, (
@@ -108,8 +109,8 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 54, "server": 23, "peer": 3, "signer": 13, "ca": 1}
-NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=55, signer=14)
+DATABASE_CERTIFICATE_ROLES = {"client": 47, "server": 23, "peer": 3, "signer": 13, "ca": 1}
+NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=48, signer=14)
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
@@ -507,7 +508,7 @@ def verify(objects, requests, public, managed=None):
         print(ns, name, role, spec["secretName"])
     current_ca(leaves[BOOTSTRAP], leaves[BOOTSTRAP], now)
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
-    require(len(authorities) == len(set(authorities.values())) == 24 and
+    require(len(authorities) == len(set(authorities.values())) == 23 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
     require(count == NATIVE_JOB_CERTIFICATE_ROLES, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "

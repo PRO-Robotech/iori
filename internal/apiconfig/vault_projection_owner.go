@@ -30,6 +30,7 @@ import (
 )
 
 type vaultProjectionOwnerConfig struct {
+	ACL                          *assignmentControllerIori  `json:"acl,omitempty"`
 	Version                      int                        `json:"version"`
 	InstallationID               string                     `json:"installationId"`
 	Timeout                      Duration                   `json:"timeout"`
@@ -60,6 +61,7 @@ type projectionOwnerVault struct {
 	ProfileDigest           string                             `json:"profileDigest"`
 	Profile                 vaultprojection.VaultOAuthProfile  `json:"profile"`
 	OpenBao                 *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
+	OpenBaoKubernetesAuth   *projectionKubernetesAuth          `json:"openBaoKubernetesAuth,omitempty"`
 	OpenBaoCertificateAuth  *openBaoProjectionCertificateAuth  `json:"openBaoCertificateAuth,omitempty"`
 	OpenBaoReadbackFile     string                             `json:"openBaoReadbackFile,omitempty"`
 	OpenBaoReadbackSubjects []string                           `json:"openBaoReadbackSubjects,omitempty"`
@@ -329,44 +331,6 @@ func (s projectionCandidateSourceBySubject) ReadCandidate(ctx context.Context, r
 	return s.defaultSource.ReadCandidate(ctx, request)
 }
 
-// WatchVaultProjectionWakeups keeps the optional human scheduler connected.
-// Its caller also runs periodic reconciliation independently of this connection.
-func WatchVaultProjectionWakeups(ctx context.Context, path string, wakeups chan<- struct{}) {
-	for ctx.Err() == nil {
-		if err := watchVaultProjectionWakeups(ctx, path, wakeups); err == nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
-	}
-}
-
-func watchVaultProjectionWakeups(ctx context.Context, path string, wakeups chan<- struct{}) error {
-	cfg, err := loadVaultProjectionWriter(path)
-	if err != nil || cfg.HumanPrimaryClientIDFile == "" {
-		return err
-	}
-	database, err := cfg.Database.Load()
-	if err != nil {
-		return err
-	}
-	wal, err := cfg.WAL.load(cfg.InstallationID)
-	if err != nil {
-		return err
-	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	journal, err := vaultprojection.OpenPostgresJournal(startup, database, wal)
-	cancel()
-	if err != nil {
-		return err
-	}
-	defer journal.Close()
-	return journal.WatchHumanWakeups(ctx, wakeups)
-}
-
 type vaultProjectionPass uint8
 
 const (
@@ -378,24 +342,30 @@ const (
 // VaultProjectionReconcilePasses opens the background controller's pass functions.
 // A dynamic installation gives the human and workload inventories separate writers.
 // Each pass reopens its configuration and inventories before applying any policy.
-func VaultProjectionReconcilePasses(path string) (catalog, human func(context.Context) error, err error) {
+func VaultProjectionReconcilePasses(lifetime context.Context, path string) (catalog, human func(context.Context) error, err error) {
 	cfg, err := loadVaultProjectionWriter(path)
 	if err != nil {
 		return nil, nil, err
 	}
+	if cfg.projectionConfig().HumanPolicies && cfg.NativeWorkloads == nil {
+		return nil, nil, errors.New("dynamic human Vault projection requires native workload discovery")
+	}
+	transport, closeCredential, err := cfg.openACLTransport()
+	if err != nil {
+		return nil, nil, err
+	}
+	context.AfterFunc(lifetime, closeCredential)
+	sessions := new(vaultprojection.OpenBaoKubernetesSessions)
 	if !cfg.projectionConfig().HumanPolicies {
 		return func(ctx context.Context) error {
-			return reconcileVaultProjection(ctx, path, projectionStaticPass, nil)
+			return reconcileVaultProjection(ctx, path, transport, projectionStaticPass, nil, sessions)
 		}, nil, nil
-	}
-	if cfg.NativeWorkloads == nil {
-		return nil, nil, errors.New("dynamic human Vault projection requires native workload discovery")
 	}
 	var previous vaultprojection.HumanCatalogOrder
 	return func(ctx context.Context) error {
-			return reconcileVaultProjection(ctx, path, projectionWorkloadPass, nil)
+			return reconcileVaultProjection(ctx, path, transport, projectionWorkloadPass, nil, sessions)
 		}, func(ctx context.Context) error {
-			return reconcileVaultProjection(ctx, path, projectionHumanPass, &previous)
+			return reconcileVaultProjection(ctx, path, transport, projectionHumanPass, &previous, sessions)
 		}, nil
 }
 
@@ -413,7 +383,7 @@ func (pass vaultProjectionPass) accepts(cfg vaultProjectionOwnerConfig) bool {
 	return false
 }
 
-func reconcileVaultProjection(ctx context.Context, path string, pass vaultProjectionPass, previous *vaultprojection.HumanCatalogOrder) error {
+func reconcileVaultProjection(ctx context.Context, path string, candidateTransport ownerhttp.Config, pass vaultProjectionPass, previous *vaultprojection.HumanCatalogOrder, sessions *vaultprojection.OpenBaoKubernetesSessions) error {
 	cfg, err := loadVaultProjectionWriter(path)
 	if err != nil {
 		return err
@@ -432,9 +402,8 @@ func reconcileVaultProjection(ctx context.Context, path string, pass vaultProjec
 	if cfg.projectionConfig().HumanPolicies && (catalog.Version != 1 || catalog.Subjects == nil || len(catalog.Subjects) != 0) {
 		return errors.New("dynamic human Vault projection requires a closed static catalog")
 	}
-	candidateTransport, err := cfg.candidateAuthorityTransport(nil)
-	if err != nil {
-		return err
+	if !cfg.validACLTransport() || candidateTransport.Federation == nil {
+		return errors.New("invalid ACL controller authority")
 	}
 	var slots []*vaultprojection.WorkloadSlot
 	if pass != projectionHumanPass {
@@ -457,26 +426,15 @@ func reconcileVaultProjection(ctx context.Context, path string, pass vaultProjec
 	if err := pass.verifyInventory(installed, source); err != nil {
 		return err
 	}
-	database, err := cfg.Database.Load()
-	if err != nil {
-		return err
-	}
-	wal, err := cfg.WAL.load(cfg.InstallationID)
-	if err != nil {
-		return err
-	}
-	native, err := cfg.openNative()
+	native, err := cfg.openNativeWithSessions(sessions)
 	if err != nil {
 		return err
 	}
 	defer native.Close()
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	journal, err := vaultprojection.OpenPostgresJournal(startup, database, wal)
-	cancel()
+	journal, err := vaultprojection.NewControlClient(candidateTransport)
 	if err != nil {
 		return err
 	}
-	defer journal.Close()
 	writer, err := vaultprojection.NewReconciler(installed, journal, native, desired)
 	if err != nil {
 		return fmt.Errorf("configure Vault projection writer: %w", err)
@@ -593,7 +551,7 @@ func loadVaultProjectionConfig(path string, proxy bool) (vaultProjectionOwnerCon
 	}
 	if proxy {
 		proof := cfg.Proof
-		if proof == nil || !proof.ControllerObservation || cfg.CatalogFile != "" {
+		if cfg.ACL != nil || proof == nil || !proof.ControllerObservation || cfg.CatalogFile != "" {
 			return cfg, errors.New("proxy requires Vault proof observation by the infrastructure controller")
 		}
 		if proof.ScopedObservation != nil || proof.ProjectionMetadata != nil {
@@ -647,8 +605,8 @@ func loadVaultProjectionConfig(path string, proxy bool) (vaultProjectionOwnerCon
 		return cfg, err
 	}
 	human := cfg.Vault.OpenBao != nil && cfg.Vault.OpenBao.HumanTokenPolicies != nil
-	if human && cfg.Vault.OpenBaoCertificateAuth == nil {
-		return cfg, errors.New("dynamic human Vault projection requires OpenBao certificate authentication")
+	if human && cfg.Vault.OpenBaoKubernetesAuth == nil {
+		return cfg, errors.New("dynamic human Vault projection requires OpenBao Kubernetes authentication")
 	}
 	if (cfg.HumanPrimaryClientIDFile != "") != (human && cfg.Proof == nil) {
 		return cfg, errors.New("only the dynamic human Vault projection writer requires the primary OAuth client ID file")
@@ -736,6 +694,9 @@ func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []strin
 // The installed API authorizes dynamic human and workload reads by component.
 // Independent candidate and runtime clients still require distinct credentials.
 func (c vaultProjectionOwnerConfig) humanProjectionTransport(candidate ownerhttp.Config, reserved []string) (ownerhttp.Config, error) {
+	if candidate.Federation != nil && c.validACLTransport() {
+		return candidate, nil
+	}
 	if c.Proof != nil && c.Proof.ControllerObservation && c.NativeWorkloads == nil && c.Runtime == nil &&
 		candidate.Origin == cnpgKindWriterFenceOrigin && candidate.PeerURI == cnpgKindWriterFenceServer &&
 		candidate.ClientCertificate.Leaf != nil && ownerhttp.MatchesPeerURI(candidate.ClientCertificate.Leaf, apiruntime.WorkloadObservationCaller) {
@@ -782,6 +743,16 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 	}
 	if c.Runtime == nil || !exactHTTPSOrigin(c.Runtime.Origin) || c.Runtime.Origin == c.Vault.Origin {
 		return nil, nil, errors.New("Vault workload slots require a pinned Iori runtime binding authority")
+	}
+	if actors != nil && actors.Federation != nil {
+		if !c.validACLTransport() || listener != nil || metadata != nil {
+			return nil, nil, errors.New("invalid federated projection reader")
+		}
+		bindings, err := vaultgrant.NewRuntimeBindingClient(*actors)
+		if err != nil {
+			return nil, nil, err
+		}
+		return c.openNativeWorkloadSlots(ctx, *actors, bindings, nil, nil, nil, nil, app)
 	}
 	peers := append(slices.Clone(reserved), c.WAL.Owner.PeerURI, c.Runtime.PeerURI)
 	transport, err := c.projectionAuthorityTransport(*c.Runtime, peers)
@@ -912,7 +883,7 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 	return c.openNativeWithSessions(nil)
 }
 
-func (c vaultProjectionOwnerConfig) openNativeWithSessions(sessions *vaultprojection.OpenBaoCertificateSessions) (*vaultprojection.VaultMetadataClient, error) {
+func (c vaultProjectionOwnerConfig) openNativeWithSessions(sessions *vaultprojection.OpenBaoKubernetesSessions) (*vaultprojection.VaultMetadataClient, error) {
 	if c.Proof != nil && (c.Proof.ControllerObservation || sessions == nil) {
 		return nil, vaultprojection.ErrProjectionUnavailable
 	}
@@ -922,10 +893,17 @@ func (c vaultProjectionOwnerConfig) openNativeWithSessions(sessions *vaultprojec
 		return nil, errors.New("cannot load Vault projection upstream CA")
 	}
 	config := vaultprojection.VaultMetadataConfig{
-		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(), CertificateSessions: sessions,
+		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(), KubernetesSessions: sessions,
 		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
 		OpenBaoWorkload: c.Vault.workloadOpenBao, WorkloadClients: profile.WorkloadClients, RetiredWorkloadClients: profile.RetiredWorkloadClients,
 		SubjectEntityIDs: c.Vault.SubjectEntityIDs, SubjectAliasIDs: c.Vault.subjectAliasIDs,
+	}
+	if auth := c.Vault.OpenBaoKubernetesAuth; auth != nil {
+		if auth.resolved == nil || c.Vault.OpenBaoCertificateAuth != nil || c.Vault.MetadataTokenFile != "" || c.Vault.ProfileReadTokenFile != "" {
+			return nil, vaultprojection.ErrProjectionUnavailable
+		}
+		config.KubernetesAuth = auth.resolved
+		return vaultprojection.NewVaultMetadataClient(config)
 	}
 	if c.Vault.OpenBaoCertificateAuth != nil {
 		config.CertificateAuth, err = c.loadOpenBaoProjectionCertificateAuth()

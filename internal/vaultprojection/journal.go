@@ -5,6 +5,8 @@ package vaultprojection
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -70,24 +72,33 @@ type PostgresJournal struct{ postgresJournalReader }
 
 func (j *postgresJournalReader) Close() { j.pool.Close() }
 
-type application struct {
-	revision Revision
-	attempt  string
-	approval store.WALApproval
+// ApplicationJournal is the API-side boundary for the ACL writer. The public
+// attempt is an idempotency key, not a database capability. The transaction's
+// approved WAL identity never leaves the API.
+type ApplicationJournal interface {
+	AppliedJournal
+	ReserveProjection(context.Context, ProjectionKey, string, uuid.UUID) (Revision, error)
+	SettleProjection(context.Context, ProjectionKey, Revision, uuid.UUID, bool) error
 }
 
-// Apply confirms the pending revision before calling reconcile. The callback
-// performs synchronous Vault effects and returns the independently read-back
-// digest only after all effects have settled. It must not delegate asynchronous
-// writes. An unknown outcome keeps the fence in place across process restarts.
-// The two exact settlement sentinels close the fence with a disabled revision.
 func (j *PostgresJournal) Apply(ctx context.Context, key ProjectionKey, digest string, reconcile func(context.Context) (string, error)) (Revision, error) {
-	if j == nil || j.pool == nil || !key.Valid() || !journalDigestPattern.MatchString(digest) || reconcile == nil {
+	return applyReserved(ctx, j, key, digest, reconcile)
+}
+
+func applyReserved(ctx context.Context, j ApplicationJournal, key ProjectionKey, digest string, reconcile func(context.Context) (string, error)) (Revision, error) {
+	if ctx.Err() != nil || j == nil || !key.Valid() || !journalDigestPattern.MatchString(digest) || reconcile == nil {
 		return Revision{}, ErrProjectionUnavailable
 	}
-	app, err := j.beginApplication(ctx, key, digest)
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return Revision{}, ErrProjectionUnavailable
+	}
+	revision, err := j.ReserveProjection(ctx, key, digest, id)
 	if err != nil {
 		return Revision{}, err
+	}
+	if revision.Number <= 0 || revision.Digest != digest {
+		return Revision{}, ErrProjectionUnavailable
 	}
 	observed, outcome := "", error(ErrProjectionUnchanged)
 	if ctx.Err() == nil {
@@ -97,58 +108,78 @@ func (j *PostgresJournal) Apply(ctx context.Context, key ProjectionKey, digest s
 	case ErrProjectionUnchanged, ErrProjectionSettledWithoutProof:
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
-		if err := j.finishApplication(cleanup, key, app, "disabled"); err != nil {
+		if err := j.SettleProjection(cleanup, key, revision, id, false); err != nil {
 			return Revision{}, ErrProjectionUnavailable
 		}
 		return Revision{}, outcome
 	case nil:
-		if observed == digest {
-			if err := j.finishApplication(ctx, key, app, "applied"); err == nil {
-				return app.revision, nil
-			}
+		if observed == digest && j.SettleProjection(ctx, key, revision, id, true) == nil {
+			return revision, nil
 		}
 	}
 	return Revision{}, ErrProjectionUnavailable
 }
 
-func (j *PostgresJournal) beginApplication(ctx context.Context, key ProjectionKey, digest string) (application, error) {
-	id, err := uuid.NewRandom()
-	if err != nil {
-		return application{}, ErrProjectionUnavailable
+// Bind the UUID stored by PostgreSQL to the exact admitted transaction. An API
+// replica can resolve a retry without any per-process state. Changing the
+// approval (including its SQL scope) cannot settle a previous primary's attempt.
+func projectionAttempt(id uuid.UUID, a store.WALApproval) string {
+	raw, _ := json.Marshal(struct {
+		Request  uuid.UUID
+		Approval store.WALApproval
+		Scope    store.WALScope
+	}{id, a, a.Scope})
+	sum := sha256.Sum256(raw)
+	var attempt uuid.UUID
+	copy(attempt[:], sum[:])
+	attempt[6] = attempt[6]&0x0f | 0x40
+	attempt[8] = attempt[8]&0x3f | 0x80
+	return attempt.String()
+}
+
+func validProjectionAttempt(key ProjectionKey, digest string, id uuid.UUID) bool {
+	return key.Valid() && journalDigestPattern.MatchString(digest) && id.Version() == 4 && id.Variant() == uuid.RFC4122
+}
+
+func (j *PostgresJournal) ReserveProjection(ctx context.Context, key ProjectionKey, digest string, id uuid.UUID) (Revision, error) {
+	if j == nil || j.pool == nil || !validProjectionAttempt(key, digest, id) {
+		return Revision{}, ErrProjectionUnavailable
 	}
-	app := application{attempt: id.String(), revision: Revision{Digest: digest}}
-	err = store.WithWALApproval(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx, approval store.WALApproval) (bool, error) {
+	revision := Revision{Digest: digest}
+	err := store.WithWALApproval(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx, approval store.WALApproval) (bool, error) {
 		const query = `SELECT iori_vault_projection.begin_application($1, $2, $3, $4, $5::text::uuid)`
-		if err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID, digest, app.attempt).Scan(&app.revision.Number); err != nil {
+		if err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID, digest, projectionAttempt(id, approval)).Scan(&revision.Number); err != nil {
 			return false, err
 		}
-		if app.revision.Number == 0 {
+		if revision.Number == 0 {
 			return false, ErrProjectionPending
 		}
-		if app.revision.Number < 0 {
+		if revision.Number < 0 {
 			return false, ErrProjectionUnavailable
 		}
-		app.approval = approval
 		return true, nil
 	})
 	if errors.Is(err, ErrProjectionPending) {
-		return application{}, ErrProjectionPending
+		return Revision{}, ErrProjectionPending
 	}
 	if err != nil {
-		return application{}, ErrProjectionUnavailable
+		return Revision{}, ErrProjectionUnavailable
 	}
-	return app, nil
+	return revision, nil
 }
 
-func (j *PostgresJournal) finishApplication(ctx context.Context, key ProjectionKey, app application, state string) error {
-	return store.WithWALApproval(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx, approval store.WALApproval) (bool, error) {
-		if approval != app.approval {
-			return false, ErrProjectionUnavailable
-		}
+func (j *PostgresJournal) SettleProjection(ctx context.Context, key ProjectionKey, revision Revision, id uuid.UUID, applied bool) error {
+	if j == nil || j.pool == nil || revision.Number <= 0 || !validProjectionAttempt(key, revision.Digest, id) {
+		return ErrProjectionUnavailable
+	}
+	state := "disabled"
+	if applied {
+		state = "applied"
+	}
+	err := store.WithWALApproval(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx, approval store.WALApproval) (bool, error) {
 		const query = `SELECT iori_vault_projection.finish_application($1, $2, $3, $4, $5::text::uuid, $6, $7)`
 		var finished bool
-		if err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID,
-			app.revision.Digest, app.attempt, app.revision.Number, state).Scan(&finished); err != nil {
+		if err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID, revision.Digest, projectionAttempt(id, approval), revision.Number, state).Scan(&finished); err != nil {
 			return false, err
 		}
 		if !finished {
@@ -156,10 +187,13 @@ func (j *PostgresJournal) finishApplication(ctx context.Context, key ProjectionK
 		}
 		return true, nil
 	})
+	if err != nil {
+		return ErrProjectionUnavailable
+	}
+	return nil
 }
 
-// ReadApplied reads the current head. A disabled or pending head closes
-// access even when older revisions still show successful applications.
+// ReadApplied reads the current head. Pending or disabled revisions close access.
 func (j *postgresJournalReader) ReadApplied(ctx context.Context, key ProjectionKey) (Revision, error) {
 	return j.readApplied(ctx, key, true)
 }

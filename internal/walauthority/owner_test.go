@@ -237,7 +237,7 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 	config.AllowedCallers = []OwnerCaller{
 		testPinnedWALCaller(t, databaseReader, readerCert), testPinnedWALCaller(t, leaseSigner, signerCert),
 		testPinnedWALCaller(t, vaultRoute, routeCert),
-		testPinnedWALCaller(t, projectionProof, proofCert), testPinnedWALCaller(t, projectionReconciler, reconcilerCert),
+		testPinnedWALCaller(t, projectionProof, proofCert),
 	}
 	var reads atomic.Int32
 	handler := mustTestOwner(t, config,
@@ -265,7 +265,7 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 		{"retired lease manager", managerCert, http.StatusForbidden},
 		{"pinned Vault route", routeCert, http.StatusOK},
 		{"pinned projection proof reader", proofCert, http.StatusOK},
-		{"pinned projection reconciler", reconcilerCert, http.StatusOK},
+		{"retired projection reconciler", reconcilerCert, http.StatusForbidden},
 		{"projection proof key with reconciler URI", reissueWALCaller(t, ca, proofCert, projectionReconciler), http.StatusForbidden},
 		{"projection reconciler key with proof URI", reissueWALCaller(t, ca, reconcilerCert, projectionProof), http.StatusForbidden},
 		{"reader URI with another key", ca.issue(t, x509.ExtKeyUsageClientAuth, "", databaseReader), http.StatusForbidden},
@@ -301,8 +301,8 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 			}
 		})
 	}
-	if count := reads.Load(); count != 12 {
-		t.Fatalf("quorum reads = %d; want 12 for the six admitted callers", count)
+	if count := reads.Load(); count != 10 {
+		t.Fatalf("quorum reads = %d; want 10 for the five admitted callers", count)
 	}
 }
 

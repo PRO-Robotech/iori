@@ -17,7 +17,8 @@
 {{- define "iori.kanameCheckProjectedPublicationEnv" -}}
 {{- $env := dict -}}
 {{- $refs := dict "BOOTSTRAP_PUBLIC_KEY_SHA256" (dict "name" "bao-certificates-public" "key" "bootstrap-public.sha256")
-                 "INITIAL_FEDERATION_SHA256" (dict "name" "iori-kind-identity" "key" "initial-federation.sha256") -}}
+                 "INITIAL_FEDERATION_SHA256" (dict "name" "iori-kind-identity" "key" "initial-federation.sha256")
+                 "ACL_INITIAL_FEDERATION_SHA256" (dict "name" "iori-kind-identity" "key" "acl-initial-federation.sha256") -}}
 {{- $names := keys $refs -}}
 {{- range .env -}}
   {{- if has .name $names -}}
@@ -59,7 +60,7 @@
                 (eq (get $descriptor "profile") $profile) (eq (get $descriptor "kanameImage") .image)
                 (regexMatch $digestImage (get $descriptor "databaseImage")) (regexMatch $sha $hash)
                 (eq $head (int64 (trim (get $owner "migration-version")))) (gt $head (int64 0))
-                (deepEqual (keys $manifests | sortAlpha) (list "iori-controller.iam.yaml" "iori-installation.iam.yaml" "iori.iam.yaml" | sortAlpha))
+                (deepEqual (keys $manifests | sortAlpha) (list "iori-acl-controller.iam.yaml" "iori-controller.iam.yaml" "iori-installation.iam.yaml" "iori.iam.yaml" | sortAlpha))
                 (eq (sha256sum ($manifests | mustToJson)) $hash)) -}}
   {{- fail "Kaname model delivery differs from its immutable owner descriptor" -}}
 {{- end -}}
@@ -107,10 +108,15 @@
 {{- $boot := get $bootstrap "bootstrap-public.sha256" -}}
 {{- $federation := get $identity "initial-federation.sha256" -}}
 {{- $rawFederation := get $identity "initial-federation.json" -}}
-{{- $expectedDelivery := dict "profile" $profile "manifestSha256" $hash "bootstrapPemSha256" $boot "initialFederationSha256" $federation -}}
-{{- $fingerprintWire := printf "{\"profile\":%s,\"manifestSha256\":%s,\"bootstrapPemSha256\":%s,\"initialFederationSha256\":%s}"
-                            ($profile | mustToJson) ($hash | mustToJson) ($boot | mustToJson) ($federation | mustToJson) -}}
-{{- if not (and (eq (len $bootstrap) 1) (eq (len $identity) 3) (regexMatch $sha $boot) (regexMatch $sha $federation)
+{{- $aclFederation := get $identity "acl-initial-federation.sha256" -}}
+{{- $rawACLFederation := get $identity "acl-initial-federation.json" -}}
+{{- $expectedDelivery := dict "profile" $profile "manifestSha256" $hash "bootstrapPemSha256" $boot
+                                  "initialFederationSha256" $federation "aclInitialFederationSha256" $aclFederation -}}
+{{- $fingerprintWire := printf "{\"profile\":%s,\"manifestSha256\":%s,\"bootstrapPemSha256\":%s,\"initialFederationSha256\":%s,\"aclInitialFederationSha256\":%s}"
+                            ($profile | mustToJson) ($hash | mustToJson) ($boot | mustToJson) ($federation | mustToJson) ($aclFederation | mustToJson) -}}
+{{- if not (and (eq (len $bootstrap) 1) (eq (len $identity) 5) (regexMatch $sha $boot) (regexMatch $sha $federation)
+                (regexMatch $sha $aclFederation) $rawACLFederation (le (len $rawACLFederation) 16384)
+                (eq (sha256sum $rawACLFederation) $aclFederation) (ne $aclFederation $federation)
                 (regexMatch "^[A-Za-z0-9_-]{43}$" (get $identity "signer.kid")) $rawFederation
                 (le (len $rawFederation) 16384) (eq (sha256sum $rawFederation) $federation)
                 (deepEqual $receipt.delivery $expectedDelivery)
@@ -154,7 +160,9 @@
                      "--database-pin-file" "/etc/kaname/database/database.json" "--manifest-dir" "/etc/kaname/manifests"
                      "--manifest-sha256" .manifestSHA256 "--bootstrap-pem-sha256" "$(BOOTSTRAP_PUBLIC_KEY_SHA256)"
                      "--initial-federation-file" "/etc/kaname/publication-input/initial-federation.json"
-                     "--initial-federation-sha256" "$(INITIAL_FEDERATION_SHA256)" -}}
+                     "--initial-federation-sha256" "$(INITIAL_FEDERATION_SHA256)"
+                     "--acl-initial-federation-file" "/etc/kaname/publication-input/acl-initial-federation.json"
+                     "--acl-initial-federation-sha256" "$(ACL_INITIAL_FEDERATION_SHA256)" -}}
 {{- if not (and (eq $agent.name "openbao-private-agent") (eq $agent.image (include "iori.kindOpenBaoImage" .))
                 (deepEqual $agent.command (list "/usr/bin/bao")) (deepEqual $agent.args (list "agent" "-config=/etc/iori/bao-private-agent/agent.hcl"))
                 (eq $agent.restartPolicy "Always") (not (empty $agent.startupProbe))
@@ -227,18 +235,23 @@
     {{- fail (printf "Kaname requires the exact read-only model projection %s" $name) -}}
   {{- end -}}
 {{- end -}}
+{{- $identityItems := dig "publication-input" "configMap" "items" (list) $volumes -}}
+{{- if not (deepEqual $identityItems (list (dict "key" "initial-federation.json" "path" "initial-federation.json")
+                                          (dict "key" "acl-initial-federation.json" "path" "acl-initial-federation.json"))) -}}
+  {{- fail "Kaname model requires the exact projected federation intents" -}}
+{{- end -}}
 {{- $sources := dig "module-manifests" "projected" "sources" (list) $volumes -}}
 {{- $source := first $sources | default dict -}}
 {{- $items := dig "configMap" "items" (list) $source -}}
 {{- if not (and (eq (len $sources) 1) (eq (len $source) 1)
                  (eq (dig "configMap" "name" "" $source) "kaname-authority-delivery")
-                 (eq (toString (dig "configMap" "optional" "" $source)) "false") (eq (len $items) 3)
+                 (eq (toString (dig "configMap" "optional" "" $source)) "false") (eq (len $items) 4)
                  (eq (dig "module-manifests" "mountPath" "" $mounts) "/etc/kaname/manifests")
                  (dig "module-manifests" "readOnly" false $mounts)
                  (empty (dig "module-manifests" "subPath" "" $mounts)) (empty (dig "module-manifests" "subPathExpr" "" $mounts))) -}}
   {{- fail "Kaname requires the read-only kaname-authority-delivery manifest projection" -}}
 {{- end -}}
-{{- range $name := list "iori.iam.yaml" "iori-installation.iam.yaml" "iori-controller.iam.yaml" -}}
+{{- range $name := list "iori.iam.yaml" "iori-installation.iam.yaml" "iori-controller.iam.yaml" "iori-acl-controller.iam.yaml" -}}
   {{- if not (has (dict "key" $name "path" $name) $items) -}}
     {{- fail (printf "Kaname model requires the projected manifest %s" $name) -}}
   {{- end -}}

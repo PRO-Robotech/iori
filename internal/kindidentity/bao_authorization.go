@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioricred"
@@ -49,12 +50,8 @@ func ReconcileOpenBaoAuthorization(ctx context.Context, origin string) error {
 	if err != nil {
 		return err
 	}
-	pins, err := api.readPublicTrust(ctx, projectionPublicMap)
-	if err != nil || !pins.Immutable || !validProjectionPins(pins.Data) {
-		return errors.New("missing or invalid immutable projection public keys")
-	}
 	cas := make(map[string]string)
-	for _, name := range []string{"openbao-server", "kaname-server", "projection-client"} {
+	for _, name := range []string{"openbao-server", "kaname-server"} {
 		raw, err := readProjected(filepath.Join(consumerCATrustDir, name+".ca.crt"))
 		if err != nil {
 			return fmt.Errorf("missing public %s trust", name)
@@ -80,11 +77,11 @@ func ReconcileOpenBaoAuthorization(ctx context.Context, origin string) error {
 	if err := activatePlatformLogin(ctx, read, write, cas["kaname-server"], clientID); err != nil {
 		return err
 	}
-	raw, err := verifiedProjectionProfile(ctx, read, cas["projection-client"], profile, serverSPKI, clientID, pins.Data)
+	raw, err := verifiedProjectionProfile(ctx, read, profile, serverSPKI, clientID)
 	if err != nil {
 		return err
 	}
-	for _, input := range []publishedConfigMap{receipt, pins, target} {
+	for _, input := range []publishedConfigMap{receipt, target} {
 		current, err := api.readPublicTrust(ctx, input.Metadata.Name)
 		if err != nil || current.Immutable != input.Immutable || current.Metadata.UID != input.Metadata.UID ||
 			current.Metadata.ResourceVersion != input.Metadata.ResourceVersion {
@@ -179,30 +176,21 @@ func checkPlatformServers(ctx context.Context, baoCA, kanameCA, clientID string)
 // intentionally public and must never become a transport for credentials.
 func validAuthorizationProfile(raw string) bool {
 	var profile projectionReadback
-	if len(raw) > maxJSON || json.Unmarshal([]byte(raw), &profile) != nil || profile.Version != 2 ||
+	if len(raw) > maxJSON || json.Unmarshal([]byte(raw), &profile) != nil || profile.Version != projectionReadbackVersion ||
 		profile.InstallationID != platformInstallationID || profile.AuthMount != projectionAuth ||
-		!validSPKIHash(profile.ServerSPKISHA256) || len(profile.ProfileDigest) != 71 || profile.ProfileDigest[:7] != "sha256:" ||
-		!validSPKIHash(profile.ProfileDigest[7:]) || !mountID.MatchString(profile.JWTMountAccessor) ||
-		!mountID.MatchString(profile.JWTWorkloadMountAccessor) || profile.JWTMountAccessor == profile.JWTWorkloadMountAccessor ||
+		!validSPKIHash(profile.ServerSPKISHA256) || !validProjectionDigest(profile.ProfileDigest) ||
+		!mountID.MatchString(profile.JWTMountAccessor) || !strings.HasPrefix(profile.JWTMountAccessor, "auth_jwt_") ||
+		!mountID.MatchString(profile.JWTWorkloadMountAccessor) || !strings.HasPrefix(profile.JWTWorkloadMountAccessor, "auth_jwt_") ||
+		profile.JWTMountAccessor == profile.JWTWorkloadMountAccessor ||
 		len(profile.HumanTokenPolicies) != 2 || profile.HumanTokenPolicies["installationId"] != platformInstallationID ||
 		!kanameauthority.ValidInteractiveOAuthClientID(profile.HumanTokenPolicies["clientId"]) || len(profile.Workloads) != 2 {
 		return false
 	}
-	seen := map[string]bool{profile.ServerSPKISHA256: true}
-	for _, a := range projectionAccessors {
-		purpose := a.purpose
-		if purpose == "profile" {
-			purpose = "profileRead"
-		}
-		roles := profile.Workloads[a.stage]
-		binding := roles[purpose]
-		if len(roles) != 2 || binding.Role != a.name() || binding.Policy != a.name() || !entityID.MatchString(binding.EntityID) ||
-			binding.EntityID == nilProjectionID || !validSPKIHash(binding.CertificateSPKISHA256) ||
-			seen[binding.EntityID] || seen[binding.CertificateSPKISHA256] {
+	for _, access := range projectionAccessors {
+		roles := profile.Workloads[access.stage]
+		if len(roles) != 2 || roles[access.profilePurpose()] != access.binding() {
 			return false
 		}
-		seen[binding.EntityID] = true
-		seen[binding.CertificateSPKISHA256] = true
 	}
 	encoded, err := json.Marshal(profile)
 	return err == nil && string(encoded) == raw

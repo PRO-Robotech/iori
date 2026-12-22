@@ -18,7 +18,7 @@ type vaultProofController struct {
 }
 
 func newVaultProofController(installation string) *vaultProofController {
-	sessions := new(vaultprojection.OpenBaoCertificateSessions)
+	sessions := new(vaultprojection.OpenBaoKubernetesSessions)
 	return &vaultProofController{installation: installation, load: func(check vaultprojection.ProofCheck) (vaultprojection.Config, vaultprojection.NativeReader, func(), error) {
 		return loadVaultProofProfile(check, sessions)
 	}}
@@ -27,7 +27,7 @@ func newVaultProofController(installation string) *vaultProofController {
 // The OpenBao platform controller publishes the public receipt after the
 // initial API startup. Resolve the projected generation on demand so its
 // absence blocks only a proof, and a subsequent rotation needs no restart.
-func loadVaultProofProfile(check vaultprojection.ProofCheck, sessions *vaultprojection.OpenBaoCertificateSessions) (vaultprojection.Config, vaultprojection.NativeReader, func(), error) {
+func loadVaultProofProfile(check vaultprojection.ProofCheck, sessions *vaultprojection.OpenBaoKubernetesSessions) (vaultprojection.Config, vaultprojection.NativeReader, func(), error) {
 	var empty vaultprojection.Config
 	raw, err := readMaterial(vaultProofMount+"config.json", maxConfigSize, false)
 	if err != nil {
@@ -38,7 +38,7 @@ func loadVaultProofProfile(check vaultprojection.ProofCheck, sessions *vaultproj
 	if err != nil {
 		return empty, nil, nil, err
 	}
-	if cfg.loadOpenBaoReadback() != nil || cfg.Vault.OpenBaoCertificateAuth.readbackVersion != 2 || len(cfg.Vault.SubjectEntityIDs) != 0 {
+	if cfg.loadOpenBaoReadback() != nil || cfg.Vault.OpenBaoKubernetesAuth.resolved == nil || len(cfg.Vault.SubjectEntityIDs) != 0 {
 		return empty, nil, nil, vaultprojection.ErrProjectionUnavailable
 	}
 	// On the private queue the API has selected this single SOC for this
@@ -67,14 +67,12 @@ func decodeVaultProofProfile(raw []byte, key vaultprojection.ProjectionKey) (vau
 		return vaultProjectionOwnerConfig{}, vaultprojection.ErrProjectionUnavailable
 	}
 	v := profile.Vault
-	auth := v.OpenBaoCertificateAuth
+	auth := v.OpenBaoKubernetesAuth
 	if v.ProfileDigest != key.ProfileDigest || v.Origin != databaseOpenBaoOrigin || v.Namespace != "" || v.KVMount != "iori-kv" ||
 		v.CAFile != vaultProofMount+"openbao-ca.crt" || v.OpenBaoReadbackFile != "/run/iori/openbao-readback/profile.json" ||
 		v.OpenBao == nil || v.OpenBao.AuthMount != "iori-kind" || v.OpenBao.Role != "kaname" ||
-		v.OpenBao.HumanTokenPolicies == nil || auth == nil || auth.IssuerCAFile == nil ||
-		*auth.IssuerCAFile != vaultProofMount+"projection-client.ca.crt" ||
-		auth.Metadata.CertificateFile != vaultProofMount+"metadata.crt" || auth.Metadata.KeyFile != vaultProofMount+"metadata.key" ||
-		auth.ProfileRead.CertificateFile != vaultProofMount+"profile.crt" || auth.ProfileRead.KeyFile != vaultProofMount+"profile.key" {
+		v.OpenBao.HumanTokenPolicies == nil || auth == nil || !auth.validFiles("proof") ||
+		v.OpenBaoCertificateAuth != nil || v.MetadataTokenFile != "" || v.ProfileReadTokenFile != "" {
 		return vaultProjectionOwnerConfig{}, vaultprojection.ErrProjectionUnavailable
 	}
 	cfg := vaultProjectionOwnerConfig{Version: profile.Version, InstallationID: profile.InstallationID, Timeout: profile.Timeout,

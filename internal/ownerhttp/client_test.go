@@ -4,6 +4,7 @@
 package ownerhttp
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -312,6 +313,11 @@ func testOwnerConfig(t *testing.T, handler http.HandlerFunc) Config {
 
 func testOwnerConfigFor(t *testing.T, enableHTTP2 bool, handler http.HandlerFunc) Config {
 	t.Helper()
+	return testOwnerTLSConfig(t, enableHTTP2, tls.RequireAndVerifyClientCert, handler)
+}
+
+func testOwnerTLSConfig(t *testing.T, enableHTTP2 bool, auth tls.ClientAuthType, handler http.HandlerFunc) Config {
+	t.Helper()
 	now := time.Now()
 	rootTemplate := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
@@ -335,7 +341,7 @@ func testOwnerConfigFor(t *testing.T, enableHTTP2 bool, handler http.HandlerFunc
 	}, root.Leaf, root.PrivateKey)
 	server.TLS = &tls.Config{
 		Certificates: []tls.Certificate{serverCertificate}, ClientCAs: roots,
-		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12,
+		ClientAuth: auth, MinVersion: tls.VersionTLS12,
 	}
 	server.StartTLS()
 	clientCertificate := testCertificate(t, &x509.Certificate{
@@ -366,4 +372,51 @@ func testCertificate(t *testing.T, template, parent *x509.Certificate, issuer an
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{raw}, Leaf: leaf, PrivateKey: key}
+}
+
+func TestFederatedClientBindsRotatingBearerToOneTLSOriginAndPath(t *testing.T) {
+	var n atomic.Int32
+	config := testOwnerTLSConfig(t, false, tls.NoClientCert, func(w http.ResponseWriter, r *http.Request) {
+		count := n.Add(1)
+		if count > 2 || r.TLS.Version != tls.VersionTLS13 || len(r.TLS.PeerCertificates) > 0 || r.URL.Path != testPath ||
+			len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Authorization") != "Bearer "+[]string{"first.token", "next.token"}[count-1] {
+			t.Error("unexpected transport, path or credential")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	})
+	cert := config.ClientCertificate
+	config.ClientCertificate = tls.Certificate{}
+	config.MinTLSVersion = tls.VersionTLS13
+	token := "first.token"
+	config.Federation = &Federation{Audience: config.Origin, ServerURI: config.PeerURI, Permits: func(path string) bool { return path == testPath },
+		Credential: func(context.Context) (string, error) { return token, nil }}
+	client, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tokenValue := range []string{"first.token", "next.token"} {
+		token = tokenValue
+		if _, err := client.Post(t.Context(), []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.PostAuthorized(t.Context(), []byte("{}"), "foreign.token"); err == nil {
+		t.Fatal("accepted caller-supplied bearer")
+	}
+	token = ""
+	if _, err := client.Post(t.Context(), []byte("{}")); err == nil || n.Load() != 2 {
+		t.Fatal("failed to reject empty bearer locally")
+	}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.Path = "/v1/other" }, func(c *Config) { c.Origin = "https://foreign.invalid" },
+		func(c *Config) { c.PeerURI = "spiffe://infra.example/other" }, func(c *Config) { c.ClientCertificate = cert },
+		func(c *Config) { c.MinTLSVersion = tls.VersionTLS12 }, func(c *Config) { c.Federation = nil },
+	} {
+		altered := config
+		change(&altered)
+		if _, err := New(altered); err == nil {
+			t.Fatal("accepted unintended audience, route, mixed credential or weak TLS")
+		}
+	}
 }

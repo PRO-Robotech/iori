@@ -52,10 +52,11 @@ type kanameOwnerDelivery struct {
 }
 
 type kanameModelDelivery struct {
-	Profile          string `json:"profile"`
-	ManifestSHA256   string `json:"manifestSha256"`
-	BootstrapSHA256  string `json:"bootstrapPemSha256"`
-	FederationSHA256 string `json:"initialFederationSha256"`
+	Profile             string `json:"profile"`
+	ManifestSHA256      string `json:"manifestSha256"`
+	BootstrapSHA256     string `json:"bootstrapPemSha256"`
+	FederationSHA256    string `json:"initialFederationSha256"`
+	ACLFederationSHA256 string `json:"aclInitialFederationSha256"`
 }
 
 type kanameModelSelection struct {
@@ -130,7 +131,8 @@ func (api *kubernetesAPI) kanameModelInputs(ctx context.Context) (kanameModelSel
 	if err != nil {
 		return selected, err
 	}
-	if len(files.Data) != 3 || files.Data["iori.iam.yaml"] == "" || files.Data["iori-controller.iam.yaml"] == "" ||
+	if len(files.Data) != 4 || files.Data["iori.iam.yaml"] == "" || files.Data["iori-controller.iam.yaml"] == "" ||
+		files.Data["iori-acl-controller.iam.yaml"] == "" ||
 		files.Data["iori-installation.iam.yaml"] == "" || digest([]byte(kanameModelJSON(files.Data))) != plan.ManifestSHA256 {
 		return selected, errors.New("Kaname authority manifests differ from the installed delivery")
 	}
@@ -143,12 +145,15 @@ func (api *kubernetesAPI) kanameModelInputs(ctx context.Context) (kanameModelSel
 		return selected, err
 	}
 	if len(public.Data) != 1 || !kanameModelHash.MatchString(public.Data[kanamePublicDigest]) ||
-		len(federation.Data) != 3 || federation.Data[signerKey] == "" || federation.Data[intentFile] == "" ||
-		digest([]byte(federation.Data[intentFile])) != federation.Data[intentDigest] {
+		len(federation.Data) != 5 || federation.Data[signerKey] == "" || federation.Data[intentFile] == "" ||
+		federation.Data[aclIntentFile] == "" || digest([]byte(federation.Data[intentFile])) != federation.Data[intentDigest] ||
+		digest([]byte(federation.Data[aclIntentFile])) != federation.Data[aclIntentDigest] ||
+		federation.Data[aclIntentDigest] == federation.Data[intentDigest] {
 		return selected, errors.New("Kaname public bootstrap or federation receipt is invalid")
 	}
 	selected.ManifestUID, selected.CertificateUID, selected.FederationUID = files.Metadata.UID, public.Metadata.UID, federation.Metadata.UID
-	selected.Delivery = kanameModelDelivery{plan.Profile, plan.ManifestSHA256, public.Data[kanamePublicDigest], federation.Data[intentDigest]}
+	selected.Delivery = kanameModelDelivery{plan.Profile, plan.ManifestSHA256, public.Data[kanamePublicDigest],
+		federation.Data[intentDigest], federation.Data[aclIntentDigest]}
 	uid, err := api.kanameModelDeployment(ctx, plan.KanameImage, selected.Fingerprint)
 	if err != nil {
 		return selected, err

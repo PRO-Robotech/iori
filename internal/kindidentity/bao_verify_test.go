@@ -61,7 +61,7 @@ func TestBaoAnchorCatalogueRequiresItsExactProfile(t *testing.T) {
 	for _, tc := range []struct{ name, key, value string }{
 		{"extra issuer", "d5-reference-client.ca.crt", full["d5-lease-client.ca.crt"]},
 		{"missing database binding issuer", kindD5BindingClientCA + ".ca.crt", ""},
-		{"database binding issuer swap", kindD5BindingClientCA + ".ca.crt", base["projection-client.ca.crt"]},
+		{"database binding issuer swap", kindD5BindingClientCA + ".ca.crt", base["openbao-server.ca.crt"]},
 		{"issuer swap", "kaname-login-edge.ca.crt", base["kaname-internal.ca.crt"]},
 		{"anchor swap", "iori-postgres.anchor.crt", base["kaname-postgres.anchor.crt"]},
 		{"trailing line break", "kaname-server.ca.crt", base["kaname-server.ca.crt"] + "\n"},
@@ -229,8 +229,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 		switch ns {
 		case "prt-iori":
 			pins := publications[ioriPublicMap]
-			if len(publications) != 3 || !validProjectionPins(publications[projectionPublicMap]) || len(pins) != 8 || !validIoriPins(pins) {
-				t.Fatal("expected four component SPKIs and four public signing keys")
+			if len(publications) != 2 || len(pins) != 7 || !validIoriPins(pins) {
+				t.Fatal("expected three component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
 			if len(d5Pins) != 7 || d5Pins["iori-proxy-server.spki.sha256"] == "" || !validD5CertificatePins(d5Pins, "") {
@@ -256,8 +256,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(base) != 2 || !maps.Equal(base[ioriPublicMap], pins) || !maps.Equal(base[projectionPublicMap], publications[projectionPublicMap]) {
-					t.Fatal("expected the complete Iori and projection pin inventories")
+				if len(base) != 1 || !maps.Equal(base[ioriPublicMap], pins) {
+					t.Fatal("expected the complete Iori pin inventory")
 				}
 				if _, err := verifiedPublications(ns, "", "", now, readBase); err == nil {
 					t.Fatal("full verifier accepted the base projection")
@@ -397,9 +397,8 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	}
 	pinsWithoutFence := maps.Clone(database[ioriPublicMap])
 	delete(pinsWithoutFence, databaseOperatorFenceRole+".ed25519")
-	if len(database) != 5 || len(database[ioriPublicMap]) != 9 || !maps.Equal(pinsWithoutFence, full[ioriPublicMap]) ||
-		!maps.Equal(database[projectionPublicMap], full[projectionPublicMap]) {
-		t.Fatal("expected all nine Iori public keys and the same projection pins")
+	if len(database) != 4 || len(database[ioriPublicMap]) != 8 || !maps.Equal(pinsWithoutFence, full[ioriPublicMap]) {
+		t.Fatal("expected all eight Iori public keys")
 	}
 	block, _ := pem.Decode([]byte(public[databaseAuditClientName+".crt"]))
 	if block == nil || block.Type != "CERTIFICATE" {

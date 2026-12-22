@@ -230,27 +230,46 @@ func TestPostgresProjectionJournal(t *testing.T) {
 
 	t.Run("the_exact_handle_can_only_settle_once", func(t *testing.T) {
 		key := key("user:handle")
-		app, err := first.beginApplication(t.Context(), key, desired)
+		id := uuid.New()
+		app, err := first.ReserveProjection(t.Context(), key, desired, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wrong := app
-		wrong.attempt = uuid.NewString()
-		if err := second.finishApplication(t.Context(), key, wrong, "applied"); !errors.Is(err, ErrProjectionUnavailable) {
+		if retry, err := second.ReserveProjection(t.Context(), key, desired, id); err != nil || retry != app {
+			t.Fatalf("reservation readback on another replica: %+v, %v", retry, err)
+		}
+		if _, err := second.ReserveProjection(t.Context(), key, initial, id); !errors.Is(err, ErrProjectionPending) {
+			t.Fatal("pending digest changed")
+		}
+		if err := second.SettleProjection(t.Context(), key, app, uuid.New(), true); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("forged application handle settled a revision: %v", err)
 		}
-		wrong = app
-		wrong.revision.Digest = initial
-		if err := second.finishApplication(t.Context(), key, wrong, "applied"); !errors.Is(err, ErrProjectionUnavailable) {
+		wrong := app
+		wrong.Digest = initial
+		if err := second.SettleProjection(t.Context(), key, wrong, id, true); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("application handle changed the digest: %v", err)
 		}
 		readClosed(t, key, ErrProjectionPending)
-		if err := first.finishApplication(t.Context(), key, app, "disabled"); err != nil {
+		wal.generation.Add(1)
+		if err := second.SettleProjection(t.Context(), key, app, id, true); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatal("changed WAL writer approved an earlier attempt")
+		}
+		wal.generation.Add(^uint64(0))
+		if err := first.SettleProjection(t.Context(), key, app, id, false); err != nil {
 			t.Fatal(err)
+		}
+		if err := second.SettleProjection(t.Context(), key, app, id, false); err != nil {
+			t.Fatalf("lost settlement acknowledgement: %v", err)
+		}
+		if err := second.SettleProjection(t.Context(), key, app, id, true); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatal("disabled attempt changed outcome")
 		}
 		readClosed(t, key, ErrProjectionNotReady)
 		apply(t, second, key, initial, 2)
-		if err := first.finishApplication(t.Context(), key, app, "applied"); !errors.Is(err, ErrProjectionUnavailable) {
+		if err := first.SettleProjection(t.Context(), key, app, id, false); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("old settlement accepted after revision change: %v", err)
+		}
+		if err := first.SettleProjection(t.Context(), key, app, id, true); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("a used handle settled the projection again: %v", err)
 		}
 	})

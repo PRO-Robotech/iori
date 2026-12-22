@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
 
 const (
@@ -41,6 +42,8 @@ const (
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
 // its independently installed current IAM reader.
 type VaultProjectionAuthorityConfig struct {
+	ACL                             *ACLFederation
+	aclReader                       http.Handler
 	Listener                        *http.Server
 	Handler                         vaultgrant.ProjectionAuthorityHandlerConfig
 	Subjects                        vaultgrant.ProjectionSubjectChecker
@@ -107,6 +110,14 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	handler, err := vaultgrant.NewProjectionAuthorityHandler(authority, handlerConfig)
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault projection authority listener: %w", err)
+	}
+	if cfg.ACL != nil {
+		cfg.aclReader, err = vaultgrant.SplitFederatedProjectionReader(handler, vaultprojection.ACLCaller)
+		if err != nil {
+			return nil, err
+		}
+	} else if slices.Contains(cfg.Handler.CallerURIs, vaultprojection.ACLCaller) {
+		return nil, errors.New("ACL controller requires Kaname federation")
 	}
 	listener := cfg.Listener.TLSConfig
 	var peers []restrictedProjectionClient

@@ -79,8 +79,7 @@ type openBaoMetadataLease struct {
 	expiresAt time.Time
 }
 
-func (c OpenBaoCertificateAuth) pinServer(tlsConfig *tls.Config) {
-	pin := c.ServerSPKISHA256
+func pinOpenBaoServer(tlsConfig *tls.Config, pin [sha256.Size]byte) {
 	tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
 		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
 			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != pin {
@@ -205,33 +204,10 @@ func (l *openBaoMetadataLogin) authenticate(ctx context.Context, loginURL, names
 	}
 	// The role is validated against the exact lowercase name grammar.
 	body := []byte(`{"name":"` + l.role + `"}`)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, loginURL, bytes.NewReader(body))
-	if err != nil {
-		return openBaoMetadataLease{}, errVaultMetadataIO
-	}
-	req.GetBody = nil
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Cache-Control", "no-cache, no-store")
-	req.Header.Set("X-Vault-No-Request-Forwarding", "true")
-	if namespace != "" {
-		req.Header.Set("X-Vault-Namespace", namespace)
-	}
-	response, err := l.http.Do(req)
-	if err != nil {
-		return openBaoMetadataLease{}, errVaultMetadataIO
-	}
-	defer response.Body.Close()
-	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if response.StatusCode != http.StatusOK || err != nil || mediaType != "application/json" ||
-		len(response.Header.Values("Content-Type")) != 1 || len(response.Header.Values("Content-Encoding")) != 0 ||
-		response.ContentLength > maxOpenBaoLoginResponse {
-		return openBaoMetadataLease{}, errVaultMetadataIO
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxOpenBaoLoginResponse+1))
+	raw, err := openBaoLogin(ctx, l.http, loginURL, namespace, body)
 	defer clear(raw)
-	if err != nil || len(raw) > maxOpenBaoLoginResponse || !utf8.Valid(raw) {
-		return openBaoMetadataLease{}, errVaultMetadataIO
+	if err != nil {
+		return openBaoMetadataLease{}, err
 	}
 	token, ttl := l.decodeToken(raw)
 	expiresAt := started.Add(ttl)
@@ -242,6 +218,38 @@ func (l *openBaoMetadataLogin) authenticate(ctx context.Context, loginURL, names
 		return openBaoMetadataLease{}, errVaultMetadataIO
 	}
 	return openBaoMetadataLease{token: token, expiresAt: expiresAt}, nil
+}
+
+func openBaoLogin(ctx context.Context, client *http.Client, loginURL, namespace string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, loginURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, errVaultMetadataIO
+	}
+	req.GetBody = nil
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set("X-Vault-No-Request-Forwarding", "true")
+	if namespace != "" {
+		req.Header.Set("X-Vault-Namespace", namespace)
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return nil, errVaultMetadataIO
+	}
+	defer response.Body.Close()
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if response.StatusCode != http.StatusOK || err != nil || mediaType != "application/json" ||
+		len(response.Header.Values("Content-Type")) != 1 || len(response.Header.Values("Content-Encoding")) != 0 ||
+		response.ContentLength > maxOpenBaoLoginResponse {
+		return nil, errVaultMetadataIO
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxOpenBaoLoginResponse+1))
+	if err != nil || len(raw) > maxOpenBaoLoginResponse || !utf8.Valid(raw) {
+		clear(raw)
+		return nil, errVaultMetadataIO
+	}
+	return raw, nil
 }
 
 func (l *openBaoMetadataLogin) decodeToken(raw []byte) (string, time.Duration) {

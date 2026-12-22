@@ -1563,11 +1563,11 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "442b832731753a452674fd54262244c4ee4b4437540fdfab19f1a3a0f6185643"
+CERTIFICATE_BINDINGS_SHA256 = "ee75b036286df3ae3e302eac67aa3e14c6117cc36720564f2539e70d9c5a956c"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "497e98756e3a41e9f672d3a16ffa90d407846fcb94b6fcda995951cf68285d49"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "56ebb2c655a0ceebde8a76f7b99e05a87f8a83fa7b57d7910bad9583fe0cca8a"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "554b582eb73db1b77482ac8debd2ce2e062e6a7bee620d8cd7cddb8bb9c99742"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "18c96c9654ce39fa6ac4f6adb356924040e75de2197bee83fd09f48204d0e6a8"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
@@ -2150,15 +2150,151 @@ DATABASE_PROBE_TOKENS = (
     {"audience": "iori://kind/iori-database-data-probe", "path": "data-probe-token", "expirationSeconds": 600},
     {"audience": "iori://kind/iori-database-binding-probe", "path": "binding-probe-token", "expirationSeconds": 600},
 )
-VAULT_PROOF_CERTIFICATES = {f"tls-iori-infrastructure-controller-to-openbao-{purpose}-client": purpose
-                            for purpose in ("metadata", "profile")}
+VAULT_PROJECTION_CONFIG = "openbao-iori-projection-profile"
+VAULT_PROJECTION_AUDIENCE = "vault://prt-iori/iori-projection-"
+VAULT_PROJECTION_ACCOUNTS = {"proof": "iori-api", "reconcile": "iori-vault-projection-reconcile"}
+VAULT_PROJECTION_RETIRED_MAPS = ("openbao-iori-projection-cert-profile", "iori-projection-public")
+VAULT_PROJECTION_RETIRED_SECRETS = frozenset({
+    "tls-iori-acl-controller-to-api-client", "tls-iori-acl-controller-to-proxy-client",
+    "tls-iori-acl-controller-to-postgres-client",
+    *(f"tls-{component}-to-openbao-{purpose}-client"
+      for component in ("iori-infrastructure-controller", "iori-acl-controller") for purpose in ("metadata", "profile")),
+})
 
 
-def vault_proof_credential_volumes(spec):
-    return {volume["name"] for volume in spec.get("volumes", []) for source in
-            [volume, *volume.get("projected", {}).get("sources", [])]
-            if (source.get("secret", {}).get("name") or source.get("secret", {}).get("secretName"))
-            in VAULT_PROOF_CERTIFICATES}
+def vault_projection_tokens(mode):
+    return [{"serviceAccountToken": {"audience": f"{VAULT_PROJECTION_AUDIENCE}{mode}-{purpose}",
+                                     "path": f"{purpose}.jwt", "expirationSeconds": 600}}
+            for purpose in ("metadata", "profile")]
+
+
+def vault_projection_readback(optional):
+    return {"name": "openbao-readback", "configMap": {
+        "name": VAULT_PROJECTION_CONFIG, "defaultMode": 0o440, "optional": optional,
+        "items": [{"key": "profile.json", "path": "profile.json"}],
+    }}
+
+
+def vault_projection_ca(name, path):
+    return {"configMap": {"name": name, "items": [{"key": "ca.crt", "path": path}]}}
+
+
+def projected_vault_role_sources(spec):
+    sources = []
+    paths = {"metadata.jwt", "profile.jwt"}
+    for volume in spec.get("volumes", []):
+        for source in volume.get("projected", {}).get("sources", []):
+            token = source.get("serviceAccountToken", {})
+            audience = token.get("audience", "")
+            if ((isinstance(audience, str) and audience.startswith(VAULT_PROJECTION_AUDIENCE)) or token.get("path") in paths
+                    or any(item.get("path") in paths for kind in ("configMap", "secret", "downwardAPI")
+                           for item in source.get(kind, {}).get("items", []))):
+                sources.append((volume["name"], source))
+    return sources
+
+
+def vault_projection_retired_material(spec):
+    for volume in spec.get("volumes", []):
+        for source in (volume, *volume.get("projected", {}).get("sources", [])):
+            secret, config = source.get("secret", {}), source.get("configMap", {})
+            if (secret.get("name") in VAULT_PROJECTION_RETIRED_SECRETS
+                    or secret.get("secretName") in VAULT_PROJECTION_RETIRED_SECRETS
+                    or config.get("name") in (*VAULT_PROJECTION_RETIRED_MAPS, "trust-projection-client")):
+                return True
+    return False
+
+
+def verify_openbao_projection_profile(read):
+    ns = "prt-iori"
+    items = read("-n", ns, "get", "configmaps", VAULT_PROJECTION_CONFIG,
+                 *VAULT_PROJECTION_RETIRED_MAPS, "--ignore-not-found=true").get("items", [])
+    require(len(items) == 1, "expected the OpenBao projection profile without retired ConfigMaps")
+    obj = items[0]
+    meta = installed_object(obj, "v1", "ConfigMap", ns, VAULT_PROJECTION_CONFIG, RELEASES[ns][0])
+    data = obj.get("data")
+    require(meta.get("resourceVersion") and obj.get("immutable") is True and not obj.get("binaryData")
+            and meta.get("labels", {}).get("iori.pro-robotech.io/installation-id") == "iori-mvp"
+            and isinstance(data, dict) and set(data) == {"profile.json"} and isinstance(data["profile.json"], str),
+            "expected the immutable OpenBao projection profile")
+    profile = console_json_object(data["profile.json"])
+    bindings = {}
+    for mode, account in VAULT_PROJECTION_ACCOUNTS.items():
+        bindings[mode] = {}
+        for field, purpose in (("metadata", "metadata"), ("profileRead", "profile")):
+            role = f"iori-projection-{mode}-{purpose}"
+            bindings[mode][field] = {"role": role, "policy": role, "namespace": ns, "serviceAccount": account,
+                                     "audience": f"vault://{ns}/{role}"}
+    human, workload = profile.get("jwtMountAccessor"), profile.get("jwtWorkloadMountAccessor")
+    human_policies = profile.get("humanTokenPolicies")
+    require(set(profile) == {"version", "authMount", "installationId", "serverSpkiSha256", "profileDigest", "subjects",
+                             "jwtMountAccessor", "jwtWorkloadMountAccessor", "workloads", "humanTokenPolicies"}
+            and type(profile["version"]) is int and profile["version"] == 3 and profile["authMount"] == "k8s-kind"
+            and profile["installationId"] == "iori-mvp" and profile["subjects"] == {} and profile["workloads"] == bindings
+            and catalog_id(profile["serverSpkiSha256"], r"[a-f0-9]{64}") and profile["serverSpkiSha256"] != "0" * 64
+            and catalog_id(profile["profileDigest"], r"sha256:[a-f0-9]{64}")
+            and catalog_id(human, r"auth_jwt_[A-Za-z0-9_-]{6,96}")
+            and catalog_id(workload, r"auth_jwt_[A-Za-z0-9_-]{6,96}") and human != workload
+            and isinstance(human_policies, dict) and set(human_policies) == {"installationId", "clientId"}
+            and human_policies["installationId"] == "iori-mvp"
+            and catalog_id(human_policies["clientId"], r"oic-[0-9abcdefghjkmnpqrstvwxyz]{17}"),
+            "OpenBao projection profile differs from the installed v3 role bindings")
+
+
+def verify_projection_reconcile_isolation(read):
+    pods = read("-n", "prt-iori", "get", "pods").get("items", [])
+    reconcile = []
+    for pod in pods:
+        meta, spec = pod["metadata"], pod["spec"]
+        sources = projected_vault_role_sources(spec)
+        require(not vault_projection_retired_material(spec), "Pod projects retired OpenBao projection materials")
+        labels = meta.get("labels", {})
+        api = all(labels.get(key) == "iori-api" for key in ("app.kubernetes.io/name", "app.kubernetes.io/instance"))
+        writer = all(labels.get(key) == "iori-acl-controller" for key in ("app.kubernetes.io/name", "app.kubernetes.io/instance"))
+        if api:
+            require(spec.get("serviceAccountName") == VAULT_PROJECTION_ACCOUNTS["proof"]
+                    and sources == [("vault-projection-proof", token) for token in vault_projection_tokens("proof")],
+                    "API proof JWTs must be confined to the infrastructure controller's proof volume")
+        elif writer:
+            reconcile.append(pod)
+            require(labels.get("app.kubernetes.io/component") == "vault-projection-reconcile"
+                    and sources == [("material", token) for token in vault_projection_tokens("reconcile")],
+                    "reconciler must project only the two reconcile JWT audiences")
+        else:
+            require(not sources, "unexpected Pod can project OpenBao projection credentials")
+    require(len(reconcile) == 1, "expected the single OpenBao projection reconciler Pod")
+    pod = reconcile[0]
+    spec = pod["spec"]
+    containers = spec.get("containers", [])
+    require(not pod["metadata"].get("deletionTimestamp") and spec.get("automountServiceAccountToken") is False
+            and spec.get("serviceAccountName") == VAULT_PROJECTION_ACCOUNTS["reconcile"]
+            and [c.get("name") for c in containers] == ["iori-vault-projection-owner"]
+            and not any(spec.get(key) for key in ("initContainers", "ephemeralContainers", "shareProcessNamespace")),
+            "unexpected OpenBao projection reconciler identity or container boundary")
+    mount = "/run/iori/vault-projection-reconcile"
+    owner = containers[0]
+    volumes = spec.get("volumes", [])
+    materials = [v.get("projected", {}) for v in volumes if v.get("name") == "material"]
+    require(owner.get("args", [])[:4] == ["--mode", "reconcile", "--config", f"{mount}/config.json"]
+            and {"name": "material", "mountPath": mount, "readOnly": True} in owner.get("volumeMounts", [])
+            and {"name": "openbao-readback", "mountPath": "/run/iori/openbao-readback", "readOnly": True}
+                in owner.get("volumeMounts", [])
+            and [v for v in volumes if v.get("name") == "openbao-readback"] == [vault_projection_readback(False)]
+            and len(materials) == 1 and materials[0].get("defaultMode") == 0o440
+            and all(vault_projection_ca(name, path) in materials[0].get("sources", []) for name, path in
+                    (("trust-openbao-server", "openbao-ca.crt"), ("trust-kaname-server", "kaname-jwks-ca.crt"))),
+            "reconciler requires its read-only JWT, public CA and v3 readback volumes")
+    paths = set()
+    for source in materials[0].get("sources", []):
+        require(len(source) == 1, "unexpected reconciler material projection")
+        kind, data = next(iter(source.items()))
+        items = [data] if kind == "serviceAccountToken" else data.get("items", [])
+        require(kind in {"serviceAccountToken", "configMap", "secret"} and items,
+                "reconciler requires named files for its projected material")
+        for item in items:
+            path = item.get("path")
+            require(path and path not in paths, "duplicate reconciler material path")
+            paths.add(path)
+    require("config.json" in paths, "reconciler is missing its projected configuration")
 
 
 def projected_database_probes(spec):
@@ -2177,9 +2313,14 @@ def verify_proxy_database_probe_isolation(read):
     require(pods, "missing Iori proxy Pods")
     require(not any(projected_database_probes(pod["spec"]) for pod in pods),
             "Iori proxy Pod can access database probe credentials")
-    require(not any(vault_proof_credential_volumes(pod["spec"]) or any(
-                    v.get("name") == "openbao-readback" for v in pod["spec"].get("volumes", [])) for pod in pods),
-            "Iori proxy Pod can access the controller's OpenBao proof materials")
+    for pod in pods:
+        spec = pod["spec"]
+        volumes = spec.get("volumes", [])
+        has_readback = any(source.get("configMap", {}).get("name") == VAULT_PROJECTION_CONFIG
+                           for v in volumes for source in (v, *v.get("projected", {}).get("sources", [])))
+        require(not projected_vault_role_sources(spec) and not vault_projection_retired_material(spec)
+                and not has_readback and all(v.get("name") != "openbao-readback" for v in volumes),
+                "Iori proxy Pod can access the controller's OpenBao proof materials")
 
 
 def verify_api_migrations(read):
@@ -2234,26 +2375,24 @@ def verify_api_migrations(read):
                     {"name": "cnpg-writer-fence", "mountPath": "/var/run/iori/cnpg-writer-fence", "readOnly": True}],
                 "Kubernetes and signing credentials must belong to the infrastructure controller")
         volumes = spec["volumes"]
-        proof = {v["name"]: v for v in volumes if v["name"] in proof_volumes}
-        proof_material = proof.get("vault-projection-proof", {}).get("projected", {})
+        proof = [v for v in volumes if v.get("name") == "vault-projection-proof"]
+        readback = [v for v in volumes if v.get("name") == "openbao-readback"]
+        require(len(proof) == 1 and readback == [vault_projection_readback(True)]
+                and not vault_projection_retired_material(spec)
+                and projected_vault_role_sources(spec) == [
+                    ("vault-projection-proof", source) for source in vault_projection_tokens("proof")],
+                "unexpected controller OpenBao proof or readback volume")
+        proof_material = proof[0].get("projected", {})
         proof_sources = proof_material.get("sources", [])
-        require(vault_proof_credential_volumes(spec) == {"vault-projection-proof"}
-                and proof_material.get("defaultMode") == 0o440 and len(proof_sources) == 6,
+        require(proof_material.get("defaultMode") == 0o440 and len(proof_sources) == 5,
                 "unexpected controller OpenBao proof credential projection")
         proof_config = proof_sources[0].get("configMap", {})
         require(re.fullmatch(r"iori-controller-vault-projection-proof-material-[0-9a-f]{16}", proof_config.get("name", ""))
-                and proof_config.get("items") == [{"key": "config.json", "path": "config.json"}]
-                and all({"secret": {"name": name, "items": [{"key": "tls.crt", "path": f"{purpose}.crt"},
-                         {"key": "tls.key", "path": f"{purpose}.key"}]}} in proof_sources
-                        for name, purpose in VAULT_PROOF_CERTIFICATES.items())
-                and all({"configMap": {"name": name, "items": [{"key": "ca.crt", "path": path}]}} in proof_sources
-                        for name, path in (("trust-openbao-server", "openbao-ca.crt"),
-                                           ("trust-projection-client", "projection-client.ca.crt"),
-                                           ("trust-kaname-server", "kaname-jwks-ca.crt")))
-                and proof.get("openbao-readback", {}).get("configMap") == {
-                    "name": "openbao-iori-projection-cert-profile", "defaultMode": 0o440, "optional": True,
-                    "items": [{"key": "profile.json", "path": "profile.json"}]},
-                "unexpected controller OpenBao proof certificate, CA, configuration or readback source")
+                and proof_sources[0] == {"configMap": {"name": proof_config["name"],
+                                                       "items": [{"key": "config.json", "path": "config.json"}]}}
+                and all(vault_projection_ca(name, path) in proof_sources for name, path in
+                        (("trust-openbao-server", "openbao-ca.crt"), ("trust-kaname-server", "kaname-jwks-ca.crt"))),
+                "unexpected controller OpenBao proof JWT, CA or configuration source")
         inputs = [v["projected"] for v in volumes if v.get("name") == "infrastructure-control-input"]
         probes = projected_database_probes(spec)
         require(len(inputs) == 1 and inputs[0].get("defaultMode") == 0o440
@@ -2311,10 +2450,12 @@ def verify_kaname_publication(read, registry):
     db_ann, pin = installed_public_map(read, ns, "kaname-model-database", {"database.json"})
     pub_ann, pub = installed_public_map(read, ns, "kaname-publication-receipt", {"state.json", "receipt.json"})
     _, manifests = installed_public_map(read, ns, "kaname-authority-delivery",
-                                        {"iori-controller.iam.yaml", "iori-installation.iam.yaml", "iori.iam.yaml"})
+                                        {"iori-acl-controller.iam.yaml", "iori-controller.iam.yaml",
+                                         "iori-installation.iam.yaml", "iori.iam.yaml"})
     _, bootstrap = installed_public_map(read, ns, "bao-certificates-public", {"bootstrap-public.sha256"})
     _, identity = installed_public_map(read, ns, "iori-kind-identity",
-                                       {"initial-federation.json", "initial-federation.sha256", "signer.kid"})
+                                       {"initial-federation.json", "initial-federation.sha256",
+                                        "acl-initial-federation.json", "acl-initial-federation.sha256", "signer.kid"})
     descriptor = console_json_object(owner["delivery.json"])
     database = console_json_object(pin["database.json"])
     state = console_json_object(pub["state.json"])
@@ -2340,10 +2481,12 @@ def verify_kaname_publication(read, registry):
             and re.fullmatch("[1-9][0-9]{0,9}", database.get("databaseOID", ""))
             and state == {"phase": "sealed", "database": database}, "Kaname receipt does not match live PostgreSQL")
     delivery = {"profile": profile, "manifestSha256": manifest_hash, "bootstrapPemSha256": bootstrap["bootstrap-public.sha256"],
-                "initialFederationSha256": hashlib.sha256(identity["initial-federation.json"].encode()).hexdigest()}
+                "initialFederationSha256": hashlib.sha256(identity["initial-federation.json"].encode()).hexdigest(),
+                "aclInitialFederationSha256": hashlib.sha256(identity["acl-initial-federation.json"].encode()).hexdigest()}
     digest = "sha256:" + hashlib.sha256(json.dumps(delivery, separators=(",", ":")).encode()).hexdigest()
     require(re.fullmatch("[0-9a-f]{64}", delivery["bootstrapPemSha256"])
             and identity["initial-federation.sha256"] == delivery["initialFederationSha256"]
+            and identity["acl-initial-federation.sha256"] == delivery["aclInitialFederationSha256"]
             and len(receipt) == 7 and receipt.get("profile") == profile and receipt.get("database") == database
             and receipt.get("migrationHead") == head and receipt.get("delivery") == delivery
             and receipt.get("deliveryDigest") == digest, "Kaname receipt differs from the sealed model inputs")
@@ -2421,7 +2564,8 @@ def verify_kaname_federation(read):
             meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm" and
             annotations.get("meta.helm.sh/release-name") == "kaname" and
             annotations.get("meta.helm.sh/release-namespace") == namespace and
-            set(data) == {"initial-federation.json", "initial-federation.sha256", "signer.kid"},
+            set(data) == {"initial-federation.json", "initial-federation.sha256",
+                          "acl-initial-federation.json", "acl-initial-federation.sha256", "signer.kid"},
             "Kaname federation reservation was not sealed by the installed release")
     raw = data["initial-federation.json"]
     require(hashlib.sha256(raw.encode()).hexdigest() == data["initial-federation.sha256"],
@@ -2443,6 +2587,20 @@ def verify_kaname_federation(read):
             len(pem) >= 3 and pem[0] == "-----BEGIN PUBLIC KEY-----" and pem[-1] == "-----END PUBLIC KEY-----" and
             spki and base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode() == data["signer.kid"],
             "Kaname federation signer or controller binding does not match this installation")
+    acl_raw = data["acl-initial-federation.json"]
+    acl = console_json_object(acl_raw)
+    acl_expected = {
+        **intent,
+        "module": "iori-acl-controller-installation",
+        "serviceAccountName": "kacho-iori-acl-controller",
+        "subject": "system:serviceaccount:prt-iori:iori-vault-projection-reconcile",
+        "audience": "https://iori-api-projection.prt-iori.svc.cluster.local:11444",
+        "clientId": acl.get("clientId"),
+    }
+    require(hashlib.sha256(acl_raw.encode()).hexdigest() == data["acl-initial-federation.sha256"]
+            and acl == acl_expected and isinstance(acl.get("clientId"), str)
+            and re.fullmatch(r"soc[0-9a-hjkmnp-tv-z]{17}", acl["clientId"]) and acl["clientId"] != intent["clientId"],
+            "Kaname ACL federation differs from its separate installed controller binding")
 
 
 def verify_carrier_publication(read, package):
@@ -2885,14 +3043,14 @@ def verify_trust_manager_identity(pair):
 
 
 def verify_installed_certificates(items, managed=None, *, database=False, native_jobs=True):
-    counts = {"prt-iori": 34, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
+    counts = {"prt-iori": 27, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 3, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 52, "prt-cnpg": 9, "prt-openbao": 10})
+        counts.update({"prt-iori": 45, "prt-cnpg": 9, "prt-openbao": 10})
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
     if database and native_jobs:
-        counts.update({"prt-iori": 53, "prt-openbao": 11})
+        counts.update({"prt-iori": 46, "prt-openbao": 11})
         unbound.update(("prt-cnpg", name) for name in TENANT_DATABASE_CLIENTS.values())
         expected_digest = NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256
     total = sum(counts.values())
@@ -3535,6 +3693,8 @@ class Acceptance:
         verify_no_installation_jobs(self.read_kube)
         verify_api_migrations(self.read_kube)
         verify_proxy_database_probe_isolation(self.read_kube)
+        verify_openbao_projection_profile(self.read_kube)
+        verify_projection_reconcile_isolation(self.read_kube)
         verify_kyverno_startup(self.read_kube)
         verify_platform_keys(self.read_kube)
         verify_kaname_publication(self.read_kube, self.registry)

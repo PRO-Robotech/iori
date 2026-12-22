@@ -222,7 +222,7 @@ func (api *kubernetesAPI) publish(ctx context.Context, cfg Config) error {
 		return err
 	}
 	if current.Immutable {
-		if identity.matches(current.Data, cfg.Federation, time.Now()) {
+		if identity.matches(current.Data, cfg, time.Now()) {
 			return nil
 		}
 		return errors.New("the sealed Kind federation intent differs from the live issuer or installation selection")
@@ -230,7 +230,7 @@ func (api *kubernetesAPI) publish(ctx context.Context, cfg Config) error {
 	if len(current.Data) != 0 {
 		return errors.New("the mutable Kind identity ConfigMap must have no data before publication")
 	}
-	data, err := identity.initialData(cfg.Federation, time.Now())
+	data, err := identity.initialData(cfg, time.Now())
 	if err != nil {
 		return err
 	}
@@ -249,7 +249,7 @@ func (api *kubernetesAPI) publish(ctx context.Context, cfg Config) error {
 	saved, err := api.readDestination(ctx)
 	if err != nil || saved.Metadata.UID != current.Metadata.UID || !saved.Immutable ||
 		saved.Metadata.Annotations[releaseOwner] != current.Metadata.Annotations[releaseOwner] ||
-		!identity.matches(saved.Data, cfg.Federation, time.Now()) {
+		!identity.matches(saved.Data, cfg, time.Now()) {
 		return errors.Join(errors.New("could not confirm the sealed Kind identity ConfigMap"), writeErr, err)
 	}
 	return nil

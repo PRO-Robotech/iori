@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package ownerhttp sends bounded JSON requests to a pinned mTLS endpoint.
+// Package ownerhttp sends bounded JSON requests to an explicitly authenticated TLS endpoint.
 package ownerhttp
 
 import (
@@ -45,7 +45,17 @@ var (
 )
 
 // Config binds one installed owner endpoint, peer identity and client credential.
+// Federation carries a rotating Kaname credential only to its exact server and
+// audience. It is mutually exclusive with client certificates and forwarded tokens.
+type Federation struct {
+	Audience   string
+	ServerURI  string
+	Credential func(context.Context) (string, error)
+	Permits    func(path string) bool
+}
+
 type Config struct {
+	Federation        *Federation
 	Origin            string
 	Path              string
 	PeerURI           string
@@ -66,6 +76,7 @@ type Config struct {
 }
 
 type Client struct {
+	federated             func(context.Context) (string, error)
 	endpoint              string
 	http                  *http.Client
 	requestLimit          int
@@ -87,9 +98,17 @@ func (c *Client) requestContext(ctx context.Context) context.Context {
 func New(config Config) (*Client, error) {
 	origin, err := ioriclient.NormalizeOrigin(config.Origin)
 	certificate := config.ClientCertificate
+	fed := config.Federation
+	if fed != nil {
+		if fed.Audience != origin || origin != config.Origin || fed.ServerURI != config.PeerURI || fed.Credential == nil || fed.Permits == nil ||
+			!fed.Permits(config.Path) || len(certificate.Certificate) != 0 || certificate.PrivateKey != nil || certificate.Leaf != nil ||
+			config.ReadClientCertificate != nil || config.MinTLSVersion != tls.VersionTLS13 || config.RequireHTTP2 {
+			return nil, ErrInvalidConfig
+		}
+	}
 	if err != nil || !endpointPath.MatchString(config.Path) || path.Clean(config.Path) != config.Path ||
 		!ValidPeerURI(config.PeerURI) || config.RootCAs == nil || config.RootCAs.Equal(x509.NewCertPool()) ||
-		len(certificate.Certificate) == 0 || certificate.PrivateKey == nil || config.Timeout <= 0 ||
+		(fed == nil && (len(certificate.Certificate) == 0 || certificate.PrivateKey == nil)) || config.Timeout <= 0 ||
 		config.RequestLimit <= 0 || config.ResponseLimit <= 0 || int64(config.ResponseLimit) == math.MaxInt64 ||
 		config.ConnectionLimit < 0 || config.ConnectionLimit > maxOwnerConnections {
 		return nil, ErrInvalidConfig
@@ -109,14 +128,16 @@ func New(config Config) (*Client, error) {
 	}
 	endpoint.Path = config.Path
 
-	certificate.Certificate = slices.Clone(certificate.Certificate)
-	for i, der := range certificate.Certificate {
-		certificate.Certificate[i] = bytes.Clone(der)
-	}
-	certificate.SupportedSignatureAlgorithms = slices.Clone(certificate.SupportedSignatureAlgorithms)
-	certificate.Leaf, err = x509.ParseCertificate(certificate.Certificate[0])
-	if err != nil || certificate.Leaf.IsCA {
-		return nil, ErrInvalidConfig
+	if fed == nil {
+		certificate.Certificate = slices.Clone(certificate.Certificate)
+		for i, der := range certificate.Certificate {
+			certificate.Certificate[i] = bytes.Clone(der)
+		}
+		certificate.SupportedSignatureAlgorithms = slices.Clone(certificate.SupportedSignatureAlgorithms)
+		certificate.Leaf, err = x509.ParseCertificate(certificate.Certificate[0])
+		if err != nil || certificate.Leaf.IsCA {
+			return nil, ErrInvalidConfig
+		}
 	}
 	var clientURI string
 	var clientPin [sha256.Size]byte
@@ -182,6 +203,9 @@ func New(config Config) (*Client, error) {
 		handshake := tlsConfig.Clone()
 		requestedClientCertificate := false
 		handshake.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if fed != nil {
+				return nil, ErrUnavailable
+			}
 			current := certificate
 			if config.ReadClientCertificate != nil {
 				var err error
@@ -201,7 +225,7 @@ func New(config Config) (*Client, error) {
 		if err != nil {
 			return nil, ErrUnavailable
 		}
-		if !requestedClientCertificate || (config.RequireHTTP2 && conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2") ||
+		if (fed == nil && !requestedClientCertificate) || (config.RequireHTTP2 && conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2") ||
 			(config.CancelDialWithRequest && ctx.Err() != nil) {
 			conn.Close()
 			return nil, ErrUnavailable
@@ -222,8 +246,12 @@ func New(config Config) (*Client, error) {
 		Timeout:       config.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	var token func(context.Context) (string, error)
+	if fed != nil {
+		token = fed.Credential
+	}
 	return &Client{
-		endpoint: endpoint.String(), http: client,
+		federated: token, endpoint: endpoint.String(), http: client,
 		requestLimit: config.RequestLimit, responseLimit: config.ResponseLimit,
 		cancelDialWithRequest: config.CancelDialWithRequest,
 	}, nil
@@ -438,6 +466,16 @@ func (c *Client) send(ctx context.Context, payload []byte, bearer, key string) (
 	}
 	if len(payload) > c.requestLimit || !utf8.Valid(payload) || !json.Valid(payload) {
 		return nil, ErrInvalidRequest
+	}
+	if c.federated != nil {
+		if bearer != "" || key != "" {
+			return nil, ErrInvalidConfig
+		}
+		var err error
+		bearer, err = c.federated(ctx)
+		if err != nil || ctx.Err() != nil || len(bearer) > ioriclient.MaxOriginalBearerBytes || !readBearer.MatchString(bearer) {
+			return nil, ErrUnavailable
+		}
 	}
 	req, err := http.NewRequestWithContext(c.requestContext(ctx), http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {

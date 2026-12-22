@@ -103,6 +103,11 @@ func decodeOpenWorkloadFence(ctx context.Context, result wireResult, scope wireS
 	return checkFreshWorkloadFence(ctx, observation, started)
 }
 
+// CheckFreshWorkloadFence checks observations on either side of the Iori API boundary.
+func CheckFreshWorkloadFence(ctx context.Context, observation WorkloadFenceObservation, started time.Time) (WorkloadFenceObservation, error) {
+	return checkFreshWorkloadFence(ctx, observation, started)
+}
+
 func checkFreshWorkloadFence(ctx context.Context, observation WorkloadFenceObservation, started time.Time) (WorkloadFenceObservation, error) {
 	const clockTolerance = 5 * time.Second
 	if ctx == nil || ctx.Err() != nil || !wireDigestPattern.MatchString(observation.InventoryDigest) ||

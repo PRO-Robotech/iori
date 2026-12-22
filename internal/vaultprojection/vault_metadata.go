@@ -49,7 +49,7 @@ var (
 // bindings provisioned for the installation. Token has scoped access to Identity
 // and the managed ACL policies, plus Agent Registry in the Vault OAuth profile.
 // ProfileReadToken has access to the metadata of the chosen authentication profile.
-// OpenBao may use a separate certificate login for each purpose instead of tokens.
+// OpenBao may use a dedicated Kubernetes or certificate login for each purpose.
 type VaultMetadataConfig struct {
 	Endpoint            vaultkv.Endpoint
 	DatabaseMounts      []string
@@ -65,6 +65,8 @@ type VaultMetadataConfig struct {
 	WorkloadClients     map[string]string
 	CertificateAuth     *OpenBaoCertificateAuth
 	CertificateSessions *OpenBaoCertificateSessions
+	KubernetesAuth      *OpenBaoKubernetesAuth
+	KubernetesSessions  *OpenBaoKubernetesSessions
 	SubjectEntityIDs    map[string]string
 	// SubjectAliasIDs optionally pins each OpenBao JWT alias from a native readback.
 	SubjectAliasIDs map[string]string
@@ -81,7 +83,8 @@ type VaultMetadataClient struct {
 	databaseMounts   []string
 	token            string
 	profileReadToken string
-	certCredentials  *openBaoMetadataCredentials
+	credentials      vaultMetadataCredentials
+	readOnly         bool
 	timeout          time.Duration
 	http             *http.Client
 	profile          VaultOAuthProfile
@@ -92,6 +95,12 @@ type VaultMetadataClient struct {
 	policyNames      map[string]struct{}
 
 	retiredPolicyNames map[string]struct{}
+}
+
+type vaultMetadataCredentials interface {
+	token(context.Context, vaultMetadataPurpose) (string, error)
+	invalidate(context.Context, vaultMetadataPurpose, string)
+	close()
 }
 
 var _ NativeWriter = (*VaultMetadataClient)(nil)
@@ -118,7 +127,12 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		!validProfile || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Timeout <= 0 {
 		return nil, errVaultMetadataConfig
 	}
-	if cfg.CertificateAuth == nil && (cfg.CertificateSessions != nil || !validVaultMetadataToken(cfg.Token) ||
+	if (cfg.CertificateSessions != nil && cfg.CertificateAuth == nil) ||
+		(cfg.KubernetesSessions != nil && cfg.KubernetesAuth == nil) ||
+		(cfg.CertificateAuth != nil && cfg.KubernetesAuth != nil) {
+		return nil, errVaultMetadataConfig
+	}
+	if cfg.CertificateAuth == nil && cfg.KubernetesAuth == nil && (!validVaultMetadataToken(cfg.Token) ||
 		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken) {
 		return nil, errVaultMetadataConfig
 	}
@@ -131,10 +145,18 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 	}
 	timeout := min(cfg.Timeout, vaultkv.MaxOperationTime)
 	trust := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: cfg.RootCAs.Clone()}
-	var credentials *openBaoMetadataCredentials
+	var certCredentials *openBaoMetadataCredentials
+	var kubernetesCredentials *openBaoKubernetesCredentials
 	if cfg.CertificateAuth != nil {
-		cfg.CertificateAuth.pinServer(trust)
-		credentials, err = openBaoCredentials(cfg, trust, timeout)
+		pinOpenBaoServer(trust, cfg.CertificateAuth.ServerSPKISHA256)
+		certCredentials, err = openBaoCredentials(cfg, trust, timeout)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.KubernetesAuth != nil {
+		pinOpenBaoServer(trust, cfg.KubernetesAuth.ServerSPKISHA256)
+		kubernetesCredentials, err = newOpenBaoKubernetesCredentials(cfg, trust, timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +165,6 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		origin: *origin, namespace: cfg.Endpoint.Namespace, mount: cfg.Endpoint.KVMount,
 		databaseMounts: slices.Clone(cfg.DatabaseMounts),
 		token:          cfg.Token, profileReadToken: cfg.ProfileReadToken, timeout: timeout, profile: cfg.Profile,
-		certCredentials:  credentials,
 		subjectEntityIDs: make(map[string]string, len(cfg.SubjectEntityIDs)),
 		subjectAliasIDs:  make(map[string]string, len(cfg.SubjectAliasIDs)),
 		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)+len(cfg.WorkloadClients)),
@@ -201,8 +222,18 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 			client.subjectAliasIDs[oauthSubject], seenEntityIDs[aliasID] = aliasID, true
 		}
 	}
-	if cfg.CertificateSessions != nil {
-		cfg.CertificateSessions.attach(cfg, credentials)
+	if certCredentials != nil {
+		if cfg.CertificateSessions != nil {
+			cfg.CertificateSessions.attach(cfg, certCredentials)
+		}
+		client.credentials = certCredentials
+	}
+	if kubernetesCredentials != nil {
+		if cfg.KubernetesSessions != nil {
+			cfg.KubernetesSessions.attach(cfg, kubernetesCredentials)
+		}
+		client.credentials = kubernetesCredentials
+		client.readOnly = cfg.KubernetesAuth.Metadata.ServiceAccountName == openBaoKubernetesProofServiceAccount
 	}
 	return client, nil
 }
@@ -232,8 +263,8 @@ func validVaultMetadataToken(token string) bool {
 func (c *VaultMetadataClient) Close() {
 	if c != nil && c.http != nil {
 		c.http.CloseIdleConnections()
-		if c.certCredentials != nil {
-			c.certCredentials.close()
+		if c.credentials != nil {
+			c.credentials.close()
 		}
 	}
 }
@@ -372,6 +403,10 @@ func (c *VaultMetadataClient) request(ctx context.Context, method, path string, 
 	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil {
 		return nil, errVaultMetadataIO
 	}
+	identityLookup := purpose == vaultProfileRead && method == http.MethodPost && path == "/v1/identity/lookup/entity"
+	if method != http.MethodGet && !identityLookup && (c.readOnly || purpose == vaultProfileRead) {
+		return nil, errVaultMetadataScope
+	}
 	endpoint := c.origin
 	endpoint.Path = path
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(payload))
@@ -379,8 +414,8 @@ func (c *VaultMetadataClient) request(ctx context.Context, method, path string, 
 		return nil, errVaultMetadataIO
 	}
 	token := c.token
-	if c.certCredentials != nil {
-		token, err = c.certCredentials.token(ctx, purpose)
+	if c.credentials != nil {
+		token, err = c.credentials.token(ctx, purpose)
 		if err != nil {
 			return nil, err
 		}
@@ -402,8 +437,8 @@ func (c *VaultMetadataClient) request(ctx context.Context, method, path string, 
 	if err != nil {
 		return nil, errVaultMetadataIO
 	}
-	if c.certCredentials != nil && resp.StatusCode == http.StatusForbidden {
-		c.certCredentials.invalidate(ctx, purpose, token)
+	if c.credentials != nil && resp.StatusCode == http.StatusForbidden {
+		c.credentials.invalidate(ctx, purpose, token)
 	}
 	return resp, nil
 }

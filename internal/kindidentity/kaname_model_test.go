@@ -44,11 +44,13 @@ func newKanameModelFixture(t *testing.T) *kanameModelFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent, err := (publicIdentity{kubernetesIssuer, key.KeyID, pub}).initialData(cfg.Federation, time.Now())
+	intent, err := (publicIdentity{kubernetesIssuer, key.KeyID, pub}).initialData(cfg, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{"iori.iam.yaml": "a\n", "iori-installation.iam.yaml": "b\n", "iori-controller.iam.yaml": "c\n"}
+	files := map[string]string{
+		"iori.iam.yaml": "a\n", "iori-installation.iam.yaml": "b\n", "iori-controller.iam.yaml": "c\n", "iori-acl-controller.iam.yaml": "d\n",
+	}
 	manifest := digest([]byte(kanameModelJSON(files)))
 	plan := kanameOwnerDelivery{kanameModelProfile, "example.test/kaname@sha256:" + digest([]byte("app")), "example.test/pg@sha256:" + digest([]byte("pg")), manifest, kanameModelHead}
 	raw := kanameModelJSON(plan)
@@ -90,6 +92,7 @@ func newKanameModelFixture(t *testing.T) *kanameModelFixture {
 				{Name: "MIGRATOR_DSN", Value: "postgres://kaname-postgres/kaname"},
 				fixtureKanameModelConfigEnv("BOOTSTRAP_PUBLIC_KEY_SHA256", kanamePublicMap, kanamePublicDigest, false),
 				fixtureKanameModelConfigEnv("INITIAL_FEDERATION_SHA256", ConfigMapName, intentDigest, false),
+				fixtureKanameModelConfigEnv("ACL_INITIAL_FEDERATION_SHA256", ConfigMapName, aclIntentDigest, false),
 			},
 			VolumeMounts: []platformKeyVolumeMount{
 				{Name: "publication-state", MountPath: "/etc/kaname/publication", ReadOnly: true},
@@ -107,7 +110,8 @@ func newKanameModelFixture(t *testing.T) *kanameModelFixture {
 	}
 	pod := map[string]any{"serviceAccountName": "kaname", "containers": f.containers, "initContainers": f.initContainers, "volumes": &f.volumes}
 	deploy := map[string]any{"kind": "Deployment", "apiVersion": "apps/v1", "metadata": &dm, "spec": map[string]any{"template": map[string]any{"metadata": meta("template"), "spec": pod}}}
-	delivery := kanameModelDelivery{kanameModelProfile, manifest, f.cms[kanamePublicMap].Data[kanamePublicDigest], intent[intentDigest]}
+	delivery := kanameModelDelivery{kanameModelProfile, manifest, f.cms[kanamePublicMap].Data[kanamePublicDigest],
+		intent[intentDigest], intent[aclIntentDigest]}
 	origin := kanameModelRevision{1, "sha256:" + digest([]byte("model")), digest([]byte("catalog")), ""}
 	f.receipt = kanameModelReceipt{kanameModelProfile, kanameDatabasePin{cm.UID, f.view.SystemIdentifier, f.view.DatabaseOID}, kanameModelHead, delivery,
 		"sha256:" + digest([]byte(kanameModelJSON(delivery))), origin, origin}
@@ -462,6 +466,7 @@ func TestKanameModelRejectsInvalidFullProof(t *testing.T) {
 		"origin":    func(r *kanameModelReceipt) { r.Origin.Revision++ },
 		"catalog":   func(r *kanameModelReceipt) { r.Active.CatalogID = digest(nil) },
 		"manifest":  func(r *kanameModelReceipt) { r.Delivery.ManifestSHA256 = digest(nil) },
+		"acl trust": func(r *kanameModelReceipt) { r.Delivery.ACLFederationSHA256 = r.Delivery.FederationSHA256 },
 		"digest":    func(r *kanameModelReceipt) { r.DeliveryDigest = "sha256:" + digest(nil) },
 	} {
 		t.Run(name, func(t *testing.T) {

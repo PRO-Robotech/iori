@@ -159,7 +159,9 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(next.Close)
-	if next.certCredentials.openBaoLeases != client.certCredentials.openBaoLeases || next.http == client.http {
+	clientCredentials := client.credentials.(*openBaoMetadataCredentials)
+	nextCredentials := next.credentials.(*openBaoMetadataCredentials)
+	if nextCredentials.openBaoLeases != clientCredentials.openBaoLeases || next.http == client.http {
 		t.Fatal("readers must share only the two short-lived logins")
 	}
 	if err := next.VerifyProfile(t.Context()); err != nil {
@@ -171,11 +173,11 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 	if metadata, profile := loginCounts[vaultMetadataAccess].Load(), loginCounts[vaultProfileRead].Load(); metadata != 1 || profile != 1 {
 		t.Fatalf("initial login counts = %d, %d", metadata, profile)
 	}
-	if err := client.certCredentials.lock.Acquire(t.Context(), 1); err != nil {
+	if err := clientCredentials.lock.Acquire(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	client.certCredentials.leases[vaultMetadataAccess].expiresAt = time.Now()
-	client.certCredentials.lock.Release(1)
+	clientCredentials.leases[vaultMetadataAccess].expiresAt = time.Now()
+	clientCredentials.lock.Release(1)
 	previous, err := client.ReadPolicy(t.Context(), policy)
 	if err != nil || !previous.Found || previous.Version != 1 || previous.CASRequired {
 		t.Fatalf("metadata read after expiry returned %+v, %v", previous, err)
@@ -204,7 +206,8 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(changed.Close)
-	if changed.certCredentials.openBaoLeases == next.certCredentials.openBaoLeases || changed.certCredentials.leases != ([2]openBaoMetadataLease{}) {
+	changedCredentials := changed.credentials.(*openBaoMetadataCredentials)
+	if changedCredentials.openBaoLeases == nextCredentials.openBaoLeases || changedCredentials.leases != ([2]openBaoMetadataLease{}) {
 		t.Fatal("renewed client certificate carried forward prior logins")
 	}
 	fresh, err := NewVaultMetadataClient(config)
@@ -212,7 +215,8 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(fresh.Close)
-	if fresh.certCredentials.openBaoLeases == next.certCredentials.openBaoLeases || fresh.certCredentials.openBaoLeases == changed.certCredentials.openBaoLeases {
+	freshCredentials := fresh.credentials.(*openBaoMetadataCredentials)
+	if freshCredentials.openBaoLeases == nextCredentials.openBaoLeases || freshCredentials.openBaoLeases == changedCredentials.openBaoLeases {
 		t.Fatal("rollback resurrected a cached login")
 	}
 }

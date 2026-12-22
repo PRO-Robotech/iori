@@ -66,6 +66,9 @@
 {{- if or $api.peers.projection .Values.vaultProjection.enabled }}
   {{- $lanes = append $lanes (dict "name" "projection" "service" "iori-api-projection" "port" 11443 "servicePort" 11443) }}
 {{- end }}
+{{- if .Values.vaultProjection.enabled }}
+  {{- $lanes = append $lanes (dict "name" "acl-projection" "port" 11444) }}
+{{- end }}
 {{- if .Values.admin.enabled }}
   {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
 {{- end }}
@@ -105,18 +108,21 @@
 {{- $ingress := list }}
 {{- range $lanes }}
   {{- $sources := list }}
-  {{- range (index $api.peers .name) }}
-    {{- if or (not (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` (.namespace | default ""))) (not .podLabels) }}
-      {{- fail "each api peer requires an exact namespace and nonempty podLabels" }}
+  {{- if eq .name "acl-projection" }}
+    {{- $acl := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" "reconcile") | mustFromJson }}
+    {{- $sources = list (dict "podSelector" (dict "matchLabels" $acl)) }}
+  {{- else }}
+    {{- range (index $api.peers .name) }}
+      {{- if or (not (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` (.namespace | default ""))) (not .podLabels) }}
+        {{- fail "each api peer requires an exact namespace and nonempty podLabels" }}
+      {{- end }}
+      {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" (dict "matchLabels" .podLabels)) }}
     {{- end }}
-    {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" (dict "matchLabels" .podLabels)) }}
   {{- end }}
   {{- if and (eq .name "projection") $.Values.vaultProjection.enabled }}
     {{- $sources = concat $sources $observationReaders.peers }}
-    {{- range list "proof" "reconcile" }}
-      {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" .) | fromJson }}
-      {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}
-    {{- end }}
+    {{- $proof := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" "proof") | mustFromJson }}
+    {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $proof)) }}
     {{- if $.Values.proxy.workloadGuard.enabled }}
       {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" $ | fromJson))) }}
     {{- end }}
@@ -459,6 +465,9 @@ spec:
       protocol: TCP
     {{- if and $imageImports (eq .name "public") }}
     - {name: image-imports, port: 18443, targetPort: image-imports, protocol: TCP}
+    {{- end }}
+    {{- if and $.Values.vaultProjection.enabled (eq .name "projection") }}
+    - {name: acl-projection, port: 11444, targetPort: acl-projection, protocol: TCP}
     {{- end }}
 {{- end }}
 {{- end }}

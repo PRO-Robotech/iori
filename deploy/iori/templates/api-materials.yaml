@@ -180,6 +180,16 @@
   {{- fail "Helm owns vaultProjectionAuthority.controllerProof" }}
 {{- end }}
 {{- if .Values.vaultProjection.enabled }}
+  {{- $acl := dig "vaultProjectionAuthority" "aclFederation" (dict) $config }}
+  {{- $aclCaller := "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile" }}
+  {{- if not (and (kindIs "map" $acl) (eq (len $acl) 4)
+                  (regexMatch `^acc[0-9a-hjkmnp-tv-z]{17}$` (get $acl "accountId"))
+                  (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` (get $acl "clientId"))
+                  (regexMatch `^sva[0-9a-hjkmnp-tv-z]{17}$` (get $acl "serviceAccountId"))
+                  (eq (get $acl "audience") "https://iori-api-projection.prt-iori.svc.cluster.local:11444")
+                  (eq (get $nativeWorkloads "callerUri") $aclCaller) (has $aclCaller $projectionAuthority.callerUris)) }}
+    {{- fail "Vault projection requires the enrolled ACL controller and its exact federated API audience" }}
+  {{- end }}
   {{- $projectionProfile := include "iori.vaultProjectionReadbackInputs" . | fromJson }}
   {{- if hasKey $projectionProfile.jwtProfile "humanTokenPolicies" }}
     {{- if not (and $cliLogin $nativeWorkloads $nativeWorkloads.callerUri $nativeWorkloads.proofCallerUri) }}

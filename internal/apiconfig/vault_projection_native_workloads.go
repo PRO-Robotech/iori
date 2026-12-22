@@ -62,7 +62,7 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 	openBao := c.Vault.workloadOpenBao
 	if openBao == nil || len(openBao.Audiences) != 1 || !jwsv1.ValidID(selected.ClusterID) || !jwsv1.ValidID(selected.TargetID) ||
 		!workloaddelivery.ValidFederatedAudiences(selected.SubjectTokenAudience, openBao.Issuer, openBao.Audiences[0]) ||
-		!exactHTTPSOrigin(selected.Registry.Origin) || !exactHTTPSOrigin(selected.Fence.Origin) ||
+		!exactHTTPSOrigin(selected.Registry.Origin) || (runtime.Federation == nil && !exactHTTPSOrigin(selected.Fence.Origin)) ||
 		slices.Contains([]string{c.Vault.Origin, runtime.Origin, c.Authority.Origin, selected.Fence.Origin}, selected.Registry.Origin) ||
 		slices.Contains([]string{c.Vault.Origin, runtime.Origin, c.Authority.Origin}, selected.Fence.Origin) ||
 		(slices.Contains(peers, selected.Fence.PeerURI) && !installedProxyEndpoint(selected.Fence.Origin, selected.Fence.PeerURI, installationProxyFenceOrigin)) ||
@@ -70,20 +70,33 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 		selected.Render.VaultAgentImage != "" {
 		return nil, nil, errors.New("native workload ACL requires the installed OpenBao profile and separate Iori, Kubernetes readback and OCI peers")
 	}
-	transport, err := loadWorkloadOwnerTransport(selected.Fence, c.Timeout.Value(), peers...)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := componentRouteIdentities(append(peers, selected.Fence.PeerURI),
-		append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth}), append(owners, transport)...); err != nil {
-		return nil, nil, err
-	}
 	owner := store.FenceTarget{Kind: "workloads", TargetID: selected.TargetID}
-	fence, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{
-		InstallationID: c.InstallationID, Target: owner, Owner: transport,
-	})
-	if err != nil {
-		return nil, nil, err
+	var fence effectreadback.WorkloadFenceReader
+	if runtime.Federation != nil {
+		if !c.validACLTransport() {
+			return nil, nil, errors.New("ACL controller cannot use a direct workload fence")
+		}
+		client, err := vaultprojection.NewControlClient(runtime)
+		if err != nil {
+			return nil, nil, err
+		}
+		fence = client
+	} else {
+		transport, err := loadWorkloadOwnerTransport(selected.Fence, c.Timeout.Value(), peers...)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := componentRouteIdentities(append(peers, selected.Fence.PeerURI),
+			append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth}), append(owners, transport)...); err != nil {
+			return nil, nil, err
+		}
+
+		fence, err = effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{
+			InstallationID: c.InstallationID, Target: owner, Owner: transport,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	catalog, err := vaultgrant.NewNativeWorkloadCatalogClient(runtime, c.InstallationID, c.Vault.ProfileDigest)
 	if err != nil {

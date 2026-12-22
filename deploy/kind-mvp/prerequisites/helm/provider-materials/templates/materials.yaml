@@ -56,7 +56,7 @@
                      "kaname-postgres.ca.crt" "kaname-postgres.anchor.crt" "iori-postgres.ca.crt" "iori-postgres.anchor.crt"
                      "application-publisher-server.ca.crt" "application-publisher-client.ca.crt"
                      "kyverno-admission.ca.crt" "kyverno-cleanup.ca.crt"
-                     "zot-server.ca.crt" "image-signing.ca.crt" "envoy-control.ca.crt" "public-gateway.ca.crt" "iori-signing.ca.crt" "operator-client.ca.crt" "projection-client.ca.crt"
+                     "zot-server.ca.crt" "image-signing.ca.crt" "envoy-control.ca.crt" "public-gateway.ca.crt" "iori-signing.ca.crt" "operator-client.ca.crt"
                      "backend-servers.ca.crt" "native-admission-server.ca.crt" "candidate-client.ca.crt"
                      "proxy-client.ca.crt" "owner-control-client.ca.crt" "plan-owner-client.ca.crt"
                      "d5-lease-client.ca.crt" "d5-binding-client.ca.crt"

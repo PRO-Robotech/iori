@@ -188,6 +188,7 @@ type Authorities struct {
 }
 
 type Runtime struct {
+	closeACL                func() error
 	server                  *apiserver.Server
 	pools                   *runtimePools
 	public                  *access.Kaname
@@ -376,10 +377,11 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		maintenance.Listener.Handler = handler
 		cfg.Listeners.Maintenance = maintenance.Listener
 	}
+	var closeACL func() error
 	if cfg.VaultProjectionAuthority != nil {
-		listener, err := cfg.openVaultProjectionAuthority(repository, authorities.Vault.Model, svc)
-		if err != nil {
-			return nil, err
+		listener, openErr := cfg.openVaultProjectionAuthority(repository, authorities.Vault.Model, svc)
+		if openErr != nil {
+			return nil, openErr
 		}
 		if cfg.DatabaseEnrollmentDirectory != nil {
 			if err := cfg.mountDatabaseEnrollmentDirectory(startup, listener, pools.ordinary, svc, runtimeWAL); err != nil {
@@ -387,6 +389,17 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			}
 		}
 		cfg.Listeners.VaultProjectionAuthority = listener
+		if cfg.VaultProjectionAuthority.ACL != nil {
+			cfg.Listeners.ACLController, closeACL, err = cfg.openACLController(startup, authorities.WAL)
+			if err != nil {
+				return nil, err
+			}
+			defer func() {
+				if err != nil {
+					err = errors.Join(err, closeACL())
+				}
+			}()
+		}
 	}
 	if pipeline := cfg.ImagePipeline; pipeline != nil {
 		cfg.Listeners.ImagePipeline, err = applicationpublish.NewGate(pipeline.Registry, pipeline.Installation, public, repository, repository)
@@ -439,7 +452,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority, maintenance: maintenanceAuthority,
+	return &Runtime{closeACL: closeACL, server: host, pools: pools, public: public, private: private, vault: vaultAuthority, maintenance: maintenanceAuthority,
 		cliLogin: cliLogin, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
 }
 
@@ -458,6 +471,9 @@ func (r *Runtime) Run(ctx context.Context) error {
 func (r *Runtime) Close() error {
 	r.pools.close()
 	err := errors.Join(r.public.Close(), r.private.close())
+	if r.closeACL != nil {
+		err = errors.Join(err, r.closeACL())
+	}
 	if r.closeCLILogin != nil {
 		err = errors.Join(err, r.closeCLILogin())
 	}

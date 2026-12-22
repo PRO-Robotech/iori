@@ -697,7 +697,7 @@ class NamespaceChartTests(unittest.TestCase):
         rules = resources["Role", name]["rules"]
         writable = {
             "prt-kaname": {"bao-certificates-public", "kaname-server-public"},
-            "prt-iori": {"iori-certificates-public", "iori-projection-public"},
+            "prt-iori": {"iori-certificates-public"},
             "prt-oci-publish": {"application-publisher-public"},
         }[namespace]
         if namespace == "prt-iori" and spec["profile"] != "iori-base":
@@ -785,7 +785,10 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
-        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 63)
+        self.assertEqual({ns: len(profile["certificates"]) for ns, profile in self.inventory.items()}, {
+            "prt-cnpg": 1, "prt-kyverno": 2, "prt-observability": 3, "prt-zot": 1,
+            "prt-oci-publish": 3, "prt-envoy": 4, "prt-iori": 27, "prt-kaname": 10, "prt-openbao": 5,
+        })
         # Publisher and managed HTTPS both pull from the same API.
         for namespace, role in (("prt-oci-publish", "application-publisher-client"),
                                 ("prt-openbao", "managed-https-issuer-client")):
@@ -819,7 +822,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(packaged, charts.members(SOURCE, PLAN["iori"])[key])
         self.assertEqual(packaged, (VENDOR / "bao-certificates/files/iori-base.yaml").read_bytes())
 
-    def test_kaname_keeps_exact_patched_dependency_and_three_manifests(self):
+    def test_kaname_keeps_exact_patched_dependency_and_authority_manifests(self):
         item = PLAN["kaname"]
         name, = item.dependencies
         files = charts.members(SOURCE, item)
@@ -835,6 +838,8 @@ class NamespaceChartTests(unittest.TestCase):
                          old["publication"]["manifests"]["iori-controller.iam.yaml"].encode())
         for key in old["kaname"]["moduleManifests"]["configMaps"][0]["keys"]:
             self.assertEqual(files["files/authority/" + key], (SOURCE / "deploy/kaname" / key).read_bytes())
+        acl = "files/authority/iori-acl-controller.iam.yaml"
+        self.assertEqual(files[acl], (SOURCE / "deploy/platform/kaname" / acl).read_bytes())
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             charts.package(SOURCE, replace(item, dependencies={name: "0" * 64}))
 
@@ -1157,7 +1162,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 52)
+        self.assertEqual(len(database_certificates), 45)
         fence_key = docs["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]["privateKey"]
         self.assertEqual(fence_key["algorithm"], "Ed25519")
         self.assertEqual(fence_key["rotationPolicy"], "Never")
@@ -1407,8 +1412,11 @@ class NamespaceChartTests(unittest.TestCase):
                 return members
 
             with self.subTest(caller=caller), patch.object(charts, "members", side_effect=members_with_collision):
-                self.render("iori", values=values,
-                            error="runtime readers require identities separate from existing API projection callers")
+                # ACL enrollment validates its exact caller before runtime reader separation.
+                expected = ("Vault projection requires the enrolled ACL controller and its exact federated API audience"
+                            if caller == "callerUri" else
+                            "runtime readers require identities separate from existing API projection callers")
+                self.render("iori", values=values, error=expected)
 
     def test_fixed_slot_readback_installs_only_scoped_kubernetes_access(self):
         entries = fixed_slot_readback_entries()
@@ -1540,13 +1548,18 @@ class NamespaceChartTests(unittest.TestCase):
                           if "serviceAccountToken" in source]
                 expected = {"openbao-agent": [{"audience": "iori://kind/iori-reader",
                                                "expirationSeconds": 600, "path": "token"}],
-                            "iori-infrastructure-controller": [{"expirationSeconds": 600, "path": "token"}]}
+                            "iori-infrastructure-controller": [
+                                *({"audience": f"vault://prt-iori/iori-projection-proof-{purpose}",
+                                   "expirationSeconds": 600, "path": f"{purpose}.jwt"}
+                                  for purpose in ("metadata", "profile")),
+                                {"expirationSeconds": 600, "path": "token"},
+                            ]}
                 self.assertEqual(tokens, expected.get(container["name"], []))
         self.assertNotIn(base64.b64encode(b"import-only CA").decode(), json.dumps(list(docs.values())))
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
         profile = self.inventory["prt-iori"]["certificates"]
-        self.assertEqual(len(profile), 34)
+        self.assertEqual(len(profile), 27)
         database = self.database_inventory["prt-iori"]["certificates"]
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
@@ -1675,8 +1688,10 @@ class NamespaceChartTests(unittest.TestCase):
             pins, = [v["configMap"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]
             self.assertEqual(pins["name"], "iori-certificates-public")
             self.assertFalse(pins["optional"])
-            self.assertEqual(len(pins["items"]), 8)
-            self.assertTrue(all(i["key"] == i["path"] for i in pins["items"]))
+            keys = ("iori-api-to-proxy-client.spki.sha256", "iori-controller-to-proxy-client.spki.sha256",
+                    "iori-proxy-internal-client.spki.sha256", "api-route-proof.ed25519",
+                    "vault-projection-proof-signing.ed25519", "delivery-proof.ed25519", "workload-owner.ed25519")
+            self.assertCountEqual(pins["items"], [{"key": key, "path": key} for key in keys])
             self.assertIn({"name": "iori-public-pins", "mountPath": "/var/run/iori/public-pins", "readOnly": True},
                           pod["containers"][0]["volumeMounts"])
 
@@ -1693,11 +1708,20 @@ class NamespaceChartTests(unittest.TestCase):
                              if {"name": volume_name, "mountPath": mount, "readOnly": True} in c.get("volumeMounts", [])]
                 self.assertEqual(consumers, [container])
                 material, *sources = volume["projected"]["sources"]
-                self.assertIn({"configMap": {"name": "trust-kaname-server",
-                                             "items": [{"key": "ca.crt", "path": "kaname-jwks-ca.crt"}]}}, sources)
+                kaname_trust, = [source["configMap"] for source in sources
+                                 if source.get("configMap", {}).get("name") == "trust-kaname-server"]
+                paths = ["kaname-jwks-ca.crt"]
+                if mode == "reconcile":
+                    paths.append("kaname-ca.crt")
+                self.assertCountEqual(kaname_trust["items"], [{"key": "ca.crt", "path": path} for path in paths])
                 data = docs["ConfigMap", material["configMap"]["name"]]["data"]
-                self.assertNotIn("kaname-jwks-ca.crt", data)
-                jwt = json.loads(data["config.json"])["vault"]["openBao"]
+                self.assertTrue(set(paths).isdisjoint(data))
+                config = json.loads(data["config.json"])
+                if mode == "reconcile":
+                    federation = config["acl"]["federatedCredential"]
+                    for field in ("issuance", "jwks"):
+                        self.assertEqual(federation[field]["caFile"], f"{mount}/kaname-ca.crt")
+                jwt = config["vault"]["openBao"]
                 self.assertNotIn("jwksCaPem", jwt)
                 self.assertEqual(jwt["jwksCaFile"], f"{mount}/kaname-jwks-ca.crt")
                 self.assertEqual(jwt["jwksCaSha256"], sha256(kaname_ca.encode()).hexdigest())
@@ -2657,7 +2681,7 @@ class NamespaceChartTests(unittest.TestCase):
         sources = volume["projected"]["sources"]
         self.assertIn({"serviceAccountToken": {"path": "database-enrollment-token", "expirationSeconds": 600,
                                              "audience": audience}}, sources)
-        self.assertIn({"configMap": {"name": "openbao-iori-projection-cert-profile", "optional": True,
+        self.assertIn({"configMap": {"name": "openbao-iori-projection-profile", "optional": True,
                                      "items": [{"key": "profile.json", "path": "openbao-profile.json"}]}}, sources)
         self.assertIn({"configMap": {"name": "trust-d5-binding-client",
                                      "items": [{"key": "ca.crt", "path": "d5-binding-client.ca.crt"}]}}, sources)
@@ -3047,7 +3071,10 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_iori_full_certificate_profile(self):
         full_pki = install_pki(self.server.documents, self.full_inventory)
-        self.assertEqual(len(full_pki["data"]), 31)
+        self.assertEqual(len(full_pki["data"]), 30)
+        self.assertEqual(set(full_pki["data"]) - set(self.pki["data"]),
+                         {"plan-owner-client.ca.crt", "owner-control-client.ca.crt", "d5-lease-client.ca.crt"})
+        self.assertNotIn("projection-client.ca.crt", full_pki["data"])
         # The unified profiles exclude unused roles. Exercise full issuance independently.
         docs = self.render("iori", values={
             "certificateProfile": "full",
@@ -3408,8 +3435,9 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
         self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
         self.assertFalse([name for kind, name in docs if kind == "Bundle"])
-        self.assertEqual(len(expected_bundles), 28)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
+        self.assertEqual(len(expected_bundles), 27)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 65)
+        self.assertNotIn("trust-projection-client", expected_bundles)
         self.assertNotIn("trust-application-publisher-server", expected_bundles)
         self.assertEqual(expected_bundles["trust-application-publisher-client"][1], ["prt-iori", "prt-oci-publish", "prt-openbao"])
         self.assertEqual(expected_bundles["trust-iori-signing"][1], ["prt-iori", "prt-kaname", "prt-openbao"])
@@ -3423,7 +3451,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(plan["metadata"]["annotations"]["iori.pro-robotech.io/distribution-sha256"],
                          sha256(distribution.encode("utf-8")).hexdigest())
         trust_keys = {key for key, _ in expected_bundles.values()}
-        self.assertEqual(len(trust_keys), 28)
+        self.assertEqual(len(trust_keys), 27)
         self.assertEqual({key for key, _ in trust_bundle_plan(self.full_inventory).values()} - trust_keys,
                          INACTIVE_CA_KEYS)
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]

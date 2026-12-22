@@ -247,9 +247,14 @@ runtime:
     vaultAudience: https://openbao.prt-openbao.svc.cluster.local:8200/workload
 shutdownTimeout: 15s
 vaultProjectionAuthority:
+  aclFederation:
+    accountId: {$ref: aclFederation.accountId}
+    clientId: {$ref: aclFederation.clientId}
+    serviceAccountId: {$ref: aclFederation.serviceAccountId}
+    audience: {$ref: aclFederation.audience}
   callerUris:
   - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api
-  - spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api
+  - spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile
   kaname:
     address: kaname-internal.prt-kaname.svc.cluster.local:9091
     peerUri: spiffe://kaname.local/ns/prt-kaname/sa/kaname
@@ -263,7 +268,7 @@ vaultProjectionAuthority:
     clientCAFile: /var/run/iori/api/candidate-client-ca.crt
     keyFile: /var/run/iori/api/api-projection.key
   nativeWorkloads:
-    callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api
+    callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile
     componentId: app
     controllerSubjectId: {$ref: federation.serviceAccountId}
     fence:

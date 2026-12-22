@@ -36,8 +36,8 @@ func TestProjectionPlanPreparesD5DatabaseMounts(t *testing.T) {
 		}
 	}
 	base := nativeApplicationTestPlan(t, unifiedKindPKIProfile)
-	if len(base) != len(plan)-len(want) || base[start].Path != "sys/auth/iori-projection-cert" {
-		t.Fatal("base must keep projection cert auth while omitting the D5 database mounts")
+	if len(base) != len(plan)-len(want) || base[start].Path != "sys/policies/acl/iori-projection-proof-metadata" {
+		t.Fatal("base must keep the Kubernetes projection roles while omitting the D5 database mounts")
 	}
 	for _, request := range base {
 		for _, retired := range want {
@@ -97,6 +97,40 @@ func TestProjectionPlanGrantsOnlyClosedProjectionACLs(t *testing.T) {
 	}
 }
 
+func TestProjectionPlanBindsOnlyTheFourKubernetesRoles(t *testing.T) {
+	owners := map[string]string{
+		"iori-projection-proof-metadata":     "iori-api",
+		"iori-projection-proof-profile":      "iori-api",
+		"iori-projection-reconcile-metadata": "iori-vault-projection-reconcile",
+		"iori-projection-reconcile-profile":  "iori-vault-projection-reconcile",
+	}
+	for _, request := range nativeApplicationTestPlan(t, unifiedKindPKIProfile) {
+		if strings.Contains(request.Path, "iori-projection-cert") || strings.HasPrefix(request.Path, "identity/") {
+			t.Fatalf("bootstrap included a retired projection identity path %s", request.Path)
+		}
+		role, ok := strings.CutPrefix(request.Path, "auth/k8s-kind/role/")
+		if !ok || role == "openbao-platform-authorization" {
+			continue
+		}
+		owner, found := owners[role]
+		delete(owners, role)
+		want := map[string]any{
+			"bound_service_account_names": []any{owner}, "bound_service_account_namespaces": []any{"prt-iori"},
+			"audience": "vault://prt-iori/" + role, "alias_name_source": "serviceaccount_uid",
+			"token_policies": []any{role}, "token_type": "service", "token_no_default_policy": true,
+			"token_ttl": float64(30), "token_max_ttl": float64(30), "token_explicit_max_ttl": float64(30),
+			"token_period": float64(0), "token_num_uses": float64(0),
+		}
+		var data map[string]any
+		if !found || json.Unmarshal(request.Data, &data) != nil || !reflect.DeepEqual(data, want) {
+			t.Fatalf("unexpected OpenBao Kubernetes role %s", role)
+		}
+	}
+	if len(owners) != 0 {
+		t.Fatalf("missing OpenBao Kubernetes roles %v", owners)
+	}
+}
+
 func nativeApplicationTestPlan(t *testing.T, profile kindPKIProfile) []baoRequest {
 	t.Helper()
 	ca := platformLoginTestCA(t)
@@ -104,7 +138,7 @@ func nativeApplicationTestPlan(t *testing.T, profile kindPKIProfile) []baoReques
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := projectionPlan(jwt, ca, profile)
+	plan, err := projectionPlan(jwt, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,32 +181,8 @@ func checkOpenBaoApplicationBootstrap(t *testing.T, ctx context.Context, b baoCl
 		!reflect.DeepEqual(service["bound_audiences"], []any{"https://openbao.prt-openbao.svc.cluster.local:8200/workload"}) {
 		t.Fatal("unexpected service identity or audience")
 	}
-	seen := make(map[string]bool)
-	for _, a := range projectionAccessors {
-		name := a.name()
-		entity := read(entityPrefix + name)
-		id, _ := entity["id"].(string)
-		if seen[id] || !entityID.MatchString(id) || entity["disabled"] != false {
-			t.Fatalf("missing unique projection identity for %s", name)
-		}
-		seen[id] = true
-		cert := read("auth/" + projectionAuth + "/certs/" + name)
-		trust, _ := cert["certificate"].(string)
-		if !reflect.DeepEqual(cert["allowed_common_names"], []any{name}) || !reflect.DeepEqual(cert["token_policies"], []any{name}) ||
-			cert["token_no_default_policy"] != true || cert["token_explicit_max_ttl"] != float64(30) ||
-			strings.TrimSpace(trust) != strings.TrimSpace(anchors["projection-client.ca.crt"]) {
-			t.Fatalf("unexpected authority or privileges for %s", name)
-		}
-		policy, _ := read("sys/policies/acl/" + name)["policy"].(string)
-		var acl struct {
-			Paths map[string]json.RawMessage `json:"path"`
-		}
-		if json.Unmarshal([]byte(policy), &acl) != nil || len(acl.Paths) != len(projectionPaths(a)) {
-			t.Fatalf("unexpected ACL size for %s", name)
-		}
-		if a.purpose == "profile" && (!strings.Contains(policy, human) || strings.Contains(policy, worker)) {
-			t.Fatal("profile lookup must be restricted to the human JWT mount")
-		}
+	if _, exists := read("sys/auth")["iori-projection-cert/"]; exists {
+		t.Fatal("legacy projection certificate auth mount is present")
 	}
 	checkControllerPolicy(t, ctx, b, token, anchors)
 }
@@ -233,16 +243,12 @@ func checkControllerPolicy(t *testing.T, ctx context.Context, b baoClient, token
 	if err != nil {
 		t.Fatal(err)
 	}
-	pins := map[string]string{}
-	for _, binding := range projectionAccessors {
-		pins[binding.name()+".spki.sha256"] = digest([]byte(binding.name()))
-	}
-	raw, err := verifiedProjectionProfile(ctx, read, anchors["projection-client.ca.crt"], profile, digest([]byte("server")), client, pins)
+	raw, err := verifiedProjectionProfile(ctx, read, profile, digest([]byte("server")), client)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var result projectionReadback
-	if json.Unmarshal(raw, &result) != nil || result.Version != 2 || result.HumanTokenPolicies["clientId"] != client || len(result.Workloads) != 2 {
+	if json.Unmarshal(raw, &result) != nil || result.Version != 3 || result.HumanTokenPolicies["clientId"] != client || len(result.Workloads) != 2 {
 		t.Fatal("invalid authorization receipt")
 	}
 }

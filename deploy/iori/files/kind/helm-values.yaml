@@ -102,9 +102,6 @@ walOwner:
     proxy:
       uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
       spkiSha256: {$ref: pins.proxyWal}
-    projectionReconciler:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy
-      spkiSha256: {$ref: pins.reconcileWal}
 
 proxy:
   enabled: true
@@ -117,7 +114,6 @@ proxy:
     kubernetes: *api-destinations
     walPeerUri: spiffe://iori-kind.local/owners/iori-proxy
     readers:
-      aclController: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy
       api: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
       proxy: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
   workloadDelivery:

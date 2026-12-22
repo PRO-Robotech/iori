@@ -62,6 +62,7 @@ def native_publication_documents(docs, identity, bootstrap_sha):
     deployment["status"] = {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
                             "readyReplicas": 1, "availableReplicas": 1}
     federation_sha = identity["initial-federation.sha256"]
+    acl_federation_sha = identity["acl-initial-federation.sha256"]
     owner = docs["ConfigMap", OWNER]["data"]
     descriptor = json.loads(owner["delivery.json"])
     database = {"clusterUID": fixture.UID, "systemIdentifier": "1020304050607080", "databaseOID": "16384"}
@@ -69,6 +70,7 @@ def native_publication_documents(docs, identity, bootstrap_sha):
     delivery = {
         "profile": MODEL_PROFILE, "manifestSha256": descriptor["manifestSha256"],
         "bootstrapPemSha256": bootstrap_sha, "initialFederationSha256": federation_sha,
+        "aclInitialFederationSha256": acl_federation_sha,
     }
     delivery_digest = "sha256:" + sha256(json.dumps(delivery, separators=(",", ":")).encode()).hexdigest()
     origin = {"revision": 1, "digest": "sha256:" + "b" * 64, "catalogId": "c" * 64}
@@ -255,9 +257,12 @@ data:
         self.assertEqual(model["command"], ["/usr/local/bin/kaname-migrator"])
         self.assertEqual(model["args"][:2], ["model", "startup"])
         self.assertIn("--installation-state-file", model["args"])
+        self.assertEqual(model["args"][-4:], ["--acl-initial-federation-file", "/etc/kaname/publication-input/acl-initial-federation.json",
+                                             "--acl-initial-federation-sha256", "$(ACL_INITIAL_FEDERATION_SHA256)"])
         self.assertNotIn("restartPolicy", model)
         pins = {"BOOTSTRAP_PUBLIC_KEY_SHA256": ("bao-certificates-public", "bootstrap-public.sha256"),
-                "INITIAL_FEDERATION_SHA256": (IDENTITY, "initial-federation.sha256")}
+                "INITIAL_FEDERATION_SHA256": (IDENTITY, "initial-federation.sha256"),
+                "ACL_INITIAL_FEDERATION_SHA256": (IDENTITY, "acl-initial-federation.sha256")}
         env = {var["name"]: var for var in model["env"]}
         for pin, (record, key) in pins.items():
             self.assertEqual(env[pin]["valueFrom"]["configMapKeyRef"], {"name": record, "key": key})
@@ -269,8 +274,10 @@ data:
         self.assertEqual(volumes["module-manifests"]["projected"]["sources"], [{"configMap": {
             "name": AUTHORITY_DELIVERY, "optional": False,
             "items": [{"key": name, "path": name} for name in
-                      ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml")],
+                      ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml", "iori-acl-controller.iam.yaml")],
         }}])
+        self.assertEqual(volumes["publication-input"]["configMap"]["items"],
+                         [{"key": name, "path": name} for name in ("initial-federation.json", "acl-initial-federation.json")])
         self.assertEqual(volumes["publication-state"]["projected"], {
             "defaultMode": 0o440, "sources": [
                 {"configMap": {"name": RECEIPT, "optional": optional, "items": [{"key": key, "path": key}]}}
@@ -324,6 +331,14 @@ data:
         authority = docs["ConfigMap", AUTHORITY_DELIVERY]["data"]
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             self.assertEqual(authority[name], (DEPLOY / "kaname" / name).read_text())
+        name = "iori-acl-controller.iam.yaml"
+        acl_manifest = authority[name]
+        self.assertEqual(acl_manifest, (CHART / "files/authority" / name).read_text())
+        self.assertEqual(yaml.safe_load(acl_manifest), {
+            "apiVersion": "iam/v1", "module": "iori-acl-controller-installation", "revision": 1,
+            "seed": {"serviceAccounts": [{"account": "system", "name": "kacho-iori-acl-controller",
+                                          "description": "Iori ACL reconciliation identity"}]},
+        })
 
     def test_runtime_projects_individual_ca_bundles_at_the_existing_paths(self):
         docs = self.render()
@@ -470,16 +485,18 @@ data:
         self.server.documents[ENDPOINT_PATH]["endpoints"][0]["conditions"]["ready"] = False
         self.render(error="exactly one Ready IPv4 backend")
 
-    def test_authority_delivery_requires_all_three_packaged_keys(self):
+    def test_authority_delivery_requires_all_packaged_keys(self):
         self.render("--set-json", 'kaname.moduleManifests.configMaps=[{"name":"kaname-authority-delivery",'
-                    '"keys":["iori.iam.yaml","iori-installation.iam.yaml","unapproved.iam.yaml"]}]',
+                    '"keys":["iori.iam.yaml","iori-installation.iam.yaml","iori-controller.iam.yaml","unapproved.iam.yaml"]}]',
                     error="exact projected keys for kaname-authority-delivery")
 
 
     def test_iori_pins_the_sealed_receipt_and_rejects_drifting_inputs(self):
         docs = self.render()
         federation = '{"issuer":"https://kubernetes.default.svc.cluster.local"}'
+        acl_federation = '{"subject":"system:serviceaccount:prt-iori:iori-vault-projection-reconcile"}'
         identity = {"initial-federation.json": federation, "initial-federation.sha256": sha256(federation.encode()).hexdigest(),
+                    "acl-initial-federation.json": acl_federation, "acl-initial-federation.sha256": sha256(acl_federation.encode()).hexdigest(),
                     "signer.kid": "B" * 43}
         fixture_documents, state, receipt = native_publication_documents(docs, identity, "a" * 64)
         origin = receipt["origin"]

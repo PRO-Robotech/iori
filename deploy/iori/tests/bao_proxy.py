@@ -126,16 +126,25 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
             ("uri", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route",
              "walOwner.allowedCallers.proxy requires its exact namespace SPIFFE URI"),
             ("spkiSha256", "f" * 64, "WAL pin differs from the installed client for proxy"),
-            ("spkiSha256", values["walOwner"]["allowedCallers"]["projectionReconciler"]["spkiSha256"],
-             "walOwner.allowedCallers requires unique URI and SPKI pins"),
         ):
             with self.subTest(field=field, expected=expected):
                 bad = deepcopy(values)
                 bad["walOwner"]["allowedCallers"]["proxy"][field] = replacement
                 self.render(bad, release="iori", expected=expected)
 
-        values["walOwner"]["allowedCallers"]["vaultRoute"] = values["walOwner"]["allowedCallers"]["proxy"]
-        self.render(values, release="iori", expected="walOwner.allowedCallers has an unsupported caller role")
+        duplicate = deepcopy(values)
+        callers = duplicate["walOwner"]["allowedCallers"]
+        callers["assignmentController"] = {
+            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy",
+            "spkiSha256": callers["proxy"]["spkiSha256"],
+        }
+        self.render(duplicate, release="iori", expected="walOwner.allowedCallers requires unique URI and SPKI pins")
+
+        for role in ("vaultRoute", "projectionReconciler"):
+            with self.subTest(role=role):
+                bad = deepcopy(values)
+                bad["walOwner"]["allowedCallers"][role] = values["walOwner"]["allowedCallers"]["proxy"]
+                self.render(bad, release="iori", expected="walOwner.allowedCallers has an unsupported caller role")
 
 
 def load_tests(loader, _tests, _pattern):

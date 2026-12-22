@@ -169,7 +169,8 @@ func (api *kubernetesAPI) confirmInitialKanameFederation(ctx context.Context, se
 	}
 	current, err := api.readDestination(ctx)
 	if err != nil || !current.Immutable || current.Metadata.UID != selected.FederationUID ||
-		current.Data[intentDigest] != selected.Delivery.FederationSHA256 || !identity.matches(current.Data, cfg.Federation, time.Now()) {
+		current.Data[intentDigest] != selected.Delivery.FederationSHA256 ||
+		current.Data[aclIntentDigest] != selected.Delivery.ACLFederationSHA256 || !identity.matches(current.Data, cfg, time.Now()) {
 		return errors.New("Kaname installation requires the sealed current Kubernetes federation")
 	}
 	return nil

@@ -11,7 +11,7 @@ TRUST = "/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"
 PUBLIC_PINS = "/api/v1/namespaces/prt-iori/configmaps/iori-certificates-public"
 WAL_PIN_ROLES = (
     "iori-api-to-proxy-client", "iori-controller-to-proxy-client",
-    "iori-acl-controller-to-proxy-client", "iori-proxy-internal-client",
+    "iori-proxy-internal-client",
 )
 SIGNING_PIN_ROLES = ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")
 

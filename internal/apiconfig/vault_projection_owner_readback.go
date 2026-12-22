@@ -51,7 +51,10 @@ type openBaoProjectionReadbackWorkload struct {
 type openBaoProjectionReadbackRole struct {
 	Role                  string  `json:"role"`
 	Policy                string  `json:"policy"`
-	EntityID              string  `json:"entityId"`
+	Namespace             string  `json:"namespace,omitempty"`
+	ServiceAccount        string  `json:"serviceAccount,omitempty"`
+	Audience              string  `json:"audience,omitempty"`
+	EntityID              string  `json:"entityId,omitempty"`
 	CertificatePEMSHA256  *string `json:"certificatePemSha256,omitempty"`
 	CertificateSPKISHA256 *string `json:"certificateSpkiSha256,omitempty"`
 }
@@ -61,6 +64,9 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	jwt := vault.OpenBao
 	projectedJWKSCA := jwt != nil && (jwt.JWKSCAPEMFile != "" || jwt.JWKSCAPEMSHA256 != "")
 	if vault.OpenBaoReadbackFile == "" {
+		if vault.OpenBaoKubernetesAuth != nil {
+			return errors.New("OpenBao Kubernetes authentication requires an installed public profile")
+		}
 		if projectedJWKSCA {
 			return errors.New("projected OpenBao JWKS CA requires a v2 readback")
 		}
@@ -73,10 +79,11 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 		return nil
 	}
 	auth := vault.OpenBaoCertificateAuth
-	if jwt == nil || auth == nil || jwt.MountAccessor != "" || vault.SubjectEntityIDs != nil ||
-		auth.AuthMount != "" || auth.ServerSPKISHA256 != "" || auth.Metadata.EntityID != "" || auth.ProfileRead.EntityID != "" ||
+	kube := vault.OpenBaoKubernetesAuth
+	if jwt == nil || (auth == nil) == (kube == nil) || jwt.MountAccessor != "" || vault.SubjectEntityIDs != nil ||
+		(auth != nil && (auth.AuthMount != "" || auth.ServerSPKISHA256 != "" || auth.Metadata.EntityID != "" || auth.ProfileRead.EntityID != "")) ||
 		vault.MetadataTokenFile != "" || vault.ProfileReadTokenFile != "" {
-		return errors.New("use one OpenBao projection identity source with separate certificate credentials")
+		return errors.New("use one OpenBao projection identity source with separate role credentials")
 	}
 	raw, err := readMaterial(vault.OpenBaoReadbackFile, maxConfigSize, false)
 	if err != nil {
@@ -88,16 +95,20 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	}
 	digest := vaultkv.OpenBaoProfileDigest(c.projectionConfig().Endpoint, jwt.AuthMount, jwt.Role, jwt.RevisionDigest)
 	serverPin, pinErr := ownerFingerprint(readback.ServerSPKISHA256)
-	if (readback.Version != 1 && readback.Version != 2) || !jwsv1.ValidID(c.InstallationID) || readback.InstallationID != c.InstallationID ||
+	mountOK := auth != nil && (readback.Version == 1 || readback.Version == 2) && readback.AuthMount == openBaoProjectionReadbackMount
+	if kube != nil {
+		mountOK = readback.Version == 3 && readback.AuthMount == "k8s-kind"
+	}
+	if !mountOK || !jwsv1.ValidID(c.InstallationID) || readback.InstallationID != c.InstallationID ||
 		digest == "" || digest != vault.ProfileDigest || readback.ProfileDigest != digest ||
-		readback.AuthMount != openBaoProjectionReadbackMount || jwt.AuthMount == readback.AuthMount ||
+		jwt.AuthMount == readback.AuthMount ||
 		!openBaoProjectionJWTAccessor.MatchString(readback.JWTMountAccessor) ||
 		!openBaoProjectionJWTAccessor.MatchString(readback.JWTWorkloadMountAccessor) ||
 		readback.JWTMountAccessor == readback.JWTWorkloadMountAccessor || pinErr != nil || serverPin == ([sha256.Size]byte{}) {
 		return errors.New("OpenBao projection profile does not match the installed identity and JWT revision")
 	}
-	if (readback.Version == 2) != (auth.IssuerCAFile != nil) ||
-		(auth.IssuerCAFile != nil && !validMaterialPath(*auth.IssuerCAFile)) {
+	if auth != nil && ((readback.Version == 2) != (auth.IssuerCAFile != nil) ||
+		(auth.IssuerCAFile != nil && !validMaterialPath(*auth.IssuerCAFile))) {
 		return errors.New("OpenBao projection requires a trusted issuerCAFile exactly for a v2 readback")
 	}
 
@@ -106,18 +117,24 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	if err != nil {
 		return err
 	}
-	pins, err := readback.validateWorkloads(ids)
-	if err != nil {
-		return err
-	}
 	mode := "reconcile"
 	if c.Proof != nil {
 		mode = "proof"
 	}
 	workload := readback.Workloads[mode]
-	if auth.Metadata.Role != workload.Metadata.Role || auth.Metadata.Policy != workload.Metadata.Policy ||
-		auth.ProfileRead.Role != workload.ProfileRead.Role || auth.ProfileRead.Policy != workload.ProfileRead.Policy {
-		return errors.New("OpenBao projection profile has different certificate roles for this owner")
+	var pins map[string]string
+	var credentials *vaultprojection.OpenBaoKubernetesAuth
+	if kube != nil {
+		credentials, err = readback.resolveKubernetesAuth(mode, kube, serverPin)
+	} else {
+		pins, err = readback.validateWorkloads(ids)
+		if auth.Metadata.Role != workload.Metadata.Role || auth.Metadata.Policy != workload.Metadata.Policy ||
+			auth.ProfileRead.Role != workload.ProfileRead.Role || auth.ProfileRead.Policy != workload.ProfileRead.Policy {
+			return errors.New("OpenBao projection profile has different certificate roles for this owner")
+		}
+	}
+	if err != nil {
+		return err
 	}
 	human, observedHuman := jwt.HumanTokenPolicies, readback.HumanTokenPolicies
 	switch {
@@ -135,7 +152,7 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 		return errors.New("OpenBao projection receipt differs from the pinned human JWT client")
 	}
 	if projectedJWKSCA {
-		if readback.Version != 2 {
+		if readback.Version < 2 {
 			return errors.New("projected OpenBao JWKS CA requires a v2 readback")
 		}
 		if err := loadProjectionJWKSCA(jwt, "/run/iori/vault-projection-"+mode+"/kaname-jwks-ca.crt"); err != nil {
@@ -157,6 +174,10 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 		return err
 	}
 	vault.workloadOpenBao, vault.workloadClients = &workloadJWT, clients
+	if kube != nil {
+		kube.resolved = credentials
+		return nil
+	}
 	auth.AuthMount, auth.ServerSPKISHA256 = readback.AuthMount, readback.ServerSPKISHA256
 	auth.readbackVersion = readback.Version
 	auth.Metadata.bindReadback(readback.Version, workload.Metadata.EntityID, pins[workload.Metadata.Role])
@@ -242,7 +263,7 @@ func (r openBaoProjectionReadback) validateWorkloads(ids map[string]bool) (map[s
 			if r.Version == 2 {
 				fingerprint, unexpected = unexpected, fingerprint
 			}
-			if fingerprint == nil || unexpected != nil {
+			if fingerprint == nil || unexpected != nil || role.Namespace != "" || role.ServiceAccount != "" || role.Audience != "" {
 				return nil, errors.New("OpenBao projection certificate pin must match the readback version")
 			}
 			pin, err := ownerFingerprint(*fingerprint)
