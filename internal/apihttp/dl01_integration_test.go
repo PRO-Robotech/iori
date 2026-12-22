@@ -32,6 +32,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -917,13 +918,7 @@ func newTestDatabase(t *testing.T, socket, name string) *pgxpool.Pool {
 	}
 	quotedName := pgx.Identifier{name}.Sanitize()
 	mustExec(t, cluster, `CREATE DATABASE `+quotedName)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cluster.Exec(ctx, `DROP DATABASE `+quotedName); err != nil {
-			t.Errorf("drop PostgreSQL fixture database: %v", err)
-		}
-	})
+	testpostgres.CleanupRoles(t, cluster, name)
 	admin := testPoolInDB(t, socket, "iori_dl01_admin", name)
 	if err := store.Migrate(t.Context(), admin); err != nil {
 		t.Fatal(err)

@@ -36,7 +36,7 @@ func TestD6FixedPlacementRouteRetirements(t *testing.T) {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	ctx := t.Context()
-	const database, apiRole, placementRole = "iori_d6_route_placement", "iori_d6_route_api", "iori_d6_route_planner"
+	const database, apiRole, placementRole = "iori_d6_route_placement_test", "iori_d6_route_api", "iori_d6_route_planner"
 	admin := newTestDatabase(t, socket, database)
 	cluster := testPool(t, socket, "iori_dl01_admin")
 	t.Cleanup(func() {

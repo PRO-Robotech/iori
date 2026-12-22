@@ -36,7 +36,7 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	if socket == "" {
 		t.Skip("run scripts/test-dl01.sh to start the isolated PostgreSQL fixture")
 	}
-	const database, role = "iori_workload_api", "iori_workload_api_runtime"
+	const database, role = "iori_workload_api_test", "iori_workload_api_runtime"
 	const cluster, audience = "workload-cluster", "https://openbao.example/workload"
 	const primaryAudience, registrationAudience = "iori-api", "https://kaname.invalid"
 	const registrationBearer = "original-registration"

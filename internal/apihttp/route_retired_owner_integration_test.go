@@ -38,6 +38,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -47,7 +48,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	ctx := t.Context()
-	const database, ledgerDB = "iori_d6_native_retirement", "iori_d6_native_route_ledger"
+	const database, ledgerDB = "iori_d6_native_retirement_test", "iori_d6_native_route_ledger"
 	const apiRole, plannerRole, ledgerRole = "iori_d6_native_api", "iori_d6_native_planner", "iori_d6_native_route"
 	const readerRole, collectorRole = "iori_d6_native_reader", "iori_d6_native_collector"
 	const foreignReaderRole, foreignCollectorRole = "iori_d6_native_foreign_reader", "iori_d6_native_foreign_collector"
@@ -72,13 +73,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	})
 	admin := newTestDatabase(t, socket, database)
 	mustExec(t, cluster, "CREATE DATABASE "+ledgerDB)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cluster.Exec(cleanup, "DROP DATABASE "+ledgerDB); err != nil {
-			t.Errorf("drop route ledger fixture database: %v", err)
-		}
-	})
+	testpostgres.CleanupD6Database(t, cluster, ledgerDB)
 	ledgerAdmin := testPoolInDB(t, socket, "iori_dl01_admin", ledgerDB)
 	mustExec(t, cluster, `DO $$ BEGIN
 		PERFORM pg_advisory_xact_lock(20261205160000);

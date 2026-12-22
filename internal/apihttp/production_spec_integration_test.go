@@ -26,6 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -174,16 +175,7 @@ func TestW3SpecDeclarations(t *testing.T) {
 	}
 	const database, runtime = "iori_w3_specs_test", "iori_w3_specs_runtime"
 	mustExec(t, cluster, `CREATE DATABASE iori_w3_specs_test`)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cluster.Exec(cleanup, `DROP DATABASE iori_w3_specs_test`); err != nil {
-			t.Errorf("drop declaration fixture database: %v", err)
-		}
-		if _, err := cluster.Exec(cleanup, `DROP ROLE iori_w3_specs_runtime`); err != nil {
-			t.Errorf("drop declaration fixture role: %v", err)
-		}
-	})
+	testpostgres.CleanupRoles(t, cluster, database, []string{runtime})
 	admin := testPoolInDB(t, socket, "iori_dl01_admin", database)
 	if err := store.Migrate(ctx, admin); err != nil {
 		t.Fatal(err)

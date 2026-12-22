@@ -37,6 +37,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -410,13 +411,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 		}
 	})
 	mustExec(t, cluster, `CREATE DATABASE iori_vault_http_test`)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cluster.Exec(cleanup, `DROP DATABASE iori_vault_http_test`); err != nil {
-			t.Errorf("remove Vault HTTP fixture database: %v", err)
-		}
-	})
+	testpostgres.CleanupRoles(t, cluster, "iori_vault_http_test")
 	admin := testPoolInDB(t, socket, "iori_dl01_admin", "iori_vault_http_test")
 	if err := store.Migrate(ctx, admin); err != nil {
 		t.Fatal(err)

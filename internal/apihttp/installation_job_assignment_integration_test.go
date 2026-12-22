@@ -41,7 +41,7 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 	if socket == "" {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
-	const database, runtime = "iori_installation_job", "iori_installation_job_runtime"
+	const database, runtime = "iori_installation_job_test", "iori_installation_job_runtime"
 	ctx := t.Context()
 	home := "acc00000000000000042"
 	admin := newTestDatabase(t, socket, database)

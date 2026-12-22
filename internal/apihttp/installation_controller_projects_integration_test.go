@@ -36,7 +36,7 @@ func TestD6InstallationControllerProjects(t *testing.T) {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	ctx := t.Context()
-	const database, runtime = "iori_installation_controller_projects", "iori_installation_controller_runtime"
+	const database, runtime = "iori_installation_controller_projects_test", "iori_installation_controller_runtime"
 	home := "acc-00000000000000042"
 	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_installation_controller_runtime LOGIN IN ROLE iori_runtime`)
