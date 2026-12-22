@@ -17,16 +17,17 @@ from unittest import mock
 
 
 PUBLISHER = Path(__file__).resolve().with_name("publish-dockerhub.py")
-REVISION = "044eca450142dfdcb33ee467eb39ee658f66bc2e"
+REVISION = "0ead5e53f46e2dd0343444eb44c88f83be79e16e"
 REGISTRY = "docker.io/prorobotech"
 DIGESTS = {
-    "iori-adapter": "sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67",
-    "iori-admin": "sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858",
-    "iori-controller": "sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45",
-    "iori-api": "sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4",
-    "iori-launch-init": "sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf",
-    "iori-vault-projection-owner": "sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2",
-    "iori-wal-owner": "sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170",
+    "iori-adapter": "sha256:b6091f05e88fd9a5ec00b5480aa5b9b0e131cf538deb1ab706b63535ac8259cf",
+    "iori-admin": "sha256:d1c53cfc4933b3110ed4ec9e10b568ed05c8bdf515a73e7f2053ca7537cc58b9",
+    "iori-controller": "sha256:dcdfae95c6b4b5b841b641466edc4a38b303707c7a56115e72283f8806a64542",
+    "iori-api": "sha256:714931edff6b0c800279dc6c6684490271f9ccfa8dbe1272e49a8c451e366222",
+    "iori-launch-init": "sha256:b1ad329c81d93488c11018daeca071d00b883f17ad5103b7e9317c5d392a5eae",
+    "iori-vault-projection-owner": "sha256:1bea8d9ba31dd8b79e3b9a675ba90a82a7669afcd85ac1a394d3b6a727b46c95",
+    "iori-wal-owner": "sha256:6f313904ebaad164e9acd4ea9d67a45fc93b5874bf7d3ad64475a807ccd8e9fe",
+    "iori-notes": "sha256:fbc6ba2810794cc0589b774f7dd27d5baaabb931ef87f27dafd6cba7e86af75e",
 }
 TAGS = {name: f"{REGISTRY}/{name}:{REVISION}" for name in DIGESTS}
 DIGEST_REFS = {name: f"{REGISTRY}/{name}@{digest}" for name, digest in DIGESTS.items()}
