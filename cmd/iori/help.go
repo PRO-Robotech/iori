@@ -180,6 +180,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Render to the console or save with --out-file. Complete the separate schema migration before applying the application declaration.")
 	case "delete":
 		fmt.Fprintln(stdout, "Use --if-revision 0 for your unused, unconfirmed environment reservation after auth login --acr 2.")
+		fmt.Fprintln(stdout, "Keep the first environment created with the application. Web services and environments with PostgreSQL, Vault data or route history also require retention.")
 		fmt.Fprintln(stdout, "With Kaname withdrawal enabled, pass a dependency-free worker environment's exact stopped revision and sign in with auth login --registration --acr 2.")
 		fmt.Fprintln(stdout, "Repeat the exact command after an interruption. Use a new env create intent file to reserve the same name again.")
 	}

@@ -24,6 +24,8 @@ import (
 
 type EnvironmentWithdrawalRepository interface {
 	ReadEnvironmentDeletionIntent(context.Context, store.Address) (*store.EnvironmentDeletionIntent, error)
+	ReadEnvironmentReservation(context.Context, store.Address) (store.EnvironmentReservation, error)
+	CheckWithdrawalHistory(context.Context, store.Address, int64, string) error
 	PrepareEnvironmentDeletion(context.Context, store.EnvironmentDeletionIntent) (*store.EnvironmentDeletionIntent, error)
 	CompleteEnvironmentDeletion(context.Context, store.EnvironmentDeletionIntent, store.ReservationRequest, time.Time) (*store.Receipt, error)
 }
@@ -149,8 +151,9 @@ func (s *Service) prepareWithdrawal(ctx context.Context, caller attempt, address
 	if err != nil {
 		return nil, err
 	}
+	creator := store.Creator{SubjectID: caller.actor.SubjectID, SubjectKind: "user", ClientID: caller.actor.ClientID}
 	if environment.Address != address || environment.NativeSourceVersion.IsZero() ||
-		environment.Creator.SubjectID != caller.actor.SubjectID || environment.Creator.ClientID != caller.actor.ClientID {
+		environment.Creator == nil || *environment.Creator != creator {
 		return nil, apierror.NotFound()
 	}
 	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readRevisionStatus, readEnvironment); err != nil {
@@ -164,6 +167,13 @@ func (s *Service) prepareWithdrawal(ctx context.Context, caller attempt, address
 	if revision != assignmentRevision(state.Assignment) {
 		return nil, environmentWithdrawalError(store.ErrRetirementRevision)
 	}
+	component, err := s.withdrawalComponent(ctx, environment, creator, state)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.withdrawal.repo.CheckWithdrawalHistory(ctx, address, revision, component.GetComponentId()); err != nil {
+		return nil, environmentWithdrawalError(err)
+	}
 	plan, err := s.assignmentPlanState(ctx, state.Assignment)
 	if err != nil {
 		return nil, err
@@ -172,12 +182,10 @@ func (s *Service) prepareWithdrawal(ctx context.Context, caller attempt, address
 	if err != nil {
 		return nil, err
 	}
-	if view.GetResult() != "suspended" || state.Last == nil || state.Assignment.Active == nil {
+	observed := view.GetLastObservation().GetComponents()
+	if !component.GetSuspended() || view.GetResult() != "suspended" || state.Last == nil || state.Assignment.Active == nil ||
+		len(observed) != 1 || observed[0].GetKind() != component.GetKind() || observed[0].GetComponentId() != component.GetComponentId() {
 		return nil, environmentWithdrawalError(store.ErrRetirementSuspend)
-	}
-	component := view.GetLastObservation().GetComponents()[0]
-	if component.GetKind() != "worker" {
-		return nil, environmentWithdrawalError(store.ErrRetirementDependencies)
 	}
 	active := state.Assignment.Active
 	observedAt := time.Now().UTC()
@@ -210,6 +218,39 @@ func (s *Service) prepareWithdrawal(ctx context.Context, caller attempt, address
 		return nil, environmentWithdrawalError(err)
 	}
 	return intent, nil
+}
+
+// withdrawalComponent rejects known blockers before asking the caller to suspend.
+// The insert trigger checks full dependency history and serializes deletion.
+func (s *Service) withdrawalComponent(ctx context.Context, environment store.Environment, creator store.Creator, state store.RevisionStatusState) (*ioriv1.ComponentSpec, error) {
+	origin, err := s.withdrawal.repo.ReadEnvironmentReservation(ctx, environment.Address)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if origin.Creator != creator || environment.CreatedAt.IsZero() || !environment.CreatedAt.Equal(origin.CommittedAt) {
+		return nil, apierror.Dependency()
+	}
+	if origin.RPC == store.CreateApplicationRPC {
+		return nil, environmentWithdrawalError(store.ErrRetirementDependencies)
+	}
+	if origin.RPC != store.CreateEnvironmentRPC {
+		return nil, apierror.Dependency()
+	}
+
+	saved, err := snapshotMessage(state.Target)
+	if err != nil {
+		return nil, apierror.Dependency()
+	}
+	declaration := saved.GetSpec()
+	components := declaration.GetComponents()
+	assignment := state.Assignment
+	if len(components) != 1 || components[0].GetKind() != "worker" || len(declaration.GetDatabaseRequests()) != 0 ||
+		len(components[0].GetBindings()) != 0 || components[0].GetRoute() != nil ||
+		assignment.TrustedBuild.Generation != 0 || assignment.TrustedBuild.TransitionOpen ||
+		len(assignment.RouteRetirements) != 0 || len(assignment.WorkloadRetirements) != 0 || assignment.MoreWorkloadRetirements {
+		return nil, environmentWithdrawalError(store.ErrRetirementDependencies)
+	}
+	return components[0], nil
 }
 
 func (s *Service) CompleteDeletion(ctx context.Context, request *ioriv1.CompleteEnvironmentDeletionRequest) (*operation.Operation, error) {

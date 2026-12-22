@@ -78,7 +78,8 @@ func runEnvironmentDeletion(ctx context.Context, cmd command, stdout, stderr io.
 			case "ENVIRONMENT_SUSPEND_REQUIRED":
 				fmt.Fprintln(stderr, "Stop the exact current revision, wait for suspended, and retry with the stopped revision number.")
 			case "ENVIRONMENT_HAS_DEPENDENCIES":
-				fmt.Fprintln(stderr, "Keep this environment and its dependencies. See the environment deletion section in the Iori CLI guide.")
+				fmt.Fprintln(stderr, "Keep this environment and its data. Only a separately created worker environment with no dependencies can be removed.")
+				fmt.Fprintf(stderr, "Review the current state with describe env/%s. Stopping this workload cannot clear the restriction.\n", cmd.envID)
 			case "ENVIRONMENT_WITHDRAWAL_REQUIRED":
 				fmt.Fprintln(stderr, "Repeat the same delete command to resume the pending withdrawal.")
 			case "TARGET_NOT_FOUND":

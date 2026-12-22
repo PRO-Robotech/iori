@@ -124,11 +124,16 @@ func barrierActor(ctx context.Context, bearer, key string) context.Context {
 
 func checkBarrierReceipt(t *testing.T, op *operation.Operation, err error, generation int64) *ioriv1.BarrierReceipt {
 	t.Helper()
+	return checkTargetBarrierReceipt(t, op, err, generation, fixtureEnvironment)
+}
+
+func checkTargetBarrierReceipt(t *testing.T, op *operation.Operation, err error, generation int64, environmentID string) *ioriv1.BarrierReceipt {
+	t.Helper()
 	receipt := new(ioriv1.BarrierReceipt)
 	if err != nil || !op.GetDone() || op.GetResponse().UnmarshalTo(receipt) != nil ||
 		receipt.GetAssignmentGeneration() != generation || receipt.GetResult() != "activated" ||
-		receipt.GetAddress().GetEnvironmentId() != fixtureEnvironment || receipt.GetCommittedAt() == nil {
-		t.Fatalf("expected activated assignment %d, got %v (%v)", generation, op, err)
+		receipt.GetAddress().GetEnvironmentId() != environmentID || receipt.GetCommittedAt() == nil {
+		t.Fatalf("expected activated assignment %d for %s, got %v (%v)", generation, environmentID, op, err)
 	}
 	return receipt
 }

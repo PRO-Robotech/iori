@@ -101,7 +101,8 @@ func TestEnvironmentDeletionCLI(t *testing.T) {
 	}
 	var help, stderr bytes.Buffer
 	if code := showHelp([]string{"delete"}, attachedConsoleHelp, &help, &stderr); code != 0 ||
-		!strings.Contains(help.String(), "delete env/ENV_ID") || !strings.Contains(help.String(), "--if-revision 0") {
+		!strings.Contains(help.String(), "delete env/ENV_ID") || !strings.Contains(help.String(), "--if-revision 0") ||
+		!strings.Contains(help.String(), "first environment") || !strings.Contains(help.String(), "PostgreSQL") {
 		t.Fatalf("console help did not show deletion: %q / %q", help.String(), stderr.String())
 	}
 }
@@ -139,6 +140,7 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 	opID := ids.NewID("ior")
 	firstReservation, secondReservation := ids.NewID("ior"), ids.NewID("ior")
 	var prepare, complete, reads, withdrawals, reservations atomic.Int32
+	var dependencies atomic.Bool
 	coords := fmt.Sprintf(`{"accountId":%q,"projectId":%q,"applicationId":%q,"environmentId":%q}`,
 		account, reservationProject, reservationApp, reservationEnv)
 	done := fmt.Sprintf(`{"id":%q,"done":true,"createdAt":%q,"modifiedAt":%q,"createdBy":%q,"principalType":"user","principalId":%q,`+
@@ -212,6 +214,12 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 		}
 		switch r.URL.RequestURI() {
 		case environmentPath + ":prepareDeletion":
+			if dependencies.Load() {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"code":10,"message":"internal dependency details","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",`+
+					`"domain":"iori.kacho.cloud","reason":"ENVIRONMENT_HAS_DEPENDENCIES","metadata":{"nextAction":"retain_environment","retryable":"false"}}]}`)
+				return
+			}
 			prepare.Add(1)
 			if complete.Load() > 0 {
 				fmt.Fprintf(w, `{"environment":%s,"revision":"2","operationId":%q,"completed":true}`, coords, opID)
@@ -299,6 +307,14 @@ func TestStoppedEnvironmentDeletionCLIRecoversBothReplies(t *testing.T) {
 	}
 	path, err = registrationCredentialPath("default")
 	writeLogin(path, err, cfg.Registration.PortalURL, registrationClient, registrationBearer)
+	dependencies.Store(true)
+	if out, diag := invoke(6); out != "" || !strings.Contains(diag, "ENVIRONMENT_HAS_DEPENDENCIES") ||
+		!strings.Contains(diag, "describe "+env) || !strings.Contains(diag, "Keep this environment") ||
+		strings.Contains(diag, "Stop the exact") || strings.Contains(diag, "internal dependency details") ||
+		withdrawals.Load() != 0 || complete.Load() != 0 {
+		t.Fatalf("blocked deletion did not preserve the workload and its registration: %q / %q", out, diag)
+	}
+	dependencies.Store(false)
 	if out, diag := invoke(10); out != "" || !strings.Contains(diag, opID) || complete.Load() != 0 {
 		t.Fatal("lost Kaname reply reported completion or didn't identify the pending operation")
 	}

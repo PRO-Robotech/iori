@@ -853,6 +853,14 @@ func serveAssignmentHTTPS(t *testing.T, svc *service.Service, authorities *assig
 
 func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities *assignmentAuthorities) (*grpc.ClientConn, *grpc.ClientConn) {
 	t.Helper()
+	return serveAssignmentControllersWithAuthority(t, svc, authorities, assignmentCredentials{authorities, privateAudience})
+}
+
+func serveAssignmentControllersWithAuthority(t *testing.T, svc *service.Service, authorities *assignmentAuthorities, private interface {
+	access.Authority
+	Audience() string
+}) (*grpc.ClientConn, *grpc.ClientConn) {
+	t.Helper()
 	ca := assignmentCertificate(t, 1, nil, "")
 	serverTLS := assignmentCertificate(t, 2, &ca, "")
 	certA := assignmentCertificate(t, 3, &ca, peerA)
@@ -868,7 +876,6 @@ func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities 
 	if _, err := apigrpc.NewBoundControllerVerifier(public, authorities, audiences); err == nil {
 		t.Fatal("private verifier accepted a public authenticator")
 	}
-	private := assignmentCredentials{authorities, privateAudience}
 	verifier, err := apigrpc.NewBoundControllerVerifier(private, authorities, audiences)
 	if err != nil {
 		t.Fatal(err)

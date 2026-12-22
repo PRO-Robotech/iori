@@ -57,6 +57,50 @@ func readEnvironmentDeletionIntent(ctx context.Context, tx pgx.Tx, address Addre
 	return &intent, nil
 }
 
+// CheckWithdrawalHistory checks dependencies that are invisible in a worker's
+// current declaration before requesting suspension or its proof. This read
+// grants no permission. The insert trigger rechecks the history under lock.
+func (s *Store) CheckWithdrawalHistory(ctx context.Context, address Address, revision int64, componentID string) error {
+	const query = `SELECT h.revision,
+		EXISTS (
+			SELECT 1 FROM iori.spec_revisions s
+			WHERE (s.account_id,s.project_id,s.application_id,s.environment_id) = ($1,$2,$3,$4)
+				AND s.revision < h.revision
+				AND (s.spec ? 'databaseRequests'
+					OR jsonb_array_length(s.spec -> 'components') IS DISTINCT FROM 1
+					OR s.spec #>> '{components,0,kind}' IS DISTINCT FROM 'worker'
+					OR s.spec #>> '{components,0,componentId}' IS DISTINCT FROM $5
+					OR (s.spec #> '{components,0}') ?| ARRAY['bindings','route'])
+		) OR EXISTS (
+			SELECT 1 FROM iori.vault_items WHERE (account_id,project_id,application_id,environment_id) = ($1,$2,$3,$4)
+		) OR EXISTS (
+			SELECT 1 FROM iori.workload_retirements WHERE (account_id,project_id,application_id,environment_id) = ($1,$2,$3,$4)
+		) OR EXISTS (
+			SELECT 1 FROM iori.route_retirements WHERE (account_id,project_id,application_id,environment_id) = ($1,$2,$3,$4)
+		) OR EXISTS (
+			SELECT 1 FROM iori.trusted_build_transitions WHERE (account_id,project_id,application_id,environment_id) = ($1,$2,$3,$4)
+		)
+		FROM iori.spec_heads h
+		WHERE (h.account_id,h.project_id,h.application_id,h.environment_id) = ($1,$2,$3,$4)`
+	var current int64
+	var blocked bool
+	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		err := tx.QueryRow(ctx, query, append(address.args(), componentID)...).Scan(&current, &blocked)
+		return err == nil, err
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return err
+	case current != revision:
+		return ErrRetirementRevision
+	case blocked:
+		return ErrRetirementDependencies
+	}
+	return nil
+}
+
 func (s *Store) PrepareEnvironmentDeletion(ctx context.Context, requested EnvironmentDeletionIntent) (*EnvironmentDeletionIntent, error) {
 	var intent *EnvironmentDeletionIntent
 	err := s.protected(ctx, requested.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
