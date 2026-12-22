@@ -214,6 +214,7 @@ ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 VAULT_PROJECTION_JOURNAL_SOURCE = "deploy/postgresql/20261207030000_vault_projection_journal.sql"
+VAULT_PROJECTION_JOURNAL_MEMBER = "files/kind/sql/vaultProjectionJournalSQL.sql"
 KANAME_REGISTRATION_CONTRACT = "contracts/kaname-registration.pb"
 IMAGE_IMPORT_OPENAPI = "contracts/image-import-openapi.yaml"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
@@ -349,9 +350,17 @@ V78_PLATFORM_ADDITIONS = (
 
 
 @cache
+def v82_inputs():
+    # Recover the original renderer and SQL contract from 7abd4aa6.
+    previous = archived_inputs(82, {})
+    previous[VAULT_PROJECTION_JOURNAL_SOURCE] = (SCRIPTS / "testdata/vault-projection-journal-v82.sql").read_bytes()
+    return checked_inputs(previous, "8ebda9a655fb470f34dea093ff9938b45b5e124e4b8608f9c92cdc99e646a6c0")
+
+
+@cache
 def v81_inputs():
     # Recover the exact v81 inputs from 22eb40267ca5bba9680e97c2395d82e766cfd5b8.
-    previous = archived_inputs(81, {}, additions=(KANAME_ACL_AUTHORITY,))
+    previous = archived_inputs(81, v82_inputs(), additions=(KANAME_ACL_AUTHORITY,))
     return checked_inputs(previous, "fa8d79010e303198010315f7117a10c0b6304fe97eb421062287c31e076dad73")
 
 
@@ -415,6 +424,8 @@ def v77_inputs():
 def v77_chart_source():
     temporary = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(temporary.cleanup)
+    # A test from another module can trigger cleanup before this module runs again.
+    unittest.addModuleCleanup(v77_chart_source.cache_clear)
     root = restore_native_chart_source(Path(temporary.name), 80)
     for path in (*HELM_INVENTORY["V78_HELM_ADDITIONS"], *V78_PLATFORM_ADDITIONS):
         if path.startswith(("deploy/iori/", "deploy/platform/")):
@@ -454,6 +465,7 @@ def v76_chart_source():
     # the new chart members, then check the archived bytes against the v76 pins.
     temporary = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(temporary.cleanup)
+    unittest.addModuleCleanup(v76_chart_source.cache_clear)
     root = Path(temporary.name)
     shutil.copytree(v77_chart_source(), root, dirs_exist_ok=True)
     for path in HELM_INVENTORY["V77_HELM_ADDITIONS"]:
@@ -626,7 +638,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         components["iori-notes"] = {"digest": "sha256:" + "e" * 64}
         plans = (
             (range(61, 73), archived), (range(73, 75), previous), (range(75, 77), v76),
-            ((77,), v77), (range(78, 81), v80), ((81,), v81), ((82,), current),
+            ((77,), v77), (range(78, 81), v80), ((81,), v81), ((82, 83), current),
         )
         for versions, expected in plans:
             for version in versions:
@@ -1359,17 +1371,38 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.metadata["version"] = version
         self.update_bundle()
 
-    def downgrade_to_v81(self):
-        self.assertEqual(self.metadata["version"], 82)
-        self.restore_kaname_chart(V82_KANAME_INSTALLATION, V81_KANAME_INSTALLATION)
-        previous = v81_inputs()
-        journal = previous[VAULT_PROJECTION_JOURNAL_SOURCE]
+    def replace_projection_journal(self, journal):
         (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).write_bytes(journal)
         self.metadata["contracts"]["vaultProjectionJournal"]["sha256"] = hashlib.sha256(journal).hexdigest()
+
+    def downgrade_to_v82(self):
+        self.assertEqual(self.metadata["version"], 83)
+        previous = v82_inputs()
+        journal = previous[VAULT_PROJECTION_JOURNAL_SOURCE]
+        self.replace_projection_journal(journal)
+        members = self.iori_chart_members()
+        members[VAULT_PROJECTION_JOURNAL_MEMBER] = journal
+        chart = NAMESPACE_CHARTS["package_members"]("iori", members)
+        self.assertEqual(hashlib.sha256(chart).hexdigest(), HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][82][PLATFORM_IORI_CHART])
+        self.replace_site_asset(PLATFORM_IORI_CHART, chart)
+        renderer = "scripts/render-release-components.py"
+        self.replace_site_asset(renderer, previous[renderer])
+        restored = HELM_INVENTORY["kind_runbook"](
+            previous[KIND_RUNBOOK].decode("utf-8"), REVISION, self.metadata["components"], 82,
+        )
+        self.replace_site_asset(KIND_RUNBOOK, restored.encode("utf-8"))
+        self.metadata["version"] = 82
+        self.update_bundle()
+
+    def downgrade_to_v81(self):
+        self.assertIn(self.metadata["version"], (82, 83))
+        self.restore_kaname_chart(V82_KANAME_INSTALLATION, V81_KANAME_INSTALLATION)
+        previous = v81_inputs()
+        self.replace_projection_journal(previous[VAULT_PROJECTION_JOURNAL_SOURCE])
         self.restore_native_release_inputs(81, previous)
 
     def downgrade_to_v80(self):
-        if self.metadata["version"] == 82:
+        if self.metadata["version"] >= 82:
             self.downgrade_to_v81()
         self.assertEqual(self.metadata["version"], 81)
         self.restore_kaname_chart(V81_KANAME_INSTALLATION, V78_KANAME_INSTALLATION)
@@ -6988,8 +7021,12 @@ class ReleaseComponentsV81Test(ReleaseComponentsFixture):
         path = "scripts/render-release-components.py"
         current = (SCRIPTS.parent / path).read_bytes()
         self.assert_packaged_renderer(current)
+        v82 = v82_inputs()[path]
+        self.assertNotEqual(current, v82)
+        self.downgrade_to_v82()
+        self.assert_packaged_renderer(v82)
         v81 = v81_inputs()[path]
-        self.assertNotEqual(current, v81)
+        self.assertNotEqual(v82, v81)
         self.downgrade_to_v81()
         self.assert_packaged_renderer(v81)
         v80 = v80_inputs()[path]
@@ -7016,8 +7053,10 @@ class ReleaseComponentsV81Test(ReleaseComponentsFixture):
         v78 = v78_inputs()[path]
         self.assertNotEqual(v79, v78)
         self.assertIn(b"IORI_BUILD_REGISTRY_TLS_DIR", current)
-        for version, expected in ((82, current), (81, v81), (80, v80), (79, v79), (78, v78)):
+        for version, expected in ((83, current), (82, current), (81, v81), (80, v80), (79, v79), (78, v78)):
             with self.subTest(version=version):
+                if version == 82:
+                    self.downgrade_to_v82()
                 if version == 81:
                     self.downgrade_to_v81()
                 if version == 80:
@@ -7036,6 +7075,10 @@ class ReleaseComponentsV81Test(ReleaseComponentsFixture):
 
 
 class ReleaseComponentsV82Test(ReleaseComponentsFixture):
+    def setUp(self):
+        super().setUp()
+        self.downgrade_to_v82()
+
     def test_release_pins_acl_kaname_runtime_and_preserves_component_inventory(self):
         self.assertEqual(self.metadata["version"], 82)
         pin = "sha256:dc246440f776b47af1e48e4185c613d7963247f09217a9a6a42a6ed434fd2635"
@@ -7062,7 +7105,7 @@ class ReleaseComponentsV82Test(ReleaseComponentsFixture):
         self.assertEqual(set(self.metadata["components"]), components[81])
         self.assertEqual(components[82], components[81])
         journal = (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).read_bytes()
-        self.assertEqual(journal, (SCRIPTS.parent / VAULT_PROJECTION_JOURNAL_SOURCE).read_bytes())
+        self.assertEqual(journal, v82_inputs()[VAULT_PROJECTION_JOURNAL_SOURCE])
         self.assertNotEqual(journal, v81_inputs()[VAULT_PROJECTION_JOURNAL_SOURCE])
         for check in (self.verify, self.render):
             result = check()
@@ -7108,6 +7151,47 @@ class ReleaseComponentsV82Test(ReleaseComponentsFixture):
                     self.assertIn(reason, result.stderr)
                     self.replace_site_asset(path, original)
                     self.update_bundle()
+
+
+class ReleaseComponentsV83Test(ReleaseComponentsFixture):
+    def test_only_the_iori_chart_changes_and_carries_the_pinned_journal(self):
+        self.assertEqual(self.metadata["version"], 83)
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
+        self.assertEqual(charts[83].keys(), charts[82].keys())
+        self.assertEqual({path for path, pin in charts[83].items() if pin != charts[82][path]}, {PLATFORM_IORI_CHART})
+        inventory = HELM_INVENTORY["helm_assets_for_version"]
+        self.assertEqual(set(inventory(83)), set(inventory(82)))
+        components = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"]
+        self.assertEqual(components[83], components[82])
+        self.assertEqual(set(self.metadata["components"]), components[83])
+        journal = (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).read_bytes()
+        self.assertEqual(journal, (SCRIPTS.parent / VAULT_PROJECTION_JOURNAL_SOURCE).read_bytes())
+        self.assertNotEqual(journal, v82_inputs()[VAULT_PROJECTION_JOURNAL_SOURCE])
+        self.assertEqual(journal, self.iori_chart_members()[VAULT_PROJECTION_JOURNAL_MEMBER])
+        for check in (self.verify, self.render):
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v82_and_v83_reject_each_others_journal_and_chart_with_valid_checksums(self):
+        journal = (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).read_bytes()
+        chart = (self.bundle / PLATFORM_IORI_CHART).read_bytes()
+        self.downgrade_to_v82()
+        former_journal = (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).read_bytes()
+        former_chart = (self.bundle / PLATFORM_IORI_CHART).read_bytes()
+        for version, correct, mismatched in (
+            (82, (former_journal, former_chart), (journal, chart)),
+            (83, (journal, chart), (former_journal, former_chart)),
+        ):
+            with self.subTest(version=version):
+                self.metadata["version"] = version
+                self.replace_projection_journal(mismatched[0])
+                self.replace_site_asset(PLATFORM_IORI_CHART, correct[1])
+                self.update_bundle()
+                self.assertIn("unexpected Vault projection journal digest", self.verify().stderr)
+                self.replace_projection_journal(correct[0])
+                self.replace_site_asset(PLATFORM_IORI_CHART, mismatched[1])
+                self.update_bundle()
+                self.assertIn(f"unexpected namespace chart digest: {PLATFORM_IORI_CHART}", self.verify().stderr)
 
 
 class ReleaseComponentsV79Test(ReleaseComponentsFixture):

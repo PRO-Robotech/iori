@@ -1,0 +1,35 @@
+diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
+index 0f4d0051e4de5f3a130c27ca1fd8676a50e66a51..a1b9b6191ed924e82af5678875ce5d01fcc03ccd 100644
+--- a/docs/deployment/openbao-kind.md
++++ b/docs/deployment/openbao-kind.md
+@@ -9,7 +9,11 @@
+ <a id="профиль-v81-и-граница-проверки"></a>
+
+-## Профиль v82 и граница проверки
++<a id="профиль-v82-и-граница-проверки"></a>
+
+-Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. В профиле v82 CNPG управляет ролями Kaname через `DatabaseRole` и правами на базу через `Database`. При запуске сервер сверяет определения функций с установленной версией схемы. Kaname публикует отдельную привязку федеративного аккаунта для ACL. Журнал ACL доступен через Iori API, чтение профиля и метаданных OpenBao использует Kubernetes Auth. Профиль требует чистой приёмки. Не смешивайте результаты разных установок.
++## Профиль v83 и граница проверки
++
++Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. CNPG управляет ролями Kaname через `DatabaseRole` и правами на базу через `Database`. При запуске сервер сверяет определения функций с установленной версией схемы. Kaname публикует отдельную привязку федеративного аккаунта для ACL. Журнал ACL доступен через Iori API, чтение профиля и метаданных OpenBao использует Kubernetes Auth.
++
++В v83 резервирование ревизии ACL и допуск к записи в OpenBao разделены. В комплект и родительский чарт Iori входит одна и та же версия SQL. Профиль рассчитан на чистую установку. Существующий том PostgreSQL от v82 не проходит инициализацию заново. Обновление на таком томе не проверено.
+
+ ## История ревизии `044eca45`
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index aa1faf45e65374a4e8beaf2addc395334082db78..e1fc9790621c7aba598a670435f114b962c0bc0e 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -144,5 +144,5 @@ RENDERABLE_IMAGES = {
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
+-    **dict.fromkeys((79, 80, 81, 82), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
++    **dict.fromkeys((79, 80, 81, 82, 83), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
+                     | {"iori-admin", "iori-notes"}),
+ }
+@@ -212,4 +212,5 @@ NATIVE_COMPONENTS = {
+     81: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     82: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    83: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532

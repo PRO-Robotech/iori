@@ -48,7 +48,8 @@ func TestManagedDeploymentACLReconcilesBeforeApproval(t *testing.T) {
 	if proofs, err := writer.reader.ReadVerified(t.Context(), slot.key, []vaultgrant.ACLProfile{config, secret}); err != nil || proofs != revision {
 		t.Fatalf("WAL and native ACL proof = %+v, %v", proofs, err)
 	}
-	if len(fixture.requests) != 3 || len(fixture.identities) != 6 || len(fixture.fencesRead) != 6 {
+	// Check initial intent, reservation, confirmed dispatch and publication.
+	if len(fixture.requests) != 4 || len(fixture.identities) != 8 || len(fixture.fencesRead) != 8 {
 		t.Fatalf("observations for each reconciliation phase: IAM %d, Kubernetes %d, fence %d",
 			len(fixture.requests), len(fixture.identities), len(fixture.fencesRead))
 	}
@@ -585,7 +586,7 @@ func TestManagedDeploymentACLRequiresExactFenceIdentity(t *testing.T) {
 			f, slot, writer := managedDeploymentACLFixtureWithFence(t, true)
 			revision, err := writer.Reconcile(t.Context(), slot.key)
 			if err != nil || revision.Number != 1 || f.native.policy == `{"path":{}}` || len(f.identities) != 0 ||
-				len(f.fencesRead) != 6 || len(f.requests) != 3 {
+				len(f.fencesRead) != 8 || len(f.requests) != 4 {
 				t.Fatalf("initial fence identity did not authorize the exact policy: %+v, %v", revision, err)
 			}
 			oldPolicy, oldWrites, oldIAM := f.native.policy, len(f.native.writes), len(f.requests)

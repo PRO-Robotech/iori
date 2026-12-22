@@ -42,12 +42,13 @@ type readOnlyAppliedJournal interface {
 	ReadAppliedWithoutLocalFlush(context.Context, ProjectionKey) (Revision, error)
 }
 
-// ApplyJournal confirms a durable fence before performing effects, then
-// publishes the new revision only for a successful native read-back.
+// ApplyJournal runs a read-only check under a replaceable reservation.
+// It confirms the exclusive start before invoking the mutation and publishes
+// the new revision only for a successful native read-back.
 // It returns an exact settlement sentinel only after confirming a disabled revision.
 type ApplyJournal interface {
 	AppliedJournal
-	Apply(context.Context, ProjectionKey, string, func(context.Context) (string, error)) (Revision, error)
+	Apply(context.Context, ProjectionKey, string, func(context.Context) bool, func(context.Context) (string, error)) (Revision, error)
 }
 
 // NativePolicy records the exact document and concurrency state read from Vault.
@@ -490,19 +491,20 @@ func (s *Reconciler) ReconcileCatalog(ctx context.Context, catalog *CatalogSourc
 		}
 		if dynamicHuman && s.reader.humanPolicy(key) && result.resample {
 			deferred = append(deferred, deferredReconcile{key: key, failureIndex: len(failures)})
-		} else {
+		} else if !result.subjectConflict {
 			hardFailure = true
 		}
 		failures = append(failures, catalogReconcileFailure(key, err))
 	}
-	// Resample only after the full first pass so churn cannot delay another subject's first attempt.
+	// A pending attempt fences one subject. It must not delay another
+	// subject's resample after the full first pass.
 	for _, next := range deferred {
 		if hardFailure || ctx.Err() != nil {
 			break
 		}
 		result, err := s.reconcile(ctx, next.key)
 		failures[next.failureIndex] = catalogReconcileFailure(next.key, err)
-		hardFailure = err != nil && !result.resample
+		hardFailure = err != nil && !result.resample && !result.subjectConflict
 	}
 	return errors.Join(append(failures, ctx.Err())...)
 }
@@ -522,6 +524,8 @@ type reconcileResult struct {
 	revision Revision
 	// resample marks a confirmed input change before any Vault mutation.
 	resample bool
+	// A competing attempt affects only this subject. Unknown failures are global.
+	subjectConflict bool
 }
 
 func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision, error) {
@@ -598,14 +602,23 @@ func (s *Reconciler) reconcile(ctx context.Context, key ProjectionKey) (_ reconc
 		return true, false
 	}
 	var changedBeforeEffects bool
-	revision, err := s.journal.Apply(ctx, key, initial.digest, func(ctx context.Context) (string, error) {
+	check := func(ctx context.Context) bool {
 		matches, compiledChanged := recheckFencedDesired(ctx)
 		changedBeforeEffects = compiledChanged
 		if !matches {
-			return "", ErrProjectionUnchanged
+			return false
 		}
 		stage = "verify_fenced_identity"
 		if _, err := s.reader.verifyIdentity(ctx, key, desired.EntityID); err != nil {
+			return false
+		}
+		stage = "confirm_projection_start"
+		return true
+	}
+	revision, err := s.journal.Apply(ctx, key, initial.digest, check, func(ctx context.Context) (string, error) {
+		// Authorization or the native identity can change while the API
+		// waits for WAL confirmation of the exclusive start.
+		if !check(ctx) {
 			return "", ErrProjectionUnchanged
 		}
 		stage = "clear_retired_policies"
@@ -658,7 +671,11 @@ func (s *Reconciler) reconcile(ctx context.Context, key ProjectionKey) (_ reconc
 	if err != ErrProjectionUnchanged && err != ErrProjectionSettledWithoutProof {
 		reason = ""
 	}
-	return reconcileResult{revision: revision, resample: changedBeforeEffects && err == ErrProjectionUnchanged}, err
+	return reconcileResult{
+		revision:        revision,
+		resample:        changedBeforeEffects && err == ErrProjectionUnchanged,
+		subjectConflict: err == ErrProjectionPending || err == errReservationConflict,
+	}, err
 }
 
 func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Desired, compiledProjection, error) {

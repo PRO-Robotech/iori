@@ -5,6 +5,7 @@ package vaultprojection
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,11 +20,24 @@ const errOpenPostgresJournal projectionUnavailableError = "open Vault projection
 // OpenPostgresJournal verifies each connection to the dedicated journal schema.
 // The deployment installs the schema and grants before startup.
 func OpenPostgresJournal(ctx context.Context, configuration *pgxpool.Config, authority store.WALAuthority) (*PostgresJournal, error) {
-	reader, err := openJournal(ctx, configuration, authority, store.CheckProjectionJournalWriterGrants)
+	var writer writerIdentity
+	var once sync.Once
+	reader, err := openJournal(ctx, configuration, authority, func(ctx context.Context, conn store.QueryRower) error {
+		db, login, err := store.ObserveProjectionWriterGrants(ctx, conn)
+		if err != nil {
+			return err
+		}
+		current := writerIdentity{DatabaseOID: db, LoginOID: login}
+		once.Do(func() { writer = current })
+		if writer != current {
+			return ErrProjectionUnavailable
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, errOpenPostgresJournal
 	}
-	return &PostgresJournal{reader}, nil
+	return &PostgresJournal{postgresJournalReader: reader, writer: writer}, nil
 }
 
 // OpenPostgresReader connects as the independent read-only proof service.

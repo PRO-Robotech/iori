@@ -276,7 +276,10 @@ func (f *nativeVaultProofFixture) ReadApplied(context.Context, vaultprojection.P
 	return f.revision, nil
 }
 
-func (f *nativeVaultProofFixture) Apply(ctx context.Context, _ vaultprojection.ProjectionKey, expected string, apply func(context.Context) (string, error)) (vaultprojection.Revision, error) {
+func (f *nativeVaultProofFixture) Apply(ctx context.Context, _ vaultprojection.ProjectionKey, expected string, check func(context.Context) bool, apply func(context.Context) (string, error)) (vaultprojection.Revision, error) {
+	if !check(ctx) {
+		return vaultprojection.Revision{}, vaultprojection.ErrProjectionUnchanged
+	}
 	actual, err := apply(ctx)
 	if err != nil {
 		return vaultprojection.Revision{}, err

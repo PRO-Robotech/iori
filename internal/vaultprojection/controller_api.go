@@ -49,11 +49,12 @@ type Control struct {
 }
 
 type journalCommand struct {
-	Key     ProjectionKey `json:"key"`
-	Attempt string        `json:"attempt,omitempty"`
-	Digest  string        `json:"digest,omitempty"`
-	Number  int64         `json:"number,omitempty"`
-	State   string        `json:"state,omitempty"`
+	Key         ProjectionKey `json:"key"`
+	Attempt     string        `json:"attempt,omitempty"`
+	CancelNonce string        `json:"cancelNonce,omitempty"`
+	Digest      string        `json:"digest,omitempty"`
+	Number      int64         `json:"number,omitempty"`
+	State       string        `json:"state,omitempty"`
 }
 
 type journalReply struct {
@@ -82,15 +83,30 @@ func (c Control) journal(ctx context.Context, path string, q journalCommand) (jo
 		}
 		revision, err = c.Journal.ReadApplied(ctx, q.Key)
 	case ReservePath, SettlePath:
+		if q.CancelNonce != "" {
+			nonce, parseErr := uuid.Parse(q.CancelNonce)
+			if path != SettlePath || q.State != "cancel" || q.Number < 1 || q.Attempt != "" ||
+				parseErr != nil || nonce.String() != q.CancelNonce || !validProjectionAttempt(q.Key, q.Digest, nonce) {
+				return journalReply{}, ErrProjectionUnavailable
+			}
+			revision = Revision{Number: q.Number, Digest: q.Digest}
+			err = c.Journal.cancelUnused(ctx, q.Key, revision, nonce)
+			break
+		}
 		id, parseErr := uuid.Parse(q.Attempt)
 		if parseErr != nil || id.String() != q.Attempt || !validProjectionAttempt(q.Key, q.Digest, id) {
 			return journalReply{}, ErrProjectionUnavailable
 		}
 		if path == ReservePath {
-			if q.Number != 0 || q.State != "" {
+			switch {
+			case q.Number == 0 && q.State == "reserve":
+				revision, err = c.Journal.ReserveProjection(ctx, q.Key, q.Digest, id)
+			case q.Number > 0 && q.State == "start":
+				revision = Revision{Number: q.Number, Digest: q.Digest}
+				err = c.Journal.StartProjection(ctx, q.Key, revision, id)
+			default:
 				return journalReply{}, ErrProjectionUnavailable
 			}
-			revision, err = c.Journal.ReserveProjection(ctx, q.Key, q.Digest, id)
 		} else {
 			if q.Number < 1 || q.State != "applied" && q.State != "disabled" {
 				return journalReply{}, ErrProjectionUnavailable
@@ -102,6 +118,8 @@ func (c Control) journal(ctx context.Context, path string, q journalCommand) (jo
 		return journalReply{}, ErrProjectionUnavailable
 	}
 	switch {
+	case err == errReservationConflict && path == SettlePath && q.State == "cancel":
+		return journalReply{State: "conflict"}, nil
 	case errors.Is(err, ErrProjectionPending):
 		return journalReply{State: "pending"}, nil
 	case errors.Is(err, ErrProjectionNotReady) && path == HeadPath:
@@ -155,6 +173,7 @@ func (c Control) ServeAuthorized(w http.ResponseWriter, r *http.Request) {
 
 type ControlClient struct {
 	clients map[string]*ownerhttp.Client
+	unused  reservationCancellations
 }
 
 func NewControlClient(config ownerhttp.Config) (*ControlClient, error) {
@@ -198,6 +217,9 @@ func (c *ControlClient) journal(ctx context.Context, path string, command journa
 		return Revision{}, err
 	}
 	if result.Revision == (Revision{}) {
+		if result.State == "conflict" && path == SettlePath && command.State == "cancel" {
+			return Revision{}, errReservationConflict
+		}
 		if result.State == "pending" && path == HeadPath {
 			return Revision{}, errors.Join(ErrProjectionNotReady, ErrProjectionPending)
 		}
@@ -218,11 +240,19 @@ func (c *ControlClient) journal(ctx context.Context, path string, command journa
 func (c *ControlClient) ReadApplied(ctx context.Context, key ProjectionKey) (Revision, error) {
 	return c.journal(ctx, HeadPath, journalCommand{Key: key})
 }
-func (c *ControlClient) Apply(ctx context.Context, key ProjectionKey, digest string, reconcile func(context.Context) (string, error)) (Revision, error) {
-	return applyReserved(ctx, c, key, digest, reconcile)
+func (c *ControlClient) Apply(ctx context.Context, key ProjectionKey, digest string, check func(context.Context) bool, reconcile func(context.Context) (string, error)) (Revision, error) {
+	return c.unused.applyReserved(ctx, c, key, digest, check, reconcile)
 }
 func (c *ControlClient) ReserveProjection(ctx context.Context, key ProjectionKey, digest string, id uuid.UUID) (Revision, error) {
-	return c.journal(ctx, ReservePath, journalCommand{Key: key, Digest: digest, Attempt: id.String()})
+	return c.journal(ctx, ReservePath, journalCommand{Key: key, Digest: digest, Attempt: id.String(), State: "reserve"})
+}
+func (c *ControlClient) StartProjection(ctx context.Context, key ProjectionKey, revision Revision, id uuid.UUID) error {
+	_, err := c.journal(ctx, ReservePath, journalCommand{Key: key, Number: revision.Number, Digest: revision.Digest, Attempt: id.String(), State: "start"})
+	return err
+}
+func (c *ControlClient) cancelUnused(ctx context.Context, key ProjectionKey, revision Revision, nonce uuid.UUID) error {
+	_, err := c.journal(ctx, SettlePath, journalCommand{Key: key, Number: revision.Number, Digest: revision.Digest, CancelNonce: nonce.String(), State: "cancel"})
+	return err
 }
 func (c *ControlClient) SettleProjection(ctx context.Context, key ProjectionKey, revision Revision, id uuid.UUID, applied bool) error {
 	state := "disabled"

@@ -17,11 +17,10 @@ func ObserveProjectionReaderGrants(ctx context.Context, q QueryRower) (uint32, u
 	return observeProjectionJournalGrants(ctx, q, false)
 }
 
-// CheckProjectionJournalWriterGrants verifies the journal and the current
-// writer session's permissions and durability settings.
-func CheckProjectionJournalWriterGrants(ctx context.Context, q QueryRower) error {
-	_, _, err := observeProjectionJournalGrants(ctx, q, true)
-	return err
+// ObserveProjectionWriterGrants returns the database and writer login OIDs
+// verified with the journal permissions and durability settings.
+func ObserveProjectionWriterGrants(ctx context.Context, q QueryRower) (uint32, uint32, error) {
+	return observeProjectionJournalGrants(ctx, q, true)
 }
 
 func observeProjectionJournalGrants(ctx context.Context, q QueryRower, writer bool) (uint32, uint32, error) {
@@ -36,7 +35,7 @@ func observeProjectionJournalGrants(ctx context.Context, q QueryRower, writer bo
 			'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid AS bigint_type
 	), expected_calls(name, args, writes) AS (
 		SELECT entry.* FROM argument_types AS arg CROSS JOIN LATERAL (VALUES
-			('begin_application', ARRAY[arg.text_type, arg.text_type, arg.text_type, arg.text_type, arg.uuid_type], true),
+			('begin_application', ARRAY[arg.text_type, arg.text_type, arg.text_type, arg.text_type, arg.uuid_type, arg.bigint_type, arg.uuid_type], true),
 			('finish_application', ARRAY[arg.text_type, arg.text_type, arg.text_type, arg.text_type, arg.uuid_type, arg.bigint_type, arg.text_type], true),
 			('read_applied', ARRAY[arg.text_type, arg.text_type, arg.text_type], false),
 			('read_head', ARRAY[arg.text_type, arg.text_type, arg.text_type], false)

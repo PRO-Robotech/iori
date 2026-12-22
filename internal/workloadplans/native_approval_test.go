@@ -291,8 +291,11 @@ func (f *nativePlanFixture) ReadApplied(context.Context, vaultprojection.Project
 }
 
 func (f *nativePlanFixture) Apply(ctx context.Context, key vaultprojection.ProjectionKey, digest string,
-	action func(context.Context) (string, error),
+	check func(context.Context) bool, action func(context.Context) (string, error),
 ) (vaultprojection.Revision, error) {
+	if !check(ctx) {
+		return vaultprojection.Revision{}, vaultprojection.ErrProjectionUnchanged
+	}
 	applied, err := action(ctx)
 	if err != nil || applied != digest || key != f.key {
 		return vaultprojection.Revision{}, vaultprojection.ErrProjectionUnavailable

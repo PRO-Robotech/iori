@@ -341,6 +341,11 @@ def main():
     profile = bundle / kubelet_config
     write_json(profile, HELM_INVENTORY["kubelet_provider_config"](components[LAUNCH_INIT]["digest"]))
     site[kubelet_config] = evidence(bundle, profile)
+    projection_journal = copy_evidence(
+        source, bundle, "deploy/postgresql/20261207030000_vault_projection_journal.sql", "contracts/vault-projection-journal.sql",
+    )
+    if projection_journal["sha256"] != HELM_INVENTORY["VAULT_PROJECTION_JOURNAL_SHA256"][RELEASE_VERSION]:
+        raise ValueError("unexpected Vault projection journal digest")
     write_json(bundle / "release.json", {
         "version": RELEASE_VERSION,
         "artifact": "iori-release-components",
@@ -397,9 +402,7 @@ def main():
             "vaultRouteAttempts": copy_evidence(
                 source, bundle, "deploy/postgresql/20261207010000_vault_route_attempts.sql", "contracts/vault-route-attempts.sql",
             ),
-            "vaultProjectionJournal": copy_evidence(
-                source, bundle, "deploy/postgresql/20261207030000_vault_projection_journal.sql", "contracts/vault-projection-journal.sql",
-            ),
+            "vaultProjectionJournal": projection_journal,
         },
         "dependencies": {
             "goMod": copy_evidence(source, bundle, "go.mod", "evidence/go.mod"),

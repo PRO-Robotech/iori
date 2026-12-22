@@ -69,7 +69,7 @@ func TestHumanCatalogResamplesAfterOtherSubjectsAndRevokesOldRules(t *testing.T)
 			if !slices.Equal(f.applies, wantApplies) {
 				t.Fatalf("fence order = %v, want %v", f.applies, wantApplies)
 			}
-			wantReads := []string{resampleUser, resampleOther, resampleOther, resampleOther, resampleUser, resampleUser, resampleUser}
+			wantReads := []string{resampleUser, resampleOther, resampleOther, resampleOther, resampleOther, resampleUser, resampleUser, resampleUser, resampleUser}
 			if fenced {
 				wantReads = append([]string{resampleUser}, wantReads...)
 			}
@@ -120,10 +120,10 @@ func TestHumanCatalogDoesNotResampleUnprovenOutcomes(t *testing.T) {
 		}, wantErr: ErrProjectionUnavailable, wantStage: "stage=recheck_fenced_desired: ", fences: 1, reads: 4, pending: true},
 		{name: "settled native mutation", configure: func(_ *humanResampleFixture, s *humanResampleSubject) {
 			s.native.afterWrite = func() { s.denied = true }
-		}, wantErr: ErrProjectionSettledWithoutProof, wantStage: "stage=recheck_desired_before_publish", fences: 1, writes: 1, reads: 6, disabled: true},
+		}, wantErr: ErrProjectionSettledWithoutProof, wantStage: "stage=recheck_desired_before_publish", fences: 1, writes: 1, reads: 8, disabled: true},
 		{name: "uncertain native mutation", configure: func(_ *humanResampleFixture, s *humanResampleSubject) {
 			s.native.failWrite = true
-		}, wantErr: ErrProjectionUnavailable, wantStage: "stage=write_policy", fences: 1, writes: 1, reads: 4, pending: true},
+		}, wantErr: ErrProjectionUnavailable, wantStage: "stage=write_policy", fences: 1, writes: 1, reads: 6, pending: true},
 		{name: "published inventory changed", configure: func(_ *humanResampleFixture, s *humanResampleSubject) {
 			s.publishedChanged = true
 		}, wantErr: ErrProjectionUnavailable, wantStage: "stage=read_desired reason=published_inventory_changed", reads: 2},
@@ -179,6 +179,37 @@ func TestHumanCatalogSkipsDeferredResampleOnOtherFailureOrCancellation(t *testin
 					err, f.applies, first.pendingReads, other.pendingReads)
 			}
 		})
+	}
+}
+
+func TestHumanCatalogPendingSubjectDoesNotBlockAnotherSubjectsResample(t *testing.T) {
+	f := newHumanResampleFixture(t, resampleUser, resampleOther)
+	first, other := f.subjects[resampleUser], f.subjects[resampleOther]
+	first.pending = func(read int) (bool, error) { return read == 1, nil }
+	other.journal.pending = true
+	err := f.writer.ReconcileCatalog(f.ctx, f.catalog)
+	if !errors.Is(err, ErrProjectionPending) || !other.journal.pending || len(other.native.writes) != 0 ||
+		!slices.Equal(f.applies, []string{resampleOther, resampleUser}) || len(first.native.writes) != 1 {
+		t.Fatalf("unrelated pending attempt affected the resample: %v, applies=%v, writes=%d,%d",
+			err, f.applies, len(first.native.writes), len(other.native.writes))
+	}
+}
+
+func TestHumanCatalogSupersededCancellationDoesNotBlockAnotherSubjectsResample(t *testing.T) {
+	f := newHumanResampleFixture(t, resampleUser, resampleOther)
+	first, other := f.subjects[resampleUser], f.subjects[resampleOther]
+	first.pending = func(read int) (bool, error) { return read == 1, nil }
+	f.beforeApply = func(key ProjectionKey) {
+		if key.SubjectID == resampleOther {
+			other.denied = true
+			other.journal.settlementErr = errReservationConflict
+		}
+	}
+	err := f.writer.ReconcileCatalog(f.ctx, f.catalog)
+	if !errors.Is(err, errReservationConflict) || !other.journal.pending || len(other.native.writes) != 0 ||
+		!slices.Equal(f.applies, []string{resampleOther, resampleUser}) || len(first.native.writes) != 1 {
+		t.Fatalf("superseded cancellation affected the resample: %v, applies=%v, writes=%d,%d",
+			err, f.applies, len(first.native.writes), len(other.native.writes))
 	}
 }
 
@@ -310,13 +341,13 @@ func (f *humanResampleFixture) ReadApplied(ctx context.Context, key ProjectionKe
 	return f.subjects[key.SubjectID].journal.ReadApplied(ctx, key)
 }
 
-func (f *humanResampleFixture) Apply(ctx context.Context, key ProjectionKey, digest string, mutate func(context.Context) (string, error)) (Revision, error) {
+func (f *humanResampleFixture) Apply(ctx context.Context, key ProjectionKey, digest string, check func(context.Context) bool, mutate func(context.Context) (string, error)) (Revision, error) {
 	f.checkContext(ctx)
 	f.applies = append(f.applies, key.SubjectID)
 	if f.beforeApply != nil {
 		f.beforeApply(key)
 	}
-	return f.subjects[key.SubjectID].journal.Apply(ctx, key, digest, mutate)
+	return f.subjects[key.SubjectID].journal.Apply(ctx, key, digest, check, mutate)
 }
 
 func (*humanResampleFixture) VerifyProfile(context.Context) error                         { return nil }

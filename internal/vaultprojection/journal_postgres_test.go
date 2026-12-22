@@ -19,6 +19,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/testpostgres"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 )
 
 func TestPostgresProjectionJournalOpenError(t *testing.T) {
@@ -66,12 +67,13 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		return ProjectionKey{InstallationID: "install", ProfileDigest: journalTestDigest("a"), SubjectID: subject}
 	}
 	initial, desired := journalTestDigest("b"), journalTestDigest("c")
+	checked := func(context.Context) bool { return true }
 	callback := func(digest string) func(context.Context) (string, error) {
 		return func(context.Context) (string, error) { return digest, nil }
 	}
 	apply := func(t *testing.T, journal *PostgresJournal, key ProjectionKey, digest string, expected int64) {
 		t.Helper()
-		got, err := journal.Apply(t.Context(), key, digest, callback(digest))
+		got, err := journal.Apply(t.Context(), key, digest, checked, callback(digest))
 		if err != nil || got != (Revision{Number: expected, Digest: digest}) {
 			t.Fatalf("apply projection: %+v, %v", got, err)
 		}
@@ -85,7 +87,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 	}
 	assertPending := func(t *testing.T, journal *PostgresJournal, key ProjectionKey) {
 		t.Helper()
-		got, err := journal.Apply(t.Context(), key, desired, func(context.Context) (string, error) {
+		got, err := journal.Apply(t.Context(), key, desired, checked, func(context.Context) (string, error) {
 			t.Fatal("another application entered a pending subject")
 			return "", nil
 		})
@@ -111,7 +113,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		}()
 		before := wal.confirmations.Load()
 		go func() {
-			revision, err := first.Apply(t.Context(), key, desired, func(context.Context) (string, error) {
+			revision, err := first.Apply(t.Context(), key, desired, checked, func(context.Context) (string, error) {
 				entered <- wal.confirmations.Load()
 				<-release
 				return desired, nil
@@ -120,8 +122,8 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		}()
 		select {
 		case confirmations := <-entered:
-			if confirmations != before+1 {
-				t.Fatal("callback started without confirmation of its pending revision")
+			if confirmations != before+2 {
+				t.Fatal("callback started without confirmation of reservation and dispatch")
 			}
 		case result := <-completed:
 			t.Fatalf("application did not enter the callback: %+v", result)
@@ -152,7 +154,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		key := key("user:pending-unconfirmed")
 		wal.reject.Store(true)
 		defer wal.reject.Store(false)
-		got, err := first.Apply(t.Context(), key, initial, func(context.Context) (string, error) {
+		got, err := first.Apply(t.Context(), key, initial, checked, func(context.Context) (string, error) {
 			t.Fatal("unconfirmed pending revision authorized a native mutation")
 			return "", nil
 		})
@@ -161,14 +163,407 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		}
 		readClosed(t, key, ErrProjectionUnavailable)
 		wal.reject.Store(false)
-		assertPending(t, second, key)
 		readClosed(t, key, ErrProjectionPending)
+		apply(t, openWriter(t), key, initial, 1)
+	})
+
+	t.Run("restart_rechecks_identity_before_applying", func(t *testing.T) {
+		key, _, native, source, original := projectionFixture(t)
+		source.rules = []vaultgrant.ACLProfile{{Path: firstRulePath, Capability: "read"}}
+		_, desired, err := original.compileDesired(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := uuid.New()
+		previous := openWriter(t)
+		reserved, err := previous.ReserveProjection(t.Context(), key, desired.digest, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readClosed(t, key, ErrProjectionPending)
+		restarted, err := NewReconciler(original.reader.config, openWriter(t), native, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subject := native.subject
+		native.subject.EntityID = "another-subject"
+		got, err := restarted.Reconcile(t.Context(), key)
+		if got != (Revision{}) || !errors.Is(err, ErrProjectionUnchanged) || len(native.writes) != 0 {
+			t.Fatalf("replacement controller admitted another subject: %+v, %v, writes=%d", got, err, len(native.writes))
+		}
+		readClosed(t, key, ErrProjectionNotReady)
+		if err := previous.StartProjection(t.Context(), key, reserved, id); !errors.Is(err, ErrProjectionPending) {
+			t.Fatalf("the former controller started a closed revision: %v", err)
+		}
+		native.subject = subject
+		got, err = restarted.Reconcile(t.Context(), key)
+		want := Revision{Number: reserved.Number + 1, Digest: reserved.Digest}
+		if got != want || err != nil || len(native.writes) != 1 {
+			t.Fatalf("replacement did not apply the authorized policy: %+v, %v, writes=%d", got, err, len(native.writes))
+		}
+		if repeat, err := restarted.Reconcile(t.Context(), key); repeat != want || err != nil || len(native.writes) != 1 {
+			t.Fatalf("repeat projected a second native effect: %+v, %v, writes=%d", repeat, err, len(native.writes))
+		}
+	})
+
+	t.Run("restart_applies_the_original_revision_and_never_repeats_an_uncertain_write", func(t *testing.T) {
+		for _, lostWrite := range []bool{false, true} {
+			key, _, native, source, original := projectionFixture(t)
+			key.SubjectID = "user:restart-before-native-write"
+			if lostWrite {
+				key.SubjectID = "user:lost-after-native-write"
+			}
+			source.key = key
+			native.subject.EffectivePolicies = []string{PolicyName(key)}
+			source.rules = []vaultgrant.ACLProfile{{Path: firstRulePath, Capability: "read"}}
+			_, desired, err := original.compileDesired(t.Context(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := uuid.New()
+			reserved, err := first.ReserveProjection(t.Context(), key, desired.digest, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := NewReconciler(original.reader.config, openWriter(t), native, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source.err = ErrProjectionUnavailable
+			if got, err := restarted.Reconcile(t.Context(), key); got != (Revision{}) ||
+				!errors.Is(err, ErrProjectionUnavailable) || len(native.writes) != 0 {
+				t.Fatalf("unavailable authorization returned %+v, %v, writes=%d", got, err, len(native.writes))
+			}
+			readClosed(t, key, ErrProjectionPending)
+			source.err = nil
+			native.failWrite = lostWrite
+			var wantErr error
+			want := reserved
+			if lostWrite {
+				want, wantErr = Revision{}, ErrProjectionUnavailable
+			}
+			if got, err := restarted.Reconcile(t.Context(), key); got != want || !errors.Is(err, wantErr) || len(native.writes) != 1 {
+				t.Fatalf("lost_write=%v restart = %+v, %v, writes=%d", lostWrite, got, err, len(native.writes))
+			}
+			native.failWrite = false
+			if lostWrite {
+				wantErr = ErrProjectionPending
+				readClosed(t, key, ErrProjectionPending)
+			}
+			repeated, err := NewReconciler(original.reader.config, openWriter(t), native, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := repeated.Reconcile(t.Context(), key); got != want || !errors.Is(err, wantErr) || len(native.writes) != 1 {
+				t.Fatalf("lost_write=%v repeat = %+v, %v, writes=%d", lostWrite, got, err, len(native.writes))
+			}
+		}
+	})
+
+	t.Run("control_does_not_grant_dispatch_on_the_legacy_request", func(t *testing.T) {
+		key := key("user:acl-control")
+		control := Control{InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest, Journal: first}
+		command := journalCommand{Key: key, Digest: desired, Attempt: uuid.NewString()}
+		if got, err := control.journal(t.Context(), ReservePath, command); got != (journalReply{}) ||
+			!errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("legacy command returned %+v, %v", got, err)
+		}
+		readClosed(t, key, ErrProjectionNotReady)
+		command.State = "reserve"
+		reserved, err := control.journal(t.Context(), ReservePath, command)
+		if reserved != (journalReply{State: "confirmed", Revision: Revision{Number: 1, Digest: desired}}) || err != nil {
+			t.Fatalf("reservation returned %+v, %v", reserved, err)
+		}
+		readClosed(t, key, ErrProjectionPending)
+		command.Number, command.State = reserved.Revision.Number, "applied"
+		if _, err := control.journal(t.Context(), SettlePath, command); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("unstarted command settled: %v", err)
+		}
+		command.State = "start"
+		if got, err := control.journal(t.Context(), ReservePath, command); got != reserved || err != nil {
+			t.Fatalf("dispatch returned %+v, %v", got, err)
+		}
+		command.State = "applied"
+		if got, err := control.journal(t.Context(), SettlePath, command); got != reserved || err != nil {
+			t.Fatalf("settlement returned %+v, %v", got, err)
+		}
+	})
+
+	t.Run("reservation_can_be_replaced_before_dispatch", func(t *testing.T) {
+		key := key("user:replacement")
+		previous, next := uuid.New(), uuid.New()
+		firstRevision, err := first.ReserveProjection(t.Context(), key, initial, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement, err := second.ReserveProjection(t.Context(), key, initial, next)
+		if replacement != firstRevision || err != nil {
+			t.Fatalf("same digest did not resume the exact reservation: %+v, %v", replacement, err)
+		}
+		if err := first.StartProjection(t.Context(), key, firstRevision, previous); !errors.Is(err, ErrProjectionPending) {
+			t.Fatalf("superseded reservation started: %v", err)
+		}
+		readClosed(t, key, ErrProjectionPending)
+		apply(t, openWriter(t), key, desired, firstRevision.Number+1)
+		if err := second.StartProjection(t.Context(), key, replacement, next); !errors.Is(err, ErrProjectionPending) {
+			t.Fatalf("obsolete desired revision started: %v", err)
+		}
+		var previousState string
+		if err := admin.QueryRow(t.Context(), `SELECT state FROM iori_vault_projection.revisions
+			WHERE subject_id = $1 AND revision = $2`, key.SubjectID, firstRevision.Number).Scan(&previousState); err != nil || previousState != "disabled" {
+			t.Fatalf("previous reservation history = %q, %v", previousState, err)
+		}
+	})
+
+	t.Run("concurrent_takeover_and_start_authorize_one_dispatch", func(t *testing.T) {
+		key := key("user:concurrent-start")
+		oldID, newID := uuid.New(), uuid.New()
+		pending, err := first.ReserveProjection(t.Context(), key, desired, oldID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		go func() {
+			<-start
+			results <- first.StartProjection(t.Context(), key, pending, oldID)
+		}()
+		go func() {
+			<-start
+			reserved, err := second.ReserveProjection(t.Context(), key, desired, newID)
+			if err == nil {
+				err = second.StartProjection(t.Context(), key, reserved, newID)
+			}
+			results <- err
+		}()
+		close(start)
+		firstResult, secondResult := <-results, <-results
+		if !((firstResult == nil && errors.Is(secondResult, ErrProjectionPending)) ||
+			(secondResult == nil && errors.Is(firstResult, ErrProjectionPending))) {
+			t.Fatalf("concurrent dispatches = %v and %v, want one permission", firstResult, secondResult)
+		}
+		readClosed(t, key, ErrProjectionPending)
+	})
+
+	t.Run("older_pending_rows_stay_closed", func(t *testing.T) {
+		key := key("user:legacy")
+		execJournalSQL(t, admin, `INSERT INTO iori_vault_projection.revisions
+			(installation_id, profile_digest, subject_id, revision, projection_digest, attempt_id, state)
+			VALUES ($1, $2, $3, 1, $4, $5, 'pending')`, key.InstallationID, key.ProfileDigest, key.SubjectID, desired, uuid.New())
+		readClosed(t, key, ErrProjectionPending)
+		assertPending(t, first, key)
+	})
+
+	t.Run("unconfirmed_start_cancels_only_the_unused_attempt", func(t *testing.T) {
+		key := key("user:start-unconfirmed")
+		defer wal.reject.Store(false)
+		journal := &unconfirmedStartJournal{ApplicationJournal: first, wal: wal}
+		got, err := first.unused.applyReserved(t.Context(), journal, key, desired, checked, func(context.Context) (string, error) {
+			t.Fatal("unconfirmed dispatch authorized a native mutation")
+			return "", nil
+		})
+		if got != (Revision{}) || !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("unconfirmed dispatch returned a result: %+v, %v", got, err)
+		}
+		wal.reject.Store(false)
+		readClosed(t, key, ErrProjectionNotReady)
+		apply(t, openWriter(t), key, desired, 2)
+	})
+
+	t.Run("restart_during_authorization_fences_old_dispatch_and_cancellation", func(t *testing.T) {
+		key := key("user:recheck")
+		for _, allowed := range []bool{false, true} {
+			var replacement Revision
+			nextID := uuid.New()
+			check := func(ctx context.Context) bool {
+				var err error
+				replacement, err = second.ReserveProjection(ctx, key, desired, nextID)
+				if err != nil {
+					t.Fatalf("reservation was locked while checking IAM: %v", err)
+				}
+				return allowed
+			}
+			got, err := first.Apply(t.Context(), key, desired, check, func(context.Context) (string, error) {
+				t.Fatal("superseded attempt executed a native mutation")
+				return "", nil
+			})
+			expected := errReservationConflict
+			if allowed {
+				expected = ErrProjectionPending
+			}
+			if got != (Revision{}) || err != expected {
+				t.Fatalf("superseded attempt returned %+v, %v", got, err)
+			}
+			readClosed(t, key, ErrProjectionPending)
+			if err := second.StartProjection(t.Context(), key, replacement, nextID); err != nil {
+				t.Fatalf("former owner cancelled the replacement: %v", err)
+			}
+			if err := second.SettleProjection(t.Context(), key, replacement, nextID, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("revocation_during_start_prevents_native_write", func(t *testing.T) {
+		for _, changeIdentity := range []bool{false, true} {
+			key, _, native, source, original := projectionFixture(t)
+			key.SubjectID = "user:revoked-during-start"
+			if changeIdentity {
+				key.SubjectID = "user:rebound-during-start"
+			}
+			source.key = key
+			source.rules = []vaultgrant.ACLProfile{{Path: firstRulePath, Capability: "read"}}
+			native.subject.EffectivePolicies = []string{PolicyName(key)}
+			started := false
+			writer := &afterStartJournal{ApplicationJournal: first, after: func() {
+				started = true
+				if changeIdentity {
+					native.subject.EntityID = "replacement"
+				} else {
+					source.rules = nil
+				}
+			}}
+			reconciler, err := NewReconciler(original.reader.config, writer, native, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := reconciler.Reconcile(t.Context(), key)
+			if !started || got != (Revision{}) || !errors.Is(err, ErrProjectionUnchanged) || len(native.writes) != 0 {
+				t.Fatalf("started=%v, changed identity=%v, revision=%+v, err=%v, writes=%d", started, changeIdentity, got, err, len(native.writes))
+			}
+			readClosed(t, key, ErrProjectionNotReady)
+		}
+	})
+
+	t.Run("cancel_before_start_rejects_delayed_dispatch", func(t *testing.T) {
+		key := key("user:cancel-start")
+		nonce := uuid.New()
+		id := digestUUID(nonce[:])
+		revision, err := first.ReserveProjection(t.Context(), key, desired, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		control := Control{InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest, Journal: first}
+		command := journalCommand{Key: key, Number: revision.Number, Digest: revision.Digest, CancelNonce: id.String(), State: "cancel"}
+		// A normal reserve or start call never carries the cancellation nonce.
+		if result, err := control.journal(t.Context(), SettlePath, command); err != nil || result != (journalReply{State: "conflict"}) {
+			t.Fatalf("public handle cancelled an operation: %+v, %v", result, err)
+		}
+		command.CancelNonce = nonce.String()
+		if _, err := control.journal(t.Context(), ReservePath, command); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("cancellation accepted on reservation path: %v", err)
+		}
+		command.Attempt = id.String()
+		if _, err := control.journal(t.Context(), SettlePath, command); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("mixed cancellation and settlement accepted: %v", err)
+		}
+		command.Attempt = ""
+		readClosed(t, key, ErrProjectionPending)
+		for range 2 {
+			if result, err := control.journal(t.Context(), SettlePath, command); err != nil || result != (journalReply{State: "confirmed", Revision: revision}) {
+				t.Fatalf("cancellation did not converge: %+v, %v", result, err)
+			}
+		}
+		if err := first.StartProjection(t.Context(), key, revision, id); !errors.Is(err, ErrProjectionPending) {
+			t.Fatalf("delayed start escaped cancellation: %v", err)
+		}
+		readClosed(t, key, ErrProjectionNotReady)
+		apply(t, openWriter(t), key, desired, 2)
+		if err := second.cancelUnused(t.Context(), key, revision, nonce); err != errReservationConflict {
+			t.Fatalf("old cancellation accepted for a newer head: %v", err)
+		}
+	})
+
+	t.Run("WAL_generation_changes_after_start_commit_before_confirm", func(t *testing.T) {
+		key := key("user:confirm-after-failover")
+		generation := wal.generation.Load()
+		result, err := first.Apply(t.Context(), key, desired, func(context.Context) bool {
+			wal.advanceOnConfirm.Store(true)
+			return true
+		}, func(context.Context) (string, error) {
+			t.Fatal("unconfirmed start invoked OpenBao after WAL failover")
+			return "", nil
+		})
+		if err != ErrProjectionUnavailable || result != (Revision{}) || wal.generation.Load() != generation+1 {
+			t.Fatalf("unexpected effect on failover: %+v, %v, generation %d", result, err, wal.generation.Load())
+		}
+		var started bool
+		var state string
+		if err := admin.QueryRow(t.Context(), `SELECT effect_started, state FROM iori_vault_projection.revisions
+			WHERE subject_id = $1 AND revision = 1`, key.SubjectID).Scan(&started, &state); err != nil || !started || state != "disabled" {
+			t.Fatalf("unconfirmed committed start: started=%v state=%s err=%v", started, state, err)
+		}
+		readClosed(t, key, ErrProjectionNotReady)
+		apply(t, openWriter(t), key, desired, 2)
+	})
+
+	t.Run("next_pass_retries_only_an_undispatched_attempt_after_WAL_recovers", func(t *testing.T) {
+		subject := key("user:primary-outage")
+		defer wal.unavailable.Store(false)
+		never := func(context.Context) (string, error) {
+			t.Fatal("native write during a primary outage")
+			return "", nil
+		}
+		got, err := first.Apply(t.Context(), subject, desired, func(context.Context) bool {
+			wal.losePrimaryOnConfirm.Store(true)
+			return true
+		}, never)
+		if got != (Revision{}) || err != ErrProjectionUnavailable || !wal.unavailable.Load() {
+			t.Fatalf("start did not lose its approval: %+v, %v", got, err)
+		}
+		if _, err := first.Apply(t.Context(), subject, desired, checked, never); err != ErrProjectionUnavailable {
+			t.Fatalf("controller discarded unresolved cleanup while WAL unavailable: %v", err)
+		}
+		wal.unavailable.Store(false)
+		readClosed(t, subject, ErrProjectionPending)
+		assertPending(t, second, subject)
+		apply(t, first, key("user:independent"), desired, 1)
+		readClosed(t, subject, ErrProjectionPending)
+		// The fresh desired state changed during the outage. Reconcile
+		// it on a new revision after closing the unused start.
+		apply(t, first, subject, initial, 2)
+		if len(first.unused.pending[subject]) != 0 {
+			t.Fatal("retained cancellation after recovery")
+		}
+	})
+
+	t.Run("only_the_original_writer_can_cancel_after_a_WAL_change", func(t *testing.T) {
+		other := writerConfig.Copy()
+		other.ConnConfig.User = "iori_vault_projection_other"
+		foreign, err := OpenPostgresJournal(t.Context(), other, wal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer foreign.Close()
+		if first.writer.DatabaseOID == 0 || first.writer.LoginOID == 0 || first.writer != second.writer ||
+			foreign.writer.DatabaseOID != first.writer.DatabaseOID || foreign.writer.LoginOID == first.writer.LoginOID {
+			t.Fatalf("writer scope was not taken from PostgreSQL: %+v, %+v, %+v", first.writer, second.writer, foreign.writer)
+		}
+		key := key("user:writer-scope")
+		nonce := uuid.New()
+		id := digestUUID(nonce[:])
+		revision, err := first.ReserveProjection(t.Context(), key, desired, id)
+		if err != nil || first.StartProjection(t.Context(), key, revision, id) != nil {
+			t.Fatalf("cannot establish the original attempt: %v", err)
+		}
+		if err := foreign.SettleProjection(t.Context(), key, revision, id, true); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("different writer published the result: %v", err)
+		}
+		wal.generation.Add(1)
+		if err := foreign.cancelUnused(t.Context(), key, revision, nonce); err != errReservationConflict {
+			t.Fatalf("different writer cancelled an attempt: %v", err)
+		}
+		readClosed(t, key, ErrProjectionPending)
+		if err := second.cancelUnused(t.Context(), key, revision, nonce); err != nil {
+			t.Fatalf("another API replica could not cancel the unused attempt: %v", err)
+		}
+		readClosed(t, key, ErrProjectionNotReady)
 	})
 
 	t.Run("lost_applied_confirmation_requires_a_new_WAL_read", func(t *testing.T) {
 		key := key("user:applied-unconfirmed")
 		defer wal.reject.Store(false)
-		got, err := first.Apply(t.Context(), key, desired, func(context.Context) (string, error) {
+		got, err := first.Apply(t.Context(), key, desired, checked, func(context.Context) (string, error) {
 			wal.reject.Store(true)
 			return desired, nil
 		})
@@ -193,7 +588,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		} {
 			key := key("user:" + tc.name)
 			apply(t, first, key, initial, 1)
-			got, err := first.Apply(t.Context(), key, desired, tc.reconcile)
+			got, err := first.Apply(t.Context(), key, desired, checked, tc.reconcile)
 			if got != (Revision{}) || err != ErrProjectionUnavailable {
 				t.Fatalf("%s application surfaced an uncertain outcome: %+v, %v", tc.name, got, err)
 			}
@@ -208,7 +603,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		apply(t, first, key, initial, 1)
 		for _, outcome := range []error{ErrProjectionUnchanged, ErrProjectionSettledWithoutProof} {
 			ctx, cancel := context.WithCancel(t.Context())
-			got, err := second.Apply(ctx, key, desired, func(context.Context) (string, error) {
+			got, err := second.Apply(ctx, key, desired, checked, func(context.Context) (string, error) {
 				cancel()
 				return "", outcome
 			})
@@ -244,12 +639,21 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		if err := second.SettleProjection(t.Context(), key, app, uuid.New(), true); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("forged application handle settled a revision: %v", err)
 		}
+		if err := second.SettleProjection(t.Context(), key, app, id, true); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("reservation settled without a confirmed dispatch: %v", err)
+		}
 		wrong := app
 		wrong.Digest = initial
 		if err := second.SettleProjection(t.Context(), key, wrong, id, true); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("application handle changed the digest: %v", err)
 		}
 		readClosed(t, key, ErrProjectionPending)
+		if err := first.StartProjection(t.Context(), key, app, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := second.StartProjection(t.Context(), key, app, id); err != nil {
+			t.Fatalf("lost dispatch acknowledgement: %v", err)
+		}
 		wal.generation.Add(1)
 		if err := second.SettleProjection(t.Context(), key, app, id, true); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatal("changed WAL writer approved an earlier attempt")
@@ -350,7 +754,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		}
 		execJournalSQL(t, admin, "ALTER TABLE iori_vault_projection.revisions SET UNLOGGED")
 		key := key("user:unlogged")
-		if _, err := first.Apply(t.Context(), key, desired, callback(desired)); !errors.Is(err, ErrProjectionUnavailable) {
+		if _, err := first.Apply(t.Context(), key, desired, checked, callback(desired)); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatal("connection already in the pool accepted an unlogged journal")
 		}
 		if databaseOID, loginOID, err := wal.publishReaderGrants(t.Context(), observer); err == nil || databaseOID != 0 || loginOID != 0 {
@@ -360,11 +764,42 @@ func TestPostgresProjectionJournal(t *testing.T) {
 	})
 }
 
+type afterStartJournal struct {
+	ApplicationJournal
+	unused reservationCancellations
+	after  func()
+}
+
+func (j *afterStartJournal) Apply(ctx context.Context, key ProjectionKey, digest string, check func(context.Context) bool, mutate func(context.Context) (string, error)) (Revision, error) {
+	return j.unused.applyReserved(ctx, j, key, digest, check, mutate)
+}
+
+func (j *afterStartJournal) StartProjection(ctx context.Context, key ProjectionKey, revision Revision, id uuid.UUID) error {
+	if err := j.ApplicationJournal.StartProjection(ctx, key, revision, id); err != nil {
+		return err
+	}
+	j.after()
+	return nil
+}
+
+type unconfirmedStartJournal struct {
+	ApplicationJournal
+	wal *journalTestWAL
+}
+
+func (j *unconfirmedStartJournal) StartProjection(ctx context.Context, key ProjectionKey, revision Revision, id uuid.UUID) error {
+	j.wal.reject.Store(true)
+	return j.ApplicationJournal.StartProjection(ctx, key, revision, id)
+}
+
 type journalTestWAL struct {
-	generation    atomic.Uint64
-	confirmations atomic.Uint64
-	reject        atomic.Bool
-	readerGrants  atomic.Pointer[journalReaderGrants]
+	generation           atomic.Uint64
+	advanceOnConfirm     atomic.Bool
+	losePrimaryOnConfirm atomic.Bool
+	unavailable          atomic.Bool
+	confirmations        atomic.Uint64
+	reject               atomic.Bool
+	readerGrants         atomic.Pointer[journalReaderGrants]
 }
 
 type journalReaderGrants struct {
@@ -408,6 +843,9 @@ func (w journalReaderWAL) Confirm(ctx context.Context, approval store.WALApprova
 }
 
 func (w *journalTestWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	if w.unavailable.Load() {
+		return store.WALApproval{}, store.ErrWALAuthorityUnavailable
+	}
 	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
 		return store.WALApproval{}, errors.New("unexpected PostgreSQL fixture")
 	}
@@ -415,6 +853,13 @@ func (w *journalTestWAL) Open(_ context.Context, primary store.Primary) (store.W
 }
 
 func (w *journalTestWAL) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if w.losePrimaryOnConfirm.Swap(false) {
+		w.unavailable.Store(true)
+		w.generation.Add(1)
+	}
+	if w.advanceOnConfirm.Swap(false) {
+		w.generation.Add(1)
+	}
 	if w.reject.Load() || approval.Primary != boundary.Primary || boundary.InsertLSN == "" || approval.Generation != w.generation.Load() {
 		return errors.New("test WAL confirmation unavailable")
 	}
@@ -495,6 +940,7 @@ func projectionJournalFixture(t *testing.T) (admin, observer *pgxpool.Pool, writ
 		"CREATE ROLE iori_vault_projection_runtime NOLOGIN",
 		"CREATE ROLE iori_vault_projection_reader NOLOGIN",
 		"CREATE ROLE iori_vault_projection_reconcile LOGIN IN ROLE iori_vault_projection_runtime",
+		"CREATE ROLE iori_vault_projection_other LOGIN IN ROLE iori_vault_projection_runtime",
 		"CREATE ROLE iori_vault_projection_proof LOGIN IN ROLE iori_vault_projection_reader",
 		"CREATE ROLE iori_wal_observer LOGIN NOINHERIT",
 		"CREATE DATABASE " + database,
@@ -502,7 +948,7 @@ func projectionJournalFixture(t *testing.T) (admin, observer *pgxpool.Pool, writ
 		execJournalSQL(t, cluster, query)
 	}
 	testpostgres.CleanupRoles(t, cluster, database,
-		[]string{"iori_vault_projection_reconcile", "iori_vault_projection_proof", "iori_wal_observer"},
+		[]string{"iori_vault_projection_reconcile", "iori_vault_projection_other", "iori_vault_projection_proof", "iori_wal_observer"},
 		[]string{"iori_vault_projection_runtime", "iori_vault_projection_reader"})
 	admin = open(parse("iori_dl01_admin", database))
 	migration, err := os.ReadFile("../../deploy/postgresql/20261207030000_vault_projection_journal.sql")

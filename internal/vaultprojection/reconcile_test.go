@@ -610,12 +610,18 @@ func (j *reconcileTestJournal) ReadApplied(context.Context, ProjectionKey) (Revi
 	return j.revision, nil
 }
 
-func (j *reconcileTestJournal) Apply(ctx context.Context, _ ProjectionKey, expected string, apply func(context.Context) (string, error)) (Revision, error) {
+func (j *reconcileTestJournal) Apply(ctx context.Context, _ ProjectionKey, expected string, check func(context.Context) bool, apply func(context.Context) (string, error)) (Revision, error) {
 	if j.pending {
 		return Revision{}, ErrProjectionPending
 	}
 	j.pending = true
-	actual, err := apply(ctx)
+	var actual string
+	var err error
+	if check(ctx) {
+		actual, err = apply(ctx)
+	} else {
+		err = ErrProjectionUnchanged
+	}
 	switch err {
 	case ErrProjectionUnchanged, ErrProjectionSettledWithoutProof:
 		if j.settlementErr != nil {

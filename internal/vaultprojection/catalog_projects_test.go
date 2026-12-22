@@ -75,7 +75,9 @@ func TestProjectCatalogReconcilesNewEnvironmentsAndRemovesObsoleteRules(t *testi
 		t.Fatalf("initial empty Project did not apply an empty policy: %+v, %v, %s", rev, err, native.policy)
 	}
 	environments = append(environments, environment, second)
-	if rev, err := reconciler.Reconcile(t.Context(), key); err != nil || rev.Number != 2 || candidateChecks != 15 ||
+	// Five candidates at discovery, under the reservation, after the WAL
+	// start confirmation and before publication.
+	if rev, err := reconciler.Reconcile(t.Context(), key); err != nil || rev.Number != 2 || candidateChecks != 4*5 ||
 		!strings.Contains(native.policy, "/"+environment.EnvironmentID+"/config/icf-0123456789abcdefg/1") ||
 		!strings.Contains(native.policy, "/"+second.EnvironmentID+"/secret/ise-0123456789abcdefg/3") {
 		t.Fatalf("new environments didn't receive their exact rules: %+v, %v, checks=%d, %s", rev, err, candidateChecks, native.policy)
