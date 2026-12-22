@@ -1,0 +1,179 @@
+{
+  "scope": "engineering-verification",
+  "date": "2026-12-22",
+  "productionReady": false,
+  "source": "37b26b47fb8ed947e9c7fec5759a888548a01d8b",
+  "tree": "51263f267fcf32a38cad926a819b34eb83bb5f3d",
+  "publication": "759d86065ae4cccef48629ab5cd77e74a2fce8dc",
+  "packageVersion": 85,
+  "platform": {
+    "architecture": "amd64",
+    "os": "linux"
+  },
+  "goVersion": "go1.26.12",
+  "archive": {
+    "sha256": "9371693b7215b8ada764c0cf8d665914c2b1269e1cf1001a2bc57d32bc697533",
+    "bytes": 290006101,
+    "localRebuilds": 2,
+    "components": 18,
+    "hashedFiles": 568,
+    "ociLayouts": 15
+  },
+  "sbom": {
+    "sha256": "9c7de5652d06b7085dad41855762bc2072e87b23bf394ebfba4753ed2110a6e6",
+    "format": "SPDX",
+    "documents": 18,
+    "localRebuilds": 2
+  },
+  "runbook": {
+    "path": "docs/deployment/openbao-kind-v85.md",
+    "sha256": "1bf63ff77c14a8733a2eef2538c870c4a6acedc9c40c50f28e3aeb5e9dbd88f9",
+    "helmInstallsChecked": 11
+  },
+  "charts": [
+    {
+      "release": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "archive": "iori-cert-manager-0.2.0.tgz",
+      "sha256": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f"
+    },
+    {
+      "release": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "archive": "iori-trust-manager-0.2.0.tgz",
+      "sha256": "f1c8761105499ce91bab5319032f752853fa4114ccb4a5d16da6f8354c5838f2"
+    },
+    {
+      "release": "openbao",
+      "namespace": "prt-openbao",
+      "archive": "iori-openbao-0.2.0.tgz",
+      "sha256": "67f2ece7005779835fa67a65612a5f6ec2aa8f4a15349d5669570613e16afff5"
+    },
+    {
+      "release": "cnpg",
+      "namespace": "prt-cnpg",
+      "archive": "iori-cnpg-0.2.0.tgz",
+      "sha256": "2b8dc6a538e943621bc27a76e07fead24b109e10a2b4a516f3c9774986101476"
+    },
+    {
+      "release": "zot",
+      "namespace": "prt-zot",
+      "archive": "iori-zot-0.2.0.tgz",
+      "sha256": "a13223f04b158758d2ea61fa15e863252df32f357a38d6e303ac1373ccbdae34"
+    },
+    {
+      "release": "envoy",
+      "namespace": "prt-envoy",
+      "archive": "iori-envoy-0.2.0.tgz",
+      "sha256": "084936e743856122917abb4372218cdc26e60c05d8eea7bcbde9a68b21af4e10"
+    },
+    {
+      "release": "iori-observability",
+      "namespace": "prt-observability",
+      "archive": "iori-observability-0.2.0.tgz",
+      "sha256": "abea2bb51b17eeff0899eff8e5edf9203342427d079759807b2432c7160ccdcc"
+    },
+    {
+      "release": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "archive": "iori-kyverno-0.2.0.tgz",
+      "sha256": "0dd4dac865401c98b43af03ba5018933d3a69d21310df6ff827fad1674873260"
+    },
+    {
+      "release": "kaname",
+      "namespace": "prt-kaname",
+      "archive": "iori-kaname-0.2.0.tgz",
+      "sha256": "add9de82160d20ad091d3937b7da43856170ab662666a34a5d8d274123ac5797"
+    },
+    {
+      "release": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "archive": "iori-oci-publish-0.2.0.tgz",
+      "sha256": "47b8bcf3f365d1db0b27ebb7969b2c35cc3a50a28913885cc3743ac5b3214a27"
+    },
+    {
+      "release": "iori",
+      "namespace": "prt-iori",
+      "archive": "iori-0.2.0.tgz",
+      "sha256": "bd328ce4a11296293018dd9603ca1665414b3af7d27dca6c026de571022a581d"
+    }
+  ],
+  "dockerHubTag": "37b26b47fb8ed947e9c7fec5759a888548a01d8b",
+  "expectedDockerHubDigests": {
+    "iori-adapter": "sha256:6a2dbaf982bde58515bcdc35a06849693a9531e289fa3cd6795d4a12f76b5f0f",
+    "iori-admin": "sha256:0915f4346529cabcd5c46035d567a0304dbf70042818c79b48902abf956c412b",
+    "iori-api": "sha256:cf44d69d93441ca02be335d78cb16b53155fde95e91f9385be89abd4e4cd59c6",
+    "iori-controller": "sha256:f4b3a24b321413ad1cfa1d0f3cc935a379459621e0ca63a00fbf0ec51b8e0a46",
+    "iori-launch-init": "sha256:45d936cc71ded2a87cc1a8d338047c78417afca0c8e1acfc2d2fd75fe2af57aa",
+    "iori-notes": "sha256:5cf3e2aa51e0d2b4c7d18dc772dcf34c34858631658e958000af6dbc15018a9c",
+    "iori-vault-projection-owner": "sha256:d976f464657dfa1142e824c06165b3812647135f6fb87f03dec97644f8ee3dbf",
+    "iori-wal-owner": "sha256:9c655254dfcb83374a8ba863f2fb195854ebb7f9889200511714ce59c8a216b0"
+  },
+  "localChecks": {
+    "goRace": {
+      "topLevelPassed": 3680,
+      "topLevelSkipped": 235,
+      "testPackages": 126,
+      "packagesWithoutTests": 21,
+      "supplementalPasses": 223,
+      "pending": 12,
+      "matrix": "go-replays.tsv",
+      "matrixSHA256": "cfbfd55c410213c35dea1ee5a5c3ef279689424dc767f70a604f34b1dbd92e25",
+      "scope": "The full race run used the clean source. Supplemental runs include local servers, rendered profiles and isolated fixtures. They are not one clean stand run."
+    },
+    "helmNamespaceTests": 66,
+    "releaseToolTests": 432,
+    "kindAndPKIToolTests": 373,
+    "platformTests": 10,
+    "kanameBuildInputTests": 12,
+    "browserHandlerTests": 11,
+    "postgresql18": {
+      "publicSuitePassed": 82,
+      "orderSuitePassed": 33,
+      "installedControllerGrants": "pccharts3.log:test_iori_order_sql_on_postgres",
+      "jsonb": "The supplemental CNPG JSONB check ran with fsync disabled on a temporary instance. It gives no durability evidence."
+    },
+    "kanameReader": {
+      "postgresql": "16.16",
+      "steps": 16,
+      "source": "scripts/test-kind-kaname-model.py"
+    },
+    "notes": "The packaged example migrated and exercised HTTP handlers with PostgreSQL over TLS. No external HTTPS request to Notes.",
+    "portal": "Compiled CLI login and listing used the portal and a test IAM backend.",
+    "nativeServices": [
+      "OpenBao 2.7.3",
+      "PostgreSQL 18.6",
+      "VictoriaLogs",
+      "VictoriaMetrics",
+      "Zot 2.1.24 with Cosign 3.1.6",
+      "Envoy 1.40.2",
+      "etcd"
+    ],
+    "cliHelp": {
+      "supported": 35,
+      "unknownTopLevel": [
+        "create",
+        "events"
+      ],
+      "workingForms": [
+        "app create",
+        "env create",
+        "get events"
+      ]
+    },
+    "supplementalHarness": {
+      "commit": "685af39799c3554d9cc35ce5b659297b46220d18",
+      "migrationTests": 69,
+      "jobTests": 3,
+      "jobGoProfiles": 3,
+      "parallelVictoriaLogsRepetitions": 3,
+      "identityFixture": "The local Deployment join uses synthetic public metadata. It does not prove a deployed workload or live federation."
+    }
+  },
+  "outstanding": [
+    "Clean Kind installation and acceptance, 12 deferred Go tests and end-to-end user journeys",
+    "One system CA and Bundle, controller boundaries, private project PKI and public ACME",
+    "Owner usability review before O05 and peak tests",
+    "Recovery, production attestations, image and release signatures, owner signature and verification"
+  ]
+}

@@ -1,0 +1,99 @@
+{
+  "scope": "component-build-and-dockerhub-publication",
+  "runID": 51039872134,
+  "source": "37b26b47fb8ed947e9c7fec5759a888548a01d8b",
+  "tree": "51263f267fcf32a38cad926a819b34eb83bb5f3d",
+  "publication": "759d86065ae4cccef48629ab5cd77e74a2fce8dc",
+  "archiveSHA256": "9371693b7215b8ada764c0cf8d665914c2b1269e1cf1001a2bc57d32bc697533",
+  "publisherSHA256": "10f1d25dd74790bd176e495e197e6c512601489c5e66bdd5de00c04a24c48da5",
+  "jobs": [
+    {
+      "id": 157585041783,
+      "name": "Verify source and package",
+      "conclusion": "success",
+      "steps": [
+        [
+          "Restore the pinned Kaname module and check go.sum",
+          "success"
+        ],
+        [
+          "Verify generated API",
+          "success"
+        ],
+        [
+          "Vet Go packages",
+          "success"
+        ],
+        [
+          "Test Go packages with the race detector",
+          "success"
+        ],
+        [
+          "Test release component tooling",
+          "success"
+        ],
+        [
+          "Test pinned Kaname build inputs without a registry",
+          "success"
+        ],
+        [
+          "Verify reproducible component archives",
+          "success"
+        ],
+        [
+          "Upload verified component archive",
+          "skipped"
+        ]
+      ]
+    },
+    {
+      "id": 157605383107,
+      "name": "Publish eight verified Iori images including the launcher and Notes",
+      "conclusion": "success",
+      "steps": [
+        [
+          "Restore the pinned Kaname module and check go.sum",
+          "success"
+        ],
+        [
+          "Match the clean rebuild to both CI and the independent candidate archive",
+          "success"
+        ],
+        [
+          "Test the publisher offline and check all eight pinned layouts",
+          "success"
+        ],
+        [
+          "Verify regctl v0.12.0",
+          "success"
+        ],
+        [
+          "Copy the pinned manifests and verify Docker Hub by tag and digest",
+          "success"
+        ],
+        [
+          "Pull every image anonymously by digest and validate the complete OCI content",
+          "success"
+        ]
+      ]
+    }
+  ],
+  "anonymousReadback": {
+    "date": "2026-12-22",
+    "tag": "37b26b47fb8ed947e9c7fec5759a888548a01d8b",
+    "referenceChecks": [
+      "tag",
+      "digest"
+    ],
+    "manifests": [
+      "docker.io/prorobotech/iori-adapter@sha256:6a2dbaf982bde58515bcdc35a06849693a9531e289fa3cd6795d4a12f76b5f0f",
+      "docker.io/prorobotech/iori-admin@sha256:0915f4346529cabcd5c46035d567a0304dbf70042818c79b48902abf956c412b",
+      "docker.io/prorobotech/iori-api@sha256:cf44d69d93441ca02be335d78cb16b53155fde95e91f9385be89abd4e4cd59c6",
+      "docker.io/prorobotech/iori-controller@sha256:f4b3a24b321413ad1cfa1d0f3cc935a379459621e0ca63a00fbf0ec51b8e0a46",
+      "docker.io/prorobotech/iori-launch-init@sha256:45d936cc71ded2a87cc1a8d338047c78417afca0c8e1acfc2d2fd75fe2af57aa",
+      "docker.io/prorobotech/iori-notes@sha256:5cf3e2aa51e0d2b4c7d18dc772dcf34c34858631658e958000af6dbc15018a9c",
+      "docker.io/prorobotech/iori-vault-projection-owner@sha256:d976f464657dfa1142e824c06165b3812647135f6fb87f03dec97644f8ee3dbf",
+      "docker.io/prorobotech/iori-wal-owner@sha256:9c655254dfcb83374a8ba863f2fb195854ebb7f9889200511714ce59c8a216b0"
+    ]
+  }
+}
