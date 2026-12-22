@@ -351,17 +351,19 @@ V78_PLATFORM_ADDITIONS = (
 
 @cache
 def v82_inputs():
-    # Recover the original renderer and SQL contract from 7abd4aa6.
+    # Recover the renderer, SQL and both deployment and integration contracts from 7abd4aa6.
     previous = archived_inputs(82, {})
     previous[VAULT_PROJECTION_JOURNAL_SOURCE] = (SCRIPTS / "testdata/vault-projection-journal-v82.sql").read_bytes()
-    return checked_inputs(previous, "8ebda9a655fb470f34dea093ff9938b45b5e124e4b8608f9c92cdc99e646a6c0")
+    return checked_inputs(previous, "723fbab9df9ef142b41f87dbbb64ed64f2061ecc69e8dbe8c5f8257e17fba125")
 
 
 @cache
 def v81_inputs():
     # Recover the exact v81 inputs from 22eb40267ca5bba9680e97c2395d82e766cfd5b8.
     previous = archived_inputs(81, v82_inputs(), additions=(KANAME_ACL_AUTHORITY,))
-    return checked_inputs(previous, "fa8d79010e303198010315f7117a10c0b6304fe97eb421062287c31e076dad73")
+    # The D5 contract did not change between v81 and v82, so the v81
+    # patch omits it. Carry the verified v82 bytes into earlier releases.
+    return v82_inputs() | checked_inputs(previous, "fa8d79010e303198010315f7117a10c0b6304fe97eb421062287c31e076dad73")
 
 
 @cache
@@ -1385,8 +1387,8 @@ class ReleaseComponentsFixture(unittest.TestCase):
         chart = NAMESPACE_CHARTS["package_members"]("iori", members)
         self.assertEqual(hashlib.sha256(chart).hexdigest(), HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][82][PLATFORM_IORI_CHART])
         self.replace_site_asset(PLATFORM_IORI_CHART, chart)
-        renderer = "scripts/render-release-components.py"
-        self.replace_site_asset(renderer, previous[renderer])
+        for path in ("scripts/render-release-components.py", "docs/product/production/integration-contracts.md"):
+            self.replace_site_asset(path, previous[path])
         restored = HELM_INVENTORY["kind_runbook"](
             previous[KIND_RUNBOOK].decode("utf-8"), REVISION, self.metadata["components"], 82,
         )
@@ -7081,6 +7083,11 @@ class ReleaseComponentsV82Test(ReleaseComponentsFixture):
 
     def test_release_pins_acl_kaname_runtime_and_preserves_component_inventory(self):
         self.assertEqual(self.metadata["version"], 82)
+        contracts = "docs/product/production/integration-contracts.md"
+        self.assertEqual((self.bundle / contracts).read_bytes(), v82_inputs()[contracts])
+        self.assertEqual(v81_inputs()[contracts], v82_inputs()[contracts])
+        self.assertNotEqual(v80_inputs()[contracts], v81_inputs()[contracts])
+        self.assertIn("## Профиль v82 и граница проверки", (self.bundle / KIND_RUNBOOK).read_text(encoding="utf-8"))
         pin = "sha256:dc246440f776b47af1e48e4185c613d7963247f09217a9a6a42a6ed434fd2635"
         self.assertEqual(HELM_INVENTORY["V82_KANAME_NATIVE_DIGEST"], pin)
         self.assertEqual((self.bundle / HELM_INVENTORY["KANAME_NATIVE_IMAGE"]).read_text(), pin + "\n")
