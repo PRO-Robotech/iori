@@ -79,7 +79,7 @@ func NewCNPGPostgresObserverForProfile(ctx context.Context, peers map[PeerIdenti
 	primary, primaryOK := peers[topology.Primary.PeerIdentity]
 	standby, standbyOK := peers[topology.Standby.PeerIdentity]
 	if !profile.Valid() || !topology.Valid() || reader == nil || len(peers) != 2 || !primaryOK || !standbyOK ||
-		primary.CertificateSHA256 != standby.CertificateSHA256 || standby.ReplicationClient.Role != "streaming_replica" {
+		primary.CertificateSHA256 != standby.CertificateSHA256 || !standby.ReplicationClient.ValidForCNPG(topology) {
 		return nil, errInvalidConfig
 	}
 	return newPostgresObserver(ctx, peers, maxReplyAge, &cnpgObserver{topology: topology, reader: reader}, profile)

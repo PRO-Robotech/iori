@@ -140,6 +140,16 @@ func TestGenesisWitnessProfilesUseDistinctSignedScopes(t *testing.T) {
 	}
 	production := testAttestation(now)
 	kind := testKindAttestation(now)
+	external := production
+	external.ReplicationClient.SubjectDN = "/CN=external-replica"
+	external.ReplicationClient.IssuerDN = "/CN=database-admin-ca"
+	kindOpenBao := kind
+	kindOpenBao.ReplicationClient.SubjectDN = "/CN=iori-postgres-replication"
+	kindOpenBao.ReplicationClient.IssuerDN = "/CN=Iori Kind iori-postgres CA"
+	kindOpenBaoStockSubject := kindOpenBao
+	kindOpenBaoStockSubject.ReplicationClient.SubjectDN = "/CN=streaming_replica"
+	kindOpenBaoForeignSubject := kindOpenBao
+	kindOpenBaoForeignSubject.ReplicationClient.SubjectDN = "/CN=kaname-postgres-replication"
 	prodConfig := Config{ProductionWitnessKey: prodPublic}
 	kindConfig := Config{
 		Profile: ProfileKindSingleNode, KindWitnessKey: kindPublic,
@@ -154,8 +164,12 @@ func TestGenesisWitnessProfilesUseDistinctSignedScopes(t *testing.T) {
 		valid  bool
 	}{
 		{"implicit production", prodConfig, production, ProfileProduction, prodPrivate, true},
+		{"externally enrolled mapped subject", prodConfig, external, ProfileProduction, prodPrivate, true},
 		{"explicit production", Config{Profile: ProfileProduction, ProductionWitnessKey: prodPublic}, production, ProfileProduction, prodPrivate, true},
 		{"pinned single-node lab", kindConfig, kind, ProfileKindSingleNode, kindPrivate, true},
+		{"OpenBao cluster-specific replication", kindConfig, kindOpenBao, ProfileKindSingleNode, kindPrivate, true},
+		{"OpenBao rejects stock replication subject", kindConfig, kindOpenBaoStockSubject, ProfileKindSingleNode, kindPrivate, false},
+		{"OpenBao rejects foreign replication subject", kindConfig, kindOpenBaoForeignSubject, ProfileKindSingleNode, kindPrivate, false},
 		{"lab cannot use production trust", prodConfig, kind, ProfileKindSingleNode, kindPrivate, false},
 		{"production evidence cannot use lab trust", kindConfig, production, ProfileProduction, prodPrivate, false},
 		{"valid production key on the lab domain", prodConfig, production, ProfileKindSingleNode, prodPrivate, false},
@@ -180,8 +194,12 @@ func TestGenesisWitnessProfilesUseDistinctSignedScopes(t *testing.T) {
 				t.Fatal(err)
 			}
 			signature := ed25519.Sign(test.key, append([]byte(test.domain.SigningDomain()), payload...))
-			if _, err := verifyAttestation(payload, signature, trust, now); (err == nil) != test.valid {
+			got, err := verifyAttestation(payload, signature, trust, now)
+			if (err == nil) != test.valid {
 				t.Fatalf("signed profile verification = %v, want permitted %t", err, test.valid)
+			}
+			if test.valid && got.ReplicationClient != test.claim.ReplicationClient {
+				t.Fatalf("verified replication client %+v, want %+v", got.ReplicationClient, test.claim.ReplicationClient)
 			}
 		})
 	}

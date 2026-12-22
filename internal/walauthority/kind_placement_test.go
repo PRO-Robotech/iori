@@ -96,7 +96,7 @@ func testKindRuntime(t *testing.T, r *testKindResolver) (*PostgresObserver, Admi
 	peers := map[PeerIdentity]PostgresPeerConfig{
 		topology.Primary.PeerIdentity: {Database: pg(topology.readWriteService()), CertificateSHA256: fingerprint},
 		topology.Standby.PeerIdentity: {Database: pg(topology.ClusterName + "-ro"), CertificateSHA256: fingerprint,
-			ReplicationClient: ReplicationClient{Role: "streaming_replica", IssuerDN: "/CN=test", SubjectDN: "/CN=replica", Serial: "42"}},
+			ReplicationClient: ReplicationClient{Role: "streaming_replica", IssuerDN: "/CN=test", SubjectDN: "/CN=streaming_replica", Serial: "42"}},
 	}
 	observer, err := NewKindCNPGPostgresObserver(t.Context(), peers, time.Second, topology, testKindPlacement(), r)
 	if err != nil {

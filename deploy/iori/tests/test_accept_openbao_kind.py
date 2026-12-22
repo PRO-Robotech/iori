@@ -596,6 +596,22 @@ class CertificateInventoryTest(unittest.TestCase):
         with self.assertRaises(acceptance.AcceptanceFailure):
             acceptance.verify_installed_certificates(self.items)
 
+    def test_replication_identity_is_bound_to_its_cluster_and_output(self):
+        for namespace, certificate, secret, cn, foreign in (
+            ("prt-iori", "tls-iori-postgres-replication-client", "tls-iori-postgres-replication-client",
+             "iori-postgres-replication", "kaname-postgres-replication"),
+            ("prt-kaname", "tls-kaname-to-postgres-replication-client", "tls-kaname-postgres-replication",
+             "kaname-postgres-replication", "iori-postgres-replication"),
+        ):
+            obj, = [item for item in self.items if item["kind"] == "Certificate" and
+                    item["metadata"]["namespace"] == namespace and item["metadata"]["name"] == certificate]
+            spec = obj["spec"]
+            self.assertEqual((spec["commonName"], spec["secretName"]), (cn, secret))
+            for other in ("streaming_replica", foreign):
+                with self.subTest(namespace=namespace, cn=other), patch.dict(spec, commonName=other):
+                    with self.assertRaises(acceptance.AcceptanceFailure):
+                        acceptance.verify_installed_certificates(self.items)
+
     def test_every_certificate_keeps_its_identity_and_signing_path(self):
         acceptance.verify_installed_certificates(self.items[::-1])
         for key, bad in (("uris", ["spiffe://example.invalid/other"]), ("dnsNames", ["different.invalid"]),

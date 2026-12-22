@@ -84,6 +84,23 @@ func TestDedicatedDatabasePublishesOnlyTheWorkloadPlanContract(t *testing.T) {
 	}
 }
 
+func TestPostgresSenderEvidenceBindsReplicationSubject(t *testing.T) {
+	before := streamSample{
+		pid: 42, backendStart: time.Now(),
+		client: ReplicationClient{Role: "streaming_replica", SubjectDN: "/CN=iori-postgres-replication", IssuerDN: "/CN=Iori Kind iori-postgres CA", Serial: "19"},
+	}
+	if !before.sameSender(before) {
+		t.Fatal("refused the same replication sender")
+	}
+	for _, subject := range []string{"/CN=streaming_replica", "/CN=kaname-postgres-replication"} {
+		after := before
+		after.client.SubjectDN = subject
+		if before.sameSender(after) {
+			t.Fatalf("accepted a replication sender with changed subject %q", subject)
+		}
+	}
+}
+
 type catalogQueryFunc func(context.Context, string, ...any) pgx.Row
 
 func (f catalogQueryFunc) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {

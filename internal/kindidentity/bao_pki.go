@@ -86,13 +86,13 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-proxy-to-kaname-client", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-proxy-edge"},
 	{name: "iori-gateway-to-kaname-client", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway"},
 	{name: "kaname-postgres-server", namespace: "prt-kaname", authority: "kaname-postgres", dns: []string{"kaname-postgres-r", "kaname-postgres-r.prt-kaname", "kaname-postgres-r.prt-kaname.svc", "kaname-postgres-r.prt-kaname.svc.cluster.local", "kaname-postgres-ro", "kaname-postgres-ro.prt-kaname", "kaname-postgres-ro.prt-kaname.svc", "kaname-postgres-ro.prt-kaname.svc.cluster.local", "kaname-postgres-rw", "kaname-postgres-rw.prt-kaname", "kaname-postgres-rw.prt-kaname.svc", "kaname-postgres-rw.prt-kaname.svc.cluster.local"}},
-	{name: "kaname-postgres-replication", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "streaming_replica", databaseUser: true},
+	{name: "kaname-postgres-replication", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname-postgres-replication", databaseUser: true},
 	{name: "kaname-postgres-migrator", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname_migrator", databaseUser: true},
 	{name: "openbao-platform-to-kaname-postgres-client", namespace: "prt-openbao", authority: "kaname-postgres", commonName: "kaname_publication_reader", databaseUser: true},
 	{name: "kaname-postgres-runtime", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname_runtime", databaseUser: true},
 	{name: "kaname-postgres-role-writer", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname_role_writer", databaseUser: true},
 	{name: "iori-postgres-server", namespace: "prt-iori", authority: "iori-postgres", dns: []string{"iori-postgres-r", "iori-postgres-r.prt-iori", "iori-postgres-r.prt-iori.svc", "iori-postgres-r.prt-iori.svc.cluster.local", "iori-postgres-ro", "iori-postgres-ro.prt-iori", "iori-postgres-ro.prt-iori.svc", "iori-postgres-ro.prt-iori.svc.cluster.local", "iori-postgres-rw", "iori-postgres-rw.prt-iori", "iori-postgres-rw.prt-iori.svc", "iori-postgres-rw.prt-iori.svc.cluster.local"}},
-	{name: "iori-postgres-replication", namespace: "prt-iori", authority: "iori-postgres", commonName: "streaming_replica", databaseUser: true},
+	{name: "iori-postgres-replication", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori-postgres-replication", databaseUser: true},
 	{name: "iori-postgres-migrate", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_migrate", databaseUser: true},
 	{name: "iori-postgres-api", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_api", databaseUser: true},
 	{name: "iori-proxy-to-postgres-client", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_proxy", databaseUser: true},
@@ -520,8 +520,8 @@ func issuingOnly(usage string) bool {
 
 // PostgreSQL uses OpenSSL without partial-chain verification. Publish the
 // self-signed representation of this database's issuing key for its trust
-// store. Never give PostgreSQL the platform root: both DBs use the same
-// streaming_replica CN. All leaf roles still reference the signed issuer.
+// store. Each cluster already maps a distinct replica CN. Keep the current
+// issuer boundary until trust is rotated without the old generic CNs.
 func (b baoClient) databaseAnchor(ctx context.Context, token, mount string, issuer kindPKIIssuerData, root *x509.Certificate) (string, error) {
 	authority := strings.TrimPrefix(mount, "pki-")
 	intermediate, err := kindIntermediate(root, issuer.Certificate, authority, time.Now())

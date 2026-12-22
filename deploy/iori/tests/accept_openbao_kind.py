@@ -1578,11 +1578,11 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "96d28082ad1663d038b78ee816736fae843db247496e2a37bf72301a5f5a05c2"
+CERTIFICATE_BINDINGS_SHA256 = "c1c15ec8515b2caeccfc6574aa38806530f170842eb245fb6a06e4a67a203e06"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "ed3a05de874cbb011eb6d324fbcf0fc3641d35b8196fc73f870c04593de47df0"
-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "84a507c087053637f040e82b1636524373194862750b411a0a6243174f265fe8"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "dece2226d748d58291faa57f4ac836f8eed5f8395951ee9e0ad619e9ef8bbee0"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "f156d31d245370f7791d6cbb0e675158391388db0945b41a3704f1db918293ca"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}

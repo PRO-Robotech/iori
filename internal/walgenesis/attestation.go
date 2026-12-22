@@ -125,8 +125,7 @@ func (a Attestation) validAt(now time.Time) bool {
 		a.Marker.valid(a.Record) && a.PrimaryStorage.valid() && a.StandbyStorage.valid() &&
 		a.PrimaryStorage.ClaimUID != a.StandbyStorage.ClaimUID && a.PrimaryStorage.VolumeUID != a.StandbyStorage.VolumeUID &&
 		a.validPlacement() && a.IntakeReceipts.valid() &&
-		hexProof(a.ServerCertificate) && a.ReplicationClient.Role == "streaming_replica" &&
-		a.ReplicationClient.SubjectDN != "" && a.ReplicationClient.IssuerDN != "" && a.ReplicationClient.Serial != "" &&
+		hexProof(a.ServerCertificate) && walauthority.ReplicationClient(a.ReplicationClient).ValidForCNPG(a.Topology) &&
 		physicalSlot.MatchString(a.Slot) && walPosition(a.MinimumFlushLSN) != 0 &&
 		!a.IssuedAt.IsZero() && !now.Before(a.IssuedAt) && now.Before(a.ExpiresAt)
 }

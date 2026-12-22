@@ -942,7 +942,7 @@ class ProxyRenderTests(unittest.TestCase):
         logins = {role["name"] for role in spec["managed"]["roles"]}
         direct_logins = logins | order_logins | {"iori_migrate"}
         expected_hba = []
-        expected_ident = []
+        expected_ident = ["cnpg_streaming_replica iori-postgres-replication streaming_replica"]
         expected_selectors = []
         if "iori_vault_projection_reconcile" in logins:
             expected_hba.append("hostssl iori iori_vault_projection_reconcile ${podselector:iori-api} cert map=iori_projection_api")

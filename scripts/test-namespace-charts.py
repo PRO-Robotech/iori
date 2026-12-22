@@ -32,7 +32,8 @@ import yaml
 
 import release_namespace_charts as charts
 from test_namespace_postgres_tls import (
-    assert_order_role_tls, install_d5_admission_guards, prepare_order_role_tls, write_order_role_tls_rules,
+    assert_cnpg_replication_tls, assert_order_role_tls, install_d5_admission_guards, prepare_order_role_tls,
+    write_order_role_tls_rules,
 )
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -851,10 +852,29 @@ class NamespaceChartTests(unittest.TestCase):
     def test_kaname(self):
         docs = self.render("kaname", values={"kaname": {"image": IMAGE}})
         self.assertIn(("Deployment", "kaname"), docs)
-        self.assertIn(("Cluster", "kaname-postgres"), docs)
+        postgres = docs["Cluster", "kaname-postgres"]["spec"]["postgresql"]
+        self.assertEqual([line for line in postgres["pg_ident"] if line.split()[0] == "cnpg_streaming_replica"],
+                         ["cnpg_streaming_replica kaname-postgres-replication streaming_replica"])
         self.assertIn(("ConfigMap", "bao-agent-keys-state"), docs)
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
+
+    @unittest.skipUnless(os.environ.get("IORI_TEST_POSTGRES_BIN") and os.environ.get("IORI_TEST_KANAME_POSTGRES_BIN"),
+                         "requires PostgreSQL server binaries for both Iori and Kaname")
+    def test_cnpg_replica_identities_on_postgres(self):
+        kaname = self.render("kaname", values={"kaname": {"image": IMAGE}})
+        iori = self.render("iori", values=self.iori_inputs())
+        clusters = {name: docs["Cluster", name]["spec"]
+                    for name, docs in (("kaname-postgres", kaname), ("iori-postgres", iori))}
+        binaries = Path(os.environ["IORI_TEST_POSTGRES_BIN"]).resolve(strict=True)
+        clients = os.environ.get("PG_CLIENT_BINDIR")
+        if not clients and not (binaries / "psql").is_file():
+            psql = which("psql")
+            self.assertIsNotNone(psql, "PostgreSQL 18 psql is required")
+            clients = Path(psql).parent
+        servers = {"iori-postgres": binaries,
+                   "kaname-postgres": Path(os.environ["IORI_TEST_KANAME_POSTGRES_BIN"]).resolve(strict=True)}
+        assert_cnpg_replication_tls(self, clusters, servers, Path(clients or binaries))
 
     def test_kaname_package_reconciles_the_publication_reader(self):
         docs = self.render("kaname", values={"kaname": {"image": IMAGE}})

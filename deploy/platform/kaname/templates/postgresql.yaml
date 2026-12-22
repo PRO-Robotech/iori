@@ -72,6 +72,7 @@ spec:
         - REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC
   postgresql:
     pg_ident:
+      - cnpg_streaming_replica kaname-postgres-replication streaming_replica
       - kaname_writer kaname_runtime kaname_role_writer
       - kaname_writer kaname_role_writer kaname_role_writer
     pg_hba:

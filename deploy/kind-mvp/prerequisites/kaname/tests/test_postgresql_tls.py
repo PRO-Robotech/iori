@@ -58,7 +58,7 @@ class CNPGOperatorTLS(unittest.TestCase):
                 self.assertEqual(server["usage"], "server auth")
                 self.assertNotIn("commonName", server)
                 self.assertEqual(replica["usage"], "client auth")
-                self.assertEqual(replica["commonName"], "streaming_replica")
+                self.assertEqual(replica["commonName"], f"{database}-replication")
                 self.assertNotIn("dnsNames", replica)
                 names = {f"{database}-{service}{suffix}" for service in ("rw", "ro", "r")
                          for suffix in ("", f".{namespace}", f".{namespace}.svc", f".{namespace}.svc.cluster.local")}

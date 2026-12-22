@@ -122,7 +122,12 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         managed = {role["name"]: role for role in spec["managed"]["roles"]}
         component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
         component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}
-        separate_subjects = {"streaming_replica", "iori_migrate", "iori_vault_projection_proof"} | ORDER_LOGINS
+        # The journal uses the API peer via the exact iori_projection_api
+        # map below. The ACL controller has no PostgreSQL certificate.
+        component_logins.add("iori_vault_projection_reconcile")
+        self.assertIn("iori_api", postgres_clients)
+        self.assertNotIn("iori_vault_projection_reconcile", postgres_clients)
+        separate_subjects = {"iori-postgres-replication", "iori_migrate", "iori_vault_projection_proof"} | ORDER_LOGINS
         self.assertTrue(component_logins <= managed.keys())
         self.assertEqual(postgres_clients, (managed.keys() - component_logins) | component_subjects | separate_subjects)
         for role in managed.values():

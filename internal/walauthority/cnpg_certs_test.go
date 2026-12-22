@@ -70,6 +70,7 @@ func TestReadKindCNPGCertificatePins(t *testing.T) {
 	unrelatedClient, _ := issue(3, "unrelated", x509.ExtKeyUsageClientAuth)
 	wrongClientUsage, _ := issue(4, "streaming_replica", x509.ExtKeyUsageServerAuth)
 	oneService, _ := issue(5, cluster+"-rw", x509.ExtKeyUsageServerAuth, cluster+"-rw."+namespace+".svc")
+	openBaoClient, _ := issue(6, "iori-postgres-replication", x509.ExtKeyUsageClientAuth)
 	for _, tc := range []struct {
 		name        string
 		roots       *x509.CertPool
@@ -82,6 +83,7 @@ func TestReadKindCNPGCertificatePins(t *testing.T) {
 		{"no standby SAN", roots, oneService, replication, namespace, now},
 		{"unrelated replica identity", roots, server, unrelatedClient, namespace, now},
 		{"wrong replica usage", roots, server, wrongClientUsage, namespace, now},
+		{"OpenBao subject with stock issuer", roots, server, openBaoClient, namespace, now},
 		{"unexpected namespace", roots, server, replication, "elsewhere", now},
 		{"expired leaves", roots, server, replication, namespace, now.Add(2 * time.Hour)},
 	} {
@@ -94,7 +96,20 @@ func TestReadKindCNPGCertificatePins(t *testing.T) {
 }
 
 func TestReadOpenBaoKindCNPGCertificatePins(t *testing.T) {
-	const namespace, cluster = "prt-iori", "iori-postgres"
+	for _, tc := range []struct {
+		namespace, cluster, otherCluster string
+	}{
+		{"prt-iori", "iori-postgres", "kaname-postgres"},
+		{"prt-kaname", "kaname-postgres", "iori-postgres"},
+	} {
+		t.Run(tc.cluster, func(t *testing.T) {
+			testReadOpenBaoKindCNPGCertificatePins(t, tc.namespace, tc.cluster, tc.otherCluster)
+		})
+	}
+}
+
+func testReadOpenBaoKindCNPGCertificatePins(t *testing.T, namespace, cluster, otherCluster string) {
+	t.Helper()
 	now := time.Now().Truncate(time.Second)
 	rootKey := newCNPGCertificateKey(t)
 	root := createCNPGCertificate(t, &x509.Certificate{
@@ -111,7 +126,8 @@ func TestReadOpenBaoKindCNPGCertificatePins(t *testing.T) {
 			KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		}
 	}
-	caName := "Iori Kind iori-postgres CA"
+	caName := "Iori Kind " + cluster + " CA"
+	replicationCN := cluster + "-replication"
 	issuerKey := newCNPGCertificateKey(t)
 	issuer := createCNPGCertificate(t, newCA(2, caName, 90*24*time.Hour), root, issuerKey, rootKey)
 	anchor := createCNPGCertificate(t, newCA(3, caName, 89*24*time.Hour), nil, issuerKey, issuerKey)
@@ -132,19 +148,19 @@ func TestReadOpenBaoKindCNPGCertificatePins(t *testing.T) {
 		}
 		return createCNPGCertificate(t, template, ca, newCNPGCertificateKey(t), key)
 	}
-	serverDNS := []string{
-		"iori-postgres-rw", "iori-postgres-rw.prt-iori", "iori-postgres-rw.prt-iori.svc", "iori-postgres-rw.prt-iori.svc.cluster.local",
-		"iori-postgres-ro", "iori-postgres-ro.prt-iori", "iori-postgres-ro.prt-iori.svc", "iori-postgres-ro.prt-iori.svc.cluster.local",
-		"iori-postgres-r", "iori-postgres-r.prt-iori", "iori-postgres-r.prt-iori.svc", "iori-postgres-r.prt-iori.svc.cluster.local",
+	var serverDNS []string
+	for _, service := range []string{cluster + "-rw", cluster + "-ro", cluster + "-r"} {
+		dns := service + "." + namespace
+		serverDNS = append(serverDNS, service, dns, dns+".svc", dns+".svc.cluster.local")
 	}
 	serverLeaf := leaf(10, "", x509.ExtKeyUsageServerAuth, serverDNS, nil, issuer, issuerKey)
-	replicaLeaf := leaf(20, "streaming_replica", x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
+	replicaLeaf := leaf(20, replicationCN, x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
 	server := cnpgCertificatePEM(serverLeaf, issuer)
 	replica := cnpgCertificatePEM(replicaLeaf, issuer)
 	expected := KindCNPGCertificatePins{
 		ServerSHA256: sha256.Sum256(serverLeaf.Raw),
 		ReplicationClient: ReplicationClient{
-			Role: "streaming_replica", SubjectDN: "/CN=streaming_replica", IssuerDN: "/CN=Iori Kind iori-postgres CA", Serial: "20",
+			Role: "streaming_replica", SubjectDN: "/CN=" + replicationCN, IssuerDN: "/CN=" + caName, Serial: "20",
 		},
 	}
 	if actual, err := ReadKindCNPGCertificatePins(roots, server, replica, namespace, cluster, now); err != nil || actual != expected {
@@ -154,7 +170,7 @@ func TestReadOpenBaoKindCNPGCertificatePins(t *testing.T) {
 	foreignKey := newCNPGCertificateKey(t)
 	foreignIssuer := createCNPGCertificate(t, newCA(4, caName, 90*24*time.Hour), root, foreignKey, rootKey)
 	foreignAnchor := createCNPGCertificate(t, newCA(5, caName, 89*24*time.Hour), nil, foreignKey, foreignKey)
-	foreignReplica := leaf(21, "streaming_replica", x509.ExtKeyUsageClientAuth, nil, nil, foreignIssuer, foreignKey)
+	foreignReplica := leaf(21, replicationCN, x509.ExtKeyUsageClientAuth, nil, nil, foreignIssuer, foreignKey)
 	combinedRoots := roots.Clone()
 	combinedRoots.AddCert(foreignAnchor)
 	differentIssuerCertificate := createCNPGCertificate(t, newCA(6, caName, 90*24*time.Hour), root, issuerKey, rootKey)
@@ -177,12 +193,17 @@ func TestReadOpenBaoKindCNPGCertificatePins(t *testing.T) {
 		cert.IPAddresses = []net.IP{net.IPv4(10, 0, 0, 1)}
 	}, issuer, issuerKey)
 	serverWithMissingSAN := leaf(14, "", x509.ExtKeyUsageServerAuth, serverDNS[:11], nil, issuer, issuerKey)
-	replicaWithDualEKU := leaf(22, "streaming_replica", x509.ExtKeyUsageClientAuth, nil, func(cert *x509.Certificate) {
+	replicaWithDualEKU := leaf(22, replicationCN, x509.ExtKeyUsageClientAuth, nil, func(cert *x509.Certificate) {
 		cert.ExtKeyUsage = append(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 	}, issuer, issuerKey)
-	replicaWithSAN := leaf(23, "streaming_replica", x509.ExtKeyUsageClientAuth, []string{"replica.test"}, nil, issuer, issuerKey)
-	replicaWithRole := leaf(24, "iori_wal_observer", x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
-	replicaWithSameSerial := leaf(10, "streaming_replica", x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
+	replicaWithSAN := leaf(23, replicationCN, x509.ExtKeyUsageClientAuth, []string{"replica.test"}, nil, issuer, issuerKey)
+	replicaWithObserverCN := leaf(24, "iori_wal_observer", x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
+	replicaWithSameSerial := leaf(10, replicationCN, x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
+	replicaWithStockCN := leaf(25, "streaming_replica", x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
+	replicaWithOtherClusterCN := leaf(26, otherCluster+"-replication", x509.ExtKeyUsageClientAuth, nil, nil, issuer, issuerKey)
+	replicaWithExtraSubject := leaf(27, replicationCN, x509.ExtKeyUsageClientAuth, nil, func(cert *x509.Certificate) {
+		cert.Subject.OrganizationalUnit = []string{namespace}
+	}, issuer, issuerKey)
 
 	for _, tc := range []struct {
 		name               string
@@ -191,14 +212,17 @@ func TestReadOpenBaoKindCNPGCertificatePins(t *testing.T) {
 		namespace, cluster string
 	}{
 		{"wrong namespace", roots, server, replica, "foreign", cluster},
-		{"wrong cluster", roots, server, replica, namespace, "kaname-postgres"},
+		{"wrong cluster", roots, server, replica, namespace, otherCluster},
 		{"server common name", roots, cnpgCertificatePEM(serverWithCN, issuer), replica, namespace, cluster},
 		{"extra server DNS", roots, cnpgCertificatePEM(serverWithExtraSAN, issuer), replica, namespace, cluster},
 		{"extra server IP", roots, cnpgCertificatePEM(serverWithIP, issuer), replica, namespace, cluster},
 		{"missing server DNS", roots, cnpgCertificatePEM(serverWithMissingSAN, issuer), replica, namespace, cluster},
 		{"replica DNS", roots, server, cnpgCertificatePEM(replicaWithSAN, issuer), namespace, cluster},
 		{"dual replica EKU", roots, server, cnpgCertificatePEM(replicaWithDualEKU, issuer), namespace, cluster},
-		{"other replication role", roots, server, cnpgCertificatePEM(replicaWithRole, issuer), namespace, cluster},
+		{"observer common name", roots, server, cnpgCertificatePEM(replicaWithObserverCN, issuer), namespace, cluster},
+		{"stock replication common name", roots, server, cnpgCertificatePEM(replicaWithStockCN, issuer), namespace, cluster},
+		{"other cluster replication common name", roots, server, cnpgCertificatePEM(replicaWithOtherClusterCN, issuer), namespace, cluster},
+		{"extra replica subject attribute", roots, server, cnpgCertificatePEM(replicaWithExtraSubject, issuer), namespace, cluster},
 		{"duplicate leaf serial", roots, server, cnpgCertificatePEM(replicaWithSameSerial, issuer), namespace, cluster},
 		{"missing both issuers", roots, cnpgCertificatePEM(serverLeaf), cnpgCertificatePEM(replicaLeaf), namespace, cluster},
 		{"only one issuer", roots, server, cnpgCertificatePEM(replicaLeaf), namespace, cluster},

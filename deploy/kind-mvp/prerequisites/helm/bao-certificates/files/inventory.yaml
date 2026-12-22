@@ -356,7 +356,7 @@ prt-iori:
       certificateName: tls-iori-postgres-replication-client
       authority: iori-postgres
       usage: client auth
-      commonName: streaming_replica
+      commonName: iori-postgres-replication
     iori-postgres-migrate:
       certificateName: tls-iori-migrator-to-postgres-client
       authority: iori-postgres
@@ -506,7 +506,7 @@ prt-kaname:
       certificateName: tls-kaname-to-postgres-replication-client
       authority: kaname-postgres
       usage: client auth
-      commonName: streaming_replica
+      commonName: kaname-postgres-replication
     kaname-postgres-migrator:
       certificateName: tls-kaname-to-postgres-migrator-client
       authority: kaname-postgres

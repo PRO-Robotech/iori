@@ -214,12 +214,15 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 				"csr": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
 			}
 			var signed kindPKIResponse[kindPKIIssuerData]
-			token := init.Root
+			// Exercise the same least-privilege signing policy cert-manager gets
+			// through Kubernetes auth. The real request must still succeed.
+			token := issuerPolicyTestToken(t, ctx, bao, init.Root, role.name)
+			checkCNPGReplicationNames(t, ctx, bao, token, role, req)
 			if role.name == cnpgTenantServerRole {
-				token = checkCNPGTenantIssuer(t, ctx, bao, init.Root, req)
+				checkCNPGTenantIssuer(t, ctx, bao, token, req)
 			}
 			if role.databaseClientSuffix != "" {
-				token = checkCNPGMigrationClientIssuer(t, ctx, bao, init.Root, role, req)
+				checkCNPGMigrationClientIssuer(t, ctx, bao, token, role, req)
 			}
 			if err := bao.writeKindPKI(ctx, token, "pki-"+role.authority+"/sign/"+role.name, req, &signed); err != nil {
 				t.Fatal(err)
@@ -245,17 +248,40 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 	}
 }
 
-func checkCNPGTenantIssuer(t *testing.T, ctx context.Context, bao baoClient, root string, req map[string]any) string {
+func issuerPolicyTestToken(t *testing.T, ctx context.Context, bao baoClient, root, name string) string {
 	t.Helper()
 	var issued struct {
 		Auth struct {
 			Token string `json:"client_token"`
 		} `json:"auth"`
 	}
-	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root,
-		[]byte(`{"policies":["bao-iori-cnpg-tenant-server"],"no_default_policy":true,"ttl":"1m","type":"batch"}`), &issued); err != nil || issued.Auth.Token == "" {
-		t.Fatalf("cannot exercise the tenant server signing policy: %v", err)
+	body := []byte(fmt.Sprintf(`{"policies":[%q],"no_default_policy":true,"ttl":"1m","type":"batch"}`, "bao-"+name))
+	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root, body, &issued); err != nil || issued.Auth.Token == "" {
+		t.Fatalf("cannot exercise signing policy %s: %v", name, err)
 	}
+	return issued.Auth.Token
+}
+
+func checkCNPGReplicationNames(t *testing.T, ctx context.Context, bao baoClient, token string, role kindPKIRole, req map[string]any) {
+	t.Helper()
+	sign := "pki-" + role.authority + "/sign/" + role.name
+	// CNPG's built-in map also accepts the generic CN. Never issue it, or
+	// the other cluster's identity, even when the client supplies a valid CSR.
+	for _, cn := range []string{"streaming_replica", "kaname-postgres-replication", "iori-postgres-replication"} {
+		if cn != "streaming_replica" && cn == role.name {
+			continue
+		}
+		bad := maps.Clone(req)
+		bad["common_name"] = cn
+		err := bao.writeKindPKI(ctx, token, sign, bad, nil)
+		if err == nil || err.Error() != fmt.Sprintf("OpenBao %s returned HTTP %d", sign, http.StatusForbidden) {
+			t.Fatalf("%s did not deny replication CN %q through its ACL: %v", role.name, cn, err)
+		}
+	}
+}
+
+func checkCNPGTenantIssuer(t *testing.T, ctx context.Context, bao baoClient, token string, req map[string]any) {
+	t.Helper()
 	const sign = "pki-iori-postgres/sign/iori-cnpg-tenant-server"
 	for _, tc := range []struct{ field, value string }{
 		{"alt_names", "iori-postgres-rw.prt-iori.svc"},
@@ -267,29 +293,18 @@ func checkCNPGTenantIssuer(t *testing.T, ctx context.Context, bao baoClient, roo
 	} {
 		bad := maps.Clone(req)
 		bad[tc.field] = tc.value
-		if err := bao.writeKindPKI(ctx, issued.Auth.Token, sign, bad, nil); err == nil {
+		if err := bao.writeKindPKI(ctx, token, sign, bad, nil); err == nil {
 			t.Fatalf("issuer accepted unexpected %s %q", tc.field, tc.value)
 		}
 	}
-	return issued.Auth.Token
 }
 
-func checkCNPGMigrationClientIssuer(t *testing.T, ctx context.Context, bao baoClient, root string, role kindPKIRole, req map[string]any) string {
+func checkCNPGMigrationClientIssuer(t *testing.T, ctx context.Context, bao baoClient, token string, role kindPKIRole, req map[string]any) {
 	t.Helper()
-	var issued struct {
-		Auth struct {
-			Token string `json:"client_token"`
-		} `json:"auth"`
-	}
-	body := []byte(fmt.Sprintf(`{"policies":[%q],"no_default_policy":true,"ttl":"1m","type":"batch"}`, "bao-"+role.name))
-	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root, body, &issued); err != nil || issued.Auth.Token == "" {
-		t.Fatalf("cannot exercise the migration client signing policy: %v", err)
-	}
 	sign := "pki-iori-postgres/sign/" + role.name
 	for _, tc := range []struct{ field, value string }{
 		{"common_name", "foreign" + role.databaseClientSuffix},
 		{"common_name", "iori-ffeeddccbbaa998877665544-pg-rw"},
-		{"common_name", "streaming_replica"},
 		{"alt_names", "tenant.prt-cnpg.svc"},
 		{"uri_sans", "spiffe://iori-kind.local/owners/iori-controller"},
 		{"ip_sans", "127.0.0.1"},
@@ -297,16 +312,15 @@ func checkCNPGMigrationClientIssuer(t *testing.T, ctx context.Context, bao baoCl
 	} {
 		bad := maps.Clone(req)
 		bad[tc.field] = tc.value
-		if err := bao.writeKindPKI(ctx, issued.Auth.Token, sign, bad, nil); err == nil {
+		if err := bao.writeKindPKI(ctx, token, sign, bad, nil); err == nil {
 			t.Fatalf("migration client issuer accepted unexpected %s %q", tc.field, tc.value)
 		}
 	}
 	for _, other := range cnpgMigrationClientIssuers {
-		if other.name != role.name && bao.writeKindPKI(ctx, issued.Auth.Token, "pki-iori-postgres/sign/"+other.name, req, nil) == nil {
+		if other.name != role.name && bao.writeKindPKI(ctx, token, "pki-iori-postgres/sign/"+other.name, req, nil) == nil {
 			t.Fatal("migration client issuer token could sign for the other client")
 		}
 	}
-	return issued.Auth.Token
 }
 
 func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, root string) {

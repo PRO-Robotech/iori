@@ -13,7 +13,13 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"slices"
+	"strings"
 	"time"
+)
+
+const (
+	cnpgReplicationRole     = "streaming_replica"
+	openBaoCNPGIssuerPrefix = "Iori Kind "
 )
 
 // KindCNPGCertificatePins binds the Kind CNPG SQL listeners and the
@@ -58,14 +64,14 @@ func ReadKindCNPGCertificatePins(roots *x509.CertPool, serverPEM, replicationPEM
 	if len(serverChain) == 1 {
 		issuerDN = "/OU=" + namespace + "/CN=" + cluster
 		if !validStockCNPGLeaf(server, namespace, cluster, cluster+"-rw") ||
-			!validStockCNPGLeaf(replication, namespace, cluster, "streaming_replica") {
+			!validStockCNPGLeaf(replication, namespace, cluster, cnpgReplicationRole) {
 			return KindCNPGCertificatePins{}, errInvalidConfig
 		}
 	} else {
 		if !validOpenBaoCNPGChains(serverChain, replicationChain, serverCA, namespace, cluster, now) {
 			return KindCNPGCertificatePins{}, errInvalidConfig
 		}
-		issuerDN = "/CN=Iori Kind " + cluster + " CA"
+		issuerDN = "/CN=" + openBaoCNPGIssuerName(cluster)
 	}
 	if len(issuerDN) >= 63 {
 		return KindCNPGCertificatePins{}, errInvalidConfig
@@ -74,9 +80,40 @@ func ReadKindCNPGCertificatePins(roots *x509.CertPool, serverPEM, replicationPEM
 	return KindCNPGCertificatePins{
 		ServerSHA256: sha256.Sum256(server.Raw),
 		ReplicationClient: ReplicationClient{
-			Role: "streaming_replica", SubjectDN: "/CN=streaming_replica", IssuerDN: issuerDN, Serial: replication.SerialNumber.String(),
+			Role: cnpgReplicationRole, SubjectDN: "/CN=" + replication.Subject.CommonName,
+			IssuerDN: issuerDN, Serial: replication.SerialNumber.String(),
 		},
 	}, nil
+}
+
+// ValidForCNPG binds the enrolled replication DN to the CNPG role and topology.
+// The observer and genesis verifier still require exact equality to their pins.
+func (i ReplicationClient) ValidForCNPG(topology CNPGTopology) bool {
+	if !i.valid() || i.Role != cnpgReplicationRole {
+		return false
+	}
+	if strings.HasPrefix(i.IssuerDN, "/CN="+openBaoCNPGIssuerPrefix) {
+		cluster := topology.ClusterName
+		return openBaoCNPGInstallation(topology.Namespace, cluster) &&
+			i.IssuerDN == "/CN="+openBaoCNPGIssuerName(cluster) &&
+			i.SubjectDN == "/CN="+openBaoCNPGReplicationCN(cluster)
+	}
+	// An externally enrolled CNPG cluster may map a custom certificate
+	// subject to the same SQL role. Its issuer, subject and serial are pinned
+	// by the enrollment and compared in full with the live sender session.
+	return true
+}
+
+func openBaoCNPGInstallation(namespace, cluster string) bool {
+	return namespace == "prt-iori" && cluster == "iori-postgres" || namespace == "prt-kaname" && cluster == "kaname-postgres"
+}
+
+func openBaoCNPGIssuerName(cluster string) string {
+	return openBaoCNPGIssuerPrefix + cluster + " CA"
+}
+
+func openBaoCNPGReplicationCN(cluster string) string {
+	return cluster + "-replication"
 }
 
 func readCNPGCertificateChain(raw []byte) []*x509.Certificate {
@@ -126,10 +163,10 @@ func validStockCNPGLeaf(cert *x509.Certificate, namespace, cluster, subject stri
 }
 
 func validOpenBaoCNPGChains(server, replication []*x509.Certificate, anchor *x509.Certificate, namespace, cluster string, now time.Time) bool {
-	if !(namespace == "prt-iori" && cluster == "iori-postgres" || namespace == "prt-kaname" && cluster == "kaname-postgres") {
+	if !openBaoCNPGInstallation(namespace, cluster) {
 		return false
 	}
-	issuerName := "Iori Kind " + cluster + " CA"
+	issuerName := openBaoCNPGIssuerName(cluster)
 	issuer := server[1]
 	if !issuer.Equal(replication[1]) || !validOpenBaoCNPGCA(issuer, issuerName, now) ||
 		!cnpgCertificateName(issuer.RawIssuer, "Iori Kind Root CA") ||
@@ -151,7 +188,7 @@ func validOpenBaoCNPGChains(server, replication []*x509.Certificate, anchor *x50
 		names = append(names, service, qualified, qualified+".svc", qualified+".svc.cluster.local")
 	}
 	return validOpenBaoCNPGLeaf(server[0], "", issuer, x509.ExtKeyUsageServerAuth, names) &&
-		validOpenBaoCNPGLeaf(replication[0], "streaming_replica", issuer, x509.ExtKeyUsageClientAuth, nil)
+		validOpenBaoCNPGLeaf(replication[0], openBaoCNPGReplicationCN(cluster), issuer, x509.ExtKeyUsageClientAuth, nil)
 }
 
 func validOpenBaoCNPGCA(cert *x509.Certificate, commonName string, now time.Time) bool {

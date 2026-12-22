@@ -124,7 +124,7 @@
 {{- end }}
 {{- $podSelectors := list }}
 {{- $componentHBA := list }}
-{{- $ident := list }}
+{{- $ident := list "cnpg_streaming_replica iori-postgres-replication streaming_replica" }}
 {{- $directUsers := $certificateUsers }}
 {{- range $component, $client := include "iori.postgresComponentClients" $ | fromJson }}
   {{- $users := list }}

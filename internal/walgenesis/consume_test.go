@@ -317,6 +317,9 @@ func TestGenesisConsumptionReceiptBindsStablePhysicalEvidence(t *testing.T) {
 		{"writer fence", func(a *Attestation, _ *walauthority.StreamObservation) { a.IntakeReceipts.WriterFenceSHA256 = "other" }},
 		{"database certificate", func(a *Attestation, _ *walauthority.StreamObservation) { a.ServerCertificate = "other" }},
 		{"replication identity", func(a *Attestation, _ *walauthority.StreamObservation) { a.ReplicationClient.Serial = "other" }},
+		{"replication subject", func(a *Attestation, _ *walauthority.StreamObservation) {
+			a.ReplicationClient.SubjectDN = "/CN=iori-postgres-replication"
+		}},
 		{"slot", func(a *Attestation, _ *walauthority.StreamObservation) { a.Slot = "other" }},
 		{"sender PID", func(_ *Attestation, s *walauthority.StreamObservation) { s.SenderPID++ }},
 		{"sender restart", func(_ *Attestation, s *walauthority.StreamObservation) { s.SenderStartedAt = now }},

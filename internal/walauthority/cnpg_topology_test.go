@@ -100,6 +100,42 @@ func TestCNPGSharedSQLCertificateRequiresExactEnrollment(t *testing.T) {
 	if observer, err := NewCNPGPostgresObserver(t.Context(), peers, time.Second, topology, nil); observer != nil || !errors.Is(err, errInvalidConfig) {
 		t.Fatalf("accepted a shared leaf without Kubernetes evidence: %v", err)
 	}
+
+	t.Run("OpenBao replication pin", func(t *testing.T) {
+		topology.ClusterName = "iori-postgres"
+		primary := peers[topology.Primary.PeerIdentity]
+		primary.Database = poolConfig("iori-postgres-rw.prt-iori.svc")
+		peers[topology.Primary.PeerIdentity] = primary
+		standby := peers[topology.Standby.PeerIdentity]
+		standby.Database = poolConfig("iori-postgres-ro.prt-iori.svc")
+		for _, tc := range []struct {
+			name, subject, issuer, role string
+			want                        bool
+		}{
+			{"external issuer with mapped subject", "/CN=external-replica", "/CN=database-admin-ca", "streaming_replica", true},
+			{"external issuer missing subject", "", "/CN=database-admin-ca", "streaming_replica", false},
+			{"cluster subject", "/CN=iori-postgres-replication", "/CN=Iori Kind iori-postgres CA", "streaming_replica", true},
+			{"stock subject", "/CN=streaming_replica", "/CN=Iori Kind iori-postgres CA", "streaming_replica", false},
+			{"foreign subject", "/CN=kaname-postgres-replication", "/CN=Iori Kind iori-postgres CA", "streaming_replica", false},
+			{"foreign issuer", "/CN=iori-postgres-replication", "/CN=Iori Kind kaname-postgres CA", "streaming_replica", false},
+			{"foreign role", "/CN=iori-postgres-replication", "/CN=Iori Kind iori-postgres CA", "iori-postgres-replication", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				standby.ReplicationClient = ReplicationClient{Role: tc.role, SubjectDN: tc.subject, IssuerDN: tc.issuer, Serial: "42"}
+				peers[topology.Standby.PeerIdentity] = standby
+				observer, err := NewCNPGPostgresObserverForProfile(t.Context(), peers, time.Second, topology, reader, ProfileKindSingleNode)
+				if (err == nil) != tc.want {
+					t.Fatalf("observer accepted the pin = %t, want %t, error %v", err == nil, tc.want, err)
+				}
+				if tc.want {
+					defer observer.Close()
+					if got := observer.peers[topology.Standby.PeerIdentity].walClient; got != standby.ReplicationClient {
+						t.Fatalf("observer stored replication pin %+v, want %+v", got, standby.ReplicationClient)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestCNPGDialPinsIPWithUnchangedTLSHostname(t *testing.T) {

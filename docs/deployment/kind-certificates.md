@@ -1,6 +1,6 @@
 # Сертификаты Iori и служб Kind
 
-В профиле поставки v85 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
+В профиле поставки v86 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
 
 | Namespace | `iori-base` | `iori-database` |
 |---|---:|---:|
@@ -16,6 +16,15 @@
 | **Итого** | **57** | **86** |
 
 Для `iori-database` без native Jobs предусмотрены 47 клиентских сертификатов, 23 серверных, 3 с обоими назначениями и 13 для подписи. В число серверных входит самоподписанный сертификат первого запуска OpenBao. Остальные 85 сертификатов выпускает OpenBao. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
+
+В v86 сертификаты физической репликации различаются по имени клиента. В каждом Cluster карта `cnpg_streaming_replica` связывает CN этого кластера с ролью репликации. Роль PostgreSQL остаётся `streaming_replica`. Наблюдатель WAL сверяет имя клиента, издателя и серийный номер с активным TLS-соединением.
+
+| Cluster | CN клиента | Secret |
+|---|---|---|
+| `iori-postgres` | `iori-postgres-replication` | `tls-iori-postgres-replication-client` |
+| `kaname-postgres` | `kaname-postgres-replication` | `tls-kaname-postgres-replication` |
+
+[CNPG 1.31](https://cloudnative-pg.io/docs/1.31/certificates/#customizing-the-streaming_replica-client-certificate) сохраняет встроенную карту для CN `streaming_replica`. Поэтому каждый профиль выдачи OpenBao обязан запрещать этот CN. Только издатель соответствующего кластера вправе выпустить его сертификат репликации. Смена `pg_ident` сама по себе сохраняет доступ старого клиента с общим именем, пока его цепочка доверена. Для чистого стенда нужен новый корень. Чарты v86 сохраняют отдельные якоря БД до проверки смены доверия и изоляции подключений. Сверять следует обе сессии, обычную к базе `postgres` и физическую репликацию.
 
 При включённом заказе баз `iori-controller` использует три раздельных ключа PostgreSQL. Писатель фиксирует состояние заказа. С `tls-iori-database-reader-to-postgres-client` контроллер проверяет метаданные под именем и OID читателя назначенного окружения. С `tls-iori-database-lease-manager-to-postgres-client` он вызывает только `activate_publication` в схеме аренды. Подписывать аренду может отдельный `iori-openbao-binding-lease`. У двух новых клиентов общий издатель PostgreSQL, дополнительные корни и Bundle не нужны.
 

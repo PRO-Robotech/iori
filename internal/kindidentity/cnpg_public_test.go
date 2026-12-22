@@ -34,7 +34,7 @@ func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
 		name := "Iori Kind " + authority + " CA"
 		issuer := kindPKITestCA(t, name, serial, 0, now, kindPKICATTL, key, root, rootKey)
 		anchor := kindPKITestCA(t, name, serial+1, 0, now, kindSameKeyAnchorTTL, key, nil, key)
-		return trustPair{issuer, anchor, cnpgTestLeaf(t, issuer, key, now, serial+2)}
+		return trustPair{issuer, anchor, cnpgNamedTestLeaf(t, issuer, key, now, serial+2, authority+"-replication")}
 	}
 	iori := makePair("iori-postgres", 10)
 	kaname := makePair("kaname-postgres", 20)
@@ -128,8 +128,13 @@ func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
 
 func cnpgTestLeaf(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, now time.Time, serial int64) *x509.Certificate {
 	t.Helper()
+	return cnpgNamedTestLeaf(t, issuer, key, now, serial, "streaming_replica")
+}
+
+func cnpgNamedTestLeaf(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, now time.Time, serial int64, commonName string) *x509.Certificate {
+	t.Helper()
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "streaming_replica"},
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: commonName},
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},

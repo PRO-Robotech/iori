@@ -20,7 +20,7 @@ DOMAINS = (
     "observability", "kyverno", "kaname", "oci-publish", "iori",
 )
 CHART_VERSION = "0.2.0"
-CURRENT_RELEASE_VERSION = 85
+CURRENT_RELEASE_VERSION = 86
 OPENBAO_ARCHIVE = "openbao-0.30.8.tgz"
 OPENBAO_ARCHIVE_SHA256 = "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b"
 ZOT_ARCHIVE = "zot-0.1.124.tgz"

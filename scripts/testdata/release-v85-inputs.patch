@@ -1,0 +1,173 @@
+diff --git a/deploy/iori/templates/postgresql.yaml b/deploy/iori/templates/postgresql.yaml
+index 0e079e98e9d73096780e2e0dc6b61da8bd346ef8..afd3ba3fea259d5cde7b141b351de0c2d8abf2c2 100644
+--- a/deploy/iori/templates/postgresql.yaml
++++ b/deploy/iori/templates/postgresql.yaml
+@@ -124,7 +124,7 @@
+ {{- end }}
+ {{- $podSelectors := list }}
+ {{- $componentHBA := list }}
+-{{- $ident := list }}
++{{- $ident := list "cnpg_streaming_replica iori-postgres-replication streaming_replica" }}
+ {{- $directUsers := $certificateUsers }}
+ {{- range $component, $client := include "iori.postgresComponentClients" $ | fromJson }}
+   {{- $users := list }}
+diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
+index 1c287715acedd7572739adcd525b1b01526551d4..552bfb472ec4a3f0411382a2470d1c844361a928 100644
+--- a/deploy/iori/tests/accept_openbao_kind.py
++++ b/deploy/iori/tests/accept_openbao_kind.py
+@@ -1578,11 +1578,11 @@ def web_probe_metrics(receipt, env, start, end, after):
+
+ # Pin the public names, peers and signing roles. The local test derives this
+ # digest from both packaged inventories. Installed acceptance needs no YAML parser.
+-CERTIFICATE_BINDINGS_SHA256 = "96d28082ad1663d038b78ee816736fae843db247496e2a37bf72301a5f5a05c2"
++CERTIFICATE_BINDINGS_SHA256 = "c1c15ec8515b2caeccfc6574aa38806530f170842eb245fb6a06e4a67a203e06"
+
+
+-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "ed3a05de874cbb011eb6d324fbcf0fc3641d35b8196fc73f870c04593de47df0"
+-NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "84a507c087053637f040e82b1636524373194862750b411a0a6243174f265fe8"
++DATABASE_CERTIFICATE_BINDINGS_SHA256 = "dece2226d748d58291faa57f4ac836f8eed5f8395951ee9e0ad619e9ef8bbee0"
++NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "f156d31d245370f7791d6cbb0e675158391388db0945b41a3704f1db918293ca"
+ TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
+ TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
+                            "migration-broker": "bao-iori-cnpg-migration-broker-client"}
+diff --git a/deploy/iori/tests/cnpg_mtls.py b/deploy/iori/tests/cnpg_mtls.py
+index 3fe399232f4f4fd833f3e7c7a66abc87abb3fc7b..db84009858ffd47fe0e970076d385cbcbedc2b31 100644
+--- a/deploy/iori/tests/cnpg_mtls.py
++++ b/deploy/iori/tests/cnpg_mtls.py
+@@ -122,7 +122,12 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
+         managed = {role["name"]: role for role in spec["managed"]["roles"]}
+         component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
+         component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}
+-        separate_subjects = {"streaming_replica", "iori_migrate", "iori_vault_projection_proof"} | ORDER_LOGINS
++        # The journal uses the API peer via the exact iori_projection_api
++        # map below. The ACL controller has no PostgreSQL certificate.
++        component_logins.add("iori_vault_projection_reconcile")
++        self.assertIn("iori_api", postgres_clients)
++        self.assertNotIn("iori_vault_projection_reconcile", postgres_clients)
++        separate_subjects = {"iori-postgres-replication", "iori_migrate", "iori_vault_projection_proof"} | ORDER_LOGINS
+         self.assertTrue(component_logins <= managed.keys())
+         self.assertEqual(postgres_clients, (managed.keys() - component_logins) | component_subjects | separate_subjects)
+         for role in managed.values():
+diff --git a/deploy/iori/tests/proxy.py b/deploy/iori/tests/proxy.py
+index a11b97328bb0e68db069177a918998f91119caba..1a96a4ab7134d0c17e375f81a83b32288593ea5e 100644
+--- a/deploy/iori/tests/proxy.py
++++ b/deploy/iori/tests/proxy.py
+@@ -942,7 +942,7 @@ class ProxyRenderTests(unittest.TestCase):
+         logins = {role["name"] for role in spec["managed"]["roles"]}
+         direct_logins = logins | order_logins | {"iori_migrate"}
+         expected_hba = []
+-        expected_ident = []
++        expected_ident = ["cnpg_streaming_replica iori-postgres-replication streaming_replica"]
+         expected_selectors = []
+         if "iori_vault_projection_reconcile" in logins:
+             expected_hba.append("hostssl iori iori_vault_projection_reconcile ${podselector:iori-api} cert map=iori_projection_api")
+diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
+index 480cdbcfef2358824bf0d2c0b0b7b91080f59435..2a385a5b061d3cdcb3a29b4ed7e6f429319b5815 100644
+--- a/deploy/iori/tests/test_accept_openbao_kind.py
++++ b/deploy/iori/tests/test_accept_openbao_kind.py
+@@ -596,6 +596,22 @@ class CertificateInventoryTest(unittest.TestCase):
+         with self.assertRaises(acceptance.AcceptanceFailure):
+             acceptance.verify_installed_certificates(self.items)
+
++    def test_replication_identity_is_bound_to_its_cluster_and_output(self):
++        for namespace, certificate, secret, cn, foreign in (
++            ("prt-iori", "tls-iori-postgres-replication-client", "tls-iori-postgres-replication-client",
++             "iori-postgres-replication", "kaname-postgres-replication"),
++            ("prt-kaname", "tls-kaname-to-postgres-replication-client", "tls-kaname-postgres-replication",
++             "kaname-postgres-replication", "iori-postgres-replication"),
++        ):
++            obj, = [item for item in self.items if item["kind"] == "Certificate" and
++                    item["metadata"]["namespace"] == namespace and item["metadata"]["name"] == certificate]
++            spec = obj["spec"]
++            self.assertEqual((spec["commonName"], spec["secretName"]), (cn, secret))
++            for other in ("streaming_replica", foreign):
++                with self.subTest(namespace=namespace, cn=other), patch.dict(spec, commonName=other):
++                    with self.assertRaises(acceptance.AcceptanceFailure):
++                        acceptance.verify_installed_certificates(self.items)
++
+     def test_every_certificate_keeps_its_identity_and_signing_path(self):
+         acceptance.verify_installed_certificates(self.items[::-1])
+         for key, bad in (("uris", ["spiffe://example.invalid/other"]), ("dnsNames", ["different.invalid"]),
+diff --git a/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml b/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
+index 352e3383b8de2c734bf45447a4c8b79f53e42a4a..38f8944778a3a6dcc1edd5d2193e2dd78a6e1bb2 100644
+--- a/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
++++ b/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
+@@ -356,7 +356,7 @@ prt-iori:
+       certificateName: tls-iori-postgres-replication-client
+       authority: iori-postgres
+       usage: client auth
+-      commonName: streaming_replica
++      commonName: iori-postgres-replication
+     iori-postgres-migrate:
+       certificateName: tls-iori-migrator-to-postgres-client
+       authority: iori-postgres
+@@ -506,7 +506,7 @@ prt-kaname:
+       certificateName: tls-kaname-to-postgres-replication-client
+       authority: kaname-postgres
+       usage: client auth
+-      commonName: streaming_replica
++      commonName: kaname-postgres-replication
+     kaname-postgres-migrator:
+       certificateName: tls-kaname-to-postgres-migrator-client
+       authority: kaname-postgres
+diff --git a/deploy/platform/kaname/templates/postgresql.yaml b/deploy/platform/kaname/templates/postgresql.yaml
+index c5efbc5baf71d55d1d1fd3b9e8b8b314d186d735..8f4729edafe8f179e9862b8d467151ce8edda206 100644
+--- a/deploy/platform/kaname/templates/postgresql.yaml
++++ b/deploy/platform/kaname/templates/postgresql.yaml
+@@ -72,6 +72,7 @@ spec:
+         - REVOKE CONNECT, TEMPORARY ON DATABASE kaname FROM PUBLIC
+   postgresql:
+     pg_ident:
++      - cnpg_streaming_replica kaname-postgres-replication streaming_replica
+       - kaname_writer kaname_runtime kaname_role_writer
+       - kaname_writer kaname_role_writer kaname_role_writer
+     pg_hba:
+diff --git a/docs/deployment/kind-certificates.md b/docs/deployment/kind-certificates.md
+index e6305c11507d5f2dfadfe23ae604a60e3e9ee409..31d4e50ba76150e1bec87e227cc116184f1fefd2 100644
+--- a/docs/deployment/kind-certificates.md
++++ b/docs/deployment/kind-certificates.md
+@@ -1,6 +1,6 @@
+ # Сертификаты Iori и служб Kind
+
+-В профиле поставки v85 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
++В профиле поставки v86 [чарты Kind](openbao-kind.md) объявляют **57 системных Certificate** для `iori-base` и **86** для `iori-database` без native Jobs. Расчёт выполнен до первого заказа пользовательской базы. В профиле БД дополнительный Issuer в `prt-cnpg` предназначен для будущих серверных сертификатов PostgreSQL, всего 87 Issuer. В поставляемом профиле с native Jobs миграции добавляют два сертификата и четыре Issuer. Получается **88 Certificate и 91 Issuer** плюс отдельная пара Certificate и Issuer вебхука trust-manager. Это ожидаемый состав по чартам. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Проверка трёх профилей](../../deploy/iori/tests/accept_openbao_kind.py)
+
+ | Namespace | `iori-base` | `iori-database` |
+ |---|---:|---:|
+@@ -17,6 +17,15 @@
+
+ Для `iori-database` без native Jobs предусмотрены 47 клиентских сертификатов, 23 серверных, 3 с обоими назначениями и 13 для подписи. В число серверных входит самоподписанный сертификат первого запуска OpenBao. Остальные 85 сертификатов выпускает OpenBao. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
+
++В v86 сертификаты физической репликации различаются по имени клиента. В каждом Cluster карта `cnpg_streaming_replica` связывает CN этого кластера с ролью репликации. Роль PostgreSQL остаётся `streaming_replica`. Наблюдатель WAL сверяет имя клиента, издателя и серийный номер с активным TLS-соединением.
++
++| Cluster | CN клиента | Secret |
++|---|---|---|
++| `iori-postgres` | `iori-postgres-replication` | `tls-iori-postgres-replication-client` |
++| `kaname-postgres` | `kaname-postgres-replication` | `tls-kaname-postgres-replication` |
++
++[CNPG 1.31](https://cloudnative-pg.io/docs/1.31/certificates/#customizing-the-streaming_replica-client-certificate) сохраняет встроенную карту для CN `streaming_replica`. Поэтому каждый профиль выдачи OpenBao обязан запрещать этот CN. Только издатель соответствующего кластера вправе выпустить его сертификат репликации. Смена `pg_ident` сама по себе сохраняет доступ старого клиента с общим именем, пока его цепочка доверена. Для чистого стенда нужен новый корень. Чарты v86 сохраняют отдельные якоря БД до проверки смены доверия и изоляции подключений. Сверять следует обе сессии, обычную к базе `postgres` и физическую репликацию.
++
+ При включённом заказе баз `iori-controller` использует три раздельных ключа PostgreSQL. Писатель фиксирует состояние заказа. С `tls-iori-database-reader-to-postgres-client` контроллер проверяет метаданные под именем и OID читателя назначенного окружения. С `tls-iori-database-lease-manager-to-postgres-client` он вызывает только `activate_publication` в схеме аренды. Подписывать аренду может отдельный `iori-openbao-binding-lease`. У двух новых клиентов общий издатель PostgreSQL, дополнительные корни и Bundle не нужны.
+
+ Каталог доверия `iori-database` распространяется через 28 Bundle в 71 целевую ConfigMap. Все 28 проекций доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
+diff --git a/scripts/render-release-components.py b/scripts/render-release-components.py
+index 7d7a839279133a475844c3cd71160026bb6cda0a..0ba7a85784f04a58e02c3287ac9757a40d447b54 100644
+--- a/scripts/render-release-components.py
++++ b/scripts/render-release-components.py
+@@ -143,7 +143,7 @@ RENDERABLE_IMAGES = {
+     76: V32_IMAGES | {"iori-admin"},
+     77: V32_IMAGES | {"iori-admin"},
+     78: (V32_IMAGES - {"iori-vault-role-owner"}) | {"iori-admin", "iori-notes"},
+-    **dict.fromkeys(range(79, 86), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
++    **dict.fromkeys(range(79, 87), (V32_IMAGES - {"iori-vault-role-owner", WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER})
+                     | {"iori-admin", "iori-notes"}),
+ }
+ V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+@@ -214,6 +214,7 @@ NATIVE_COMPONENTS = {
+     83: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     84: V17_NATIVE_COMPONENTS - {"iori-admin"},
+     85: V17_NATIVE_COMPONENTS - {"iori-admin"},
++    86: V17_NATIVE_COMPONENTS - {"iori-admin"},
+ }
+ RUN_AS = 65532
+ PORTAL_MOUNT = "/var/run/iori/portal"
