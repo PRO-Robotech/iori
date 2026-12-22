@@ -3432,7 +3432,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(gateway["spec"]["serviceAccountName"], "kacho-iori-gateway")
         self.assertFalse(gateway["spec"].get("initContainers"))
         self.assertFalse(gateway["spec"]["automountServiceAccountToken"])
-        self.assertEqual([v["name"] for v in gateway["spec"]["volumes"]], ["gateway"])
+        self.assertCountEqual([v["name"] for v in gateway["spec"]["volumes"]], ["gateway", "metrics-registry"])
+        acceptance.verify_metrics_reader(gateway["spec"], "iori-gateway")
         self.assertNotIn("serviceAccountToken", json.dumps(gateway["spec"]["volumes"]))
         for kind in ("Role", "RoleBinding"):
             self.assertNotIn((kind, "kacho-iori-gateway"), iori)
