@@ -7087,7 +7087,13 @@ class ReleaseComponentsV82Test(ReleaseComponentsFixture):
         self.assertEqual((self.bundle / contracts).read_bytes(), v82_inputs()[contracts])
         self.assertEqual(v81_inputs()[contracts], v82_inputs()[contracts])
         self.assertNotEqual(v80_inputs()[contracts], v81_inputs()[contracts])
-        self.assertIn("## Профиль v82 и граница проверки", (self.bundle / KIND_RUNBOOK).read_text(encoding="utf-8"))
+        source = v82_inputs()[KIND_RUNBOOK].decode("utf-8")
+        self.assertIn("## Профиль v82 и граница проверки", source)
+        installed = (self.bundle / KIND_RUNBOOK).read_text(encoding="utf-8")
+        self.assertIn(f"Исходники стенда закреплены на `{REVISION}`", installed)
+        self.assertIn(f"kindApplication.sourceRevision={REVISION}", installed)
+        self.assertEqual(HELM_INVENTORY["kind_install_plan_sha256"](installed, 82),
+                         HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][82])
         pin = "sha256:dc246440f776b47af1e48e4185c613d7963247f09217a9a6a42a6ed434fd2635"
         self.assertEqual(HELM_INVENTORY["V82_KANAME_NATIVE_DIGEST"], pin)
         self.assertEqual((self.bundle / HELM_INVENTORY["KANAME_NATIVE_IMAGE"]).read_text(), pin + "\n")
