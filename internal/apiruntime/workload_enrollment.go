@@ -6,7 +6,6 @@ package apiruntime
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"time"
@@ -24,7 +23,7 @@ type WorkloadEnrollment struct {
 	RegistrationClientID string
 	KanameRESTOrigin     string
 	KanameRESTRoots      *x509.CertPool
-	KanameRESTReadTLS    func() (*tls.Config, error)
+	KanameRESTReadTLS    func() (ioriclient.WorkloadEnrollmentTLS, error)
 }
 
 func (c *WorkloadEnrollment) openVerifier(timeout time.Duration) (*ioriclient.WorkloadEnrollmentVerifier, error) {

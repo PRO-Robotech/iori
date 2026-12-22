@@ -252,7 +252,7 @@ func verifySelfServiceEmail(ctx context.Context, client *kanameAuthClient, cmd c
 			return selfServiceResult{}, adminRegistrationError(ctx, in.stderr, "Kaname email verification", err)
 		}
 	}
-	return selfServiceResult{"verified", "Email verified. Sign in with " + authNextCommand(cmd, "login --acr 2") + "."}, 0
+	return selfServiceSignIn(cmd, "verified", "Email verified."), 0
 }
 
 func recoverSelfServiceAccess(ctx context.Context, client *kanameAuthClient, cmd command, address string, in selfServiceInput) (selfServiceResult, int) {
@@ -282,20 +282,43 @@ func recoverSelfServiceAccess(ctx context.Context, client *kanameAuthClient, cmd
 	if !verified {
 		return selfServiceResult{"recovered", "Password reset. Confirm the address with " + authNextCommand(cmd, "verify-email") + "."}, 0
 	}
-	return selfServiceResult{"recovered", "Password reset. Sign in with " + authNextCommand(cmd, "login --acr 2") + "."}, 0
+	return selfServiceSignIn(cmd, "recovered", "Password reset."), 0
+}
+
+// The account catalog needs both sessions for the same Kaname subject. The
+// JSON contract reports just the next action, while the terminal shows the
+// complete sequence in the syntax of the user's current environment.
+func selfServiceSignIn(cmd command, status, message string) selfServiceResult {
+	if cmd.output == "json" {
+		login := authNextCommand(cmd, "login --acr 2")
+		if cmd.selfService.attached {
+			login = "auth login --acr 2 inside iori admin attach --port PORT console"
+		}
+		return selfServiceResult{status, message + " Sign in with " + login + "."}
+	}
+	prefix, suffix := "iori ", profileFlag(cmd)
+	if cmd.selfService.attached {
+		message += "\nOpen the installed console on the same port with iori admin attach --port PORT console."
+		prefix, suffix = "", ""
+	}
+	return selfServiceResult{status, message + "\nSign in to Iori and the account catalog as the same user, then list your accounts.\n" +
+		"  " + prefix + "auth login --acr 2" + suffix + "\n" +
+		"  " + prefix + "auth login --registration --acr 2" + suffix + "\n" +
+		"  " + prefix + "get accounts" + suffix}
 }
 
 func authNextCommand(cmd command, action string) string {
 	if cmd.selfService.attached {
-		if action == "login --acr 2" {
-			return action + " inside iori admin attach --port PORT console"
-		}
 		return "iori admin attach --port PORT auth " + action
 	}
+	return "iori auth " + action + profileFlag(cmd)
+}
+
+func profileFlag(cmd command) string {
 	if cmd.profile != "default" {
-		return "iori auth " + action + " --profile " + cmd.profile
+		return " --profile " + cmd.profile
 	}
-	return "iori auth " + action
+	return ""
 }
 
 func (c *kanameAuthClient) loginForVerification(ctx context.Context, email string, password []byte) (bool, error) {

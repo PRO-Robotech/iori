@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -72,6 +73,106 @@ func TestKanameExactAndFresh(t *testing.T) {
 	if got := fixture.sessionChecks.Load(); got != 6 {
 		t.Fatalf("individual revocation calls = %d, want 6", got)
 	}
+}
+
+func TestKanameHandshakeCutoffCancelsConcurrentIntrospection(t *testing.T) {
+	const requests = 2
+	cutoff := time.Now().Add(3 * time.Second).Truncate(time.Second)
+	serverCertificate, serverLeaf := selfSignedTestCertificate(t, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		NotBefore:    cutoff.Add(-time.Minute),
+		NotAfter:     cutoff,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	})
+	clientCertificate, clientCA := testCertificate(t)
+	clientRoots, serverRoots := x509.NewCertPool(), x509.NewCertPool()
+	clientRoots.AddCert(clientCA)
+	serverRoots.AddCert(serverLeaf)
+
+	awaitCutoff := time.NewTimer(time.Until(cutoff.Add(time.Second)))
+	defer awaitCutoff.Stop()
+	handshakes := make(chan struct{}, requests)
+	allowHandshakes := make(chan struct{})
+	bodyStarted := make(chan struct{}, requests)
+	serverCanceled := make(chan struct{}, requests)
+	bearer := testJWT(t, testClaims())
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ParseForm() != nil || r.PostFormValue("token") != bearer || len(r.TLS.VerifiedChains) == 0 {
+			t.Error("introspection did not receive the bearer over mTLS")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, `{"active":`)
+		w.(http.Flusher).Flush()
+		bodyStarted <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			serverCanceled <- struct{}{}
+		case <-t.Context().Done():
+		}
+	}))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{serverCertificate}, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs: clientRoots, MinVersion: tls.VersionTLS12,
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	clientTLS := &tls.Config{
+		RootCAs: serverRoots, Certificates: []tls.Certificate{clientCertificate},
+		VerifyConnection: func(tls.ConnectionState) error {
+			handshakes <- struct{}{}
+			// Both calls must have bound their HTTP contexts before either
+			// handshake can shorten the generation deadline.
+			select {
+			case <-allowHandshakes:
+				return nil
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
+		},
+	}
+	materialDeadline := cutoff.Add(time.Minute)
+	authority := openTestAuthority(t, KanameConfig{
+		IntrospectionURL: server.URL + introspectionPath, IAMAddress: server.Listener.Addr().String(),
+		Issuer: testIssuer, Audience: testAudience, PortalClientID: "portal", Timeout: 10 * time.Second,
+		ReadTLS: func() (KanameTLSMaterial, error) {
+			return KanameTLSMaterial{Primary: clientTLS, Deadline: materialDeadline}, nil
+		},
+	})
+	results := make(chan error, requests)
+	for range requests {
+		go func() {
+			_, err := authority.Authenticate(t.Context(), bearer)
+			results <- err
+		}()
+	}
+	waitFor := func(events <-chan struct{}, description string) {
+		t.Helper()
+		for range requests {
+			select {
+			case <-events:
+			case <-awaitCutoff.C:
+				t.Fatal(description)
+			}
+		}
+	}
+	waitFor(handshakes, "both TLS handshakes did not start")
+	close(allowHandshakes)
+	waitFor(bodyStarted, "both introspection response bodies did not start")
+	for range requests {
+		select {
+		case err := <-results:
+			if !errors.Is(err, ErrUnavailable) || apierror.SourceOf(err) != apierror.SourceKaname || time.Now().Before(cutoff) {
+				t.Fatalf("authentication returned %v at %v, expected Kaname unavailable at cutoff %v", err, time.Now(), cutoff)
+			}
+		case <-awaitCutoff.C:
+			t.Fatal("authentication still reading the response after the TLS cutoff")
+		}
+	}
+	waitFor(serverCanceled, "server did not observe cancellation of both introspection calls")
 }
 
 func TestKanameSeparateRevocationChannel(t *testing.T) {
@@ -1028,11 +1129,7 @@ func openTestAuthority(t *testing.T, config KanameConfig) *Kaname {
 
 func testCertificate(t *testing.T) (tls.Certificate, *x509.Certificate) {
 	t.Helper()
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := &x509.Certificate{
+	return selfSignedTestCertificate(t, &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		NotBefore:             time.Now().Add(-time.Minute),
 		NotAfter:              time.Now().Add(time.Hour),
@@ -1040,16 +1137,24 @@ func testCertificate(t *testing.T) (tls.Certificate, *x509.Certificate) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-	}
-	raw, err := x509.CreateCertificate(rand.Reader, cert, cert, public, private)
+	})
+}
+
+func selfSignedTestCertificate(t *testing.T, template *x509.Certificate) (tls.Certificate, *x509.Certificate) {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca, err := x509.ParseCertificate(raw)
+	raw, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: private}, ca
+	leaf, err := x509.ParseCertificate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: private, Leaf: leaf}, leaf
 }
 
 func testClaims() map[string]any {

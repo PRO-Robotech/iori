@@ -47,6 +47,8 @@ func TestSelfServiceKanameFormsAndRetryPaths(t *testing.T) {
 		fields: map[string]string{"email": registerTestEmail, "code": registerTestCode, "newPassword": registerTestPassword}}
 	consumed := complete
 	consumed.status, consumed.reply = http.StatusBadRequest, registerTestLeak
+	needsVerification := complete
+	needsVerification.reply = unverified
 	onePassword := registerTestPassword + "\n"
 	twoPasswords := onePassword + onePassword
 	for _, tc := range []struct {
@@ -63,6 +65,7 @@ func TestSelfServiceKanameFormsAndRetryPaths(t *testing.T) {
 		{"verify-email --resend", onePassword, "", "Retry after 30 seconds", 10, []form{login, throttled}},
 		{"recover", "", "If recovery is available for this address", "", 0, []form{recover}},
 		{"recover --complete", registerTestCode + "\n" + twoPasswords, "Password reset.", "", 0, []form{complete}},
+		{"recover --complete", registerTestCode + "\n" + twoPasswords, "Confirm the address with iori auth verify-email", "", 0, []form{needsVerification}},
 		{"recover --complete", registerTestCode + "\n" + twoPasswords, "", "For an expired code", 10, []form{consumed}},
 	} {
 		t.Run(tc.command+"/"+tc.output+tc.diagnostic, func(t *testing.T) {
@@ -124,6 +127,15 @@ func TestSelfServiceKanameFormsAndRetryPaths(t *testing.T) {
 				t.Fatalf("unexpected response or requests for self-service command, exit=%d, requests=%d", exit, calls.Load())
 			}
 			assertAdminRegistrationSecretsRedacted(t, &out, &diag)
+			if tc.output == "Email verified." || tc.output == "Password reset." {
+				suffix := " --profile " + authStatusFixtureProfile
+				if !strings.HasSuffix(out.String(), "\n  iori auth login --acr 2"+suffix+
+					"\n  iori auth login --registration --acr 2"+suffix+"\n  iori get accounts"+suffix+"\n") {
+					t.Error("account discovery did not preserve the active profile and both sign-ins")
+				}
+			} else if strings.Contains(out.String(), "auth login") || strings.Contains(out.String(), "get accounts") {
+				t.Error("suggested opening the catalog before verification")
+			}
 			if strings.Contains(out.String()+diag.String(), registerTestEmail) {
 				t.Fatal("self-service result printed the email")
 			}
@@ -135,6 +147,47 @@ func TestSelfServiceKanameFormsAndRetryPaths(t *testing.T) {
 				t.Fatal("self-service wrote a persistent login credential")
 			}
 		})
+	}
+}
+
+func TestSelfServiceNextCommandsMatchCurrentInterface(t *testing.T) {
+	const signIn = "auth login --acr 2"
+	const verify = "Email verified."
+	installed, ok := parseAdminTunnelAuth([]string{"verify-email"})
+	if !ok {
+		t.Fatal("cannot parse installed verification")
+	}
+	result := selfServiceSignIn(installed.auth, "verified", verify)
+	if !strings.HasSuffix(result.Next, "\n  "+signIn+"\n  auth login --registration --acr 2\n  get accounts") {
+		t.Fatalf("installed verification instructions %q", result.Next)
+	}
+	installed.auth.output = "json"
+	if got := selfServiceSignIn(installed.auth, "verified", verify); got != (selfServiceResult{
+		"verified", "Email verified. Sign in with auth login --acr 2 inside iori admin attach --port PORT console.",
+	}) {
+		t.Fatalf("installed verification result %+v", got)
+	}
+	for _, profile := range []string{"default", "other"} {
+		cmd := command{profile: profile, output: "table"}
+		result := selfServiceSignIn(cmd, "verified", verify)
+		lines := strings.Split(result.Next, "\n")
+		if len(lines) != 5 {
+			t.Fatalf("expected three next commands, got %q", result.Next)
+		}
+		for _, line := range lines[2:] {
+			args := strings.Fields(line)
+			if len(args) < 2 || args[0] != "iori" {
+				t.Fatalf("expected local command %q", line)
+			}
+			next, err := parseCommand(args[1:])
+			if err != nil || next.profile != profile {
+				t.Fatalf("invalid next command %q for %s: %v", line, profile, err)
+			}
+		}
+		cmd.output = "json"
+		if got := selfServiceSignIn(cmd, "verified", verify).Next; got != verify+" Sign in with "+strings.TrimSpace(lines[2])+"." {
+			t.Fatalf("unexpected JSON next step for %s: %q", profile, got)
+		}
 	}
 }
 

@@ -101,6 +101,17 @@ index 0f4d0051e4de5f3a130c27ca1fd8676a50e66a51..a1b9b6191ed924e82af5678875ce5d01
 +В v83 резервирование ревизии ACL и допуск к записи в OpenBao разделены. В комплект и родительский чарт Iori входит одна и та же версия SQL. Профиль рассчитан на чистую установку. Существующий том PostgreSQL от v82 не проходит инициализацию заново. Обновление на таком томе не проверено.
 
  ## История ревизии `044eca45`
+diff --git a/docs/deployment/platform.md b/docs/deployment/platform.md
+index cae9a7d8b43563312d3600f4071cdb4f4c7b4d2e..afe8c6d9247c22b84ea05a42029d89f288c64c5f 100644
+--- a/docs/deployment/platform.md
++++ b/docs/deployment/platform.md
+@@ -229,4 +229,6 @@ Helm закрепляет Deployment, Service, NetworkPolicy, ServiceAccount и
+ Для отдельного канала проверки точечного отзыва задайте `runtime.publicKaname.sessionRevocation` с `address` в формате `host:port` и собственным `tls`. На этот адрес Iori направляет только `InternalSessionRevocationsService.IsRevoked`. По `iamAddress` продолжают идти проверки прав. Профиль базового соединения используется для `IsRevoked` при конфигурации без отдельного канала. При ошибке отдельного канала запрос завершается с `DEPENDENCY_UNAVAILABLE`.
+
++В защищённом профиле с `runtime.victoria.metricsProxy` отдельный адрес отзыва должен вести на Kaname. Его DNS-имя сверяется с сертификатом сервера. Оба канала используют один системный набор доверенных корней и серверный URI `spiffe://kaname.local/ns/prt-kaname/sa/kaname`. При расхождении набора доверия профиль закрывает доступ. Если сервер предъявляет другую идентичность, Iori прерывает соединение до вызова `IsRevoked`.
++
+ В `platform.vault.metadataKey` укажите `issuer`, `keyId` и абсолютный `seedFile` с 32 сырыми байтами Ed25519 seed. Файл seed доступен для чтения только процессу. В `roleKey` укажите `issuer`, `keyId` и `publicKey` владельца read-back как 32 исходных байта Ed25519 в base64url без padding. В `roleOwner.owner` укажите `origin`, `peerUri` и `tls` для закрытого `/v1/read-back-projection` в прямом профиле или лабораторного `/v1/read-back-role`. `roleOwner.timeout` по умолчанию равен `3s` и ограничен оставшимся сроком делегирования. В стендовых профилях `grant` закрепляет RSA-ключ издателя. Для доказательств операции, проекции, регистрации и барьера назначения нужны разные ключи подписи. [Конфигурация профилей](api.md#прямой-профиль-vault)
+
 diff --git a/docs/product/production/integration-contracts.md b/docs/product/production/integration-contracts.md
 index 78d13fbd56b6c30ac7c15f79a14deae74e70ef95..88b0880e539b2f3fadc84b4e87d5955f07d5d0ac 100644
 --- a/docs/product/production/integration-contracts.md

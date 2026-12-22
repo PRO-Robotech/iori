@@ -51,11 +51,7 @@ func TestProtectedWorkloadRESTChecksSystemCAHostnameAndSPIFFE(t *testing.T) {
 	peer.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return installed.Load(), nil }}
 	peer.StartTLS()
 	defer peer.Close()
-	expected := ioriclient.NativeWorkloadEnrollment{
-		AccountID: "acc0123456789abcdefg", ApplicationID: "iap-0123456789abcdefg", ServiceAccountID: "sva0123456789abcdefg",
-		ServiceAccountOperationID: "iop1123456789abcdefg", ClientID: "soc0123456789abcdefg", OperationID: "iop0123456789abcdefg",
-		SubjectID: "user:usr-test", Audience: "https://vault.test", ExpiresAt: time.Now().Add(time.Hour),
-	}
+	expected := kanameTLSEnrollment()
 	check := func(ca string, reachable bool) {
 		t.Helper()
 		config, err := loadKanameRESTTLS(ca)
@@ -92,8 +88,105 @@ func TestProtectedWorkloadRESTChecksSystemCAHostnameAndSPIFFE(t *testing.T) {
 	check(next.ca, false)
 }
 
-func TestProtectedAPIKanameClientDeadlineFollowsRootCutoff(t *testing.T) {
-	old, next := createKanamePKI(t, 10), createKanamePKI(t, 20)
+func TestProtectedWorkloadRESTStopsInFlightBodyAtRootCutoff(t *testing.T) {
+	old, next := createKanamePKI(t, 430), createKanamePKI(t, 440)
+	oldTLS, nextTLS := old.server(t, 431, kindKanameServerURI), next.server(t, 441, kindKanameServerURI)
+	oldTLS.ClientAuth, nextTLS.ClientAuth = tls.NoClientCert, tls.NoClientCert
+	var installed atomic.Pointer[tls.Config]
+	installed.Store(oldTLS)
+	var requests atomic.Int64
+	var delay atomic.Bool
+	started, stopped := make(chan time.Time, 1), make(chan time.Time, 1)
+	peer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if !delay.Load() {
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{`)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("flush the opening response fragment: %v", err)
+			return
+		}
+		started <- time.Now()
+		<-r.Context().Done()
+		stopped <- time.Now()
+	}))
+	peer.Config.ErrorLog = log.New(io.Discard, "", 0)
+	peer.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return installed.Load(), nil }}
+	peer.StartTLS()
+	defer peer.Close()
+
+	now := time.Now().UTC()
+	cutoff := now.Add(2 * time.Second)
+	file := kanameTLSRotation(t, old, next, now.Add(-time.Minute), cutoff)
+	config, err := loadKanameRESTTLS(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := ioriclient.NewWorkloadEnrollmentVerifierWithTLS(peer.URL, config, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verifier.Close()
+	expected := kanameTLSEnrollment()
+	verify := func(ctx context.Context) error {
+		return verifier.VerifyWorkloadEnrollment(ctx, expected, "encoded.header.signature")
+	}
+	if err := verify(t.Context()); !errors.Is(err, ioriclient.ErrNativeWorkloadEnrollmentRejected) || requests.Load() != 1 {
+		t.Fatalf("retiring server did not deliver a complete response before cutoff: %v", err)
+	}
+
+	delay.Store(true)
+	// Leave more time than the server's trust chain so request cancellation
+	// from the caller cannot account for the observed read failure.
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- verify(ctx) }()
+	select {
+	case at := <-started:
+		if !at.Before(cutoff) {
+			t.Fatalf("response began at %v, after cutoff %v", at, cutoff)
+		}
+	case <-time.After(time.Until(cutoff)):
+		t.Fatal("response did not begin before cutoff")
+	}
+	select {
+	case err := <-result:
+		if ioriclient.ExitCode(err) != 10 || time.Now().Before(cutoff) || ctx.Err() != nil {
+			t.Fatalf("pending body did not fail as unavailable at the TLS cutoff: %v (context: %v)", err, ctx.Err())
+		}
+	case <-time.After(time.Until(cutoff.Add(2 * time.Second))):
+		t.Fatal("the verifier kept reading after the TLS trust cutoff")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("the verifier did not close the retiring connection")
+	}
+
+	delay.Store(false)
+	if err := verify(t.Context()); err == nil || requests.Load() != 2 {
+		t.Fatalf("retiring root still admitted a new request: %v (requests: %d)", err, requests.Load())
+	}
+	installed.Store(nextTLS)
+	if err := verify(t.Context()); !errors.Is(err, ioriclient.ErrNativeWorkloadEnrollmentRejected) || requests.Load() != 3 {
+		t.Fatalf("replacement root could not deliver a complete response: %v (requests: %d)", err, requests.Load())
+	}
+}
+
+func kanameTLSEnrollment() ioriclient.NativeWorkloadEnrollment {
+	return ioriclient.NativeWorkloadEnrollment{
+		AccountID: "acc0123456789abcdefg", ApplicationID: "iap-0123456789abcdefg", ServiceAccountID: "sva0123456789abcdefg",
+		ServiceAccountOperationID: "iop1123456789abcdefg", ClientID: "soc0123456789abcdefg", OperationID: "iop0123456789abcdefg",
+		SubjectID: "user:usr-test", Audience: "https://vault.test", ExpiresAt: time.Now().Add(time.Hour),
+	}
+}
+
+func kanameTLSRotation(t *testing.T, old, next kanameTestPKI, start, cutoff time.Time) string {
+	t.Helper()
 	readCA := func(file string) ([]byte, string) {
 		t.Helper()
 		cert, err := os.ReadFile(file)
@@ -108,14 +201,19 @@ func TestProtectedAPIKanameClientDeadlineFollowsRootCutoff(t *testing.T) {
 	}
 	oldCA, oldPin := readCA(old.ca)
 	newCA, newPin := readCA(next.ca)
-	start := time.Now().UTC().Truncate(time.Second)
-	cutoff := start.Add(5 * time.Minute)
 	plan, err := json.Marshal(map[string]any{"from": start, "next": newPin, "previous": oldPin, "until": cutoff})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("IORI_SYSTEM_CA_ROTATION", string(plan))
-	file := writeFile(t, old.directory, "overlap.crt", bytes.Join([][]byte{oldCA, newCA}, nil), 0644)
+	return writeFile(t, old.directory, "overlap.crt", bytes.Join([][]byte{oldCA, newCA}, nil), 0644)
+}
+
+func TestProtectedAPIKanameClientDeadlineFollowsRootCutoff(t *testing.T) {
+	old, next := createKanamePKI(t, 10), createKanamePKI(t, 20)
+	start := time.Now().UTC().Truncate(time.Second)
+	cutoff := start.Add(5 * time.Minute)
+	file := kanameTLSRotation(t, old, next, start, cutoff)
 	old.identity.CAFile, next.identity.CAFile = file, file
 	if _, deadline, err := loadSystemKanameTLS(old.identity, kindKanameAPIEdgeURI, start); err != nil || !deadline.Equal(cutoff) {
 		t.Fatalf("retiring client deadline %v, error %v, want %v", deadline, err, cutoff)
@@ -257,6 +355,34 @@ func TestProtectedAPIKanameRotatesPooledAuthorityAndActorCapability(t *testing.T
 	recovered = authenticate(nil)
 	peer.revoked.Store(true)
 	check(recovered, access.ErrUnauthenticated)
+}
+
+func TestProtectedRevocationEndpointIsStillKaname(t *testing.T) {
+	pki := createKanamePKI(t, 361)
+	other := createKanamePKI(t, 362)
+	profile := KanameAdmission{
+		TLS:               pki.identity,
+		SessionRevocation: &KanameSessionRevocation{Address: "revocation.example:443", TLS: other.identity},
+	}
+	if _, err := profile.loadRuntime("https://issuer.test", true, nil); !errors.Is(err, errKanameTLS) {
+		t.Fatalf("separate revocation channel accepted a different system CA: %v", err)
+	}
+	profile.SessionRevocation.TLS = pki.identity
+	config, err := profile.loadRuntime("https://issuer.test", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.RevocationAddress != profile.SessionRevocation.Address {
+		t.Fatal("lost the dedicated endpoint for checking revocation")
+	}
+	check := config.RevocationTLSConfig.VerifyConnection
+	for i, uri := range []string{kindKanameServerURI, "spiffe://kaname.local/ns/prt-iori/sa/other"} {
+		server := pki.server(t, 363+int64(i), uri)
+		state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{server.Certificates[0].Leaf}}
+		if err := check(state); (err == nil) != (uri == kindKanameServerURI) {
+			t.Fatalf("unexpected revocation peer check for %q: %v", uri, err)
+		}
+	}
 }
 
 func TestProtectedAPIKanameRequiresClientCertificateOnEveryChannel(t *testing.T) {

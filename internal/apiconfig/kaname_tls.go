@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -84,12 +85,12 @@ func checkKanamePeer(state tls.ConnectionState) error {
 	return nil
 }
 
-func loadKanameRESTTLS(file string) (*tls.Config, error) {
+func loadKanameRESTTLS(file string) (ioriclient.WorkloadEnrollmentTLS, error) {
 	roots, err := metricsSystemRoots(file)
 	if err != nil {
-		return nil, err
+		return ioriclient.WorkloadEnrollmentTLS{}, err
 	}
-	return &tls.Config{RootCAs: roots, VerifyConnection: func(state tls.ConnectionState) error {
+	config := &tls.Config{RootCAs: roots, VerifyConnection: func(state tls.ConnectionState) error {
 		if err := checkKanamePeer(state); err != nil {
 			return err
 		}
@@ -97,7 +98,8 @@ func loadKanameRESTTLS(file string) (*tls.Config, error) {
 			return errKanameTLS
 		}
 		return nil
-	}}, nil
+	}}
+	return ioriclient.WorkloadEnrollmentTLS{Config: config, PeerDeadline: ownerhttp.SystemChainDeadline}, nil
 }
 
 type kanameTLSFile struct {

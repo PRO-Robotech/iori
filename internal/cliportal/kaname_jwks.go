@@ -46,7 +46,7 @@ func newKanameJWKS(config KanameConfig) (*kanameJWKS, error) {
 	// certificate or bearer, and use the same pinned server roots as admission.
 	transport, err := kanameOAuthTransport(&tls.Config{
 		RootCAs: inspection.RootCAs, MinVersion: inspection.MinVersion, MaxVersion: inspection.MaxVersion,
-		InsecureSkipVerify: inspection.InsecureSkipVerify,
+		InsecureSkipVerify: inspection.InsecureSkipVerify, VerifyConnection: inspection.VerifyConnection,
 	}, address.Hostname())
 	if err != nil {
 		return nil, err

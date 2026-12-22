@@ -36,13 +36,13 @@ func (c *ChildRegistrationClient) nativeKanameJSON(ctx context.Context, method, 
 	return nativeKanameRequestJSON(ctx, c.origin, c.transport, method, path, body, credential.Bearer, limit)
 }
 
-func nativeKanameRequestJSON(ctx context.Context, endpoint url.URL, transport *http.Transport,
+func nativeKanameRequestJSON(ctx context.Context, endpoint url.URL, transport http.RoundTripper,
 	method, path string, body []byte, bearer string, limit int,
 ) ([]byte, ResponseMeta, error) {
 	return nativeKanameRequestJSONWithOrigin(ctx, endpoint, transport, method, path, body, bearer, "", limit)
 }
 
-func nativeKanameRequestJSONWithOrigin(ctx context.Context, endpoint url.URL, transport *http.Transport,
+func nativeKanameRequestJSONWithOrigin(ctx context.Context, endpoint url.URL, transport http.RoundTripper,
 	method, path string, body []byte, bearer, origin string, limit int,
 ) ([]byte, ResponseMeta, error) {
 	endpoint.Path = path

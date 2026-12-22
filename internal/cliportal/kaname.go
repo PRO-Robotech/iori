@@ -68,6 +68,7 @@ type KanameConfig struct {
 	ClientID      string
 	ClientSecret  string
 	TLSConfig     *tls.Config
+	ReadTLS       func() (KanameTLSMaterial, error)
 	Timeout       time.Duration
 	TokenProfile  ioricred.Config
 	LiveAdmission access.KanameConfig
@@ -85,10 +86,15 @@ type Kaname struct {
 	issuer       string
 	audience     string
 	timeout      time.Duration
-	http         *http.Client
 	verifier     *ioricred.Verifier
-	jwks         *kanameJWKS
-	admission    *access.Kaname
+	transport    *kanameTransport
+	rotation     *kanameRotation
+}
+
+type kanameTransport struct {
+	http      *http.Client
+	jwks      *kanameJWKS
+	admission *access.Kaname
 }
 
 var _ Backend = (*Kaname)(nil)
@@ -114,39 +120,62 @@ func NewKaname(config KanameConfig) (*Kaname, error) {
 	if err != nil {
 		return nil, errors.New("invalid Kaname authorization endpoint")
 	}
-	transport, err := kanameOAuthTransport(config.TLSConfig, authorize.Hostname())
-	if err != nil {
-		return nil, err
-	}
 	live := config.LiveAdmission
 	if live.Issuer != config.TokenProfile.Issuer || live.Audience != config.TokenProfile.Audience ||
 		live.PortalClientID != config.ClientID || len(live.ServiceAccountClients) != 0 ||
 		!validKanameEndpoint(live.IntrospectionURL, kanameIntrospectionPath) ||
-		live.TLSConfig == nil || live.TLSConfig.RootCAs == nil || live.TLSConfig.ServerName != "" ||
 		live.Timeout <= 0 || live.Timeout > kanameMaxTimeout {
 		return nil, errors.New("invalid Kaname OAuth admission profile")
+	}
+	k := &Kaname{
+		authorize: *authorize, tokenURL: origin + kanameTokenPath, redirectURI: config.RedirectURI,
+		clientID: config.ClientID, clientSecret: config.ClientSecret, issuer: config.TokenProfile.Issuer,
+		audience: config.TokenProfile.Audience, timeout: config.Timeout,
+	}
+	if config.UseIssuerJWKS {
+		if len(config.TokenProfile.Keys) != 0 {
+			return nil, errors.New("invalid Kaname OAuth token profile")
+		}
+	} else {
+		k.verifier, err = ioricred.New(config.TokenProfile)
+		if err != nil {
+			return nil, errors.New("invalid Kaname OAuth token profile")
+		}
+	}
+	if config.ReadTLS != nil {
+		k.rotation = &kanameRotation{config: config, host: authorize.Hostname()}
+		_, err = k.rotation.load()
+	} else {
+		k.transport, err = newKanameTransport(config, authorize.Hostname())
+	}
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+func newKanameTransport(config KanameConfig, host string) (*kanameTransport, error) {
+	transport, err := kanameOAuthTransport(config.TLSConfig, host)
+	if err != nil {
+		return nil, err
+	}
+	live := config.LiveAdmission
+	if live.TLSConfig == nil || live.TLSConfig.RootCAs == nil || live.TLSConfig.ServerName != "" {
+		return nil, errors.New("invalid Kaname OAuth admission profile")
+	}
+	var jwks *kanameJWKS
+	if config.UseIssuerJWKS {
+		jwks, err = newKanameJWKS(config)
+		if err != nil {
+			return nil, err
+		}
 	}
 	admission, err := access.NewKaname(live)
 	if err != nil {
 		return nil, errors.New("could not configure Kaname OAuth admission")
 	}
-	var verifier *ioricred.Verifier
-	var jwks *kanameJWKS
-	if config.UseIssuerJWKS && len(config.TokenProfile.Keys) == 0 {
-		jwks, err = newKanameJWKS(config)
-	} else if !config.UseIssuerJWKS {
-		verifier, err = ioricred.New(config.TokenProfile)
-	} else {
-		err = errors.New("conflicting OAuth token key sources")
-	}
-	if err != nil {
-		_ = admission.Close()
-		return nil, errors.New("invalid Kaname OAuth token profile")
-	}
-	return &Kaname{
-		authorize: *authorize, tokenURL: origin + kanameTokenPath, redirectURI: config.RedirectURI,
-		clientID: config.ClientID, clientSecret: config.ClientSecret, issuer: config.TokenProfile.Issuer, audience: config.TokenProfile.Audience,
-		timeout: config.Timeout, verifier: verifier, jwks: jwks, admission: admission,
+	return &kanameTransport{
+		jwks: jwks, admission: admission,
 		http: &http.Client{
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -155,11 +184,18 @@ func NewKaname(config KanameConfig) (*Kaname, error) {
 }
 
 func (k *Kaname) Close() error {
-	k.http.CloseIdleConnections()
-	if k.jwks != nil {
-		k.jwks.client.CloseIdleConnections()
+	if k.rotation != nil {
+		return k.rotation.close()
 	}
-	return k.admission.Close()
+	return k.transport.close()
+}
+
+func (c *kanameTransport) close() error {
+	c.http.CloseIdleConnections()
+	if c.jwks != nil {
+		c.jwks.client.CloseIdleConnections()
+	}
+	return c.admission.Close()
 }
 
 func (k *Kaname) BuildAuthorizationURL(state, codeChallenge, acr string) (string, error) {
@@ -212,6 +248,12 @@ func (k *Kaname) Exchange(ctx context.Context, code, codeVerifier, acr string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, k.timeout)
 	defer cancel()
+	transport, generation, err := k.currentTransport()
+	if err != nil {
+		return AccessGrant{}, err
+	}
+	ctx, finish := generation.bind(ctx)
+	defer finish()
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
@@ -228,7 +270,7 @@ func (k *Kaname) Exchange(ctx context.Context, code, codeVerifier, acr string) (
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
-	response, err := k.http.Do(request)
+	response, err := transport.http.Do(request)
 	if err != nil {
 		return AccessGrant{}, ErrKanameUnavailable
 	}
@@ -237,7 +279,10 @@ func (k *Kaname) Exchange(ctx context.Context, code, codeVerifier, acr string) (
 	if err != nil {
 		return AccessGrant{}, err
 	}
-	identity, err := k.Verify(ctx, bearer, acr)
+	if !k.currentTrust(generation) {
+		return AccessGrant{}, ErrKanameUnavailable
+	}
+	identity, err := k.verify(ctx, transport, generation, bearer, acr)
 	if err != nil {
 		return AccessGrant{}, err
 	}
@@ -248,13 +293,26 @@ func (k *Kaname) Verify(ctx context.Context, bearer, acr string) (Identity, erro
 	if !validKanameACR(acr) {
 		return Identity{}, ErrInvalidCredential
 	}
+	transport, generation, err := k.currentTransport()
+	if err != nil {
+		return Identity{}, err
+	}
+	ctx, finish := generation.bind(ctx)
+	defer finish()
+	return k.verify(ctx, transport, generation, bearer, acr)
+}
+
+func (k *Kaname) verify(ctx context.Context, transport *kanameTransport, generation *kanameGeneration, bearer, acr string) (Identity, error) {
 	verifier := k.verifier
-	if k.jwks != nil {
+	if transport.jwks != nil {
 		var err error
-		verifier, err = k.jwks.verifier(ctx)
+		verifier, err = transport.jwks.verifier(ctx)
 		if err != nil {
 			return Identity{}, err
 		}
+	}
+	if !k.currentTrust(generation) {
+		return Identity{}, ErrKanameUnavailable
 	}
 	verified, err := verifier.Verify(bearer)
 	if err != nil || !strings.HasPrefix(verified.Credential.SubjectID, "user:") ||
@@ -262,7 +320,10 @@ func (k *Kaname) Verify(ctx context.Context, bearer, acr string) (Identity, erro
 		!exactKanameAudience(bearer, k.audience) {
 		return Identity{}, ErrInvalidCredential
 	}
-	actor, err := k.admission.Authenticate(ctx, bearer)
+	actor, err := transport.admission.Authenticate(ctx, bearer)
+	if !k.currentTrust(generation) {
+		return Identity{}, ErrKanameUnavailable
+	}
 	if errors.Is(err, access.ErrUnauthenticated) {
 		return Identity{}, ErrInvalidCredential
 	}
@@ -313,10 +374,11 @@ func kanameOAuthTransport(config *tls.Config, host string) (*http.Transport, err
 	}
 	return &http.Transport{
 		TLSClientConfig: &tls.Config{
-			RootCAs:    config.RootCAs.Clone(),
-			ServerName: host,
-			MinVersion: max(config.MinVersion, tls.VersionTLS12),
-			MaxVersion: config.MaxVersion,
+			RootCAs:          config.RootCAs.Clone(),
+			ServerName:       host,
+			MinVersion:       max(config.MinVersion, tls.VersionTLS12),
+			MaxVersion:       config.MaxVersion,
+			VerifyConnection: config.VerifyConnection,
 		},
 		DisableKeepAlives:      true,
 		DisableCompression:     true,

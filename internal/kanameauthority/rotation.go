@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -37,7 +36,6 @@ type authorityGeneration struct {
 	config         *tls.Config
 	clientDeadline time.Time
 	deadline       ownerhttp.TrustDeadline
-	retired        atomic.Bool
 }
 
 func scopedConnection(peer Peer) (authorityConnection, error) {
@@ -100,6 +98,7 @@ func (c *rotatingConnection) load() (*authorityGeneration, error) {
 	transport.generation = next
 	next.conn, err = ownerConn(peer.Address, transport)
 	if err != nil {
+		next.deadline.Close()
 		return nil, errPeer
 	}
 	c.current, c.clientURI = next, uri
@@ -111,7 +110,7 @@ func (c *rotatingConnection) Invoke(ctx context.Context, method string, request,
 	if err != nil {
 		return status.Error(codes.Unavailable, errTLS.Error())
 	}
-	ctx, cancel := context.WithDeadline(ctx, generation.deadline.Time())
+	ctx, cancel := generation.deadline.Bind(ctx)
 	defer cancel()
 	err = generation.conn.Invoke(ctx, method, request, reply, options...)
 	if !generation.valid() {
@@ -133,10 +132,10 @@ func (c *rotatingConnection) retire() error {
 	}
 	current := c.current
 	c.current = nil
-	current.retired.Store(true)
+	current.deadline.Close()
 	return current.conn.Close()
 }
 
 func (g *authorityGeneration) valid() bool {
-	return !g.retired.Load() && time.Now().Before(g.deadline.Time())
+	return g.deadline.Valid()
 }

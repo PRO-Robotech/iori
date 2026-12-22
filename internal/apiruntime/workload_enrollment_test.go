@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 func TestWorkloadEnrollmentVerifierRefreshesProtectedTrust(t *testing.T) {
@@ -30,8 +31,11 @@ func TestWorkloadEnrollmentVerifierRefreshesProtectedTrust(t *testing.T) {
 	roots.AddCert(server.Certificate())
 	current := roots
 	profile := WorkloadEnrollment{KanameRESTOrigin: server.URL, KanameRESTRoots: roots,
-		KanameRESTReadTLS: func() (*tls.Config, error) {
-			return &tls.Config{RootCAs: current, VerifyConnection: func(tls.ConnectionState) error { return nil }}, nil
+		KanameRESTReadTLS: func() (ioriclient.WorkloadEnrollmentTLS, error) {
+			return ioriclient.WorkloadEnrollmentTLS{
+				Config:       &tls.Config{RootCAs: current, VerifyConnection: func(tls.ConnectionState) error { return nil }},
+				PeerDeadline: ownerhttp.SystemChainDeadline,
+			}, nil
 		}}
 	expected := ioriclient.NativeWorkloadEnrollment{
 		AccountID: "acc0123456789abcdefg", ApplicationID: "iap-0123456789abcdefg", ServiceAccountID: "sva0123456789abcdefg",

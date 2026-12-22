@@ -34,8 +34,6 @@ type kanameGeneration struct {
 	rotation            *kanameRotation
 	client              *Kaname
 	primary, revocation *tls.Config
-	ctx                 context.Context
-	cancel              context.CancelFunc
 	deadline            ownerhttp.TrustDeadline
 }
 
@@ -69,14 +67,13 @@ func (r *kanameRotation) load() (*kanameGeneration, error) {
 	}
 	_ = r.retire()
 	next := &kanameGeneration{rotation: r, primary: primary, revocation: revocation}
-	next.ctx, next.cancel = context.WithCancel(context.Background())
 	next.deadline.Shorten(material.Deadline)
 	config := r.config
 	config.TLSConfig = next.boundTLS(primary)
 	config.RevocationTLSConfig = next.boundTLS(revocation)
 	client, err := newKaname(config, next)
 	if err != nil {
-		next.cancel()
+		next.deadline.Close()
 		return nil, err
 	}
 	next.client = client
@@ -110,7 +107,7 @@ func (r *kanameRotation) retire() error {
 	}
 	current := r.current
 	r.current = nil
-	current.cancel()
+	current.deadline.Close()
 	return current.client.Close()
 }
 
@@ -137,7 +134,7 @@ func (g *kanameGeneration) boundTLS(source *tls.Config) *tls.Config {
 }
 
 func (g *kanameGeneration) valid() bool {
-	return g.ctx.Err() == nil && time.Now().Before(g.deadline.Time())
+	return g.deadline.Valid()
 }
 
 func (k *Kaname) transportValid() bool {
@@ -149,13 +146,5 @@ func (k *Kaname) bindTransport(ctx context.Context) (context.Context, func()) {
 	if g == nil {
 		return ctx, func() {}
 	}
-	ctx, cancel := context.WithDeadline(ctx, g.deadline.Time())
-	stop := context.AfterFunc(g.ctx, cancel)
-	if g.ctx.Err() != nil {
-		cancel()
-	}
-	return ctx, func() {
-		stop()
-		cancel()
-	}
+	return g.deadline.Bind(ctx)
 }

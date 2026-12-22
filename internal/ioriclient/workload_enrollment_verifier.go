@@ -40,8 +40,15 @@ type NativeWorkloadEnrollment struct {
 // its pinned Kaname origin.
 type WorkloadEnrollmentVerifier struct {
 	origin    url.URL
-	transport *http.Transport
+	transport *workloadEnrollmentTransport
 	timeout   time.Duration
+}
+
+// WorkloadEnrollmentTLS combines the installed peer check with the live trust
+// deadline for the verified chain. A zero deadline rejects the connection.
+type WorkloadEnrollmentTLS struct {
+	Config       *tls.Config
+	PeerDeadline func(tls.ConnectionState, time.Time) time.Time
 }
 
 func (expected NativeWorkloadEnrollment) valid() bool {
@@ -53,26 +60,33 @@ func (expected NativeWorkloadEnrollment) valid() bool {
 }
 
 func NewWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
-	return newWorkloadEnrollmentVerifier(origin, roots, timeout, nil)
+	return newWorkloadEnrollmentVerifier(origin, roots, timeout, WorkloadEnrollmentTLS{})
 }
 
-// NewWorkloadEnrollmentVerifierWithTLS adds the installed Kaname server check
-// to standard HTTPS verification with the supplied explicit roots.
-func NewWorkloadEnrollmentVerifierWithTLS(origin string, config *tls.Config, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
-	if config == nil || config.InsecureSkipVerify || config.VerifyConnection == nil {
+// NewWorkloadEnrollmentVerifierWithTLS verifies the installed Kaname server and
+// bounds each exchange by the lifetime of its verified system CA chain.
+func NewWorkloadEnrollmentVerifierWithTLS(origin string, profile WorkloadEnrollmentTLS, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
+	config := profile.Config
+	if config == nil || config.InsecureSkipVerify || config.VerifyConnection == nil || profile.PeerDeadline == nil {
 		return nil, inputError("native Kaname enrollment requires verified TLS and its installed peer check")
 	}
-	return newWorkloadEnrollmentVerifier(origin, config.RootCAs, timeout, config.VerifyConnection)
+	return newWorkloadEnrollmentVerifier(origin, config.RootCAs, timeout, profile)
 }
 
-func newWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout time.Duration, verify func(tls.ConnectionState) error) (*WorkloadEnrollmentVerifier, error) {
+func newWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout time.Duration, profile WorkloadEnrollmentTLS) (*WorkloadEnrollmentVerifier, error) {
 	pinnedOrigin, err := parseOrigin(origin)
 	if err != nil || pinnedOrigin.String() != origin || roots == nil || roots.Equal(x509.NewCertPool()) || timeout <= 0 {
 		return nil, inputError("native Kaname enrollment verification requires a pinned HTTPS origin, CA and timeout")
 	}
 	transport := newTransport(roots.Clone(), true)
-	transport.TLSClientConfig.VerifyConnection = verify
-	return &WorkloadEnrollmentVerifier{origin: pinnedOrigin, transport: transport, timeout: timeout}, nil
+	if profile.Config != nil {
+		transport.TLSClientConfig.VerifyConnection = profile.Config.VerifyConnection
+	}
+	return &WorkloadEnrollmentVerifier{
+		origin:    pinnedOrigin,
+		transport: &workloadEnrollmentTransport{Transport: transport, peerDeadline: profile.PeerDeadline},
+		timeout:   timeout,
+	}, nil
 }
 
 func (c *WorkloadEnrollmentVerifier) Close() { c.transport.CloseIdleConnections() }

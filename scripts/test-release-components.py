@@ -351,12 +351,12 @@ V78_PLATFORM_ADDITIONS = (
 
 @cache
 def v82_inputs():
-    # Recover the renderer, SQL, contracts, CLI docs and acceptance probes from
+    # Recover the renderer, SQL, contracts, deployment docs and probes from
     # 7abd4aa6. Older patches assume the pre-coverage shape of metrics in the
     # v81 probes and the v79 OpenAPI and CLI inputs.
     previous = archived_inputs(82, {})
     previous[VAULT_PROJECTION_JOURNAL_SOURCE] = (SCRIPTS / "testdata/vault-projection-journal-v82.sql").read_bytes()
-    return checked_inputs(previous, "fddb1bc3ba4d92370815b8ee9d9da6b5d4bb7989e14b347af8ecae351c9c8712")
+    return checked_inputs(previous, "4cf84745c02abdb0f55399e1e668e1f4cb077549b4ce8ed77809f029cfe25266")
 
 
 @cache

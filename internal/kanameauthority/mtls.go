@@ -68,7 +68,7 @@ func (m mutualTLS) ClientHandshake(ctx context.Context, _ string, raw net.Conn) 
 	if m.generation != nil {
 		m.generation.deadline.Shorten(peerDeadline)
 		expiresAt = m.generation.deadline.Time()
-		if m.generation.retired.Load() {
+		if !m.generation.valid() {
 			expiresAt = time.Time{}
 		}
 	} else if peerExpiry := verifiedChainExpiry(verified.State.VerifiedChains); peerExpiry.Before(expiresAt) {

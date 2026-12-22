@@ -43,15 +43,16 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 	const primaryAudience = "https://iori.test"
 	const vaultAudience = "https://openbao.test:8200"
 	dir := protectedFixtureDir(t)
-	cert, key := writeInstallationCertificate(t, dir)
+	cert, _ := writeInstallationCertificate(t, dir)
+	pki := createKanamePKI(t, 312)
 	newProfile := func(origin, audience, name, id string) CLILoginProfile {
 		return CLILoginProfile{Origin: origin, AllowedACRs: []string{"1", "2"}, Kaname: PortalKaname{
-			Origin: issuer, Issuer: issuer, Audience: audience, OAuthCAFile: cert, UseIssuerJWKS: true,
+			Origin: issuer, Issuer: issuer, Audience: audience, OAuthCAFile: pki.ca, UseIssuerJWKS: true,
 			ClientIDFile:      writeFile(t, dir, name+".id", []byte(id), 0440),
 			EnrollmentReceipt: writeFile(t, dir, name+".receipt", []byte(id), 0600),
 			ClientSecretFile:  writeFile(t, dir, name+".secret", []byte("synthetic-"+name+"-secret\n"), 0600),
 			IntrospectionURL:  "https://kaname-internal.test/internal/tokens/introspect", IAMAddress: "kaname-internal.test:9443",
-			InspectionTLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}, Timeout: Duration(time.Second),
+			InspectionTLS: pki.identity, Timeout: Duration(time.Second),
 		}}
 	}
 	primary := newProfile(primaryAudience, primaryAudience, "primary", primaryID)

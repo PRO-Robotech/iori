@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/envwithdrawal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -420,7 +421,7 @@ func (c Config) loadRuntime(tasks *controlpull.Queue) (apiruntime.Config, error)
 		}
 		if c.protectedMetricsKaname() {
 			file := runtime.WorkloadEnrollment.KanameRESTCAFile
-			result.WorkloadEnrollment.KanameRESTReadTLS = func() (*tls.Config, error) { return loadKanameRESTTLS(file) }
+			result.WorkloadEnrollment.KanameRESTReadTLS = func() (ioriclient.WorkloadEnrollmentTLS, error) { return loadKanameRESTTLS(file) }
 		}
 	}
 	if !runtime.EmptyControllerCatalog {

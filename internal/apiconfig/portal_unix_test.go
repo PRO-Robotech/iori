@@ -49,6 +49,7 @@ func TestInstalledPublicPortalClientIDFile(t *testing.T) {
 func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	cert, key := writeInstallationCertificate(t, dir)
+	pki := createKanamePKI(t, 310)
 	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -67,9 +68,9 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 		"https": HTTPSListener{Address: ":8443", CertificateFile: cert, KeyFile: key},
 		"kaname": map[string]any{
 			"origin": issuer, "issuer": issuer, "audience": "iori-dev", "clientId": "console-iori", "clientSecretFile": secret,
-			"oauthCaFile": cert, "keys": []map[string]string{{"id": "verify", "algorithm": "EdDSA", "pemFile": publicKey}},
+			"oauthCaFile": pki.ca, "keys": []map[string]string{{"id": "verify", "algorithm": "EdDSA", "pemFile": publicKey}},
 			"introspectionUrl": "https://kaname-internal.test/internal/tokens/introspect", "iamAddress": "kaname-internal.test:9443",
-			"inspectionTls": MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}, "timeout": "1s",
+			"inspectionTls": pki.identity, "timeout": "1s",
 		},
 	}
 	data, err := json.Marshal(config)
@@ -266,10 +267,10 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 	})
 
 	t.Run("dedicated session revocation", func(t *testing.T) {
-		revocationCert, revocationKey := writeInstallationCertificate(t, protectedFixtureDir(t))
+		revocation := createKanamePKI(t, 311)
 		profile := KanameSessionRevocation{
 			Address: "session-owner.test:9443",
-			TLS:     MTLS{CertificateFile: revocationCert, KeyFile: revocationKey, CAFile: revocationCert},
+			TLS:     revocation.identity,
 		}
 		config["kaname"].(map[string]any)["sessionRevocation"] = &profile
 		encoded, err := json.Marshal(config)
@@ -288,7 +289,7 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 		}{
 			{"portal-revocation-url.json", KanameSessionRevocation{Address: "https://session-owner.test:9443", TLS: profile.TLS}},
 			{"portal-revocation-no-key.json", KanameSessionRevocation{Address: profile.Address,
-				TLS: MTLS{CertificateFile: revocationCert, CAFile: revocationCert}}},
+				TLS: MTLS{CertificateFile: revocation.identity.CertificateFile, CAFile: revocation.ca}}},
 		} {
 			config["kaname"].(map[string]any)["sessionRevocation"] = invalid.profile
 			encoded, err := json.Marshal(config)

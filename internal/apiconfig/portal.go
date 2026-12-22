@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ioricred"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 type PortalConfig struct {
@@ -130,30 +132,111 @@ func (c PortalKaname) loadOAuthClient() (portalOAuthClient, error) {
 }
 
 func (c PortalKaname) openClient(redirectURI string, client portalOAuthClient) (*cliportal.Kaname, error) {
-	roots, err := LoadRoots(c.OAuthCAFile)
-	if err != nil {
-		return nil, err
-	}
-	inspectionTLS, err := c.InspectionTLS.Load()
-	if err != nil {
-		return nil, err
-	}
 	admission := access.KanameConfig{
 		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
-		PortalClientID: client.id, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
+		PortalClientID: client.id, Timeout: c.Timeout.Value(),
 	}
-	if err := c.SessionRevocation.configure(&admission); err != nil {
-		return nil, err
+	if c.SessionRevocation != nil {
+		if c.SessionRevocation.Address == "" {
+			return nil, errors.New("sessionRevocation requires an explicit gRPC address")
+		}
+		admission.RevocationAddress = c.SessionRevocation.Address
 	}
 	return cliportal.NewKaname(cliportal.KanameConfig{
 		Origin: c.Origin, RedirectURI: redirectURI, ClientID: client.id, ClientSecret: string(client.secret),
-		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Timeout: c.Timeout.Value(),
+		ReadTLS: c.tlsMaterial(), Timeout: c.Timeout.Value(),
 		TokenProfile: ioricred.Config{
 			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: client.id, Keys: c.Keys,
 			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
 		},
 		LiveAdmission: admission, UseIssuerJWKS: c.UseIssuerJWKS,
 	})
+}
+
+func (c PortalKaname) tlsMaterial() func() (cliportal.KanameTLSMaterial, error) {
+	// The portal serializes reads. Pin each installed client identity across
+	// key and certificate changes, with independent identities per lane.
+	var inspectionURI, revocationURI string
+	return func() (cliportal.KanameTLSMaterial, error) {
+		roots, err := LoadRoots(c.OAuthCAFile)
+		if err != nil {
+			return cliportal.KanameTLSMaterial{}, err
+		}
+		now := time.Now()
+		primary, deadline, err := portalInspectionTLS(c.InspectionTLS, &inspectionURI, now)
+		if err != nil {
+			return cliportal.KanameTLSMaterial{}, err
+		}
+		material := cliportal.KanameTLSMaterial{
+			OAuth:     &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, VerifyConnection: checkKanamePeer},
+			Admission: access.KanameTLSMaterial{Primary: primary, Deadline: deadline},
+		}
+		if c.SessionRevocation != nil {
+			revocation, deadline, err := portalInspectionTLS(c.SessionRevocation.TLS, &revocationURI, now)
+			if err != nil {
+				return cliportal.KanameTLSMaterial{}, err
+			}
+			material.Admission.Revocation = revocation
+			if deadline.Before(material.Admission.Deadline) {
+				material.Admission.Deadline = deadline
+			}
+		}
+		return material, nil
+	}
+}
+
+func portalInspectionTLS(files MTLS, identity *string, now time.Time) (*tls.Config, time.Time, error) {
+	cert, roots, err := portalInspectionMaterial(files)
+	if err != nil || cert.Leaf == nil || cert.Leaf.IsCA || len(cert.Leaf.URIs) != 1 {
+		return nil, time.Time{}, errKanameTLS
+	}
+	uri := cert.Leaf.URIs[0].String()
+	if !ownerhttp.ValidPeerURI(uri) || !ownerhttp.MatchesOnlyURI(cert.Leaf, uri) || (*identity != "" && uri != *identity) {
+		return nil, time.Time{}, errKanameTLS
+	}
+	// Kaname validates the client issuer using its own CA. The portal projects
+	// the server CA and the client pair, whose issuers can be distinct.
+	deadline := cert.Leaf.NotAfter
+	for _, der := range cert.Certificate {
+		issued, err := x509.ParseCertificate(der)
+		if err != nil || now.Before(issued.NotBefore) || !now.Before(issued.NotAfter) {
+			return nil, time.Time{}, errKanameTLS
+		}
+		if issued.NotAfter.Before(deadline) {
+			deadline = issued.NotAfter
+		}
+	}
+	*identity = uri
+	return &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert},
+		MinVersion: tls.VersionTLS12, VerifyConnection: checkKanamePeer}, deadline, nil
+}
+
+func portalInspectionMaterial(files MTLS) (tls.Certificate, *x509.CertPool, error) {
+	directory := filepath.Dir(files.CAFile)
+	if directory != filepath.Dir(files.CertificateFile) || directory != filepath.Dir(files.KeyFile) {
+		cfg, err := files.Load()
+		if err != nil {
+			return tls.Certificate{}, nil, err
+		}
+		return cfg.Certificates[0], cfg.RootCAs, nil
+	}
+	paths := [3]kanameTLSFile{{files.CAFile, maxCertificateSize, false}, {files.CertificateFile, maxCertificateSize, false}, {files.KeyFile, maxPrivateKeySize, true}}
+	for _, file := range paths {
+		if !validMaterialPath(file.path) {
+			return tls.Certificate{}, nil, errKanameTLS
+		}
+	}
+	raw, err := readSystemKanameTLS(paths)
+	defer clear(raw[2])
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	pair, err := parseKeyPair(raw[1], raw[2])
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(raw[0]) {
+		return tls.Certificate{}, nil, errKanameTLS
+	}
+	return pair, roots, nil
 }
 
 func (c PortalKaname) oauthClientID() (string, error) {
