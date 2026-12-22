@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Iori · Приложения</title>
+  <title>{{.Title}} · Iori</title>
   <link rel="stylesheet" href="/assets/console.css">
   {{if eq .Scope "revisions"}}<script src="/assets/revision.js" defer></script>{{end}}
   <script src="/assets/console.js" defer></script>
@@ -21,10 +21,11 @@
     <nav aria-label="Навигация" id="crumbs" {{if not .Embedded}}hidden{{end}}></nav>
     {{if .Scope}}
     <div class="heading">
-      <h1>{{if eq .Scope "projects"}}Приложения{{else if eq .Scope "applications"}}Окружения{{else if eq .Scope "environments"}}История ревизий{{else}}Статус ревизии{{end}}</h1>
+      <h1>{{.Title}}</h1>
       <button id="refresh" type="button" hidden>Обновить</button>
     </div>
     <p id="parent" hidden></p>
+    {{if .Embedded}}<nav aria-label="Разделы окружения" id="sections" hidden></nav>{{end}}
     {{else}}
     <section class="entry">
       <h1>Открыть ресурс</h1>

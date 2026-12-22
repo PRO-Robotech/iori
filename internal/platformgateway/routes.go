@@ -35,6 +35,7 @@ type Route struct {
 	registrationClaim bool
 	workloadGrant     *ioriclient.WorkloadGrantLookup
 	metrics           metrics.Query
+	browserPageToken  bool
 }
 
 // Match selects an allowlisted route by its public authority, method and path.
@@ -48,7 +49,7 @@ func Match(hosts Hosts, r *http.Request) (Route, bool) {
 			if r.URL.ForceQuery || r.URL.RawQuery != "" {
 				return Route{}, false
 			}
-			return Route{Backend: Iori, Name: page.Name}, true
+			return Route{Backend: Iori, Name: page.Name, browserPageToken: page.AcceptsCursor()}, true
 		}
 		return matchGroups(r, ioriAPI, cliLogin)
 	case hosts.Registration, hosts.Vault:
@@ -98,6 +99,7 @@ func matchGroups(r *http.Request, groups ...routeGroup) (Route, bool) {
 
 const (
 	applicationMetricsRoute = "ApplicationMetrics_Read"
+	workloadUsageRoute      = "WorkloadUsage_Read"
 	resourceIDSuffix        = `[0-9a-hjkmnp-tv-z]{17}`
 	positiveRevision        = `[1-9][0-9]{0,18}`
 	// The last character has four data bits and two zero padding bits.
@@ -156,7 +158,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodGet, environment+"/specRevisions/"+positiveRevision, "EnvironmentService_GetSpecRevision"),
 	pattern(http.MethodGet, environment+"/status", "EnvironmentService_GetRevisionStatus"),
 	pattern(http.MethodGet, environment+"/metrics", applicationMetricsRoute),
-	pattern(http.MethodGet, environment+"/resources", "WorkloadUsage_Read"),
+	pattern(http.MethodGet, environment+"/resources", workloadUsageRoute),
 	pattern(http.MethodGet, environment+"/ingressLogs", "IngressLogs_Read"),
 	pattern(http.MethodGet, environment+"/buildLogs", "BuildLogs_Read"),
 	pattern(http.MethodGet, environment+"/applicationLogs", "ApplicationLogs_Read"),

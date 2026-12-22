@@ -18,6 +18,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/cliportal/portalroute"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -30,110 +31,19 @@ const (
 )
 
 func TestEmbeddedPortalReadsRevisionThroughPublicAPI(t *testing.T) {
-	fixture := &portalTestFixture{
-		t: t, address: store.Address{AccountID: "account", ProjectID: "project",
-			ApplicationID: "iap-00000000000000001", EnvironmentID: portalTestEnv},
-		identity: cliportal.Identity{
-			SubjectID: "user:recipient", ClientID: "portal", AccountID: "account",
-			Audience: "iori", ACR: "1", ExpiresAt: time.Now().UTC().Add(time.Minute),
-		},
-	}
-	sessions, err := cliportal.NewSessionStore(cliportal.SessionConfig{
-		PortalOrigin: portalTestOrigin, APIOrigins: []string{portalTestOrigin}, AllowedACRs: []string{"1"},
-	})
+	fixture := newPortalTestFixture(t)
+	svc, err := fixture.service(t, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01}).WithRevisionStatusReads(fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	primary, err := cliportal.NewEmbeddedHandler(portalTestOrigin, sessions, fixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	login, err := cliportal.NewPublicLogin(primary)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	keys, err := service.NewPreconditionKeys("v1", map[string][]byte{"v1": bytes.Repeat([]byte{1}, 32)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := service.New(fixture, fixture, fixture, fixture, keys,
-		service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc, err := base.WithRevisionStatusReads(fixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverCertificate := testCert(t, x509.ExtKeyUsageServerAuth)
-	roots := x509.NewCertPool()
-	roots.AddCert(testCert(t, x509.ExtKeyUsageClientAuth).Leaf)
-	server, err := New(Config{
-		PublicAddress: "127.0.0.1:11443", PrivateAddress: "127.0.0.1:11444", OpsAddress: "127.0.0.1:11445",
-		PublicCertificate: serverCertificate, PrivateCertificate: serverCertificate, ControllerRoots: roots,
-		ShutdownTimeout: time.Second, PublicLogin: login,
-	}, Dependencies{
-		Service: svc, PublicAuthority: fixture, PrivateAuthority: fixture, ControllerVerifier: verifiedController{},
-		EmptyControllerCatalog: true, CheckReadiness: func(context.Context) (error, error) { return nil, nil },
-		Metrics: http.NotFoundHandler(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(server.private.Stop)
-
-	// Run only the assembled handler. The reserved origin has no API listener.
+	server := newEmbeddedPortalTestServer(t, fixture, svc)
+	browser := &portalTestBrowser{handler: server.public.Handler}
 	const page = "/environments/" + portalTestEnv + "/revisions/7"
-	var cookie *http.Cookie
-	var proof string
-	request := func(t *testing.T, method, path string, want int) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRequestWithContext(t.Context(), method, portalTestOrigin+path, nil)
-		r.Header.Set("Origin", portalTestOrigin)
-		if cookie != nil {
-			r.AddCookie(cookie)
-		}
-		if path == page+"/status" {
-			r.Header.Set("X-Iori-Revision-View", proof)
-			r.Header.Set("Authorization", "Bearer spoofed-browser-token")
-		}
-		w := httptest.NewRecorder()
-		server.public.Handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("%s %s: %d, want %d", method, path, w.Code, want)
-		}
-		return w
-	}
-	request(t, http.MethodGet, page, http.StatusServiceUnavailable)
+	browser.request(t, http.MethodGet, page, "", http.StatusServiceUnavailable)
 	server.probes.accepting.Store(true)
-	pageCookies := request(t, http.MethodGet, page, http.StatusOK).Result().Cookies()
-	if len(pageCookies) != 1 {
-		t.Fatalf("browser page set %d cookies", len(pageCookies))
-	}
-	cookie = pageCookies[0]
-	request(t, http.MethodGet, page+"/status", http.StatusUnauthorized)
-	start := request(t, http.MethodPost, page, http.StatusOK)
-	var authorization struct{ AuthorizationURL string }
-	if err := json.Unmarshal(start.Body.Bytes(), &authorization); err != nil {
-		t.Fatal(err)
-	}
-	location, err := url.Parse(authorization.AuthorizationURL)
-	if err != nil || location.Host != "kaname.invalid" || location.Query().Get("state") == "" {
-		t.Fatal("missing the configured OAuth state")
-	}
-	callback := cliportal.KanameOAuthCallbackPath + "?" + url.Values{
-		"state": {location.Query().Get("state")}, "code": {"fixture-code"},
-	}.Encode()
-	if reply := request(t, http.MethodGet, callback, http.StatusSeeOther); reply.Header().Get("Location") != page {
-		t.Fatal("OAuth callback returned to a different page")
-	}
-	viewPattern := regexp.MustCompile(`data-view="([A-Za-z0-9_-]{43})"`)
-	match := viewPattern.FindStringSubmatch(request(t, http.MethodGet, page, http.StatusOK).Body.String())
-	if len(match) != 2 {
-		t.Fatal("missing the revision view proof")
-	}
-	proof = match[1]
+	browser.signIn(t, page)
+	browser.request(t, http.MethodGet, page+"/status", "", http.StatusUnauthorized)
+	proof := browser.view(t, page)
 
 	for _, tc := range []struct {
 		name                           string
@@ -153,7 +63,7 @@ func TestEmbeddedPortalReadsRevisionThroughPublicAPI(t *testing.T) {
 			fixture.permitted, fixture.visible, fixture.revoke, fixture.authError = tc.permitted, tc.visible, tc.revoke, tc.authError
 			fixture.authentications, fixture.reads = 0, 0
 			fixture.traces = nil
-			reply := request(t, http.MethodGet, page+"/status", tc.status)
+			reply := browser.request(t, http.MethodGet, page+"/status", proof, tc.status)
 			if fixture.authentications != tc.authentications || fixture.reads != tc.reads {
 				t.Fatalf("authenticated %d times and read %d revisions, want %d and %d",
 					fixture.authentications, fixture.reads, tc.authentications, tc.reads)
@@ -174,6 +84,127 @@ func TestEmbeddedPortalReadsRevisionThroughPublicAPI(t *testing.T) {
 	}
 }
 
+func newPortalTestFixture(t *testing.T) *portalTestFixture {
+	t.Helper()
+	return &portalTestFixture{
+		t: t, address: store.Address{AccountID: "account", ProjectID: "project",
+			ApplicationID: "iap-00000000000000001", EnvironmentID: portalTestEnv},
+		identity: cliportal.Identity{
+			SubjectID: "user:recipient", ClientID: "portal", AccountID: "account",
+			Audience: "iori", ACR: "1", ExpiresAt: time.Now().UTC().Add(time.Minute),
+		},
+	}
+}
+
+func (f *portalTestFixture) service(t *testing.T, rules service.SpecRules) *service.Service {
+	t.Helper()
+	keys, err := service.NewPreconditionKeys("v1", map[string][]byte{"v1": bytes.Repeat([]byte{1}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := service.New(f, f, f, f, keys, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base
+}
+
+func newEmbeddedPortalTestServer(t *testing.T, fixture *portalTestFixture, svc *service.Service) *Server {
+	t.Helper()
+	sessions, err := cliportal.NewSessionStore(cliportal.SessionConfig{
+		PortalOrigin: portalTestOrigin, APIOrigins: []string{portalTestOrigin}, AllowedACRs: []string{"1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := cliportal.NewEmbeddedHandler(portalTestOrigin, sessions, fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := cliportal.NewPublicLogin(primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverCertificate := testCert(t, x509.ExtKeyUsageServerAuth)
+	roots := x509.NewCertPool()
+	roots.AddCert(testCert(t, x509.ExtKeyUsageClientAuth).Leaf)
+	server, err := New(Config{
+		PublicAddress: "127.0.0.1:11443", PrivateAddress: "127.0.0.1:11444", OpsAddress: "127.0.0.1:11445",
+		PublicCertificate: serverCertificate, PrivateCertificate: serverCertificate, ControllerRoots: roots,
+		ShutdownTimeout: time.Second, PublicLogin: login,
+	}, Dependencies{
+		Service: svc, PublicAuthority: fixture, PrivateAuthority: fixture, ControllerVerifier: verifiedController{},
+		EmptyControllerCatalog: true, CheckReadiness: func(context.Context) (error, error) { return nil, nil },
+		Metrics: http.NotFoundHandler(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.private.Stop)
+	return server
+}
+
+type portalTestBrowser struct {
+	handler http.Handler
+	cookie  *http.Cookie
+}
+
+func (b *portalTestBrowser) request(t *testing.T, method, path, proof string, want int) *httptest.ResponseRecorder {
+	t.Helper()
+	// Run only the assembled handler. The reserved origin has no API listener.
+	r := httptest.NewRequestWithContext(t.Context(), method, portalTestOrigin+path, nil)
+	r.Header.Set("Origin", portalTestOrigin)
+	if b.cookie != nil {
+		r.AddCookie(b.cookie)
+	}
+	if proof != "" {
+		r.Header.Set(portalroute.ViewHeader, proof)
+		r.Header.Set("Authorization", "Bearer spoofed-browser-token")
+		r.Header.Set("Prefer", "return=minimal")
+	}
+	w := httptest.NewRecorder()
+	b.handler.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%s %s: %d, want %d: %s", method, path, w.Code, want, w.Body)
+	}
+	return w
+}
+
+func (b *portalTestBrowser) signIn(t *testing.T, page string) {
+	t.Helper()
+	pageCookies := b.request(t, http.MethodGet, page, "", http.StatusOK).Result().Cookies()
+	if len(pageCookies) != 1 {
+		t.Fatalf("browser page set %d cookies", len(pageCookies))
+	}
+	b.cookie = pageCookies[0]
+	start := b.request(t, http.MethodPost, page, "", http.StatusOK)
+	var authorization struct{ AuthorizationURL string }
+	if err := json.Unmarshal(start.Body.Bytes(), &authorization); err != nil {
+		t.Fatal(err)
+	}
+	location, err := url.Parse(authorization.AuthorizationURL)
+	if err != nil || location.Host != "kaname.invalid" || location.Query().Get("state") == "" {
+		t.Fatal("missing the configured OAuth state")
+	}
+	callback := cliportal.KanameOAuthCallbackPath + "?" + url.Values{
+		"state": {location.Query().Get("state")}, "code": {"fixture-code"},
+	}.Encode()
+	if reply := b.request(t, http.MethodGet, callback, "", http.StatusSeeOther); reply.Header().Get("Location") != page {
+		t.Fatal("OAuth callback returned to a different page")
+	}
+}
+
+func (b *portalTestBrowser) view(t *testing.T, page string) string {
+	t.Helper()
+	viewPattern := regexp.MustCompile(`data-view="([A-Za-z0-9_-]{43})"`)
+	match := viewPattern.FindStringSubmatch(b.request(t, http.MethodGet, page, "", http.StatusOK).Body.String())
+	if len(match) != 2 {
+		t.Fatal("missing the browser view proof")
+	}
+	return match[1]
+}
+
 type portalTestFixture struct {
 	service.Repository
 	service.ManifestChecker
@@ -182,8 +213,11 @@ type portalTestFixture struct {
 	identity                   cliportal.Identity
 	authError                  error
 	permitted, visible, revoke bool
+	relation                   string
 	authentications, reads     int
 	traces                     []string
+	snapshot                   *store.Snapshot
+	assignment                 *store.AssignmentRecord
 }
 
 func (*portalTestFixture) BuildAuthorizationURL(state, challenge, _ string) (string, error) {
@@ -221,15 +255,14 @@ func (f *portalTestFixture) Check(_ context.Context, actor access.Actor, object,
 		f.t.Error("IAM check used a different principal or scope")
 		return false, access.ErrUnavailable
 	}
-	switch relation {
-	case "v_readrevisionstatus":
-		return f.permitted && !(f.revoke && f.authentications > 1), nil
-	case "v_readenvironment":
+	if relation == "v_readenvironment" {
 		return f.visible, nil
-	default:
-		f.t.Errorf("unexpected IAM relation %s", relation)
-		return false, access.ErrUnavailable
 	}
+	if relation == f.relation || relation == "v_readrevisionstatus" && f.relation == "" {
+		return f.permitted && !(f.revoke && f.authentications > 1), nil
+	}
+	f.t.Errorf("unexpected IAM relation %s", relation)
+	return false, access.ErrUnavailable
 }
 
 func (f *portalTestFixture) GetEnvironment(_ context.Context, id string) (store.Environment, error) {
@@ -242,6 +275,9 @@ func (f *portalTestFixture) Confirmed(_ context.Context, address store.Address) 
 
 func (f *portalTestFixture) ReadRevisionStatus(_ context.Context, address store.Address, revision int64, _ time.Time) (store.RevisionStatusState, error) {
 	f.reads++
+	if address == f.address && revision == 0 && f.snapshot != nil {
+		return store.RevisionStatusState{Assignment: store.AssignmentState{Address: address, Current: f.snapshot}, Target: f.snapshot}, nil
+	}
 	if address != f.address || revision != 7 {
 		f.t.Error("API read a different environment or revision")
 		return store.RevisionStatusState{}, store.ErrNotFound

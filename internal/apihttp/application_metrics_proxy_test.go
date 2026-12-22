@@ -14,12 +14,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
@@ -40,6 +42,61 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformgateway"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+func TestEmbeddedPortalApplicationMetricsRequiresProofForPrivateProxy(t *testing.T) {
+	const origin = "https://iori.example.test"
+	trust := metricsgrant.Trust{InstallationID: "instance-1", ClusterID: "iori-kind", Origin: origin}
+	roots, issue := metricsTestIdentities(t)
+	proxy, err := metricsproxy.NewClient(trust, "https://proxy.invalid", issue(metricsgrant.APICaller, x509.ExtKeyUsageClientAuth), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := time.Now().Unix()
+	for _, tc := range []struct {
+		name                      string
+		granted, visible          bool
+		status, apiCalls, lookups int
+	}{
+		{"exact grant without Gateway proof", true, true, http.StatusServiceUnavailable, 1, 2},
+		{"visibility alone", false, true, http.StatusForbidden, 0, 0},
+		{"hidden environment", false, false, http.StatusNotFound, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gatewayIAM := &metricsAuthorization{t: t, audience: origin, initial: tc.granted, visible: tc.visible}
+			apiIAM := &metricsAuthorization{t: t, audience: origin, initial: tc.granted, visible: tc.visible}
+			repo := &metricsRepository{address: metricsAddress}
+			api := metricsReaderEdge(t, apiIAM, repo, proxy)
+			var apiCalls int
+			dispatcher, err := platformgateway.NewPortalReadDispatcher(origin, gatewayIAM, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiCalls++
+				if r.TLS != nil || len(r.Header.Values(metricsgrant.Header)) != 0 {
+					t.Fatal("embedded read acquired a Gateway identity or proof")
+				}
+				api.ServeHTTP(w, r)
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := ioriclient.NewLocalReader(origin, func(context.Context) (ioriclient.Credential, error) {
+				return ioriclient.Credential{Bearer: "verified-metrics-bearer", SubjectID: "user:usr-00000000000000005", ClientID: "portal"}, nil
+			}, dispatcher)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GetConn: func(hostPort string) {
+				t.Fatalf("embedded read attempted an outbound connection to %s without proof", hostPort)
+			}})
+			query := appmetrics.Query{Metric: appmetrics.RequestRate, Start: end - 300, End: end, Step: 30}
+			series, meta, err := client.ReadApplicationMetrics(ctx, metricsAddress.EnvironmentID, query)
+			var apiErr *ioriclient.APIError
+			if !errors.As(err, &apiErr) || apiErr.HTTPStatus != tc.status || meta.HTTPStatus != tc.status || len(series.Samples) != 0 ||
+				gatewayIAM.authenticated != 1 || apiIAM.authenticated != tc.apiCalls || apiCalls != tc.apiCalls || repo.reads != tc.lookups {
+				t.Fatalf("HTTP %d, error %v, samples %v, Gateway auth %d, API auth %d, API calls %d, environment lookups %d",
+					meta.HTTPStatus, err, series.Samples, gatewayIAM.authenticated, apiIAM.authenticated, apiCalls, repo.reads)
+			}
+		})
+	}
+}
 
 func TestApplicationMetricsUsesAuthenticatedGatewayQueryTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

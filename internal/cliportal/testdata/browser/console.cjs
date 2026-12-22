@@ -65,10 +65,13 @@ async function check(browser, name, width, height) {
         errors.push("unexpected origin " + url.hostname);
         await route.abort();
     });
+    const screens = new Set();
     async function inspect(screen) {
+        screens.add(screen);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), screen + " overflow");
         assert.ok(await page.evaluate(() => !document.body.innerText.includes("test-bearer") &&
-            !document.body.innerText.includes("specDigest") && !document.cookie.includes("iori-revision") &&
+            !document.body.innerText.includes("specDigest") && !document.body.innerText.includes("sourceId") &&
+            !document.cookie.includes("iori-revision") &&
             !localStorage.length && !sessionStorage.length), screen + " sensitive data in browser");
         if (process.env.IORI_BROWSER_SCREENSHOTS) {
             const path = require("node:path").join(process.env.IORI_BROWSER_SCREENSHOTS, name + "-" + screen + ".png");
@@ -101,6 +104,62 @@ async function check(browser, name, width, height) {
     await link("staging").click();
     await link("№7").waitFor();
     await inspect("history");
+    const section = label => page.locator("#sections").getByRole("link", {name: label, exact: true}).click();
+    const exact = text => page.getByText(text, {exact: true}).waitFor();
+    await section("События");
+    await exact("ReportStatus");
+    await page.locator("#results summary").first().click();
+    await exact("Пользователь");
+    await inspect("events");
+    await page.locator("#next").click();
+    await exact("ReplaceSpec");
+    await page.locator("#previous").click();
+    await exact("ReportStatus");
+
+    await section("Журналы");
+    await exact("diagnostic-application-log <diagnostic-log-text>");
+    assert.equal(await page.locator("#results diagnostic-log-text").count(), 0);
+    await inspect("application-logs");
+    await section("Сборка");
+    await exact("diagnostic-build-log");
+    await inspect("build-logs");
+    await section("Входящие запросы");
+    await exact("GET 502");
+    await inspect("ingress");
+    await section("Ресурсы");
+    await exact("diagnostic-web");
+    await exact("0 мCPU");
+    await exact("0 Б/с");
+    await inspect("resources");
+
+    await section("HTTP");
+    await exact("Покрытие частичное. Пропуски не считаются нулями.");
+    await page.locator("#results summary").click();
+    await page.locator(".measurements").getByText("0 запр./с", {exact: true}).first().waitFor();
+    await inspect("requests");
+    await section("Ошибки 5xx");
+    await exact("Подтверждено покрытие всего интервала.");
+    await inspect("http-5xx");
+
+    await section("PostgreSQL");
+    await link("primary").waitFor();
+    await inspect("databases");
+    await link("primary").click();
+    await exact("PostgreSQLReady");
+    await exact("PostgreSQL готова");
+    await inspect("database-status");
+    await section("Метрики");
+    await page.getByRole("heading", {name: "Размер базы"}).waitFor();
+    assert.equal(await page.locator("#signal option").count(), 7);
+    await page.locator("#signal").selectOption("cnpg_pg_stat_database_deadlocks");
+    await page.getByRole("heading", {name: "Взаимные блокировки"}).waitFor();
+    await page.locator("#refresh").click();
+    await page.getByRole("heading", {name: "Взаимные блокировки"}).waitFor();
+    await inspect("database-metrics");
+    await section("Журнал");
+    await exact("diagnostic-database-log");
+    await inspect("database-logs");
+    await section("История");
     await link("№7").click();
     await page.getByText("BINDING_NOT_AVAILABLE", {exact: true}).waitFor();
     await inspect("status");
@@ -121,9 +180,10 @@ async function check(browser, name, width, height) {
     await link("№7").waitFor();
     assert.equal(expectedFailures.size, 0);
     assert.equal(logins, 1);
-    assert.ok(catalogs >= 7);
+    assert.ok(catalogs >= 21);
+    assert.equal(screens.size, 16);
     assert.deepEqual(errors, []);
-    console.log(name + " passed, 5 screens, " + catalogs + " catalog reads, one login");
+    console.log(name + " passed, " + screens.size + " screens, " + catalogs + " catalog reads, one login");
     await context.close();
 }
 

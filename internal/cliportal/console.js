@@ -6,7 +6,11 @@
     const byId = id => document.getElementById(id);
     const {view: proof, scope, embedded} = document.querySelector("main[data-view]").dataset;
     const revision = scope === "revisions";
-    const id = location.pathname.split("/").pop();
+    const path = location.pathname.split("/");
+    const id = path[revision ? 2 : 3];
+    const environment = embedded === "true" && (revision || path[2] === "environments");
+    const diagnostics = environment && !revision && scope !== "environments";
+    const orderStatus = scope === "database-status" && path.length > 5;
     const notice = byId("notice");
     const results = byId("results");
     const parent = byId("parent");
@@ -15,7 +19,7 @@
     const pager = byId("pager");
     const signIn = byId("signin");
     const button = signIn.querySelector("button");
-    const waiting = revision ? "Проверяем состояние ревизии…" : "Загружаем список…";
+    const waiting = revision ? "Проверяем состояние ревизии…" : diagnostics ? "Загружаем данные…" : "Загружаем список…";
     const unavailable = "Сервис временно недоступен. Повторите запрос позже.";
     const signedOut = "Войдите через Kaname, чтобы увидеть данные.";
     const pages = [{token: "", before: null}];
@@ -46,6 +50,10 @@
         return stamp;
     }
 
+    const detail = environment ? environmentDetails({
+        path, scope, id, node, link, time, results, parent, notice, sections: byId("sections"),
+    }) : null;
+
     function clear(message) {
         clearTimeout(expiry);
         results.replaceChildren();
@@ -56,6 +64,7 @@
             parent.hidden = true;
         }
         next = null;
+        if (detail) detail.sections.hidden = document.hidden || signingIn || !proof;
         delete notice.dataset.state;
         notice.textContent = message;
     }
@@ -112,7 +121,11 @@
         } else {
             results.append(node("p", "На этой странице нет доступных записей."));
         }
-        next = view.next ? {token: view.next, before: history ? view.items.at(-1).id : null} : null;
+        pagination(view);
+    }
+
+    function pagination(view) {
+        next = view.next ? {token: view.next, before: scope === "environments" ? view.items.at(-1).id : null} : null;
         byId("previous").disabled = pages.length === 1;
         byId("next").disabled = !next;
         byId("number").textContent = "Страница " + pages.length;
@@ -130,20 +143,31 @@
 
     function display(view, started) {
         const focus = document.activeElement?.getAttribute("href");
+        const activeSignal = document.activeElement?.id === "signal";
+        const opened = [...results.querySelectorAll("details[open]")].map(entry => entry.dataset.event || "samples");
         clear("");
+        const bounded = (revision && view.result === "ready") || (orderStatus && view.phase !== "Unknown");
+        const until = started + (revision ? view.freshForMs : view.freshForMillis);
+        if (bounded && !(performance.now() < until)) return clear(waiting);
         if (revision) {
-            const ready = view.result === "ready";
-            const until = started + view.freshForMs;
-            if (ready && !(performance.now() < until)) return clear(waiting);
             revisionReport(view, {results, crumbs, node, link, time, notice});
-            if (ready) {
-                if (!(performance.now() < until)) return clear(waiting);
-                expiry = setTimeout(() => clear(waiting), Math.max(0, Math.floor(until - performance.now())));
-            }
+        } else if (diagnostics) {
+            detail.render(view);
+            if (scope === "events") pagination(view);
         } else {
             catalog(view);
         }
+        if (bounded) {
+            if (!(performance.now() < until)) return clear(waiting);
+            expiry = setTimeout(() => clear(waiting), Math.max(0, Math.floor(until - performance.now())));
+        }
         results.hidden = false;
+        if (opened.length) {
+            for (const entry of results.querySelectorAll("details")) {
+                if (opened.includes(entry.dataset.event || "samples")) entry.open = true;
+            }
+        }
+        if (activeSignal) byId("signal")?.focus({preventScroll: true});
         if (focus && document.activeElement === document.body) {
             [...document.links].find(a => a.getAttribute("href") === focus)?.focus({preventScroll: true});
         }
@@ -183,7 +207,7 @@
             display(view, started);
             if (restarted) notice.textContent = "Ссылка на страницу устарела. Показываем начало списка.";
             retries = 0;
-            nextPoll = setTimeout(() => void read(version), revision ? 2000 : 30000);
+            nextPoll = setTimeout(() => void read(version), revision ? 2000 : orderStatus ? 5000 : 30000);
         } catch {
             if (version === generation) retry(version, 0);
         }

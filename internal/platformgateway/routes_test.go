@@ -60,7 +60,8 @@ func TestRevisionPortalRoutesOnPrimaryHost(t *testing.T) {
 		{http.MethodPost, page, "RevisionPortal_StartSignIn"},
 		{http.MethodGet, page + "/status", "RevisionPortal_Status"},
 	} {
-		assertMatchedRoute(t, routeTestHosts.Primary, test.method, test.path, Route{Backend: Iori, Name: test.name})
+		want := Route{Backend: Iori, Name: test.name, browserPageToken: test.name == "Console_Catalog"}
+		assertMatchedRoute(t, routeTestHosts.Primary, test.method, test.path, want)
 		assertUnmatchedRoute(t, routeTestHosts.Registration, test.method, test.path)
 		assertUnmatchedRoute(t, routeTestHosts.Vault, test.method, test.path)
 		assertUnmatchedRoute(t, routeTestHosts.Kaname, test.method, test.path)

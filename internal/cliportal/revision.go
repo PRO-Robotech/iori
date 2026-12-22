@@ -55,6 +55,9 @@ func (h *Handler) serveBrowser(w http.ResponseWriter, r *http.Request) {
 	case portalroute.Script, portalroute.RevisionScript:
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		if route.Name == portalroute.Script {
+			if h.embeddedReads {
+				_, _ = io.WriteString(w, diagnosticsScript+"\n")
+			}
 			_, _ = io.WriteString(w, consoleScript)
 		} else {
 			_, _ = io.WriteString(w, revisionScript)
@@ -78,9 +81,9 @@ func (h *Handler) serveBrowser(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		_ = consolePage.Execute(w, struct {
-			View, Scope string
-			Embedded    bool
-		}{proof, route.Scope, h.embeddedReads})
+			View, Scope, Title string
+			Embedded           bool
+		}{proof, route.Scope, browserTitle(route), h.embeddedReads})
 	case portalroute.SignIn, portalroute.RevisionSignIn:
 		h.startRevisionSignIn(w, r, browser, route.Page)
 	default:
@@ -152,11 +155,22 @@ func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser st
 	var meta ioriclient.ResponseMeta
 	if route.Name == portalroute.Catalog {
 		values := r.Header.Values(portalroute.CursorHeader)
-		if len(values) > 1 || len(values) == 1 && !ioriclient.ValidPageToken(values[0]) {
+		if len(values) > 1 || len(values) == 1 && (!route.AcceptsCursor() || !ioriclient.ValidPageToken(values[0])) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		view, meta, err = h.catalog(ctx, route, r.Header.Get(portalroute.CursorHeader))
+		cursor := r.Header.Get(portalroute.CursorHeader)
+		switch route.Scope {
+		case "projects", "applications", "environments":
+			view, meta, err = h.catalog(ctx, route, cursor)
+		case "events", "application-logs", "build-logs", "ingress-logs", "database-logs":
+			view, meta, err = h.diagnosticLogs(ctx, route, time.Now().UTC(), cursor)
+		case "metrics", "resources", "database-status", "database-metrics":
+			view, meta, err = h.statistics(ctx, route, time.Now().UTC())
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 	} else {
 		result, readErr := cliwait.ReadReady(ctx, h.revisions, route.ID, route.Revision)
 		meta, err = result.Meta, readErr
@@ -166,7 +180,7 @@ func (h *Handler) readBrowser(w http.ResponseWriter, r *http.Request, browser st
 		}
 	}
 	if err != nil {
-		continuation := route.Name == portalroute.Catalog && r.Header.Get(portalroute.CursorHeader) != ""
+		continuation := route.AcceptsCursor() && r.Header.Get(portalroute.CursorHeader) != ""
 		status := browserErrorStatus(err, continuation)
 		if status == http.StatusUnauthorized && meta.Challenge.Kind == ioriclient.ChallengeInvalidToken {
 			h.sessions.closeRevisionSession(r.Context(), browser, path, proof)
@@ -192,6 +206,12 @@ func revisionSessionErrorStatus(err error) int {
 }
 
 func browserErrorStatus(err error, continuation bool) int {
+	switch {
+	case errors.Is(err, ioriclient.ErrDatabaseOrderNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, errBrowserDatabaseRestricted):
+		return http.StatusForbidden
+	}
 	var remote *ioriclient.APIError
 	if errors.As(err, &remote) {
 		switch remote.HTTPStatus {

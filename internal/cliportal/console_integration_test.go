@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,13 @@ type consoleAuthority struct {
 	calls                            atomic.Int32
 	entered, release                 chan struct{}
 	status                           []byte
+	wrongSource, denyRevisionStatus  atomic.Bool
+	checkMu                          sync.Mutex
+	checks                           []consolePermissionCheck
+}
+
+type consolePermissionCheck struct {
+	subject, object, relation string
 }
 
 func (*consoleAuthority) Authenticate(_ context.Context, token string) (access.Actor, error) {
@@ -51,6 +59,9 @@ func (*consoleAuthority) Authenticate(_ context.Context, token string) (access.A
 }
 
 func (a *consoleAuthority) Check(ctx context.Context, who access.Actor, object, relation string) (bool, error) {
+	a.checkMu.Lock()
+	a.checks = append(a.checks, consolePermissionCheck{who.SubjectID, object, relation})
+	a.checkMu.Unlock()
 	if a.revoked.Load() || who.SubjectID != "user:qa" || access.TraceIDFromContext(ctx) == "" {
 		return false, nil
 	}
@@ -58,18 +69,30 @@ func (a *consoleAuthority) Check(ctx context.Context, who access.Actor, object, 
 	case "project:prj-test#viewer",
 		"iori_application:" + consoleApp + "#v_listenvironments",
 		"iori_environment:" + consoleEnv + "#v_readspechistory",
-		"iori_environment:" + consoleEnv + "#v_readrevisionstatus":
+		"iori_environment:" + consoleEnv + "#v_readenvironment",
+		"iori_environment:" + consoleEnv + "#v_readaudit",
+		"iori_environment:" + consoleEnv + "#v_readapplicationlogs",
+		"iori_environment:" + consoleEnv + "#v_readbuildlogs",
+		"iori_environment:" + consoleEnv + "#v_readingresslogs",
+		"iori_environment:" + consoleEnv + "#v_readdatabaselogs":
 		return true, nil
+	case "iori_environment:" + consoleEnv + "#v_readrevisionstatus":
+		return !a.denyRevisionStatus.Load(), nil
 	}
 	return false, nil
 }
 
 func (a *consoleAuthority) api(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	a.calls.Add(1)
-	if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer test-bearer-qa" ||
-		r.Header.Get("Cookie") != "" || r.Header.Get(portalroute.ViewHeader) != "" ||
-		r.Header.Get(portalroute.CursorHeader) != "" || r.Header.Get("X-Iori-Subject") != "" {
-		t.Error("unexpected browser authority at public read")
+	for name := range r.Header {
+		switch name {
+		case "Accept", "Authorization", "Prefer":
+		default:
+			t.Errorf("unexpected header %s at public read", name)
+		}
+	}
+	if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer test-bearer-qa" {
+		t.Error("unexpected recipient at public read")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -104,29 +127,36 @@ func (a *consoleAuthority) api(t *testing.T, w http.ResponseWriter, r *http.Requ
 	case "/iori/v1/environments/" + consoleEnv + "/status?revision=7":
 		_, _ = w.Write(a.status)
 	default:
-		t.Errorf("unexpected API request %q", r.URL.Path)
-		w.WriteHeader(http.StatusBadRequest)
+		if !a.diagnosticsAPI(t, w, r) {
+			t.Errorf("unexpected API request %q", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
 	}
 }
 
 func startConsole(t *testing.T) (*httptest.Server, *consoleAuthority) {
 	t.Helper()
-	a := &consoleAuthority{entered: make(chan struct{}), release: make(chan struct{})}
 	edge := httptest.NewUnstartedServer(nil)
 	primary := edge.Listener.Addr().String()
-	origin := "https://" + primary
-	local, err := platformgateway.NewPortalReadDispatcher(origin, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.api(t, w, r) }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler, status := cliportal.NewTestConsole(t, origin, local)
-	a.status = status
+	handler, a := newConsoleHandler(t, "https://"+primary)
 	api := httptest.NewTLSServer(handler)
 	t.Cleanup(api.Close)
 	edge.Config.Handler = testPortalGateway(t, primary, api, a)
 	edge.StartTLS()
 	t.Cleanup(edge.Close)
 	return edge, a
+}
+
+func newConsoleHandler(t *testing.T, origin string) (http.Handler, *consoleAuthority) {
+	t.Helper()
+	a := &consoleAuthority{entered: make(chan struct{}), release: make(chan struct{})}
+	local, err := platformgateway.NewPortalReadDispatcher(origin, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.api(t, w, r) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, status := cliportal.NewTestConsole(t, origin, local)
+	a.status = status
+	return handler, a
 }
 
 type consoleBrowser struct {
@@ -136,12 +166,17 @@ type consoleBrowser struct {
 
 func newConsoleBrowser(t *testing.T, server *httptest.Server) consoleBrowser {
 	t.Helper()
+	return newConsoleBrowserClient(t, server.URL, server.Client().Transport)
+}
+
+func newConsoleBrowserClient(t *testing.T, origin string, transport http.RoundTripper) consoleBrowser {
+	t.Helper()
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return consoleBrowser{server.URL, &http.Client{
-		Transport: server.Client().Transport, Jar: jar, Timeout: 8 * time.Second,
+	return consoleBrowser{origin, &http.Client{
+		Transport: transport, Jar: jar, Timeout: 8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/metricsgrant"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
+	workloadusage "github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc/codes"
@@ -238,12 +239,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route.Name == applicationMetricsRoute {
 		// Only the path selects the environment. The bounded public query
 		// contains a signal and window, never a tenant or backend selector.
-		q, ok := metrics.ParseQuery(r.URL.RawQuery)
-		if !ok || !q.Valid(time.Now()) {
+		if !route.bindApplicationMetrics(r.URL.RawQuery) {
 			writeGatewayFailure(w, route, ErrInvalidRequest)
 			return
 		}
-		route.metrics = q
 	} else {
 		var err error
 		query, err = url.ParseQuery(r.URL.RawQuery)
@@ -341,6 +340,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstream.ServeHTTP(w, forward)
 }
 
+func (route *Route) bindApplicationMetrics(raw string) bool {
+	query, ok := metrics.ParseQuery(raw)
+	if !ok || !query.Valid(time.Now()) {
+		return false
+	}
+	route.metrics = query
+	return true
+}
+
 // A bodyless HTTP/2 request can still carry a reader at EOF. Inspect one
 // byte even when the declared length is zero and reject read failures.
 func emptyRequestBody(r *http.Request, headers http.Header) bool {
@@ -401,7 +409,7 @@ func gatewayHeaders(route Route, r *http.Request) (http.Header, error) {
 	if route.Name == portalroute.Status || route.Name == portalroute.Catalog {
 		copyHeaders(out, input, revisionViewHeader)
 	}
-	if route.Name == portalroute.Catalog {
+	if route.browserPageToken {
 		copyHeaders(out, input, portalroute.CursorHeader)
 	}
 	if route.Backend == Iori && route.Protected {
@@ -453,6 +461,10 @@ func copyIoriHeaders(dst, src http.Header, route Route, query string) {
 		copyHeaders(dst, src, idempotencyHeader)
 	}
 	switch route.Name {
+	case workloadUsageRoute:
+		if values := src.Values("Prefer"); len(values) == 1 && values[0] == workloadusage.IOPreference {
+			dst.Set("Prefer", workloadusage.IOPreference)
+		}
 	case "EnvironmentService_ValidateSpec", "EnvironmentService_ReplaceSpec",
 		"SecretService_Create", "SecretService_Update", "SecretService_Delete", "SecretService_ReadValue",
 		"ConfigService_Create", "ConfigService_Update", "ConfigService_Delete":

@@ -24,7 +24,46 @@ var consoleStyle string
 //go:embed console.js
 var consoleScript string
 
+//go:embed diagnostics.js
+var diagnosticsScript string
+
 var consolePage = template.Must(template.New("console").Parse(consoleHTML))
+
+func browserTitle(route portalroute.Route) string {
+	switch route.Scope {
+	case "projects":
+		return "Приложения"
+	case "applications":
+		return "Окружения"
+	case "environments":
+		return "История ревизий"
+	case "revisions":
+		return "Статус ревизии"
+	case "events":
+		return "События"
+	case "resources":
+		return "Ресурсы"
+	case "metrics":
+		return "HTTP-трафик"
+	case "database-status":
+		if route.Database == "" {
+			return "Базы данных"
+		}
+		return "Состояние PostgreSQL"
+	case "database-metrics":
+		return "Метрики PostgreSQL"
+	case "database-logs":
+		return "Журнал PostgreSQL"
+	case "application-logs":
+		return "Журнал приложения"
+	case "build-logs":
+		return "Журнал сборки"
+	case "ingress-logs":
+		return "Входящие запросы"
+	default:
+		return "Консоль приложений"
+	}
+}
 
 // The browser receives a projection, never the raw spec, digest or operation data.
 type catalogRow struct {

@@ -9,6 +9,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	metrics "github.com/PRO-Robotech/iori/internal/appmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 const (
@@ -35,6 +38,21 @@ type Route struct {
 	Scope    string
 	ID       string
 	Revision int64
+	Database string
+	Metric   string
+}
+
+// AcceptsCursor applies to paginated SDK reads only. Live observations
+// obtain their time range and selection from the server.
+func (r Route) AcceptsCursor() bool {
+	if r.Name != Catalog {
+		return false
+	}
+	switch r.Scope {
+	case "projects", "applications", "environments", "events":
+		return true
+	}
+	return false
 }
 
 const idSuffix = "[0-9a-hjkmnp-tv-z]{17}"
@@ -81,21 +99,59 @@ func Match(method, path string) (Route, bool) {
 	if !ok {
 		return Route{}, false
 	}
-	raw, read := strings.CutSuffix(resource, "/catalog")
-	scope, id, _ := strings.Cut(raw, "/")
+	scope, rest, _ := strings.Cut(resource, "/")
+	// The first segment after the scope is always an ID. A project may
+	// itself be called "catalog".
+	rest, read := strings.CutSuffix(rest, "/catalog")
+	id, detail, hasDetail := strings.Cut(rest, "/")
+	route := page(method, "/console/"+scope+"/"+rest)
+	route.Scope, route.ID = scope, id
 	switch {
-	case scope == "projects" && project.MatchString(id),
-		scope == "applications" && application.MatchString(id),
-		scope == "environments" && environment.MatchString(id):
-		route := page(method, "/console/"+raw)
-		route.Scope, route.ID = scope, id
-		if read {
-			route.Name = Catalog
-			return route, method == http.MethodGet
+	case scope == "projects" && project.MatchString(id) && !hasDetail,
+		scope == "applications" && application.MatchString(id) && !hasDetail:
+	case scope == "environments" && environment.MatchString(id):
+		if hasDetail && !route.environmentDetail(detail) {
+			return Route{}, false
 		}
-		return route, true
+	default:
+		return Route{}, false
 	}
-	return Route{}, false
+	if read {
+		if method != http.MethodGet {
+			return Route{}, false
+		}
+		route.Name = Catalog
+	}
+	return route, true
+}
+
+func (r *Route) environmentDetail(detail string) bool {
+	switch detail {
+	case "resources", "events":
+		r.Scope = detail
+	case "logs/application", "logs/build", "logs/ingress":
+		r.Scope = strings.TrimPrefix(detail, "logs/") + "-logs"
+	case "metrics/" + metrics.RequestRate, "metrics/" + metrics.HTTP5xxRate:
+		r.Scope, r.Metric = "metrics", strings.TrimPrefix(detail, "metrics/")
+	case "databases":
+		r.Scope = "database-status"
+	default:
+		order, ok := strings.CutPrefix(detail, "databases/")
+		if !ok {
+			return false
+		}
+		name, action, _ := strings.Cut(order, "/")
+		if !databaseidentity.ValidRequestID(name) {
+			return false
+		}
+		switch action {
+		case "status", "logs", "metrics":
+			r.Scope, r.Database = "database-"+action, name
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func page(method, path string) Route {

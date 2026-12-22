@@ -65,13 +65,8 @@ func (d *PortalReadDispatcher) RoundTrip(r *http.Request) (*http.Response, error
 	if !ok || route.Backend != Iori || !route.Protected {
 		return nil, ErrNotFound
 	}
-	switch route.Name {
-	case "ApplicationService_List", "EnvironmentService_List", "EnvironmentService_ListSpecRevisions", "EnvironmentService_GetRevisionStatus":
-	default:
-		return nil, ErrNotFound
-	}
-	if _, err := url.ParseQuery(uri.RawQuery); err != nil {
-		return nil, ErrInvalidRequest
+	if err := bindPortalRead(&route, uri.RawQuery); err != nil {
+		return nil, err
 	}
 
 	reply := &portalReadReply{header: make(http.Header)}
@@ -88,17 +83,77 @@ func (d *PortalReadDispatcher) RoundTrip(r *http.Request) (*http.Response, error
 	}, nil
 }
 
+func bindPortalRead(route *Route, rawQuery string) error {
+	var keys []string
+	var required bool
+	switch route.Name {
+	case "ApplicationService_List", "EnvironmentService_List", "EnvironmentService_ListSpecRevisions", "EnvironmentService_GetRevisionStatus":
+		if _, err := url.ParseQuery(rawQuery); err != nil {
+			return ErrInvalidRequest
+		}
+		return nil
+	case applicationMetricsRoute:
+		if !route.bindApplicationMetrics(rawQuery) {
+			return ErrInvalidRequest
+		}
+		return nil
+	case "EnvironmentService_Get", workloadUsageRoute, "DatabaseOrderStatus_Read":
+		if rawQuery != "" {
+			return ErrInvalidRequest
+		}
+		return nil
+	case "EnvironmentService_ListAuditEvents":
+		keys = []string{"pageSize", "pageToken"}
+	case "IngressLogs_Read", "ApplicationLogs_Read", "BuildLogs_Read":
+		keys, required = []string{"start", "end", "limit"}, true
+	case "DatabaseLogs_Read":
+		keys, required = []string{"start", "end", "limit", "database"}, true
+	case "DatabaseMetrics_Read":
+		keys, required = []string{"start", "end"}, true
+	default:
+		return ErrNotFound
+	}
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return ErrInvalidRequest
+	}
+	for _, key := range keys {
+		switch values := query[key]; {
+		case len(values) == 1 && values[0] != "":
+			delete(query, key)
+		case len(values) == 0 && !required:
+		default:
+			return ErrInvalidRequest
+		}
+	}
+	if len(query) != 0 {
+		return ErrInvalidRequest
+	}
+	return nil
+}
+
 func (d *PortalReadDispatcher) dispatch(w http.ResponseWriter, route Route, original, forward *http.Request) {
 	headers, err := gatewayHeaders(route, original)
 	if err != nil {
 		writeGatewayFailure(w, route, err)
 		return
 	}
-	// The SDK sets both headers from the server-side credential and wire format.
-	copyHeaders(forward.Header, headers, "Accept", "Authorization")
+	if route.Name == applicationMetricsRoute && !emptyRequestBody(original, headers) {
+		writeGatewayFailure(w, route, ErrInvalidRequest)
+		return
+	}
+	// The SDK prepares the server-side credential and the opted-in preference.
+	copyHeaders(forward.Header, headers, "Accept", "Authorization", "Prefer")
 	ctx := access.WithTraceID(forward.Context(), rand.Text())
-	if _, err := authorizeRequest(ctx, d.policy, route, forward); err != nil {
+	admission, err := authorizeRequest(ctx, d.policy, route, forward)
+	if err != nil {
 		writeGatewayFailure(w, route, err)
+		return
+	}
+	// A metrics visibility lookup uses an authenticated Gateway connection.
+	// Only an exact grant may reach the API through this in-process dispatcher.
+	if route.Name == applicationMetricsRoute && admission.outcome != permissionConfirmed {
+		writeGatewayFailure(w, route, ErrForbidden)
 		return
 	}
 	if ctx.Err() == nil {

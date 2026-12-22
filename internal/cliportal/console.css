@@ -16,7 +16,7 @@
 body, h1, h2, p, ul, dl { margin: 0 }
 a { color: var(--link); text-decoration: none; font-weight: 600 }
 a:hover { text-decoration: underline; text-underline-offset: 3px }
-a:focus-visible, input:focus-visible, button:focus-visible, select:focus-visible {
+a:focus-visible, input:focus-visible, button:focus-visible, select:focus-visible, summary:focus-visible {
     outline: 3px solid #1183bf;
     outline-offset: 3px;
 }
@@ -46,7 +46,7 @@ header { background: var(--paper); border-bottom: 1px solid var(--stroke) }
 #signin, #refresh { margin-left: auto }
 .content { padding: 32px 0 70px }
 nav { flex-wrap: wrap; gap: 6px; font-size: .9rem; margin-bottom: 26px }
-nav a + a::before { content: ""; display: inline-block; height: .8em; border-left: 1px solid #84959b; margin: 0 10px 0 4px; transform: skew(-19deg) }
+#crumbs a + a::before { content: ""; display: inline-block; height: .8em; border-left: 1px solid #84959b; margin: 0 10px 0 4px; transform: skew(-19deg) }
 h1 { font-size: clamp(1.7rem, 4vw, 2.1rem); line-height: 1.2; letter-spacing: -.035em }
 h2 { font-size: 1.25rem; margin: 30px 0 12px }
 p, time, dt, #number, .product { color: var(--muted) }
@@ -88,7 +88,59 @@ dd { font-weight: 550; min-width: 0 }
 ul { padding: 0; list-style: none }
 li { border-inline-start: 4px solid #bc6529; padding: 16px 22px; margin-top: 10px }
 li p { margin-top: 4px }
+#sections { display: block; margin: 18px 0 8px }
+#sections div { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: center }
+#sections div:first-child { border-bottom: 1px solid var(--stroke); padding-bottom: 6px }
+#sections div + div { padding-top: 6px }
+#sections a { padding: 10px 12px; border-radius: 7px }
+#sections a[aria-current] { color: #fff; background: var(--link) }
+#sections div + div a[aria-current] { color: var(--link); background: #d9eeea }
+#results > .period { background: none; padding: 0; margin-bottom: 16px; border: 0; font-size: .92rem }
+#results > .count { padding: 0; margin-bottom: 8px; font-size: .9rem; border: 0; background: none }
+.entries, .resource-grid article, #results > article {
+    background: var(--paper); border: 1px solid var(--stroke); border-radius: 12px;
+    overflow-wrap: anywhere;
+}
+.entries > * { padding: 14px 20px }
+.entries > * + * { border-top: 1px solid var(--stroke) }
+.entries dl, .resource-grid dl { border: 0; margin: 10px 0 0; padding: 0 }
+summary { cursor: pointer; color: var(--link); font-weight: 600 }
+summary > * { margin-inline-end: 14px }
+summary time { font-weight: 400 }
+summary strong { color: var(--ink) }
+.meta, .database, .bounds, .measurements > div > div {
+    display: flex; gap: 4px 18px; align-items: baseline; flex-wrap: wrap;
+}
+.database, .bounds, .measurements > div > div { justify-content: space-between }
+.database a { padding: 5px 0 }
+.meta { color: var(--muted); font-size: .9rem; margin-bottom: 5px }
+.meta strong { color: var(--ink) }
+.meta .warning { color: #a33117 }
+.logs pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font: .915rem/1.55 ui-monospace, monospace }
+.resource-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 405px), 1fr)) }
+.resource-grid article, #results > article { padding: clamp(16px, 3vw, 28px) }
+.resource-grid h2, #results > article h2 { margin: 0 0 5px }
+.resource-grid dl { grid-template-columns: minmax(110px, 2fr) 3fr; font-variant-numeric: tabular-nums }
+.resource-grid p + p { margin-top: 14px; color: var(--ink) }
+#signal { max-width: 100%; margin-bottom: 18px; text-overflow: ellipsis }
+.reading { margin: 18px 0; font-variant-numeric: tabular-nums }
+.reading strong { color: var(--ink); font-size: 1.5rem; letter-spacing: -.035em }
+#results svg { width: 100%; display: block; fill: var(--link) }
+#results .grid { stroke: var(--stroke); stroke-width: 1 }
+.bounds, .bounds time { font-size: .8rem; color: var(--muted) }
+.measurements { margin-top: 20px; border-top: 1px solid var(--stroke); padding-top: 14px }
+.measurements > div { margin-top: 10px; max-height: 24rem; overflow: auto }
+.measurements > div > div { padding-block: 5px }
 @media (max-width: 760px) {
+    #sections a { padding-inline: 8px }
+    .entries > * { padding: 13px 14px }
+    summary > * { display: block; margin-inline-end: 0 }
+    summary time { display: inline }
+    .bounds { flex-direction: column }
+    .resource-grid dl { grid-template-columns: 1fr }
+    .resource-grid dt { padding-top: 8px }
+    .resource-grid dd { padding-bottom: 0 }
+
     .product, thead { display: none }
     .bar { min-height: 68px; gap: 10px }
     .content { padding-top: 22px }
