@@ -25,13 +25,15 @@ import (
 	"github.com/google/uuid"
 )
 
-type proxyAuthorizerFunc func(context.Context, Route, *http.Request) error
+type proxyAuthorizerFunc func(context.Context, Route, *http.Request) (Authorization, error)
 
-func (f proxyAuthorizerFunc) Authorize(ctx context.Context, route Route, r *http.Request) error {
+func (f proxyAuthorizerFunc) Authorize(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
 	return f(ctx, route, r)
 }
 
-func allowProxyRequest(context.Context, Route, *http.Request) error { return nil }
+func allowProxyRequest(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
+	return Authorization{target: authorizationTargetFor(ctx, route, r), outcome: decisionDeferred}, nil
+}
 
 func proxyUpstream(s *httptest.Server) Upstream {
 	roots := x509.NewCertPool()
@@ -125,7 +127,7 @@ func TestGatewayScopesCredentialsByOperation(t *testing.T) {
 		w.Header().Set("Retry-After", "7")
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
-	g := testGateway(t, routeTestHosts, upstreams, func(_ context.Context, route Route, r *http.Request) error {
+	g := testGateway(t, routeTestHosts, upstreams, func(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
 		called = append(called, route)
 		if !route.Protected || len(r.Header.Values("X-Kacho-Principal-Id")) != 0 {
 			t.Error("authorizer received external identity")
@@ -138,7 +140,7 @@ func TestGatewayScopesCredentialsByOperation(t *testing.T) {
 			r.Body.Close()
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 		}
-		return nil
+		return allowProxyRequest(ctx, route, r)
 	})
 	for _, test := range []struct{ method, target, body, operation string }{
 		{http.MethodPost, enroll, body, "ApplicationService_EnrollWorkloadIdentity"},
@@ -213,12 +215,12 @@ func TestGatewayPreservesBrowserAndIssuerContracts(t *testing.T) {
 		w.WriteHeader(http.StatusSeeOther)
 	})
 	var authorizations int
-	g := testGateway(t, routeTestHosts, upstreams, func(_ context.Context, route Route, _ *http.Request) error {
+	g := testGateway(t, routeTestHosts, upstreams, func(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
 		if route.Backend != Catalog {
 			t.Errorf("unexpected authorization on %s", route.Name)
 		}
 		authorizations++
-		return nil
+		return allowProxyRequest(ctx, route, r)
 	})
 	for _, want := range tests {
 		r := gatewayTestRequest(want.method, want.host, want.target, nil)
@@ -260,9 +262,9 @@ func TestGatewayRejectsUnsafeRequestsBeforeAuthorization(t *testing.T) {
 		t.Error("a rejected request reached an upstream")
 		w.WriteHeader(http.StatusInternalServerError)
 	})
-	g := testGateway(t, routeTestHosts, upstreams, func(context.Context, Route, *http.Request) error {
+	g := testGateway(t, routeTestHosts, upstreams, func(context.Context, Route, *http.Request) (Authorization, error) {
 		t.Error("an invalid request reached the authorizer")
-		return nil
+		return Authorization{}, ErrForbidden
 	})
 	for _, test := range []struct {
 		name, method, host, target string
@@ -331,8 +333,8 @@ func TestGatewayFailureContract(t *testing.T) {
 		{errors.New("unknown dependency failure"), routeTestHosts.Primary, "/iori/v1/applications", 503, 14, "DEPENDENCY_UNAVAILABLE", ""},
 	} {
 		t.Run(test.failure.Error()+"/"+test.host, func(t *testing.T) {
-			g := testGateway(t, routeTestHosts, upstreams, func(context.Context, Route, *http.Request) error {
-				return fmt.Errorf("synthetic secret: %w", test.failure)
+			g := testGateway(t, routeTestHosts, upstreams, func(context.Context, Route, *http.Request) (Authorization, error) {
+				return Authorization{}, fmt.Errorf("synthetic secret: %w", test.failure)
 			})
 			r := gatewayTestRequest(http.MethodGet, test.host, test.path, nil)
 			r.Header.Set("Authorization", "Bearer synthetic-access")
@@ -360,6 +362,88 @@ func TestGatewayFailureContract(t *testing.T) {
 	}
 }
 
+func TestGatewayRejectsInvalidAuthorizationResult(t *testing.T) {
+	upstreams := proxyUpstreams(t, func(_ Backend, _ http.ResponseWriter, _ *http.Request) {
+		t.Error("invalid admission reached an upstream")
+	})
+	for _, tc := range []struct {
+		name   string
+		edit   func(*Authorization, *http.Request) error
+		status int
+	}{
+		{"zero result", func(a *Authorization, _ *http.Request) error { *a = Authorization{}; return nil }, http.StatusForbidden},
+		{"unknown outcome", func(a *Authorization, _ *http.Request) error { a.outcome = 99; return nil }, http.StatusForbidden},
+		{"missing grant", func(a *Authorization, _ *http.Request) error { a.grant = authorizationGrant{}; return nil }, http.StatusForbidden},
+		{"expired grant", func(a *Authorization, _ *http.Request) error { a.grant.expiresAt = time.Unix(1, 0); return nil }, http.StatusForbidden},
+		{"missing authentication level", func(a *Authorization, _ *http.Request) error { a.grant.level = 0; return nil }, http.StatusForbidden},
+		{"different backend", func(a *Authorization, _ *http.Request) error { a.target.backend = Catalog; return nil }, http.StatusForbidden},
+		{"different route", func(a *Authorization, _ *http.Request) error { a.target.route = "ConfigService_Get"; return nil }, http.StatusForbidden},
+		{"different method", func(a *Authorization, _ *http.Request) error { a.target.method = http.MethodPatch; return nil }, http.StatusForbidden},
+		{"different path", func(a *Authorization, _ *http.Request) error { a.target.path = configs; return nil }, http.StatusForbidden},
+		{"changed query", func(_ *Authorization, r *http.Request) error { r.URL.RawQuery = "projectId=other"; return nil }, http.StatusForbidden},
+		{"error with result", func(_ *Authorization, _ *http.Request) error { return ErrUnavailable }, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := policyUser()
+			a.allow = "viewer"
+			p := &Policy{primary: a}
+			g := testGateway(t, routeTestHosts, upstreams, func(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
+				admission, err := p.Authorize(ctx, route, r)
+				if _, confirmed := admission.confirmed(); err != nil || !confirmed {
+					t.Fatalf("fixture requires an exact grant: %v", err)
+				}
+				err = tc.edit(&admission, r)
+				return admission, err
+			})
+			r := gatewayTestRequest(http.MethodGet, routeTestHosts.Primary, applications+"?projectId=original", nil)
+			r.Header.Set("Authorization", "Bearer original")
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("gateway status = %d, want %d", w.Code, tc.status)
+			}
+		})
+	}
+}
+
+func TestGatewayRejectsAuthorizationFromEarlierRequest(t *testing.T) {
+	var forwarded atomic.Int32
+	upstreams := proxyUpstreams(t, func(_ Backend, w http.ResponseWriter, _ *http.Request) {
+		forwarded.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	a := policyUser()
+	a.allow = "editor"
+	p := &Policy{primary: a}
+	var previous Authorization
+	g := testGateway(t, routeTestHosts, upstreams, func(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
+		if previous != (Authorization{}) {
+			return previous, nil
+		}
+		var err error
+		previous, err = p.Authorize(ctx, route, r)
+		return previous, err
+	})
+	for _, tc := range []struct {
+		bearer, body string
+		status       int
+	}{
+		{"first", `{"projectId":"first"}`, http.StatusNoContent},
+		{"second", `{"projectId":"second"}`, http.StatusForbidden},
+	} {
+		r := gatewayTestRequest(http.MethodPost, routeTestHosts.Primary, applications, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer "+tc.bearer)
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Fatalf("gateway status = %d, want %d", w.Code, tc.status)
+		}
+	}
+	if forwarded.Load() != 1 {
+		t.Fatalf("upstream received %d requests, want 1", forwarded.Load())
+	}
+}
+
 func TestGatewayUnavailableReadIsRetriedByIoriClient(t *testing.T) {
 	var calls atomic.Int32
 	upstreams := proxyUpstreams(t, func(backend Backend, w http.ResponseWriter, r *http.Request) {
@@ -373,11 +457,11 @@ func TestGatewayUnavailableReadIsRetriedByIoriClient(t *testing.T) {
 	front := httptest.NewUnstartedServer(nil)
 	hosts := routeTestHosts
 	hosts.Primary = front.Listener.Addr().String()
-	front.Config.Handler = testGateway(t, hosts, upstreams, func(context.Context, Route, *http.Request) error {
+	front.Config.Handler = testGateway(t, hosts, upstreams, func(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
 		if calls.Add(1) == 1 {
-			return ErrUnavailable
+			return Authorization{}, ErrUnavailable
 		}
-		return nil
+		return allowProxyRequest(ctx, route, r)
 	})
 	front.StartTLS()
 	t.Cleanup(front.Close)

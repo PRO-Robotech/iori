@@ -131,9 +131,20 @@ func TestPolicyResolvesExactAudienceAndResource(t *testing.T) {
 			if !ok {
 				t.Fatal("no route")
 			}
-			_, a.allow, _ = strings.Cut(tc.want, "#")
-			if err := p.Authorize(t.Context(), route, r); err != nil {
+			resource, action, _ := strings.Cut(tc.want, "#")
+			a.allow = action
+			admission, err := p.Authorize(t.Context(), route, r)
+			if err != nil {
 				t.Fatal(err)
+			}
+			confirmed, ok := admission.confirmed()
+			if !ok || confirmed.target.backend != route.Backend || confirmed.target.route != route.Name ||
+				confirmed.target.host != r.Host || confirmed.target.method != r.Method || confirmed.target.path != r.URL.Path ||
+				confirmed.grant.subjectID != a.actor.SubjectID || confirmed.grant.clientID != a.actor.ClientID ||
+				confirmed.grant.accountID != a.actor.AccountID || confirmed.grant.level != a.actor.Level ||
+				confirmed.grant.resource != resource || confirmed.grant.action != action ||
+				!confirmed.grant.expiresAt.Equal(a.actor.ExpiresAt) {
+				t.Fatal("exact decision lost its subject, action, resource, or route")
 			}
 			if other.token != "" || a.token != "opaque" || !slices.Equal(a.queries, []string{tc.want}) {
 				t.Fatalf("wrong admission %v", a.queries)
@@ -141,6 +152,39 @@ func TestPolicyResolvesExactAudienceAndResource(t *testing.T) {
 			got, err := io.ReadAll(r.Body)
 			if err != nil || string(got) != tc.body {
 				t.Fatal("changed body")
+			}
+		})
+	}
+}
+
+func TestPolicyGrantsNoExactPermissionForVisibilityOrDeferredDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, path, allow string
+		outcome                 authorizationOutcome
+		checks                  int
+	}{
+		{"visible environment", routeTestHosts.Primary, environments + "/" + routeTestEnvironment + "/specRevisions/1", "v_readenvironment", visibilityOnly, 2},
+		{"visible config", routeTestHosts.Primary, configs + "/" + routeTestConfig + "?includeValues=true", "v_readconfig", visibilityOnly, 2},
+		{"Iori decision", routeTestHosts.Primary, applications + "/" + routeTestApplication, "", decisionDeferred, 0},
+		{"Kaname decision", routeTestHosts.Kaname, "/iam/v1/me", "", decisionDeferred, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := policyUser()
+			a.allow = tc.allow
+			r := gatewayTestRequest(http.MethodGet, tc.host, tc.path, nil)
+			r.Header.Set("Authorization", "Bearer opaque")
+			route, ok := Match(routeTestHosts, r)
+			if !ok {
+				t.Fatal("no route")
+			}
+			ctx := access.WithTraceID(t.Context(), "local-request-id")
+			admission, err := (&Policy{primary: a, catalog: a}).Authorize(ctx, route, r)
+			if err != nil || len(a.queries) != tc.checks || admission.outcome != tc.outcome ||
+				!admission.admits(authorizationTargetFor(ctx, route, r)) {
+				t.Fatalf("admission = %v, checks = %v, err = %v", admission.outcome, a.queries, err)
+			}
+			if confirmed, ok := admission.confirmed(); ok || confirmed != (confirmedAuthorization{}) {
+				t.Fatal("admission without an exact allow produced a grant")
 			}
 		})
 	}
@@ -278,11 +322,11 @@ func TestImageImportRequiresStepUpAndPublication(t *testing.T) {
 	a := policyUser()
 	p := &Policy{primary: a}
 	a.actor.Level = 1
-	if err := p.Authorize(t.Context(), route, r); !errors.Is(err, ErrStepUp) || len(a.queries) != 0 {
+	if admission, err := p.Authorize(t.Context(), route, r); admission != (Authorization{}) || !errors.Is(err, ErrStepUp) || len(a.queries) != 0 {
 		t.Fatal("import admitted a weak session")
 	}
 	a.actor.Level = 2
-	if err := p.Authorize(t.Context(), route, r); !errors.Is(err, ErrForbidden) || !slices.Equal(a.queries, []string{"iori_application:" + routeTestApplication + "#v_publishimagerepository"}) {
+	if admission, err := p.Authorize(t.Context(), route, r); admission != (Authorization{}) || !errors.Is(err, ErrForbidden) || !slices.Equal(a.queries, []string{"iori_application:" + routeTestApplication + "#v_publishimagerepository"}) {
 		t.Fatal("import without permission must be forbidden")
 	}
 }
@@ -312,8 +356,8 @@ func TestGatewayDeniesBeforeProxyAndPreservesVisibility(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer opaque")
 			tc.edit(a, r)
 			route, _ := Match(routeTestHosts, r)
-			err := (&Policy{primary: a}).Authorize(t.Context(), route, r)
-			if !errors.Is(err, tc.want) || len(a.queries) != tc.count {
+			admission, err := (&Policy{primary: a}).Authorize(t.Context(), route, r)
+			if admission != (Authorization{}) || !errors.Is(err, tc.want) || len(a.queries) != tc.count {
 				t.Fatalf("got %v, calls %v", err, a.queries)
 			}
 		})
@@ -324,7 +368,7 @@ func TestGatewayDeniesBeforeProxyAndPreservesVisibility(t *testing.T) {
 		r := httptest.NewRequest("POST", "https://"+routeTestHosts.Kaname+path, nil)
 		r.Header.Set("Authorization", "Bearer opaque")
 		route, _ := Match(routeTestHosts, r)
-		if err := (&Policy{catalog: a}).Authorize(t.Context(), route, r); !errors.Is(err, ErrStepUp) || len(a.queries) != 0 {
+		if admission, err := (&Policy{catalog: a}).Authorize(t.Context(), route, r); admission != (Authorization{}) || !errors.Is(err, ErrStepUp) || len(a.queries) != 0 {
 			t.Errorf("no step-up on %s: %v", path, err)
 		}
 	}
@@ -347,7 +391,7 @@ func TestGatewayRefusesAmbiguousScopeBeforeIAMCheck(t *testing.T) {
 		r := httptest.NewRequest(tc.method, "https://"+routeTestHosts.Primary+tc.path, strings.NewReader(tc.body))
 		r.Header.Set("Authorization", "Bearer opaque")
 		route, _ := Match(routeTestHosts, r)
-		if err := (&Policy{primary: a}).Authorize(t.Context(), route, r); !errors.Is(err, ErrInvalidRequest) || len(a.queries) != 0 {
+		if admission, err := (&Policy{primary: a}).Authorize(t.Context(), route, r); admission != (Authorization{}) || !errors.Is(err, ErrInvalidRequest) || len(a.queries) != 0 {
 			t.Fatalf("accepted ambiguous scope %s %s: %v, %v", tc.method, tc.path, err, a.queries)
 		}
 	}

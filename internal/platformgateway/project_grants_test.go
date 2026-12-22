@@ -232,9 +232,9 @@ func TestGatewayRejectsBroadOrUnverifiedProjectGrantRequests(t *testing.T) {
 	upstreams := proxyUpstreams(t, func(Backend, http.ResponseWriter, *http.Request) {
 		t.Error("unverified request reached an upstream")
 	})
-	g := testGateway(t, routeTestHosts, upstreams, func(context.Context, Route, *http.Request) error {
+	g := testGateway(t, routeTestHosts, upstreams, func(context.Context, Route, *http.Request) (Authorization, error) {
 		t.Error("invalid request reached the authorizer")
-		return ErrForbidden
+		return Authorization{}, ErrForbidden
 	})
 	for _, tc := range []struct {
 		name, method, path, host, query, body, bearer string

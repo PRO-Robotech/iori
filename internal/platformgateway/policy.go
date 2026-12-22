@@ -137,9 +137,9 @@ var (
 	parentEnvironment = regexp.MustCompile("^ien-" + resourceIDSuffix + "$")
 )
 
-func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) error {
-	if p == nil || r == nil || !route.Protected {
-		return ErrForbidden
+func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) (Authorization, error) {
+	if p == nil || r == nil || r.URL == nil || !route.Protected {
+		return Authorization{}, ErrForbidden
 	}
 	var authority access.Authority
 	var rule permission
@@ -159,60 +159,65 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 		}
 	}
 	if rule.level == 0 {
-		return ErrForbidden
+		return Authorization{}, ErrForbidden
 	}
 	if authority == nil {
-		return ErrUnavailable
+		return Authorization{}, ErrUnavailable
 	}
 	headers := r.Header.Values("Authorization")
 	if len(headers) != 1 {
-		return ErrUnauthorized
+		return Authorization{}, ErrUnauthorized
 	}
 	scheme, bearer, separated := strings.Cut(headers[0], " ")
 	if !separated || !strings.EqualFold(scheme, "Bearer") || bearer == "" || len(bearer) > 16<<10 || strings.ContainsAny(bearer, " \t\r\n,") {
-		return ErrUnauthorized
+		return Authorization{}, ErrUnauthorized
 	}
-	ctx, cancel := context.WithTimeout(access.WithTraceID(ctx, rand.Text()), 3*time.Second)
+	if access.TraceIDFromContext(ctx) == "" {
+		ctx = access.WithTraceID(ctx, rand.Text())
+	}
+	target := authorizationTargetFor(ctx, route, r)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	actor, err := authority.Authenticate(ctx, bearer)
 	if err != nil {
-		return authorityFailure(err)
+		return Authorization{}, authorityFailure(err)
 	}
 	user, ok := strings.CutPrefix(actor.SubjectID, "user:")
 	if !ok || user == "" || actor.ClientID == "" || !time.Now().Before(actor.ExpiresAt) || actor.InstallationController {
-		return ErrUnauthorized
+		return Authorization{}, ErrUnauthorized
 	}
 	if route.registrationClaim && actor.DirectAudience == "" {
-		return ErrUnauthorized
+		return Authorization{}, ErrUnauthorized
 	}
 	if route.workloadGrant != nil && actor.SubjectID != route.workloadGrant.Subject {
-		return ErrForbidden
+		return Authorization{}, ErrForbidden
 	}
 	if (route.Name == databaseRegistrationRoute || route.Name == environmentWithdrawalRoute || route.workloadGrant != nil) &&
 		(actor.DirectAudience != "https://"+r.Host || !ids.IsValid(user, "usr")) {
-		return ErrUnauthorized
+		return Authorization{}, ErrUnauthorized
 	}
 	if actor.Level < rule.level {
-		return ErrStepUp
+		return Authorization{}, ErrStepUp
 	}
 	if route.registrationClaim {
 		if err := p.authorizeRegistrationClaim(ctx, r, actor); err != nil {
-			return err
+			return Authorization{}, err
 		}
 	}
 	if ctx.Err() != nil {
-		return ErrUnavailable
+		return Authorization{}, ErrUnavailable
 	}
 	if rule.source == serviceDecision {
 		if route.Backend == Catalog && route.Name == "AccountService_Create" {
-			_, err := readParent(route, r)
-			return err
+			if _, err := readParent(route, r); err != nil {
+				return Authorization{}, err
+			}
 		}
-		return nil
+		return Authorization{target: target, outcome: decisionDeferred}, nil
 	}
 	id, err := rule.scopeID(route, r)
 	if err != nil {
-		return err
+		return Authorization{}, err
 	}
 	object := rule.kind + ":" + id
 	check := func(relation string) (bool, error) {
@@ -229,17 +234,27 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 		return allowed, nil
 	}
 	allowed, err := check(rule.relation)
-	if err != nil || allowed {
-		return err
+	if err != nil {
+		return Authorization{}, err
+	}
+	if allowed {
+		return Authorization{
+			target: target, outcome: permissionConfirmed,
+			grant: authorizationGrant{
+				subjectID: actor.SubjectID, clientID: actor.ClientID, directAudience: actor.DirectAudience,
+				accountID: actor.AccountID, level: actor.Level,
+				resource: object, action: rule.relation, expiresAt: actor.ExpiresAt,
+			},
+		}, nil
 	}
 	if route.Backend == Catalog || route.Name == "importApplicationImage" {
-		return ErrForbidden
+		return Authorization{}, ErrForbidden
 	}
 	// Preserve Iori's visibility boundary for a denied or unknown target.
 	if rule.visible != "" {
 		visible, err := check(rule.visible)
 		if err != nil {
-			return err
+			return Authorization{}, err
 		}
 		if visible {
 			// A Kaname reader can ask Iori for the canonical outcome, but
@@ -249,12 +264,12 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 			// No gateway credentials or decision are passed to the service.
 			switch rule.kind {
 			case "iori_environment", "iori_application", "iori_config":
-				return nil
+				return Authorization{target: target, outcome: visibilityOnly}, nil
 			}
-			return ErrForbidden
+			return Authorization{}, ErrForbidden
 		}
 	}
-	return ErrNotFound
+	return Authorization{}, ErrNotFound
 }
 
 func authorityFailure(err error) error {

@@ -5,6 +5,7 @@ package platformgateway
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
@@ -42,7 +44,7 @@ var (
 // Authorizer admits protected requests before any exchange with their backend.
 // Its request contains only the headers permitted for the selected route.
 type Authorizer interface {
-	Authorize(context.Context, Route, *http.Request) error
+	Authorize(context.Context, Route, *http.Request) (Authorization, error)
 }
 
 // Upstream configures the private HTTPS origin, trusted CA pool and optional
@@ -276,8 +278,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	forward.Header = headers
 	forward.Trailer = nil
 	if route.Protected {
-		if err := g.authorize.Authorize(forward.Context(), route, forward); err != nil {
+		ctx := access.WithTraceID(forward.Context(), rand.Text())
+		target := authorizationTargetFor(ctx, route, forward)
+		admission, err := g.authorize.Authorize(ctx, route, forward)
+		if err != nil {
 			writeGatewayFailure(w, route, err)
+			return
+		}
+		if !admission.admits(target) || forward.URL == nil || target != authorizationTargetFor(ctx, route, forward) {
+			writeGatewayFailure(w, route, ErrForbidden)
 			return
 		}
 	}

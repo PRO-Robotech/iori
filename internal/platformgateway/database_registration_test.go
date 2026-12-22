@@ -122,9 +122,9 @@ func TestGatewayDatabaseRegistrationRejectsAmbiguousRequests(t *testing.T) {
 	upstreams := proxyUpstreams(t, func(_ Backend, _ http.ResponseWriter, _ *http.Request) {
 		t.Error("invalid receipt lookup reached an upstream")
 	})
-	gateway := testGateway(t, routeTestHosts, upstreams, func(_ context.Context, _ Route, _ *http.Request) error {
+	gateway := testGateway(t, routeTestHosts, upstreams, func(_ context.Context, _ Route, _ *http.Request) (Authorization, error) {
 		t.Error("invalid receipt lookup reached the authorizer")
-		return ErrForbidden
+		return Authorization{}, ErrForbidden
 	})
 	_, withoutBinding, _ := strings.Cut(databaseTestQuery, "&")
 	for _, test := range []struct {
