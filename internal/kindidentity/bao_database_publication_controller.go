@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 // BaoDatabasePublicationConfig binds an installation-owned controller Pod to
@@ -23,6 +24,7 @@ type BaoDatabasePublicationConfig struct {
 	OpenBaoOrigin, VaultPathPrefix string
 	Certificate                    BaoDatabaseCertificateControllerConfig
 	Tokens                         *BaoDatabaseEnrollmentTokenSource
+	KubernetesCA                   []byte
 }
 
 // BaoDatabasePublicationReceipt contains only public facts. The Iori owner
@@ -66,15 +68,38 @@ func ReconcileBaoDatabasePublication(ctx context.Context, cfg BaoDatabasePublica
 	if err != nil {
 		return none, err
 	}
-	a.pki.KubernetesJWT, err = s.ForDatabaseDataPKI(a.pki, p)
-	if err != nil {
-		return none, err
+	var desired DatabaseDataEnrollmentDesired
+	var read func(context.Context) (DatabaseDataEnrollmentDesired, error)
+	if len(cfg.KubernetesCA) != 0 {
+		audience, err := dborderowner.OpenBaoDatabaseDataKubernetesAudience(p.Enrollment.NamespaceID, p.Enrollment.Generation, p.Binding.SourceID)
+		if err != nil || !jwsv1.ValidJTI(c.DataReaderUID) {
+			return none, dborderowner.ErrInvalid
+		}
+		desired = DatabaseDataEnrollmentDesired{Publication: a.publication, Kubernetes: dborderowner.OpenBaoDatabaseDataKubernetesIdentity{
+			Audience: audience, ServiceAccountUID: c.DataReaderUID,
+			KubernetesCASHA256: sha256.Sum256([]byte(strings.TrimSpace(string(cfg.KubernetesCA)))),
+		}}
+		read = func(context.Context) (DatabaseDataEnrollmentDesired, error) { return desired, nil }
+	} else {
+		a.pki.KubernetesJWT, err = s.ForDatabaseDataPKI(a.pki, p)
+		if err != nil {
+			return none, err
+		}
+		plan, err := ReconcileBaoDatabaseDataPKI(ctx, a.pki, p)
+		if err != nil {
+			return none, err
+		}
+		desired, err = ReconcileBaoDatabaseCertificate(ctx, a.certificate, p, plan)
+		if err != nil {
+			return none, err
+		}
+		read = func(ctx context.Context) (DatabaseDataEnrollmentDesired, error) {
+			return ReadBaoDatabaseCertificateIssuance(ctx, a.certificate, p, plan)
+		}
 	}
-	plan, err := ReconcileBaoDatabaseDataPKI(ctx, a.pki, p)
-	if err != nil {
-		return none, err
-	}
-	desired, err := ReconcileBaoDatabaseCertificate(ctx, a.certificate, p, plan)
+	data := a.dataConfig(read)
+	data.KubernetesCA = cfg.KubernetesCA
+	data.KubernetesJWT, err = s.ForDataEnrollment(data, desired)
 	if err != nil {
 		return none, err
 	}
@@ -83,13 +108,6 @@ func ReconcileBaoDatabasePublication(ctx context.Context, cfg BaoDatabasePublica
 		return none, err
 	}
 	if err := ReconcileBaoDatabaseBindingEnrollment(ctx, a.metadata, a.pin); err != nil {
-		return none, err
-	}
-	data := a.dataConfig(func(ctx context.Context) (DatabaseDataEnrollmentDesired, error) {
-		return ReadBaoDatabaseCertificateIssuance(ctx, a.certificate, p, plan)
-	})
-	data.KubernetesJWT, err = s.ForDataEnrollment(data, desired)
-	if err != nil {
 		return none, err
 	}
 	entry, err := ReconcileBaoDatabaseDataEnrollment(ctx, data, desired)
@@ -110,8 +128,10 @@ func beginDatabasePublication(ctx context.Context, cfg BaoDatabasePublicationCon
 		cfg.VaultPathPrefix+"/"+p.Binding.SourceID != p.Binding.Reference.Path {
 		return none, dborderowner.ErrInvalid
 	}
-	if _, err := BuildBaoDatabaseDataCertificate(p); err != nil {
-		return none, err
+	if len(cfg.KubernetesCA) == 0 {
+		if _, err := BuildBaoDatabaseDataCertificate(p); err != nil {
+			return none, err
+		}
 	}
 	p.PublishedAt = p.PublishedAt.UTC()
 	read := dborderowner.OpenBaoBindingRead{Scope: cfg.Scope, Vault: p.Vault,
@@ -178,15 +198,20 @@ func (a databasePublicationAttempt) dataConfig(read func(context.Context) (Datab
 			}
 			issued.Publication.PublishedAt = issued.Publication.PublishedAt.UTC()
 			der := decodeKindPKIPEM(issued.CertificatePEM, "CERTIFICATE")
-			if issued.Publication != a.publication || len(der) == 0 {
+			if issued.Publication != a.publication ||
+				(len(der) == 0 && issued.Kubernetes == (dborderowner.OpenBaoDatabaseDataKubernetesIdentity{})) {
 				return none, dborderowner.ErrDenied
 			}
 			current, err := c.Confirm(ctx, key)
 			if err != nil {
 				return none, err
 			}
-			return DatabaseDataEnrollmentConfirmation{Assignment: current.Assignment, Publication: current.Publication,
-				ServerSPKISHA256: current.ServerSPKISHA256, CertificateSPKISHA256: issued.CertificateSPKISHA256, CertificateSHA256: sha256.Sum256(der)}, nil
+			confirmation := DatabaseDataEnrollmentConfirmation{Assignment: current.Assignment, Publication: current.Publication,
+				ServerSPKISHA256: current.ServerSPKISHA256, CertificateSPKISHA256: issued.CertificateSPKISHA256, Kubernetes: issued.Kubernetes}
+			if len(der) != 0 {
+				confirmation.CertificateSHA256 = sha256.Sum256(der)
+			}
+			return confirmation, nil
 		}}
 }
 
@@ -199,8 +224,12 @@ func (a databasePublicationAttempt) receipt(ctx context.Context, data DatabaseDa
 	if err != nil {
 		return none, err
 	}
-	if entry.SourceID != p.Binding.SourceID || entry.Enrollment != p.Enrollment ||
-		entry.CertificateSHA256 != sha256.Sum256(plan.certificate.Raw) || entry.TokenTTL != dborderowner.OpenBaoDatabaseDataMaxTokenTTL ||
+	var certificate [sha256.Size]byte
+	if plan.certificate != nil {
+		certificate = sha256.Sum256(plan.certificate.Raw)
+	}
+	if entry.SourceID != p.Binding.SourceID || entry.Enrollment != p.Enrollment || entry.Kubernetes != desired.Kubernetes ||
+		entry.CertificateSHA256 != certificate || entry.TokenTTL != dborderowner.OpenBaoDatabaseDataMaxTokenTTL ||
 		!validDatabaseDataIdentityID(entry.AliasID, p.Enrollment.NamespaceID) || entry.AliasID == entry.EntityID ||
 		entry.PolicyVersion < 0 || !entry.PolicyExpiresAt.IsZero() {
 		return none, dborderowner.ErrDenied
@@ -214,8 +243,9 @@ func (a databasePublicationAttempt) receipt(ctx context.Context, data DatabaseDa
 	if err != nil {
 		return none, err
 	}
-	valid := earlierDatabaseEnrollmentDeadline(current.Assignment.ValidUntil, plan.certificate.NotAfter)
-	if !current.Assignment.sameAssignment(a.assignment) || current.Publication != p || !time.Now().Add(entry.TokenTTL).Before(plan.certificate.NotAfter) ||
+	valid := plan.limit(current.Assignment.ValidUntil)
+	if !current.Assignment.sameAssignment(a.assignment) || current.Publication != p ||
+		(plan.certificate != nil && !time.Now().Add(entry.TokenTTL).Before(plan.certificate.NotAfter)) ||
 		!time.Now().Before(valid) || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}

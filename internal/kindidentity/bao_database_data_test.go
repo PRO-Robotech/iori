@@ -74,7 +74,20 @@ func TestDatabaseDataEnrollmentRequiresExactConfirmation(t *testing.T) {
 }
 
 func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
-	bao, root, tlsCA := startDatabaseEnrollmentBaoWithCA(t)
+	t.Run("certificate", func(t *testing.T) { checkOpenBaoNativeDatabaseDataEnrollment(t, false) })
+	t.Run("kubernetes", func(t *testing.T) { checkOpenBaoNativeDatabaseDataEnrollment(t, true) })
+}
+
+func checkOpenBaoNativeDatabaseDataEnrollment(t *testing.T, kubernetes bool) {
+	t.Helper()
+	var proxy string
+	var kubeCA []byte
+	var enableTokenReview func(dborderowner.OpenBaoDatabaseDataKubernetesIdentity) string
+	var dataReviews *atomic.Int64
+	if kubernetes {
+		proxy, kubeCA, enableTokenReview, dataReviews = startDatabaseDataTokenReview(t)
+	}
+	bao, root, tlsCA := startNativeTLSBao(t, proxy)
 	ctx := t.Context()
 	cfg, desired := databaseDataEnrollmentFixture(bao.origin)
 	cfg.TLSCA = tlsCA
@@ -84,21 +97,38 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	}
 	cfg.ServerSPKISHA256 = sha256.Sum256(response.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	response.Body.Close()
-	var issuerID string
-	cfg.Anchors, issuerID = nativeDatabaseEnrollmentCA(t, bao, root)
 	publication := &desired.Publication
 	role, err := dborderowner.OpenBaoDatabaseDataRoleName(publication.Enrollment.Generation, publication.Binding.SourceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certificate, private := nativeDatabaseEnrollmentCertificate(t, bao, root, issuerID, role)
-	desired.CertificatePEM = certificate
-	der := decodeKindPKIPEM(certificate, "CERTIFICATE")
-	leaf, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
+	var transportCertificate tls.Certificate
+	configureKubernetes := func() {
+		audience, err := dborderowner.OpenBaoDatabaseDataKubernetesAudience(publication.Enrollment.NamespaceID,
+			publication.Enrollment.Generation, publication.Binding.SourceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired.Kubernetes = dborderowner.OpenBaoDatabaseDataKubernetesIdentity{Audience: audience, ServiceAccountUID: uuid.NewString(),
+			KubernetesCASHA256: sha256.Sum256(cfg.KubernetesCA)}
 	}
-	desired.CertificateSPKISHA256 = sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	var der []byte
+	if kubernetes {
+		cfg.KubernetesCA = kubeCA
+		configureKubernetes()
+	} else {
+		var issuerID string
+		cfg.Anchors, issuerID = nativeDatabaseEnrollmentCA(t, bao, root)
+		certificate, private := nativeDatabaseEnrollmentCertificate(t, bao, root, issuerID, role)
+		desired.CertificatePEM = certificate
+		der = decodeKindPKIPEM(certificate, "CERTIFICATE")
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired.CertificateSPKISHA256 = sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		transportCertificate = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private}
+	}
 	plan, err := planDatabaseDataEnrollment(cfg, desired)
 	if err != nil {
 		t.Fatal(err)
@@ -145,18 +175,23 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	}
 	publication.Enrollment.NamespaceID = read(namespacePath)["id"].(string)
 	publication.Enrollment.MountAccessor = read(base + "sys/mounts/" + databaseBindingMount)["accessor"].(string)
+	if kubernetes {
+		configureKubernetes()
+	}
 	const dsn = "postgresql://fixture/primary"
 	ca := string(tlsCA)
 	path := publication.Binding.Reference.Path
 	write(base+path, map[string]any{"options": map[string]int{"cas": 0}, "data": map[string]string{"ca": ca, "dsn": dsn}})
 	write(base+path, map[string]any{"options": map[string]int{"cas": 1}, "data": map[string]string{"ca": "new-ca", "dsn": "postgresql://fixture/latest"}})
 	write(base+cfg.VaultPathPrefix+"/other", map[string]any{"data": map[string]string{"dsn": "other"}})
-	probes := provisionDatabaseDataRoundTripProbes(t, bao, root, *publication, role)
-	if err := bao.call(ctx, http.MethodPost, "auth/token/revoke-self", root, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := bao.call(ctx, http.MethodGet, "sys/mounts", root, nil, nil); err == nil {
-		t.Fatal("fixture root token remained active")
+	probes := provisionDatabaseDataRoundTripProbes(t, bao, root, *publication, role, kubernetes)
+	if !kubernetes {
+		if err := bao.call(ctx, http.MethodPost, "auth/token/revoke-self", root, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := bao.call(ctx, http.MethodGet, "sys/mounts", root, nil, nil); err == nil {
+			t.Fatal("fixture root token remained active")
+		}
 	}
 	cfg.KubernetesJWT = func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		if audience != "iori://kind/"+role || tokens[audience] == "" {
@@ -185,8 +220,12 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	}
 	changeFact = nil
 	entry, err := ReconcileBaoDatabaseDataEnrollment(ctx, cfg, desired)
+	var certificateHash [sha256.Size]byte
+	if !kubernetes {
+		certificateHash = sha256.Sum256(der)
+	}
 	if err != nil || entry.SourceID != publication.Binding.SourceID || entry.Enrollment != publication.Enrollment ||
-		entry.CertificateSHA256 != sha256.Sum256(der) || entry.TokenTTL != 5*time.Second || reviews.Load() != 4 {
+		entry.Kubernetes != desired.Kubernetes || entry.CertificateSHA256 != certificateHash || entry.TokenTTL != 5*time.Second || reviews.Load() != 4 {
 		t.Fatalf("data reader was not enrolled through the controller's four scoped sessions: %+v, %d reviews, %v", entry, reviews.Load(), err)
 	}
 	if repeated, err := ReconcileBaoDatabaseDataEnrollment(ctx, cfg, desired); err != nil || repeated != entry {
@@ -196,9 +235,43 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	if err != nil || bytes.Contains(encoded, []byte("-----BEGIN")) {
 		t.Fatal("enrollment receipt contains certificate material")
 	}
+	if kubernetes {
+		if _, found := read(base + "sys/auth")[databaseDataCertMount+"/"]; found {
+			t.Fatal("Kubernetes data enrollment installed the legacy certificate auth mount")
+		}
+		dataJWT := enableTokenReview(entry.Kubernetes)
+		tokenSource := func(_ context.Context, pin dborderowner.OpenBaoDatabaseDataFencePin) (string, time.Time, error) {
+			if pin.Enrollment != entry || pin.Role != role {
+				return "", time.Time{}, dborderowner.ErrDenied
+			}
+			return dataJWT, time.Now().Add(time.Minute), nil
+		}
+		checkDatabaseDataRoundTrip(t, bao, cfg, *publication, entry, role, transportCertificate, probes, dsn, ca, tokenSource)
+		if got := dataReviews.Load(); got != 2 {
+			t.Fatalf("expected one TokenReview per fenced Kubernetes data login, got %d", got)
+		}
+		replacement := entry.Kubernetes
+		replacement.ServiceAccountUID = uuid.NewString()
+		jwt := enableTokenReview(replacement)
+		body, err := json.Marshal(map[string]string{"role": role, "jwt": jwt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var unauthorized databaseDataFixtureToken
+		loginPath := base + "auth/" + dborderowner.OpenBaoDatabaseDataKubernetesMount + "/login"
+		if err := bao.call(ctx, http.MethodPost, loginPath, "", body, &unauthorized); err != nil ||
+			unauthorized.Auth.Token == "" || dataReviews.Load() != 3 {
+			t.Fatalf("could not authenticate the replacement account in the native fixture: %v", err)
+		}
+		if err := bao.call(ctx, http.MethodGet, base+path+"?version=1", unauthorized.Auth.Token, nil, nil); err == nil ||
+			!strings.HasSuffix(err.Error(), "HTTP 403") {
+			t.Fatal("a replacement account with the same name received the registered account's data ACL")
+		}
+		return
+	}
 
 	transport := bao.http.Transport.(*http.Transport).Clone()
-	transport.TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}}
+	transport.TLSClientConfig.Certificates = []tls.Certificate{transportCertificate}
 	login := baoClient{origin: bao.origin, http: &http.Client{Transport: transport, Timeout: time.Second}}
 	defer login.http.CloseIdleConnections()
 	loginPath := base + "auth/" + databaseDataCertMount + "/login"
@@ -232,7 +305,7 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 		t.Fatal("database credential was accepted after its one use")
 	}
 	t.Run("production data issuer and reader", func(t *testing.T) {
-		checkDatabaseDataRoundTrip(t, bao, cfg, *publication, entry, role, transport.TLSClientConfig.Certificates[0], probes, dsn, ca)
+		checkDatabaseDataRoundTrip(t, bao, cfg, *publication, entry, role, transport.TLSClientConfig.Certificates[0], probes, dsn, ca, nil)
 	})
 }
 
@@ -261,8 +334,12 @@ func databaseDataEnrollmentFixture(origin string) (DatabaseDataEnrollmentReconci
 
 func databaseDataEnrollmentFact(cfg DatabaseDataEnrollmentReconcileConfig, desired DatabaseDataEnrollmentDesired) DatabaseDataEnrollmentConfirmation {
 	now := time.Now()
+	var certificate [sha256.Size]byte
+	if desired.CertificatePEM != "" {
+		certificate = sha256.Sum256(decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE"))
+	}
 	return DatabaseDataEnrollmentConfirmation{Publication: desired.Publication, ServerSPKISHA256: cfg.ServerSPKISHA256,
-		CertificateSHA256:     sha256.Sum256(decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE")),
+		CertificateSHA256: certificate, Kubernetes: desired.Kubernetes,
 		CertificateSPKISHA256: desired.CertificateSPKISHA256, Assignment: DatabaseEnrollmentConfirmation{
 			Scope: cfg.Scope, EnrollmentGeneration: desired.Publication.Enrollment.Generation, AssignmentID: "assignment",
 			AssignmentGeneration: 3, AssignmentRevision: 2, WALGeneration: 1, ObservedAt: now, ValidUntil: now.Add(20 * time.Second),

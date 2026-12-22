@@ -235,17 +235,21 @@ func (s *BaoDatabaseEnrollmentTokenSource) issue(ctx context.Context, audience s
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	return requestDatabasePodToken(ctx, s.api, s.pod, FoundationAuditor(), bearer, audience, identity, s.checkToken)
+}
+
+func requestDatabasePodToken(ctx context.Context, api kubernetesAPI, pod databaseTokenBinding, actor FoundationRole, bearer, audience string,
+	identity databaseTokenClaims, check func(string, string, time.Time) (databaseTokenClaims, error),
+) (string, time.Time, error) {
 	until := time.Unix(identity.expiresAt, 0)
 	ctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	payload, err := json.Marshal(databaseTokenRequest{Version: databaseTokenRequestVersion, Kind: "TokenRequest",
-		Spec: databaseTokenRequestSpec{Audiences: []string{audience}, Expiration: databaseKubernetesTokenLifetime, Pod: s.pod}})
+		Spec: databaseTokenRequestSpec{Audiences: []string{audience}, Expiration: databaseKubernetesTokenLifetime, Pod: pod}})
 	if err != nil {
 		return "", time.Time{}, errors.New("could not encode Kubernetes database enrollment TokenRequest")
 	}
-	controller := FoundationAuditor()
-	path := "/api/v1/namespaces/" + controller.Namespace + "/serviceaccounts/" + controller.ServiceAccount + "/token"
-	api := s.api
+	path := "/api/v1/namespaces/" + actor.Namespace + "/serviceaccounts/" + actor.ServiceAccount + "/token"
 	api.token = bearer
 	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
 		return "", time.Time{}, err
@@ -256,7 +260,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) issue(ctx context.Context, audience s
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	token, expires, err := s.tokenResponse(raw, audience, identity.accountUID, time.Now())
+	token, expires, err := databasePodTokenResponse(raw, pod, audience, identity.accountUID, time.Now(), check)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -266,7 +270,9 @@ func (s *BaoDatabaseEnrollmentTokenSource) issue(ctx context.Context, audience s
 	return token, expires, nil
 }
 
-func (s *BaoDatabaseEnrollmentTokenSource) tokenResponse(raw []byte, audience, accountUID string, now time.Time) (string, time.Time, error) {
+func databasePodTokenResponse(raw []byte, pod databaseTokenBinding, audience, accountUID string, now time.Time,
+	check func(string, string, time.Time) (databaseTokenClaims, error),
+) (string, time.Time, error) {
 	response, err := nativecreate.DecodeObject(raw)
 	spec, _ := response["spec"].(map[string]any)
 	bound, _ := spec["boundObjectRef"].(map[string]any)
@@ -275,12 +281,12 @@ func (s *BaoDatabaseEnrollmentTokenSource) tokenResponse(raw []byte, audience, a
 	expires, stampErr := time.Parse(time.RFC3339, stamp)
 	if err != nil || response["apiVersion"] != databaseTokenRequestVersion || response["kind"] != "TokenRequest" ||
 		!databaseTokenAudience(spec["audiences"], audience) || databaseTokenInteger(spec["expirationSeconds"]) != databaseKubernetesTokenLifetime ||
-		bound["apiVersion"] != s.pod.Version || bound["kind"] != s.pod.Kind || bound["name"] != s.pod.Name || bound["uid"] != s.pod.UID ||
+		bound["apiVersion"] != pod.Version || bound["kind"] != pod.Kind || bound["name"] != pod.Name || bound["uid"] != pod.UID ||
 		stampErr != nil || !now.Before(expires) || expires.After(now.Add(databaseKubernetesTokenLifetime*time.Second+databaseKubernetesClockSkew)) {
 		return "", time.Time{}, errDatabaseKubernetesToken
 	}
 	token, _ := status["token"].(string)
-	claims, err := s.checkToken(token, audience, now)
+	claims, err := check(token, audience, now)
 	if err != nil || claims.accountUID != accountUID || !claims.hasCredentialID || claims.issuedAt < now.Add(-databaseKubernetesClockSkew).Unix() ||
 		claims.expiresAt-claims.issuedAt != databaseKubernetesTokenLifetime || claims.expiresAt < expires.Unix() ||
 		claims.expiresAt > expires.Add(databaseKubernetesClockSkew).Unix() {

@@ -28,6 +28,7 @@ type DatabaseDataEnrollmentDesired struct {
 	Publication           dborderowner.Publication
 	CertificatePEM        string
 	CertificateSPKISHA256 [sha256.Size]byte
+	Kubernetes            dborderowner.OpenBaoDatabaseDataKubernetesIdentity
 }
 
 // DatabaseDataEnrollmentConfirmation carries the authoritative publication,
@@ -38,6 +39,7 @@ type DatabaseDataEnrollmentConfirmation struct {
 	ServerSPKISHA256      [sha256.Size]byte
 	CertificateSHA256     [sha256.Size]byte
 	CertificateSPKISHA256 [sha256.Size]byte
+	Kubernetes            dborderowner.OpenBaoDatabaseDataKubernetesIdentity
 }
 
 // DatabaseDataEnrollmentReconcileConfig binds the platform controller to one
@@ -48,6 +50,7 @@ type DatabaseDataEnrollmentReconcileConfig struct {
 	VaultPathPrefix  string
 	TLSCA            []byte
 	Anchors          map[string]string
+	KubernetesCA     []byte
 	ServerSPKISHA256 [sha256.Size]byte
 	// Confirm independently reads the exact WAL-confirmed publication, active
 	// assignment and current cert-manager leaf pin on each call. The query's
@@ -57,12 +60,20 @@ type DatabaseDataEnrollmentReconcileConfig struct {
 }
 
 type databaseDataEnrollmentPlan struct {
-	desired     DatabaseDataEnrollmentDesired
-	role        databaseEnrollmentRole
-	issuer      *x509.Certificate
-	certificate *x509.Certificate
-	policy      string
-	delegation  DatabaseEnrollmentDelegation
+	desired      DatabaseDataEnrollmentDesired
+	role         databaseEnrollmentRole
+	issuer       *x509.Certificate
+	certificate  *x509.Certificate
+	policy       string
+	delegation   DatabaseEnrollmentDelegation
+	kubernetesCA string
+}
+
+func (p databaseDataEnrollmentPlan) limit(until time.Time) time.Time {
+	if p.certificate != nil {
+		return earlierDatabaseEnrollmentDeadline(until, p.certificate.NotAfter)
+	}
+	return until
 }
 
 // ReconcileBaoDatabaseDataEnrollment installs the publication's immutable
@@ -101,7 +112,8 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 	var none dborderowner.OpenBaoDatabaseDataIssuerEnrollment
 	ctx, cancel := context.WithTimeout(ctx, databaseEnrollmentReconcileTimeout)
 	defer cancel()
-	ctx, stop := context.WithDeadline(ctx, plan.certificate.NotAfter)
+	deadline, _ := ctx.Deadline()
+	ctx, stop := context.WithDeadline(ctx, plan.limit(deadline))
 	defer stop()
 	before, err := confirmDatabaseDataEnrollment(ctx, cfg, plan.desired)
 	if err != nil {
@@ -118,7 +130,13 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 		}
 		return fresh.Assignment.ValidUntil, ctx.Err()
 	}
-	if err := b.confirmDatabaseEnrollmentIssuer(ctx, "", plan.issuer); err != nil {
+	verifyIssuer := func() error {
+		if plan.issuer != nil {
+			return b.confirmDatabaseEnrollmentIssuer(ctx, "", plan.issuer)
+		}
+		return ctx.Err()
+	}
+	if err := verifyIssuer(); err != nil {
 		return none, err
 	}
 	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, cfg.KubernetesJWT, before.Assignment)
@@ -144,7 +162,7 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 				return err
 			}
 		}
-		return b.confirmDatabaseEnrollmentIssuer(ctx, "", plan.issuer)
+		return verifyIssuer()
 	}
 	if err := verifyAuthority(); err != nil {
 		return none, err
@@ -185,12 +203,18 @@ func confirmDatabaseDataEnrollment(ctx context.Context, cfg DatabaseDataEnrollme
 	started := time.Now()
 	publication := desired.Publication
 	fact, err := cfg.Confirm(ctx, publication.Key)
-	der := decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE")
+	kubernetesMatches := fact.Kubernetes == desired.Kubernetes
+	certificateMatches := false
+	if desired.Kubernetes != (dborderowner.OpenBaoDatabaseDataKubernetesIdentity{}) {
+		certificateMatches = fact.CertificateSHA256 == ([sha256.Size]byte{}) && fact.CertificateSPKISHA256 == ([sha256.Size]byte{})
+	} else if der := decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE"); len(der) != 0 {
+		certificateMatches = fact.CertificateSHA256 == sha256.Sum256(der) && fact.CertificateSPKISHA256 == desired.CertificateSPKISHA256
+	}
 	now := time.Now()
 	fact.Publication.PublishedAt = fact.Publication.PublishedAt.UTC()
 	publication.PublishedAt = publication.PublishedAt.UTC()
 	if err != nil || ctx.Err() != nil || fact.Publication != publication || fact.ServerSPKISHA256 != cfg.ServerSPKISHA256 ||
-		len(der) == 0 || fact.CertificateSHA256 != sha256.Sum256(der) || fact.CertificateSPKISHA256 != desired.CertificateSPKISHA256 ||
+		!kubernetesMatches || !certificateMatches ||
 		!fact.Assignment.valid(publication.Key.Scope, publication.Enrollment.Generation, started, now) {
 		return DatabaseDataEnrollmentConfirmation{}, errors.Join(errors.New("OpenBao database data enrollment requires the current confirmed publication and certificate pins"), ctx.Err())
 	}
@@ -212,27 +236,29 @@ func planDatabaseDataEnrollment(cfg DatabaseDataEnrollmentReconcileConfig, desir
 		ref.Version != "1" || p.Binding.LogicalVersion != "initial" || p.SourceRevision != "1" ||
 		!workloaddelivery.ValidMaterialDigest(p.SourceDigest) || !workloaddelivery.ValidMaterialDigest(p.EvidenceDigest) ||
 		!jwsv1.ValidJTI(p.AttemptID) || p.PublishedAt.IsZero() || p.PublishedAt.After(time.Now()) || !validDatabaseDataResources(p.Resources) ||
-		cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) || desired.CertificateSPKISHA256 == ([sha256.Size]byte{}) {
+		cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) {
 		return none, errors.New("invalid OpenBao database data publication coordinates")
 	}
-	issuer := databaseEnrollmentIssuer(cfg.Anchors)
-	if issuer == nil {
-		return none, errors.New("invalid native D5 certificate issuer")
-	}
-	leaf, err := x509.ParseCertificate(decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE"))
-	now := time.Now()
-	if err != nil || leaf.IsCA || !kindPKISubject(leaf.RawSubject, role) || !kindPKIP256(leaf.PublicKey) ||
-		leaf.KeyUsage != x509.KeyUsageDigitalSignature || !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) ||
-		len(leaf.UnknownExtKeyUsage) != 0 || len(leaf.UnhandledCriticalExtensions) != 0 ||
-		!bytes.Equal(leaf.RawIssuer, issuer.RawSubject) || !bytes.Equal(leaf.AuthorityKeyId, issuer.SubjectKeyId) ||
-		leaf.CheckSignatureFrom(issuer) != nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.NotAfter.After(issuer.NotAfter) ||
-		sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != desired.CertificateSPKISHA256 {
-		return none, errors.New("invalid public OpenBao database data certificate")
-	}
-	plan := databaseDataEnrollmentPlan{desired: desired, issuer: issuer, certificate: leaf, role: databaseEnrollmentRole{
-		name: role, certificate: strings.TrimSpace(desired.CertificatePEM),
+	plan := databaseDataEnrollmentPlan{desired: desired, role: databaseEnrollmentRole{
+		name:  role,
 		paths: map[string]any{ref.Path: map[string]any{"capabilities": []string{"read"}}},
 	}}
+	if desired.Kubernetes != (dborderowner.OpenBaoDatabaseDataKubernetesIdentity{}) {
+		ca := strings.TrimSpace(string(cfg.KubernetesCA))
+		if desired.CertificatePEM != "" || desired.CertificateSPKISHA256 != ([sha256.Size]byte{}) ||
+			!desired.Kubernetes.Valid(p.Enrollment.NamespaceID, p.Enrollment.Generation, source) ||
+			sha256.Sum256([]byte(ca)) != desired.Kubernetes.KubernetesCASHA256 {
+			return none, errors.New("invalid OpenBao database data Kubernetes identity")
+		}
+		if _, err := openBaoCARoots([]byte(ca), time.Now()); err != nil {
+			return none, err
+		}
+		plan.kubernetesCA = ca
+		delete(plan.role.paths, ref.Path)
+		plan.role.paths[dborderowner.OpenBaoDatabaseDataKubernetesPolicyPath(ref.Path)] = map[string]any{"capabilities": []string{"read"}}
+	} else if err := plan.readCertificate(cfg.Anchors); err != nil {
+		return none, err
+	}
 	policy, err := databaseEnrollmentPolicyDocument(plan.role)
 	if err != nil {
 		return none, err
@@ -240,6 +266,27 @@ func planDatabaseDataEnrollment(cfg DatabaseDataEnrollmentReconcileConfig, desir
 	plan.policy = string(policy)
 	plan.delegation, err = databaseDataEnrollmentDelegation(plan)
 	return plan, err
+}
+
+func (plan *databaseDataEnrollmentPlan) readCertificate(anchors map[string]string) error {
+	issuer := databaseEnrollmentIssuer(anchors)
+	if issuer == nil {
+		return errors.New("invalid native D5 certificate issuer")
+	}
+	desired := plan.desired
+	leaf, err := x509.ParseCertificate(decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE"))
+	now := time.Now()
+	if err != nil || leaf.IsCA || !kindPKISubject(leaf.RawSubject, plan.role.name) || !kindPKIP256(leaf.PublicKey) ||
+		leaf.KeyUsage != x509.KeyUsageDigitalSignature || !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) ||
+		len(leaf.UnknownExtKeyUsage) != 0 || len(leaf.UnhandledCriticalExtensions) != 0 ||
+		!bytes.Equal(leaf.RawIssuer, issuer.RawSubject) || !bytes.Equal(leaf.AuthorityKeyId, issuer.SubjectKeyId) ||
+		leaf.CheckSignatureFrom(issuer) != nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.NotAfter.After(issuer.NotAfter) ||
+		sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != desired.CertificateSPKISHA256 {
+		return errors.New("invalid public OpenBao database data certificate")
+	}
+	plan.issuer, plan.certificate = issuer, leaf
+	plan.role.certificate = strings.TrimSpace(desired.CertificatePEM)
+	return nil
 }
 
 func validDatabaseDataResources(r dborderowner.Resources) bool {

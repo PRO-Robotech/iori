@@ -31,11 +31,15 @@ type databaseDataRoundTripProbes struct {
 	entityRole           string
 }
 
-func provisionDatabaseDataRoundTripProbes(t *testing.T, bao baoClient, root string, publication dborderowner.Publication, role string) databaseDataRoundTripProbes {
+func provisionDatabaseDataRoundTripProbes(t *testing.T, bao baoClient, root string, publication dborderowner.Publication, role string, kubernetes bool) databaseDataRoundTripProbes {
 	t.Helper()
 	parent, child, _ := strings.Cut(publication.Vault.Namespace, "/")
 	probes := databaseDataRoundTripProbes{parent: parent + "/", child: child + "/", roles: make(map[string]string), entityRole: "fixture-data-probe-entity"}
 	authMount := dborderowner.OpenBaoDatabaseDataAuthMount
+	rolePath := "/certs/"
+	if kubernetes {
+		authMount, rolePath = dborderowner.OpenBaoDatabaseDataKubernetesMount, "/role/"
+	}
 	const issuerPolicy = "fixture-data-probe-issuer"
 	var issuerACL strings.Builder
 	// The fixture issuer can only mint the named one-use probe tokens. OpenBao
@@ -45,8 +49,11 @@ func provisionDatabaseDataRoundTripProbes(t *testing.T, bao baoClient, root stri
 		"sys/namespaces/" + child,
 		probes.child + "sys/mounts/" + publication.Vault.KVMount,
 		probes.child + "sys/mounts/auth/" + authMount,
-		probes.child + "auth/" + authMount + "/certs/" + role,
+		probes.child + "auth/" + authMount + rolePath + role,
 		probes.child + "sys/policies/acl/" + role,
+	}
+	if kubernetes {
+		paths = append(paths, probes.child+"auth/"+authMount+"/config")
 	}
 	names := []string{probes.entityRole}
 	for i, path := range paths {
@@ -137,6 +144,7 @@ func (p databaseDataRoundTripProbes) issue(ctx context.Context, bao baoClient, p
 
 func checkDatabaseDataRoundTrip(t *testing.T, bao baoClient, cfg DatabaseDataEnrollmentReconcileConfig, publication dborderowner.Publication,
 	entry dborderowner.OpenBaoDatabaseDataIssuerEnrollment, role string, certificate tls.Certificate, probes databaseDataRoundTripProbes, dsn, ca string,
+	kubernetesJWT func(context.Context, dborderowner.OpenBaoDatabaseDataFencePin) (string, time.Time, error),
 ) {
 	t.Helper()
 	path := probes.child + "identity/entity/id/" + entry.EntityID
@@ -157,9 +165,9 @@ func checkDatabaseDataRoundTrip(t *testing.T, bao baoClient, cfg DatabaseDataEnr
 	entry.PolicyExpiresAt = entry.PolicyExpiresAt.UTC()
 	pin := dborderowner.OpenBaoDatabaseDataFencePin{Scope: publication.Key.Scope, Vault: publication.Vault, Path: ref.Path, Role: role,
 		ServerSPKISHA256: cfg.ServerSPKISHA256, Enrollment: entry}
-	var authorizations, lookups, certificates, nativeProbes, leases int
+	var authorizations, lookups, credentials, nativeProbes, leases int
 	var probeError error
-	issuer, err := dborderowner.NewOpenBaoDatabaseDataIssuer(dborderowner.OpenBaoDatabaseDataIssuerConfig{
+	config := dborderowner.OpenBaoDatabaseDataIssuerConfig{
 		Scope: pin.Scope, Vault: pin.Vault, VaultPathPrefix: cfg.VaultPathPrefix, PrimaryVaultNamespace: primary.Namespace,
 		RootCAs: rootCAs, ServerSPKISHA256: pin.ServerSPKISHA256, Timeout: 3 * time.Second, LeasePublicKey: leaseKey,
 		// The fixture stands in for the independent workload ACL and active registry.
@@ -177,13 +185,6 @@ func checkDatabaseDataRoundTrip(t *testing.T, bao baoClient, cfg DatabaseDataEnr
 		ResolveEnrollment: func(context.Context, dborderowner.OpenBaoDatabaseDataAccess) (dborderowner.OpenBaoDatabaseDataIssuerEnrollment, error) {
 			lookups++
 			return entry, nil
-		},
-		LoadCertificate: func(_ context.Context, found dborderowner.OpenBaoDatabaseDataIssuerEnrollment) (tls.Certificate, error) {
-			certificates++
-			if found != entry {
-				return tls.Certificate{}, dborderowner.ErrDenied
-			}
-			return certificate, nil
 		},
 		ReadCredential: func(ctx context.Context, probe dborderowner.OpenBaoDatabaseDataProbe) (dborderowner.OpenBaoBindingEnrollmentCredential, error) {
 			nativeProbes++
@@ -210,7 +211,24 @@ func checkDatabaseDataRoundTrip(t *testing.T, bao baoClient, cfg DatabaseDataEnr
 			}
 			return dborderowner.OpenBaoDatabaseDataSignedFenceLease{Lease: lease, Signature: ed25519.Sign(signLease, body)}, nil
 		},
-	})
+	}
+	expectedProbes := 24
+	if kubernetesJWT != nil {
+		expectedProbes = 28
+		config.KubernetesJWT = func(ctx context.Context, found dborderowner.OpenBaoDatabaseDataFencePin) (string, time.Time, error) {
+			credentials++
+			return kubernetesJWT(ctx, found)
+		}
+	} else {
+		config.LoadCertificate = func(_ context.Context, found dborderowner.OpenBaoDatabaseDataIssuerEnrollment) (tls.Certificate, error) {
+			credentials++
+			if found != entry {
+				return tls.Certificate{}, dborderowner.ErrDenied
+			}
+			return certificate, nil
+		}
+	}
+	issuer, err := dborderowner.NewOpenBaoDatabaseDataIssuer(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +249,8 @@ func checkDatabaseDataRoundTrip(t *testing.T, bao baoClient, cfg DatabaseDataEnr
 		read.EvidenceExpiresAt = time.Now().Add(3 * time.Second)
 		value, err := reader.Read(t.Context(), read)
 		if err != nil || value != expected.value {
-			t.Fatalf("production read of %s failed: %v; lookups=%d certificates=%d probes=%d leases=%d; probe error: %v",
-				expected.key, err, lookups, certificates, nativeProbes, leases, probeError)
+			t.Fatalf("production read of %s failed: %v; lookups=%d credentials=%d probes=%d leases=%d; probe error: %v",
+				expected.key, err, lookups, credentials, nativeProbes, leases, probeError)
 		}
 		err = bao.call(t.Context(), http.MethodGet, pin.Vault.Namespace+"/"+ref.Path+"?version="+ref.Version, issued.Token, nil, nil)
 		if issued.Token == "" || !time.Now().Before(issued.ExpiresAt) || err == nil || !strings.HasSuffix(err.Error(), "HTTP 403") {
@@ -247,9 +265,9 @@ func checkDatabaseDataRoundTrip(t *testing.T, bao baoClient, cfg DatabaseDataEnr
 		t.Fatal(err)
 	}
 	if value, err := reader.Read(t.Context(), denied); value != "" || issued.Token != "" || !errors.Is(err, vaultkv.ErrUnavailable) ||
-		authorizations != 3 || lookups != 4 || certificates != 2 || leases != 2 || nativeProbes != 24 {
-		t.Fatalf("a changed binding digest reached native credential issuance: %v; authorizations=%d lookups=%d certificates=%d leases=%d probes=%d",
-			err, authorizations, lookups, certificates, leases, nativeProbes)
+		authorizations != 3 || lookups != 4 || credentials != 2 || leases != 2 || nativeProbes != expectedProbes {
+		t.Fatalf("a changed binding digest reached native credential issuance: %v; authorizations=%d lookups=%d credentials=%d leases=%d probes=%d",
+			err, authorizations, lookups, credentials, leases, nativeProbes)
 	}
 }
 

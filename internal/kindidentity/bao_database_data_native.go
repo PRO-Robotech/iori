@@ -23,6 +23,43 @@ import (
 
 var databaseDataNativeRole = regexp.MustCompile(`^db-data-[a-z2-7]{52}$`)
 
+type databaseDataAuthSpec struct {
+	mount, catalog, kind, entityName, aliasName string
+	config, parameters                          map[string]any
+	labels                                      map[string]string
+}
+
+func (plan databaseDataEnrollmentPlan) auth() databaseDataAuthSpec {
+	role, generation := plan.role.name, plan.desired.Publication.Enrollment.Generation
+	spec := databaseDataAuthSpec{
+		mount: databaseDataCertMount, catalog: databaseDataCertCatalog, kind: "cert", entityName: role, aliasName: role,
+		parameters: databaseDataCertificateParameters(plan.role),
+		labels:     map[string]string{"iori_database_generation": generation, "iori_database_role": role},
+	}
+	if identity := plan.desired.Kubernetes; identity != (dborderowner.OpenBaoDatabaseDataKubernetesIdentity{}) {
+		spec.mount, spec.kind = dborderowner.OpenBaoDatabaseDataKubernetesMount, "kubernetes"
+		spec.catalog = "auth/" + spec.mount + "/role"
+		spec.entityName, spec.aliasName = identity.EntityName(), identity.ServiceAccountUID
+		spec.labels = map[string]string{
+			"iori_database_generation": generation, "iori_database_service_account_uid": identity.ServiceAccountUID,
+			dborderowner.OpenBaoDatabaseDataMountMetadata: plan.desired.Publication.Vault.KVMount,
+		}
+		spec.config = map[string]any{
+			"kubernetes_host": FoundationKubernetesHost, "kubernetes_ca_cert": plan.kubernetesCA, "disable_local_ca_jwt": false,
+			"disable_iss_validation": true, "use_annotations_as_alias_metadata": false,
+		}
+		ttl := dborderowner.OpenBaoDatabaseDataMaxTokenTTL.String()
+		spec.parameters = map[string]any{
+			"bound_service_account_names":      dborderowner.OpenBaoDatabaseDataKubernetesAccount,
+			"bound_service_account_namespaces": dborderowner.OpenBaoDatabaseDataKubernetesNamespace,
+			"audience":                         identity.Audience, "alias_name_source": FoundationTokenAliasSource, "token_policies": role,
+			"token_type": "service", "token_no_default_policy": true, "token_num_uses": "1", "token_period": "0s",
+			"token_ttl": ttl, "token_max_ttl": ttl, "token_explicit_max_ttl": ttl,
+		}
+	}
+	return spec
+}
+
 func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, reader, writer string, plan databaseDataEnrollmentPlan) (
 	dborderowner.OpenBaoDatabaseDataIssuerEnrollment, error,
 ) {
@@ -42,21 +79,46 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 		}
 		return checkPublication(ctx)
 	}
-	const authPath = "sys/mounts/auth/" + databaseDataCertMount
+	spec := plan.auth()
+	authPath := "sys/mounts/auth/" + spec.mount
+	configPath := base + "auth/" + spec.mount + "/config"
 	ttl := dborderowner.OpenBaoDatabaseDataMaxTokenTTL
-	auth, err := b.ensureDatabaseEnrollmentInventoryEntry(ctx, reader, writer, base+"sys/auth", databaseDataCertMount+"/",
-		base+"sys/auth/"+databaseDataCertMount, map[string]any{"type": "cert", "local": false, "config": map[string]any{
-			"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": ttl.String(), "max_lease_ttl": ttl.String(),
-		}}, func(data map[string]any) bool { return matchDatabaseDataAuthMount(data, ttl) })
+	matchesMount := func(data map[string]any) bool {
+		if spec.config == nil {
+			return matchDatabaseDataAuthMount(data, ttl)
+		}
+		config, _ := data["config"].(map[string]any)
+		return databaseEnrollmentMountAccessor(data, "kubernetes", "auth_kubernetes_") != "" &&
+			(config["token_type"] == "service" || config["token_type"] == "default-service")
+	}
+	mountBody := map[string]any{"type": spec.kind, "local": false, "config": map[string]any{
+		"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": ttl.String(), "max_lease_ttl": ttl.String(),
+	}}
+	auth, err := b.ensureDatabaseEnrollmentInventoryEntry(ctx, reader, writer, base+"sys/auth", spec.mount+"/",
+		base+"sys/auth/"+spec.mount, mountBody, matchesMount)
 	if err != nil {
 		return none, err
 	}
 	accessor := auth["accessor"].(string)
+	matchesConfig := func(data map[string]any) bool {
+		return dborderowner.OpenBaoDatabaseDataKubernetesConfigMatches(data, plan.desired.Kubernetes.KubernetesCASHA256)
+	}
+	if spec.config != nil {
+		if _, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, configPath, configPath, spec.config, matchesConfig); err != nil {
+			return none, err
+		}
+	}
 	checkRoute := b.checkWrite
 	checkMount := func(ctx context.Context) error {
 		mount, err := b.readDatabaseEnrollmentRecord(ctx, reader, base+authPath)
-		if err != nil || !matchDatabaseDataAuthMount(mount, ttl) || mount["accessor"] != accessor {
+		if err != nil || !matchesMount(mount) || mount["accessor"] != accessor {
 			return errors.Join(errors.New("OpenBao database data auth mount changed during enrollment"), err)
+		}
+		if spec.config != nil {
+			config, err := b.readDatabaseEnrollmentRecord(ctx, reader, configPath)
+			if err != nil || !matchesConfig(config) {
+				return errors.Join(errors.New("OpenBao database data Kubernetes Auth changed during enrollment"), err)
+			}
 		}
 		return nil
 	}
@@ -69,39 +131,41 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 	if err := checkMount(ctx); err != nil {
 		return none, err
 	}
-	if err := b.verifyDatabaseDataCertCatalog(ctx, reader, base, role); err != nil {
+	if err := b.verifyDatabaseDataRoleCatalog(ctx, reader, base+spec.catalog, role); err != nil {
 		return none, err
 	}
 	policyPath := base + "sys/policies/acl/" + role
-	entityPath := base + "identity/entity/name/" + role
-	certPath := base + databaseDataCertCatalog + "/" + role
-	labels := map[string]string{"iori_database_generation": p.Enrollment.Generation, "iori_database_role": role}
+	entityPath := base + "identity/entity/name/" + spec.entityName
+	rolePath := base + spec.catalog + "/" + role
 	checkEntity := func(data map[string]any) bool {
-		return matchDatabaseDataEntity(data, role, p.Enrollment.NamespaceID, labels) &&
-			(databaseDataEmptyArray(data["aliases"]) || databaseDataAliasID(data, role, accessor, p.Enrollment.NamespaceID) != "")
+		return matchDatabaseDataEntity(data, spec.entityName, p.Enrollment.NamespaceID, spec.labels) &&
+			(databaseDataEmptyArray(data["aliases"]) || databaseDataAliasID(data, spec, accessor, p.Enrollment.NamespaceID) != "")
 	}
 	checkPolicy := func(data map[string]any) bool { return databaseDataPolicyVersion(data, role, plan.policy) >= 0 }
-	checkCert := func(data map[string]any) bool {
+	checkRole := func(data map[string]any) bool {
+		if spec.config != nil {
+			return dborderowner.OpenBaoDatabaseDataKubernetesRoleMatches(data, role, plan.desired.Kubernetes.Audience)
+		}
 		return matchDatabaseDataCertificate(data, plan.role, plan.certificate.Raw, ttl)
 	}
-	cert, err := b.readDatabaseEnrollmentRecord(ctx, reader, certPath)
-	if err != nil || (cert != nil && !checkCert(cert)) {
-		return none, errors.Join(errors.New("OpenBao database data cert role conflicts with the confirmed publication"), err)
+	boundRole, err := b.readDatabaseEnrollmentRecord(ctx, reader, rolePath)
+	if err != nil || (boundRole != nil && !checkRole(boundRole)) {
+		return none, errors.Join(errors.New("OpenBao database data auth role conflicts with the confirmed publication"), err)
 	}
 	policy, err := b.readDatabaseEnrollmentRecord(ctx, reader, policyPath)
-	if err != nil || (policy != nil && !checkPolicy(policy)) || (cert != nil && policy == nil) {
+	if err != nil || (policy != nil && !checkPolicy(policy)) || (boundRole != nil && policy == nil) {
 		return none, errors.Join(errors.New("OpenBao database data policy conflicts with the confirmed publication"), err)
 	}
 	entity, err := b.readDatabaseEnrollmentRecord(ctx, reader, entityPath)
 	if err != nil || (entity != nil && !checkEntity(entity)) {
 		return none, errors.Join(errors.New("OpenBao database data identity conflicts with the confirmed publication"), err)
 	}
-	alias, err := b.readDatabaseEnrollmentAlias(ctx, reader, base, accessor, role)
+	alias, err := b.readDatabaseEnrollmentAlias(ctx, reader, base, accessor, spec.aliasName)
 	entityID, _ := entity["id"].(string)
-	aliasID := databaseDataAliasID(entity, role, accessor, p.Enrollment.NamespaceID)
+	aliasID := databaseDataAliasID(entity, spec, accessor, p.Enrollment.NamespaceID)
 	if err != nil || (alias != nil && (entityID == "" || alias["id"] != entityID || aliasID == "")) ||
-		(!databaseDataEmptyArray(entity["aliases"]) && (aliasID == "" || alias == nil)) || (cert != nil && aliasID == "") {
-		return none, errors.Join(errors.New("OpenBao database data certificate alias conflicts with the confirmed publication"), err)
+		(!databaseDataEmptyArray(entity["aliases"]) && (aliasID == "" || alias == nil)) || (boundRole != nil && aliasID == "") {
+		return none, errors.Join(errors.New("OpenBao database data auth alias conflicts with the confirmed publication"), err)
 	}
 	if policy == nil {
 		policy, err = b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, policyPath, policyPath,
@@ -112,18 +176,18 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 	}
 	if entity == nil {
 		entity, err = b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, entityPath, entityPath,
-			map[string]any{"metadata": labels, "disabled": false}, checkEntity)
+			map[string]any{"metadata": spec.labels, "disabled": false}, checkEntity)
 		if err != nil {
 			return none, err
 		}
 		entityID = entity["id"].(string)
-		aliasID = databaseDataAliasID(entity, role, accessor, p.Enrollment.NamespaceID)
+		aliasID = databaseDataAliasID(entity, spec, accessor, p.Enrollment.NamespaceID)
 	}
 	if aliasID == "" {
 		// Alias creation has its own lookup so an existing native alias is
 		// never deliberately rebound to another entity.
 		readAlias := func() (map[string]any, error) {
-			found, err := b.readDatabaseEnrollmentAlias(ctx, reader, base, accessor, role)
+			found, err := b.readDatabaseEnrollmentAlias(ctx, reader, base, accessor, spec.aliasName)
 			if err != nil || found == nil {
 				return nil, err
 			}
@@ -134,18 +198,18 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 			return data, nil
 		}
 		if _, err := b.ensureDatabaseEnrollmentState(ctx, writer, base+"identity/entity-alias",
-			map[string]string{"name": role, "canonical_id": entityID, "mount_accessor": accessor}, readAlias,
+			map[string]string{"name": spec.aliasName, "canonical_id": entityID, "mount_accessor": accessor}, readAlias,
 			func(data map[string]any) bool {
-				return checkEntity(data) && data["id"] == entityID && databaseDataAliasID(data, role, accessor, p.Enrollment.NamespaceID) != ""
+				return checkEntity(data) && data["id"] == entityID && databaseDataAliasID(data, spec, accessor, p.Enrollment.NamespaceID) != ""
 			}); err != nil {
 			return none, err
 		}
 	}
-	if _, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, certPath, certPath, databaseDataCertificateParameters(plan.role), checkCert); err != nil {
+	if _, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, rolePath, rolePath, spec.parameters, checkRole); err != nil {
 		return none, err
 	}
 	entity, err = b.readDatabaseEnrollmentRecord(ctx, reader, entityPath)
-	aliasID = databaseDataAliasID(entity, role, accessor, p.Enrollment.NamespaceID)
+	aliasID = databaseDataAliasID(entity, spec, accessor, p.Enrollment.NamespaceID)
 	if err != nil || !checkEntity(entity) || entity["id"] != entityID || aliasID == "" {
 		return none, errors.Join(errors.New("OpenBao database data identity changed during enrollment"), err)
 	}
@@ -160,12 +224,16 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 	if err := checkMount(ctx); err != nil {
 		return none, err
 	}
-	if err := b.verifyDatabaseDataCertCatalog(ctx, reader, base, role); err != nil {
+	if err := b.verifyDatabaseDataRoleCatalog(ctx, reader, base+spec.catalog, role); err != nil {
 		return none, err
 	}
-	return dborderowner.OpenBaoDatabaseDataIssuerEnrollment{SourceID: p.Binding.SourceID, Enrollment: p.Enrollment,
-		AuthMountAccessor: accessor, EntityID: entityID, AliasID: aliasID, CertificateSHA256: sha256.Sum256(plan.certificate.Raw),
-		PolicyVersion: version, TokenTTL: ttl}, nil
+	enrollment := dborderowner.OpenBaoDatabaseDataIssuerEnrollment{SourceID: p.Binding.SourceID, Enrollment: p.Enrollment,
+		AuthMountAccessor: accessor, EntityID: entityID, AliasID: aliasID, Kubernetes: plan.desired.Kubernetes,
+		PolicyVersion: version, TokenTTL: ttl}
+	if plan.certificate != nil {
+		enrollment.CertificateSHA256 = sha256.Sum256(plan.certificate.Raw)
+	}
+	return enrollment, nil
 }
 
 func (b baoClient) verifyDatabaseDataRoute(ctx context.Context, reader string, p dborderowner.Publication) error {
@@ -183,20 +251,19 @@ func (b baoClient) verifyDatabaseDataRoute(ctx context.Context, reader string, p
 	return ctx.Err()
 }
 
-func (b baoClient) verifyDatabaseDataCertCatalog(ctx context.Context, reader, base, role string) error {
-	path := base + databaseDataCertCatalog
+func (b baoClient) verifyDatabaseDataRoleCatalog(ctx context.Context, reader, path, role string) error {
 	catalog, err := b.observeDatabaseEnrollment(ctx, "LIST", reader, path, nil)
 	if err != nil || catalog == nil {
 		return err
 	}
 	keys, ok := catalog["keys"].([]any)
 	if !ok {
-		return errors.New("invalid OpenBao database data certificate catalog")
+		return errors.New("invalid OpenBao database data role catalog")
 	}
 	for _, key := range keys {
 		name, _ := key.(string)
 		if !databaseDataNativeRole.MatchString(name) {
-			return errors.New("unexpected role in the OpenBao database data certificate catalog")
+			return errors.New("unexpected role in the OpenBao database data role catalog")
 		}
 		if name == role {
 			continue
@@ -205,7 +272,7 @@ func (b baoClient) verifyDatabaseDataCertCatalog(ctx context.Context, reader, ba
 		policies, ok := data["token_policies"].([]any)
 		legacy, _ := data["policies"].([]any)
 		if err != nil || !ok || slices.Contains(policies, any(role)) || slices.Contains(legacy, any(role)) {
-			return errors.Join(errors.New("OpenBao database data policy already has another certificate role binding"), err)
+			return errors.Join(errors.New("OpenBao database data policy already has another auth role binding"), err)
 		}
 	}
 	return nil
@@ -273,7 +340,7 @@ func matchDatabaseDataEntity(data map[string]any, role, namespaceID string, labe
 	return true
 }
 
-func databaseDataAliasID(entity map[string]any, role, accessor, namespaceID string) string {
+func databaseDataAliasID(entity map[string]any, spec databaseDataAuthSpec, accessor, namespaceID string) string {
 	aliases, _ := entity["aliases"].([]any)
 	if len(aliases) != 1 {
 		return ""
@@ -281,8 +348,8 @@ func databaseDataAliasID(entity map[string]any, role, accessor, namespaceID stri
 	alias, _ := aliases[0].(map[string]any)
 	id, _ := alias["id"].(string)
 	entityID, _ := entity["id"].(string)
-	if !validDatabaseDataIdentityID(id, namespaceID) || id == entityID || alias["name"] != role || alias["mount_accessor"] != accessor ||
-		alias["canonical_id"] != entityID || alias["mount_type"] != "cert" || alias["mount_path"] != "auth/"+databaseDataCertMount+"/" ||
+	if !validDatabaseDataIdentityID(id, namespaceID) || id == entityID || alias["name"] != spec.aliasName || alias["mount_accessor"] != accessor ||
+		alias["canonical_id"] != entityID || alias["mount_type"] != spec.kind || alias["mount_path"] != "auth/"+spec.mount+"/" ||
 		alias["local"] != false || !databaseDataEmptyArray(alias["merged_from_canonical_ids"]) {
 		return ""
 	}

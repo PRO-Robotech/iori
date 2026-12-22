@@ -8,6 +8,7 @@
   "iori-database-data-issuer" "ddec76f68468680294af124984d7485eed9c692c7e79c17f3561a017170b962b"
   "iori-database-data-service-account" "2dec2e8c661256770ea3a85d0f1f071cf8f8f3aaf78e6f7579ebf3d83431f202"
   "iori-database-data-tls-secret" "0484660ea2cbd8098b49c6da993d0ea18995813e9d121cfafdf099c1473589a0"
+  "openbao-database-data-token.iori.pro-robotech.io" "c795a622cdda8bcf2b66e5833f219e0081ca0304b2e18af48752bfec29d71e87"
   "openbao-database-no-legacy-token.iori.pro-robotech.io" "6bd5c7a48684252d6b534e791eab8bce5a924ea715b43a2762c13293dc622bbf"
   "openbao-database-rolebindings.iori.pro-robotech.io" "beeea9771075a2ac4e9d0a57210589c42317bbd02f87318d5bf31d70862a4618"
   "openbao-database-roles.iori.pro-robotech.io" "e779ddb425f6ebcda9eacc7177dc083e7e311d21ba5f069ceaf7c88b7775c741"
@@ -61,35 +62,22 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: iori-database-v2-certificate-writer
+  name: iori-database-v2-data-token
   namespace: prt-iori
 rules:
   - apiGroups: [""]
-    resources: [serviceaccounts]
-    verbs: [get, create]
-  - apiGroups: [cert-manager.io]
-    resources: [certificates, issuers]
-    verbs: [get, create]
-  - apiGroups: [cert-manager.io]
-    resources: [certificaterequests]
-    verbs: [get]
-  # Order-derived names are checked by the already installed Fail/Deny
-  # policies. Only iori-api and cert-manager obtain their respective exact grants.
-  - apiGroups: [rbac.authorization.k8s.io]
-    resources: [roles]
-    verbs: [get, create, bind, escalate]
-  - apiGroups: [rbac.authorization.k8s.io]
-    resources: [rolebindings]
-    verbs: [get, create]
+    resources: [serviceaccounts/token]
+    resourceNames: [iori-api]
+    verbs: [create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: iori-database-v2-certificate-writer
+  name: iori-database-v2-data-token
   namespace: prt-iori
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-database-v2-certificate-writer}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-database-v2-data-token}
 subjects:
-  - {kind: ServiceAccount, namespace: prt-openbao, name: openbao-platform-controller}
+  - {kind: ServiceAccount, namespace: prt-iori, name: iori-api}
 {{- end -}}
 
 {{- define "iori.databaseOpenBaoV2GuardIdentity" -}}

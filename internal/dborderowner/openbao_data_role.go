@@ -71,18 +71,36 @@ func (p *openBaoDatabaseDataProbes) verify(ctx context.Context) bool {
 	if kv["type"] != "kv" || kv["local"] != false || kv["accessor"] != entry.Enrollment.MountAccessor || options["version"] != "2" {
 		return false
 	}
-	mount := p.read(ctx, vault, "sys/mounts/auth/"+OpenBaoDatabaseDataAuthMount, "system")
+	mountName, authType, rolePath := OpenBaoDatabaseDataAuthMount, "cert", "certs/"
+	kubernetes := entry.Kubernetes != (OpenBaoDatabaseDataKubernetesIdentity{})
+	if kubernetes {
+		mountName, authType, rolePath = OpenBaoDatabaseDataKubernetesMount, "kubernetes", "role/"
+	}
+	mount := p.read(ctx, vault, "sys/mounts/auth/"+mountName, "system")
 	config, _ := mount["config"].(map[string]any)
-	if mount["type"] != "cert" || mount["local"] != false || mount["accessor"] != entry.AuthMountAccessor || config["case_sensitive_alias"] != true ||
+	if mount["type"] != authType || mount["local"] != false || mount["accessor"] != entry.AuthMountAccessor ||
 		(config["token_type"] != "service" && config["token_type"] != "default-service") {
 		return false
 	}
-	cert := p.read(ctx, vault, "auth/"+OpenBaoDatabaseDataAuthMount+"/certs/"+pin.Role, "cert")
-	if !exactOpenBaoDatabaseDataCertificate(cert, pin) {
+	if kubernetes {
+		authConfig := p.read(ctx, vault, "auth/"+mountName+"/config", authType)
+		if !OpenBaoDatabaseDataKubernetesConfigMatches(authConfig, entry.Kubernetes.KubernetesCASHA256) {
+			return false
+		}
+	} else if config["case_sensitive_alias"] != true {
+		return false
+	}
+	role := p.read(ctx, vault, "auth/"+mountName+"/"+rolePath+pin.Role, authType)
+	if (kubernetes && !OpenBaoDatabaseDataKubernetesRoleMatches(role, pin.Role, entry.Kubernetes.Audience)) ||
+		(!kubernetes && !exactOpenBaoDatabaseDataCertificate(role, pin)) {
 		return false
 	}
 	policy := p.read(ctx, vault, openBaoBindingPolicyReadPath+pin.Role, "system")
-	policyRead := OpenBaoBindingIssuerEnrollment{Read: OpenBaoBindingRead{Path: pin.Path}, Policy: pin.Role}
+	policyPath := pin.Path
+	if kubernetes {
+		policyPath = OpenBaoDatabaseDataKubernetesPolicyPath(policyPath)
+	}
+	policyRead := OpenBaoBindingIssuerEnrollment{Read: OpenBaoBindingRead{Path: policyPath}, Policy: pin.Role}
 	version, expires, valid := exactOpenBaoMetadataPolicy(policy, policyRead)
 	if !valid || policy["cas_required"] != true || version != entry.PolicyVersion || !expires.Equal(entry.PolicyExpiresAt) {
 		return false
@@ -148,15 +166,25 @@ func exactOpenBaoDatabaseDataEntity(data map[string]any, pin OpenBaoDatabaseData
 	entry := pin.Enrollment
 	aliases, _ := data["aliases"].([]any)
 	metadata, _ := data["metadata"].(map[string]any)
-	if data["id"] != entry.EntityID || data["name"] != pin.Role || data["disabled"] != false || len(aliases) != 1 ||
-		metadata["iori_database_generation"] != entry.Enrollment.Generation || metadata["iori_database_role"] != pin.Role ||
+	if data["id"] != entry.EntityID || data["disabled"] != false || len(aliases) != 1 ||
+		metadata["iori_database_generation"] != entry.Enrollment.Generation ||
 		!openBaoDatabaseDataEmptyLists(data, "policies", "group_ids", "direct_group_ids", "inherited_group_ids", "merged_entity_ids") {
 		return false
 	}
 	alias, _ := aliases[0].(map[string]any)
-	return alias["id"] == entry.AliasID && alias["name"] == pin.Role && alias["canonical_id"] == entry.EntityID &&
-		alias["mount_accessor"] == entry.AuthMountAccessor && alias["mount_type"] == "cert" && alias["local"] == false &&
-		alias["mount_path"] == "auth/"+OpenBaoDatabaseDataAuthMount+"/" && openBaoBindingEmptyArray(alias["merged_from_canonical_ids"])
+	name, aliasName, mount, authType := pin.Role, pin.Role, OpenBaoDatabaseDataAuthMount, "cert"
+	if k := entry.Kubernetes; k != (OpenBaoDatabaseDataKubernetesIdentity{}) {
+		if len(metadata) != 3 || metadata["iori_database_service_account_uid"] != k.ServiceAccountUID ||
+			metadata[OpenBaoDatabaseDataMountMetadata] != pin.Vault.KVMount {
+			return false
+		}
+		name, aliasName, mount, authType = k.EntityName(), k.ServiceAccountUID, OpenBaoDatabaseDataKubernetesMount, "kubernetes"
+	} else if metadata["iori_database_role"] != pin.Role {
+		return false
+	}
+	return data["name"] == name && alias["id"] == entry.AliasID && alias["name"] == aliasName && alias["canonical_id"] == entry.EntityID &&
+		alias["mount_accessor"] == entry.AuthMountAccessor && alias["mount_type"] == authType && alias["local"] == false &&
+		alias["mount_path"] == "auth/"+mount+"/" && openBaoBindingEmptyArray(alias["merged_from_canonical_ids"])
 }
 
 func openBaoDatabaseDataEmptyLists(data map[string]any, keys ...string) bool {

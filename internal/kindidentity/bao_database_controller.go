@@ -206,9 +206,15 @@ func (p baoDatabaseControllerProfile) reconcilePublication(ctx context.Context, 
 	if err != nil || !p.matchesPublicationEnrollment(initial, enrollment, key) {
 		return errors.New("OpenBao database publication confirmation unavailable")
 	}
-	authority, err := databaseControllerPKIAuthority(ctx, setup, tokens, initial.Assignment.ValidUntil)
+	var authority databaseDataPKIRootAuthorization
+	var kubernetesCA []byte
+	if enrollment.Version == DatabaseEnrollmentKubernetesVersion {
+		kubernetesCA, err = readProjected(caPath)
+	} else {
+		authority, err = databaseControllerPKIAuthority(ctx, setup, tokens, initial.Assignment.ValidUntil)
+	}
 	if err != nil {
-		return errors.New("OpenBao database publication PKI authority unconfirmed")
+		return errors.New("OpenBao database publication authenticator authority unconfirmed")
 	}
 	certificate := BaoDatabaseCertificateControllerConfig{KubernetesCAFile: caPath, KubernetesTokenFile: tokenPath,
 		PodName: tokens.pod.Name, PodUID: tokens.pod.UID, CertManagerUID: p.CertManagerUID, DataReaderUID: p.DataReaderUID,
@@ -218,6 +224,12 @@ func (p baoDatabaseControllerProfile) reconcilePublication(ctx context.Context, 
 			if key != asked {
 				return BaoDatabaseDataPKIConfirmation{}, dborderowner.ErrDenied
 			}
+			if len(kubernetesCA) != 0 && p.Kubernetes != nil {
+				uid, err := p.Kubernetes.dataReaderUID(ctx)
+				if err != nil || uid != p.DataReaderUID {
+					return BaoDatabaseDataPKIConfirmation{}, dborderowner.ErrUnavailable
+				}
+			}
 			fact, err := confirm(ctx, asked)
 			if err != nil || fact.Publication != initial.Publication || fact.ServerSPKISHA256 != initial.ServerSPKISHA256 ||
 				!fact.Assignment.sameAssignment(initial.Assignment) {
@@ -226,7 +238,7 @@ func (p baoDatabaseControllerProfile) reconcilePublication(ctx context.Context, 
 			return fact, nil
 		}}
 	config := BaoDatabasePublicationConfig{Scope: enrollment.Scope, OpenBaoOrigin: setup.OpenBaoOrigin,
-		VaultPathPrefix: p.VaultPathPrefix, Certificate: certificate, Tokens: tokens}
+		VaultPathPrefix: p.VaultPathPrefix, Certificate: certificate, Tokens: tokens, KubernetesCA: kubernetesCA}
 	receipt, err := ReconcileBaoDatabasePublication(ctx, config, initial.Publication)
 	if errors.Is(err, ErrBaoDatabaseCertificatePending) {
 		return ErrBaoDatabaseCertificatePending

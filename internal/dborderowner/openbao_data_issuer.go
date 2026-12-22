@@ -57,6 +57,7 @@ type OpenBaoDatabaseDataIssuerEnrollment struct {
 	PolicyVersion     int64
 	PolicyExpiresAt   time.Time
 	TokenTTL          time.Duration
+	Kubernetes        OpenBaoDatabaseDataKubernetesIdentity `json:",omitzero"`
 }
 
 // OpenBaoDatabaseDataAuthorization attests an independent, current decision
@@ -83,6 +84,7 @@ type OpenBaoDatabaseDataIssuerConfig struct {
 	Authorize             func(context.Context, OpenBaoDatabaseDataAccess) (OpenBaoDatabaseDataAuthorization, error)
 	ResolveEnrollment     func(context.Context, OpenBaoDatabaseDataAccess) (OpenBaoDatabaseDataIssuerEnrollment, error)
 	LoadCertificate       func(context.Context, OpenBaoDatabaseDataIssuerEnrollment) (tls.Certificate, error)
+	KubernetesJWT         func(context.Context, OpenBaoDatabaseDataFencePin) (string, time.Time, error)
 	ReadCredential        func(context.Context, OpenBaoDatabaseDataProbe) (OpenBaoBindingEnrollmentCredential, error)
 	LeasePublicKey        ed25519.PublicKey
 	ReadLease             func(context.Context, OpenBaoDatabaseDataFenceRequest) (OpenBaoDatabaseDataSignedFenceLease, error)
@@ -116,9 +118,10 @@ type openBaoDatabaseDataIssuer struct {
 func NewOpenBaoDatabaseDataIssuer(cfg OpenBaoDatabaseDataIssuerConfig) (IssueOpenBaoDatabaseDataCredential, error) {
 	origin, err := validateOpenBaoDatabaseDataIssuerConfig(cfg)
 	local := cfg.ControllerLogin == nil
+	hasCredential := (cfg.LoadCertificate != nil) != (cfg.KubernetesJWT != nil)
 	if err != nil || cfg.Authorize == nil || cfg.ResolveEnrollment == nil || cfg.ReadLease == nil ||
-		(local && (cfg.LoadCertificate == nil || cfg.ReadCredential == nil)) ||
-		(!local && (cfg.LoadCertificate != nil || cfg.ReadCredential != nil)) {
+		(local && (!hasCredential || cfg.ReadCredential == nil)) ||
+		(!local && (cfg.LoadCertificate != nil || cfg.KubernetesJWT != nil || cfg.ReadCredential != nil)) {
 		return nil, ErrInvalid
 	}
 	cfg.RootCAs = cfg.RootCAs.Clone()
@@ -219,7 +222,7 @@ func LoginOpenBaoDatabaseData(ctx context.Context, cfg OpenBaoDatabaseDataIssuer
 	signed OpenBaoDatabaseDataSignedFenceLease,
 ) (OpenBaoDatabaseDataLoginResult, error) {
 	origin, err := validateOpenBaoDatabaseDataIssuerConfig(cfg)
-	if err != nil || cfg.LoadCertificate == nil || cfg.ReadCredential == nil || cfg.ControllerLogin != nil ||
+	if err != nil || (cfg.LoadCertificate != nil) == (cfg.KubernetesJWT != nil) || cfg.ReadCredential == nil || cfg.ControllerLogin != nil ||
 		cfg.Authorize != nil || cfg.ResolveEnrollment != nil || cfg.ReadLease != nil {
 		return OpenBaoDatabaseDataLoginResult{}, ErrInvalid
 	}
@@ -244,7 +247,8 @@ func (i *openBaoDatabaseDataIssuer) login(ctx context.Context, access OpenBaoDat
 	entry := pin.Enrollment
 	role, err := OpenBaoDatabaseDataRoleName(entry.Enrollment.Generation, entry.SourceID)
 	if err != nil || pin.Scope != i.config.Scope || pin.Vault != i.config.Vault || pin.Path != access.Path || pin.Role != role ||
-		pin.ServerSPKISHA256 != i.config.ServerSPKISHA256 || !entry.valid(access) {
+		pin.ServerSPKISHA256 != i.config.ServerSPKISHA256 || !entry.valid(access) ||
+		(entry.Kubernetes != (OpenBaoDatabaseDataKubernetesIdentity{})) != (i.config.KubernetesJWT != nil) {
 		return none, ErrDenied
 	}
 	limit := earlierOpenBaoDatabaseDataDeadline(started.Add(i.config.Timeout), access.EvidenceExpiresAt)
@@ -260,24 +264,35 @@ func (i *openBaoDatabaseDataIssuer) login(ctx context.Context, access OpenBaoDat
 	if !probes.verify(loginCtx) {
 		return none, ErrUnavailable
 	}
-	certificate, err := i.config.LoadCertificate(loginCtx, entry)
-	if err != nil || loginCtx.Err() != nil || len(certificate.Certificate) == 0 || sha256.Sum256(certificate.Certificate[0]) != entry.CertificateSHA256 {
-		return none, ErrUnavailable
+	var token string
+	var expires time.Time
+	if i.config.KubernetesJWT != nil {
+		token, expires, err = i.loginKubernetes(loginCtx, pin)
+	} else {
+		token, expires, err = i.loginCertificate(loginCtx, pin)
 	}
-	profile, _, err := newOpenBaoBindingCertLogin(OpenBaoBindingCredentialsConfig{
-		Enrollment: entry.Enrollment, RootCAs: i.config.RootCAs, ServerSPKISHA256: i.config.ServerSPKISHA256, Timeout: i.config.Timeout,
-	}, OpenBaoBindingCertificate{Role: role, Policy: role, EntityID: entry.EntityID, Certificate: certificate})
-	if err != nil || profile.commonName != role {
-		return none, ErrUnavailable
-	}
-	// The certificate login is a single POST. The decoder verifies the
-	// echoed certificate identity, exact token policies and native use count.
-	token, expires, err := profile.login(loginCtx, i.loginEndpoint, pin.Vault.Namespace, "1", entry.TokenTTL)
 	result := OpenBaoDatabaseDataLoginResult{Token: token, ExpiresAt: expires}
 	if err != nil || loginCtx.Err() != nil || !probes.useToken(token) || !probes.verify(ctx) || !result.valid(ctx, lease.ValidUntil, entry.TokenTTL) {
 		return none, ErrUnavailable
 	}
 	return result, nil
+}
+
+func (i *openBaoDatabaseDataIssuer) loginCertificate(ctx context.Context, pin OpenBaoDatabaseDataFencePin) (string, time.Time, error) {
+	entry := pin.Enrollment
+	certificate, err := i.config.LoadCertificate(ctx, entry)
+	if err != nil || ctx.Err() != nil || len(certificate.Certificate) == 0 || sha256.Sum256(certificate.Certificate[0]) != entry.CertificateSHA256 {
+		return "", time.Time{}, ErrUnavailable
+	}
+	profile, _, err := newOpenBaoBindingCertLogin(OpenBaoBindingCredentialsConfig{
+		Enrollment: entry.Enrollment, RootCAs: i.config.RootCAs, ServerSPKISHA256: i.config.ServerSPKISHA256, Timeout: i.config.Timeout,
+	}, OpenBaoBindingCertificate{Role: pin.Role, Policy: pin.Role, EntityID: entry.EntityID, Certificate: certificate})
+	if err != nil || profile.commonName != pin.Role {
+		return "", time.Time{}, ErrUnavailable
+	}
+	// The certificate login is a single POST. The decoder verifies the
+	// echoed certificate identity, exact token policies and native use count.
+	return profile.login(ctx, i.loginEndpoint, pin.Vault.Namespace, "1", entry.TokenTTL)
 }
 
 func (r OpenBaoDatabaseDataLoginResult) valid(ctx context.Context, leaseEnd time.Time, ttl time.Duration) bool {
@@ -301,11 +316,21 @@ func (i *openBaoDatabaseDataIssuer) accepts(access OpenBaoDatabaseDataAccess) bo
 }
 
 func (entry OpenBaoDatabaseDataIssuerEnrollment) valid(access OpenBaoDatabaseDataAccess) bool {
+	authPrefix := "auth_cert_"
+	if entry.Kubernetes != (OpenBaoDatabaseDataKubernetesIdentity{}) {
+		authPrefix = "auth_kubernetes_"
+		if entry.CertificateSHA256 != ([sha256.Size]byte{}) ||
+			!entry.Kubernetes.Valid(entry.Enrollment.NamespaceID, entry.Enrollment.Generation, entry.SourceID) {
+			return false
+		}
+	} else if entry.CertificateSHA256 == ([sha256.Size]byte{}) {
+		return false
+	}
 	return entry.SourceID == access.Selector.SourceID && entry.Enrollment == access.Enrollment &&
-		strings.HasPrefix(entry.AuthMountAccessor, "auth_cert_") && len(entry.AuthMountAccessor) > len("auth_cert_") && jwsv1.ValidID(entry.AuthMountAccessor) &&
+		strings.HasPrefix(entry.AuthMountAccessor, authPrefix) && len(entry.AuthMountAccessor) > len(authPrefix) && jwsv1.ValidID(entry.AuthMountAccessor) &&
 		validOpenBaoCertificateIdentity(entry.EntityID, entry.Enrollment.NamespaceID) &&
 		validOpenBaoCertificateIdentity(entry.AliasID, entry.Enrollment.NamespaceID) && entry.EntityID != entry.AliasID &&
-		entry.CertificateSHA256 != ([sha256.Size]byte{}) && entry.PolicyVersion >= 0 &&
+		entry.PolicyVersion >= 0 &&
 		(entry.PolicyExpiresAt.IsZero() || time.Now().Before(entry.PolicyExpiresAt)) &&
 		entry.TokenTTL >= time.Second && entry.TokenTTL <= OpenBaoDatabaseDataMaxTokenTTL && entry.TokenTTL%time.Second == 0
 }

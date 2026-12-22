@@ -22,42 +22,56 @@ func databaseDataEnrollmentDelegation(plan databaseDataEnrollmentPlan) (Database
 	child, _ := strings.CutPrefix(plan.desired.Publication.Vault.Namespace, databaseidentity.OpenBaoParentNamespace+"/")
 	base := child + "/"
 	role := plan.role.name
-	digest := sha256.Sum256([]byte("iori/database/openbao/data-delegation/v1\x00" + child + "\x00" + role))
+	spec := plan.auth()
+	domain := "iori/database/openbao/data-delegation/v1"
+	if spec.config != nil {
+		domain = "iori/database/openbao/data-delegation/kubernetes/v1"
+	}
+	digest := sha256.Sum256([]byte(domain + "\x00" + child + "\x00" + role))
 	prefix := databaseEnrollmentRoleNamePrefix + hex.EncodeToString(digest[:16])
 	policyPath := base + "sys/policies/acl/" + role
-	certPath := base + databaseDataCertCatalog + "/" + role
-	entityPath := base + "identity/entity/name/" + role
+	rolePath := base + spec.catalog + "/" + role
+	entityPath := base + "identity/entity/name/" + spec.entityName
 	reader := map[string]databaseEnrollmentACL{
 		"sys/namespaces/" + child:                                databaseEnrollmentRead("sudo"),
 		base + "sys/mounts/" + databaseBindingMount:              databaseEnrollmentRead("sudo"),
 		base + "sys/auth":                                        databaseEnrollmentRead("sudo"),
-		base + "sys/mounts/auth/" + databaseDataCertMount:        databaseEnrollmentRead("sudo"),
+		base + "sys/mounts/auth/" + spec.mount:                   databaseEnrollmentRead("sudo"),
 		"sys/policies/acl/" + prefix + "-r":                      databaseEnrollmentRead(),
 		"sys/policies/acl/" + prefix + "-w":                      databaseEnrollmentRead(),
 		"auth/" + FoundationAuthMount + "/role/" + prefix + "-r": databaseEnrollmentRead(),
 		"auth/" + FoundationAuthMount + "/role/" + prefix + "-w": databaseEnrollmentRead(),
-		base + databaseDataCertCatalog:                           {Capabilities: []string{"list"}},
-		base + databaseDataCertCatalog + "/db-data-*":            databaseEnrollmentRead(),
-		certPath:   databaseEnrollmentRead(),
-		policyPath: databaseEnrollmentRead(),
-		entityPath: databaseEnrollmentRead(),
+		base + spec.catalog:                                      {Capabilities: []string{"list"}},
+		base + spec.catalog + "/db-data-*":                       databaseEnrollmentRead(),
+		rolePath:                                                 databaseEnrollmentRead(),
+		policyPath:                                               databaseEnrollmentRead(),
+		entityPath:                                               databaseEnrollmentRead(),
 		base + "identity/lookup/entity": {Capabilities: []string{"update"}, Required: []string{"alias_mount_accessor", "alias_name"},
-			Allowed: map[string][]any{"alias_mount_accessor": {}, "alias_name": {role}}},
+			Allowed: map[string][]any{"alias_mount_accessor": {}, "alias_name": {spec.aliasName}}},
 	}
-	cert := make(map[string][]any)
-	for field, value := range databaseDataCertificateParameters(plan.role) {
-		cert[field] = []any{value}
+	parameters := make(map[string][]any)
+	for field, value := range spec.parameters {
+		parameters[field] = []any{value}
 	}
 	writer := map[string]databaseEnrollmentACL{
-		base + "sys/auth/" + databaseDataCertMount: databaseEnrollmentWrite(map[string][]any{
-			"type": {"cert"}, "local": {false}, "config": {},
+		base + "sys/auth/" + spec.mount: databaseEnrollmentWrite(map[string][]any{
+			"type": {spec.kind}, "local": {false}, "config": {},
 		}, "sudo"),
 		policyPath: databaseEnrollmentWrite(map[string][]any{"policy": {plan.policy}, "cas": {"-1"}, "cas_required": {true}}),
-		certPath:   databaseEnrollmentWrite(cert),
+		rolePath:   databaseEnrollmentWrite(parameters),
 		entityPath: databaseEnrollmentWrite(map[string][]any{"metadata": {}, "disabled": {false}}),
 		base + "identity/entity-alias": databaseEnrollmentWrite(map[string][]any{
-			"name": {role}, "canonical_id": {}, "mount_accessor": {},
+			"name": {spec.aliasName}, "canonical_id": {}, "mount_accessor": {},
 		}),
+	}
+	if spec.config != nil {
+		path := base + "auth/" + spec.mount + "/config"
+		configFields := make(map[string][]any, len(spec.config))
+		for field, value := range spec.config {
+			configFields[field] = []any{value}
+		}
+		reader[path] = databaseEnrollmentRead()
+		writer[path] = databaseEnrollmentWrite(configFields)
 	}
 	readRole, err := newDatabaseEnrollmentKubernetesRole(prefix+"-r", reader)
 	if err != nil {
@@ -106,7 +120,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForDataEnrollment(cfg DatabaseDataEnr
 		if !fact.Assignment.sameAssignment(before) {
 			return "", time.Time{}, errDatabaseKubernetesToken
 		}
-		until := earlierDatabaseEnrollmentDeadline(fact.Assignment.ValidUntil, plan.certificate.NotAfter)
+		until := plan.limit(fact.Assignment.ValidUntil)
 		return s.enrollmentCredential(ctx, path, audience, until)
 	}, nil
 }

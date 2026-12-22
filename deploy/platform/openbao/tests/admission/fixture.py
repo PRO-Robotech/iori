@@ -82,6 +82,7 @@ def render_policies():
     changes = writes + ["DELETE"]
     targets = {
         "openbao-database-token.iori.pro-robotech.io": ("", ["serviceaccounts/token"], create),
+        "openbao-database-data-token.iori.pro-robotech.io": ("", ["serviceaccounts/token"], create),
         "openbao-database-signer-pod.iori.pro-robotech.io": ("", ["pods", "pods/ephemeralcontainers"], writes),
         "openbao-database-no-legacy-token.iori.pro-robotech.io": ("", ["secrets"], writes),
         "iori-database-data-service-account": ("", ["serviceaccounts"], changes),
@@ -373,7 +374,7 @@ def rbac_cases(cases):
 def enrollment_cases(cases, vault_origin):
     def add(name, family, expectation, actor, obj, namespace="prt-iori", extra=None, account=None):
         record(cases, name, f"openbao-database-{family}.iori.pro-robotech.io", expectation, actor, obj,
-               namespace=namespace, subresource="token" if family == "token" else None,
+               namespace=namespace, subresource="token" if family in ("token", "data-token") else None,
                username_extra=extra, request_name=account)
 
     controller_name = "openbao-platform-controller"
@@ -406,6 +407,29 @@ def enrollment_cases(cases, vault_origin):
         account=SIGNER)
     add("issuer bound to a workload", "token", "deny", CERT_MANAGER,
         changing(issuer_token, "spec.boundObjectRef", bound_pod), account=SIGNER)
+
+    data_reader = "system:serviceaccount:prt-iori:iori-api"
+    reader_pod = {**bound_pod, "name": "iori-api-234-a"}
+    reader_extra = {f"authentication.kubernetes.io/pod-{key}": [reader_pod[key]] for key in ("uid", "name")}
+    data_audience = f"iori://kind/iori-database-data-read/{'b' * 64}"
+    data_token = {"spec": {"boundObjectRef": reader_pod, "audiences": [data_audience], "expirationSeconds": 600}}
+    add("data reader TokenRequest", "data-token", "allow", data_reader, data_token, extra=reader_extra, account="iori-api")
+    add("data reader TokenRequest for different account", "data-token", "deny", data_reader, data_token,
+        extra=reader_extra, account="iori-proxy")
+    add("data reader TokenRequest for different namespace", "data-token", "deny", data_reader, data_token,
+        "prt-openbao", reader_extra, "iori-api")
+    add("data reader TokenRequest from unbound identity", "data-token", "deny", data_reader, data_token, account="iori-api")
+    for name, field, value in (
+        ("extra audience", "spec.audiences", [data_audience, "foreign"]),
+        ("shared audience", "spec.audiences", [audience]),
+        ("other Pod name", "spec.boundObjectRef.name", "foreign"),
+        ("other Pod UID", "spec.boundObjectRef.uid", "foreign"),
+        ("longer expiration", "spec.expirationSeconds", 3600),
+    ):
+        add(f"data reader TokenRequest with {name}", "data-token", "deny", data_reader,
+            changing(data_token, field, value), extra=reader_extra, account="iori-api")
+    add("data reader policy leaves kubelet projection alone", "data-token", "skip", "system:node:kind",
+        data_token, account="iori-api")
 
     for service_account, expectation in (("iori-proxy", "allow"), (SIGNER, "deny")):
         pod = {"metadata": {"name": "sample"}, "spec": {"serviceAccountName": service_account}}

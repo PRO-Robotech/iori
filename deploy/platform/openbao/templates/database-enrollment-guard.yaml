@@ -51,6 +51,45 @@ spec:
 ---
 {{ include "iori.platform.openbao.databaseIssuance.binding" $tokens }}
 ---
+{{- $dataTokens := "openbao-database-data-token.iori.pro-robotech.io" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $dataTokens }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [serviceaccounts/token]
+        scope: Namespaced
+  matchConditions:
+    - name: database-data-reader
+      expression: request.userInfo.username == 'system:serviceaccount:prt-iori:iori-api'
+  validations:
+    - expression: >-
+        request.namespace == 'prt-iori' && request.name == 'iori-api' &&
+        has(object.spec.expirationSeconds) && object.spec.expirationSeconds == 600 &&
+        (!has(object.spec.attestations) || size(object.spec.attestations) == 0) &&
+        has(object.spec.audiences) && size(object.spec.audiences) == 1 &&
+        object.spec.audiences[0].matches('^iori://kind/iori-database-data-read/[a-f0-9]{64}$') &&
+        has(object.spec.boundObjectRef) && object.spec.boundObjectRef != null &&
+        object.spec.boundObjectRef.apiVersion == 'v1' && object.spec.boundObjectRef.kind == 'Pod' &&
+        has(request.userInfo.extra) &&
+        'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [object.spec.boundObjectRef.name] &&
+        'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.boundObjectRef.uid]
+      reason: Forbidden
+      message: Database data access requires a source-specific audience and the infrastructure controller's own Pod.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $dataTokens }}
+---
 {{- $pods := "openbao-database-signer-pod.iori.pro-robotech.io" }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

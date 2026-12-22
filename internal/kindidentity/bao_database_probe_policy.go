@@ -59,15 +59,23 @@ func databaseDataProbeVaultMatchesScope(vault vaultkv.Endpoint, scope dborderown
 		vault.AuthMode == vaultkv.AuthProtectedOAuth && vault.Validate() == nil
 }
 
-func databaseDataProbeRoutes(pin dborderowner.OpenBaoDatabaseDataFencePin) ([6]databaseDataProbeRoute, error) {
-	var none [6]databaseDataProbeRoute
+func databaseDataProbeRoutes(pin dborderowner.OpenBaoDatabaseDataFencePin) ([]databaseDataProbeRoute, error) {
 	native := pin.Enrollment
 	role, err := dborderowner.OpenBaoDatabaseDataRoleName(native.Enrollment.Generation, native.SourceID)
-	accessor, hasAccessor := strings.CutPrefix(native.AuthMountAccessor, "auth_cert_")
+	mount, catalog, prefix := databaseDataCertMount, databaseDataCertCatalog, "auth_cert_"
+	kubernetes := native.Kubernetes != (dborderowner.OpenBaoDatabaseDataKubernetesIdentity{})
+	if kubernetes {
+		if !native.Kubernetes.Valid(native.Enrollment.NamespaceID, native.Enrollment.Generation, native.SourceID) {
+			return nil, dborderowner.ErrInvalid
+		}
+		mount = dborderowner.OpenBaoDatabaseDataKubernetesMount
+		catalog, prefix = "auth/"+mount+"/role", "auth_kubernetes_"
+	}
+	accessor, hasAccessor := strings.CutPrefix(native.AuthMountAccessor, prefix)
 	if err != nil || pin.Role != role || !databaseDataProbeVaultMatchesScope(pin.Vault, pin.Scope) ||
 		!native.Enrollment.Valid() || !validDatabaseDataIdentityID(native.EntityID, native.Enrollment.NamespaceID) ||
 		!hasAccessor || accessor == "" || !jwsv1.ValidID(native.AuthMountAccessor) {
-		return none, dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	parent, child, _ := strings.Cut(pin.Vault.Namespace, "/")
 	parentVault := pin.Vault
@@ -76,14 +84,18 @@ func databaseDataProbeRoutes(pin dborderowner.OpenBaoDatabaseDataFencePin) ([6]d
 	childRoute := func(path string, sudo bool) databaseDataProbeRoute {
 		return databaseDataProbeRoute{vault: pin.Vault, path: path, acl: child + "/" + path, sudo: sudo}
 	}
-	return [6]databaseDataProbeRoute{
+	routes := []databaseDataProbeRoute{
 		{vault: parentVault, path: namespacePath, acl: namespacePath, sudo: true},
 		childRoute("sys/mounts/"+pin.Vault.KVMount, true),
-		childRoute("sys/mounts/auth/"+databaseDataCertMount, true),
-		childRoute(databaseDataCertCatalog+"/"+role, false),
+		childRoute("sys/mounts/auth/"+mount, true),
+		childRoute(catalog+"/"+role, false),
 		childRoute("sys/policies/acl/"+role, false),
 		childRoute("identity/entity/id/"+native.EntityID, false),
-	}, nil
+	}
+	if kubernetes {
+		routes = append(routes, childRoute("auth/"+mount+"/config", false))
+	}
+	return routes, nil
 }
 
 func (route databaseDataProbeRoute) roleName(pin dborderowner.OpenBaoDatabaseDataFencePin) string {

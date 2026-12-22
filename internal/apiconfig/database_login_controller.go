@@ -41,19 +41,6 @@ func loginWithControllerIdentity(ctx context.Context, identity kindidentity.BaoD
 	if err != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	identity.Anchors = make(map[string]string, 2)
-	for name, file := range map[string]string{"root.crt": "openbao-root.crt", "d5-binding-client.ca.crt": "openbao-data-client-ca.crt"} {
-		raw, err := readMaterial(infrastructureInput+file, maxCertificateSize, false)
-		if err != nil {
-			return none, dborderowner.ErrUnavailable
-		}
-		identity.Anchors[name] = string(raw)
-	}
-	certs, err := kindidentity.NewBaoDatabaseDataCertificateSource(identity)
-	if err != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	defer certs.Close()
 	p := q.Signed.Lease.Request.Pin
 	probes, err := kindidentity.NewBaoDatabaseDataProbeCredentials(kindidentity.BaoDatabaseDataProbeCredentialsConfig{
 		Scope: p.Scope, Vault: p.Vault, RootCAs: roots, ServerSPKISHA256: p.ServerSPKISHA256, ProjectedTokenPath: infrastructureInput + "data-probe-token",
@@ -64,7 +51,30 @@ func loginWithControllerIdentity(ctx context.Context, identity kindidentity.BaoD
 	defer probes.Close()
 	config := dborderowner.OpenBaoDatabaseDataIssuerConfig{Scope: p.Scope, Vault: p.Vault, VaultPathPrefix: databaseLoginPrefix,
 		RootCAs: roots, ServerSPKISHA256: p.ServerSPKISHA256, Timeout: vaultkv.MaxOperationTime,
-		LeasePublicKey: key, LoadCertificate: certs.LoadCertificate,
-		ReadCredential: probes.ReadCredential}
+		LeasePublicKey: key, ReadCredential: probes.ReadCredential}
+	if p.Enrollment.Kubernetes != (dborderowner.OpenBaoDatabaseDataKubernetesIdentity{}) {
+		source, close, err := kindidentity.OpenBaoDatabaseDataTokenSource(identity.KubernetesCAFile, identity.KubernetesTokenFile,
+			identity.PodName, identity.PodUID)
+		if err != nil {
+			return none, dborderowner.ErrUnavailable
+		}
+		defer close()
+		config.KubernetesJWT = source
+	} else {
+		identity.Anchors = make(map[string]string, 2)
+		for name, file := range map[string]string{"root.crt": "openbao-root.crt", "d5-binding-client.ca.crt": "openbao-data-client-ca.crt"} {
+			raw, err := readMaterial(infrastructureInput+file, maxCertificateSize, false)
+			if err != nil {
+				return none, dborderowner.ErrUnavailable
+			}
+			identity.Anchors[name] = string(raw)
+		}
+		certs, err := kindidentity.NewBaoDatabaseDataCertificateSource(identity)
+		if err != nil {
+			return none, dborderowner.ErrUnavailable
+		}
+		defer certs.Close()
+		config.LoadCertificate = certs.LoadCertificate
+	}
 	return dborderowner.LoginOpenBaoDatabaseData(ctx, config, q.Access, q.Signed)
 }
