@@ -16,6 +16,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -95,7 +96,7 @@ func (c *Controller) readInstallationCandidate(ctx context.Context, address fenc
 	}
 	current := live.target.GetTarget()
 	pendingAdvance := allowDiscoveryAdvance && nativePendingSummaryAdvanced(candidate, current)
-	if live.pair.Generation != 1 || installationHasRetirements(live.target) ||
+	if live.pair.Generation != 1 || targetstate.HasRetirements(live.target) ||
 		(!proto.Equal(candidate, current) && !pendingAdvance &&
 			!(allowDiscoveryAdvance && nativeActiveRevisionAdvanced(candidate, current))) {
 		return Enrollment{}, snapshot{}, false, errTargetChanged

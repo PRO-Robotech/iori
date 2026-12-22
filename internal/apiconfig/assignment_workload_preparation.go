@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -344,7 +345,7 @@ func currentPreparationScope(key workloadfence.Key, target *ioriv1.ControllerTar
 		address.GetAccountId() != key.Address.AccountID || address.GetProjectId() != key.Address.ProjectID ||
 		address.GetApplicationId() != key.Address.ApplicationID || address.GetEnvironmentId() != key.Address.EnvironmentID ||
 		len(inventory) != 1 || inventory[0].GetKind() != "workloads" || inventory[0].GetTargetId() != key.TargetID ||
-		len(target.GetRouteRetirements()) != 0 || len(target.GetWorkloadRetirements()) != 0 || target.GetMoreWorkloadRetirements() {
+		targetstate.HasRetirements(target) {
 		return statusevidence.Scope{}, false
 	}
 	_, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}})

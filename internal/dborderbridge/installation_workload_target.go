@@ -12,6 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -66,7 +67,7 @@ func (p *installationWorkloadPin) matchesAssignment(target *ioriv1.ControllerTar
 	summary := target.GetTarget()
 	return summary.GetGeneration() == initialAssignmentGeneration && summary.GetRevision() > 0 &&
 		len(inventory) == 1 && inventory[0] == p.target &&
-		len(target.GetRouteRetirements()) == 0 && len(target.GetWorkloadRetirements()) == 0 && !target.GetMoreWorkloadRetirements() &&
+		!targetstate.HasRetirements(target) &&
 		target.GetActiveTrustedBuildBarrier() == nil && proto.Equal(target.GetTrustedBuildState(), p.policy) &&
 		len(target.ProtoReflect().GetUnknown()) == 0 && len(summary.ProtoReflect().GetUnknown()) == 0 &&
 		len(summary.GetAddress().ProtoReflect().GetUnknown()) == 0 && len(target.GetProtectedTargets()[0].ProtoReflect().GetUnknown()) == 0

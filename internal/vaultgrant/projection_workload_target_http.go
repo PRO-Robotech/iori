@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -232,7 +233,7 @@ func validWorkloadTarget(target *ioriv1.ControllerTarget, request workloadTarget
 		(summary.Revision != nil && summary.GetRevision() < 1) ||
 		(target.GetPlanState() != "usable" && target.GetPlanState() != "outdated") ||
 		target.GetTrustedBuildState() != nil || target.GetActiveTrustedBuildBarrier() != nil ||
-		len(target.GetRouteRetirements()) != 0 || len(target.GetWorkloadRetirements()) != 0 || target.GetMoreWorkloadRetirements() ||
+		targetstate.HasRetirements(target) ||
 		len(target.GetProtectedTargets()) > store.MaxFenceTargets {
 		return false
 	}

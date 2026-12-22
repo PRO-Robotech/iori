@@ -8,6 +8,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/managedroute"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -34,7 +35,7 @@ func (r *ManagedIssuerRead) attach(target *ioriv1.ControllerTarget) {
 	if address == nil || !jwsv1.ValidID(r.InstallationID) || !jwsv1.ValidID(r.AssignmentID) || r.AssignmentDigest == "" ||
 		!managedroute.BasePolicy(target, issuer.GetGeneration()) || len(parts) != 1 ||
 		!managedroute.Automatic(parts[0]) || parts[0].GetComponentId() != issuer.GetComponentId() ||
-		parts[0].GetSuspended() || len(target.GetWorkloadRetirements()) != 0 || target.GetMoreWorkloadRetirements() {
+		parts[0].GetSuspended() || targetstate.HasRetirements(target) {
 		return
 	}
 	name := managedroute.Name(r.InstallationID, issuer.GetClusterId(), address.GetAccountId(), address.GetProjectId(),

@@ -16,6 +16,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -75,8 +76,7 @@ func validJobTarget(target *ioriv1.ControllerTarget, request databaseTargetReque
 	if request.Address.storeAddress() != (store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),
 		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}) || summary.GetGeneration() != 1 ||
 		summary.GetMode() != "active" || summary.GetRevision() <= 0 || current.GetRevision() != summary.GetRevision() ||
-		target.GetPlanState() != "usable" || len(target.GetRouteRetirements()) != 0 || len(target.GetWorkloadRetirements()) != 0 ||
-		target.GetMoreWorkloadRetirements() || len(target.GetProtectedTargets()) != 1 {
+		target.GetPlanState() != "usable" || targetstate.HasRetirements(target) || len(target.GetProtectedTargets()) != 1 {
 		return false
 	}
 	item := target.GetProtectedTargets()[0]

@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -119,7 +120,7 @@ func (c *Controller) bindInstallationJob(ctx context.Context, enrollment Enrollm
 }
 
 func (c *Controller) acceptsInstallationJobTarget(enrollment Enrollment, target *ioriv1.ControllerTarget) bool {
-	if c.account == nil || c.account.installation == nil || len(enrollment.Owners) != 1 || installationHasRetirements(target) {
+	if c.account == nil || c.account.installation == nil || len(enrollment.Owners) != 1 || targetstate.HasRetirements(target) {
 		return false
 	}
 	controller, home := c.account.installation.BoundController()

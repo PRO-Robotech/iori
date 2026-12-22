@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -473,8 +474,7 @@ func matchesInitialJobTarget(componentID, targetID string, target *ioriv1.Contro
 	return summary.GetGeneration() == 1 && summary.GetRevision() > 0 &&
 		len(inventory) == 1 && inventory[0].GetKind() == "jobs" && inventory[0].GetTargetId() == targetID &&
 		len(components) == 1 && components[0].GetComponentId() == componentID && components[0].GetKind() == "job" &&
-		len(saved.GetSpec().GetDatabaseRequests()) == 0 && !target.GetMoreWorkloadRetirements() &&
-		len(target.GetRouteRetirements()) == 0 && len(target.GetWorkloadRetirements()) == 0
+		len(saved.GetSpec().GetDatabaseRequests()) == 0 && !targetstate.HasRetirements(target)
 }
 
 func (a *JobAuthority) requireCurrentJobFederation(target *ioriv1.ControllerTarget) error {

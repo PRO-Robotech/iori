@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -124,7 +125,7 @@ func (cfg DatabaseWorkloadApprovalConfig) readPreparationTarget(ctx context.Cont
 	if active == nil || active.specDigest != query.PrepareSpecDigest ||
 		query.Scope.AssignmentGeneration != strconv.FormatInt(active.scope.AssignmentGeneration, 10) ||
 		query.Scope.Revision != strconv.FormatInt(active.scope.SpecRevision, 10) ||
-		len(target.GetRouteRetirements()) != 0 || len(target.GetWorkloadRetirements()) != 0 || target.GetMoreWorkloadRetirements() {
+		targetstate.HasRetirements(target) {
 		return result, nil
 	}
 	expiry, selectors := active.enrollmentExpiry, active.database

@@ -7296,6 +7296,19 @@ class ReleaseComponentsV84Test(ReleaseComponentsFixture):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_webhook_paths_in_both_runbooks_match_the_shipped_templates(self):
+        members = self.iori_chart_members()
+        paths = set()
+        for name in ("templates/assignment-controller.yaml", "templates/_native-job-admission.tpl"):
+            paths.update(re.findall(r"path: (/(?:mutate|validate)[a-z/-]*)", members[name].decode()))
+        self.assertEqual(len(paths), 11)
+        for name, heading in ((KIND_RUNBOOK, "### Вебхук контроллера"),
+                              ("docs/deployment/openbao-bootstrap-calls.md", "## Как Kubernetes вызывает вебхук")):
+            with self.subTest(runbook=name):
+                section = (self.bundle / name).read_text().split(heading, 1)[1].split("\n##", 1)[0]
+                documented = set(re.findall(r"`(/(?:mutate|validate)[a-z/-]*)`", section))
+                self.assertEqual(documented, paths)
+
     def test_v83_and_v84_reject_each_others_charts_with_valid_checksums(self):
         current = (self.bundle / PLATFORM_IORI_CHART).read_bytes()
         former = archived_native_charts(83)[PLATFORM_IORI_CHART]

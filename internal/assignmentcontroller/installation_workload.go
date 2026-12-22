@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
+	"github.com/PRO-Robotech/iori/internal/targetstate"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -86,17 +87,13 @@ func (unboundInstallationWorkload) PostStatus(context.Context, []byte) ([]byte, 
 	return nil, 0, errInstallationEnrollment
 }
 
-func installationHasRetirements(target *ioriv1.ControllerTarget) bool {
-	return len(target.GetRouteRetirements()) != 0 || len(target.GetWorkloadRetirements()) != 0 || target.GetMoreWorkloadRetirements()
-}
-
 func (c *Controller) acceptsInstallationWorkloadTarget(enrollment Enrollment, target *ioriv1.ControllerTarget) bool {
 	if c.account == nil || c.account.installation == nil || len(enrollment.Owners) != 1 {
 		return false
 	}
 	controllerID, home := c.account.installation.BoundController()
 	return controllerID == enrollment.Owners[0].ControllerID && home == c.account.template.Address.AccountID &&
-		enrollment.Address.AccountID != home && !installationHasRetirements(target)
+		enrollment.Address.AccountID != home && !targetstate.HasRetirements(target)
 }
 
 func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment Enrollment, live snapshot,

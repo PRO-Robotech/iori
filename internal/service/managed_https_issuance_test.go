@@ -55,7 +55,9 @@ func TestManagedHTTPSIssuanceRequiresCurrentAutomaticDeclaration(t *testing.T) {
 			c.Current.Spec.Components[0].Route = &ioriv1.ExternalRef{Id: "external"}
 		}, true},
 		{"policy transition", func(c *ioriv1.ControllerTarget) { c.TrustedBuildState.TransitionOpen = proto.Bool(true) }, true},
-		{"retiring", func(c *ioriv1.ControllerTarget) { c.MoreWorkloadRetirements = true }, true},
+		{"retiring route", func(c *ioriv1.ControllerTarget) { c.RouteRetirements = []*ioriv1.RouteRetirement{{}} }, true},
+		{"retiring workload", func(c *ioriv1.ControllerTarget) { c.WorkloadRetirements = []*ioriv1.WorkloadRetirement{{}} }, true},
+		{"more retirements", func(c *ioriv1.ControllerTarget) { c.MoreWorkloadRetirements = true }, true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			current := proto.CloneOf(target)
