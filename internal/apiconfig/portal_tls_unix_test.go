@@ -392,6 +392,42 @@ func TestPortalTLSUsesConfiguredOAuthPeer(t *testing.T) {
 	}
 }
 
+func TestPortalGatewayWithStaleSystemBundleHonorsCutoff(t *testing.T) {
+	old, next := createKanamePKI(t, 571), createKanamePKI(t, 572)
+	now := time.Now().UTC()
+	cutoff := now.Add(time.Minute)
+	bundle := kanameTLSRotation(t, old, next, now.Add(-time.Minute), cutoff)
+	client := next.identity
+	client.CAFile = bundle
+	profile := PortalKaname{OAuthCAFile: bundle, InspectionTLS: client}
+	material, err := profile.tlsMaterial(portalTLSProfile{oauthPeer: portalOAuthGateway})()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pki := range []kanameTestPKI{old, next} {
+		files := effectTestCertificate(t, pki.directory, pki.ca, pki.key, "envoy",
+			"spiffe://iori.local/ns/prt-envoy/sa/gateway", x509.ExtKeyUsageServerAuth, 573+int64(i), "login.example.org")
+		peer, err := files.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := peer.Certificates[0].Leaf
+		chains, err := leaf.Verify(x509.VerifyOptions{DNSName: "login.example.org", Roots: material.OAuth.RootCAs, CurrentTime: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: chains}
+		before := material.OAuthPeerDeadline(state, now)
+		after := material.OAuthPeerDeadline(state, cutoff)
+		if i == 0 && (!before.Equal(cutoff) || !after.IsZero()) {
+			t.Fatal("a public gateway certificate issued by the retiring CA outlived its cutoff")
+		}
+		if i == 1 && (!before.After(cutoff) || !after.Equal(before)) {
+			t.Fatal("the replacement gateway certificate inherited the retired CA deadline")
+		}
+	}
+}
+
 func TestPortalSystemClientCutoffInterruptsRevocation(t *testing.T) {
 	old, next := createKanamePKI(t, 540), createKanamePKI(t, 550)
 	var replies atomic.Pointer[portalTLSReplies]

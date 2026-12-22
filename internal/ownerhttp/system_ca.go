@@ -133,6 +133,21 @@ func SystemChainDeadline(state tls.ConnectionState, now time.Time) time.Time {
 // SystemIdentityDeadline applies the same lifetime limit to a local identity
 // after x509.Verify and to the remote peer of a verified channel.
 func SystemIdentityDeadline(leaf *x509.Certificate, chains [][]*x509.Certificate, now time.Time) time.Time {
+	return identityDeadline(leaf, chains, now, false)
+}
+
+// GatewayChainDeadline is only for public HTTPS endpoints verified against
+// their own configured roots and DNS name. A gateway may also use the system
+// CA. A verified chain ending at a scheduled root must obey its cutoff even
+// if the gateway trust volume still contains the retiring certificate.
+func GatewayChainDeadline(state tls.ConnectionState, now time.Time) time.Time {
+	if len(state.PeerCertificates) == 0 {
+		return time.Time{}
+	}
+	return identityDeadline(state.PeerCertificates[0], state.VerifiedChains, now, true)
+}
+
+func identityDeadline(leaf *x509.Certificate, chains [][]*x509.Certificate, now time.Time, allowGatewayRoots bool) time.Time {
 	rotation, err := systemRotation()
 	if err != nil || leaf == nil {
 		return time.Time{}
@@ -148,11 +163,12 @@ func SystemIdentityDeadline(leaf *x509.Certificate, chains [][]*x509.Certificate
 			}
 		}
 		if rotation != nil {
-			if len(chain) != 2 {
-				continue
+			root := chain[len(chain)-1]
+			active, known := rotation.allow(root, now)
+			if allowGatewayRoots && !known {
+				return deadline
 			}
-			root := chain[1]
-			if active, _ := rotation.allow(root, now); !active {
+			if len(chain) != 2 || !active {
 				continue
 			}
 			pin := sha256.Sum256(root.Raw)

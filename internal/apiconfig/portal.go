@@ -189,7 +189,7 @@ func (c PortalKaname) tlsMaterial(profile portalTLSProfile) func() (cliportal.Ka
 		if directOAuth {
 			oauth.VerifyConnection = checkKanamePeer
 		} else {
-			oauthDeadline = portalGatewayDeadline
+			oauthDeadline = ownerhttp.GatewayChainDeadline
 		}
 		primary, deadline, err := portalInspectionTLS(c.InspectionTLS, &inspectionURI, now, systemCA)
 		if err != nil || (systemCA && directOAuth && !oauthRoots.Equal(primary.RootCAs)) {
@@ -211,17 +211,6 @@ func (c PortalKaname) tlsMaterial(profile portalTLSProfile) func() (cliportal.Ka
 		}
 		return material, nil
 	}
-}
-
-// The terminating Gateway has its own HTTPS chain. TLS has already verified
-// its exact hostname and configured roots before this runs.
-func portalGatewayDeadline(state tls.ConnectionState, now time.Time) time.Time {
-	for _, chain := range state.VerifiedChains {
-		if ownerhttp.CertificateChainValidAt(chain, now) {
-			return portalChainExpiry(chain)
-		}
-	}
-	return time.Time{}
 }
 
 func portalChainExpiry(chain []*x509.Certificate) time.Time {
