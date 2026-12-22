@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,27 +44,10 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	}
 	bao := newNativeBao(t, binary)
 	stop := bao.start(t)
-	var init struct {
-		Keys []string `json:"keys"`
-		Root string   `json:"root_token"`
-	}
-	bao.expect(t, http.MethodPost, "sys/init", "", map[string]int{"secret_shares": 1, "secret_threshold": 1}, &init, http.StatusOK)
-	unseal := func() {
-		var result struct{ Sealed bool }
-		bao.expect(t, http.MethodPost, "sys/unseal", "", map[string]string{"key": init.Keys[0]}, &result, http.StatusOK)
-		if result.Sealed {
-			t.Fatal("fixture remains sealed")
-		}
-	}
-	unseal()
-	bao.expect(t, http.MethodPost, "sys/mounts/"+Mount, init.Root, map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil, http.StatusNoContent)
-	bao.waitForKV(t, init.Root)
-	bao.expect(t, http.MethodPost, Mount+"/config", init.Root,
-		map[string]any{"cas_required": true, "metadata_cas_required": true, "max_versions": 1, "delete_version_after": "0s"}, nil, http.StatusNoContent)
-	bao.configureAuth(t, init.Root)
+	root, unseal := bao.initialize(t)
 
 	cfg := bao.cfg
-	bao.seed(t, init.Root, cfg, "old")
+	bao.seed(t, root, cfg, "old")
 	bao.login(t, cfg, "old")
 	stop()
 	dataDirectory := filepath.Join(bao.dir, "data")
@@ -142,7 +126,7 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	bao.expect(t, http.MethodDelete, target, oldToken, nil, nil, http.StatusForbidden)
 	bao.expect(t, http.MethodDelete, strings.Replace(target, "/data/", "/metadata/", 1), oldToken, nil, nil, http.StatusForbidden)
 	bao.expect(t, http.MethodGet, "sys/mounts", oldToken, nil, nil, http.StatusForbidden)
-	bao.expect(t, http.MethodPost, "auth/token/revoke", init.Root, map[string]string{"token": oldToken}, nil, http.StatusNoContent)
+	bao.expect(t, http.MethodPost, "auth/token/revoke", root, map[string]string{"token": oldToken}, nil, http.StatusNoContent)
 	if ok, err := restarted.Consume(ctx, cfg.InstallationID, rand.Text(), oldExpiry); ok || !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("revoked registry credential = %v, %v", ok, err)
 	}
@@ -153,7 +137,7 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	recovered.Generation = uuid.NewString()
 	recovered.FenceAt = time.Now().Add(-4 * time.Second)
 	recovered.AgentTokenFile = filepath.Join(bao.dir, "recovered-token")
-	bao.seed(t, init.Root, recovered, "recovered")
+	bao.seed(t, root, recovered, "recovered")
 	bao.login(t, recovered, "recovered")
 	c := newClient(t, recovered)
 	if chrono := time.Now().Add(clockSkew); !chrono.Before(oldExpiry) {
@@ -184,10 +168,10 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 		if req.Method == http.MethodPost {
 			// A stale metadata CAS must fail independently of data versions.
 			var rejection struct{ Errors []string }
-			bao.expect(t, http.MethodPost, metadata, init.Root, map[string]any{
+			bao.expect(t, http.MethodPost, metadata, root, map[string]any{
 				"metadata_cas": 0, "custom_metadata": changed,
 			}, &rejection, http.StatusBadRequest)
-			bao.expect(t, http.MethodPost, metadata, init.Root, map[string]any{
+			bao.expect(t, http.MethodPost, metadata, root, map[string]any{
 				"metadata_cas": 1, "custom_metadata": changed,
 			}, nil, http.StatusNoContent)
 		}
@@ -200,7 +184,7 @@ func TestOpenBaoNativeMetricsAttempts(t *testing.T) {
 	if ok, err := race.Consume(ctx, cfg.InstallationID, sameShard, freshExpiry); ok || !errors.Is(err, ErrUnavailable) || writeStatus != http.StatusOK {
 		t.Fatalf("metadata changed before successful data CAS acknowledgement = %v, %v (HTTP %d)", ok, err, writeStatus)
 	}
-	bao.expect(t, http.MethodDelete, metadata, init.Root, nil, nil, http.StatusNoContent)
+	bao.expect(t, http.MethodDelete, metadata, root, nil, nil, http.StatusNoContent)
 	newToken, err := readAgentToken(recovered.AgentTokenFile)
 	if err != nil {
 		t.Fatal(err)
@@ -246,6 +230,8 @@ type nativeBao struct {
 	binary, dir, server, ca, cert, key string
 	cfg                                Config
 	http                               *http.Client
+	caCertificate                      *x509.Certificate
+	caKey                              nativeTLSKey
 }
 
 func newNativeBao(t *testing.T, binary string) nativeBao {
@@ -267,8 +253,12 @@ func newNativeBao(t *testing.T, binary string) nativeBao {
 		t.Fatal(err)
 	}
 	caFile := writeNativeFile(t, dir, "ca.crt", certPEM(ca))
-	serverCertificate, serverKey := nativeLeaf(t, root, caKey, true)
-	clientCertificate, clientKey := nativeLeaf(t, root, caKey, false)
+	root, err = x509.ParseCertificate(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCertificate, serverKey := nativeLeaf(t, root, caKey, true, "")
+	clientCertificate, clientKey := nativeLeaf(t, root, caKey, false, "")
 	server := writeNativeFile(t, dir, "server.hcl", []byte(fmt.Sprintf(`
 disable_mlock = true
 log_level = "error"
@@ -307,7 +297,8 @@ listener "tcp" {
 		t.Fatal(err)
 	}
 	t.Cleanup(httpClient.CloseIdleConnections)
-	return nativeBao{binary: binary, dir: dir, server: server, ca: caFile, cert: certFile, key: keyFile, cfg: cfg, http: httpClient}
+	return nativeBao{binary: binary, dir: dir, server: server, ca: caFile, cert: certFile, key: keyFile,
+		cfg: cfg, http: httpClient, caCertificate: root, caKey: caKey}
 }
 
 func (b nativeBao) start(t *testing.T) func() {
@@ -350,21 +341,63 @@ func (b nativeBao) waitForKV(t *testing.T, root string) {
 	t.Fatal("native KV did not finish its version transition")
 }
 
+func (b nativeBao) initialize(t *testing.T) (string, func()) {
+	t.Helper()
+	var init struct {
+		Keys []string `json:"keys"`
+		Root string   `json:"root_token"`
+	}
+	b.expect(t, http.MethodPost, "sys/init", "", map[string]int{"secret_shares": 1, "secret_threshold": 1}, &init, http.StatusOK)
+	unseal := func() {
+		t.Helper()
+		var result struct{ Sealed bool }
+		b.expect(t, http.MethodPost, "sys/unseal", "", map[string]string{"key": init.Keys[0]}, &result, http.StatusOK)
+		if result.Sealed {
+			t.Fatal("fixture remains sealed")
+		}
+	}
+	unseal()
+	b.expect(t, http.MethodPost, "sys/mounts/"+Mount, init.Root, map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil, http.StatusNoContent)
+	b.waitForKV(t, init.Root)
+	b.expect(t, http.MethodPost, Mount+"/config", init.Root,
+		map[string]any{"cas_required": true, "metadata_cas_required": true, "max_versions": 1, "delete_version_after": "0s"}, nil, http.StatusNoContent)
+	b.configureAuth(t, init.Root)
+	return init.Root, unseal
+}
+
 func (b nativeBao) seed(t *testing.T, root string, cfg Config, role string) {
 	t.Helper()
-	var policy strings.Builder
 	paths, err := ShardPaths(cfg.InstallationID, cfg.Generation)
 	if err != nil {
 		t.Fatal(err)
 	}
+	binding := ShardMetadata(cfg.InstallationID, cfg.Generation, cfg.FenceAt)
+	for _, path := range paths {
+		b.seedShard(t, root, path, binding)
+	}
+	b.installRole(t, root, paths, role)
+}
+
+func (b nativeBao) seedShard(t *testing.T, root, path string, binding map[string]string) {
+	t.Helper()
+	b.expect(t, http.MethodPost, path, root, map[string]any{
+		"options": map[string]int{"cas": 0}, "data": map[string]any{"entries": map[string]int64{}},
+	}, nil, http.StatusOK)
+	b.bindShard(t, root, path, binding)
+}
+
+func (b nativeBao) bindShard(t *testing.T, root, path string, binding map[string]string) {
+	t.Helper()
+	b.expect(t, http.MethodPost, strings.Replace(path, "/data/", "/metadata/", 1), root, map[string]any{
+		"metadata_cas": 0, "custom_metadata": binding,
+	}, nil, http.StatusNoContent)
+}
+
+func (b nativeBao) installRole(t *testing.T, root string, paths [shardCount]string, role string) {
+	t.Helper()
+	var policy strings.Builder
 	for _, path := range paths {
 		fmt.Fprintf(&policy, "path %q { capabilities = [\"read\", \"update\"] }\n", path)
-		b.expect(t, http.MethodPost, path, root, map[string]any{
-			"options": map[string]int{"cas": 0}, "data": map[string]any{"entries": map[string]int64{}},
-		}, nil, http.StatusOK)
-		b.expect(t, http.MethodPost, strings.Replace(path, "/data/", "/metadata/", 1), root, map[string]any{
-			"metadata_cas": 0, "custom_metadata": ShardMetadata(cfg.InstallationID, cfg.Generation, cfg.FenceAt),
-		}, nil, http.StatusNoContent)
 	}
 	b.expect(t, http.MethodPost, "sys/policies/acl/"+role, root, map[string]string{"policy": policy.String()}, nil, http.StatusNoContent)
 	b.expect(t, http.MethodPost, "auth/metrics-kube/role/"+role, root, map[string]any{
@@ -522,7 +555,7 @@ func (k nativeTLSKey) write(t *testing.T, dir, name string) string {
 	return writeNativeFile(t, dir, name, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}))
 }
 
-func nativeLeaf(t *testing.T, ca *x509.Certificate, issuer nativeTLSKey, server bool) (*x509.Certificate, nativeTLSKey) {
+func nativeLeaf(t *testing.T, ca *x509.Certificate, issuer nativeTLSKey, server bool, identity string) (*x509.Certificate, nativeTLSKey) {
 	t.Helper()
 	key := nativeKey(t)
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "fixture proxy"},
@@ -532,6 +565,14 @@ func nativeLeaf(t *testing.T, ca *x509.Certificate, issuer nativeTLSKey, server 
 		leaf.SerialNumber = big.NewInt(3)
 		leaf.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
 		leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	}
+	if identity != "" {
+		uri, err := url.Parse(identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf.SerialNumber.Add(leaf.SerialNumber, big.NewInt(2))
+		leaf.URIs = []*url.URL{uri}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, issuer)
 	if err != nil {

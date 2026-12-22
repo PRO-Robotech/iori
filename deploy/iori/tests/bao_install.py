@@ -816,8 +816,9 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(serve["args"], ["public-gateway"])
         self.assertEqual(serve["volumeMounts"], [
             {"name": "gateway", "mountPath": "/var/run/iori/gateway", "readOnly": True},
+            {"name": "metrics-registry", "mountPath": "/etc/iori/observations", "readOnly": True},
         ])
-        self.assertEqual(set(volumes(gateway)), {"gateway"})
+        self.assertEqual(set(volumes(gateway)), {"gateway", "metrics-registry"})
         self.assertEqual(secret_sources(gateway, "gateway"), {
             f"tls-iori-gateway-{role}": [{"key": "tls.crt", "path": f"{peer}.crt"},
                                          {"key": "tls.key", "path": f"{peer}.key"}]
@@ -1221,7 +1222,8 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(workload["dormantImage"], DORMANT_IMAGE)
         self.assertEqual(workload["nativeAdmission"], {"listen": NATIVE_LISTEN, "managedHTTPS": {
             "gatewayClass": {"name": "envoy", "uid": GATEWAY_CLASS_UID},
-            "observationRegistry": {"configMapUid": public_metadata("prt-observability", "iori-observation-registry")["uid"]},
+            "observationRegistry": {"configMapUid": public_metadata("prt-observability", "iori-observation-registry")["uid"],
+                                    "releaseName": "iori"},
             "certificateRequester": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID},
             "controllerName": "gateway.envoyproxy.io/prt-envoy", "envoyNamespace": "prt-envoy",
             "clusterDomain": "cluster.local", "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8200",

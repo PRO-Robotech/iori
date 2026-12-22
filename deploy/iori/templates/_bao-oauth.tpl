@@ -234,7 +234,13 @@ spec:
             limits: {cpu: "1", memory: 256Mi}
           volumeMounts:
             - {name: gateway, mountPath: /var/run/iori/gateway, readOnly: true}
+            {{- if include "iori.kindMetricsProjectionEnabled" $root }}
+            - {{ include "iori.metricsRegistryMount" . }}
+            {{- end }}
       volumes:
+        {{- if include "iori.kindMetricsProjectionEnabled" $root }}
+        - {{ include "iori.metricsRegistryVolume" . }}
+        {{- end }}
         - name: gateway
           projected:
             defaultMode: 0440

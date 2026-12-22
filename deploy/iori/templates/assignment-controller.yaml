@@ -445,6 +445,10 @@
   {{- fail "a node-bound item reader is confined to the native Kind database installation" -}}
 {{- end -}}
 {{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer "itemNode" $itemNode) }}
+{{- with $managedHTTPS.metricsRegistryResources }}
+---
+{{ . }}
+{{- end }}
 {{- if $itemNode }}
 ---
 {{ include "iori.kindCNPGWriterGuard" (dict "root" . "audit" $config.databaseOrderAudit) }}
@@ -1554,6 +1558,7 @@ spec:
   {{- $_ := set $config $key $path -}}
 {{- end -}}
 {{- $routeCA := "" -}}
+{{- $metricsRegistryResources := "" -}}
 {{- if (.root.Values.kindApplication | default dict).enabled -}}
   {{- if or (not (deepEqual $trust (dict "configMap" (include "iori.caBundleName" "root.crt") "key" "ca.crt"))) $claim
             (ne $envoy "prt-envoy") (ne $cluster "cluster.local") $external (ne $controller "gateway.envoyproxy.io/prt-envoy")
@@ -1561,7 +1566,9 @@ spec:
             (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
     {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
   {{- end -}}
-  {{- $_ := set $config "observationRegistry" (dict "configMapUid" (include "iori.observationRegistryUID" .root)) -}}
+  {{- $metrics := include "iori.kindMetricsRegistry" .root | mustFromJson -}}
+  {{- $_ := set $config "observationRegistry" (dict "configMapUid" $metrics.sourceUID "releaseName" .root.Release.Name) -}}
+  {{- $metricsRegistryResources = $metrics.resources -}}
   {{- $bundle := include "iori.baoTrustData" (dict "root" .root "keys" (list "root.crt")) | mustFromJson -}}
   {{- $routeCA = get $bundle "root.crt" -}}
   {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
@@ -1571,5 +1578,6 @@ spec:
   {{- $routeCA = include "iori.assignmentExternalTrust" (dict "root" .root "purpose" "managedHTTPS"
       "profile" (dict "externalPeerTrust" (dict "managedHTTPS" $trust))) -}}
 {{- end -}}
-{{- dict "auditMount" $auditMount "auditClaim" $claim "routeCA" $routeCA "gatewayClass" $class "envoyNamespace" $envoy | mustToJson -}}
+{{- dict "auditMount" $auditMount "auditClaim" $claim "routeCA" $routeCA "gatewayClass" $class "envoyNamespace" $envoy
+          "metricsRegistryResources" $metricsRegistryResources | mustToJson -}}
 {{- end -}}

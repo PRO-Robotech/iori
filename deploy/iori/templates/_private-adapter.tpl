@@ -462,6 +462,10 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $ports := list -}}
 {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
 {{- $volumes := list -}}
+{{- if include "iori.kindMetricsProjectionEnabled" . -}}
+  {{- $mounts = append $mounts (include "iori.metricsRegistryMount" . | mustFromJson) -}}
+  {{- $volumes = append $volumes (include "iori.metricsRegistryVolume" . | mustFromJson) -}}
+{{- end -}}
 {{- range $key, $connection := include "iori.adapterPostgresConnections" . | mustFromJson -}}
   {{- if hasPrefix "job-" $key -}}
     {{- $sources := include "iori.adapterPostgresProjection" (dict "root" $ "connection" $key "mount" $connection.mount) | fromJsonArray -}}

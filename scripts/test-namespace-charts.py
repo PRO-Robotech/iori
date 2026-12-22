@@ -1511,7 +1511,43 @@ class NamespaceChartTests(unittest.TestCase):
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         expected_uid = self.server.documents["/api/v1/namespaces/prt-observability/configmaps/iori-observation-registry"]["metadata"]["uid"]
         self.assertEqual(controller["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]["observationRegistry"],
-                         {"configMapUid": expected_uid})
+                         {"configMapUid": expected_uid, "releaseName": "iori"})
+        projection = "iori-metrics-registry"
+        store = docs["ConfigMap", projection]
+        self.assertEqual(store["metadata"].get("annotations"), {"helm.sh/resource-policy": "keep"})
+        self.assertEqual(set(store["data"]), {"registry.json"})
+        self.assertEqual(json.loads(store["data"]["registry.json"]), {"version": 1, "tenants": {}, "routes": {}, "revoked": {}})
+        self.assertNotIn("immutable", store)
+        writer = projection + "-writer"
+        self.assertEqual(docs["Role", writer]["rules"], [{
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [projection], "verbs": ["get", "update"]}])
+        self.assertEqual(docs["RoleBinding", writer]["subjects"], [
+            {"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
+        self.assertEqual(docs["RoleBinding", writer]["roleRef"], {
+            "kind": "Role", "name": writer, "apiGroup": "rbac.authorization.k8s.io"})
+        projection_path = "/etc/iori/observations"
+        readers = []
+        for (kind, name), resource in docs.items():
+            if kind not in {"Deployment", "StatefulSet", "DaemonSet", "Job", "Pod"}:
+                continue
+            spec = resource["spec"] if kind == "Pod" else resource["spec"]["template"]["spec"]
+            sources = {volume["name"]: volume.get("configMap", {}) for volume in spec.get("volumes", [])}
+            for lane in ("containers", "initContainers", "ephemeralContainers"):
+                for container in spec.get(lane, []):
+                    for mount in container.get("volumeMounts", []):
+                        source = sources.get(mount["name"], {})
+                        if mount["mountPath"] != projection_path and source.get("name") != projection:
+                            continue
+                        readers.append((kind, name, lane, container["name"]))
+                        self.assertEqual(mount, {"name": mount["name"], "mountPath": projection_path, "readOnly": True})
+                        self.assertEqual(source["name"], projection)
+                        self.assertEqual(source["items"], [{"key": "registry.json", "path": "registry.json"}])
+                        self.assertFalse(source.get("optional", False))
+                        self.assertFalse(source.get("defaultMode", 0o644) & 0o222)
+        self.assertCountEqual(readers, [
+            ("StatefulSet", "iori-gateway", "containers", "iori-gateway"),
+            ("Deployment", "iori-proxy", "containers", "iori-proxy"),
+        ])
         self.assertEqual(runtime["victoria"], {"clusterId": "iori-kind", "configMapUid": expected_uid,
                                                "caFile": "/var/run/iori/api/backend-servers-ca.crt"})
         pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
@@ -3712,6 +3748,60 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Role", name + "-writer"), docs)
         registry["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
         self.render("observability", error="cannot reuse an unowned, immutable or incomplete Iori observation registry")
+
+    def metrics_registry_reinstall_fixture(self):
+        values = self.iori_inputs()
+        source = self.server.documents["/api/v1/namespaces/prt-observability/configmaps/iori-observation-registry"]
+        name = "iori-metrics-registry"
+        path = f"/api/v1/namespaces/prt-iori/configmaps/{name}"
+        destination = publication("prt-iori", "iori", name, {"registry.json": source["data"]["registry.json"]})
+        del destination["immutable"]
+        destination["metadata"]["uid"] = "072058b7-4a94-44f8-ad6b-08bcfe7c8d96"
+        destination["metadata"]["annotations"]["helm.sh/resource-policy"] = "keep"
+        self.server.documents[path] = destination
+        return values, source, path, destination
+
+    def test_retained_metrics_registry_resumes_bootstrap_and_preserves_projection(self):
+        values, source, _, destination = self.metrics_registry_reinstall_fixture()
+        source_snapshot = json.loads(source["data"]["registry.json"])
+        source_uid = source["metadata"]["uid"]
+        destination_uid = destination["metadata"]["uid"]
+        name = destination["metadata"]["name"]
+        for state in ("before source pin", "after source pin", "after projection"):
+            with self.subTest(state=state):
+                if state == "after source pin":
+                    source_snapshot["metric_destination_uid"] = destination_uid
+                    source["data"]["registry.json"] = json.dumps(source_snapshot)
+                if state == "after projection":
+                    snapshot = json.loads(destination["data"]["registry.json"])
+                    snapshot["metric_projection"] = {"source_uid": source_uid, "destination_uid": destination_uid}
+                    destination["data"]["registry.json"] = json.dumps(snapshot)
+                docs = self.render("iori", values=values)
+                self.assertNotIn(("ConfigMap", name), docs)
+                self.assertIn(("Role", name + "-writer"), docs)
+                self.assertIn(("RoleBinding", name + "-writer"), docs)
+
+    def test_retained_metrics_registry_rejects_replacement_and_foreign_provenance(self):
+        values, source, path, destination = self.metrics_registry_reinstall_fixture()
+        original = json.loads(source["data"]["registry.json"])
+        source["data"]["registry.json"] = json.dumps(original | {
+            "metric_destination_uid": destination["metadata"]["uid"]})
+        del self.server.documents[path]
+        self.render("iori", values=values, error="pins a missing Iori metrics registry")
+        self.server.documents[path] = destination
+        for changes, error in (
+            ({"uid": "172058b7-4a94-44f8-ad6b-08bcfe7c8d96"}, "pins a different Iori metrics registry UID"),
+            ({"annotations": destination["metadata"]["annotations"] | {"meta.helm.sh/release-name": "foreign"}},
+             "cannot reuse an unowned, immutable or incomplete Iori metrics registry"),
+        ):
+            with self.subTest(changes=changes):
+                self.server.documents[path] = destination | {"metadata": destination["metadata"] | changes}
+                self.render("iori", values=values, error=error)
+        self.server.documents[path] = destination
+        wrong_placement = {"source_uid": "172058b7-4a94-44f8-ad6b-08bcfe7c8d96",
+                           "destination_uid": destination["metadata"]["uid"]}
+        destination["data"]["registry.json"] = json.dumps(original | {"metric_projection": wrong_placement})
+        self.render("iori", values=values, error="does not belong to the primary observation registry")
 
     def test_retained_victoria_data_requires_its_original_registry(self):
         installed = self.render("observability")

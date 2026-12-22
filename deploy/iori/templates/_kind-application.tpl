@@ -416,6 +416,11 @@
 {{- end -}}
 
 {{- define "iori.observationRegistryUID" -}}
+  {{- $registry := include "iori.observationRegistry" . | mustFromJson -}}
+  {{- $registry.metadata.uid -}}
+{{- end -}}
+
+{{- define "iori.observationRegistry" -}}
   {{- $uidPattern := "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" -}}
   {{- $registry := lookup "v1" "ConfigMap" "prt-observability" "iori-observation-registry" | default dict -}}
   {{- $meta := $registry.metadata | default dict -}}
@@ -433,5 +438,5 @@
     {{- $profile := ternary "Kind managed HTTPS" "runtime.victoria" (not (empty (.Values.kindApplication | default dict).enabled)) -}}
     {{- fail (printf "%s requires the installed observation registry from iori-observability" $profile) -}}
   {{- end -}}
-  {{- $meta.uid -}}
+  {{- $registry | mustToJson -}}
 {{- end -}}

@@ -663,7 +663,8 @@ class APIMigrationIsolationTest(unittest.TestCase):
 
     def test_proxy_cannot_project_database_probes(self):
         sources = [{"serviceAccountToken": {"path": "kube-token", "expirationSeconds": 600}}]
-        pod = {"spec": {"volumes": [{"name": "openbao-database-workload", "projected": {"sources": sources}}]}}
+        pod = {"spec": {"volumes": [metrics_volume(), {"name": "openbao-database-workload", "projected": {"sources": sources}}],
+                        "containers": [{"name": "iori-proxy", "volumeMounts": [metrics_mount()]}]}}
         read = Mock(return_value={"items": [pod]})
         acceptance.verify_proxy_database_probe_isolation(read)
         read.assert_called_once_with("-n", "prt-iori", "get", "pods", "-l",
@@ -792,6 +793,159 @@ class OpenBaoProjectionAccessTest(unittest.TestCase):
             acceptance.verify_projection_reconcile_isolation(read)
 
 
+def metrics_mount():
+    return {"name": "metrics-registry", "mountPath": "/etc/iori/observations", "readOnly": True}
+
+
+def metrics_volume():
+    return {"name": "metrics-registry", "configMap": {
+        "name": "iori-metrics-registry", "defaultMode": 0o440,
+        "items": [{"key": "registry.json", "path": "registry.json"}],
+    }}
+
+
+class MetricsProjectionTest(unittest.TestCase):
+    source_uid = "10000000-0000-4000-8000-000000000001"
+    mirror_uid = "10000000-0000-4000-8000-000000000002"
+
+    def setUp(self):
+        routes = {"live": {"account_id": "a", "application_id": "app", "project_id": "p"}}
+        retired = {"old": {"account_id": "b", "application_id": "app", "project_id": "q"}}
+        self.primary = {
+            "version": 1, "routes": routes, "revoked": retired,
+            "metric_routes": {"live": {"checked_at": 17}}, "metric_revoked": {"old": 42},
+            "tenants": {"a/app": {"account_number": 1, "project_number": 2, "project_id": "p"},
+                        "b/app": {"account_number": 3, "project_number": 4, "project_id": "q"}},
+        }
+        self.replica = deepcopy(self.primary)
+        self.replica["metric_projection"] = {"source_uid": self.source_uid, "destination_uid": self.mirror_uid}
+        self.primary.update(metric_destination_uid=self.mirror_uid, workloads={"pod": {}}, database_logs={"database": {}})
+        self.primary["tenants"]["c/other"] = {"account_number": 5, "project_number": 6, "project_id": "r"}
+
+    def read(self, *args):
+        ns = args[1]
+        if ns == "prt-observability":
+            uid, release, name, document = self.source_uid, "iori-observability", "iori-observation-registry", self.primary
+        else:
+            self.assertEqual(ns, "prt-iori")
+            uid, release, name, document = self.mirror_uid, "iori", "iori-metrics-registry", self.replica
+        self.assertEqual(args, ("-n", ns, "get", "configmap", name))
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
+            "name": name, "namespace": ns, "uid": uid, "resourceVersion": "19",
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": ns,
+                            "helm.sh/resource-policy": "keep"},
+        }, "data": {"registry.json": json.dumps(document)}}
+
+    def test_requires_matching_owner_retires_and_route_only_tenants(self):
+        acceptance.verify_metrics_projection(self.read, timeout=0)
+        for mutate in (
+            lambda: self.replica.update(workloads={}),
+            lambda: self.replica.update(database_logs={"db": {}}),
+            lambda: self.replica["tenants"].update(self.primary["tenants"]),
+            lambda: self.replica["tenants"].pop("b/app"),
+            lambda: self.replica["metric_routes"]["live"].update(checked_at=16),
+            lambda: self.replica["metric_revoked"].clear(),
+            lambda: self.replica["metric_projection"].update(source_uid=self.mirror_uid),
+            lambda: self.primary.update(metric_destination_uid=self.source_uid),
+            lambda: self.primary.pop("metric_destination_uid"),
+            lambda: self.replica.pop("metric_projection"),
+        ):
+            self.setUp()
+            mutate()
+            with self.subTest(fault=mutate), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_metrics_projection(self.read, timeout=0)
+
+    def test_web_requires_current_observation_for_the_same_route_uid_and_revision(self):
+        digest = "a" * 64
+        route = {"account_id": "a", "application_id": "app", "project_id": "p", "route_uid": self.source_uid,
+                 "revision": {"revision": 3}}
+        stamp = {"checked_at": 500_000, "observed_at": 500_001, "binding": deepcopy(route)}
+        self.replica.update(routes={digest: route}, metric_routes={digest: stamp})
+        binding = (digest, {"route_uid": self.source_uid}, "3")
+        with patch.object(acceptance.time, "time_ns", return_value=519_000_000_000):
+            self.assertTrue(acceptance.current_metrics_binding(self.replica, binding))
+            for other in ((digest, {"route_uid": self.mirror_uid}, "3"), (digest, {}, "2"), ("b" * 64, {}, "3")):
+                self.assertFalse(acceptance.current_metrics_binding(self.replica, other))
+            for change in ({"metric_revoked": {digest: 515_000}}, {"revoked": {digest: route}},
+                           {"metric_routes": {}}, {"metric_routes": {digest: dict(stamp, binding={})}}):
+                self.assertFalse(acceptance.current_metrics_binding(self.replica | change, binding))
+        for now in (500_000, 620_000):
+            with patch.object(acceptance.time, "time_ns", return_value=now * 1_000_000):
+                self.assertFalse(acceptance.current_metrics_binding(self.replica, binding))
+
+    def test_web_pins_scope_from_installed_gateway_route_and_application(self):
+        address = dict(zip(acceptance.ADDRESS_KEYS, ("a", "p", "app", "env")))
+        spec = {"namespace": "a", "name": "test-route", "generation": 7}
+        namespace_uid = "10000000-0000-4000-8000-000000000003"
+        deployment_uid = "10000000-0000-4000-8000-000000000004"
+        route = dict(spec, uid=self.source_uid, annotations={
+            acceptance.MANAGED_HTTPS_NAMESPACE_UID: namespace_uid,
+            acceptance.MANAGED_ACCESS_BINDING: "d" * 64,
+        }, ownerReferences=[{"apiVersion": "apps/v1", "kind": "Deployment", "uid": deployment_uid, "name": "env"}])
+        gateway = dict(spec, uid=self.mirror_uid, generation=9)
+        runner = acceptance.Acceptance()
+        runner.read_kube = Mock(side_effect=[
+            {"apiVersion": acceptance.MANAGED_HTTPS_GATEWAY_VERSION, "kind": k, "metadata": m}
+            for k, m in (("HTTPRoute", route), ("Gateway", gateway))])
+        with patch.object(acceptance, "verify_metrics_projection") as verify:
+            runner.verify_web_metrics_binding(address, "test-route", "3")
+        self.assertEqual(runner.read_kube.call_count, 2)
+        verify.assert_called_once_with(runner.read_kube, binding=("d" * 64, {
+            "installation_id": "iori-mvp", "cluster_id": "iori-kind", "account_id": "a", "project_id": "p",
+            "application_id": "app", "environment_id": "env", "component_id": "app",
+            "namespace_uid": namespace_uid, "deployment_uid": deployment_uid,
+            "route_namespace": "a", "route_name": "test-route", "route_uid": self.source_uid, "route_generation": 7,
+            "gateway_namespace": "a", "gateway_name": "test-route", "gateway_uid": self.mirror_uid, "gateway_generation": 9,
+        }, "3"))
+
+    def test_unpublished_seed_must_converge_without_identity_change(self):
+        for changed in (False, True):
+            self.setUp()
+            ready = self.replica
+            self.replica = {"version": 1, "routes": {}, "tenants": {}, "revoked": {}}
+            def publish(_):
+                self.replica = ready
+                if changed:
+                    self.mirror_uid = "10000000-0000-4000-8000-000000000099"
+                    self.primary["metric_destination_uid"] = self.mirror_uid
+                    self.replica["metric_projection"]["destination_uid"] = self.mirror_uid
+            with patch.object(acceptance.time, "sleep", side_effect=publish) as sleep:
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "identity changed") if changed else nullcontext():
+                    acceptance.verify_metrics_projection(self.read)
+                sleep.assert_called_once()
+
+    def test_publications_must_be_owned_mutable_and_unambiguous(self):
+        for mutate in (
+            lambda obj: obj.update(immutable=True),
+            lambda obj: obj["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"}),
+            lambda obj: obj["metadata"]["annotations"].pop("helm.sh/resource-policy"),
+            lambda obj: obj["data"].update({"registry.json": '{"version":1,"version":1}'}),
+        ):
+            def read(*args):
+                obj = self.read(*args)
+                mutate(obj)
+                return obj
+            with self.subTest(fault=mutate), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_metrics_projection(read, timeout=0)
+
+    def test_rejects_subpath_aliases_and_nonreader_mounts(self):
+        spec = {"volumes": [metrics_volume()], "containers": [{"name": "iori-proxy", "volumeMounts": [metrics_mount()]}]}
+        acceptance.verify_metrics_reader(spec, "iori-proxy")
+        for mutate in (
+            lambda obj: obj["containers"][0]["volumeMounts"][0].update(subPath="registry.json"),
+            lambda obj: obj["containers"][0]["volumeMounts"][0].update(readOnly=False),
+            lambda obj: obj.update(initContainers=[{"name": "agent", "volumeMounts": [metrics_mount()]}]),
+            lambda obj: obj["volumes"][0]["configMap"].update(optional=True),
+            lambda obj: obj["volumes"].append({"name": "other", "projected": {"sources": [
+                {"configMap": {"name": "iori-metrics-registry"}}]}}),
+        ):
+            altered = deepcopy(spec)
+            mutate(altered)
+            with self.subTest(fault=mutate), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_metrics_reader(altered, "iori-proxy")
+
+
 class PublicGatewayTest(unittest.TestCase):
     group = "gateway.networking.k8s.io"
     version = group + "/v1"
@@ -842,7 +996,7 @@ class PublicGatewayTest(unittest.TestCase):
                                     {"name": "IORI_GATEWAY_READER_ID", "value": "svadb6b252c4ed0dc58f"},
                                     {"name": "IORI_GATEWAY_CONTROLLER_ID", "value": "svaf64f2e840c05dbaf8"},
                                 ],
-                                "volumeMounts": [mount("gateway", "/var/run/iori/gateway", True)]}],
+                                "volumeMounts": [mount("gateway", "/var/run/iori/gateway", True), metrics_mount()]}],
                 "volumes": [{"name": "gateway", "projected": {"sources": [
                     source("configMap", "trust-backend-servers", **{"ca.crt": "backend-ca.crt"}),
                     source("configMap", "trust-kaname-server", **{"ca.crt": "kaname-ca.crt"}),
@@ -853,7 +1007,7 @@ class PublicGatewayTest(unittest.TestCase):
                     source("secret", "tls-iori-gateway-to-kaname-login-client", **{"tls.crt": "login.crt", "tls.key": "login.key"}),
                     source("configMap", "iori-api-oauth-primary-receipt", **{"client-id": "primary.id"}),
                     source("configMap", "iori-api-oauth-registration-receipt", **{"client-id": "registration.id"}),
-                ]}}],
+                ]}}, metrics_volume()],
             })
             pod["metadata"]["labels"].update(labels, **{"controller-revision-hash": "gateway-2"})
             pod["metadata"]["ownerReferences"] = [
@@ -4253,6 +4407,7 @@ class WebObservationTest(unittest.TestCase):
                 runner.scenario = scenario
                 runner.kubectl = ("kubectl",)
                 runner.wait_managed_https = Mock(return_value=(route, "root", b"leaf"))
+                runner.verify_web_metrics_binding = timeline.verify_binding
                 runner.verify_web_observation = timeline.observe
                 runner.command = timeline.command
                 timeline.command.return_value = {"url": "https://" + dns + "/ready", "revision": "1", "httpStatus": 200}
@@ -4270,6 +4425,7 @@ class WebObservationTest(unittest.TestCase):
                     runner.verify_managed_https(console, address, "1", b"iori-ready", pod)
                 expected = [call.begin_response()] * 3
                 if scenario == "web":
+                    expected.append(call.verify_binding(address, route, "1"))
                     expected.append(call.observe(console, self.env, ANY, 43210, dns))
                 expected.append(call.command(console, ANY, "web", "check", "--env", self.env))
                 self.assertEqual(timeline.mock_calls, expected)

@@ -2323,6 +2323,100 @@ def projected_database_probes(spec):
     return probes
 
 
+METRICS_REGISTRY = "iori-metrics-registry"
+METRICS_DIRECTORY = "/etc/iori/observations"
+
+
+def verify_metrics_reader(spec, reader):
+    # Validate the actual mount, including init containers. A subPath mount
+    # pins an old inode across controller publications and misses revocations.
+    volume = {"name": "metrics-registry", "configMap": {
+        "name": METRICS_REGISTRY, "defaultMode": 0o440,
+        "items": [{"key": "registry.json", "path": "registry.json"}],
+    }}
+    sources = [v for v in spec.get("volumes", []) if v.get("name") == volume["name"]
+               or any(s.get("configMap", {}).get("name") == METRICS_REGISTRY
+                      for s in (v, *v.get("projected", {}).get("sources", [])))]
+    require(sources == [volume], "expected only the installed metrics registry projection")
+    mounts = [(c.get("name"), m) for key in ("containers", "initContainers", "ephemeralContainers")
+              for c in spec.get(key, []) for m in c.get("volumeMounts", [])
+              if m.get("name") == volume["name"] or m.get("mountPath") == METRICS_DIRECTORY]
+    require(mounts == [(reader, {"name": volume["name"], "mountPath": METRICS_DIRECTORY, "readOnly": True})],
+            "only the intended reader may mount the rotating metrics directory read-only")
+
+
+def read_metrics_registry(read, namespace, name):
+    obj = read("-n", namespace, "get", "configmap", name)
+    meta = installed_object(obj, "v1", "ConfigMap", namespace, name, RELEASES[namespace][0])
+    data = obj.get("data")
+    require(meta.get("resourceVersion") and meta["annotations"].get("helm.sh/resource-policy") == "keep"
+            and not obj.get("immutable") and not obj.get("binaryData") and isinstance(data, dict)
+            and set(data) == {"registry.json"} and isinstance(data["registry.json"], str),
+            "expected retained mutable observation registry")
+    try:
+        snapshot = json.loads(data["registry.json"], object_pairs_hook=unique_json_object)
+    except (ValueError, AcceptanceFailure, RecursionError):
+        raise AcceptanceFailure("malformed observation registry") from None
+    require(isinstance(snapshot, dict) and type(snapshot.get("version")) is int and snapshot["version"] == 1
+            and all(isinstance(snapshot.get(k), dict) for k in ("tenants", "routes", "revoked"))
+            and all(isinstance(snapshot.get(k, {}), dict) for k in ("metric_routes", "metric_revoked")),
+            "invalid observation registry format")
+    return meta["uid"], snapshot
+
+
+def current_metrics_binding(snapshot, expected):
+    digest, target, revision = expected
+    route = snapshot["routes"].get(digest)
+    proof = snapshot.get("metric_routes", {}).get(digest)
+    if not isinstance(route, dict) or not isinstance(proof, dict) or proof.get("binding") != route:
+        return False
+    checked, observed = proof.get("checked_at"), proof.get("observed_at")
+    now = time.time_ns() // 1_000_000
+    return (type(checked) is int and type(observed) is int and 0 < checked <= observed <= now < checked + 120_000
+            and all(route.get(k) == value for k, value in target.items())
+            and isinstance(route.get("revision"), dict) and route["revision"].get("revision") == int(revision)
+            and digest not in snapshot["revoked"] and digest not in snapshot.get("metric_revoked", {}))
+
+
+def verify_metrics_projection(read, timeout=60, *, binding=None):
+    # A fresh install can be observed between the two controller CAS writes.
+    # Compare only the route scope. Workload and database observations can
+    # change independently and must never be copied into the readers' namespace.
+    deadline = time.monotonic() + timeout
+    placement = None
+    while True:
+        original, primary = read_metrics_registry(read, "prt-observability", "iori-observation-registry")
+        mirror, actual = read_metrics_registry(read, "prt-iori", METRICS_REGISTRY)
+        current = {"source_uid": original, "destination_uid": mirror}
+        require(original != mirror and (placement is None or placement == current)
+                and "metric_projection" not in primary and primary.get("metric_destination_uid", mirror) == mirror
+                and actual.get("metric_projection", current) == current, "observation registry identity changed")
+        placement = current
+        allowed = {"version", "tenants", "routes", "revoked", "metric_routes", "metric_revoked", "metric_projection"}
+        require(set(actual) <= allowed, "unexpected data in metrics projection")
+        if "metric_projection" not in actual:
+            require(actual == {"version": 1, "tenants": {}, "routes": {}, "revoked": {}},
+                    "unbound metrics projection contains data")
+        else:
+            require("metric_destination_uid" in primary, "metrics projection has no primary reservation")
+            tenants = {}
+            for field in ("routes", "revoked"):
+                for route in primary[field].values():
+                    require(isinstance(route, dict) and all(isinstance(route.get(k), str) and route[k]
+                            for k in ("account_id", "application_id", "project_id")), "malformed observation route")
+                    key = route["account_id"] + "/" + route["application_id"]
+                    tenant = primary["tenants"].get(key)
+                    require(isinstance(tenant, dict) and tenant.get("project_id") == route["project_id"],
+                            "observation route has no matching tenant")
+                    tenants[key] = tenant
+            expected = {k: primary[k] for k in ("version", "routes", "revoked", "metric_routes", "metric_revoked") if k in primary}
+            expected.update(metric_projection=current, tenants=tenants)
+            if (json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+                    and (binding is None or current_metrics_binding(actual, binding))):
+                return
+        time.sleep(min(2, seconds_left(deadline, "metrics projection did not converge to the installed route registry")))
+
+
 def verify_proxy_database_probe_isolation(read):
     pods = read("-n", "prt-iori", "get", "pods", "-l", IORI_PROXY_LABELS).get("items", [])
     require(pods, "missing Iori proxy Pods")
@@ -2330,6 +2424,7 @@ def verify_proxy_database_probe_isolation(read):
             "Iori proxy Pod can access database probe credentials")
     for pod in pods:
         spec = pod["spec"]
+        verify_metrics_reader(spec, "iori-proxy")
         volumes = spec.get("volumes", [])
         has_readback = any(source.get("configMap", {}).get("name") == VAULT_PROJECTION_CONFIG
                            for v in volumes for source in (v, *v.get("projected", {}).get("sources", [])))
@@ -2726,11 +2821,13 @@ def verify_public_gateway_pods(read):
             {"name": "IORI_GATEWAY_READER_ID", "value": REGISTRATION_READER},
             {"name": "IORI_GATEWAY_CONTROLLER_ID", "value": KIND_CONTROLLER},
         ], "public gateway grant subjects differ from the installed Kind profile")
-        verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True)})
+        verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True),
+                                                    "metrics-registry": (METRICS_DIRECTORY, True)})
         volumes = pod_spec.get("volumes", [])
         runtime_volumes = [volume for volume in volumes if volume.get("name") == "gateway"]
-        require(len(runtime_volumes) == len(volumes) == 1,
-                "public gateway requires only its runtime volume")
+        require(len(runtime_volumes) == 1 and len(volumes) == 2,
+                "public gateway requires only its runtime volume and the metrics registry")
+        verify_metrics_reader(pod_spec, PUBLIC_GATEWAY)
         verify_public_gateway_runtime_projection(runtime_volumes[0])
     require(len(pod_uids) == 2, "public gateway Pod identities are not distinct")
 
@@ -3708,6 +3805,7 @@ class Acceptance:
         verify_no_installation_jobs(self.read_kube)
         verify_api_migrations(self.read_kube)
         verify_proxy_database_probe_isolation(self.read_kube)
+        verify_metrics_projection(self.read_kube)
         verify_openbao_projection_profile(self.read_kube)
         verify_projection_reconcile_isolation(self.read_kube)
         verify_kyverno_startup(self.read_kube)
@@ -5434,6 +5532,31 @@ class Acceptance:
                 "managed HTTPS Namespace or Deployment changed while waiting for its backend")
         return None
 
+    def verify_web_metrics_binding(self, address, route, revision):
+        account, project, app, env = (address[key] for key in ADDRESS_KEYS)
+        def current(resource, kind):
+            obj = self.read_kube("get", resource + ".gateway.networking.k8s.io", route, "-n", account)
+            return managed_https_backend_metadata(obj, MANAGED_HTTPS_GATEWAY_VERSION, kind, account, route)
+        http_route, gateway = current("httproutes", "HTTPRoute"), current("gateways", "Gateway")
+        require(all(type(m.get("generation")) is int and m["generation"] > 0 for m in (http_route, gateway)),
+                "managed HTTPS metrics require current route and gateway generations")
+        annotations = http_route.get("annotations", {})
+        digest = annotations.get(MANAGED_ACCESS_BINDING, "")
+        owner = managed_https_owner(http_route, "apps/v1", "Deployment", controller=False)
+        require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) and owner["name"] == env
+                and managed_https_uid(annotations.get(MANAGED_HTTPS_NAMESPACE_UID))
+                and len({http_route["uid"], gateway["uid"], owner["uid"], annotations[MANAGED_HTTPS_NAMESPACE_UID]}) == 4,
+                "managed HTTPS route lost its observation binding")
+        target = {
+            "account_id": account, "project_id": project, "application_id": app, "environment_id": env,
+            "component_id": "app", "installation_id": "iori-mvp", "cluster_id": "iori-kind",
+            "deployment_uid": owner["uid"], "namespace_uid": annotations[MANAGED_HTTPS_NAMESPACE_UID],
+            "gateway_uid": gateway["uid"], "gateway_name": route, "gateway_namespace": account,
+            "route_uid": http_route["uid"], "route_name": route, "route_namespace": account,
+            "gateway_generation": gateway["generation"], "route_generation": http_route["generation"],
+        }
+        verify_metrics_projection(self.read_kube, binding=(digest, target, revision))
+
     def verify_managed_https(self, console, address, revision, marker, pod, *, backend_uids=None,
                              path="/ready", component=None, previous_marker=None):
         scope = "/".join(address[key] for key in ADDRESS_KEYS)
@@ -5470,6 +5593,7 @@ class Acceptance:
                         require(response.status == 200 and response.read(len(marker) + 1) == marker,
                                 "managed HTTPS response did not match this revision")
                 if self.scenario == "web":
+                    self.verify_web_metrics_binding(address, route, revision)
                     self.verify_web_observation(console, address["environmentId"], connect, port, dns)
         except (OSError, http.client.HTTPException) as error:
             raise AcceptanceFailure("managed HTTPS transport failed: " + type(error).__name__) from None

@@ -713,7 +713,7 @@ V82_PLATFORM_CHARTS = {
 }
 V83_PLATFORM_CHARTS = {
     **V82_PLATFORM_CHARTS,
-    UNIFIED_IORI_CHART: "4cb3a356454723523f2acef06be194d11988f3da44c28de96eb5aab9de8bd26c",
+    UNIFIED_IORI_CHART: "1beb3a229632cf3f28973c6b27597693f9160fbaeeae58dd5e452717ee9dba64",
 }
 VAULT_PROJECTION_JOURNAL_SHA256 = {
     82: "b25c7049a047246362be7d7c1153c6c076f6df4bb5aa8017655e41dcd1f93824",
@@ -1924,6 +1924,11 @@ V78_HELM_ADDITIONS = (
     "proto/kacho/cloud/iori/v1/resources.proto",
 )
 
+V83_HELM_ADDITIONS = (
+    "deploy/iori/templates/_metrics-registry-readers.tpl",
+    "deploy/iori/templates/_metrics-registry.tpl",
+)
+
 
 def kind_chart_pins(version):
     if version < 78:
@@ -1985,6 +1990,8 @@ def helm_assets_for_version(version):
         assets += V77_HELM_ADDITIONS
     if version >= 78:
         assets = tuple(asset for asset in assets if asset not in V78_HELM_REMOVALS + V78_ARCHIVED_ASSETS) + V78_HELM_ADDITIONS
+    if version >= 83:
+        assets += V83_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets
