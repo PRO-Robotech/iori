@@ -24,6 +24,7 @@ import (
 	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
@@ -129,7 +130,7 @@ func TestPodCgroupEmptyRequiresTheOriginalDirectoryAndWellFormedEvents(t *testin
 }
 
 func TestPodCgroupRejectsAnUnverifiedFilesystem(t *testing.T) {
-	dir, err := openKernelDirectory(t.TempDir(), unix.CGROUP2_SUPER_MAGIC)
+	dir, err := openKernelDirectory(testfs.PrivateDir(t), unix.CGROUP2_SUPER_MAGIC)
 	if dir != nil || !errors.Is(err, kubeobserve.ErrRuntimeUnavailable) {
 		t.Fatalf("ordinary filesystem accepted as cgroup v2: dir=%v, err=%v", dir, err)
 	}
@@ -224,7 +225,7 @@ func TestPodCgroupEnrollmentRequiresExactAdmissionAndLiveSandbox(t *testing.T) {
 
 func newPodCgroupFixture(t *testing.T, driver podCgroupDriver) *podCgroupTree {
 	t.Helper()
-	rootPath, procPath := t.TempDir(), t.TempDir()
+	rootPath, procPath := testfs.PrivateDir(t), t.TempDir()
 	root, err := trustedfile.OpenDirectory(rootPath)
 	if err != nil {
 		t.Fatal(err)

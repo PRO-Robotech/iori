@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
@@ -72,11 +73,7 @@ func newRouteIssuerFixture(t *testing.T) *routeIssuerFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	volume := t.TempDir()
-	// The explicit journal path requires trusted ancestors regardless of umask.
-	if err := os.Chmod(volume, 0700); err != nil {
-		t.Fatal(err)
-	}
+	volume := testfs.PrivateDir(t)
 	directory := filepath.Join(volume, "journal")
 	if err := os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)

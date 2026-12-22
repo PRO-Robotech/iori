@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestContinuousReconciliationStopsOnReadinessMarkerFailure(t *testing.T) {
@@ -35,7 +36,7 @@ func TestContinuousReconciliationStopsOnReadinessMarkerFailure(t *testing.T) {
 }
 
 func TestSeparateControllerModesUseTheirOwnConfiguration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(testfs.PrivateDir(t), "config.json")
 	if err := os.WriteFile(path, []byte(`{"unknown":"forbidden"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestReconcileRejectsUnenrolledOrIncompleteDatabaseDirectory(t *testing.T) {
 		{`"databaseOrderDirectory":{}`, "requires the installed assignment database registry"},
 		{`"databaseOrderDirectory":{},"accountTemplate":{"installationWorkload":{"databaseOrderRegistry":{}}}`, "invalid assignment database order directory configuration"},
 	} {
-		path := filepath.Join(t.TempDir(), "controller.json")
+		path := filepath.Join(testfs.PrivateDir(t), "controller.json")
 		config := `{"version":1,"installationId":"installation","timeout":"1s","pollInterval":"1s",` + tc.body + `}`
 		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 			t.Fatal(err)

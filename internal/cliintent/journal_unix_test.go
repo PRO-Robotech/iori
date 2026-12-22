@@ -17,6 +17,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 const (
@@ -314,13 +316,5 @@ func TestJournalReplaySpellingAndBodyBinding(t *testing.T) {
 
 func protectedFixtureDir(t *testing.T) string {
 	t.Helper()
-	path := t.TempDir()
-	if err := os.Chmod(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	physical, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return physical
+	return testfs.PrivateDir(t)
 }

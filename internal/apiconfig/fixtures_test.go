@@ -4,21 +4,13 @@
 package apiconfig
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 // Projection readers require private directories even with a group-writable umask.
 func protectedFixtureDir(t *testing.T) string {
 	t.Helper()
-	path := t.TempDir()
-	if err := os.Chmod(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	physical, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return physical
+	return testfs.PrivateDir(t)
 }

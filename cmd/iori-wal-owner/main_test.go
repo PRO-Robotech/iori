@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestAuthorityOwnerModesRequireTheirOwnConfiguration(t *testing.T) {
-	dir := t.TempDir()
+	dir := testfs.PrivateDir(t)
 	walConfig := filepath.Join(dir, "wal-owner.json")
 	historyConfig := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(walConfig, []byte(`{"postgres":{"peers":{}}}`), 0o600); err != nil {

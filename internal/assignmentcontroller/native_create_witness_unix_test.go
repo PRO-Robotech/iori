@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 const (
@@ -24,7 +25,7 @@ const (
 )
 
 func TestNativeCreateWitnessSurvivesRestartAndExpiredPreparation(t *testing.T) {
-	volume := t.TempDir()
+	volume := testfs.PrivateDir(t)
 	directory := filepath.Join(volume, "journal")
 	if err := os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)
@@ -119,7 +120,7 @@ func TestNativeCreateWitnessWritesOnceAcrossConcurrentReviews(t *testing.T) {
 
 func TestNativeCreateWitnessRejectsMissingCorruptAndMismatchedState(t *testing.T) {
 	ctx := t.Context()
-	directory := t.TempDir()
+	directory := testfs.PrivateDir(t)
 	prepared := preparedIdentityFixture(t, identityJournalKey(), identityJournalRecord(1))
 	if uid, err := ReadNativeCreateWitness(ctx, directory, prepared); uid != "" || !errors.Is(err, errRecoveryRequired) {
 		t.Fatalf("missing witness = %q, %v", uid, err)

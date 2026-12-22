@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestCNPGNativeAuditCoverageReconcilesBothSinks(t *testing.T) {
@@ -190,7 +191,7 @@ func newCNPGNativeAuditCoverageFixture(t *testing.T) cnpgNativeAuditCoverageFixt
 	const webhookURI = "spiffe://fixture.local/apiserver-audit"
 	const boundaryURI = "spiffe://fixture.local/installation-owner"
 	webhook, boundary := fixturePeer(t, webhookURI), fixturePeer(t, boundaryURI)
-	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	path := filepath.Join(testfs.PrivateDir(t), "audit.jsonl")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}

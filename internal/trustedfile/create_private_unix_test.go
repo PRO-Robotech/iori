@@ -10,13 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestCreatePrivatePreservesExistingEntry(t *testing.T) {
-	directory, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	directory := testfs.PrivateDir(t)
 	path := filepath.Join(directory, "first")
 	if err := CreatePrivate(path, []byte("original")); err != nil {
 		t.Fatal(err)

@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestJobFenceCreateAuditFileSelectsUnambiguousKnownDispatch(t *testing.T) {
@@ -42,7 +44,7 @@ func TestJobFenceCreateAuditFileSelectsUnambiguousKnownDispatch(t *testing.T) {
 		{"malformed record", [][]byte{final, []byte(`{"auditID":`)}, ErrInvalidJobFenceCreateAudit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "audit.jsonl")
+			path := filepath.Join(testfs.PrivateDir(t), "audit.jsonl")
 			raw := bytes.Join(append(tc.rows, nil), []byte{'\n'})
 			if err := os.WriteFile(path, raw, 0600); err != nil {
 				t.Fatal(err)
@@ -60,7 +62,7 @@ func TestJobFenceCreateAuditFileSelectsUnambiguousKnownDispatch(t *testing.T) {
 }
 
 func TestJobFenceCreateAuditFileRejectsIncompleteOrUntrustedSink(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	path := filepath.Join(testfs.PrivateDir(t), "audit.jsonl")
 	source, err := NewJobFenceCreateAuditFile(path)
 	if err != nil {
 		t.Fatal(err)

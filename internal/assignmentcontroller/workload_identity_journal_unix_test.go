@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
@@ -196,7 +197,7 @@ func TestWorkloadIdentityJournalFailsClosedOnNameCollisionAndCorruption(t *testi
 }
 
 func TestWorkloadIdentityJournalRejectsReplacedStateDirectory(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "journal")
+	dir := filepath.Join(testfs.PrivateDir(t), "journal")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}

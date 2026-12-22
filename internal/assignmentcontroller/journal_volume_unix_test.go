@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestPrepareJournalVolumeKeepsPrivateState(t *testing.T) {
-	volume := t.TempDir()
+	volume := testfs.PrivateDir(t)
 	state := filepath.Join(volume, "journal")
 	if err := PrepareJournalVolume(volume); err != nil {
 		t.Fatal(err)
@@ -42,7 +44,7 @@ func TestPrepareJournalVolumeKeepsPrivateState(t *testing.T) {
 	if err := PrepareJournalVolume(volume); !errors.Is(err, errJournal) {
 		t.Fatal("nonprivate directory accepted")
 	}
-	linked := t.TempDir()
+	linked := testfs.PrivateDir(t)
 	if err := os.Symlink(state, filepath.Join(linked, "journal")); err != nil {
 		t.Fatal(err)
 	}

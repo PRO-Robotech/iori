@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/testfs"
 )
 
 func TestCloseExpiredNativeCreateFencesAdmission(t *testing.T) {
@@ -213,10 +214,7 @@ func TestCloseExpiredNativeCreateChecksCancellationAfterPublication(t *testing.T
 
 func nativeCreateClosureFixture(t *testing.T) (string, kubeobserve.PreparedWorkloadCreate, time.Time) {
 	t.Helper()
-	directory, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	directory := testfs.PrivateDir(t)
 	prepared := preparedIdentityFixture(t, identityJournalKey(), identityJournalRecord(1))
 	expires := time.Now().Add(-time.Minute).Truncate(time.Second)
 	prepared.ExpiresUnix = expires.Unix()
